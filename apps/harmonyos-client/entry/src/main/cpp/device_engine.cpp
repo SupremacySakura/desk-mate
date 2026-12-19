@@ -1741,6 +1741,8 @@ void DeviceEngine::ApplyPendingSurface()
             decoder_->Close();
             decoder_.reset();
             std::lock_guard lock(mutex_);
+            performance_diagnostics_.ObserveDecoderRebuild(
+                session_idr_rejects_, SteadyNowNs());
             profile_dirty_ = true;
             surface_dirty_ = false;
         } else {
@@ -1758,6 +1760,8 @@ void DeviceEngine::ApplyPendingSurface()
     decoder_.reset();
     {
         std::lock_guard lock(mutex_);
+        performance_diagnostics_.ObserveDecoderRebuild(
+            session_idr_rejects_, SteadyNowNs());
         profile_dirty_ = true;
         surface_dirty_ = false;
     }
@@ -1778,7 +1782,9 @@ void DeviceEngine::ApplyPendingSurface()
                 now_ns, "surface_attach",
                 platform::RecoveryRequestSource::ForegroundResume);
             if (decoder_ != nullptr) {
-                decoder_->complete_keyframe_request(now_ns, res);
+                decoder_->complete_keyframe_request(
+                    now_ns, res,
+                    platform::RecoveryRequestSource::ForegroundResume);
             }
         } else {
             RequestIdrForObservation(
@@ -1826,6 +1832,9 @@ void DeviceEngine::RecoverDecoder(const char *reason)
     if (decoder_ != nullptr) {
         decoder_->Close();
         decoder_.reset();
+        std::lock_guard lock(mutex_);
+        performance_diagnostics_.ObserveDecoderRebuild(
+            session_idr_rejects_, SteadyNowNs());
     }
     if (was_10bit && rendered_before == 0) {
         TriggerRuntimeMain10Fallback(reason != nullptr ? reason : "p010_decode_error");
@@ -1836,16 +1845,8 @@ void DeviceEngine::RecoverDecoder(const char *reason)
         profile_dirty_ = true;
         ++decoder_recoveries_;
     }
-    platform::RecoveryRequestSource obs_source =
-        platform::RecoveryRequestSource::DecoderError;
-    if (reason != nullptr &&
-        (std::strcmp(reason, "render_stall") == 0 ||
-         std::strcmp(reason, "lan_render_stall") == 0)) {
-        obs_source = platform::RecoveryRequestSource::RenderStall;
-    } else if (reason != nullptr &&
-               std::strcmp(reason, "foreground_resume") == 0) {
-        obs_source = platform::RecoveryRequestSource::ForegroundResume;
-    }
+    const platform::RecoveryRequestSource obs_source =
+        MapDecoderRecoveryReason(reason);
     bool ok = false;
     if (is_lan_transport) {
         const char *idr_source =
@@ -1866,9 +1867,10 @@ void DeviceEngine::RecoverDecoder(const char *reason)
                 return RequestLanIdrIfAllowed(idr_now_ns, idr_source,
                                               obs_source);
             },
-            [this](std::int64_t idr_now_ns, IdrRequestResult res) {
+            [this, obs_source](std::int64_t idr_now_ns, IdrRequestResult res) {
                 if (decoder_ != nullptr) {
-                    decoder_->complete_keyframe_request(idr_now_ns, res);
+                    decoder_->complete_keyframe_request(idr_now_ns, res,
+                                                        obs_source);
                 }
             });
         ok = outcome.reopened;
@@ -1905,9 +1907,9 @@ IdrRequestResult DeviceEngine::RequestLanIdrIfAllowed(
         session_ != nullptr && session_->recovery_gated();
     const std::optional<std::uint32_t> recovery_id =
         session_ != nullptr ? session_->recovery_id() : std::nullopt;
-    const LanIdrRequestOutcome outcome = ExecuteLanIdrRequest(
+    const LanIdrAccountingOutcome accounting = ExecuteLanIdrRequestWithAccounting(
         lan_recovery_coordinator_, now_ns, is_streaming, recovery_gated,
-        recovery_id,
+        recovery_id, obs_source,
         [this]() -> IdrRequestResult {
             const SessionCommandStatus status = session_->request_idr();
             switch (status) {
@@ -1922,23 +1924,28 @@ IdrRequestResult DeviceEngine::RequestLanIdrIfAllowed(
         },
         [this]() -> std::optional<std::uint32_t> {
             return session_ != nullptr ? session_->recovery_id() : std::nullopt;
-        });
-    if (outcome.called_session) {
-        if (outcome.result == IdrRequestResult::Accepted) {
-            ObserveRecoveryId(obs_source, static_cast<std::uint64_t>(now_ns));
-        } else if (outcome.result == IdrRequestResult::Duplicate ||
-                   outcome.result == IdrRequestResult::InvalidState) {
+        },
+        [this](platform::RecoveryRequestSource src, std::uint32_t rec_id,
+               std::uint64_t ts_ns) -> bool {
+            if (rec_id == 0 || rec_id == observed_recovery_id_) {
+                return false;
+            }
+            observed_recovery_id_ = rec_id;
+            std::lock_guard lock(mutex_);
+            performance_diagnostics_.ObserveRecoveryRequest(src, rec_id, ts_ns);
+            return true;
+        },
+        [this]() {
             std::lock_guard lock(mutex_);
             ++session_idr_rejects_;
-        }
-    }
-    if (outcome.should_log) {
+        });
+    if (accounting.request.should_log) {
         OH_LOG_INFO(LOG_APP,
                     "LAN IDR attempt source=%{public}s result=%{public}u",
                     source != nullptr ? source : "unknown",
-                    static_cast<unsigned>(outcome.result));
+                    static_cast<unsigned>(accounting.request.result));
     }
-    return outcome.result;
+    return accounting.request.result;
 }
 
 void DeviceEngine::TriggerRuntimeMain10Fallback(const char *reason)
@@ -2656,6 +2663,8 @@ void DeviceEngine::WorkerMain()
                     decoder_->Close();
                     decoder_.reset();
                     std::lock_guard lock(mutex_);
+                    performance_diagnostics_.ObserveDecoderRebuild(
+                        session_idr_rejects_, SteadyNowNs());
                     decoder_stream_id_ = 0;
                 }
                 ApplyPendingSurface();
@@ -3176,10 +3185,14 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                 .count();
         if (decoder_->has_pending_keyframe_request(
                 idr_now_ns, lan_recovery_coordinator_.throttle_anchor_ns())) {
+            const platform::RecoveryRequestSource pending_source =
+                decoder_->pending_keyframe_request_source();
             const IdrRequestResult res = RequestLanIdrIfAllowed(
-                idr_now_ns, "decoder_queue",
-                platform::RecoveryRequestSource::QueueOverflow);
-            decoder_->complete_keyframe_request(idr_now_ns, res);
+                idr_now_ns,
+                platform::recovery_request_source_id(pending_source),
+                pending_source);
+            decoder_->complete_keyframe_request(idr_now_ns, res,
+                                                pending_source);
         }
     }
     (void)lan_client.flush_tx();
@@ -3623,6 +3636,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 decoder_->Close();
                 decoder_.reset();
                 std::lock_guard lock(mutex_);
+                performance_diagnostics_.ObserveDecoderRebuild(
+                    session_idr_rejects_, SteadyNowNs());
                 decoder_stream_id_ = 0;
             }
             ApplyPendingSurface();

@@ -163,12 +163,51 @@ void test_transport_accounting_and_json() {
   CHECK(json.find("\"lastSource\":\"lan_user\"") != std::string::npos);
 }
 
+void test_known_decoder_rebuild_vs_genuine_rollback() {
+  HarmonyPerformanceDiagnostics diagnostics(1000);
+  diagnostics.ObserveGeneration(1, 100);
+  diagnostics.ObserveStream(7, 100);
+  diagnostics.ObserveSubmit(300, 200);
+  diagnostics.ObserveRender(298, 200);
+  diagnostics.ObserveKeyframes(5, 200);
+  diagnostics.ObserveIdrReject(2, 200);
+
+  // Known new-instance rebuild rebases decoder-owned counters without
+  // fabricating a rollback.
+  diagnostics.ObserveDecoderRebuild(2, 500);
+  diagnostics.ObserveSubmit(0, 500);
+  diagnostics.ObserveRender(0, 500);
+  diagnostics.ObserveKeyframes(0, 500);
+  diagnostics.ObserveIdrReject(2, 500);
+  diagnostics.ObserveSubmit(1, 600);
+  diagnostics.ObserveRender(1, 600);
+  diagnostics.ObserveKeyframes(1, 600);
+  CHECK(!diagnostics.submit().rollback_detected);
+  CHECK(diagnostics.submit().rollback_count == 0);
+  CHECK(diagnostics.submit().window_delta == 1);
+  CHECK(!diagnostics.render().rollback_detected);
+  CHECK(diagnostics.render().rollback_count == 0);
+  CHECK(diagnostics.render().window_delta == 1);
+  CHECK(!diagnostics.keyframes().rollback_detected);
+  CHECK(diagnostics.keyframes().rollback_count == 0);
+  CHECK(!diagnostics.idr_reject().rollback_detected);
+  CHECK(diagnostics.idr_reject().rollback_count == 0);
+
+  // Genuine unexpected decrease without ObserveDecoderRebuild still triggers
+  // CounterWindow rollback detection.
+  diagnostics.ObserveSubmit(10, 700);
+  diagnostics.ObserveSubmit(3, 800);
+  CHECK(diagnostics.submit().rollback_detected);
+  CHECK(diagnostics.submit().rollback_count == 1);
+}
+
 }  // namespace
 
 int main() {
   test_synthetic_windows_and_idle_zero();
   test_rollback_and_stream_reset();
   test_transport_accounting_and_json();
+  test_known_decoder_rebuild_vs_genuine_rollback();
   if (failures != 0) {
     std::fprintf(stderr, "%d Harmony performance diagnostic test(s) failed\n",
                  failures);

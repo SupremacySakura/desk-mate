@@ -1,8 +1,12 @@
 #pragma once
 
+#include "deskmate/platform/performance_diagnostics.hpp"
+
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <utility>
 
 namespace deskmate::device {
 
@@ -53,13 +57,20 @@ class VideoQueueRecoveryPolicy {
 public:
     void Reset(bool initial_waiting_for_keyframe = false,
                std::int64_t initial_idr_request_ns = 0,
-               bool lan_mode = true)
+               bool lan_mode = true,
+               platform::RecoveryRequestSource initial_source =
+                   platform::RecoveryRequestSource::FirstFrame)
     {
         stats_ = VideoQueueRecoveryStats{};
         stats_.waiting_for_keyframe = initial_waiting_for_keyframe;
         lan_mode_ = lan_mode;
         last_idr_request_ns_ = lan_mode ? initial_idr_request_ns : 0;
         idr_request_ready_ = false;
+        if (initial_waiting_for_keyframe) {
+            pending_idr_source_ = initial_source;
+        } else {
+            pending_idr_source_.reset();
+        }
     }
 
     void SyncThrottleAnchor(std::int64_t anchor_ns)
@@ -76,6 +87,7 @@ public:
         ++stats_.frames_received;
         if (keyframe) {
             stats_.waiting_for_keyframe = false;
+            pending_idr_source_.reset();
             if (lan_mode_) {
                 // Keyframe recovery arrived on LAN: cancel any scheduled or
                 // unconsumed IDR request so we never trigger a redundant IDR
@@ -94,6 +106,7 @@ public:
         }
         if (stats_.waiting_for_keyframe) {
             ++stats_.frames_dropped_waiting_keyframe;
+            // Waiting P-frames must never overwrite the original recovery source.
             if (lan_mode_) {
                 ScheduleOrEmitIdrLocked(now_ns);
             }
@@ -103,6 +116,7 @@ public:
         if (queued_size >= kVideoMaxQueuedFrames) {
             stats_.waiting_for_keyframe = true;
             ++stats_.frames_dropped_waiting_keyframe;
+            pending_idr_source_ = platform::RecoveryRequestSource::QueueOverflow;
             if (lan_mode_) {
                 ScheduleOrEmitIdrLocked(now_ns);
             } else if (last_idr_request_ns_ == 0 ||
@@ -132,8 +146,24 @@ public:
         return CooldownElapsed(now_ns, external_last_idr_ns);
     }
 
-    void CompleteKeyframeRequest(std::int64_t now_ns, IdrRequestResult result)
+    platform::RecoveryRequestSource PendingKeyframeRequestSource() const noexcept
     {
+        return pending_idr_source_.value_or(
+            platform::RecoveryRequestSource::FirstFrame);
+    }
+
+    std::optional<platform::RecoveryRequestSource> pending_idr_source() const noexcept
+    {
+        return pending_idr_source_;
+    }
+
+    void CompleteKeyframeRequest(
+        std::int64_t now_ns, IdrRequestResult result,
+        std::optional<platform::RecoveryRequestSource> source = std::nullopt)
+    {
+        if (source.has_value() && stats_.waiting_for_keyframe) {
+            pending_idr_source_ = *source;
+        }
         switch (result) {
             case IdrRequestResult::Accepted:
                 last_idr_request_ns_ = now_ns;
@@ -219,7 +249,77 @@ private:
     std::int64_t last_idr_request_ns_ = 0;
     bool idr_request_ready_ = false;
     bool lan_mode_ = true;
+    std::optional<platform::RecoveryRequestSource> pending_idr_source_;
 };
+
+// Shared cumulative decoder push counters + per-open waiting/deferred state
+// used by both VideoDecoder::Push and offline host tests so reopen cumulative
+// semantics and drop/submit accounting execute the exact same production logic.
+struct VideoDecoderPushCounters {
+    std::uint64_t frames_received = 0;
+    std::uint64_t frames_submitted = 0;
+    std::uint64_t frames_dropped = 0;
+    std::uint64_t idr_wait_rejects = 0;
+    std::uint64_t idr_cooldown_rejects = 0;
+    std::uint64_t queue_overflow_drops = 0;
+    std::uint64_t keyframe_superseded_drops = 0;
+    std::uint64_t frames_dropped_waiting_keyframe = 0;
+    bool waiting_for_keyframe = false;
+    bool deferred_idr_pending = false;
+};
+
+inline VideoPushOutcome ApplyVideoDecoderPush(
+    VideoQueueRecoveryPolicy &policy,
+    VideoDecoderPushCounters &counters,
+    std::size_t queued_size,
+    std::int64_t now_ns,
+    bool keyframe,
+    bool lan_mode)
+{
+    const VideoPushOutcome outcome =
+        policy.OnPush(queued_size, now_ns, keyframe);
+    const VideoQueueRecoveryStats policy_stats = policy.stats();
+    ++counters.frames_received;
+    counters.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    counters.deferred_idr_pending = policy_stats.deferred_idr_pending;
+    if (outcome.clear_stale_queue && queued_size > 0) {
+        const std::uint64_t superseded = static_cast<std::uint64_t>(queued_size);
+        counters.frames_dropped += superseded;
+        counters.keyframe_superseded_drops += superseded;
+    }
+    if (outcome.decision == VideoPushDecision::DropWaitingKeyframe) {
+        ++counters.frames_dropped;
+        ++counters.frames_dropped_waiting_keyframe;
+        ++counters.idr_wait_rejects;
+        return outcome;
+    }
+    if (outcome.decision == VideoPushDecision::DropOverflow) {
+        ++counters.frames_dropped;
+        ++counters.frames_dropped_waiting_keyframe;
+        ++counters.queue_overflow_drops;
+        if (!lan_mode && !policy.HasPendingKeyframeRequest(now_ns)) {
+            ++counters.idr_cooldown_rejects;
+        }
+        return outcome;
+    }
+    ++counters.frames_submitted;
+    return outcome;
+}
+
+inline platform::RecoveryRequestSource MapDecoderRecoveryReason(
+    const char *reason) noexcept
+{
+    if (reason != nullptr &&
+        (std::strcmp(reason, "render_stall") == 0 ||
+         std::strcmp(reason, "lan_render_stall") == 0)) {
+        return platform::RecoveryRequestSource::RenderStall;
+    }
+    if (reason != nullptr &&
+        std::strcmp(reason, "foreground_resume") == 0) {
+        return platform::RecoveryRequestSource::ForegroundResume;
+    }
+    return platform::RecoveryRequestSource::DecoderError;
+}
 
 struct LanRecoveryCoordinatorStats {
     std::uint32_t stream_id = 0;
@@ -480,6 +580,56 @@ inline LanIdrRequestOutcome ExecuteLanIdrRequest(
         coordinator.BindAcceptedRecoveryId(read_recovery_id_fn());
     }
     return LanIdrRequestOutcome{result, true, true};
+}
+
+struct LanIdrAccountingOutcome {
+    LanIdrRequestOutcome request{};
+    bool observed_recovery = false;
+    bool counted_session_reject = false;
+    std::uint32_t observed_recovery_id = 0;
+};
+
+// Shared production helper combining ExecuteLanIdrRequest with recovery-source
+// observation and real session reject counting, used by both
+// DeviceEngine::RequestLanIdrIfAllowed and offline integration tests.
+template <typename RequestIdrFn, typename ReadRecoveryIdFn,
+          typename ObserveRecoveryFn, typename IncrementRejectFn>
+inline LanIdrAccountingOutcome ExecuteLanIdrRequestWithAccounting(
+    LanVideoRecoveryCoordinator &coordinator,
+    std::int64_t now_ns,
+    bool is_streaming,
+    bool recovery_gated,
+    std::optional<std::uint32_t> recovery_id,
+    platform::RecoveryRequestSource obs_source,
+    RequestIdrFn &&request_idr_fn,
+    ReadRecoveryIdFn &&read_recovery_id_fn,
+    ObserveRecoveryFn &&observe_recovery_fn,
+    IncrementRejectFn &&increment_reject_fn)
+{
+    LanIdrAccountingOutcome out{};
+    out.request = ExecuteLanIdrRequest(
+        coordinator, now_ns, is_streaming, recovery_gated, recovery_id,
+        std::forward<RequestIdrFn>(request_idr_fn),
+        std::forward<ReadRecoveryIdFn>(read_recovery_id_fn));
+    if (out.request.called_session) {
+        if (out.request.result == IdrRequestResult::Accepted) {
+            const std::optional<std::uint32_t> accepted_id =
+                read_recovery_id_fn();
+            if (accepted_id.has_value() && *accepted_id != 0) {
+                out.observed_recovery = observe_recovery_fn(
+                    obs_source, *accepted_id,
+                    static_cast<std::uint64_t>(now_ns));
+                if (out.observed_recovery) {
+                    out.observed_recovery_id = *accepted_id;
+                }
+            }
+        } else if (out.request.result == IdrRequestResult::Duplicate ||
+                   out.request.result == IdrRequestResult::InvalidState) {
+            increment_reject_fn();
+            out.counted_session_reject = true;
+        }
+    }
+    return out;
 }
 
 enum class LanRecoveryAction : std::uint8_t {

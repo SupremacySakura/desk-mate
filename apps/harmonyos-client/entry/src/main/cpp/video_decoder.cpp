@@ -335,6 +335,8 @@ bool VideoDecoder::DestroyCodec()
         std::lock_guard lock(mutex_);
         queued_.clear();
         recovery_policy_.Reset(false, 0, lan_mode_);
+        push_counters_.waiting_for_keyframe = false;
+        push_counters_.deferred_idr_pending = false;
         stats_.waiting_for_keyframe = false;
         stats_.deferred_idr_pending = false;
         input_ready_.clear();
@@ -384,7 +386,10 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool l
         lan_mode_ = lan_mode;
         recovery_policy_.Reset(/*initial_waiting_for_keyframe=*/true,
                                /*initial_idr_request_ns=*/lan_mode ? open_now_ns : 0,
-                               /*lan_mode=*/lan_mode);
+                               /*lan_mode=*/lan_mode,
+                               platform::RecoveryRequestSource::FirstFrame);
+        push_counters_.waiting_for_keyframe = true;
+        push_counters_.deferred_idr_pending = false;
         stats_.waiting_for_keyframe = true;
         stats_.deferred_idr_pending = false;
         consecutive_errors_ = 0;
@@ -556,39 +561,30 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
             }
         }
         last_push_ns_ = push_now_ns;
-        const VideoPushOutcome outcome =
-            recovery_policy_.OnPush(queued_.size(), push_now_ns, keyframe);
-        const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
-        stats_.frames_received = policy_stats.frames_received;
+        const VideoPushOutcome outcome = ApplyVideoDecoderPush(
+            recovery_policy_, push_counters_, queued_.size(), push_now_ns,
+            keyframe, lan_mode_);
+        stats_.frames_received = push_counters_.frames_received;
+        stats_.frames_submitted = push_counters_.frames_submitted;
+        stats_.frames_dropped = push_counters_.frames_dropped;
+        stats_.idr_wait_rejects = push_counters_.idr_wait_rejects;
+        stats_.idr_cooldown_rejects = push_counters_.idr_cooldown_rejects;
+        stats_.queue_overflow_drops = push_counters_.queue_overflow_drops;
+        stats_.keyframe_superseded_drops =
+            push_counters_.keyframe_superseded_drops;
         stats_.frames_dropped_waiting_keyframe =
-            policy_stats.frames_dropped_waiting_keyframe;
-        stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
-        stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+            push_counters_.frames_dropped_waiting_keyframe;
+        stats_.waiting_for_keyframe = push_counters_.waiting_for_keyframe;
+        stats_.deferred_idr_pending = push_counters_.deferred_idr_pending;
         if (outcome.clear_stale_queue && !queued_.empty()) {
             // A fresh keyframe supersedes stale queued frames without
             // breaking GOP reference order.
-            const std::uint64_t superseded =
-                static_cast<std::uint64_t>(queued_.size());
-            stats_.frames_dropped += superseded;
-            stats_.keyframe_superseded_drops += superseded;
             queued_.clear();
         }
-        if (outcome.decision == VideoPushDecision::DropWaitingKeyframe) {
-            ++stats_.frames_dropped;
-            ++stats_.idr_wait_rejects;
-            return true;
-        }
-        if (outcome.decision == VideoPushDecision::DropOverflow) {
-            ++stats_.frames_dropped;
-            ++stats_.queue_overflow_drops;
-            if (!lan_mode_ &&
-                !recovery_policy_.HasPendingKeyframeRequest(push_now_ns)) {
-                ++stats_.idr_cooldown_rejects;
-            }
+        if (outcome.decision != VideoPushDecision::Enqueue) {
             return true;
         }
         queued_.push_back(PendingFrame{std::move(access_unit), pts_us, keyframe});
-        stats_.frames_submitted = policy_stats.frames_submitted;
     }
     // Wake the dedicated decoder control thread immediately without blocking
     // the USB I/O thread on OH_VideoDecoder or SurfaceFlinger calls.
@@ -601,6 +597,8 @@ bool VideoDecoder::consume_keyframe_request()
     std::lock_guard lock(mutex_);
     const bool requested = recovery_policy_.ConsumeKeyframeRequest(NowNs());
     const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    push_counters_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    push_counters_.deferred_idr_pending = policy_stats.deferred_idr_pending;
     stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
     stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
     return requested;
@@ -611,6 +609,8 @@ void VideoDecoder::sync_idr_throttle_anchor(std::int64_t anchor_ns)
     std::lock_guard lock(mutex_);
     recovery_policy_.SyncThrottleAnchor(anchor_ns);
     const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    push_counters_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    push_counters_.deferred_idr_pending = policy_stats.deferred_idr_pending;
     stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
     stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
 }
@@ -623,12 +623,22 @@ bool VideoDecoder::has_pending_keyframe_request(
                                                       external_last_idr_ns);
 }
 
-void VideoDecoder::complete_keyframe_request(std::int64_t now_ns,
-                                             IdrRequestResult result)
+platform::RecoveryRequestSource
+VideoDecoder::pending_keyframe_request_source() const
 {
     std::lock_guard lock(mutex_);
-    recovery_policy_.CompleteKeyframeRequest(now_ns, result);
+    return recovery_policy_.PendingKeyframeRequestSource();
+}
+
+void VideoDecoder::complete_keyframe_request(
+    std::int64_t now_ns, IdrRequestResult result,
+    std::optional<platform::RecoveryRequestSource> source)
+{
+    std::lock_guard lock(mutex_);
+    recovery_policy_.CompleteKeyframeRequest(now_ns, result, source);
     const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    push_counters_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    push_counters_.deferred_idr_pending = policy_stats.deferred_idr_pending;
     stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
     stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
 }

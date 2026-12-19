@@ -108,7 +108,12 @@ public:
     void sync_idr_throttle_anchor(std::int64_t anchor_ns);
     [[nodiscard]] bool has_pending_keyframe_request(
         std::int64_t now_ns, std::int64_t external_last_idr_ns = 0) const;
-    void complete_keyframe_request(std::int64_t now_ns, IdrRequestResult result);
+    [[nodiscard]] platform::RecoveryRequestSource
+    pending_keyframe_request_source() const;
+    void complete_keyframe_request(
+        std::int64_t now_ns, IdrRequestResult result,
+        platform::RecoveryRequestSource source =
+            platform::RecoveryRequestSource::Unknown);
     [[nodiscard]] bool consume_recovery_request()
     {
         return needs_recovery_.exchange(false, std::memory_order_acq_rel);
@@ -186,6 +191,7 @@ private:
     std::deque<PendingFrame> queued_;
     bool lan_mode_ = false;
     VideoQueueRecoveryPolicy recovery_policy_{};
+    VideoDecoderPushCounters push_counters_{};
     // Input buffers the codec handed us but we had no frame for yet. Dropping
     // one would permanently shrink the codec's buffer pool and eventually
     // stop all input callbacks, so they are held until a frame is available.

@@ -139,6 +139,23 @@ void HarmonyPerformanceDiagnostics::ObserveGeneration(
     ResetForNewGeneration(now_ns);
 }
 
+void HarmonyPerformanceDiagnostics::ObserveDecoderRebuild(
+    std::uint64_t session_idr_rejects, std::uint64_t now_ns)
+{
+    now_ns_ = now_ns;
+    submit_.rebase(0, now_ns);
+    render_.rebase(0, now_ns);
+    keyframes_.rebase(0, now_ns);
+    idr_reject_.rebase(session_idr_rejects, now_ns);
+    last_observed_[kSubmit] = 0;
+    last_observed_[kRender] = 0;
+    last_observed_[kKeyframes] = 0;
+    last_observed_[kIdrReject] = session_idr_rejects;
+    decoder_idr_wait_rejects_ = 0;
+    decoder_queue_overflow_drops_ = 0;
+    decoder_keyframe_superseded_drops_ = 0;
+}
+
 void HarmonyPerformanceDiagnostics::ResetForNewStream(std::uint64_t now_ns)
 {
     now_ns_ = now_ns;

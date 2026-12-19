@@ -20,6 +20,8 @@ public:
 
     void ObserveStream(std::uint64_t video_stream_id, std::uint64_t now_ns);
     void ObserveGeneration(std::uint64_t generation, std::uint64_t now_ns);
+    void ObserveDecoderRebuild(std::uint64_t session_idr_rejects,
+                               std::uint64_t now_ns);
     void ResetForNewStream(std::uint64_t now_ns);
     void ObserveReceive(std::uint64_t frames, std::uint64_t now_ns);
     void ObserveSubmit(std::uint64_t frames, std::uint64_t now_ns);

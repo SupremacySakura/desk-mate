@@ -1643,80 +1643,87 @@ struct IntegratedLanDiagnosticsHarness : LanRecoveryHarness {
         perf.ObserveStream(stream_id, static_cast<std::uint64_t>(NowNs()));
     }
 
-    static deskmate::platform::RecoveryRequestSource MapRecoverReason(
-        const char *reason)
+    bool ObserveRecoveryRecord(deskmate::platform::RecoveryRequestSource source,
+                               std::uint32_t recovery_id,
+                               std::uint64_t now_ns)
     {
-        if (reason != nullptr &&
-            (std::strcmp(reason, "render_stall") == 0 ||
-             std::strcmp(reason, "lan_render_stall") == 0)) {
-            return deskmate::platform::RecoveryRequestSource::RenderStall;
+        if (recovery_id == 0 || recovery_id == observed_recovery_id) {
+            return false;
         }
-        if (reason != nullptr &&
-            std::strcmp(reason, "foreground_resume") == 0) {
-            return deskmate::platform::RecoveryRequestSource::ForegroundResume;
-        }
-        return deskmate::platform::RecoveryRequestSource::DecoderError;
-    }
-
-    void ObserveRecoveryId(deskmate::platform::RecoveryRequestSource source,
-                           std::uint64_t now_ns)
-    {
-        if (device.state() != SessionState::Streaming) {
-            return;
-        }
-        const std::optional<std::uint32_t> recovery_id = device.recovery_id();
-        if (!recovery_id.has_value() || *recovery_id == 0 ||
-            *recovery_id == observed_recovery_id) {
-            return;
-        }
-        observed_recovery_id = *recovery_id;
-        perf.ObserveRecoveryRequest(source, *recovery_id, now_ns);
+        observed_recovery_id = recovery_id;
+        perf.ObserveRecoveryRequest(source, recovery_id, now_ns);
+        return true;
     }
 
     void ObserveAutoRecovery(deskmate::platform::RecoveryRequestSource source,
                              std::uint64_t now_ns)
     {
-        ObserveRecoveryId(source, now_ns);
+        if (device.state() != SessionState::Streaming) {
+            return;
+        }
+        const std::optional<std::uint32_t> recovery_id = device.recovery_id();
+        if (recovery_id.has_value()) {
+            (void)ObserveRecoveryRecord(source, *recovery_id, now_ns);
+        }
     }
 
-    LanIdrRequestOutcome RequestLanIdrWithDiagnostics(
+    LanIdrAccountingOutcome RequestLanIdrWithDiagnostics(
         std::int64_t now_ns, deskmate::platform::RecoveryRequestSource obs_source)
     {
         const bool is_streaming = (device.state() == SessionState::Streaming);
-        const LanIdrRequestOutcome outcome = ExecuteLanIdrRequest(
-            coordinator, now_ns, is_streaming, device.recovery_gated(),
-            device.recovery_id(),
-            [this]() -> IdrRequestResult {
-                ++local_request_idr_calls;
-                const SessionCommandStatus st = device.request_idr();
-                switch (st) {
-                    case SessionCommandStatus::Ok:
-                        return IdrRequestResult::Accepted;
-                    case SessionCommandStatus::Duplicate:
-                        return IdrRequestResult::Duplicate;
-                    case SessionCommandStatus::InvalidState:
-                    default:
-                        return IdrRequestResult::InvalidState;
-                }
-            },
-            [this]() -> std::optional<std::uint32_t> {
-                return device.recovery_id();
-            });
-        if (outcome.called_session) {
-            if (outcome.result == IdrRequestResult::Accepted) {
-                accepted_idr_timestamps_ms.push_back(now_ns / 1'000'000LL);
-                ObserveRecoveryId(obs_source, static_cast<std::uint64_t>(now_ns));
-            } else if (outcome.result == IdrRequestResult::Duplicate ||
-                       outcome.result == IdrRequestResult::InvalidState) {
-                ++session_idr_rejects;
-            }
+        const LanIdrAccountingOutcome accounting =
+            ExecuteLanIdrRequestWithAccounting(
+                coordinator, now_ns, is_streaming, device.recovery_gated(),
+                device.recovery_id(), obs_source,
+                [this]() -> IdrRequestResult {
+                    ++local_request_idr_calls;
+                    const SessionCommandStatus st = device.request_idr();
+                    switch (st) {
+                        case SessionCommandStatus::Ok:
+                            return IdrRequestResult::Accepted;
+                        case SessionCommandStatus::Duplicate:
+                            return IdrRequestResult::Duplicate;
+                        case SessionCommandStatus::InvalidState:
+                        default:
+                            return IdrRequestResult::InvalidState;
+                    }
+                },
+                [this]() -> std::optional<std::uint32_t> {
+                    return device.recovery_id();
+                },
+                [this](deskmate::platform::RecoveryRequestSource src,
+                       std::uint32_t rec_id, std::uint64_t ts_ns) -> bool {
+                    return ObserveRecoveryRecord(src, rec_id, ts_ns);
+                },
+                [this]() {
+                    ++session_idr_rejects;
+                });
+        if (accounting.request.called_session &&
+            accounting.request.result == IdrRequestResult::Accepted) {
+            accepted_idr_timestamps_ms.push_back(now_ns / 1'000'000LL);
         }
-        if (outcome.should_log) {
+        if (accounting.request.should_log) {
             ++idr_log_emissions;
         }
         perf.ObserveIdrReject(session_idr_rejects,
                               static_cast<std::uint64_t>(now_ns));
-        return outcome;
+        return accounting;
+    }
+
+    void ReattachSurfaceWithDiagnostics()
+    {
+        surface_attached = true;
+        perf.ObserveDecoderRebuild(session_idr_rejects,
+                                   static_cast<std::uint64_t>(NowNs()));
+        OpenDecoder(stream_id);
+        if (device.state() == SessionState::Streaming) {
+            const std::int64_t now_ns = NowNs();
+            const auto res = RequestLanIdrWithDiagnostics(
+                now_ns, deskmate::platform::RecoveryRequestSource::ForegroundResume);
+            decoder_policy.CompleteKeyframeRequest(
+                now_ns, res.request.result,
+                deskmate::platform::RecoveryRequestSource::ForegroundResume);
+        }
     }
 
     bool RecoverDecoderWithDiagnostics(const char *reason,
@@ -1731,11 +1738,13 @@ struct IntegratedLanDiagnosticsHarness : LanRecoveryHarness {
         }
         last_decoder_recovery_ms = rebuild_start_ms;
         ++decoder_recoveries;
-        const auto obs_source = MapRecoverReason(reason);
+        const auto obs_source = MapDecoderRecoveryReason(reason);
         const auto outcome = ExecuteLanDecoderRebuild(
             lan_watchdog,
             [this]() -> std::int64_t { return NowNs(); },
             [this, rebuild_duration_ms]() -> bool {
+                perf.ObserveDecoderRebuild(session_idr_rejects,
+                                           static_cast<std::uint64_t>(NowNs()));
                 if (rebuild_duration_ms > 0) {
                     AdvanceMs(rebuild_duration_ms);
                 }
@@ -1746,13 +1755,33 @@ struct IntegratedLanDiagnosticsHarness : LanRecoveryHarness {
                 return device.state() == SessionState::Streaming;
             },
             [this, obs_source](std::int64_t idr_now_ns) -> IdrRequestResult {
-                return RequestLanIdrWithDiagnostics(idr_now_ns, obs_source).result;
+                return RequestLanIdrWithDiagnostics(idr_now_ns, obs_source)
+                    .request.result;
             },
-            [this](std::int64_t idr_now_ns, IdrRequestResult res) {
-                decoder_policy.CompleteKeyframeRequest(idr_now_ns, res);
+            [this, obs_source](std::int64_t idr_now_ns, IdrRequestResult res) {
+                decoder_policy.CompleteKeyframeRequest(idr_now_ns, res,
+                                                       obs_source);
             });
         PumpBoth(2);
         return outcome.reopened;
+    }
+
+    IdrRequestResult DrainKeyframeRequestWithDiagnostics()
+    {
+        coordinator.SyncProtocolRecoveryState(device.recovery_gated(),
+                                              device.recovery_id());
+        const std::int64_t now_ns = NowNs();
+        if (decoder_policy.HasPendingKeyframeRequest(
+                now_ns, coordinator.throttle_anchor_ns())) {
+            const auto pending_source =
+                decoder_policy.PendingKeyframeRequestSource();
+            const auto acc = RequestLanIdrWithDiagnostics(now_ns, pending_source);
+            decoder_policy.CompleteKeyframeRequest(now_ns, acc.request.result,
+                                                   pending_source);
+            PumpBoth(2);
+            return acc.request.result;
+        }
+        return IdrRequestResult::Throttled;
     }
 
     void DeliverRecoveryKeyframe()
@@ -1765,6 +1794,14 @@ struct IntegratedLanDiagnosticsHarness : LanRecoveryHarness {
         PumpBoth(4);
         auto frames = device.take_video_frames();
         for (const auto &f : frames) {
+            const bool kf = (f.header.flags & kFlagKeyFrame) != 0;
+            const auto out = decoder_policy.OnPush(queued_frames, NowNs(), kf);
+            if (out.clear_stale_queue) {
+                queued_frames = 0;
+            }
+            if (out.decision == VideoPushDecision::Enqueue) {
+                ++queued_frames;
+            }
             if (f.recovery_id.has_value()) {
                 perf.ObserveRecoveryCompletion(
                     *f.recovery_id, static_cast<std::uint64_t>(NowNs()));
@@ -1785,8 +1822,9 @@ void TestIntegratedLanDiagnosticsSingleSendAndSources()
         h.NowNs(), deskmate::platform::RecoveryRequestSource::ForegroundResume);
     h.PumpBoth(2);
     const std::uint32_t id1 = h.device.recovery_id().value_or(0);
-    Check(out1.called_session && out1.result == IdrRequestResult::Accepted, name,
-          "surface_attach accepted via single session call");
+    Check(out1.request.called_session &&
+              out1.request.result == IdrRequestResult::Accepted,
+          name, "surface_attach accepted via single session call");
     Check(h.local_request_idr_calls == 1, name, "surface_attach calls == 1");
     Check(h.WireRequestIdrPackets() - wire_before_surface == 1, name,
           "surface_attach sends exactly 1 wire RequestIdr");
@@ -1828,8 +1866,9 @@ void TestIntegratedLanDiagnosticsSingleSendAndSources()
         h.NowNs(), deskmate::platform::RecoveryRequestSource::QueueOverflow);
     h.PumpBoth(2);
     const std::uint32_t id4 = h.device.recovery_id().value_or(0);
-    Check(out4.called_session && out4.result == IdrRequestResult::Accepted, name,
-          "queue_overflow accepted");
+    Check(out4.request.called_session &&
+              out4.request.result == IdrRequestResult::Accepted,
+          name, "queue_overflow accepted");
     Check(id4 != 0 && id4 != id3 && h.perf.recovery().requests == 4 &&
               h.perf.recovery().last_source == "queue_overflow",
           name, "queue_overflow observed as queue_overflow");
@@ -1849,15 +1888,16 @@ void TestIntegratedLanDiagnosticsSingleSendAndSources()
 
 void TestIntegratedNoInflationVsRealSessionReject()
 {
-    const char *name = "integrated_no_inflation_vs_real_reject";
+    const char *name = "integrated_no_inflation_vs_real_and_injected_reject";
     IntegratedLanDiagnosticsHarness h;
     h.AdvanceMs(2100);  // t = 3100ms
 
-    // Accepted IDR #1 -> gate active
+    // Accepted IDR #1 -> gate active on real DeviceSession
     const auto accepted = h.RequestLanIdrWithDiagnostics(
         h.NowNs(), deskmate::platform::RecoveryRequestSource::QueueOverflow);
     h.PumpBoth(2);
-    Check(accepted.called_session && accepted.result == IdrRequestResult::Accepted,
+    Check(accepted.request.called_session &&
+              accepted.request.result == IdrRequestResult::Accepted,
           name, "initial IDR accepted");
 
     // 50x2ms in-flight polls while recovery_gated == true -> SuppressedInFlight
@@ -1866,7 +1906,8 @@ void TestIntegratedNoInflationVsRealSessionReject()
         h.PumpBoth(1);
         const auto sup = h.RequestLanIdrWithDiagnostics(
             h.NowNs(), deskmate::platform::RecoveryRequestSource::QueueOverflow);
-        Check(!sup.called_session && sup.result == IdrRequestResult::SuppressedInFlight,
+        Check(!sup.request.called_session &&
+                  sup.request.result == IdrRequestResult::SuppressedInFlight,
               name, "in-flight poll suppressed without calling session");
     }
     Check(h.local_request_idr_calls == 1, name, "in-flight polls add 0 session calls");
@@ -1874,14 +1915,21 @@ void TestIntegratedNoInflationVsRealSessionReject()
     Check(h.session_idr_rejects == 0 && h.perf.idr_reject().cumulative == 0, name,
           "in-flight polls add 0 rejects");
 
+    // Independent real DeviceSession verification #1: direct request_idr()
+    // while recovery_gated == true returns real SessionCommandStatus::Duplicate.
+    const SessionCommandStatus real_dup_status = h.device.request_idr();
+    Check(real_dup_status == SessionCommandStatus::Duplicate, name,
+          "real DeviceSession::request_idr while gated returns Duplicate");
+
     // Clear gate with keyframe, then request inside 2s throttle -> Throttled
     h.DeliverRecoveryKeyframe();
     Check(!h.device.recovery_gated(), name, "gate cleared");
     h.AdvanceMs(200);
     const auto thr = h.RequestLanIdrWithDiagnostics(
         h.NowNs(), deskmate::platform::RecoveryRequestSource::ForegroundResume);
-    Check(!thr.called_session && thr.result == IdrRequestResult::Throttled, name,
-          "within 2s throttle returns Throttled without calling session");
+    Check(!thr.request.called_session &&
+              thr.request.result == IdrRequestResult::Throttled,
+          name, "within 2s throttle returns Throttled without calling session");
     Check(h.local_request_idr_calls == 1 && h.perf.recovery().requests == 1 &&
               h.session_idr_rejects == 0 && h.perf.idr_reject().cumulative == 0,
           name, "Throttled does not inflate calls, requests, or rejects");
@@ -1892,50 +1940,70 @@ void TestIntegratedNoInflationVsRealSessionReject()
     Check(h.device.state() == SessionState::Paused, name, "device paused");
     const auto precheck = h.RequestLanIdrWithDiagnostics(
         h.NowNs(), deskmate::platform::RecoveryRequestSource::QueueOverflow);
-    Check(!precheck.called_session && precheck.result == IdrRequestResult::InvalidState,
+    Check(!precheck.request.called_session &&
+              precheck.request.result == IdrRequestResult::InvalidState,
           name, "non-streaming precheck does not call session");
     Check(h.session_idr_rejects == 0 && h.perf.idr_reject().cumulative == 0, name,
           "non-streaming precheck does not inflate rejects");
 
-    // Contrast: real session returning Duplicate / InvalidState when called_session == true
-    LanVideoRecoveryCoordinator raw_coord;
-    const auto dup_out = ExecuteLanIdrRequest(
-        raw_coord, h.NowNs(), /*is_streaming=*/true, /*recovery_gated=*/false,
-        std::nullopt,
-        []() { return IdrRequestResult::Duplicate; },
-        []() -> std::optional<std::uint32_t> { return 99U; });
-    if (dup_out.called_session &&
-        (dup_out.result == IdrRequestResult::Duplicate ||
-         dup_out.result == IdrRequestResult::InvalidState)) {
-        ++h.session_idr_rejects;
-    }
-    const auto inv_out = ExecuteLanIdrRequest(
-        raw_coord, h.NowNs() + MsToNs(2500), /*is_streaming=*/true,
+    // Independent real DeviceSession verification #2: direct request_idr()
+    // while Paused returns real SessionCommandStatus::InvalidState.
+    const SessionCommandStatus real_paused_status = h.device.request_idr();
+    Check(real_paused_status == SessionCommandStatus::InvalidState, name,
+          "real DeviceSession::request_idr while Paused returns InvalidState");
+
+    // Explicitly labeled INJECTED-return accounting check through shared
+    // production helper ExecuteLanIdrRequestWithAccounting.
+    LanVideoRecoveryCoordinator injected_coord;
+    std::uint64_t injected_session_rejects = 0;
+    std::uint64_t injected_observed_requests = 0;
+    const auto injected_dup = ExecuteLanIdrRequestWithAccounting(
+        injected_coord, h.NowNs(), /*is_streaming=*/true,
         /*recovery_gated=*/false, std::nullopt,
+        deskmate::platform::RecoveryRequestSource::QueueOverflow,
+        []() { return IdrRequestResult::Duplicate; },
+        []() -> std::optional<std::uint32_t> { return 99U; },
+        [&](deskmate::platform::RecoveryRequestSource, std::uint32_t,
+            std::uint64_t) {
+            ++injected_observed_requests;
+            return true;
+        },
+        [&]() { ++injected_session_rejects; });
+    const auto injected_inv = ExecuteLanIdrRequestWithAccounting(
+        injected_coord, h.NowNs() + MsToNs(2500), /*is_streaming=*/true,
+        /*recovery_gated=*/false, std::nullopt,
+        deskmate::platform::RecoveryRequestSource::QueueOverflow,
         []() { return IdrRequestResult::InvalidState; },
-        []() -> std::optional<std::uint32_t> { return std::nullopt; });
-    if (inv_out.called_session &&
-        (inv_out.result == IdrRequestResult::Duplicate ||
-         inv_out.result == IdrRequestResult::InvalidState)) {
-        ++h.session_idr_rejects;
-    }
-    h.perf.ObserveIdrReject(h.session_idr_rejects,
+        []() -> std::optional<std::uint32_t> { return std::nullopt; },
+        [&](deskmate::platform::RecoveryRequestSource, std::uint32_t,
+            std::uint64_t) {
+            ++injected_observed_requests;
+            return true;
+        },
+        [&]() { ++injected_session_rejects; });
+    h.perf.ObserveIdrReject(injected_session_rejects,
                             static_cast<std::uint64_t>(h.NowNs() + MsToNs(2500)));
-    Check(dup_out.called_session && inv_out.called_session, name,
-          "real session rejects set called_session=true");
-    Check(h.session_idr_rejects == 2 && h.perf.idr_reject().cumulative == 2, name,
-          "only real session Duplicate/InvalidState increment session_idr_rejects");
+    Check(injected_dup.request.called_session && injected_dup.counted_session_reject &&
+              injected_inv.request.called_session && injected_inv.counted_session_reject,
+          name, "injected Duplicate/InvalidState counted via shared helper");
+    Check(injected_session_rejects == 2 && injected_observed_requests == 0 &&
+              h.perf.idr_reject().cumulative == 2,
+          name, "injected rejects increment reject count without inflating requests");
     Check(h.perf.recovery().requests == 1, name,
-          "real session rejects do not inflate recovery requests");
+          "rejects do not inflate recovery requests");
 
     std::printf(
         "METRIC [integrated_no_inflation] calls=%llu requests=%llu "
-        "suppressed_checks=%llu throttled=%llu real_session_rejects=%llu\n",
+        "suppressed_checks=%llu throttled=%llu "
+        "injected_session_rejects=%llu "
+        "real_device_session_duplicate=%d real_device_session_invalid_state=%d\n",
         static_cast<unsigned long long>(h.local_request_idr_calls),
         static_cast<unsigned long long>(h.perf.recovery().requests),
         static_cast<unsigned long long>(h.coordinator.stats().suppressed_in_flight_checks),
         static_cast<unsigned long long>(h.coordinator.stats().throttled_idr_requests),
-        static_cast<unsigned long long>(h.session_idr_rejects));
+        static_cast<unsigned long long>(injected_session_rejects),
+        real_dup_status == SessionCommandStatus::Duplicate ? 1 : 0,
+        real_paused_status == SessionCommandStatus::InvalidState ? 1 : 0);
 }
 
 void TestIntegratedProtocolAutoRecoveryDedup()
@@ -2022,44 +2090,23 @@ void TestIntegratedSameStreamRebuildVsCrossStreamAndGenerationReset()
 void TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation()
 {
     const char *name = "integrated_queue_overflow_and_usb_isolation";
-
-    // Helper mirroring VideoDecoder::Push accounting on top of VideoQueueRecoveryPolicy
-    struct QueueCounters {
-        std::uint64_t frames_dropped = 0;
-        std::uint64_t idr_wait_rejects = 0;
-        std::uint64_t idr_cooldown_rejects = 0;
-        std::uint64_t queue_overflow_drops = 0;
-        std::uint64_t keyframe_superseded_drops = 0;
-    };
     auto push_frame = [](VideoQueueRecoveryPolicy &policy, bool lan_mode,
                          std::size_t &queued, std::int64_t now_ns,
-                         bool keyframe, QueueCounters &c) {
-        const VideoPushOutcome out = policy.OnPush(queued, now_ns, keyframe);
+                         bool keyframe, VideoDecoderPushCounters &c) {
+        const VideoPushOutcome out = ApplyVideoDecoderPush(
+            policy, c, queued, now_ns, keyframe, lan_mode);
         if (out.clear_stale_queue && queued > 0) {
-            c.frames_dropped += queued;
-            c.keyframe_superseded_drops += queued;
             queued = 0;
         }
-        if (out.decision == VideoPushDecision::DropWaitingKeyframe) {
-            ++c.frames_dropped;
-            ++c.idr_wait_rejects;
-            return;
+        if (out.decision == VideoPushDecision::Enqueue) {
+            ++queued;
         }
-        if (out.decision == VideoPushDecision::DropOverflow) {
-            ++c.frames_dropped;
-            ++c.queue_overflow_drops;
-            if (!lan_mode && !policy.HasPendingKeyframeRequest(now_ns)) {
-                ++c.idr_cooldown_rejects;
-            }
-            return;
-        }
-        ++queued;
     };
 
     // LAN: overflow #1 + 3 waiting drops + keyframe supersedes 48 + overflow #2 inside 2s cooldown
     VideoQueueRecoveryPolicy lan;
     lan.Reset(true, 0, /*lan_mode=*/true);
-    QueueCounters lan_c{};
+    VideoDecoderPushCounters lan_c{};
     std::size_t lan_q = 0;
     push_frame(lan, true, lan_q, MsToNs(1000), true, lan_c);
     for (int i = 0; i < 47; ++i) {
@@ -2067,7 +2114,8 @@ void TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation()
     }
     push_frame(lan, true, lan_q, MsToNs(1500), false, lan_c);  // overflow #1
     Check(lan.HasPendingKeyframeRequest(MsToNs(1500)), name, "LAN overflow #1 pending");
-    lan.CompleteKeyframeRequest(MsToNs(1500), IdrRequestResult::Accepted);
+    lan.CompleteKeyframeRequest(MsToNs(1500), IdrRequestResult::Accepted,
+                                deskmate::platform::RecoveryRequestSource::QueueOverflow);
     for (int i = 0; i < 3; ++i) {
         push_frame(lan, true, lan_q, MsToNs(1510 + i), false, lan_c);
     }
@@ -2078,16 +2126,17 @@ void TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation()
     push_frame(lan, true, lan_q, MsToNs(2000), false, lan_c);  // overflow #2 inside 2s
     Check(lan_c.queue_overflow_drops == 2 && lan_c.idr_wait_rejects == 3 &&
               lan_c.keyframe_superseded_drops == 48 &&
-              lan.stats().frames_dropped_waiting_keyframe == 5 &&
-              lan.stats().deferred_idr_pending,
-          name, "LAN queue overflow counters accurate");
+              lan_c.frames_dropped_waiting_keyframe == 5 &&
+              lan_c.frames_submitted == 96 &&
+              lan_c.deferred_idr_pending,
+          name, "LAN queue overflow counters accurate via shared helper");
     Check(lan_c.idr_cooldown_rejects == 0, name,
           "LAN throttling does NOT increment idr_cooldown_rejects");
 
     // USB: overflow #1 consumed, overflow #2 inside 2s increments idr_cooldown_rejects, no deferred IDR
     VideoQueueRecoveryPolicy usb;
     usb.Reset(true, 0, /*lan_mode=*/false);
-    QueueCounters usb_c{};
+    VideoDecoderPushCounters usb_c{};
     std::size_t usb_q = 0;
     push_frame(usb, false, usb_q, MsToNs(1000), true, usb_c);
     for (int i = 0; i < 47; ++i) {
@@ -2102,21 +2151,342 @@ void TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation()
     push_frame(usb, false, usb_q, MsToNs(2000), false, usb_c);  // overflow #2 inside 2s
     Check(usb_c.queue_overflow_drops == 2 && usb_c.idr_cooldown_rejects == 1 &&
               usb_c.keyframe_superseded_drops == 48 &&
-              !usb.stats().deferred_idr_pending &&
+              usb_c.frames_submitted == 96 &&
+              !usb_c.deferred_idr_pending &&
               !usb.HasPendingKeyframeRequest(MsToNs(4500)),
           name, "USB counts idr_cooldown_rejects and disables LAN deferred IDR");
 
     std::printf(
-        "METRIC [integrated_queue_usb] lan(ov=%llu,wait=%llu,sup=%llu,cd_rej=%llu) "
-        "usb(ov=%llu,sup=%llu,cd_rej=%llu,deferred=%d)\n",
+        "METRIC [integrated_queue_usb] lan(ov=%llu,wait=%llu,sup=%llu,sub=%llu,cd_rej=%llu) "
+        "usb(ov=%llu,sup=%llu,sub=%llu,cd_rej=%llu,deferred=%d)\n",
         static_cast<unsigned long long>(lan_c.queue_overflow_drops),
         static_cast<unsigned long long>(lan_c.idr_wait_rejects),
         static_cast<unsigned long long>(lan_c.keyframe_superseded_drops),
+        static_cast<unsigned long long>(lan_c.frames_submitted),
         static_cast<unsigned long long>(lan_c.idr_cooldown_rejects),
         static_cast<unsigned long long>(usb_c.queue_overflow_drops),
         static_cast<unsigned long long>(usb_c.keyframe_superseded_drops),
+        static_cast<unsigned long long>(usb_c.frames_submitted),
         static_cast<unsigned long long>(usb_c.idr_cooldown_rejects),
-        usb.stats().deferred_idr_pending ? 1 : 0);
+        usb_c.deferred_idr_pending ? 1 : 0);
+}
+
+void TestSameInstanceReopenCumulativeCountersAndRebuildRollback()
+{
+    const char *name = "same_instance_reopen_cumulative_and_rebuild_rollback";
+
+    auto run_reopen_case = [&](bool lan_mode, const char *mode_label) {
+        VideoQueueRecoveryPolicy policy;
+        VideoDecoderPushCounters counters{};
+        HarmonyPerformanceDiagnostics perf(1'000'000'000ULL);
+        perf.ObserveGeneration(1, 1'000'000'000ULL);
+        perf.ObserveStream(1, 1'000'000'000ULL);
+
+        // Initial open on stream 1
+        policy.Reset(true, MsToNs(1000), lan_mode,
+                     deskmate::platform::RecoveryRequestSource::FirstFrame);
+        counters.waiting_for_keyframe = true;
+        counters.deferred_idr_pending = false;
+        std::size_t queued = 0;
+        std::uint64_t rendered = 0;
+
+        // Submit 300 frames, render 298
+        for (int i = 0; i < 300; ++i) {
+            const auto out = ApplyVideoDecoderPush(
+                policy, counters, queued, MsToNs(1010 + i * 2), i == 0,
+                lan_mode);
+            Check(out.decision == VideoPushDecision::Enqueue, name,
+                  "initial 300 frames enqueued");
+            ++queued;
+            if (rendered < 298) {
+                --queued;
+                ++rendered;
+                policy.OnFrameRendered();
+            }
+        }
+        perf.ObserveSubmit(counters.frames_submitted, 2'000'000'000ULL);
+        perf.ObserveRender(rendered, 2'000'000'000ULL);
+        Check(counters.frames_submitted == 300 && rendered == 298, name,
+              "pre-reopen submitted=300 rendered=298");
+
+        // Stream switch reusing the SAME VideoDecoder instance: VideoDecoder::Open
+        // resets policy and per-open state while preserving cumulative counters.
+        perf.ObserveStream(2, 2'500'000'000ULL);
+        queued = 0;
+        policy.Reset(true, MsToNs(2500), lan_mode,
+                     deskmate::platform::RecoveryRequestSource::FirstFrame);
+        counters.waiting_for_keyframe = true;
+        counters.deferred_idr_pending = false;
+
+        // Drop a waiting P-frame first: must NOT increment frames_submitted.
+        const auto drop_wait = ApplyVideoDecoderPush(
+            policy, counters, queued, MsToNs(2510), /*keyframe=*/false,
+            lan_mode);
+        Check(drop_wait.decision == VideoPushDecision::DropWaitingKeyframe,
+              name, "waiting P-frame dropped after reopen");
+        Check(counters.frames_submitted == 300 &&
+                  counters.frames_dropped_waiting_keyframe == 1 &&
+                  counters.idr_wait_rejects == 1,
+              name, "waiting drop does not increment frames_submitted");
+
+        // Enqueue 1 keyframe on stream 2 -> cumulative submitted=301, window_delta=1, rollback=0.
+        const auto enq = ApplyVideoDecoderPush(
+            policy, counters, queued, MsToNs(2520), /*keyframe=*/true,
+            lan_mode);
+        Check(enq.decision == VideoPushDecision::Enqueue, name,
+              "post-reopen keyframe enqueued");
+        ++queued;
+        perf.ObserveSubmit(counters.frames_submitted, 2'520'000'000ULL);
+        perf.ObserveRender(rendered, 2'520'000'000ULL);
+
+        Check(counters.frames_submitted == 301, name,
+              "same-instance reopen cumulative submitted == 301");
+        Check(counters.frames_received == 302, name,
+              "same-instance reopen cumulative received == 302");
+        Check(perf.submit().window_delta == 1, name,
+              "same-instance reopen submit window_delta == 1");
+        Check(!perf.submit().rollback_detected && perf.submit().rollback_count == 0,
+              name, "same-instance reopen rollback_count == 0");
+        Check(!perf.render().rollback_detected && perf.render().rollback_count == 0,
+              name, "same-instance reopen render rollback_count == 0");
+
+        std::printf(
+            "METRIC [same_instance_reopen_%s] pre_submitted=300 pre_rendered=298 "
+            "after_reopen_push1_submitted=%llu received=%llu wait_drops=%llu "
+            "submit_window_delta=%llu rollback_count=%llu\n",
+            mode_label,
+            static_cast<unsigned long long>(counters.frames_submitted),
+            static_cast<unsigned long long>(counters.frames_received),
+            static_cast<unsigned long long>(counters.frames_dropped_waiting_keyframe),
+            static_cast<unsigned long long>(perf.submit().window_delta),
+            static_cast<unsigned long long>(perf.submit().rollback_count));
+    };
+
+    run_reopen_case(/*lan_mode=*/true, "lan");
+    run_reopen_case(/*lan_mode=*/false, "usb");
+
+    // Known new-instance rebuild vs genuine rollback
+    HarmonyPerformanceDiagnostics perf(1'000'000'000ULL);
+    perf.ObserveGeneration(1, 1'000'000'000ULL);
+    perf.ObserveStream(1, 1'000'000'000ULL);
+    perf.ObserveSubmit(300, 1'500'000'000ULL);
+    perf.ObserveRender(298, 1'500'000'000ULL);
+    perf.ObserveIdrReject(1, 1'500'000'000ULL);
+
+    // Known rebuild rebases decoder counters to 0 -> 0 false rollbacks
+    perf.ObserveDecoderRebuild(1, 1'600'000'000ULL);
+    perf.ObserveSubmit(0, 1'600'000'000ULL);
+    perf.ObserveRender(0, 1'600'000'000ULL);
+    perf.ObserveIdrReject(1, 1'600'000'000ULL);
+    perf.ObserveSubmit(1, 1'620'000'000ULL);
+    perf.ObserveRender(1, 1'620'000'000ULL);
+    const std::uint64_t rebuild_rollbacks = perf.submit().rollback_count;
+    const std::uint64_t rebuild_submit_delta = perf.submit().window_delta;
+    Check(rebuild_rollbacks == 0 && !perf.submit().rollback_detected &&
+              rebuild_submit_delta == 1,
+          name, "known new-instance rebuild produces 0 false rollbacks");
+
+    // Genuine unexpected counter drop without rebuild -> rollback_count == 1
+    perf.ObserveSubmit(10, 1'700'000'000ULL);
+    perf.ObserveSubmit(3, 1'750'000'000ULL);
+    const std::uint64_t genuine_rollbacks = perf.submit().rollback_count;
+    Check(perf.submit().rollback_detected && genuine_rollbacks == 1, name,
+          "genuine rollback still detected");
+
+    std::printf(
+        "METRIC [new_instance_rebuild_and_genuine_rollback] "
+        "rebuild_submit_delta=%llu rebuild_rollbacks=%llu genuine_rollbacks=%llu\n",
+        static_cast<unsigned long long>(rebuild_submit_delta),
+        static_cast<unsigned long long>(rebuild_rollbacks),
+        static_cast<unsigned long long>(genuine_rollbacks));
+}
+
+void TestDeferredIdrSourceAttributionAndLifecycle()
+{
+    const char *name = "deferred_idr_source_attribution_and_lifecycle";
+    IntegratedLanDiagnosticsHarness h;
+
+    // 1) Initial open waiting 2s with no overflow (waiting P-frames must NOT
+    //    overwrite pending source) -> FirstFrame.
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::FirstFrame,
+          name, "initial open pending source is FirstFrame");
+    for (int i = 0; i < 5; ++i) {
+        h.AdvanceMs(200);
+        h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+    }
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::FirstFrame,
+          name, "waiting P-frames do not overwrite FirstFrame source");
+    h.AdvanceMs(1000);  // t = 3000ms (2000ms since open at 1000ms)
+    Check(h.DrainKeyframeRequestWithDiagnostics() == IdrRequestResult::Accepted,
+          name, "initial open 2s due request accepted");
+    const std::uint32_t id_first = h.device.recovery_id().value_or(0);
+    const std::string src_first = h.perf.recovery().last_source;
+    Check(h.local_request_idr_calls == 1 && id_first != 0 &&
+              src_first == "first_frame",
+          name, "initial open 2s deferred IDR attributed to first_frame");
+    h.AdvanceMs(40);
+    h.DeliverRecoveryKeyframe();
+
+    // 2) Same-stream foreground/surface attach suppressed inside 2s cooldown,
+    //    waiting P-frames arrive, then fires when due -> ForegroundResume.
+    h.AdvanceMs(500);  // inside 2s cooldown from 3000ms
+    h.ReattachSurfaceWithDiagnostics();
+    Check(h.local_request_idr_calls == 1 && h.decoder_policy.stats().deferred_idr_pending,
+          name, "surface attach inside cooldown is throttled & deferred");
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::ForegroundResume,
+          name, "throttled surface attach preserves ForegroundResume source");
+    for (int i = 0; i < 4; ++i) {
+        h.AdvanceMs(100);
+        h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+    }
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::ForegroundResume,
+          name, "waiting P-frames do not overwrite ForegroundResume source");
+    h.AdvanceMs(1100);  // past 3000 + 2000 = 5000ms
+    Check(h.DrainKeyframeRequestWithDiagnostics() == IdrRequestResult::Accepted,
+          name, "deferred surface attach fires when cooldown expires");
+    const std::uint32_t id_fg = h.device.recovery_id().value_or(0);
+    const std::string src_fg = h.perf.recovery().last_source;
+    Check(h.local_request_idr_calls == 2 && id_fg != 0 && id_fg != id_first &&
+              src_fg == "foreground_resume",
+          name, "deferred surface attach attributed to foreground_resume");
+    h.AdvanceMs(40);
+    h.DeliverRecoveryKeyframe();
+
+    // 3) Same-stream rebuild (lan_render_stall) suppressed in cooldown -> RenderStall.
+    h.AdvanceMs(500);
+    Check(h.RecoverDecoderWithDiagnostics("lan_render_stall", 0), name,
+          "lan_render_stall rebuild in cooldown succeeded");
+    Check(h.local_request_idr_calls == 2 && h.decoder_policy.stats().deferred_idr_pending,
+          name, "lan_render_stall inside cooldown deferred");
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::RenderStall,
+          name, "deferred lan_render_stall preserves RenderStall source");
+    h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+    h.AdvanceMs(1500);
+    Check(h.DrainKeyframeRequestWithDiagnostics() == IdrRequestResult::Accepted,
+          name, "deferred lan_render_stall fires when due");
+    const std::uint32_t id_stall = h.device.recovery_id().value_or(0);
+    const std::string src_stall = h.perf.recovery().last_source;
+    Check(h.local_request_idr_calls == 3 && id_stall != 0 && id_stall != id_fg &&
+              src_stall == "render_stall",
+          name, "deferred lan_render_stall attributed to render_stall");
+    h.AdvanceMs(40);
+    h.DeliverRecoveryKeyframe();
+
+    // 4) Same-stream decoder_error suppressed in cooldown -> DecoderError.
+    h.AdvanceMs(1600);  // >1500ms decoder recovery cooldown, <2000ms IDR cooldown
+    Check(h.RecoverDecoderWithDiagnostics("decoder_error", 0), name,
+          "decoder_error rebuild in IDR cooldown succeeded");
+    Check(h.local_request_idr_calls == 3 && h.decoder_policy.stats().deferred_idr_pending,
+          name, "decoder_error inside IDR cooldown deferred");
+    h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);
+    h.AdvanceMs(450);
+    Check(h.DrainKeyframeRequestWithDiagnostics() == IdrRequestResult::Accepted,
+          name, "deferred decoder_error fires when due");
+    const std::uint32_t id_dec = h.device.recovery_id().value_or(0);
+    const std::string src_dec = h.perf.recovery().last_source;
+    Check(h.local_request_idr_calls == 4 && id_dec != 0 && id_dec != id_stall &&
+              src_dec == "decoder_error",
+          name, "deferred decoder_error attributed to decoder_error");
+    h.AdvanceMs(40);
+    h.DeliverRecoveryKeyframe();
+
+    // 5) Real 48-frame queue overflow inside cooldown -> QueueOverflow.
+    h.AdvanceMs(200);
+    h.queued_frames = 0;
+    for (int i = 0; i < 48; ++i) {
+        h.PushUdpFrame(i == 0, /*render_it=*/false);
+    }
+    h.PushUdpFrame(/*keyframe=*/false, /*render_it=*/false);  // 49th -> real overflow
+    Check(h.decoder_policy.PendingKeyframeRequestSource() ==
+              deskmate::platform::RecoveryRequestSource::QueueOverflow,
+          name, "real 48-frame overflow sets QueueOverflow source");
+    h.AdvanceMs(1800);
+    Check(h.DrainKeyframeRequestWithDiagnostics() == IdrRequestResult::Accepted,
+          name, "deferred 48-frame overflow fires when due");
+    const std::uint32_t id_ov = h.device.recovery_id().value_or(0);
+    const std::string src_ov = h.perf.recovery().last_source;
+    Check(h.local_request_idr_calls == 5 && id_ov != 0 && id_ov != id_dec &&
+              src_ov == "queue_overflow",
+          name, "real 48-frame overflow attributed to queue_overflow");
+
+    // 6) 50 in-flight polls while recovery_gated == true: 0 extra sends, 0 rejects.
+    const std::uint64_t calls_before_poll50 = h.local_request_idr_calls;
+    const std::uint64_t reqs_before_poll50 = h.perf.recovery().requests;
+    const std::uint64_t rejects_before_poll50 = h.session_idr_rejects;
+    for (int i = 0; i < 50; ++i) {
+        h.AdvanceMs(2);
+        h.PumpBoth(1);
+        const auto res = h.RequestLanIdrWithDiagnostics(
+            h.NowNs(), h.decoder_policy.PendingKeyframeRequestSource());
+        Check(!res.request.called_session &&
+                  res.request.result == IdrRequestResult::SuppressedInFlight,
+              name, "in-flight poll50 suppressed");
+    }
+    const std::uint64_t poll50_extra_calls =
+        h.local_request_idr_calls - calls_before_poll50;
+    const std::uint64_t poll50_extra_reqs =
+        h.perf.recovery().requests - reqs_before_poll50;
+    const std::uint64_t poll50_extra_rejects =
+        h.session_idr_rejects - rejects_before_poll50;
+    Check(poll50_extra_calls == 0 && poll50_extra_reqs == 0 &&
+              poll50_extra_rejects == 0,
+          name, "50 in-flight polls produce 0 sends and 0 rejects");
+    h.DeliverRecoveryKeyframe();
+
+    // 7) Early keyframe arrival cancels pending deferred IDR and clears source.
+    h.AdvanceMs(300);
+    h.ReattachSurfaceWithDiagnostics();
+    Check(h.decoder_policy.stats().deferred_idr_pending &&
+              h.decoder_policy.pending_idr_source() ==
+                  deskmate::platform::RecoveryRequestSource::ForegroundResume,
+          name, "deferred ForegroundResume armed before early keyframe");
+    h.AdvanceMs(200);
+    h.PushUdpFrame(/*keyframe=*/true, /*render_it=*/true);
+    const bool cancelled_by_kf =
+        !h.decoder_policy.stats().waiting_for_keyframe &&
+        !h.decoder_policy.stats().deferred_idr_pending &&
+        !h.decoder_policy.pending_idr_source().has_value();
+    Check(cancelled_by_kf, name, "early keyframe cancels deferred IDR & clears source");
+    h.AdvanceMs(2000);
+    const std::uint64_t calls_before_after_cancel = h.local_request_idr_calls;
+    (void)h.DrainKeyframeRequestWithDiagnostics();
+    Check(h.local_request_idr_calls == calls_before_after_cancel, name,
+          "no IDR emitted after early keyframe cancellation");
+
+    // 8) Stream switch clears old source and isolates diagnostics & throttle.
+    h.ReattachSurfaceWithDiagnostics();
+    h.AdvanceMs(100);
+    h.OpenDecoder(2);
+    h.perf.ObserveStream(2, static_cast<std::uint64_t>(h.NowNs()));
+    h.observed_recovery_id = 0;
+    const bool stream_switched_clean =
+        h.decoder_policy.PendingKeyframeRequestSource() ==
+            deskmate::platform::RecoveryRequestSource::FirstFrame &&
+        h.perf.video_stream_id() == 2 && h.perf.recovery().requests == 0;
+    Check(stream_switched_clean, name,
+          "stream switch resets pending source to FirstFrame and isolates stats");
+
+    std::printf(
+        "METRIC [deferred_idr_sources] calls=%llu "
+        "first=(id=%u,src=%s) fg=(id=%u,src=%s) stall=(id=%u,src=%s) "
+        "dec=(id=%u,src=%s) overflow=(id=%u,src=%s)\n",
+        static_cast<unsigned long long>(h.local_request_idr_calls),
+        id_first, src_first.c_str(), id_fg, src_fg.c_str(),
+        id_stall, src_stall.c_str(), id_dec, src_dec.c_str(),
+        id_ov, src_ov.c_str());
+    std::printf(
+        "METRIC [deferred_idr_cancel_switch_poll50] "
+        "early_kf_cancelled=%d stream_switch_isolated=%d "
+        "poll50_extra_calls=%llu poll50_extra_reqs=%llu poll50_extra_rejects=%llu\n",
+        cancelled_by_kf ? 1 : 0, stream_switched_clean ? 1 : 0,
+        static_cast<unsigned long long>(poll50_extra_calls),
+        static_cast<unsigned long long>(poll50_extra_reqs),
+        static_cast<unsigned long long>(poll50_extra_rejects));
 }
 
 }  // namespace
@@ -2141,6 +2511,8 @@ int main()
     TestIntegratedProtocolAutoRecoveryDedup();
     TestIntegratedSameStreamRebuildVsCrossStreamAndGenerationReset();
     TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation();
+    TestSameInstanceReopenCumulativeCountersAndRebuildRollback();
+    TestDeferredIdrSourceAttributionAndLifecycle();
 
     if (g_failures > 0) {
         std::printf("FAILED: %d assertion(s) failed\n", g_failures);
