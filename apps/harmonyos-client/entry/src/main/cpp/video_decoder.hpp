@@ -14,6 +14,8 @@
 #include <multimedia/player_framework/native_avcodec_base.h>
 #include <multimedia/player_framework/native_avcodec_videodecoder.h>
 
+#include "video_recovery_policy.hpp"
+
 namespace deskmate::device {
 
 struct DecoderConfig {
@@ -46,7 +48,7 @@ public:
 
     static const HardwareCapabilities &ProbeHardwareCapabilities();
 
-    bool Open(const DecoderConfig &config, void *native_window);
+    bool Open(const DecoderConfig &config, void *native_window, bool lan_mode = false);
     bool Reconfigure(const DecoderConfig &config);
     void Close();
 
@@ -62,6 +64,7 @@ public:
     void ProcessEvents();
 
     struct Stats {
+        std::uint64_t frames_received = 0;
         std::uint64_t frames_submitted = 0;
         std::uint64_t frames_rendered = 0;
         std::uint64_t keyframes_rendered = 0;
@@ -70,6 +73,9 @@ public:
         std::uint64_t idr_cooldown_rejects = 0;
         std::uint64_t queue_overflow_drops = 0;
         std::uint64_t keyframe_superseded_drops = 0;
+        std::uint64_t frames_dropped_waiting_keyframe = 0;
+        bool waiting_for_keyframe = false;
+        bool deferred_idr_pending = false;
         std::uint64_t input_callbacks = 0;
         std::uint64_t output_callbacks = 0;
         std::uint64_t input_buffers = 0;
@@ -98,10 +104,11 @@ public:
     {
         return attached_window_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] bool consume_keyframe_request()
-    {
-        return needs_keyframe_request_.exchange(false, std::memory_order_acq_rel);
-    }
+    [[nodiscard]] bool consume_keyframe_request();
+    void sync_idr_throttle_anchor(std::int64_t anchor_ns);
+    [[nodiscard]] bool has_pending_keyframe_request(
+        std::int64_t now_ns, std::int64_t external_last_idr_ns = 0) const;
+    void complete_keyframe_request(std::int64_t now_ns, IdrRequestResult result);
     [[nodiscard]] bool consume_recovery_request()
     {
         return needs_recovery_.exchange(false, std::memory_order_acq_rel);
@@ -152,7 +159,6 @@ private:
     int wake_fd_ = -1;
     OH_AVCodec *codec_ = nullptr;
     std::atomic<bool> open_{false};
-    std::atomic<bool> needs_keyframe_request_{false};
     std::atomic<bool> needs_recovery_{false};
     std::atomic<void *> attached_window_{nullptr};
     std::atomic<int> color_mode_{0};
@@ -164,7 +170,6 @@ private:
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
     std::int64_t last_render_target_ns_ = 0;
-    std::int64_t last_idr_request_ns_ = 0;
     std::int64_t last_push_ns_ = 0;
     std::int64_t last_out_ns_ = 0;
     std::int64_t win_start_ns_ = 0;
@@ -179,7 +184,8 @@ private:
     bool stop_control_ = false;
     std::thread control_thread_;
     std::deque<PendingFrame> queued_;
-    bool waiting_for_keyframe_ = false;
+    bool lan_mode_ = false;
+    VideoQueueRecoveryPolicy recovery_policy_{};
     // Input buffers the codec handed us but we had no frame for yet. Dropping
     // one would permanently shrink the codec's buffer pool and eventually
     // stop all input callbacks, so they are held until a frame is available.

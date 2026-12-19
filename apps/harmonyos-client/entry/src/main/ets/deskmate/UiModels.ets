@@ -110,6 +110,9 @@ export interface EngineSnapshot {
   decoderKeyframesRendered?: number;
   decoderSubmitted: number;
   decoderDropped: number;
+  decoderWaitingKeyframeDrops?: number;
+  decoderWaitingForKeyframe?: boolean;
+  decoderDeferredIdrPending?: boolean;
   decoderErrors?: number;
   decoderPushMaxGapMs?: number;
   decoderOutMinGapMs?: number;
@@ -119,6 +122,7 @@ export interface EngineSnapshot {
   decodeAvgMs?: number;
   linkRttMs?: number;
   decoderOpens: number;
+  decoderRecoveries?: number;
   inputSent: number;
   inputRejected: number;
   workMode?: number;

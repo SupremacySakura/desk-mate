@@ -58,8 +58,7 @@ const char *ErrorName(OH_AVErrCode code)
     }
 }
 
-constexpr std::size_t kMaxQueuedFrames = 48;
-constexpr std::int64_t kMinIdrRequestIntervalNs = 2'000'000'000LL;
+
 constexpr std::uint32_t kMaxConsecutiveErrors = 3;
 
 std::int64_t NowNs()
@@ -326,7 +325,6 @@ bool VideoDecoder::DestroyCodec()
     const OH_AVErrCode result = OH_VideoDecoder_Destroy(codec_);
     NoteResult("OH_VideoDecoder_Destroy", result);
     codec_ = nullptr;
-    needs_keyframe_request_.store(false, std::memory_order_release);
     needs_recovery_.store(false, std::memory_order_release);
     attached_window_.store(nullptr, std::memory_order_release);
     consecutive_errors_ = 0;
@@ -336,7 +334,9 @@ bool VideoDecoder::DestroyCodec()
     {
         std::lock_guard lock(mutex_);
         queued_.clear();
-        waiting_for_keyframe_ = false;
+        recovery_policy_.Reset(false, 0, lan_mode_);
+        stats_.waiting_for_keyframe = false;
+        stats_.deferred_idr_pending = false;
         input_ready_.clear();
         events_.clear();
         inflight_pts_ns_.clear();
@@ -347,7 +347,7 @@ bool VideoDecoder::DestroyCodec()
     return result == AV_ERR_OK;
 }
 
-bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
+bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool lan_mode)
 {
     Close();
     const int norm_dr = (config.dynamic_range_mode == 1 || config.dynamic_range_mode == 2)
@@ -375,16 +375,21 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
         return false;
     }
     {
+        const std::int64_t open_now_ns = NowNs();
         std::lock_guard lock(mutex_);
         stats_.width = config.width;
         stats_.height = config.height;
         last_error_.clear();
         stop_control_ = false;
-        waiting_for_keyframe_ = true;
+        lan_mode_ = lan_mode;
+        recovery_policy_.Reset(/*initial_waiting_for_keyframe=*/true,
+                               /*initial_idr_request_ns=*/lan_mode ? open_now_ns : 0,
+                               /*lan_mode=*/lan_mode);
+        stats_.waiting_for_keyframe = true;
+        stats_.deferred_idr_pending = false;
         consecutive_errors_ = 0;
         needs_recovery_.store(false, std::memory_order_release);
         last_render_target_ns_ = 0;
-        last_idr_request_ns_ = 0;
         last_push_ns_ = 0;
         last_out_ns_ = 0;
         win_start_ns_ = 0;
@@ -406,8 +411,9 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window)
 bool VideoDecoder::Reconfigure(const DecoderConfig &config)
 {
     const void *window = native_window_;
+    const bool lan_mode = lan_mode_;
     Close();
-    return Open(config, const_cast<void *>(window));
+    return Open(config, const_cast<void *>(window), lan_mode);
 }
 
 void VideoDecoder::Close()
@@ -550,45 +556,81 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
             }
         }
         last_push_ns_ = push_now_ns;
-        if (keyframe) {
-            waiting_for_keyframe_ = false;
-            if (!queued_.empty()) {
-                // A fresh keyframe supersedes stale queued frames without
-                // breaking GOP reference order.
-                const std::uint64_t superseded =
-                    static_cast<std::uint64_t>(queued_.size());
-                stats_.frames_dropped += superseded;
-                stats_.keyframe_superseded_drops += superseded;
-                queued_.clear();
-            }
-        } else if (waiting_for_keyframe_) {
+        const VideoPushOutcome outcome =
+            recovery_policy_.OnPush(queued_.size(), push_now_ns, keyframe);
+        const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+        stats_.frames_received = policy_stats.frames_received;
+        stats_.frames_dropped_waiting_keyframe =
+            policy_stats.frames_dropped_waiting_keyframe;
+        stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+        stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+        if (outcome.clear_stale_queue && !queued_.empty()) {
+            // A fresh keyframe supersedes stale queued frames without
+            // breaking GOP reference order.
+            const std::uint64_t superseded =
+                static_cast<std::uint64_t>(queued_.size());
+            stats_.frames_dropped += superseded;
+            stats_.keyframe_superseded_drops += superseded;
+            queued_.clear();
+        }
+        if (outcome.decision == VideoPushDecision::DropWaitingKeyframe) {
             ++stats_.frames_dropped;
             ++stats_.idr_wait_rejects;
             return true;
-        } else if (queued_.size() >= kMaxQueuedFrames) {
-            // Never pop from the front of an active GOP: dropping a reference
-            // frame breaks all subsequent P-frames. Drop incoming P-frames and
-            // request a recovery IDR with a cooldown so long-GOP streams
-            // recover quickly without triggering an IDR storm.
-            waiting_for_keyframe_ = true;
-            if (last_idr_request_ns_ == 0 ||
-                push_now_ns - last_idr_request_ns_ >= kMinIdrRequestIntervalNs) {
-                last_idr_request_ns_ = push_now_ns;
-                needs_keyframe_request_.store(true, std::memory_order_release);
-            } else {
-                ++stats_.idr_cooldown_rejects;
-            }
+        }
+        if (outcome.decision == VideoPushDecision::DropOverflow) {
             ++stats_.frames_dropped;
             ++stats_.queue_overflow_drops;
+            if (!lan_mode_ &&
+                !recovery_policy_.HasPendingKeyframeRequest(push_now_ns)) {
+                ++stats_.idr_cooldown_rejects;
+            }
             return true;
         }
         queued_.push_back(PendingFrame{std::move(access_unit), pts_us, keyframe});
-        ++stats_.frames_submitted;
+        stats_.frames_submitted = policy_stats.frames_submitted;
     }
     // Wake the dedicated decoder control thread immediately without blocking
     // the USB I/O thread on OH_VideoDecoder or SurfaceFlinger calls.
     control_cv_.notify_one();
     return true;
+}
+
+bool VideoDecoder::consume_keyframe_request()
+{
+    std::lock_guard lock(mutex_);
+    const bool requested = recovery_policy_.ConsumeKeyframeRequest(NowNs());
+    const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+    return requested;
+}
+
+void VideoDecoder::sync_idr_throttle_anchor(std::int64_t anchor_ns)
+{
+    std::lock_guard lock(mutex_);
+    recovery_policy_.SyncThrottleAnchor(anchor_ns);
+    const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+}
+
+bool VideoDecoder::has_pending_keyframe_request(
+    std::int64_t now_ns, std::int64_t external_last_idr_ns) const
+{
+    std::lock_guard lock(mutex_);
+    return recovery_policy_.HasPendingKeyframeRequest(now_ns,
+                                                      external_last_idr_ns);
+}
+
+void VideoDecoder::complete_keyframe_request(std::int64_t now_ns,
+                                             IdrRequestResult result)
+{
+    std::lock_guard lock(mutex_);
+    recovery_policy_.CompleteKeyframeRequest(now_ns, result);
+    const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+    stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+    stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
 }
 
 bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
@@ -768,6 +810,7 @@ void VideoDecoder::DrainEventsAndPump()
                         std::lock_guard lock(mutex_);
                         consecutive_errors_ = 0;
                         ++stats_.frames_rendered;
+                        recovery_policy_.OnFrameRendered();
                         if (!pending_keyframe_pts_us_.empty() &&
                             event.pts_us >= pending_keyframe_pts_us_.front()) {
                             while (!pending_keyframe_pts_us_.empty() &&

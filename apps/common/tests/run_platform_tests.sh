@@ -134,6 +134,13 @@ build "$BUILD/harmonyos-performance-diagnostics-tests" \
   "$ROOT/apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp" \
   "$ROOT/apps/common/src/performance_diagnostics.cpp"
 
+build "$BUILD/harmonyos-lan-video-recovery-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/lan_video_recovery_test.cpp" \
+  "$ROOT/apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp" \
+  "$ROOT/apps/common/src/performance_diagnostics.cpp" \
+  "${CORE_SOURCES[@]}"
+
 build "$BUILD/android-qr-decoder-tests" \
   -I"$ROOT/apps/android-client/app/src/main/cpp" \
   "$ROOT/apps/android-client/app/src/main/cpp/qr_decoder.cpp" \
@@ -151,6 +158,9 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
 "$BUILD/harmonyos-performance-diagnostics-tests"
+"$BUILD/harmonyos-lan-video-recovery-tests"
+echo "==> HarmonyOS real ArkTS DisplayRecoveryWatchdog.ets tests"
+python3 "$ROOT/apps/harmonyos-client/tests/run_display_recovery_watchdog_arkts_test.py"
 "$BUILD/android-qr-decoder-tests"
 
 echo "all platform test suites passed"

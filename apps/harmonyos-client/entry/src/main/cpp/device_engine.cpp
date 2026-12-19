@@ -1532,6 +1532,7 @@ bool DeviceEngine::EnsureDecoder()
     std::optional<StreamProfile> profile;
     std::uint32_t target_stream_id = 0;
     void *window = nullptr;
+    bool is_lan_transport = false;
     {
         std::lock_guard lock(mutex_);
         surface_dirty_ = false;
@@ -1541,6 +1542,7 @@ bool DeviceEngine::EnsureDecoder()
         profile = pending_profile_;
         target_stream_id = active_stream_.has_value() ? active_stream_->video_stream_id : 0;
         window = native_window_;
+        is_lan_transport = (transport_kind_ == TransportKind::Lan);
     }
     if (!profile.has_value()) {
         return false;
@@ -1563,7 +1565,7 @@ bool DeviceEngine::EnsureDecoder()
         active_color_profile_.load(std::memory_order_acquire),
         config.dynamic_range_mode,
         config.is_10bit);
-    const bool ok = decoder_->Open(config, window);
+    const bool ok = decoder_->Open(config, window, is_lan_transport);
     {
         std::lock_guard lock(mutex_);
         profile_dirty_ = false;
@@ -1581,6 +1583,15 @@ bool DeviceEngine::EnsureDecoder()
         } else {
             last_error_ = decoder_->last_error();
         }
+    }
+    if (ok && is_lan_transport && decoder_ != nullptr) {
+        const std::int64_t open_now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        lan_recovery_coordinator_.OnDecoderOpened(target_stream_id, open_now_ns);
+        decoder_->sync_idr_throttle_anchor(
+            lan_recovery_coordinator_.throttle_anchor_ns());
     }
     if (!ok && config.is_10bit && window != nullptr) {
         TriggerRuntimeMain10Fallback("p010_decoder_open_failed");
@@ -1750,9 +1761,29 @@ void DeviceEngine::ApplyPendingSurface()
         profile_dirty_ = true;
         surface_dirty_ = false;
     }
-    if (EnsureDecoder() && session_ != nullptr &&
+    const bool opened = EnsureDecoder();
+    if (opened && session_ != nullptr &&
         session_->state() == SessionState::Streaming) {
-        RequestIdrForObservation(platform::RecoveryRequestSource::ForegroundResume);
+        bool is_lan_transport = false;
+        {
+            std::lock_guard lock(mutex_);
+            is_lan_transport = (transport_kind_ == TransportKind::Lan);
+        }
+        if (is_lan_transport) {
+            const std::int64_t now_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            const IdrRequestResult res = RequestLanIdrIfAllowed(
+                now_ns, "surface_attach",
+                platform::RecoveryRequestSource::ForegroundResume);
+            if (decoder_ != nullptr) {
+                decoder_->complete_keyframe_request(now_ns, res);
+            }
+        } else {
+            RequestIdrForObservation(
+                platform::RecoveryRequestSource::ForegroundResume);
+        }
     }
     OH_LOG_INFO(LOG_APP, "decoder attached to late surface");
 }
@@ -1764,19 +1795,21 @@ void DeviceEngine::RecoverDecoder(const char *reason)
         pending_decoder_recovery_reason_ = nullptr;
         return;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const auto rebuild_start = std::chrono::steady_clock::now();
     if (last_decoder_recovery_.time_since_epoch().count() != 0 &&
-        now - last_decoder_recovery_ < kDecoderRecoveryCooldown) {
+        rebuild_start - last_decoder_recovery_ < kDecoderRecoveryCooldown) {
         pending_decoder_recovery_ = true;
         pending_decoder_recovery_reason_ = reason;
         return;
     }
     void *window = nullptr;
     bool has_profile = false;
+    bool is_lan_transport = false;
     {
         std::lock_guard lock(mutex_);
         window = native_window_;
         has_profile = pending_profile_.has_value();
+        is_lan_transport = (transport_kind_ == TransportKind::Lan);
     }
     if (window == nullptr || !has_profile) {
         pending_decoder_recovery_ = true;
@@ -1786,7 +1819,7 @@ void DeviceEngine::RecoverDecoder(const char *reason)
 
     pending_decoder_recovery_ = false;
     pending_decoder_recovery_reason_ = nullptr;
-    last_decoder_recovery_ = now;
+    last_decoder_recovery_ = rebuild_start;
     const bool was_10bit = decoder_is_10bit_;
     const std::uint64_t rendered_before =
         decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
@@ -1803,28 +1836,109 @@ void DeviceEngine::RecoverDecoder(const char *reason)
         profile_dirty_ = true;
         ++decoder_recoveries_;
     }
-    const bool ok = EnsureDecoder();
-    stall_last_received_ = frames_received_;
-    stall_last_rendered_ =
-        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-    stall_since_ = now;
-    if (ok && session_ != nullptr &&
-        session_->state() == SessionState::Streaming) {
-        platform::RecoveryRequestSource source =
-            platform::RecoveryRequestSource::DecoderError;
-        if (reason != nullptr && std::strcmp(reason, "render_stall") == 0) {
-            source = platform::RecoveryRequestSource::RenderStall;
-        } else if (reason != nullptr &&
-                   std::strcmp(reason, "foreground_resume") == 0) {
-            source = platform::RecoveryRequestSource::ForegroundResume;
+    platform::RecoveryRequestSource obs_source =
+        platform::RecoveryRequestSource::DecoderError;
+    if (reason != nullptr &&
+        (std::strcmp(reason, "render_stall") == 0 ||
+         std::strcmp(reason, "lan_render_stall") == 0)) {
+        obs_source = platform::RecoveryRequestSource::RenderStall;
+    } else if (reason != nullptr &&
+               std::strcmp(reason, "foreground_resume") == 0) {
+        obs_source = platform::RecoveryRequestSource::ForegroundResume;
+    }
+    bool ok = false;
+    if (is_lan_transport) {
+        const char *idr_source =
+            reason != nullptr ? reason : "decoder_recovery";
+        const auto outcome = ExecuteLanDecoderRebuild(
+            lan_stall_watchdog_,
+            []() -> std::int64_t {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            },
+            [this]() { return EnsureDecoder(); },
+            [this]() {
+                return session_ != nullptr &&
+                       session_->state() == SessionState::Streaming;
+            },
+            [this, idr_source, obs_source](std::int64_t idr_now_ns) {
+                return RequestLanIdrIfAllowed(idr_now_ns, idr_source,
+                                              obs_source);
+            },
+            [this](std::int64_t idr_now_ns, IdrRequestResult res) {
+                if (decoder_ != nullptr) {
+                    decoder_->complete_keyframe_request(idr_now_ns, res);
+                }
+            });
+        ok = outcome.reopened;
+        stall_last_received_ = frames_received_;
+        stall_last_rendered_ =
+            decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+        stall_since_ = std::chrono::steady_clock::now();
+        lan_last_rendered_seen_ = stall_last_rendered_;
+    } else {
+        ok = EnsureDecoder();
+        stall_last_received_ = frames_received_;
+        stall_last_rendered_ =
+            decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+        stall_since_ = rebuild_start;
+        if (ok && session_ != nullptr &&
+            session_->state() == SessionState::Streaming) {
+            RequestIdrForObservation(obs_source);
         }
-        RequestIdrForObservation(source);
     }
     OH_LOG_WARN(LOG_APP,
                 "decoder recovery finished reason=%{public}s ok=%{public}d "
                 "recoveries=%{public}llu",
                 reason != nullptr ? reason : "unknown", ok ? 1 : 0,
                 static_cast<unsigned long long>(decoder_recoveries_));
+}
+
+IdrRequestResult DeviceEngine::RequestLanIdrIfAllowed(
+    std::int64_t now_ns, const char *source,
+    platform::RecoveryRequestSource obs_source)
+{
+    const bool is_streaming =
+        session_ != nullptr && session_->state() == SessionState::Streaming;
+    const bool recovery_gated =
+        session_ != nullptr && session_->recovery_gated();
+    const std::optional<std::uint32_t> recovery_id =
+        session_ != nullptr ? session_->recovery_id() : std::nullopt;
+    const LanIdrRequestOutcome outcome = ExecuteLanIdrRequest(
+        lan_recovery_coordinator_, now_ns, is_streaming, recovery_gated,
+        recovery_id,
+        [this]() -> IdrRequestResult {
+            const SessionCommandStatus status = session_->request_idr();
+            switch (status) {
+                case SessionCommandStatus::Ok:
+                    return IdrRequestResult::Accepted;
+                case SessionCommandStatus::Duplicate:
+                    return IdrRequestResult::Duplicate;
+                case SessionCommandStatus::InvalidState:
+                default:
+                    return IdrRequestResult::InvalidState;
+            }
+        },
+        [this]() -> std::optional<std::uint32_t> {
+            return session_ != nullptr ? session_->recovery_id() : std::nullopt;
+        });
+    if (outcome.called_session) {
+        if (outcome.result == IdrRequestResult::Accepted) {
+            ObserveRecoveryId(obs_source, static_cast<std::uint64_t>(now_ns));
+        } else if (outcome.result == IdrRequestResult::Duplicate ||
+                   outcome.result == IdrRequestResult::InvalidState) {
+            std::lock_guard lock(mutex_);
+            ++session_idr_rejects_;
+        }
+    }
+    if (outcome.should_log) {
+        OH_LOG_INFO(LOG_APP,
+                    "LAN IDR attempt source=%{public}s result=%{public}u",
+                    source != nullptr ? source : "unknown",
+                    static_cast<unsigned>(outcome.result));
+    }
+    return outcome.result;
 }
 
 void DeviceEngine::TriggerRuntimeMain10Fallback(const char *reason)
@@ -2949,6 +3063,11 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
         }
     }
     const bool paused = session_->state() == SessionState::Paused;
+    const auto drain_now = std::chrono::steady_clock::now();
+    const std::int64_t drain_now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            drain_now.time_since_epoch())
+            .count();
     auto tcp_frames = session_->take_video_frames();
     for (auto &frame : tcp_frames) {
         lan_client.note_tcp_fallback_frame();
@@ -2966,9 +3085,15 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
         }
         const bool keyframe =
             (frame.header.flags & protocol::kFlagKeyFrame) != 0;
+        const bool was_waiting =
+            keyframe ? decoder_->stats().waiting_for_keyframe : false;
         if (decoder_->Push(std::move(frame.payload),
                            static_cast<std::int64_t>(frame.header.timestamp_us),
                            keyframe)) {
+            if (keyframe) {
+                lan_recovery_coordinator_.OnKeyframeEnqueued(
+                    drain_now_ms, was_waiting);
+            }
             std::lock_guard lock(mutex_);
             ++frames_transport_received_;
             tcp_video_payload_bytes_ += payload_bytes;
@@ -3000,7 +3125,15 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
     }
     auto media =
         lan_client.pump_media(*session_, now_us, frame_interval_us, rtt_u32);
-    const std::uint64_t udp_now_ns = SteadyNowNs();
+    const auto post_pump_now = std::chrono::steady_clock::now();
+    const std::int64_t post_pump_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            post_pump_now.time_since_epoch())
+            .count();
+    const std::uint64_t udp_now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            post_pump_now.time_since_epoch())
+            .count());
     if (media.should_request_idr) {
         ObserveAutoRecovery(platform::RecoveryRequestSource::Congestion,
                             udp_now_ns);
@@ -3016,9 +3149,15 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             continue;
         }
         const bool keyframe = frame.is_keyframe;
+        const bool was_waiting =
+            keyframe ? decoder_->stats().waiting_for_keyframe : false;
         if (decoder_->Push(std::move(frame.payload),
                            static_cast<std::int64_t>(frame.timestamp_us),
                            keyframe)) {
+            if (keyframe) {
+                lan_recovery_coordinator_.OnKeyframeEnqueued(
+                    post_pump_ms, was_waiting);
+            }
             std::lock_guard lock(mutex_);
             ++frames_transport_received_;
             ++frames_received_;
@@ -3028,9 +3167,20 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             ++frames_dropped_;
         }
     }
-    if (decoder_ != nullptr && decoder_->consume_keyframe_request() &&
-        session_->state() == SessionState::Streaming) {
-        RequestIdrForObservation(platform::RecoveryRequestSource::QueueOverflow);
+    lan_recovery_coordinator_.SyncProtocolRecoveryState(
+        session_->recovery_gated(), session_->recovery_id());
+    if (decoder_ != nullptr) {
+        const std::int64_t idr_now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        if (decoder_->has_pending_keyframe_request(
+                idr_now_ns, lan_recovery_coordinator_.throttle_anchor_ns())) {
+            const IdrRequestResult res = RequestLanIdrIfAllowed(
+                idr_now_ns, "decoder_queue",
+                platform::RecoveryRequestSource::QueueOverflow);
+            decoder_->complete_keyframe_request(idr_now_ns, res);
+        }
     }
     (void)lan_client.flush_tx();
 }
@@ -3224,9 +3374,16 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
 
     SessionState last_published_state = SessionState::Idle;
     std::uint32_t configured_lan_video_stream_id = 0;
+    const auto lan_start_now = std::chrono::steady_clock::now();
+    const auto lan_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        lan_start_now.time_since_epoch()).count();
     stall_last_received_ = frames_received_;
     stall_last_rendered_ = 0;
-    stall_since_ = std::chrono::steady_clock::now();
+    stall_since_ = lan_start_now;
+    lan_stall_watchdog_.Reset(lan_start_ms);
+    lan_recovery_coordinator_.Reset();
+    lan_last_rendered_seen_ = 0;
+    auto last_lan_watchdog_at = lan_start_now;
     last_decoder_recovery_ = {};
     last_clock_sync_ = {};
 
@@ -3315,10 +3472,14 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 pending_work_mode_.store(0, std::memory_order_release);
                 if (target_wm == protocol::WorkMode::ExtendedDisplay ||
                     target_wm == protocol::WorkMode::MirrorDisplay) {
+                    const auto mode_now = std::chrono::steady_clock::now();
                     stall_last_received_ = frames_received_;
                     stall_last_rendered_ =
                         decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-                    stall_since_ = std::chrono::steady_clock::now();
+                    stall_since_ = mode_now;
+                    lan_stall_watchdog_.Reset(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            mode_now.time_since_epoch()).count());
                 }
             }
         }
@@ -3443,6 +3604,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         }
 
         session_->pump();
+        ObserveAutoRecovery(platform::RecoveryRequestSource::Unknown,
+                            SteadyNowNs());
 
         if (config_dirty_.exchange(false, std::memory_order_acq_rel)) {
             bool dirty = false;
@@ -3494,12 +3657,18 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         DrainMicControl();
         DrainTouchBar();
         DrainClipboard();
+        bool ran_lan_recovery = false;
         if (decoder_ != nullptr && decoder_->consume_recovery_request()) {
             RecoverDecoder("decoder_error");
+            ran_lan_recovery = true;
         } else if (pending_decoder_recovery_) {
             RecoverDecoder(pending_decoder_recovery_reason_ != nullptr
                                ? pending_decoder_recovery_reason_
                                : "deferred_recovery");
+            ran_lan_recovery = true;
+        }
+        if (ran_lan_recovery) {
+            (void)lan_client.flush_tx();
         }
 
         const SessionState current_state = session_->state();
@@ -3517,11 +3686,57 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 last_clock_sync_ = sync_now;
             }
         }
-        if (woke_by_eventfd || current_state != last_published_state ||
+        const auto lan_now = std::chrono::steady_clock::now();
+        const bool lan_watchdog_due =
+            (lan_now - last_lan_watchdog_at) >= std::chrono::milliseconds(200);
+        if (woke_by_eventfd || lan_watchdog_due ||
+            current_state != last_published_state ||
             session_->is_terminal()) {
             last_published_state = current_state;
+            last_lan_watchdog_at = lan_now;
             const VideoDecoder::Stats latest_decoder =
                 decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+            if (latest_decoder.frames_rendered != lan_last_rendered_seen_) {
+                lan_last_rendered_seen_ = latest_decoder.frames_rendered;
+                if (latest_decoder.frames_rendered > 0) {
+                    lan_recovery_coordinator_.OnFrameRendered();
+                }
+            }
+            const auto lstats_for_watchdog = lan_client.stats();
+            std::string current_lifecycle;
+            std::uint32_t current_stream_id_for_wd = 0;
+            {
+                std::lock_guard lock(mutex_);
+                current_lifecycle = lifecycle_;
+                current_stream_id_for_wd = decoder_stream_id_;
+            }
+            LanWatchdogSample wd_sample{};
+            wd_sample.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                lan_now.time_since_epoch()).count();
+            wd_sample.is_streaming = (current_state == SessionState::Streaming);
+            wd_sample.work_mode = static_cast<int>(session_->work_mode());
+            wd_sample.is_video_work_mode =
+                session_->work_mode() != protocol::WorkMode::KeyboardTrackpad &&
+                session_->work_mode() != protocol::WorkMode::DrawingTablet;
+            wd_sample.surface_attached =
+                decoder_ != nullptr && decoder_->surface_attached();
+            wd_sample.is_background = (current_lifecycle == "background");
+            wd_sample.stream_id = current_stream_id_for_wd;
+            wd_sample.frames_received = frames_received_;
+            wd_sample.frames_dropped_waiting_keyframe =
+                latest_decoder.frames_dropped_waiting_keyframe;
+            wd_sample.frames_submitted = latest_decoder.frames_submitted;
+            wd_sample.frames_rendered = latest_decoder.frames_rendered;
+            wd_sample.lan_unrecoverable = lstats_for_watchdog.unrecoverable_frames;
+            wd_sample.waiting_for_keyframe = latest_decoder.waiting_for_keyframe;
+            wd_sample.deferred_idr_pending = latest_decoder.deferred_idr_pending;
+            wd_sample.idr_response_window_until_ms =
+                lan_recovery_coordinator_.response_window_until_ms();
+            if (lan_stall_watchdog_.Evaluate(wd_sample) ==
+                LanRecoveryAction::RecoverDecoder) {
+                RecoverDecoder("lan_render_stall");
+                (void)lan_client.flush_tx();
+            }
             const auto clock_est = session_->clock_estimate();
             const auto host_caps = session_->host_capabilities();
             const auto tablet_info = session_->tablet_target_info();
@@ -3702,6 +3917,9 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderKeyframesRendered\":" << decoder_stats.keyframes_rendered << ","
          << "\"decoderSubmitted\":" << decoder_stats.frames_submitted << ","
          << "\"decoderDropped\":" << decoder_stats.frames_dropped << ","
+         << "\"decoderWaitingKeyframeDrops\":" << decoder_stats.frames_dropped_waiting_keyframe << ","
+         << "\"decoderWaitingForKeyframe\":" << (decoder_stats.waiting_for_keyframe ? "true" : "false") << ","
+         << "\"decoderDeferredIdrPending\":" << (decoder_stats.deferred_idr_pending ? "true" : "false") << ","
          << "\"decoderErrors\":" << decoder_stats.output_errors << ","
          << "\"decoderPushMaxGapMs\":" << decoder_stats.push_max_gap_ms << ","
          << "\"decoderOutMinGapMs\":" << decoder_stats.out_min_gap_ms << ","
