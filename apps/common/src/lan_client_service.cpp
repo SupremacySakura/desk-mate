@@ -932,6 +932,27 @@ void LanClientSession::send_udp_bind_burst() {
   }
 }
 
+void LanClientSession::reset_stream_stats_locked() noexcept {
+  tcp_rx_baseline_ = tcp_rx_bytes();
+  tcp_tx_baseline_ = tcp_tx_bytes();
+  stats_.udp_bytes_received = 0;
+  stats_.udp_data_bytes_received = 0;
+  stats_.udp_fec_bytes_received = 0;
+  stats_.udp_datagrams_received = 0;
+  stats_.udp_datagrams_accepted = 0;
+  stats_.tcp_video_frames = 0;
+  stats_.tcp_fallback_frames = 0;
+  stats_.tcp_total_bytes_received = 0;
+  stats_.tcp_total_bytes_sent = 0;
+  stats_.udp_frames_completed = 0;
+  stats_.fec_recovered_frames = 0;
+  stats_.unrecoverable_frames = 0;
+  stats_.rx_bitrate_kbps = 0;
+  stats_.rtt_us = 0;
+  stats_.jitter_us = 0;
+  stats_.loss_ppm = 0;
+}
+
 void LanClientSession::handle_video_config_ack(
     const deskmate::protocol::LanVideoConfigMessage& ack,
     std::uint64_t now_us) {
@@ -947,31 +968,12 @@ void LanClientSession::handle_video_config_ack(
     video_stream_id_ = ack.video_stream_id;
   }
   key_epoch_ = ack.key_epoch;
-  const auto reset_stream_stats = [&]() {
-    const auto rx = tcp_rx_bytes();
-    const auto tx = tcp_tx_bytes();
-    tcp_rx_baseline_ = rx;
-    tcp_tx_baseline_ = tx;
-    std::lock_guard<std::mutex> lock(stats_mutex_);
-    stats_.udp_bytes_received = 0;
-    stats_.udp_data_bytes_received = 0;
-    stats_.udp_fec_bytes_received = 0;
-    stats_.udp_datagrams_received = 0;
-    stats_.udp_datagrams_accepted = 0;
-    stats_.tcp_video_frames = 0;
-    stats_.tcp_fallback_frames = 0;
-    stats_.tcp_total_bytes_received = 0;
-    stats_.tcp_total_bytes_sent = 0;
-  };
-  if (stream_changed) {
-    reset_stream_stats();
-  }
-
   const bool force_tcp =
       (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0 ||
       ack.udp_port == 0 || !udp_.is_open() ||
       deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
           deskmate::lan::LanPolicyError::Ok;
+  const bool should_reset_stats = stream_changed || force_tcp != fallback_tcp_;
 
   if (force_tcp) {
     udp_active_ = false;
@@ -979,6 +981,9 @@ void LanClientSession::handle_video_config_ack(
     host_udp_port_ = 0;
     reassembler_.reset();
     std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (should_reset_stats) {
+      reset_stream_stats_locked();
+    }
     stats_.udp_active = false;
     stats_.fallback_tcp = true;
     stats_.transport_label = "LAN TCP";
@@ -1002,6 +1007,9 @@ void LanClientSession::handle_video_config_ack(
   send_udp_bind_burst();
 
   std::lock_guard<std::mutex> lock(stats_mutex_);
+  if (should_reset_stats) {
+    reset_stream_stats_locked();
+  }
   stats_.udp_active = true;
   stats_.fallback_tcp = false;
   stats_.transport_label = "LAN UDP+FEC";
@@ -1049,6 +1057,7 @@ LanMediaPumpOutput LanClientSession::pump_media(
       reassembler_.reset();
       {
         std::lock_guard<std::mutex> lock(stats_mutex_);
+        reset_stream_stats_locked();
         stats_.udp_active = false;
         stats_.fallback_tcp = true;
         stats_.transport_label = "LAN TCP (Fallback)";

@@ -978,6 +978,64 @@ bool verify_udp_bind_packet(
       std::span<const std::uint8_t>(expected.data(), 16));
 }
 
+// --- LanUdpVideoSender shard accounting helpers ---
+
+bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::size_t datagram_size,
+    deskmate::protocol::IoResult result) noexcept {
+  if (result.status != deskmate::protocol::IoStatus::Ok ||
+      result.bytes != datagram_size) {
+    acc.partial_bytes =
+        result.status == deskmate::protocol::IoStatus::Ok
+            ? std::min<std::uint64_t>(result.bytes, datagram_size)
+            : 0U;
+    acc.failed_shard_index = shard_index;
+    acc.failed = true;
+    return false;
+  }
+  acc.sent_bytes += result.bytes;
+  ++acc.sent_datagrams;
+  if (shard_index < data_shards) {
+    acc.sent_data_bytes += result.bytes;
+  } else {
+    acc.sent_fec_bytes += result.bytes;
+  }
+  return true;
+}
+
+LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
+    LanLinkMetrics& metrics, const LanUdpFrameSendAccounting& acc,
+    std::size_t data_shards) noexcept {
+  if (acc.failed) {
+    // A partially written frame is reported separately and is not promoted
+    // to a successful UDP frame. Keep its real on-wire bytes visible without
+    // conflating them with a complete frame or with TCP fallback bytes.
+    metrics.udp_partial_bytes_sent += acc.partial_bytes;
+    metrics.udp_bytes_sent += acc.sent_bytes + acc.partial_bytes;
+    metrics.udp_datagrams_sent += acc.sent_datagrams;
+    metrics.udp_data_bytes_sent += acc.sent_data_bytes;
+    metrics.udp_fec_bytes_sent += acc.sent_fec_bytes;
+    if (acc.partial_bytes != 0) {
+      if (acc.failed_shard_index < data_shards) {
+        metrics.udp_data_bytes_sent += acc.partial_bytes;
+      } else {
+        metrics.udp_fec_bytes_sent += acc.partial_bytes;
+      }
+    }
+    ++metrics.udp_frames_failed;
+    ++metrics.fallback_attempts;
+    ++metrics.fallback_send_error_frames;
+    return LanVideoSendOutcome::FallbackToTcp;
+  }
+  metrics.udp_bytes_sent += acc.sent_bytes;
+  metrics.udp_datagrams_sent += acc.sent_datagrams;
+  metrics.udp_data_bytes_sent += acc.sent_data_bytes;
+  metrics.udp_fec_bytes_sent += acc.sent_fec_bytes;
+  ++metrics.udp_frames_sent;
+  return LanVideoSendOutcome::UdpSent;
+}
+
 // --- LanUdpVideoSender ---
 
 LanUdpVideoSender::LanUdpVideoSender(
@@ -1215,46 +1273,14 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
       pacing_us > 0;
   const std::uint32_t clamped_pacing_us = std::min<std::uint32_t>(pacing_us, 250U);
 
-  std::uint64_t sent_bytes = 0;
-  std::uint64_t sent_data_bytes = 0;
-  std::uint64_t sent_fec_bytes = 0;
-  std::uint64_t sent_datagrams = 0;
+  LanUdpFrameSendAccounting acc{};
   for (std::size_t i = 0; i < datagrams.size(); ++i) {
     const auto res = udp_.send_to(datagrams[i], peer_ip, peer_port,
                                   allow_loopback);
-    if (res.status != deskmate::protocol::IoStatus::Ok ||
-        res.bytes != datagrams[i].size()) {
+    if (!record_lan_udp_shard_result(acc, i, data_shards, datagrams[i].size(),
+                                     res)) {
       std::lock_guard<std::mutex> lock(mutex_);
-      // A partially written frame is reported separately and is not promoted
-      // to a successful UDP frame. Keep its real on-wire bytes visible without
-      // conflating them with a complete frame or with TCP fallback bytes.
-      const std::uint64_t partial_this_datagram =
-          res.status == deskmate::protocol::IoStatus::Ok
-              ? std::min<std::uint64_t>(res.bytes, datagrams[i].size())
-              : 0U;
-      metrics_.udp_partial_bytes_sent += partial_this_datagram;
-      metrics_.udp_bytes_sent += sent_bytes + partial_this_datagram;
-      metrics_.udp_datagrams_sent += sent_datagrams;
-      metrics_.udp_data_bytes_sent += sent_data_bytes;
-      metrics_.udp_fec_bytes_sent += sent_fec_bytes;
-      if (partial_this_datagram != 0) {
-        if (i < data_shards) {
-          metrics_.udp_data_bytes_sent += partial_this_datagram;
-        } else {
-          metrics_.udp_fec_bytes_sent += partial_this_datagram;
-        }
-      }
-      ++metrics_.udp_frames_failed;
-      ++metrics_.fallback_attempts;
-      ++metrics_.fallback_send_error_frames;
-      return LanVideoSendOutcome::FallbackToTcp;
-    }
-    sent_bytes += res.bytes;
-    ++sent_datagrams;
-    if (i < data_shards) {
-      sent_data_bytes += res.bytes;
-    } else {
-      sent_fec_bytes += res.bytes;
+      return finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
     }
     if (should_pace && i + 1 < datagrams.size()) {
       std::this_thread::sleep_for(std::chrono::microseconds(clamped_pacing_us));
@@ -1262,23 +1288,25 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
   }
 
   std::lock_guard<std::mutex> lock(mutex_);
-  metrics_.udp_bytes_sent += sent_bytes;
-  metrics_.udp_datagrams_sent += sent_datagrams;
-  metrics_.udp_data_bytes_sent += sent_data_bytes;
-  metrics_.udp_fec_bytes_sent += sent_fec_bytes;
-  ++metrics_.udp_frames_sent;
-  return LanVideoSendOutcome::UdpSent;
+  return finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
 }
 
-void LanUdpVideoSender::record_tcp_fallback_sent(bool sent) noexcept {
+void LanUdpVideoSender::record_tcp_fallback_queued(bool queued) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (sent) {
-    ++metrics_.fallback_tcp_sent_frames;
+  if (queued) {
+    ++metrics_.fallback_tcp_queued_frames;
+  } else {
+    ++metrics_.fallback_tcp_rejected_frames;
   }
   if (metrics_.fallback_attempts > metrics_.fallback_resolved_attempts) {
     ++metrics_.fallback_resolved_attempts;
   }
-  metrics_.tcp_fallback_frames = metrics_.fallback_tcp_sent_frames;
+  metrics_.fallback_tcp_sent_frames = metrics_.fallback_tcp_queued_frames;
+  metrics_.tcp_fallback_frames = metrics_.fallback_tcp_queued_frames;
+}
+
+void LanUdpVideoSender::record_tcp_fallback_sent(bool sent) noexcept {
+  record_tcp_fallback_queued(sent);
 }
 
 void LanUdpVideoSender::reset_stream_metrics() noexcept {
@@ -1287,11 +1315,18 @@ void LanUdpVideoSender::reset_stream_metrics() noexcept {
 }
 
 void LanUdpVideoSender::reset_stream_metrics_locked() noexcept {
+  const std::uint32_t rtt_us = metrics_.rtt_us;
+  const std::uint32_t jitter_us = metrics_.jitter_us;
+  const std::uint32_t loss_ppm = metrics_.loss_ppm;
+  const std::uint32_t rx_bitrate_kbps = metrics_.rx_bitrate_kbps;
   metrics_ = LanLinkMetrics{};
+  metrics_.rtt_us = rtt_us;
+  metrics_.jitter_us = jitter_us;
+  metrics_.loss_ppm = loss_ppm;
+  metrics_.rx_bitrate_kbps = rx_bitrate_kbps;
+  metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
   metrics_.udp_bound = udp_bound_;
   metrics_.fallback_tcp = fallback_tcp_;
-  metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
-  frame_seq_ = 0;
 }
 
 bool LanUdpVideoSender::is_udp_bound() const noexcept {
@@ -1335,6 +1370,13 @@ class LanHostServer::PrefixedByteIo final : public deskmate::protocol::ByteIo {
   [[nodiscard]] deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override {
     return inner_.write(source);
+  }
+
+  [[nodiscard]] deskmate::protocol::IoResult write_with_completion(
+      std::span<const std::uint8_t> source,
+      std::function<void(deskmate::protocol::WriteCompletion)> on_complete)
+      override {
+    return inner_.write_with_completion(source, std::move(on_complete));
   }
 
   void cancel() override { inner_.cancel(); }

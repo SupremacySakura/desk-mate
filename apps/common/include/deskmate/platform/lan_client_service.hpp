@@ -188,6 +188,7 @@ class LanClientSession {
 
  private:
   void send_udp_bind_burst();
+  void reset_stream_stats_locked() noexcept;
   void set_error(LanClientError err, std::string detail);
 
   LanIdentityStore& identity_store_;

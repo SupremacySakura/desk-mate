@@ -56,7 +56,33 @@ struct BridgeLinkSnapshot: Decodable {
     let sendWindowRollbackDetected: Bool?
     let lanUdpBytesSent: UInt64?
     let lanUdpFramesSent: UInt64?
+    let udpFramesCompleted: UInt64?
+    let udpFramesCompletedWindow: UInt64?
+    let udpFramesCompletedWindowLast: UInt64?
     let lanTcpFallbackFrames: UInt64?
+    let lanFallbackAttempts: UInt64?
+    let lanFallbackTcpQueuedFrames: UInt64?
+    let lanFallbackTcpRejectedFrames: UInt64?
+    let lanFallbackResolvedAttempts: UInt64?
+    let tcpFramesWritten: UInt64?
+    let tcpFramesWrittenWindow: UInt64?
+    let tcpFramesWrittenWindowLast: UInt64?
+    let usbFramesSubmitAccepted: UInt64?
+    let usbFramesSubmitAcceptedWindow: UInt64?
+    let usbFramesSubmitAcceptedWindowLast: UInt64?
+    let tcpBytesWritten: UInt64?
+    let usbBytesSubmitAccepted: UInt64?
+    let usbCompletionAvailable: Bool?
+    let schedulerFramesEnqueued: UInt64?
+    let schedulerFramesEnqueuedWindow: UInt64?
+    let schedulerFramesEnqueuedWindowLast: UInt64?
+    let schedulerFramesSubmitted: UInt64?
+    let schedulerFramesFailed: UInt64?
+    let schedulerFramesDropped: UInt64?
+    let schedulerBytesEnqueued: UInt64?
+    let schedulerBytesSubmitted: UInt64?
+    let schedulerBytesCompleted: UInt64?
+    let schedulerBytesPartial: UInt64?
     let lanUdpDataBytesSent: UInt64?
     let lanUdpFecBytesSent: UInt64?
     let lanUdpDatagramsSent: UInt64?
@@ -84,11 +110,23 @@ struct BridgeLinkSnapshot: Decodable {
     let lanTcpWindowRollbackDetected: Bool?
     let lanFecWindowRollbackDetected: Bool?
     let lanUnrecoverableWindowRollbackDetected: Bool?
+    let idrRecoveryGeneration: UInt64?
     let idrRecoveryRequests: UInt64?
+    let idrRecoveryPeerRequests: UInt64?
+    let idrRecoveryCongestionRequests: UInt64?
+    let idrRecoveryLocalModeRequests: UInt64?
+    let idrRecoveryFirstWrites: UInt64?
     let idrRecoveryCompleted: UInt64?
+    let idrRecoveryActiveRecords: UInt64?
+    let idrRecoveryHasLastWait: Bool?
     let idrRecoveryLastWaitNs: UInt64?
     let idrRecoveryMaxWaitNs: UInt64?
     let idrRecoveryLastSource: String?
+    let idrRecoveryLastWaitSource: String?
+    let idrRecoveryLastCompletedSource: String?
+    let idrRecoveryLastRequestSource: String?
+    let idrRecoveryFirstWriteSemantics: String?
+    let configFirstFrameRequests: UInt64?
     let lastReconnectDurationMs: UInt64?
     let error: String
 }

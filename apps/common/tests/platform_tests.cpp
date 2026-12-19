@@ -683,22 +683,31 @@ void test_performance_counter_window_zero_cross_and_rollback() {
   auto crossed = window.observe(8, 1200);
   CHECK(crossed.window_delta == 3);
   CHECK(crossed.last_completed_window_delta == 5);
-  CHECK(crossed.window_elapsed_ns == 100);
+  CHECK(crossed.window_elapsed_ns == 700);
+  CHECK(crossed.last_completed_window_elapsed_ns == 400);
   CHECK(crossed.window_started_ns == 1100);
 
-  // A sample on an exact boundary closes the window that just ended rather
-  // than carrying that delta into a zero-length successor.
+  // An observation on an exact boundary is settled into the window that just
+  // ended and starts a zero-delta successor.
   CounterWindow exact_boundary(1000);
   (void)exact_boundary.observe(4, 100);
   const auto exact_cross = exact_boundary.observe(6, 1100);
-  CHECK(exact_cross.window_delta == 2);
-  CHECK(exact_cross.last_completed_window_delta == 4);
-  CHECK(exact_cross.window_started_ns == 1100);
+  CHECK(exact_cross.window_delta == 0);
   CHECK(exact_cross.window_elapsed_ns == 0);
+  CHECK(exact_cross.last_completed_window_delta == 6);
+  CHECK(exact_cross.last_completed_window_elapsed_ns == 1000);
+  CHECK(exact_cross.window_started_ns == 1100);
+  const auto exact_after = exact_boundary.observe(7, 1200);
+  CHECK(exact_after.window_delta == 1);
+  CHECK(exact_after.last_completed_window_delta == 6);
+  CHECK(exact_after.last_completed_window_elapsed_ns == 1000);
+  CHECK(exact_after.window_started_ns == 1100);
+  CHECK(exact_after.window_elapsed_ns == 100);
 
   auto zero = window.sample(2500);
   CHECK(zero.window_delta == 0);
   CHECK(zero.last_completed_window_delta == 3);
+  CHECK(zero.last_completed_window_elapsed_ns == 700);
   CHECK(compute_window_fps(0, 1'000'000'000ULL) == 0.0);
 
   auto rollback = window.observe(2, 2600);
@@ -743,14 +752,214 @@ void test_performance_counter_window_zero_cross_and_rollback() {
   (void)sparse.observe(5, 100);
   auto sparse_cross = sparse.observe(10, 6000);
   CHECK(sparse_cross.window_delta == 5);
-  CHECK(sparse_cross.last_completed_window_delta == 5);
+  CHECK(sparse_cross.last_completed_window_delta == 0);
   CHECK(sparse_cross.window_started_ns == 5100);
-  CHECK(sparse_cross.window_elapsed_ns == 900);
+  CHECK(sparse_cross.window_elapsed_ns == 5900);
+  CHECK(compute_window_fps(sparse_cross.window_delta,
+                           sparse_cross.window_elapsed_ns) <
+        compute_window_fps(5, 900));
   auto sparse_next = sparse.sample(6500);
   CHECK(sparse_next.window_delta == 0);
   CHECK(sparse_next.last_completed_window_delta == 5);
+  CHECK(sparse_next.last_completed_window_elapsed_ns == 5900);
   CHECK(sparse_next.window_started_ns == 6100);
   CHECK(sparse_next.window_elapsed_ns == 400);
+  const auto sparse_idle = sparse.sample(8200);
+  CHECK(sparse_idle.window_delta == 0);
+  CHECK(sparse_idle.last_completed_window_delta == 0);
+  CHECK(sparse_idle.last_completed_window_elapsed_ns == 0);
+
+  CounterWindow steady(5'000'000'000ULL);
+  constexpr std::uint64_t kStepNs = 100'000'000ULL;
+  std::uint64_t steady_total = 0;
+  for (std::uint64_t tick = 0; tick <= 60; ++tick) {
+    const std::uint64_t now = tick * kStepNs;
+    steady_total = tick * 6;
+    const auto frames = steady.observe(steady_total, now);
+    CHECK(frames.cumulative == steady_total);
+    if (tick > 0 && tick != 50) {
+      CHECK(frames.window_delta == 6 * (tick < 50 ? tick : tick - 50));
+      CHECK(frames.window_elapsed_ns ==
+            (tick < 50 ? now : now - 5'000'000'000ULL));
+      const double fps = compute_window_fps(frames.window_delta,
+                                            frames.window_elapsed_ns);
+      CHECK(fps > 59.9 && fps < 60.1);
+    }
+    if (tick == 50) {
+      CHECK(frames.window_delta == 0);
+      CHECK(frames.window_elapsed_ns == 0);
+      CHECK(frames.last_completed_window_delta == 300);
+      CHECK(frames.last_completed_window_elapsed_ns == 5'000'000'000ULL);
+      CHECK(frames.window_started_ns == 5'000'000'000ULL);
+      const double fps = compute_window_fps(
+          frames.last_completed_window_delta,
+          frames.last_completed_window_elapsed_ns);
+      CHECK(fps > 59.9 && fps < 60.1);
+    }
+    if (tick > 50) {
+      CHECK(frames.window_delta == 6 * (tick - 50));
+      CHECK(frames.window_elapsed_ns ==
+            now - 5'000'000'000ULL);
+      const double fps = compute_window_fps(frames.window_delta,
+                                            frames.window_elapsed_ns);
+      CHECK(fps > 59.9 && fps < 60.1);
+    }
+  }
+  CounterWindow bytes(5'000'000'000ULL);
+  for (std::uint64_t tick = 0; tick <= 60; ++tick) {
+    const auto sample = bytes.observe(tick * 600'000, tick * kStepNs);
+    if (tick > 0 && tick != 50) {
+      CHECK(sample.window_delta ==
+            (tick < 50 ? tick : tick - 50) * 600'000);
+      CHECK(sample.window_elapsed_ns ==
+            (tick < 50 ? tick * kStepNs : tick * kStepNs - 5'000'000'000ULL));
+      const double mbps =
+          static_cast<double>(sample.window_delta) * 8'000.0 /
+          static_cast<double>(sample.window_elapsed_ns);
+      CHECK(mbps > 47.9 && mbps < 48.1);
+    }
+    if (tick == 50) {
+      CHECK(sample.window_delta == 0);
+      CHECK(sample.window_elapsed_ns == 0);
+      CHECK(sample.last_completed_window_delta == 30'000'000);
+      CHECK(sample.last_completed_window_elapsed_ns == 5'000'000'000ULL);
+      const double mbps =
+          static_cast<double>(sample.last_completed_window_delta) * 8'000.0 /
+          static_cast<double>(sample.last_completed_window_elapsed_ns);
+      CHECK(mbps > 47.9 && mbps < 48.1);
+    }
+    if (tick > 50) {
+      CHECK(sample.window_delta == (tick - 50) * 600'000);
+      CHECK(sample.window_elapsed_ns ==
+            tick * kStepNs - 5'000'000'000ULL);
+      const double mbps =
+          static_cast<double>(sample.window_delta) * 8'000.0 /
+          static_cast<double>(sample.window_elapsed_ns);
+      CHECK(mbps > 47.9 && mbps < 48.1);
+    }
+  }
+
+  CounterWindow sampled_boundary(5'000'000'000ULL);
+  CounterWindow unobserved_boundary(5'000'000'000ULL);
+  (void)sampled_boundary.observe(0, 0);
+  (void)unobserved_boundary.observe(0, 0);
+  const auto before_boundary = sampled_boundary.observe(294, 4'900'000'000ULL);
+  (void)unobserved_boundary.observe(294, 4'900'000'000ULL);
+  CHECK(before_boundary.window_delta == 294);
+  CHECK(before_boundary.window_elapsed_ns == 4'900'000'000ULL);
+  for (std::uint64_t sample_now = 4'900'000'000ULL;
+       sample_now <= 5'000'000'000ULL; sample_now += 20'000'000ULL) {
+    const auto at_boundary = sampled_boundary.sample(sample_now);
+    if (sample_now < 5'000'000'000ULL) {
+      CHECK(at_boundary.window_delta == 294);
+      CHECK(at_boundary.window_elapsed_ns == sample_now);
+      CHECK(at_boundary.last_completed_window_delta == 0);
+    } else {
+      CHECK(at_boundary.window_delta == 0);
+      CHECK(at_boundary.window_elapsed_ns == 0);
+      CHECK(at_boundary.last_completed_window_delta == 294);
+      CHECK(at_boundary.last_completed_window_elapsed_ns == 4'900'000'000ULL);
+      CHECK(at_boundary.window_started_ns == 5'000'000'000ULL);
+    }
+  }
+  const auto repeated_boundary_view =
+      sampled_boundary.sample(5'000'000'000ULL);
+  CHECK(repeated_boundary_view.window_delta == 0);
+  CHECK(repeated_boundary_view.window_elapsed_ns == 0);
+  CHECK(repeated_boundary_view.last_completed_window_delta == 294);
+  CHECK(repeated_boundary_view.last_completed_window_elapsed_ns ==
+        4'900'000'000ULL);
+  const auto boundary_view = sampled_boundary.sample(5'000'000'000ULL);
+  CHECK(boundary_view.window_delta == 0);
+  CHECK(boundary_view.window_elapsed_ns == 0);
+  CHECK(boundary_view.last_completed_window_delta == 294);
+  CHECK(boundary_view.last_completed_window_elapsed_ns == 4'900'000'000ULL);
+  CHECK(boundary_view.window_started_ns == 5'000'000'000ULL);
+  const auto sampled_after = sampled_boundary.observe(300, 5'001'000'000ULL);
+  const auto unobserved_after =
+      unobserved_boundary.observe(300, 5'001'000'000ULL);
+  for (const auto& after : {sampled_after, unobserved_after}) {
+    CHECK(after.window_delta == 6);
+    CHECK(after.window_elapsed_ns == 101'000'000ULL);
+    CHECK(after.last_completed_window_delta == 294);
+    CHECK(after.last_completed_window_elapsed_ns == 4'900'000'000ULL);
+    CHECK(after.window_started_ns == 5'000'000'000ULL);
+    const double fps =
+        compute_window_fps(after.window_delta, after.window_elapsed_ns);
+    CHECK(fps > 59.4 && fps < 59.5);
+  }
+
+  CounterWindow multiple_boundaries(1000);
+  (void)multiple_boundaries.observe(0, 0);
+  (void)multiple_boundaries.observe(3, 100);
+  const auto after_two_windows = multiple_boundaries.observe(7, 2000);
+  CHECK(after_two_windows.window_delta == 0);
+  CHECK(after_two_windows.window_elapsed_ns == 0);
+  CHECK(after_two_windows.window_started_ns == 2000);
+  CHECK(after_two_windows.last_completed_window_delta == 4);
+  CHECK(after_two_windows.last_completed_window_elapsed_ns == 1900);
+
+  CounterWindow idle_prefix(5'000'000'000ULL);
+  CounterWindow no_idle_prefix(5'000'000'000ULL);
+  (void)idle_prefix.observe(0, 0);
+  (void)idle_prefix.observe(0, 4'900'000'000ULL);
+  (void)no_idle_prefix.observe(0, 0);
+  const auto idle_prefixed = idle_prefix.observe(6, 5'000'000'000ULL);
+  const auto direct_boundary =
+      no_idle_prefix.observe(6, 5'000'000'000ULL);
+  for (const auto& at_boundary : {idle_prefixed, direct_boundary}) {
+    CHECK(at_boundary.window_delta == 0);
+    CHECK(at_boundary.window_elapsed_ns == 0);
+    CHECK(at_boundary.last_completed_window_delta == 6);
+    CHECK(at_boundary.last_completed_window_elapsed_ns == 5'000'000'000ULL);
+    const double fps =
+        compute_window_fps(at_boundary.last_completed_window_delta,
+                           at_boundary.last_completed_window_elapsed_ns);
+    CHECK(fps > 1.199 && fps < 1.201);
+  }
+
+  CounterWindow idle_prefix_bytes(5'000'000'000ULL);
+  CounterWindow no_idle_prefix_bytes(5'000'000'000ULL);
+  (void)idle_prefix_bytes.observe(0, 0);
+  (void)idle_prefix_bytes.observe(0, 4'900'000'000ULL);
+  (void)no_idle_prefix_bytes.observe(0, 0);
+  const auto idle_bytes =
+      idle_prefix_bytes.observe(600'000, 5'000'000'000ULL);
+  const auto direct_bytes =
+      no_idle_prefix_bytes.observe(600'000, 5'000'000'000ULL);
+  for (const auto& at_boundary : {idle_bytes, direct_bytes}) {
+    CHECK(at_boundary.window_delta == 0);
+    CHECK(at_boundary.window_elapsed_ns == 0);
+    CHECK(at_boundary.last_completed_window_delta == 600'000);
+    CHECK(at_boundary.last_completed_window_elapsed_ns == 5'000'000'000ULL);
+    const double mbps =
+        static_cast<double>(at_boundary.last_completed_window_delta) * 8'000.0 /
+        static_cast<double>(at_boundary.last_completed_window_elapsed_ns);
+    CHECK(mbps > 0.959 && mbps < 0.961);
+  }
+
+  CounterWindow late_first_delta(5'000'000'000ULL);
+  (void)late_first_delta.observe(0, 0);
+  (void)late_first_delta.observe(0, 4'900'000'000ULL);
+  const auto first_delta = late_first_delta.observe(3, 4'950'000'000ULL);
+  CHECK(first_delta.window_delta == 3);
+  CHECK(first_delta.window_elapsed_ns == 4'950'000'000ULL);
+  const auto late_boundary =
+      late_first_delta.observe(6, 5'000'000'000ULL);
+  CHECK(late_boundary.window_delta == 0);
+  CHECK(late_boundary.window_elapsed_ns == 0);
+  CHECK(late_boundary.last_completed_window_delta == 6);
+  CHECK(late_boundary.last_completed_window_elapsed_ns == 5'000'000'000ULL);
+
+  CounterWindow idle(1000);
+  (void)idle.observe(4, 100);
+  (void)idle.observe(6, 1100);
+  const auto idle_done = idle.sample(2200);
+  CHECK(idle_done.window_delta == 0);
+  CHECK(idle_done.last_completed_window_delta == 0);
+  CHECK(idle_done.last_completed_window_elapsed_ns == 0);
+  CHECK(compute_window_fps(idle_done.window_delta,
+                           idle_done.window_elapsed_ns) == 0.0);
 }
 
 void test_performance_recovery_sources_and_elapsed() {

@@ -2508,6 +2508,233 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
   return true;
 }
 
+bool test_snapshot_read_only_and_usb_byte_semantics() {
+  auto steady_now_ns = []() -> std::uint64_t {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+  auto take_cstr = [](char *p) -> std::string {
+    if (p == nullptr) return {};
+    std::string out(p);
+    std::free(p);
+    return out;
+  };
+  auto json_u64 = [](const std::string &json, const std::string &key,
+                     std::uint64_t &out) -> bool {
+    const std::string needle = "\"" + key + "\":";
+    const auto pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    const auto start = pos + needle.size();
+    const auto end = json.find_first_of(",}", start);
+    if (end == std::string::npos) return false;
+    const std::string tok = json.substr(start, end - start);
+    char *ep = nullptr;
+    out = std::strtoull(tok.c_str(), &ep, 10);
+    return ep != tok.c_str() && *ep == '\0';
+  };
+
+  DMBridgeConfig cfg{};
+  DMBridge *bridge = dm_bridge_create(&cfg);
+  if (bridge == nullptr) {
+    std::fprintf(stderr, "FAIL dm_bridge_create returned null\n");
+    return false;
+  }
+
+  constexpr std::uint64_t kMs = 1'000'000ULL;
+
+  // 1. Production dm_bridge_snapshot must not advance send_window baseline:
+  //    0ms rebase(0) -> 4900ms observe(294) -> 5000ms 0/1/5 snapshot reads
+  //    -> 5001ms observe(300) must yield delta=6 covering 101ms in all cases.
+  auto check_snapshot_consistency = [&](int read_count) -> bool {
+    auto link = std::make_shared<DeviceLink>();
+    link->bridge = bridge;
+    link->link_id = 8100U + static_cast<std::uint64_t>(read_count);
+    link->is_lan_link = true;
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.clear();
+      bridge->links[link->link_id] = link;
+    }
+    const std::uint64_t now_5000 = steady_now_ns();
+    const std::uint64_t t0 = now_5000 - 5000ULL * kMs;
+    {
+      std::lock_guard perf_lock(link->performance_window_mutex);
+      link->send_window.rebase(0U, t0);
+      (void)link->send_window.observe(294U, t0 + 4900ULL * kMs);
+    }
+    link->frames_sent.store(294U, std::memory_order_relaxed);
+    for (int i = 0; i < read_count; ++i) {
+      const std::string s = take_cstr(dm_bridge_snapshot(bridge));
+      if (s.empty()) return false;
+    }
+    link->frames_sent.store(300U, std::memory_order_relaxed);
+    deskmate::platform::CounterWindowSnapshot obs{};
+    {
+      std::lock_guard perf_lock(link->performance_window_mutex);
+      obs = link->send_window.observe(300U, t0 + 5001ULL * kMs);
+    }
+    if (obs.window_delta != 6U || obs.window_elapsed_ns != 101ULL * kMs ||
+        obs.last_completed_window_delta != 294U) {
+      std::fprintf(
+          stderr,
+          "FAIL snapshot read-only consistency (reads=%d): delta=%llu elapsed_ns=%llu last=%llu\n",
+          read_count, static_cast<unsigned long long>(obs.window_delta),
+          static_cast<unsigned long long>(obs.window_elapsed_ns),
+          static_cast<unsigned long long>(obs.last_completed_window_delta));
+      return false;
+    }
+    // Verify idr_reject_window is still observed on snapshot side.
+    link->perf_idr_wait.store(3U, std::memory_order_relaxed);
+    const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
+    std::uint64_t snap_frames = 0;
+    std::uint64_t snap_idr_win = 0;
+    if (!json_u64(snap, "sendWindowFrames", snap_frames) || snap_frames != 6U ||
+        !json_u64(snap, "idrRejectWindow", snap_idr_win) || snap_idr_win != 3U) {
+      std::fprintf(stderr,
+                   "FAIL snapshot JSON mismatch (reads=%d): sendWindowFrames=%llu idrRejectWindow=%llu\n",
+                   read_count, static_cast<unsigned long long>(snap_frames),
+                   static_cast<unsigned long long>(snap_idr_win));
+      return false;
+    }
+    return true;
+  };
+
+  if (!check_snapshot_consistency(0) || !check_snapshot_consistency(1) ||
+      !check_snapshot_consistency(5)) {
+    dm_bridge_destroy(bridge);
+    return false;
+  }
+
+  // 2. USB restart with non-zero tx_bytes must rebase lan_tcp_bytes_window at 0
+  //    so the first 0U observation does not trigger a false rollback.
+  {
+    auto usb_link = std::make_shared<DeviceLink>();
+    usb_link->bridge = bridge;
+    usb_link->link_id = 8201U;
+    usb_link->is_lan_link = false;
+    usb_link->boundary = std::make_unique<HostBoundaryImpl>(usb_link.get());
+    std::atomic<std::uint64_t> rx{}, tx{}, err{};
+    usb_link->io = std::make_unique<UsbByteIo>(
+        nullptr, 0x81, 0x01, &rx, &tx, &err, nullptr, nullptr);
+    usb_link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
+    usb_link->tx_bytes.store(65536U, std::memory_order_relaxed);
+    start_session(usb_link);
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.clear();
+      bridge->links[usb_link->link_id] = usb_link;
+    }
+    const std::uint64_t t1 = usb_link->clock->now_ns() + 10ULL * kMs;
+    deskmate::platform::CounterWindowSnapshot tcp_obs{};
+    {
+      std::lock_guard perf_lock(usb_link->performance_window_mutex);
+      tcp_obs = usb_link->lan_tcp_bytes_window.observe(0U, t1);
+    }
+    const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
+    std::uint64_t rb_count = 99U;
+    const bool ok =
+        !tcp_obs.rollback_detected && tcp_obs.rollback_count == 0U &&
+        json_u64(snap, "lanTcpWindowRollbackCount", rb_count) &&
+        rb_count == 0U &&
+        snap.find("\"lanTcpWindowRollbackDetected\":false") !=
+            std::string::npos;
+    usb_link->session.reset();
+    usb_link->io.reset();
+    if (!ok) {
+      std::fprintf(stderr,
+                   "FAIL USB restart triggered lan_tcp_bytes_window rollback\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
+  // 3. USB submit-accepted without device completion must NOT export
+  //    schedulerBytesCompleted; LAN written vs USB accepted numeric assertions.
+  {
+    auto usb_link = std::make_shared<DeviceLink>();
+    usb_link->bridge = bridge;
+    usb_link->link_id = 8301U;
+    usb_link->is_lan_link = false;
+    usb_link->scheduler_video_frames_completed.store(2U,
+                                                     std::memory_order_relaxed);
+    usb_link->scheduler_video_bytes_completed.store(8192U,
+                                                    std::memory_order_relaxed);
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.clear();
+      bridge->links[usb_link->link_id] = usb_link;
+    }
+    const std::string usb_snap = take_cstr(dm_bridge_snapshot(bridge));
+    std::uint64_t usb_acc_f = 0, usb_acc_b = 0, tcp_w_f = 99, tcp_w_b = 99,
+                  sched_b_comp = 99;
+    const bool usb_ok =
+        usb_snap.find("\"isLan\":false") != std::string::npos &&
+        usb_snap.find("\"usbCompletionAvailable\":false") !=
+            std::string::npos &&
+        json_u64(usb_snap, "usbFramesSubmitAccepted", usb_acc_f) &&
+        usb_acc_f == 2U &&
+        json_u64(usb_snap, "usbBytesSubmitAccepted", usb_acc_b) &&
+        usb_acc_b == 8192U &&
+        json_u64(usb_snap, "tcpFramesWritten", tcp_w_f) && tcp_w_f == 0U &&
+        json_u64(usb_snap, "tcpBytesWritten", tcp_w_b) && tcp_w_b == 0U &&
+        json_u64(usb_snap, "schedulerBytesCompleted", sched_b_comp) &&
+        sched_b_comp == 0U;
+    if (!usb_ok) {
+      std::fprintf(stderr, "FAIL USB byte semantics snapshot mismatch: %s\n",
+                   usb_snap.c_str());
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+
+    auto lan_link = std::make_shared<DeviceLink>();
+    lan_link->bridge = bridge;
+    lan_link->link_id = 8302U;
+    lan_link->is_lan_link = true;
+    lan_link->scheduler_video_frames_completed.store(3U,
+                                                     std::memory_order_relaxed);
+    lan_link->scheduler_video_bytes_completed.store(12288U,
+                                                    std::memory_order_relaxed);
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.clear();
+      bridge->links[lan_link->link_id] = lan_link;
+    }
+    const std::string lan_snap = take_cstr(dm_bridge_snapshot(bridge));
+    std::uint64_t lan_tcp_f = 0, lan_tcp_b = 0, lan_sched_b = 0,
+                  lan_usb_f = 99, lan_usb_b = 99;
+    const bool lan_ok =
+        lan_snap.find("\"isLan\":true") != std::string::npos &&
+        lan_snap.find("\"usbCompletionAvailable\":false") !=
+            std::string::npos &&
+        json_u64(lan_snap, "tcpFramesWritten", lan_tcp_f) && lan_tcp_f == 3U &&
+        json_u64(lan_snap, "tcpBytesWritten", lan_tcp_b) &&
+        lan_tcp_b == 12288U &&
+        json_u64(lan_snap, "schedulerBytesCompleted", lan_sched_b) &&
+        lan_sched_b == 12288U &&
+        json_u64(lan_snap, "usbFramesSubmitAccepted", lan_usb_f) &&
+        lan_usb_f == 0U &&
+        json_u64(lan_snap, "usbBytesSubmitAccepted", lan_usb_b) &&
+        lan_usb_b == 0U;
+    if (!lan_ok) {
+      std::fprintf(stderr, "FAIL LAN byte semantics snapshot mismatch: %s\n",
+                   lan_snap.c_str());
+      dm_bridge_destroy(bridge);
+      return false;
+    }
+  }
+
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.clear();
+  }
+  dm_bridge_destroy(bridge);
+  std::puts(
+      "PASS snapshot read-only consistency (0/1/5 reads), USB restart zero-rebase, and USB/LAN byte semantics");
+  return true;
+}
+
 int main() {
   using deskmate::protocol::IoStatus;
   std::atomic<std::uint64_t> rx{}, tx{}, errors{}, timeouts{}, timeout_bytes{};
@@ -2557,12 +2784,13 @@ int main() {
   const bool virtual_mic_switch = test_single_active_mic_source_and_switching();
   const bool virtual_mic_reopen = test_virtual_mic_reopen_after_inode_replacement_and_close();
   const bool hdr10_bridge = test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure();
+  const bool snapshot_usb_bytes = test_snapshot_read_only_and_usb_byte_semantics();
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
                  auto_connect_pending && chunk_guard && virtual_mic_ring &&
                  virtual_mic_sec && virtual_mic_switch && virtual_mic_reopen &&
-                 hdr10_bridge
+                 hdr10_bridge && snapshot_usb_bytes
              ? 0
              : 1;
 }

@@ -30,6 +30,7 @@ struct CounterWindowSnapshot {
   std::uint64_t rollback_count{0};
   std::uint64_t window_started_ns{0};
   std::uint64_t window_elapsed_ns{0};
+  std::uint64_t last_completed_window_elapsed_ns{0};
   bool rollback_detected{false};
 };
 
@@ -56,8 +57,11 @@ class CounterWindow {
   std::uint64_t cumulative_{0};
   std::uint64_t last_cumulative_{0};
   std::uint64_t window_started_ns_{0};
+  std::uint64_t window_coverage_started_ns_{0};
+  std::uint64_t last_observation_ns_{0};
   std::uint64_t window_delta_{0};
   std::uint64_t last_completed_window_delta_{0};
+  std::uint64_t last_completed_window_elapsed_ns_{0};
   std::uint64_t epoch_{0};
   std::uint64_t rollback_count_{0};
   bool initialized_{false};

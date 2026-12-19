@@ -647,6 +647,14 @@ int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
       link->lan_fallback_stream_mismatch_frames.load(std::memory_order_relaxed);
   out->fallback_send_error_frames =
       link->lan_fallback_send_error_frames.load(std::memory_order_relaxed);
+  out->fallback_attempts =
+      link->lan_fallback_attempts.load(std::memory_order_relaxed);
+  out->fallback_tcp_queued_frames =
+      link->lan_fallback_tcp_queued_frames.load(std::memory_order_relaxed);
+  out->fallback_tcp_rejected_frames =
+      link->lan_fallback_tcp_rejected_frames.load(std::memory_order_relaxed);
+  out->fallback_resolved_attempts =
+      link->lan_fallback_resolved_attempts.load(std::memory_order_relaxed);
   return 1;
 }
 

@@ -164,6 +164,7 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] std::shared_ptr<LinkTransport> snapshot_transport() const;
   void start_new_session(std::uint32_t video_stream_id,
                          std::uint32_t config_id);
+  void observe_config_first_frame_locked();
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
   static constexpr std::size_t kMaxPendingAudioFrames = 8;
@@ -203,15 +204,9 @@ class SessionLink final : public LinkSession {
   std::atomic<std::uint64_t> input_events_{0};
   std::atomic<std::uint64_t> reconnects_{0};
   std::atomic<std::uint64_t> session_generation_{0};
-  std::atomic<std::uint64_t> idr_recovery_requests_{0};
-  std::atomic<std::uint64_t> idr_recovery_completed_{0};
-  std::atomic<std::uint64_t> idr_recovery_last_wait_ns_{0};
-  std::atomic<std::uint64_t> idr_recovery_max_wait_ns_{0};
-  mutable std::mutex idr_diag_mutex_;
-  std::string idr_recovery_last_source_{"none"};
-  std::uint64_t idr_diag_requested_at_ns_{0};
-  std::uint64_t idr_diag_last_recovery_id_{0};
-  std::atomic<std::uint64_t> last_completed_recovery_id_{0};
+  std::atomic<std::uint64_t> local_forced_keyframe_requests_{0};
+  std::atomic<std::uint64_t> config_first_frame_requests_{0};
+  std::uint32_t last_config_first_frame_id_{0};
   std::atomic<std::uint32_t> requested_idr_{0};
   std::atomic<std::uint64_t> last_idr_request_ns_{0};
   std::atomic<bool> drop_until_keyframe_{false};

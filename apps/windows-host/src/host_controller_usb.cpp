@@ -886,7 +886,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
       {
         std::lock_guard lock(mutex_);
-        ch->recovery_tracker.reset();
         const auto resumed_stats = ch->session->stats();
         const auto resumed_lan = ch->session->lan_metrics();
         const std::uint64_t resumed_captured =
@@ -902,8 +901,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->capture_window.rebase(resumed_captured, resume_now_ns);
         ch->encode_window.rebase(resumed_encoded, resume_now_ns);
         ch->send_window.rebase(resumed_stats.frames_sent, resume_now_ns);
+        ch->udp_frames_window.rebase(resumed_lan.udp_frames_sent,
+                                     resume_now_ns);
+        ch->tcp_frames_written_window.rebase(
+            ch->is_lan ? resumed_stats.scheduler_video_frames_completed : 0U,
+            resume_now_ns);
+        ch->usb_submit_accepted_window.rebase(
+            ch->is_lan ? 0U : resumed_stats.scheduler_video_frames_completed,
+            resume_now_ns);
+        ch->scheduler_enqueued_window.rebase(
+            resumed_stats.scheduler_video_frames_enqueued, resume_now_ns);
         ch->udp_bytes_window.rebase(resumed_lan.udp_bytes_sent, resume_now_ns);
-        ch->tcp_bytes_window.rebase(resumed_stats.tx_bytes, resume_now_ns);
+        ch->tcp_bytes_window.rebase(ch->is_lan ? resumed_stats.tx_bytes : 0U,
+                                    resume_now_ns);
         ch->fec_window.rebase(resumed_lan.fec_recovered_frames, resume_now_ns);
         ch->unrecoverable_window.rebase(resumed_lan.unrecoverable_frames,
                                         resume_now_ns);
@@ -922,10 +932,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->previous_keyframes = resumed_keyframes;
         ch->previous_mft_congestion = resumed_mft;
         ch->previous_send_backpressure = ch->write_blocked_events;
-        ch->previous_idr_completed = resumed_stats.idr_recovery_completed;
-        ch->local_recovery_seq = 0;
-        ch->local_recovery_id = 0;
-        ch->local_recovery_pending = false;
         ch->last_write_blocked_count = ch->write_blocked_events;
         ch->last_metric_frames = ch->session->stats().frames_sent;
         ch->last_metric_tx_bytes = ch->session->stats().tx_bytes;
@@ -936,7 +942,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->live_capture_fps = 0;
         ch->live_encode_fps = 0;
         ch->live_bitrate_mbps = 0.0;
-        ch->observed_recovery_id = 0;
         ch->last_mft_congestion = resumed_mft;
       }
       ch->capture_sync.resume(true);
@@ -1093,7 +1098,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                 .count());
         {
           std::lock_guard lock(mutex_);
-          ch->recovery_tracker.reset();
           const auto restart_stats = ch->session->stats();
           const auto restart_lan = ch->session->lan_metrics();
           const std::uint64_t restart_captured =
@@ -1109,9 +1113,20 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->capture_window.rebase(restart_captured, restart_now_ns);
           ch->encode_window.rebase(restart_encoded, restart_now_ns);
           ch->send_window.rebase(restart_stats.frames_sent, restart_now_ns);
+          ch->udp_frames_window.rebase(restart_lan.udp_frames_sent,
+                                       restart_now_ns);
+          ch->tcp_frames_written_window.rebase(
+              ch->is_lan ? restart_stats.scheduler_video_frames_completed : 0U,
+              restart_now_ns);
+          ch->usb_submit_accepted_window.rebase(
+              ch->is_lan ? 0U : restart_stats.scheduler_video_frames_completed,
+              restart_now_ns);
+          ch->scheduler_enqueued_window.rebase(
+              restart_stats.scheduler_video_frames_enqueued, restart_now_ns);
           ch->udp_bytes_window.rebase(restart_lan.udp_bytes_sent,
                                       restart_now_ns);
-          ch->tcp_bytes_window.rebase(restart_stats.tx_bytes, restart_now_ns);
+          ch->tcp_bytes_window.rebase(ch->is_lan ? restart_stats.tx_bytes : 0U,
+                                      restart_now_ns);
           ch->fec_window.rebase(restart_lan.fec_recovered_frames,
                                 restart_now_ns);
           ch->unrecoverable_window.rebase(restart_lan.unrecoverable_frames,
@@ -1131,10 +1146,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->previous_keyframes = restart_keyframes;
           ch->previous_mft_congestion = restart_mft;
           ch->previous_send_backpressure = ch->write_blocked_events;
-          ch->previous_idr_completed = restart_stats.idr_recovery_completed;
-          ch->local_recovery_seq = 0;
-          ch->local_recovery_id = 0;
-          ch->local_recovery_pending = false;
           ch->last_write_blocked_count = ch->write_blocked_events;
           ch->last_metric_frames = ch->session->stats().frames_sent;
           ch->last_metric_tx_bytes = ch->session->stats().tx_bytes;
@@ -1145,7 +1156,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->live_capture_fps = 0;
           ch->live_encode_fps = 0;
           ch->live_bitrate_mbps = 0.0;
-          ch->observed_recovery_id = 0;
           ch->last_mft_congestion = restart_mft;
         }
         ch->capture_dirty.store(true, std::memory_order_release);
@@ -1498,35 +1508,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     const bool peer_idr = peer_idr_id != 0U;
     const bool local_idr = ch->session->consume_local_keyframe_request();
     if (peer_idr || local_idr) {
-      const auto idr_now_ns = static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              now.time_since_epoch())
-              .count());
       std::lock_guard lock(mutex_);
-      if (peer_idr) {
-        const auto idr_stats = ch->session->stats();
-        const auto source =
-            idr_stats.idr_recovery_last_source == "peer_request"
-                ? deskmate::platform::RecoveryRequestSource::PeerRequest
-                : deskmate::platform::RecoveryRequestSource::Congestion;
-        if (peer_idr_id != ch->observed_recovery_id) {
-          ch->recovery_tracker.observe_request(source, peer_idr_id,
-                                                idr_now_ns);
-          ch->observed_recovery_id = peer_idr_id;
-        }
-      } else if (local_idr) {
-        if (!ch->local_recovery_pending) {
-          ch->local_recovery_pending = true;
-          ch->local_recovery_id = ++ch->local_recovery_seq;
-          const auto local_source =
-              ch->session->local_keyframe_request_source();
-          ch->recovery_tracker.observe_request(
-              local_source == deskmate::platform::RecoveryRequestSource::Unknown
-                  ? deskmate::platform::RecoveryRequestSource::QueueOverflow
-                  : local_source,
-              static_cast<std::uint32_t>(ch->local_recovery_id), idr_now_ns);
-        }
-      }
       const bool reconf = ch->session->is_reconfiguring();
       const auto neg = reconf ? ch->session->negotiated_profile()
                               : std::optional<deskmate::protocol::StreamProfile>{};
@@ -1678,12 +1660,18 @@ void HostController::update_channel_metrics(
   if (ch->session_generation != 0 &&
       ch->session_generation != ch->session->session_generation()) {
     ch->session_generation = ch->session->session_generation();
-    ch->recovery_tracker.reset();
     ch->capture_window.rebase(captured, now_ns);
     ch->encode_window.rebase(encoded, now_ns);
     ch->send_window.rebase(st.frames_sent, now_ns);
+    ch->udp_frames_window.rebase(lan.udp_frames_sent, now_ns);
+    ch->tcp_frames_written_window.rebase(
+        ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
+    ch->usb_submit_accepted_window.rebase(
+        ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
+    ch->scheduler_enqueued_window.rebase(st.scheduler_video_frames_enqueued,
+                                         now_ns);
     ch->udp_bytes_window.rebase(lan.udp_bytes_sent, now_ns);
-    ch->tcp_bytes_window.rebase(st.tx_bytes, now_ns);
+    ch->tcp_bytes_window.rebase(ch->is_lan ? st.tx_bytes : 0U, now_ns);
     ch->fec_window.rebase(lan.fec_recovered_frames, now_ns);
     ch->unrecoverable_window.rebase(lan.unrecoverable_frames, now_ns);
     ch->keyframe_window.rebase(keyframes, now_ns);
@@ -1693,13 +1681,11 @@ void HostController::update_channel_metrics(
     ch->last_write_blocked_count = ch->write_blocked_events;
     ch->send_backpressure_window.rebase(ch->write_blocked_events, now_ns);
     ch->reconnect_window.rebase(ch->session->reconnect_count(), now_ns);
-    ch->previous_idr_completed = st.idr_recovery_completed;
     ch->previous_udp_bytes = lan.udp_bytes_sent;
-    ch->previous_tcp_bytes = st.tx_bytes;
+    ch->previous_tcp_bytes = ch->is_lan ? st.tx_bytes : 0U;
     ch->previous_keyframes = keyframes;
     ch->previous_mft_congestion = mft_congestion;
     ch->previous_send_backpressure = ch->write_blocked_events;
-    ch->observed_recovery_id = 0;
     ch->last_mft_congestion = mft_congestion;
     ch->last_metric_captured = captured;
     ch->last_metric_encoded = encoded;
@@ -1707,8 +1693,15 @@ void HostController::update_channel_metrics(
   (void)ch->capture_window.observe(captured, now_ns);
   (void)ch->encode_window.observe(encoded, now_ns);
   (void)ch->send_window.observe(st.frames_sent, now_ns);
+  (void)ch->udp_frames_window.observe(lan.udp_frames_sent, now_ns);
+  (void)ch->tcp_frames_written_window.observe(
+      ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
+  (void)ch->usb_submit_accepted_window.observe(
+      ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
+  (void)ch->scheduler_enqueued_window.observe(
+      st.scheduler_video_frames_enqueued, now_ns);
   (void)ch->udp_bytes_window.observe(lan.udp_bytes_sent, now_ns);
-  (void)ch->tcp_bytes_window.observe(st.tx_bytes, now_ns);
+  (void)ch->tcp_bytes_window.observe(ch->is_lan ? st.tx_bytes : 0U, now_ns);
   (void)ch->fec_window.observe(lan.fec_recovered_frames, now_ns);
   (void)ch->unrecoverable_window.observe(lan.unrecoverable_frames, now_ns);
   (void)ch->keyframe_window.observe(keyframes, now_ns);
@@ -1721,16 +1714,6 @@ void HostController::update_channel_metrics(
   (void)ch->send_backpressure_window.observe(ch->write_blocked_events, now_ns);
   ch->last_write_blocked_count = ch->write_blocked_events;
   (void)ch->reconnect_window.observe(ch->session->reconnect_count(), now_ns);
-  if (st.idr_recovery_completed > ch->previous_idr_completed &&
-      (ch->observed_recovery_id != 0 || ch->local_recovery_pending)) {
-    ch->recovery_tracker.observe_completion(
-        static_cast<std::uint32_t>(
-            ch->observed_recovery_id != 0 ? ch->observed_recovery_id
-                                          : ch->local_recovery_id),
-        now_ns);
-    ch->previous_idr_completed = st.idr_recovery_completed;
-    ch->local_recovery_pending = false;
-  }
   ch->last_mft_congestion = mft_congestion;
   ch->mft_congestion_active = mft_congestion > ch->previous_mft_congestion;
   ch->previous_mft_congestion = mft_congestion;

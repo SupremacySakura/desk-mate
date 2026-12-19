@@ -227,6 +227,10 @@ class EncryptedByteIo final : public deskmate::protocol::ByteIo {
       std::span<std::uint8_t> destination) override;
   [[nodiscard]] deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override;
+  [[nodiscard]] deskmate::protocol::IoResult write_with_completion(
+      std::span<const std::uint8_t> source,
+      std::function<void(deskmate::protocol::WriteCompletion)> on_complete)
+      override;
   void cancel() override;
 
   // Attempts to flush any partially-written encrypted record to `inner_`.
@@ -242,7 +246,10 @@ class EncryptedByteIo final : public deskmate::protocol::ByteIo {
   static void make_record_nonce(std::uint32_t session_nonce,
                                 std::uint64_t record_seq,
                                 std::uint8_t out[kAeadNonceSize]) noexcept;
-  void lock_error() noexcept;
+  void notify_tx_completion(deskmate::protocol::IoStatus status,
+                            std::size_t completed_bytes) noexcept;
+  void lock_error(deskmate::protocol::IoStatus tx_status =
+                      deskmate::protocol::IoStatus::Error) noexcept;
 
   deskmate::protocol::ByteIo& inner_;
   std::array<std::uint8_t, kAeadKeySize> tx_key_{};
@@ -254,6 +261,8 @@ class EncryptedByteIo final : public deskmate::protocol::ByteIo {
 
   std::vector<std::uint8_t> tx_buf_;
   std::size_t tx_offset_{0};
+  std::function<void(deskmate::protocol::WriteCompletion)> tx_completion_;
+  std::size_t tx_completion_requested_bytes_{0};
 
   std::vector<std::uint8_t> rx_wire_buf_;
   std::vector<std::uint8_t> rx_plain_buf_;

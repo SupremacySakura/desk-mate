@@ -1372,6 +1372,13 @@ std::string HostController::build_diagnostic_locked() const {
         deskmate::platform::make_performance_stage_snapshot(
             deskmate::platform::PerformanceStage::HostSend,
             ch->send_window.sample(diag_now_ns));
+    const auto udp_frames_snapshot = ch->udp_frames_window.sample(diag_now_ns);
+    const auto tcp_written_snapshot =
+        ch->tcp_frames_written_window.sample(diag_now_ns);
+    const auto usb_accepted_snapshot =
+        ch->usb_submit_accepted_window.sample(diag_now_ns);
+    const auto sched_enqueued_snapshot =
+        ch->scheduler_enqueued_window.sample(diag_now_ns);
     const auto keyframe_snapshot =
         ch->keyframe_window.sample(diag_now_ns);
     const auto idr_reject_snapshot =
@@ -1387,11 +1394,17 @@ std::string HostController::build_diagnostic_locked() const {
     const auto fec_snapshot = ch->fec_window.sample(diag_now_ns);
     const auto unrec_snapshot =
         ch->unrecoverable_window.sample(diag_now_ns);
-    const auto recovery_snapshot = ch->recovery_tracker.snapshot();
+    const char* first_write_semantics =
+        ch->is_lan ? "record_written" : "submit_accepted";
     char target_hz_buf[24]{};
     std::snprintf(target_hz_buf, sizeof(target_hz_buf), "%.2f",
                   ch->capture_refresh_hz);
-    ss << "- link=" << id << " device=" << ch->device_name << " ("
+    ss << "- link=" << id << " transport="
+       << (ch->is_lan
+               ? ((lan.udp_bound && !lan.fallback_tcp) ? "LAN_UDP_FEC"
+                                                       : "LAN_TCP")
+               : "USB")
+       << " device=" << ch->device_name << " ("
        << ch->device_id << ") state="
        << deskmate::protocol::session_state_name(ch->session->state())
        << " pos=" << display_position_short_label(ch->position)
@@ -1406,11 +1419,41 @@ std::string HostController::build_diagnostic_locked() const {
        << " fallback8=" << (ch->capture_fallback_8bit ? "true" : "false")
        << " color=\"" << ch->effective_color_space_label << "\""
        << " targetHz=" << target_hz_buf << " fps=" << ch->live_fps
-       << " frames=" << st.frames_sent << "/" << st.frames_submitted
+       << " compatAccepted=" << st.frames_sent << "/" << st.frames_submitted
        << " dropped=" << st.frames_dropped
        << " idrReject=" << st.idr_wait_rejects
        << " usbTimeout=" << st.write_timeouts << " inputs=" << st.input_events
        << " rx=" << st.rx_bytes << " tx=" << st.tx_bytes;
+    if (ch->is_lan) {
+      ss << " udpCompleted=" << lan.udp_frames_sent
+         << "(win=" << udp_frames_snapshot.window_delta
+         << " last=" << udp_frames_snapshot.last_completed_window_delta << ")"
+         << " tcpWritten=" << st.scheduler_video_frames_completed
+         << "(win=" << tcp_written_snapshot.window_delta
+         << " last=" << tcp_written_snapshot.last_completed_window_delta
+         << " writtenB=" << st.tcp_video_bytes_written << ")"
+         << " tcpSched[enq=" << st.scheduler_video_frames_enqueued
+         << "(win=" << sched_enqueued_snapshot.window_delta
+         << " last=" << sched_enqueued_snapshot.last_completed_window_delta
+         << ") sub=" << st.scheduler_video_frames_submitted
+         << " fail=" << st.scheduler_video_frames_failed
+         << " drop=" << st.scheduler_video_frames_dropped
+         << " partialB=" << st.scheduler_video_bytes_partial << "]";
+    } else {
+      ss << " usbSubmitAccepted=" << st.scheduler_video_frames_completed
+         << "(win=" << usb_accepted_snapshot.window_delta
+         << " last=" << usb_accepted_snapshot.last_completed_window_delta
+         << " submitAcceptedB=" << st.usb_video_bytes_submit_accepted << ")"
+         << " usbCompletion="
+         << (st.usb_completion_available ? "available" : "unavailable")
+         << " usbSched[enq=" << st.scheduler_video_frames_enqueued
+         << "(win=" << sched_enqueued_snapshot.window_delta
+         << " last=" << sched_enqueued_snapshot.last_completed_window_delta
+         << ") sub=" << st.scheduler_video_frames_submitted
+         << " fail=" << st.scheduler_video_frames_failed
+         << " drop=" << st.scheduler_video_frames_dropped
+         << " partialB=" << st.scheduler_video_bytes_partial << "]";
+    }
     char usb_meta_buf[48]{};
     std::snprintf(usb_meta_buf, sizeof(usb_meta_buf),
                   " bcdUSB=0x%04x maxPkt=%u",
@@ -1422,7 +1465,7 @@ std::string HostController::build_diagnostic_locked() const {
     ss << " phases["
        << deskmate::platform::format_performance_stage(capture_snapshot)
        << "; " << deskmate::platform::format_performance_stage(encode_snapshot)
-       << "; " << deskmate::platform::format_performance_stage(send_snapshot)
+       << "; compat_" << deskmate::platform::format_performance_stage(send_snapshot)
        << "]"
        << " kf=" << keyframe_snapshot.cumulative
        << "(win=" << keyframe_snapshot.window_delta
@@ -1453,14 +1496,17 @@ std::string HostController::build_diagnostic_locked() const {
        << " data=" << lan.udp_data_bytes_sent
        << " fec=" << lan.udp_fec_bytes_sent
        << " partial=" << lan.udp_partial_bytes_sent
-       << " tcp=" << st.tx_bytes
+       << " tcp=" << (ch->is_lan ? st.tx_bytes : 0U)
        << " udpWin=" << udp_snapshot.window_delta
        << " udpLast=" << udp_snapshot.last_completed_window_delta
        << " tcpWin=" << tcp_snapshot.window_delta
        << " tcpLast=" << tcp_snapshot.last_completed_window_delta
        << " fecWin=" << fec_snapshot.window_delta
        << " fecLast=" << fec_snapshot.last_completed_window_delta
-       << " fallbackFrames=" << lan.tcp_fallback_frames
+       << " fallbackAttempts=" << lan.fallback_attempts
+       << " fallbackQueued=" << lan.fallback_tcp_queued_frames
+       << " fallbackRejected=" << lan.fallback_tcp_rejected_frames
+       << " fallbackResolved=" << lan.fallback_resolved_attempts
        << " failed=" << lan.udp_frames_failed << "]"
        << " fallbackReasons[noBind=" << lan.fallback_no_bind_frames
        << " config=" << lan.fallback_config_frames
@@ -1468,18 +1514,27 @@ std::string HostController::build_diagnostic_locked() const {
        << " sessionGate=" << lan.fallback_session_gate_frames
        << " streamMismatch=" << lan.fallback_stream_mismatch_frames
        << " sendError=" << lan.fallback_send_error_frames << "]"
-       << " recovery[requests=" << recovery_snapshot.requests
-       << " peer=" << recovery_snapshot.peer_requests
-       << " congestion=" << recovery_snapshot.congestion_requests
-       << " client=" << recovery_snapshot.client_requests
-       << " completed=" << recovery_snapshot.completed
-       << " superseded=" << recovery_snapshot.superseded
-       << " pending=" << recovery_snapshot.pending
+       << " recovery[gen=" << st.idr_recovery_generation
+       << " requests=" << st.idr_recovery_requests
+       << " peer=" << st.idr_recovery_peer_requests
+       << " congestion=" << st.idr_recovery_congestion_requests
+       << " localMode=" << st.idr_recovery_local_mode_requests
+       << " firstWrite=" << st.idr_recovery_first_writes
+       << "(" << first_write_semantics << ")"
+       << " completed=" << st.idr_recovery_completed
+       << " active=" << st.idr_recovery_active_records
+       << " hasWait=" << (st.idr_recovery_has_last_wait ? "true" : "false")
        << " lastWaitMs="
-       << static_cast<double>(recovery_snapshot.last_wait_ns) / 1'000'000.0
+       << static_cast<double>(st.idr_recovery_last_wait_ns) / 1'000'000.0
        << " maxWaitMs="
-       << static_cast<double>(recovery_snapshot.max_wait_ns) / 1'000'000.0
-       << " source=" << recovery_snapshot.last_source << "]";
+       << static_cast<double>(st.idr_recovery_max_wait_ns) / 1'000'000.0
+       << " source=" << st.idr_recovery_last_source
+       << " waitSource=" << st.idr_recovery_last_wait_source
+       << " completedSource=" << st.idr_recovery_last_completed_source
+       << " requestSource=" << st.idr_recovery_last_request_source
+       << " localForcedKeyframes=" << st.local_forced_keyframe_requests
+       << "(unconfirmable)"
+       << " configFirstFrames=" << st.config_first_frame_requests << "]";
     if (ch->capture != nullptr) {
       ss << " captured=" << ch->capture->received_frame_count()
          << " encoded=" << ch->capture->encoded_frame_count()

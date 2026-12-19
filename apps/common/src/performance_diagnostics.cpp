@@ -45,31 +45,46 @@ CounterWindowSnapshot CounterWindow::snapshot(std::uint64_t now_ns) const
   out.cumulative = cumulative_;
   out.window_delta = window_delta_;
   out.last_completed_window_delta = last_completed_window_delta_;
+  out.last_completed_window_elapsed_ns =
+      last_completed_window_elapsed_ns_;
   out.epoch = epoch_;
   out.rollback_count = rollback_count_;
   out.window_started_ns = window_started_ns_;
   out.window_elapsed_ns = initialized_
-                              ? elapsed_between(window_started_ns_, now_ns)
+                              ? (window_delta_ == 0
+                                     ? elapsed_between(window_started_ns_, now_ns)
+                                     : elapsed_between(
+                                           window_coverage_started_ns_, now_ns))
                               : 0;
   out.rollback_detected = rollback_detected_;
   return out;
 }
 
 void CounterWindow::roll_if_due(std::uint64_t now_ns) noexcept {
-  if (!initialized_ || window_ns_ == 0 ||
-      now_ns < window_started_ns_ ||
-      now_ns - window_started_ns_ < window_ns_) {
+  if (!initialized_ || window_ns_ == 0 || now_ns < window_started_ns_) {
     return;
   }
-  // Preserve fixed tumbling boundaries even when sampling is sparse. At an
-  // exact boundary the sample closes the window that just ended; otherwise it
-  // starts the window containing `now_ns`. This keeps elapsed non-zero for a
-  // cross-window sample and avoids folding its delta into a shorter window.
   const std::uint64_t elapsed_ns = now_ns - window_started_ns_;
-  const std::uint64_t windows = elapsed_ns / window_ns_;
-  last_completed_window_delta_ = window_delta_;
+  if (elapsed_ns < window_ns_) {
+    return;
+  }
+
+  const std::uint64_t completed_windows = elapsed_ns / window_ns_;
+  if (completed_windows < 2) {
+    last_completed_window_delta_ = window_delta_;
+    last_completed_window_elapsed_ns_ =
+        window_delta_ == 0
+            ? 0
+            : elapsed_between(window_coverage_started_ns_,
+                              last_observation_ns_);
+  } else {
+    last_completed_window_delta_ = 0;
+    last_completed_window_elapsed_ns_ = 0;
+  }
+
+  window_started_ns_ += completed_windows * window_ns_;
+  window_coverage_started_ns_ = window_started_ns_;
   window_delta_ = 0;
-  window_started_ns_ += windows * window_ns_;
   rollback_detected_ = false;
 }
 
@@ -80,12 +95,13 @@ CounterWindowSnapshot CounterWindow::observe(std::uint64_t cumulative,
     cumulative_ = cumulative;
     last_cumulative_ = cumulative;
     window_started_ns_ = now_ns;
+    window_coverage_started_ns_ = now_ns;
+    last_observation_ns_ = now_ns;
     window_delta_ = cumulative;
     rollback_detected_ = false;
     return snapshot(now_ns);
   }
 
-  roll_if_due(now_ns);
   if (cumulative < last_cumulative_) {
     ++epoch_;
     ++rollback_count_;
@@ -94,20 +110,63 @@ CounterWindowSnapshot CounterWindow::observe(std::uint64_t cumulative,
     last_cumulative_ = cumulative;
     window_delta_ = 0;
     last_completed_window_delta_ = 0;
+    last_completed_window_elapsed_ns_ = 0;
     window_started_ns_ = now_ns;
+    window_coverage_started_ns_ = now_ns;
+    last_observation_ns_ = now_ns;
     return snapshot(now_ns);
   }
 
+  const std::uint64_t previous_observation_ns = last_observation_ns_;
   const std::uint64_t delta = cumulative - last_cumulative_;
+  const std::uint64_t elapsed_ns =
+      now_ns >= window_started_ns_ ? now_ns - window_started_ns_ : 0;
+  const bool exact_boundary =
+      initialized_ && window_ns_ != 0 && now_ns >= window_started_ns_ &&
+      elapsed_ns >= window_ns_ && elapsed_ns % window_ns_ == 0;
+  if (exact_boundary) {
+    cumulative_ = cumulative;
+    last_cumulative_ = cumulative;
+    if (elapsed_ns == window_ns_) {
+      if (delta != 0 && window_delta_ == 0) {
+        window_coverage_started_ns_ =
+            std::min(window_coverage_started_ns_, previous_observation_ns);
+      }
+      window_delta_ += delta;
+      last_completed_window_delta_ = window_delta_;
+      last_completed_window_elapsed_ns_ =
+          window_delta_ == 0
+              ? 0
+              : elapsed_between(window_coverage_started_ns_, now_ns);
+    } else {
+      last_completed_window_delta_ = delta;
+      last_completed_window_elapsed_ns_ =
+          delta == 0 ? 0 : elapsed_between(previous_observation_ns, now_ns);
+    }
+    last_observation_ns_ = now_ns;
+    window_started_ns_ = now_ns;
+    window_coverage_started_ns_ = now_ns;
+    window_delta_ = 0;
+    rollback_detected_ = false;
+    return snapshot(now_ns);
+  }
+
+  roll_if_due(now_ns);
+  if (delta != 0 && window_delta_ == 0) {
+    window_coverage_started_ns_ =
+        std::min(window_coverage_started_ns_, previous_observation_ns);
+  }
   cumulative_ = cumulative;
   last_cumulative_ = cumulative;
   window_delta_ += delta;
+  last_observation_ns_ = now_ns;
   return snapshot(now_ns);
 }
 
 CounterWindowSnapshot CounterWindow::sample(std::uint64_t now_ns) noexcept {
-  roll_if_due(now_ns);
-  return snapshot(now_ns);
+  CounterWindow snapshot_window = *this;
+  snapshot_window.roll_if_due(now_ns);
+  return snapshot_window.snapshot(now_ns);
 }
 
 void CounterWindow::reset(std::uint64_t now_ns) noexcept {
@@ -115,8 +174,11 @@ void CounterWindow::reset(std::uint64_t now_ns) noexcept {
   cumulative_ = 0;
   last_cumulative_ = 0;
   window_started_ns_ = now_ns;
+  window_coverage_started_ns_ = now_ns;
+  last_observation_ns_ = now_ns;
   window_delta_ = 0;
   last_completed_window_delta_ = 0;
+  last_completed_window_elapsed_ns_ = 0;
   initialized_ = false;
   rollback_detected_ = false;
 }
@@ -127,8 +189,11 @@ void CounterWindow::rebase(std::uint64_t cumulative,
   cumulative_ = cumulative;
   last_cumulative_ = cumulative;
   window_started_ns_ = now_ns;
+  window_coverage_started_ns_ = now_ns;
+  last_observation_ns_ = now_ns;
   window_delta_ = 0;
   last_completed_window_delta_ = 0;
+  last_completed_window_elapsed_ns_ = 0;
   initialized_ = true;
   rollback_detected_ = false;
 }

@@ -53,6 +53,44 @@ deskmate::protocol::IoResult LanLinkTransport::write(
   return res;
 }
 
+deskmate::protocol::IoResult LanLinkTransport::write_with_completion(
+    std::span<const std::uint8_t> source,
+    std::function<void(deskmate::protocol::WriteCompletion)> on_complete) {
+  if (!alive_.load(std::memory_order_acquire) || encrypted_io_ == nullptr) {
+    if (on_complete) {
+      on_complete(deskmate::protocol::WriteCompletion{
+          deskmate::protocol::IoStatus::Closed, source.size(), 0});
+    }
+    return {deskmate::protocol::IoStatus::Closed, 0};
+  }
+  auto wrapped =
+      [this, callback = std::move(on_complete)](
+          deskmate::protocol::WriteCompletion completion) mutable {
+        if (completion.status != deskmate::protocol::IoStatus::Ok ||
+            completion.completed_bytes != completion.requested_bytes) {
+          alive_.store(false, std::memory_order_release);
+          if (completion.status == deskmate::protocol::IoStatus::Error) {
+            std::lock_guard lock(error_mutex_);
+            last_error_ = "LAN encrypted TCP write error";
+          }
+        }
+        if (callback) {
+          callback(completion);
+        }
+      };
+  const auto res =
+      encrypted_io_->write_with_completion(source, std::move(wrapped));
+  if (res.status == deskmate::protocol::IoStatus::Closed ||
+      res.status == deskmate::protocol::IoStatus::Error) {
+    alive_.store(false, std::memory_order_release);
+    if (res.status == deskmate::protocol::IoStatus::Error) {
+      std::lock_guard lock(error_mutex_);
+      last_error_ = "LAN encrypted TCP write error";
+    }
+  }
+  return res;
+}
+
 void LanLinkTransport::cancel() {
   alive_.store(false, std::memory_order_release);
   if (udp_video_ != nullptr) {

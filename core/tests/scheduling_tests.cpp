@@ -2,11 +2,14 @@
 #include "deskmate/clock.hpp"
 #include "deskmate/message_stream.hpp"
 #include "deskmate/scheduler.hpp"
+#include "deskmate/session.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -67,6 +70,53 @@ class CaptureIo final : public deskmate::protocol::ByteIo {
 
  private:
   std::size_t write_chunk_size_;
+};
+
+class DeferredIo final : public deskmate::protocol::ByteIo {
+ public:
+  deskmate::protocol::IoResult read(std::span<std::uint8_t>) override {
+    return {deskmate::protocol::IoStatus::WouldBlock, 0};
+  }
+
+  deskmate::protocol::IoResult write(
+      std::span<const std::uint8_t> source) override {
+    return write_with_completion(source, {});
+  }
+
+  deskmate::protocol::IoResult write_with_completion(
+      std::span<const std::uint8_t> source,
+      std::function<void(deskmate::protocol::WriteCompletion)> on_complete)
+      override {
+    if (blocked) {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    const std::size_t amount = std::min(source.size(), write_chunk_size);
+    pending.push_back(PendingWrite{amount, std::move(on_complete)});
+    return {deskmate::protocol::IoStatus::Ok, amount};
+  }
+
+  void complete_next(deskmate::protocol::IoStatus status =
+                         deskmate::protocol::IoStatus::Ok,
+                     std::optional<std::size_t> completed = std::nullopt) {
+    auto write = std::move(pending.front());
+    pending.pop_front();
+    if (write.on_complete) {
+      write.on_complete(deskmate::protocol::WriteCompletion{
+          status, write.requested_bytes,
+          completed.value_or(status == deskmate::protocol::IoStatus::Ok
+                                 ? write.requested_bytes
+                                 : 0)});
+    }
+  }
+
+  struct PendingWrite {
+    std::size_t requested_bytes{};
+    std::function<void(deskmate::protocol::WriteCompletion)> on_complete;
+  };
+
+  std::deque<PendingWrite> pending;
+  std::size_t write_chunk_size{std::numeric_limits<std::size_t>::max()};
+  bool blocked{false};
 };
 
 std::vector<std::vector<std::uint8_t>> encoded_video_frame(
@@ -887,6 +937,957 @@ void test_recovery_completion_preserves_source_and_queue_timestamp() {
            clock.now_ns());
 }
 
+void test_output_stats_distinguish_enqueue_submit_complete_and_failure() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  DeferredIo io;
+  HostSendScheduler scheduler(io, clock, SendSchedulerConfig{.max_video_urbs = 4});
+  std::vector<std::uint8_t> payload(70, 0x5A);
+  const auto fragments = encoded_keyframe(10, payload);
+  CHECK_EQ(fragments.size(), 3U);
+
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = fragments,
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  auto stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_enqueued, 1U);
+  CHECK_EQ(stats.video_frames_submitted, 0U);
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  CHECK_EQ(stats.video_bytes_enqueued, fragments[0].size() +
+                                            fragments[1].size() +
+                                            fragments[2].size());
+
+  scheduler.pump();
+  CHECK_EQ(io.pending.size(), 3U);
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_enqueued, 1U);
+  CHECK_EQ(stats.video_frames_submitted, 1U);
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  CHECK_EQ(stats.video_bytes_submitted, stats.video_bytes_enqueued);
+  CHECK_EQ(stats.video_bytes_completed, 0U);
+
+  clock.advance_ns(100);
+  io.complete_next();
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  CHECK_EQ(stats.video_bytes_completed, 0U);
+  CHECK_EQ(stats.video_bytes_submitted, stats.video_bytes_enqueued);
+  clock.advance_ns(100);
+  io.complete_next();
+  CHECK_EQ(scheduler.output_stats().video_frames_completed, 0U);
+  clock.advance_ns(100);
+  io.complete_next();
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_completed, 1U);
+  CHECK_EQ(stats.video_frames_failed, 0U);
+  CHECK_EQ(stats.video_bytes_completed, stats.video_bytes_enqueued);
+
+  const auto failing_fragments = encoded_keyframe(11, payload);
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = failing_fragments,
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  scheduler.pump();
+  CHECK_EQ(io.pending.size(), 3U);
+  io.complete_next(IoStatus::Ok, failing_fragments[0].size() - 1U);
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_enqueued, 2U);
+  CHECK_EQ(stats.video_frames_submitted, 2U);
+  CHECK_EQ(stats.video_frames_completed, 1U);
+  CHECK_EQ(stats.video_frames_failed, 1U);
+  CHECK_EQ(stats.video_bytes_completed, stats.video_bytes_enqueued -
+                                            failing_fragments[0].size() -
+                                            failing_fragments[1].size() -
+                                            failing_fragments[2].size());
+  CHECK_EQ(stats.video_bytes_partial, failing_fragments[0].size() - 1U);
+  CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+}
+
+void test_would_block_and_interruption_are_not_complete_sends() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  DeferredIo io;
+  io.blocked = true;
+  HostSendScheduler scheduler(io, clock, SendSchedulerConfig{.max_video_urbs = 1});
+  scheduler.request_idr_from_peer(7);
+  CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+  const auto initial_records = scheduler.recovery_records();
+  CHECK_EQ(initial_records.size(), 1U);
+  CHECK(!initial_records[0].in_flight);
+  CHECK_EQ(initial_records[0].requested_at_ns, 0U);
+
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(20, std::vector<std::uint8_t>(70, 0x33)),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  scheduler.pump();
+  auto stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_enqueued, 1U);
+  CHECK_EQ(stats.video_frames_submitted, 0U);
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+  CHECK(!scheduler.last_recovery_completion().has_value());
+
+  clock.advance_ns(50);
+  io.blocked = false;
+  scheduler.pump();
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_submitted, 1U);
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  const auto blocked_records = scheduler.recovery_records();
+  CHECK_EQ(blocked_records.size(), 1U);
+  CHECK(blocked_records[0].in_flight);
+  CHECK_EQ(blocked_records[0].first_write_at_ns, 0U);
+
+  clock.advance_ns(50);
+  io.complete_next(IoStatus::Ok, 0);
+  stats = scheduler.output_stats();
+  CHECK_EQ(stats.video_frames_completed, 0U);
+  CHECK_EQ(stats.video_frames_failed, 1U);
+  CHECK(!scheduler.last_recovery_completion().has_value());
+  CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+}
+
+void test_recovery_records_are_bounded_and_keep_inflight_source() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  DeferredIo io;
+  HostSendScheduler scheduler(io, clock, SendSchedulerConfig{.max_video_urbs = 2});
+
+  for (std::uint32_t id = 1; id <= 32; ++id) {
+    clock.advance_ns(10);
+    scheduler.request_idr_from_peer(id);
+    CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+    const auto records = scheduler.recovery_records();
+    CHECK_EQ(records.size(), 1U);
+    CHECK_EQ(records[0].recovery_id, id);
+  }
+
+  clock.advance_ns(10);
+  scheduler.request_idr_from_peer(100);
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(30, std::vector<std::uint8_t>(70, 0x44)),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  scheduler.pump();
+  CHECK_EQ(io.pending.size(), 2U);
+  const auto in_flight_records = scheduler.recovery_records();
+  CHECK_EQ(in_flight_records.size(), 1U);
+  CHECK_EQ(in_flight_records[0].recovery_id, 100U);
+  CHECK(in_flight_records[0].in_flight);
+  const std::uint64_t requested_at = in_flight_records[0].requested_at_ns;
+
+  clock.advance_ns(100);
+  io.complete_next();
+  const auto after_first = scheduler.recovery_records();
+  CHECK_EQ(after_first.size(), 1U);
+  CHECK_EQ(after_first[0].first_write_at_ns, clock.now_ns());
+  CHECK_EQ(after_first[0].requested_at_ns, requested_at);
+
+  clock.advance_ns(100);
+  scheduler.request_idr_from_peer(101);
+  const auto both = scheduler.recovery_records();
+  CHECK_EQ(both.size(), 2U);
+  CHECK_EQ(both[0].recovery_id, 100U);
+  CHECK(both[0].in_flight);
+  CHECK_EQ(both[1].recovery_id, 101U);
+  CHECK(!both[1].in_flight);
+
+  scheduler.begin_stopping();
+  CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+  CHECK(!scheduler.last_recovery_completion().has_value());
+}
+
+void test_recovery_completion_waits_for_all_fragments_actual_write() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  DeferredIo io;
+  HostSendScheduler scheduler(io, clock, SendSchedulerConfig{.max_video_urbs = 4});
+
+  clock.advance_ns(1'000);
+  scheduler.request_idr_from_peer(77);
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(40, std::vector<std::uint8_t>(70, 0x55)),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  clock.advance_ns(1'000);
+  scheduler.pump();
+  CHECK_EQ(io.pending.size(), 3U);
+  CHECK(!scheduler.last_recovery_completion().has_value());
+
+  clock.advance_ns(1'000);
+  io.complete_next();
+  const auto records = scheduler.recovery_records();
+  CHECK_EQ(records.size(), 1U);
+  CHECK_EQ(records[0].first_write_at_ns, 3'000U);
+  CHECK(!scheduler.last_recovery_completion().has_value());
+
+  clock.advance_ns(1'000);
+  io.complete_next();
+  CHECK(!scheduler.last_recovery_completion().has_value());
+
+  clock.advance_ns(1'000);
+  io.complete_next();
+  CHECK(scheduler.last_recovery_completion().has_value());
+  CHECK_EQ(scheduler.last_recovery_completion()->recovery_id, 77U);
+  CHECK_EQ(scheduler.last_recovery_completion()->requested_at_ns, 1'000U);
+  CHECK_EQ(scheduler.last_recovery_completion()->first_write_at_ns, 3'000U);
+  CHECK_EQ(scheduler.last_recovery_completion()->completed_at_ns, 5'000U);
+  CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+}
+
+void test_recovery_timing_t0_and_late_read_invariants() {
+  using namespace deskmate::protocol;
+  // Scenario A: request@1000ns, first_write@3000ns, last_frag@5000ns, read@9000ns.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    clock.advance_ns(1'000);
+    scheduler.request_idr_from_peer(77);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(1, std::vector<std::uint8_t>(70, 0x55)),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    clock.advance_ns(1'000);  // t=2000
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 3U);
+    auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1U);
+    CHECK_EQ(st.peer_requests, 1U);
+    CHECK_EQ(st.first_writes, 0U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK(!st.has_last_wait);
+
+    clock.advance_ns(1'000);  // t=3000: first fragment completes
+    io.complete_next();
+    st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK(st.has_last_wait);
+    CHECK_EQ(st.last_wait_ns, 2'000U);
+    CHECK_EQ(st.max_wait_ns, 2'000U);
+    CHECK_EQ(static_cast<int>(st.last_wait_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+
+    clock.advance_ns(1'000);  // t=4000
+    io.complete_next();
+    CHECK_EQ(scheduler.recovery_stats().completed, 0U);
+
+    clock.advance_ns(1'000);  // t=5000: last fragment completes
+    io.complete_next();
+    clock.advance_ns(4'000);  // t=9000: read much later
+    const auto s1 = scheduler.recovery_stats();
+    clock.advance_ns(3'000);  // t=12000: second read must be identical
+    const auto s2 = scheduler.recovery_stats();
+    CHECK_EQ(s1.requests, 1U);
+    CHECK_EQ(s1.first_writes, 1U);
+    CHECK_EQ(s1.completed, 1U);
+    CHECK_EQ(s1.active_records, 0U);
+    CHECK(s1.has_last_wait);
+    CHECK_EQ(s1.last_wait_ns, 2'000U);
+    CHECK_EQ(s1.max_wait_ns, 2'000U);
+    CHECK_EQ(s2.requests, s1.requests);
+    CHECK_EQ(s2.first_writes, s1.first_writes);
+    CHECK_EQ(s2.completed, s1.completed);
+    CHECK_EQ(s2.last_wait_ns, s1.last_wait_ns);
+    CHECK_EQ(s2.max_wait_ns, s1.max_wait_ns);
+  }
+
+  // Scenario B: request@0ns, first_write@0ns (valid timestamp 0, never overwritten),
+  // plus partial write followed by begin_stopping() -> no completion.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    scheduler.request_idr_from_peer(1);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(2, std::vector<std::uint8_t>(70, 0x22)),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 3U);
+    io.complete_next();  // t=0ns
+    auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK(st.has_last_wait);
+    CHECK_EQ(st.last_wait_ns, 0U);
+
+    clock.advance_ns(500);
+    io.complete_next();  // second fragment at t=500 must NOT overwrite first_write@0
+    const auto recs = scheduler.recovery_records();
+    CHECK_EQ(recs.size(), 1U);
+    CHECK(recs[0].has_first_write);
+    CHECK_EQ(recs[0].first_write_at_ns, 0U);
+
+    // Stop before final fragment -> must NOT count as completed.
+    scheduler.begin_stopping();
+    st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK(!scheduler.last_recovery_completion().has_value());
+  }
+}
+
+void test_recovery_concurrency_reuse_supersede_and_generation_isolation() {
+  using namespace deskmate::protocol;
+  // 1. Queued keyframe marked & written in 1 pump (even if outer never sees pending).
+  {
+    ManualClock clock;
+    CaptureIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(1, {0x11, 0x22}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    clock.advance_ns(100);
+    scheduler.request_idr_from_peer(5);
+    clock.advance_ns(250);
+    scheduler.pump();
+    CHECK(!scheduler.idr_request().has_value());
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1U);
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 1U);
+    CHECK_EQ(st.last_wait_ns, 250U);
+  }
+
+  // 2. Two completions before read + same numeric ID reuse.
+  {
+    ManualClock clock;
+    CaptureIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    clock.advance_ns(100);
+    scheduler.request_idr_from_peer(7);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(10, {0x10}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    clock.advance_ns(300);
+    scheduler.pump();
+
+    clock.advance_ns(100);
+    scheduler.request_idr_from_peer(7);  // same numeric ID reused
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(11, {0x11}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    clock.advance_ns(500);
+    scheduler.pump();
+
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 2U);
+    CHECK_EQ(st.peer_requests, 2U);
+    CHECK_EQ(st.first_writes, 2U);
+    CHECK_EQ(st.completed, 2U);
+    CHECK_EQ(st.last_wait_ns, 500U);
+    CHECK_EQ(st.max_wait_ns, 500U);
+  }
+
+  // 3. A in flight while B arrives, out-of-order callback completion, paired sources.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    clock.advance_ns(1'000);
+    scheduler.request_idr_from_peer(10);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(20, {0xAA}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 1U);
+    auto cb_a = std::move(io.pending.front());
+    io.pending.pop_front();
+
+    clock.advance_ns(1'000);  // t=2000: B arrives as LocalModeRecovery while A is in-flight
+    scheduler.request_idr_local_mode_recovery(11);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(21, {0xBB}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 1U);
+    auto cb_b = std::move(io.pending.front());
+    io.pending.pop_front();
+    CHECK_EQ(scheduler.recovery_records().size(), 2U);
+
+    // B completes first at t=2500 (wait=500ns, LocalModeRecovery).
+    clock.advance_ns(500);
+    cb_b.on_complete(WriteCompletion{IoStatus::Ok, cb_b.requested_bytes,
+                                     cb_b.requested_bytes});
+    auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.completed, 1U);
+    CHECK_EQ(st.last_wait_ns, 500U);
+    CHECK_EQ(static_cast<int>(st.last_wait_source),
+             static_cast<int>(IdrRequestReason::LocalModeRecovery));
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::LocalModeRecovery));
+
+    // A completes second at t=4000 (wait=3000ns, PeerRequest).
+    clock.advance_ns(1'500);
+    cb_a.on_complete(WriteCompletion{IoStatus::Ok, cb_a.requested_bytes,
+                                     cb_a.requested_bytes});
+    st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 2U);
+    CHECK_EQ(st.peer_requests, 1U);
+    CHECK_EQ(st.local_mode_requests, 1U);
+    CHECK_EQ(st.first_writes, 2U);
+    CHECK_EQ(st.completed, 2U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(st.last_wait_ns, 3'000U);
+    CHECK_EQ(st.max_wait_ns, 3'000U);
+    CHECK_EQ(static_cast<int>(st.last_wait_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+  }
+
+  // 3b. Multiple frames for the same request must not overwrite first result or double-count.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    clock.advance_ns(1'000);
+    scheduler.request_idr_from_peer(42);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(25, {0x01, 0x02}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(26, {0x03, 0x04}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 2U);
+    clock.advance_ns(200);  // t=1200: first frame completes (wait=200)
+    io.complete_next();
+    clock.advance_ns(800);  // t=2000: second frame completes
+    io.complete_next();
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1U);
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 1U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(st.last_wait_ns, 200U);
+    CHECK_EQ(st.max_wait_ns, 200U);
+  }
+
+  // 4. 1000 consecutive superseding requests -> bounded active records, only last pending.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 2});
+    for (std::uint32_t id = 1; id <= 1000; ++id) {
+      clock.advance_ns(10);
+      scheduler.request_idr_from_peer(id);
+    }
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1000U);
+    CHECK_EQ(st.active_records, 1U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 1000U);
+  }
+
+  // 5. Late callback after reset_stream() must NOT pollute new generation.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 2});
+    clock.advance_ns(100);
+    scheduler.request_idr_from_peer(50);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(30, {0xCC}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 1U);
+    auto stale_cb = std::move(io.pending.front());
+    io.pending.pop_front();
+    const auto old_gen = scheduler.recovery_stats().generation;
+
+    scheduler.clear_started_video_streams();
+    const auto new_gen = scheduler.recovery_stats().generation;
+    CHECK(new_gen > old_gen);
+    CHECK_EQ(scheduler.recovery_stats().requests, 0U);
+
+    // Fire late callback from previous generation.
+    clock.advance_ns(5'000);
+    stale_cb.on_complete(WriteCompletion{IoStatus::Ok, stale_cb.requested_bytes,
+                                         stale_cb.requested_bytes});
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.generation, new_gen);
+    CHECK_EQ(st.requests, 0U);
+    CHECK_EQ(st.first_writes, 0U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK(!st.has_last_wait);
+  }
+}
+
+void test_host_session_local_mode_recovery_distinguishes_reason() {
+  using namespace deskmate::protocol;
+  struct Pipe {
+    std::vector<std::uint8_t> bytes;
+    std::size_t offset{0};
+    IoResult read(std::span<std::uint8_t> dst) {
+      if (offset >= bytes.size()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), bytes.size() - offset);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset), n,
+                  dst.begin());
+      offset += n;
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) {
+      bytes.insert(bytes.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+  };
+  struct PipeIo final : ByteIo {
+    Pipe& rx;
+    Pipe& tx;
+    PipeIo(Pipe& r, Pipe& t) : rx(r), tx(t) {}
+    IoResult read(std::span<std::uint8_t> d) override { return rx.read(d); }
+    IoResult write(std::span<const std::uint8_t> s) override {
+      return tx.write(s);
+    }
+  };
+
+  Pipe h2d, d2h;
+  PipeIo host_io(d2h, h2d), dev_io(h2d, d2h);
+  ManualClock clock;
+  HostSessionConfig hcfg;
+  hcfg.video_stream_id = 10U;
+  hcfg.capabilities.encoders = {VideoEncoder::H264};
+  hcfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  hcfg.capabilities.resolutions = {{1920, 1080, 60}};
+  hcfg.host_capabilities = HostCapabilities{
+      HostOs::MacOS, TrackpadBackend::SimulatedPhysics,
+      kInputCapMirrorDisplay};
+  DeviceSessionConfig dcfg;
+  dcfg.session_nonce = 0xCAFEBABEU;
+  dcfg.capabilities = hcfg.capabilities;
+
+  HostSession host(host_io, clock, hcfg, nullptr);
+  DeviceSession dev(dev_io, clock, dcfg, nullptr);
+  host.set_mirror_available(true);
+  host.start();
+  dev.start();
+  for (int i = 0; i < 16; ++i) {
+    dev.pump();
+    host.pump();
+  }
+  CHECK_EQ(static_cast<int>(host.state()), static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(host.send_video_frame(std::vector<std::uint8_t>{0x65}, 1U, true),
+           VideoSendStatus::Sent);
+  host.pump();
+  dev.pump();
+
+  clock.advance_ns(1'000);
+  CHECK_EQ(static_cast<int>(host.set_work_mode(WorkMode::MirrorDisplay)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  auto st = host.recovery_stats();
+  CHECK_EQ(st.requests, 1U);
+  CHECK_EQ(st.local_mode_requests, 1U);
+  CHECK_EQ(st.peer_requests, 0U);
+  CHECK_EQ(st.congestion_requests, 0U);
+  CHECK_EQ(static_cast<int>(st.last_request_source),
+           static_cast<int>(IdrRequestReason::LocalModeRecovery));
+
+  clock.advance_ns(2'500);
+  CHECK_EQ(host.send_video_frame(std::vector<std::uint8_t>{0x65}, 2U, true),
+           VideoSendStatus::Sent);
+  host.pump();
+  st = host.recovery_stats();
+  CHECK_EQ(st.first_writes, 1U);
+  CHECK_EQ(st.completed, 1U);
+  CHECK_EQ(st.last_wait_ns, 2'500U);
+  CHECK_EQ(static_cast<int>(st.last_wait_source),
+           static_cast<int>(IdrRequestReason::LocalModeRecovery));
+  CHECK_EQ(static_cast<int>(st.last_completed_source),
+           static_cast<int>(IdrRequestReason::LocalModeRecovery));
+}
+
+void test_recovery_id_compat_and_same_id_dedup_between_local_mode_and_peer() {
+  using namespace deskmate::protocol;
+  // 1a. LocalModeRecovery(0x80000001) + same-ID PeerRequest while pending ->
+  //     single acceptance preserving LocalModeRecovery; after completion, first
+  //     congestion advances wire recovery_id and keyframe prefix to 0x80000002.
+  {
+    ManualClock clock;
+    CaptureIo io;
+    HostSendScheduler scheduler(
+        io, clock,
+        SendSchedulerConfig{
+            .max_video_urbs = 4,
+            .max_pending_video_bytes = 0,
+        });
+    clock.advance_ns(1'000);
+    scheduler.request_idr_local_mode_recovery(0x80000001U);
+    clock.advance_ns(500);
+    scheduler.request_idr_from_peer(0x80000001U);
+
+    auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1U);
+    CHECK_EQ(st.local_mode_requests, 1U);
+    CHECK_EQ(st.peer_requests, 0U);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000001U);
+    CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+             static_cast<int>(IdrRequestReason::LocalModeRecovery));
+
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(1, {0x11, 0x22}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    clock.advance_ns(500);
+    scheduler.pump();
+    CHECK(!scheduler.idr_request().has_value());
+    st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 1U);
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::LocalModeRecovery));
+
+    // Trigger first congestion via queue bytes threshold (max_pending_video_bytes = 0).
+    io.bytes.clear();
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_video_frame(2, {0x33}),
+             }),
+             SchedulerQueueStatus::IdrRequired);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000002U);
+    CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+             static_cast<int>(IdrRequestReason::Congestion));
+
+    const std::vector<std::uint8_t> cong_payload{0x44, 0x55};
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(3, cong_payload),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    check_encoded_keyframe(io.bytes, cong_payload, 0x80000002U);
+  }
+
+  // 1b. LocalModeRecovery(0x80000001) alone (without any peer call) also
+  //     advances last_recovery_id_ so next congestion uses 0x80000002.
+  {
+    ManualClock clock;
+    CaptureIo io;
+    HostSendScheduler scheduler(
+        io, clock,
+        SendSchedulerConfig{
+            .max_video_urbs = 4,
+            .max_pending_video_bytes = 0,
+        });
+    scheduler.request_idr_local_mode_recovery(0x80000001U);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(1, {0xAA}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    io.bytes.clear();
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_video_frame(2, {0xBB}),
+             }),
+             SchedulerQueueStatus::IdrRequired);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000002U);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(3, {0xCC}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    check_encoded_keyframe(io.bytes, {0xCC}, 0x80000002U);
+  }
+
+  // 1c. Reverse same-ID dedup: PeerRequest(0x80000001) then
+  //     LocalModeRecovery(0x80000001) while pending -> still 1 acceptance,
+  //     preserves PeerRequest.
+  {
+    ManualClock clock;
+    CaptureIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    scheduler.request_idr_from_peer(0x80000001U);
+    scheduler.request_idr_local_mode_recovery(0x80000001U);
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 1U);
+    CHECK_EQ(st.peer_requests, 1U);
+    CHECK_EQ(st.local_mode_requests, 0U);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000001U);
+    CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+  }
+}
+
+void test_same_id_rebind_queued_keyframe_and_preserve_started_frame() {
+  using namespace deskmate::protocol;
+  // 2a. Congestion ID 1 (via queue bytes threshold) -> enqueue valid keyframe
+  //     without pump -> PeerRequest(1) supersedes -> pump & complete:
+  //     2 accepted instances, 1 first_write, 1 completed, seq & source belong
+  //     to PeerRequest, wait from PeerRequest acceptance, ending active == 0.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(
+        io, clock,
+        SendSchedulerConfig{
+            .max_video_urbs = 4,
+            .max_pending_video_bytes = 0,
+        });
+    clock.advance_ns(1'000);  // t=1000: trigger congestion ID 1
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_video_frame(1, {0x10}),
+             }),
+             SchedulerQueueStatus::IdrRequired);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 1U);
+    CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+             static_cast<int>(IdrRequestReason::Congestion));
+
+    // Enqueue valid keyframe without pumping.
+    clock.advance_ns(1'000);  // t=2000
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(2, {0x20, 0x21}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+
+    // Later accept PeerRequest(1) before pump -> rebind queued unstarted keyframe.
+    clock.advance_ns(1'000);  // t=3000
+    scheduler.request_idr_from_peer(1U);
+    CHECK(scheduler.idr_request().has_value());
+    CHECK_EQ(scheduler.idr_request()->recovery_id, 1U);
+    CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+    CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+
+    // Pump pops first fragment & clears pending without losing the new instance.
+    clock.advance_ns(500);  // t=3500
+    scheduler.pump();
+    CHECK(!scheduler.idr_request().has_value());
+    CHECK_EQ(io.pending.size(), 1U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 1U);
+    CHECK_EQ(scheduler.recovery_stats().active_records, 1U);
+
+    // Complete at t=4500 -> wait = 4500 - 3000 = 1500ns, seq=2, PeerRequest.
+    clock.advance_ns(1'000);  // t=4500
+    io.complete_next();
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 2U);
+    CHECK_EQ(st.congestion_requests, 1U);
+    CHECK_EQ(st.peer_requests, 1U);
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 1U);
+    CHECK(st.has_last_wait);
+    CHECK_EQ(st.last_wait_sequence_id, 2U);
+    CHECK_EQ(static_cast<int>(st.last_wait_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+    CHECK_EQ(st.last_wait_ns, 1'500U);
+    CHECK(st.has_last_completion);
+    CHECK_EQ(st.last_completed_sequence_id, 2U);
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+    CHECK_EQ(st.last_completed_wait_ns, 1'500U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+  }
+
+  // 2b. Counterexample: already-started frame waiting for callback must keep
+  //     its original Congestion ownership even when same-ID PeerRequest arrives.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(
+        io, clock,
+        SendSchedulerConfig{
+            .max_video_urbs = 4,
+            .max_pending_video_bytes = 0,
+        });
+    clock.advance_ns(1'000);  // t=1000: congestion ID 1
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_video_frame(1, {0x10}),
+             }),
+             SchedulerQueueStatus::IdrRequired);
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(2, {0x20, 0x21}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    // Pump starts writing the congestion frame; callback is deferred in DeferredIo.
+    clock.advance_ns(500);  // t=1500
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 1U);
+    CHECK(!scheduler.idr_request().has_value());
+
+    // Same-ID PeerRequest(1) arrives while old frame is already in-flight waiting
+    // for callback -> creates seq=2 without rebinding the started old frame.
+    clock.advance_ns(1'000);  // t=2500
+    scheduler.request_idr_from_peer(1U);
+    CHECK_EQ(scheduler.recovery_stats().requests, 2U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 2U);
+
+    // Complete the old frame at t=3000 -> must report seq=1 (Congestion, wait=2000ns).
+    clock.advance_ns(500);  // t=3000
+    io.complete_next();
+    auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 1U);
+    CHECK_EQ(st.completed, 1U);
+    CHECK_EQ(st.last_wait_sequence_id, 1U);
+    CHECK_EQ(static_cast<int>(st.last_wait_source),
+             static_cast<int>(IdrRequestReason::Congestion));
+    CHECK_EQ(st.last_wait_ns, 2'000U);
+    CHECK_EQ(st.last_completed_sequence_id, 1U);
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::Congestion));
+    CHECK_EQ(st.active_records, 1U);  // PeerRequest(1) still pending
+
+    // Enqueue & complete PeerRequest(1) frame at t=3600 -> seq=2, wait=1100ns.
+    CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                 .fragments = encoded_keyframe(3, {0x30}),
+                 .keyframe = true,
+             }),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    clock.advance_ns(600);  // t=3600
+    io.complete_next();
+    st = scheduler.recovery_stats();
+    CHECK_EQ(st.first_writes, 2U);
+    CHECK_EQ(st.completed, 2U);
+    CHECK_EQ(st.last_completed_sequence_id, 2U);
+    CHECK_EQ(static_cast<int>(st.last_completed_source),
+             static_cast<int>(IdrRequestReason::PeerRequest));
+    CHECK_EQ(st.last_completed_wait_ns, 1'100U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+  }
+}
+
+void test_deferred_65_inflight_reverse_completion_and_invalidation_isolation() {
+  using namespace deskmate::protocol;
+  // 3a. 65 distinct requests each submit a frame; DeferredIo holds all 65
+  //     callbacks and completes them in reverse order.
+  {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    for (std::uint32_t i = 1; i <= 65; ++i) {
+      clock.advance_ns(100);
+      scheduler.request_idr_from_peer(i);
+      CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                   .fragments = encoded_keyframe(i, {0x55}),
+                   .keyframe = true,
+               }),
+               SchedulerQueueStatus::Queued);
+      scheduler.pump();
+    }
+    CHECK_EQ(io.pending.size(), 65U);
+    CHECK_EQ(scheduler.recovery_stats().active_records, 65U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 65U);
+    CHECK_EQ(scheduler.recovery_records().size(), 64U);
+
+    // Complete all 65 callbacks in reverse order.
+    while (!io.pending.empty()) {
+      clock.advance_ns(10);
+      auto cb = std::move(io.pending.back());
+      io.pending.pop_back();
+      cb.on_complete(WriteCompletion{IoStatus::Ok, cb.requested_bytes,
+                                     cb.requested_bytes});
+    }
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, 65U);
+    CHECK_EQ(st.first_writes, 65U);
+    CHECK_EQ(st.completed, 65U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+    CHECK(scheduler.recovery_records().empty());
+  }
+
+  // 3b/3c/3d. 65 in-flight requests followed by stream switch, stop, and
+  //           discard invalidation -> late old callbacks must not pollute stats.
+  auto run_invalidation_case = [](int mode) {
+    ManualClock clock;
+    DeferredIo io;
+    HostSendScheduler scheduler(io, clock,
+                                SendSchedulerConfig{.max_video_urbs = 4});
+    for (std::uint32_t i = 1; i <= 65; ++i) {
+      clock.advance_ns(100);
+      scheduler.request_idr_from_peer(i);
+      CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+                   .fragments = encoded_keyframe(i, {0x55}),
+                   .keyframe = true,
+               }),
+               SchedulerQueueStatus::Queued);
+      scheduler.pump();
+    }
+    CHECK_EQ(io.pending.size(), 65U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 65U);
+    CHECK_EQ(scheduler.recovery_records().size(), 64U);
+
+    if (mode == 0) {
+      scheduler.clear_started_video_streams();
+    } else if (mode == 1) {
+      scheduler.begin_stopping();
+    } else {
+      scheduler.discard_pending_video_frames();
+    }
+
+    while (!io.pending.empty()) {
+      clock.advance_ns(10);
+      auto cb = std::move(io.pending.back());
+      io.pending.pop_back();
+      cb.on_complete(WriteCompletion{IoStatus::Ok, cb.requested_bytes,
+                                     cb.requested_bytes});
+    }
+    const auto st = scheduler.recovery_stats();
+    CHECK_EQ(st.requests, mode == 0 ? 0U : 65U);
+    CHECK_EQ(st.first_writes, 0U);
+    CHECK_EQ(st.completed, 0U);
+    CHECK_EQ(st.active_records, 0U);
+    CHECK_EQ(scheduler.pending_recovery_count(), 0U);
+    CHECK(!st.has_last_wait);
+    CHECK(!st.has_last_completion);
+    CHECK(!scheduler.last_recovery_completion().has_value());
+  };
+  run_invalidation_case(0);  // stream switch
+  run_invalidation_case(1);  // stop
+  run_invalidation_case(2);  // discard
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -934,6 +1935,26 @@ int main() {
        test_low_priority_queue_is_bounded_and_does_not_inflate_video_bytes},
       {"recovery completion preserves source and queue timestamp",
        test_recovery_completion_preserves_source_and_queue_timestamp},
+      {"output stats distinguish enqueue submit complete and failure",
+       test_output_stats_distinguish_enqueue_submit_complete_and_failure},
+      {"would block and interruption are not complete sends",
+       test_would_block_and_interruption_are_not_complete_sends},
+      {"recovery records are bounded and keep inflight source",
+       test_recovery_records_are_bounded_and_keep_inflight_source},
+      {"recovery completion waits for all fragments actual write",
+       test_recovery_completion_waits_for_all_fragments_actual_write},
+      {"recovery timing t0 and late read invariants",
+       test_recovery_timing_t0_and_late_read_invariants},
+      {"recovery concurrency reuse supersede and generation isolation",
+       test_recovery_concurrency_reuse_supersede_and_generation_isolation},
+      {"host session local mode recovery distinguishes reason",
+       test_host_session_local_mode_recovery_distinguishes_reason},
+      {"recovery id compat and same-id dedup between local mode and peer",
+       test_recovery_id_compat_and_same_id_dedup_between_local_mode_and_peer},
+      {"same-id rebind queued keyframe and preserve started frame",
+       test_same_id_rebind_queued_keyframe_and_preserve_started_frame},
+      {"deferred 65 inflight reverse completion and invalidation isolation",
+       test_deferred_65_inflight_reverse_completion_and_invalidation_isolation},
   };
   for (const auto& test : tests) {
     const int before = failures;

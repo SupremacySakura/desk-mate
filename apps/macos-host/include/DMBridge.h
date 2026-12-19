@@ -291,6 +291,10 @@ typedef struct DMLanLinkMetrics {
     uint64_t fallback_session_gate_frames;
     uint64_t fallback_stream_mismatch_frames;
     uint64_t fallback_send_error_frames;
+    uint64_t fallback_attempts;
+    uint64_t fallback_tcp_queued_frames;
+    uint64_t fallback_tcp_rejected_frames;
+    uint64_t fallback_resolved_attempts;
 } DMLanLinkMetrics;
 
 /* Enables or disables the private-LAN TCP/UDP-FEC host service. Returns 0 on success. */

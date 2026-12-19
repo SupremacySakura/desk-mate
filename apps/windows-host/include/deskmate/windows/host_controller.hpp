@@ -144,6 +144,7 @@ class HostController {
   [[nodiscard]] std::string diagnostic_text();
 
  private:
+  friend struct HostControllerTestAccess;
   struct LinkChannel {
     std::uint64_t link_id{};
     std::string key;
@@ -230,6 +231,10 @@ class HostController {
     deskmate::platform::CounterWindow capture_window;
     deskmate::platform::CounterWindow encode_window;
     deskmate::platform::CounterWindow send_window;
+    deskmate::platform::CounterWindow udp_frames_window;
+    deskmate::platform::CounterWindow tcp_frames_written_window;
+    deskmate::platform::CounterWindow usb_submit_accepted_window;
+    deskmate::platform::CounterWindow scheduler_enqueued_window;
     deskmate::platform::CounterWindow udp_bytes_window;
     deskmate::platform::CounterWindow tcp_bytes_window;
     deskmate::platform::CounterWindow fec_window;
@@ -240,7 +245,6 @@ class HostController {
     deskmate::platform::CounterWindow usb_congestion_window;
     deskmate::platform::CounterWindow send_backpressure_window;
     deskmate::platform::CounterWindow reconnect_window;
-    deskmate::platform::RecoveryRequestTracker recovery_tracker;
     deskmate::platform::RecentDisconnect last_disconnect{};
     deskmate::platform::ReconnectTiming reconnect_timing{};
     std::uint64_t session_generation{0};
@@ -250,14 +254,9 @@ class HostController {
     std::uint64_t previous_keyframes{0};
     std::uint64_t previous_mft_congestion{0};
     std::uint64_t previous_send_backpressure{0};
-    std::uint64_t previous_idr_completed{0};
     std::uint64_t previous_reconnects{0};
     bool send_backpressure_active{false};
     bool mft_congestion_active{false};
-    std::uint64_t observed_recovery_id{0};
-    std::uint64_t local_recovery_seq{0};
-    std::uint64_t local_recovery_id{0};
-    bool local_recovery_pending{false};
     std::uint64_t write_blocked_events{0};
     std::uint64_t last_write_blocked_count{0};
     std::chrono::steady_clock::time_point reconnect_started_at{};

@@ -339,13 +339,97 @@ int main() {
         }
         CHECK(lan_streaming);
         {
+          // Exercise live macOS BridgeSession LAN fallback accounting:
+          // 1) P-frame before first IDR -> UDP falls back (no bind) and TCP
+          //    rejects with IdrRequired (attempt=1, rejected=1, queued=0).
+          const std::array<std::uint8_t, 8> p_frame = {
+              0x00, 0x00, 0x00, 0x01, 0x41, 0x11, 0x22, 0x33};
+          CHECK(dm_bridge_submit_video_for_link(
+                    bridge, lan_link->link_id, p_frame.data(), p_frame.size(),
+                    1000U, 0) == 0);
+          for (int i = 0; i < 60 &&
+                          lan_link->lan_fallback_attempts.load() < 1U;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->lan_fallback_attempts.load() >= 1U);
+          CHECK(lan_link->lan_fallback_tcp_rejected_frames.load() >= 1U);
+          CHECK(lan_link->lan_fallback_tcp_queued_frames.load() == 0U);
+          CHECK(lan_link->lan_udp_frames_sent.load() == 0U);
+
+          // 2) IDR frame -> UDP falls back (no bind) and TCP enqueues + writes.
+          const std::array<std::uint8_t, 8> idr_frame = {
+              0x00, 0x00, 0x00, 0x01, 0x65, 0x44, 0x55, 0x66};
+          CHECK(dm_bridge_submit_video_for_link(
+                    bridge, lan_link->link_id, idr_frame.data(),
+                    idr_frame.size(), 2000U, 1) == 0);
+          for (int i = 0; i < 100 &&
+                          lan_link->scheduler_video_frames_completed.load() < 1U;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->lan_fallback_tcp_queued_frames.load() >= 1U);
+          CHECK(lan_link->scheduler_video_frames_enqueued.load() >= 1U);
+          CHECK(lan_link->scheduler_video_frames_completed.load() >= 1U);
+          CHECK(lan_link->lan_udp_frames_sent.load() == 0U);
+
+          DMLanLinkMetrics lm{};
+          CHECK(dm_bridge_link_lan_metrics(bridge, lan_link->link_id, &lm) != 0);
+          CHECK(lm.fallback_attempts >= 2U);
+          CHECK(lm.fallback_tcp_queued_frames >= 1U);
+          CHECK(lm.fallback_tcp_rejected_frames >= 1U);
+          CHECK(lm.fallback_resolved_attempts == lm.fallback_attempts);
+
           const std::string snap = take_cstr(dm_bridge_snapshot(bridge));
-          CHECK(snap.find("\"lanUdpBytesSent\":") != std::string::npos);
-          CHECK(snap.find("\"lanUdpDataBytesSent\":") != std::string::npos);
-          CHECK(snap.find("\"lanUdpFecBytesSent\":") != std::string::npos);
-          CHECK(snap.find("\"lanUdpDatagramsSent\":") != std::string::npos);
-          CHECK(snap.find("\"lanUdpFramesFailed\":") != std::string::npos);
-          CHECK(snap.find("\"lanUdpPartialBytesSent\":") != std::string::npos);
+          const std::uint64_t expected_tcp_frames =
+              lan_link->scheduler_video_frames_completed.load();
+          const std::uint64_t expected_tcp_bytes =
+              lan_link->scheduler_video_bytes_completed.load();
+          CHECK(expected_tcp_frames >= 1U);
+          CHECK(expected_tcp_bytes > 0U);
+          CHECK(snap.find("\"lanUdpBytesSent\":0") != std::string::npos);
+          CHECK(snap.find("\"udpFramesCompleted\":0") != std::string::npos);
+          CHECK(snap.find("\"udpFramesCompletedWindow\":0") !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackAttempts\":" +
+                          std::to_string(lm.fallback_attempts)) !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackTcpQueuedFrames\":" +
+                          std::to_string(lm.fallback_tcp_queued_frames)) !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackTcpRejectedFrames\":" +
+                          std::to_string(lm.fallback_tcp_rejected_frames)) !=
+                std::string::npos);
+          CHECK(snap.find("\"lanFallbackResolvedAttempts\":" +
+                          std::to_string(lm.fallback_resolved_attempts)) !=
+                std::string::npos);
+          CHECK(snap.find("\"tcpFramesWritten\":" +
+                          std::to_string(expected_tcp_frames)) !=
+                std::string::npos);
+          CHECK(snap.find("\"tcpFramesWrittenWindow\":") != std::string::npos);
+          CHECK(snap.find("\"tcpBytesWritten\":" +
+                          std::to_string(expected_tcp_bytes)) !=
+                std::string::npos);
+          CHECK(snap.find("\"schedulerBytesCompleted\":" +
+                          std::to_string(expected_tcp_bytes)) !=
+                std::string::npos);
+          CHECK(snap.find("\"usbFramesSubmitAccepted\":0") !=
+                std::string::npos);
+          CHECK(snap.find("\"usbBytesSubmitAccepted\":0") != std::string::npos);
+          CHECK(snap.find("\"usbCompletionAvailable\":false") !=
+                std::string::npos);
+          CHECK(snap.find("\"schedulerFramesEnqueued\":") != std::string::npos);
+          CHECK(snap.find("\"schedulerFramesFailed\":") != std::string::npos);
+          CHECK(snap.find("\"schedulerFramesDropped\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpDataBytesSent\":0") != std::string::npos);
+          CHECK(snap.find("\"lanUdpFecBytesSent\":0") != std::string::npos);
+          CHECK(snap.find("\"lanUdpDatagramsSent\":0") != std::string::npos);
+          CHECK(snap.find("\"lanUdpFramesFailed\":0") != std::string::npos);
+          CHECK(snap.find("\"lanUdpPartialBytesSent\":0") != std::string::npos);
           CHECK(snap.find("\"lanFallbackConfigFrames\":") != std::string::npos);
           CHECK(snap.find("\"lanFallbackTooLargeFrames\":") != std::string::npos);
           CHECK(snap.find("\"lanFallbackSessionGateFrames\":") !=
@@ -354,6 +438,81 @@ int main() {
                 std::string::npos);
           CHECK(snap.find("\"lanFallbackSendErrorFrames\":") !=
                 std::string::npos);
+          CHECK(snap.find("\"idrRecoveryFirstWriteSemantics\":\"record_written\"") !=
+                std::string::npos);
+          CHECK(snap.find("\"configFirstFrameRequests\":0") !=
+                std::string::npos);
+
+          // 3) Peer IDR request over live LAN session -> verify paired source,
+          //    wait tracking, and non-mutating repeated dm_bridge_snapshot().
+          for (int i = 0;
+               i < 100 &&
+               dev_session.state() != deskmate::protocol::SessionState::Streaming;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(dev_session.state() ==
+                deskmate::protocol::SessionState::Streaming);
+          CHECK(dev_session.request_idr() ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 60; ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            {
+              std::lock_guard lock(lan_link->idr_diag_mutex);
+              if (lan_link->idr_recovery_stats.requests >= 1U) {
+                break;
+              }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(dm_bridge_submit_video_for_link(
+                    bridge, lan_link->link_id, idr_frame.data(),
+                    idr_frame.size(), 3000U, 1) == 0);
+          for (int i = 0; i < 100; ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            {
+              std::lock_guard lock(lan_link->idr_diag_mutex);
+              if (lan_link->idr_recovery_stats.completed >= 1U) {
+                break;
+              }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          const std::string snap_idr1 = take_cstr(dm_bridge_snapshot(bridge));
+          const std::string snap_idr2 = take_cstr(dm_bridge_snapshot(bridge));
+          CHECK(snap_idr1.find("\"idrRecoveryRequests\":1") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryPeerRequests\":1") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryCongestionRequests\":0") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryLocalModeRequests\":0") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryFirstWrites\":1") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryCompleted\":1") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryHasLastWait\":true") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryLastSource\":\"peer_request\"") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryLastWaitSource\":\"peer_request\"") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryLastCompletedSource\":\"peer_request\"") !=
+                std::string::npos);
+          CHECK(snap_idr1.find("\"idrRecoveryFirstWriteSemantics\":\"record_written\"") !=
+                std::string::npos);
+          // Repeated snapshot reads must not mutate recovery counts or wait.
+          CHECK(extract_json_int(snap_idr2, "idrRecoveryRequests") ==
+                extract_json_int(snap_idr1, "idrRecoveryRequests"));
+          CHECK(extract_json_int(snap_idr2, "idrRecoveryCompleted") ==
+                extract_json_int(snap_idr1, "idrRecoveryCompleted"));
+          CHECK(extract_json_int(snap_idr2, "idrRecoveryLastWaitNs") ==
+                extract_json_int(snap_idr1, "idrRecoveryLastWaitNs"));
         }
 
         // Simulate same-device USB plug-in -> LAN must be silenced with intent (0, 0).
