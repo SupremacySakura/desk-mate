@@ -632,7 +632,7 @@ VideoDecoder::pending_keyframe_request_source() const
 
 void VideoDecoder::complete_keyframe_request(
     std::int64_t now_ns, IdrRequestResult result,
-    std::optional<platform::RecoveryRequestSource> source)
+    platform::RecoveryRequestSource source)
 {
     std::lock_guard lock(mutex_);
     recovery_policy_.CompleteKeyframeRequest(now_ns, result, source);
