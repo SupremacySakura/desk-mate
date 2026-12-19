@@ -1330,9 +1330,531 @@ void test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback() {
   }
 }
 
+struct VirtualPacingHarness {
+  std::int64_t now_us{1'000'000};
+  std::size_t now_calls{0};
+  std::size_t wait_calls{0};
+  std::int64_t cumulative_wait_us{0};
+  std::vector<std::int64_t> wait_deadlines_us;
+  std::vector<std::int64_t> wait_durations_us;
+  std::vector<std::size_t> sent_indices;
+  std::vector<std::int64_t> sent_times_us;
+  std::vector<std::vector<std::uint8_t>> sent_payloads;
+  // Event log: true = wait, false = send. Used to prove no wait occurs after
+  // the last shard or after a failed shard.
+  std::vector<bool> event_is_wait;
+
+  deskmate::platform::LanPacingTimePoint now() noexcept {
+    ++now_calls;
+    return deskmate::platform::LanPacingTimePoint(
+        std::chrono::microseconds(now_us));
+  }
+
+  void sleep_until(deskmate::platform::LanPacingTimePoint deadline,
+                   std::int64_t oversleep_us) {
+    const std::int64_t target_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            deadline.time_since_epoch())
+            .count();
+    CHECK(now_us < target_us);
+    const std::int64_t actual_wake_us = target_us + oversleep_us;
+    const std::int64_t waited = actual_wake_us - now_us;
+    ++wait_calls;
+    cumulative_wait_us += waited;
+    wait_deadlines_us.push_back(target_us);
+    wait_durations_us.push_back(waited);
+    event_is_wait.push_back(true);
+    now_us = actual_wake_us;
+  }
+
+  deskmate::protocol::IoResult send_ok(
+      std::size_t idx, std::span<const std::uint8_t> dgram,
+      std::int64_t send_cost_us = 0) {
+    sent_indices.push_back(idx);
+    sent_times_us.push_back(now_us);
+    sent_payloads.emplace_back(dgram.begin(), dgram.end());
+    event_is_wait.push_back(false);
+    now_us += send_cost_us;
+    return {deskmate::protocol::IoStatus::Ok, dgram.size()};
+  }
+};
+
+std::vector<std::vector<std::uint8_t>> make_synthetic_shards(
+    std::size_t count, std::size_t shard_bytes = 64U) {
+  std::vector<std::vector<std::uint8_t>> out;
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::vector<std::uint8_t> d(shard_bytes,
+                                static_cast<std::uint8_t>((i * 7u + 3u) & 0xFFu));
+    d[0] = static_cast<std::uint8_t>(i & 0xFFu);
+    d[1] = static_cast<std::uint8_t>((i >> 8u) & 0xFFu);
+    out.push_back(std::move(d));
+  }
+  return out;
+}
+
+std::uint32_t fragmenter_pacing_interval(std::size_t total_shards) noexcept {
+  if (total_shards > deskmate::lan::kLanPacingShardThreshold) {
+    return static_cast<std::uint32_t>(
+        deskmate::lan::kLanPacingMaxSpreadUs / (total_shards - 1U));
+  }
+  return 0U;
+}
+
+void test_udp_pacing_virtual_clock_shard_counts_and_fast_path() {
+  using namespace deskmate::platform;
+
+  const std::array<std::size_t, 6> shard_counts = {1U, 12U, 13U, 64U, 200U, 255U};
+  for (const std::size_t total : shard_counts) {
+    const auto shards = make_synthetic_shards(total, 1248U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(total);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(total, pacing_us);
+
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, total, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, total) ==
+          LanVideoSendOutcome::UdpSent);
+    CHECK(metrics.udp_frames_sent == 1U);
+    CHECK(metrics.udp_frames_failed == 0U);
+    CHECK(metrics.fallback_attempts == 0U);
+    CHECK(metrics.udp_datagrams_sent == total);
+    CHECK(metrics.udp_bytes_sent == total * 1248U);
+    CHECK(h.sent_indices.size() == total);
+    CHECK(h.sent_payloads == shards);
+    for (std::size_t i = 0; i < total; ++i) {
+      CHECK(h.sent_indices[i] == i);
+    }
+    CHECK(!h.event_is_wait.empty() && !h.event_is_wait.back());
+
+    if (total <= deskmate::lan::kLanPacingShardThreshold) {
+      CHECK(!plan.enabled);
+      CHECK(plan.interval_us == 0U);
+      CHECK(h.now_calls == 0U);
+      CHECK(h.wait_calls == 0U);
+      CHECK(h.cumulative_wait_us == 0);
+      for (std::size_t i = 0; i < total; ++i) {
+        CHECK(h.sent_times_us[i] == start_us);
+      }
+    } else {
+      CHECK(plan.enabled);
+      CHECK(plan.interval_us == std::min<std::uint32_t>(pacing_us, 250U));
+      CHECK(h.wait_calls == total - 1U);
+      CHECK(h.sent_times_us[0] == start_us);
+      const std::int64_t expected_total =
+          static_cast<std::int64_t>(total - 1U) * plan.interval_us;
+      CHECK(expected_total <=
+            static_cast<std::int64_t>(deskmate::lan::kLanPacingMaxSpreadUs));
+      CHECK(h.cumulative_wait_us == expected_total);
+      CHECK(h.now_us == start_us + expected_total);
+      for (std::size_t i = 0; i < total; ++i) {
+        const auto planned = compute_lan_udp_shard_deadline(
+            LanPacingTimePoint(std::chrono::microseconds(start_us)), i, plan);
+        const std::int64_t planned_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                planned.time_since_epoch())
+                .count();
+        CHECK(planned_us - start_us <=
+              static_cast<std::int64_t>(deskmate::lan::kLanPacingMaxSpreadUs));
+        CHECK(h.sent_times_us[i] == planned_us);
+      }
+    }
+  }
+
+  // Fast path also applies when pacing_interval_us == 0 even above threshold.
+  {
+    const auto shards = make_synthetic_shards(20U);
+    VirtualPacingHarness h;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 20U, /*pacing_interval_us=*/0U,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.now_calls == 0U);
+    CHECK(h.wait_calls == 0U);
+    CHECK(h.sent_indices.size() == 20U);
+  }
+
+  // Interval cap (250us) and cumulative spread cap (2500us) when caller passes
+  // an oversized pacing interval.
+  {
+    const auto shards = make_synthetic_shards(20U);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(20U, 500U);
+    CHECK(plan.enabled);
+    CHECK(plan.interval_us == 250U);
+
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 20U, /*pacing_interval_us=*/500U,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    // Deadlines 1..10 are 250..2500us; shards 11..19 are capped at 2500us so
+    // now == 2500us already meets their deadline (zero extra waits).
+    CHECK(h.wait_calls == 10U);
+    CHECK(h.cumulative_wait_us == 2500);
+    CHECK(h.now_us == start_us + 2500);
+    CHECK(!h.event_is_wait.back());
+  }
+}
+
+void test_udp_pacing_virtual_clock_oversleep_and_send_cost() {
+  using namespace deskmate::platform;
+
+  // Oversleep +100us and +1000us (1ms) per wake across 13, 64, 200, 255 shards.
+  const std::array<std::size_t, 4> counts = {13U, 64U, 200U, 255U};
+  const std::array<std::int64_t, 2> oversleeps = {100, 1000};
+
+  for (const std::size_t total : counts) {
+    const auto shards = make_synthetic_shards(total);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(total);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(total, pacing_us);
+
+    for (const std::int64_t oversleep_us : oversleeps) {
+      VirtualPacingHarness h;
+      const std::int64_t start_us = h.now_us;
+      const auto acc = send_lan_udp_paced_shards(
+          shards, total, pacing_us,
+          [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+            return h.send_ok(idx, dgram);
+          },
+          [&]() noexcept { return h.now(); },
+          [&](LanPacingTimePoint deadline) {
+            h.sleep_until(deadline, oversleep_us);
+          });
+
+      CHECK(!acc.failed);
+      CHECK(h.sent_indices.size() == total);
+      CHECK(h.sent_payloads == shards);
+      CHECK(!h.event_is_wait.back());
+
+      // Simulate exact expected non-accumulating deadline trajectory and verify
+      // every shard's send time, wait count, and cumulative wait match.
+      std::int64_t sim_now = start_us;
+      std::size_t expected_waits = 0;
+      std::int64_t expected_cum_wait = 0;
+      const std::int64_t max_deadline =
+          start_us +
+          static_cast<std::int64_t>(std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(total - 1U) * plan.interval_us,
+              deskmate::lan::kLanPacingMaxSpreadUs));
+
+      for (std::size_t i = 0; i < total; ++i) {
+        CHECK(h.sent_indices[i] == i);
+        if (i > 0U) {
+          const std::int64_t dl =
+              start_us +
+              static_cast<std::int64_t>(std::min<std::uint64_t>(
+                  static_cast<std::uint64_t>(i) * plan.interval_us,
+                  deskmate::lan::kLanPacingMaxSpreadUs));
+          if (sim_now < dl) {
+            const std::int64_t wake = dl + oversleep_us;
+            expected_cum_wait += (wake - sim_now);
+            sim_now = wake;
+            ++expected_waits;
+          }
+        }
+        CHECK(h.sent_times_us[i] == sim_now);
+      }
+      CHECK(h.wait_calls == expected_waits);
+      CHECK(h.cumulative_wait_us == expected_cum_wait);
+      // Total frame time stays bounded by max_deadline + a single wake's
+      // oversleep (never N * oversleep).
+      CHECK(h.now_us <= max_deadline + oversleep_us);
+    }
+  }
+
+  // Send cost < pacing interval (64 shards, interval 39us, send cost 20us):
+  // Each wait only sleeps the remaining 19us so total frame time stays 2457us +
+  // last shard's 20us send cost (send cost does not accumulate onto waits).
+  {
+    const auto shards = make_synthetic_shards(64U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 64U, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram, /*send_cost_us=*/20);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.wait_calls == 63U);
+    CHECK(h.cumulative_wait_us == 63 * 19);
+    CHECK(h.sent_times_us[0] == start_us);
+    CHECK(h.sent_times_us[63] == start_us + 63 * 39);
+    CHECK(h.now_us == start_us + 63 * 39 + 20);
+    CHECK(!h.event_is_wait.back());
+  }
+
+  // Send cost > pacing interval (64 shards, interval 39us, send cost 60us):
+  // Already behind every deadline -> zero waits appended.
+  {
+    const auto shards = make_synthetic_shards(64U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 64U, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram, /*send_cost_us=*/60);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.wait_calls == 0U);
+    CHECK(h.cumulative_wait_us == 0);
+    CHECK(h.sent_indices.size() == 64U);
+    CHECK(h.now_us == start_us + 64 * 60);
+  }
+}
+
+void test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames() {
+  using namespace deskmate::platform;
+
+  const auto shards_64 = make_synthetic_shards(64U);
+  const auto shards_12 = make_synthetic_shards(12U);
+  const std::uint32_t pacing_64 = fragmenter_pacing_interval(64U);  // 39us
+
+  VirtualPacingHarness h;
+  const std::int64_t f1_start = h.now_us;
+
+  // Frame 1: single scheduler stall of +3000us (> 2500us) on wait #1 (shard 1).
+  // All remaining shards 2..63 must be sent immediately with zero further waits.
+  const auto acc1 = send_lan_udp_paced_shards(
+      shards_64, 64U, pacing_64,
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) {
+        h.sleep_until(deadline, /*oversleep_us=*/3000);
+      });
+  CHECK(!acc1.failed);
+  CHECK(h.wait_calls == 1U);
+  CHECK(h.cumulative_wait_us == 3039);
+  CHECK(h.sent_indices.size() == 64U);
+  CHECK(h.sent_times_us[0] == f1_start);
+  for (std::size_t i = 1; i < 64U; ++i) {
+    CHECK(h.sent_times_us[i] == f1_start + 3039);
+  }
+  CHECK(!h.event_is_wait.back());
+
+  // Frame 2: starts immediately on the same clock right after Frame 1's stall.
+  // Must take a fresh independent anchor and pace cleanly without inheriting
+  // Frame 1's lateness.
+  const std::int64_t f2_start = h.now_us;
+  const std::size_t f1_waits = h.wait_calls;
+  const std::int64_t f1_cum_wait = h.cumulative_wait_us;
+  const std::size_t f1_sent_count = h.sent_indices.size();
+
+  const auto acc2 = send_lan_udp_paced_shards(
+      shards_64, 64U, pacing_64,
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+  CHECK(!acc2.failed);
+  CHECK(h.wait_calls - f1_waits == 63U);
+  CHECK(h.cumulative_wait_us - f1_cum_wait == 63 * 39);
+  CHECK(h.sent_indices.size() - f1_sent_count == 64U);
+  CHECK(h.sent_times_us[f1_sent_count] == f2_start);
+  CHECK(h.sent_times_us.back() == f2_start + 63 * 39);
+  CHECK(h.now_us == f2_start + 63 * 39);
+  CHECK(!h.event_is_wait.back());
+
+  // Frame 3: small frame (12 shards) uses fast path with zero clock/wait calls.
+  const std::size_t f2_now_calls = h.now_calls;
+  const std::size_t f2_waits = h.wait_calls;
+  const auto acc3 = send_lan_udp_paced_shards(
+      shards_12, 12U, fragmenter_pacing_interval(12U),
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+  CHECK(!acc3.failed);
+  CHECK(h.now_calls == f2_now_calls);
+  CHECK(h.wait_calls == f2_waits);
+}
+
+void test_udp_pacing_virtual_clock_failure_and_short_write_with_fec() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // Use real LanVideoFragmenter to produce a paced frame (>12 shards) with FEC.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x91U);
+  deskmate::lan::LanVideoFragmenter fragmenter(
+      udp_key, /*session_nonce=*/0x55667788U, /*video_stream_id=*/9U,
+      /*key_epoch=*/0U, /*max_shard_payload=*/1200U);
+
+  std::vector<std::uint8_t> idr_frame(20000U, 0x44U);
+  idr_frame[0] = 0x00;
+  idr_frame[1] = 0x00;
+  idr_frame[2] = 0x00;
+  idr_frame[3] = 0x01;
+  idr_frame[4] = 0x65;
+
+  const auto frag = fragmenter.fragment_and_encrypt(
+      idr_frame, /*frame_seq=*/1U, /*timestamp_us=*/10000U,
+      /*is_keyframe=*/true, /*is_recovery_idr=*/false, /*loss_ppm=*/0U,
+      LanFecMode::High);
+  CHECK(frag.status == deskmate::lan::LanFragmentStatus::Ok);
+  CHECK(frag.data_shards == 17U);
+  CHECK(frag.parity_shards >= 4U);
+  CHECK(frag.datagrams.size() > deskmate::lan::kLanPacingShardThreshold);
+  CHECK(frag.pacing_interval_us > 0U);
+
+  // Case A: WouldBlock on data shard #5 -> stops immediately, no wait after
+  // shard #5, fallback & accounting exact.
+  {
+    VirtualPacingHarness h;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == 5U) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::WouldBlock, 0U};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    metrics.udp_frames_sent = 4U;
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == 6U);  // 0..4 ok, 5 WouldBlock
+    CHECK(h.wait_calls == 5U);           // waits before shards 1..5 only
+    CHECK(!h.event_is_wait.back());      // no wait after failure
+    std::uint64_t expected_bytes = 0;
+    for (std::size_t i = 0; i < 5U; ++i) {
+      expected_bytes += frag.datagrams[i].size();
+    }
+    CHECK(metrics.udp_frames_sent == 4U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == 5U);
+    CHECK(metrics.udp_bytes_sent == expected_bytes);
+    CHECK(metrics.udp_data_bytes_sent == expected_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == 0U);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+  }
+
+  // Case B: Short write on first FEC shard (index == data_shards) -> stops
+  // immediately, no wait after short write, exact data/FEC/partial accounting.
+  {
+    VirtualPacingHarness h;
+    constexpr std::size_t kPartialFecBytes = 41U;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == frag.data_shards) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::Ok, kPartialFecBytes};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    metrics.udp_frames_sent = 7U;
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == frag.data_shards + 1U);
+    CHECK(h.wait_calls == frag.data_shards);
+    CHECK(!h.event_is_wait.back());
+
+    std::uint64_t expected_data_bytes = 0;
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    CHECK(metrics.udp_frames_sent == 7U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == frag.data_shards);
+    CHECK(metrics.udp_data_bytes_sent == expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_partial_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent == expected_data_bytes + kPartialFecBytes);
+  }
+
+  // Case C: IoStatus::Error on second FEC shard -> data + first FEC shard
+  // accounted, stops immediately with no further sends or waits.
+  {
+    VirtualPacingHarness h;
+    const std::size_t fail_idx = frag.data_shards + 1U;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == fail_idx) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::Error, 0U};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == fail_idx + 1U);
+    CHECK(h.wait_calls == fail_idx);
+    CHECK(!h.event_is_wait.back());
+
+    std::uint64_t expected_data_bytes = 0;
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    const std::uint64_t expected_fec_bytes = frag.datagrams[frag.data_shards].size();
+    CHECK(metrics.udp_frames_sent == 0U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == frag.data_shards + 1U);
+    CHECK(metrics.udp_data_bytes_sent == expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == expected_fec_bytes);
+    CHECK(metrics.udp_bytes_sent == expected_data_bytes + expected_fec_bytes);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_udp_pacing_virtual_clock_shard_counts_and_fast_path();
+  test_udp_pacing_virtual_clock_oversleep_and_send_cost();
+  test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames();
+  test_udp_pacing_virtual_clock_failure_and_short_write_with_fec();
   test_lan_stream_bitrate_limit();
   test_stream_change_resets_only_diagnostics();
   test_private_lan_policy_rejection();

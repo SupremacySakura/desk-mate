@@ -10,6 +10,7 @@
 #include "deskmate/session.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -276,6 +277,66 @@ struct LanUdpFrameSendAccounting {
 [[nodiscard]] LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
     LanLinkMetrics& metrics, const LanUdpFrameSendAccounting& acc,
     std::size_t data_shards) noexcept;
+
+inline constexpr std::uint32_t kLanPacingMaxIntervalUs = 250U;
+
+using LanPacingTimePoint = std::chrono::steady_clock::time_point;
+
+struct LanUdpPacingPlan {
+  bool enabled{false};
+  std::uint32_t interval_us{0};
+};
+
+[[nodiscard]] LanUdpPacingPlan compute_lan_udp_pacing_plan(
+    std::size_t total_shards, std::uint32_t pacing_interval_us) noexcept;
+
+[[nodiscard]] LanPacingTimePoint compute_lan_udp_shard_deadline(
+    LanPacingTimePoint anchor, std::size_t shard_index,
+    const LanUdpPacingPlan& plan) noexcept;
+
+// Sends a frame's prepared UDP datagrams using absolute per-frame steady-clock
+// deadlines when pacing is enabled, or a direct fast path otherwise.
+template <typename SendFn, typename NowFn, typename SleepUntilFn>
+[[nodiscard]] LanUdpFrameSendAccounting send_lan_udp_paced_shards(
+    std::span<const std::vector<std::uint8_t>> datagrams,
+    std::size_t data_shards, std::uint32_t pacing_interval_us,
+    SendFn&& send_shard, NowFn&& now, SleepUntilFn&& sleep_until) {
+  LanUdpFrameSendAccounting acc{};
+  if (datagrams.empty()) {
+    return acc;
+  }
+  const LanUdpPacingPlan plan =
+      compute_lan_udp_pacing_plan(datagrams.size(), pacing_interval_us);
+  if (!plan.enabled) {
+    for (std::size_t i = 0; i < datagrams.size(); ++i) {
+      const auto res =
+          send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
+      if (!record_lan_udp_shard_result(acc, i, data_shards,
+                                       datagrams[i].size(), res)) {
+        break;
+      }
+    }
+    return acc;
+  }
+
+  const LanPacingTimePoint anchor = now();
+  for (std::size_t i = 0; i < datagrams.size(); ++i) {
+    if (i > 0U) {
+      const LanPacingTimePoint deadline =
+          compute_lan_udp_shard_deadline(anchor, i, plan);
+      if (now() < deadline) {
+        sleep_until(deadline);
+      }
+    }
+    const auto res =
+        send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
+    if (!record_lan_udp_shard_result(acc, i, data_shards,
+                                     datagrams[i].size(), res)) {
+      break;
+    }
+  }
+  return acc;
+}
 
 // Per-session UDP/RS-FEC video sender with DMBD bind authentication, >240KB
 // automatic TCP fallback, and 0x1C LanTransportFeedback AIMD bitrate control.

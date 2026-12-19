@@ -1036,6 +1036,35 @@ LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
   return LanVideoSendOutcome::UdpSent;
 }
 
+LanUdpPacingPlan compute_lan_udp_pacing_plan(
+    std::size_t total_shards, std::uint32_t pacing_interval_us) noexcept {
+  if (total_shards <= deskmate::lan::kLanPacingShardThreshold ||
+      pacing_interval_us == 0U) {
+    return {};
+  }
+  LanUdpPacingPlan plan;
+  plan.enabled = true;
+  plan.interval_us =
+      std::min<std::uint32_t>(pacing_interval_us, kLanPacingMaxIntervalUs);
+  return plan;
+}
+
+LanPacingTimePoint compute_lan_udp_shard_deadline(
+    LanPacingTimePoint anchor, std::size_t shard_index,
+    const LanUdpPacingPlan& plan) noexcept {
+  if (!plan.enabled || shard_index == 0U || plan.interval_us == 0U) {
+    return anchor;
+  }
+  const std::uint64_t interval = plan.interval_us;
+  const std::uint64_t max_offset = deskmate::lan::kLanPacingMaxSpreadUs;
+  const std::uint64_t offset_us =
+      shard_index > max_offset / interval
+          ? max_offset
+          : std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(shard_index) * interval, max_offset);
+  return anchor + std::chrono::microseconds(offset_us);
+}
+
 // --- LanUdpVideoSender ---
 
 LanUdpVideoSender::LanUdpVideoSender(
@@ -1268,24 +1297,16 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
     allow_loopback = allow_loopback_;
   }
 
-  const bool should_pace =
-      datagrams.size() > deskmate::lan::kLanPacingShardThreshold &&
-      pacing_us > 0;
-  const std::uint32_t clamped_pacing_us = std::min<std::uint32_t>(pacing_us, 250U);
-
-  LanUdpFrameSendAccounting acc{};
-  for (std::size_t i = 0; i < datagrams.size(); ++i) {
-    const auto res = udp_.send_to(datagrams[i], peer_ip, peer_port,
-                                  allow_loopback);
-    if (!record_lan_udp_shard_result(acc, i, data_shards, datagrams[i].size(),
-                                     res)) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      return finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
-    }
-    if (should_pace && i + 1 < datagrams.size()) {
-      std::this_thread::sleep_for(std::chrono::microseconds(clamped_pacing_us));
-    }
-  }
+  const LanUdpFrameSendAccounting acc = send_lan_udp_paced_shards(
+      datagrams, data_shards, pacing_us,
+      [&](std::size_t /*shard_index*/,
+          std::span<const std::uint8_t> datagram) {
+        return udp_.send_to(datagram, peer_ip, peer_port, allow_loopback);
+      },
+      []() noexcept { return std::chrono::steady_clock::now(); },
+      [](LanPacingTimePoint deadline) {
+        std::this_thread::sleep_until(deadline);
+      });
 
   std::lock_guard<std::mutex> lock(mutex_);
   return finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
