@@ -1530,8 +1530,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const double paced_hz =
         std::clamp(resolve_idle_keepalive_hz(effective_hz), 1.0, 240.0);
     FramePacer pacer(paced_hz);
-    const std::int64_t frame_period_us = std::llround(1'000'000.0 / paced_hz);
-    const std::int64_t min_frame_interval_us = (frame_period_us * 92) / 100;
+    const std::int64_t min_frame_interval_us =
+        compute_min_frame_interval_us(paced_hz);
     std::int64_t next_tick_us = 0;
     std::int64_t last_submit_us = 0;
     bool cursor_dirty = false;
@@ -1554,9 +1554,16 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     while (running_.load(std::memory_order_acquire)) {
-      if (next_tick_us > 0) {
+      const bool need_immediate_before_wait =
+          encoded_frames_.load(std::memory_order_relaxed) == 0 ||
+          force_keyframe_.load(std::memory_order_acquire);
+      const CapturePacingWaitDecision wait_plan =
+          resolve_capture_wait_deadline_us(next_tick_us, last_submit_us,
+                                           min_frame_interval_us,
+                                           need_immediate_before_wait);
+      if (wait_plan.wait_deadline_us > 0) {
         const auto wait_start_us = current_time_us();
-        wait_until_us(next_tick_us);
+        wait_until_us(wait_plan.wait_deadline_us);
         const auto wait_end_us = current_time_us();
         if (wait_end_us >= wait_start_us) {
           record_window_max(wait_end_us, wait_end_us - wait_start_us,
@@ -1587,9 +1594,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       const bool need_immediate =
           encoded_frames_.load(std::memory_order_relaxed) == 0 ||
           force_keyframe_.load(std::memory_order_acquire);
-      const bool spacing_ok =
-          last_submit_us == 0 ||
-          (now_i64 - last_submit_us) >= min_frame_interval_us;
+      const bool spacing_ok = is_capture_min_interval_satisfied(
+          now_i64, last_submit_us, min_frame_interval_us);
       const bool usb_congested = (is_congested_ && is_congested_());
       const bool mft_congested =
           is_async_mft_ &&

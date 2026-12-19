@@ -60,6 +60,35 @@ std::int64_t FramePacer::next_deadline_us(
   return next_deadline_us_;
 }
 
+std::int64_t compute_min_frame_interval_us(double fps) noexcept {
+  const std::int64_t frame_period_us =
+      std::llround(1'000'000.0 / std::clamp(fps, 1.0, 240.0));
+  return (frame_period_us * 92) / 100;
+}
+
+CapturePacingWaitDecision resolve_capture_wait_deadline_us(
+    std::int64_t next_tick_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us, bool need_immediate) noexcept {
+  if (next_tick_us <= 0) {
+    return CapturePacingWaitDecision{0, false};
+  }
+  if (need_immediate || last_submit_us <= 0 || min_frame_interval_us <= 0) {
+    return CapturePacingWaitDecision{next_tick_us, false};
+  }
+  const std::int64_t min_allowed_us = last_submit_us + min_frame_interval_us;
+  if (min_allowed_us > next_tick_us) {
+    return CapturePacingWaitDecision{min_allowed_us, true};
+  }
+  return CapturePacingWaitDecision{next_tick_us, false};
+}
+
+bool is_capture_min_interval_satisfied(
+    std::int64_t now_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us) noexcept {
+  return last_submit_us <= 0 || min_frame_interval_us <= 0 ||
+         (now_us - last_submit_us) >= min_frame_interval_us;
+}
+
 std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
                                          bool hevc) noexcept {
   return compute_target_bitrate_bps(

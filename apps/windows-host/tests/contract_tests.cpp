@@ -6679,6 +6679,296 @@ void test_windows_idr_recovery_diagnostics_and_control_paths() {
   dev.stop();
 }
 
+void test_capture_pacing_min_interval_coordination_and_virtual_timeline() {
+  using deskmate::windows::CapturePacingWaitDecision;
+  using deskmate::windows::FramePacer;
+  using deskmate::windows::compute_min_frame_interval_us;
+  using deskmate::windows::is_capture_min_interval_satisfied;
+  using deskmate::windows::resolve_capture_wait_deadline_us;
+
+  // 1. Exact 120 Hz counterexample:
+  //    Anchor submit at 1000000 us -> planned 1008333 -> wakes late at 1009333
+  //    (submits) -> next planned 1016666 -> coordinated wait extends to 1016999
+  //    (interval 7666 == min_interval) -> submits -> next planned stays 1024999
+  //    (unshifted absolute grid).
+  {
+    FramePacer pacer(120.0);
+    const std::int64_t period_us = pacer.period_us();
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+    CHECK(period_us == 8333);
+    CHECK(min_interval_us == 7666);
+
+    std::int64_t next_tick_us = 0;
+    std::int64_t last_submit_us = 0;
+
+    // Step 0: initial steady-state anchor at 1000000 us.
+    const auto w0 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w0.wait_deadline_us == 0);
+    CHECK(!w0.extended_for_min_interval);
+    next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(is_capture_min_interval_satisfied(1'000'000, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = 1'000'000;
+
+    // Step 1: planned 1008333, actual 1009333 (+1000 us late) -> submits.
+    const auto w1 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w1.wait_deadline_us == 1'008'333);
+    CHECK(!w1.extended_for_min_interval);
+    const std::int64_t t1 = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(t1);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(is_capture_min_interval_satisfied(t1, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = t1;
+
+    // Step 2: planned 1016666, coordinated wait extends to 1016999 -> submits,
+    // and next planned deadline stays unshifted at 1024999.
+    const auto w2 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w2.wait_deadline_us == 1'016'999);
+    CHECK(w2.extended_for_min_interval);
+    const std::int64_t t2 = w2.wait_deadline_us;
+    next_tick_us = pacer.next_deadline_us(t2);
+    CHECK(next_tick_us == 1'024'999);
+    CHECK((t2 - last_submit_us) == 7666);
+    CHECK(is_capture_min_interval_satisfied(t2, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = t2;
+
+    // Step 3: returns cleanly to the unshifted grid 1024999.
+    const auto w3 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w3.wait_deadline_us == 1'024'999);
+    CHECK(!w3.extended_for_min_interval);
+    CHECK((w3.wait_deadline_us - last_submit_us) == 8000);
+    CHECK(is_capture_min_interval_satisfied(w3.wait_deadline_us, last_submit_us,
+                                            min_interval_us));
+  }
+
+  // 2. Urgent paths (no prior submit, first frame, forced IDR) never attach
+  //    min-interval blocking.
+  {
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+    // No prior submit (last_submit_us == 0).
+    const auto no_prior = resolve_capture_wait_deadline_us(
+        1'016'666, 0, min_interval_us, false);
+    CHECK(no_prior.wait_deadline_us == 1'016'666);
+    CHECK(!no_prior.extended_for_min_interval);
+    CHECK(is_capture_min_interval_satisfied(1'000'000, 0, min_interval_us));
+
+    // First frame / forced IDR (need_immediate == true) even when
+    // last_submit_us + min_interval_us > next_tick_us.
+    const auto urgent = resolve_capture_wait_deadline_us(
+        1'016'666, 1'009'333, min_interval_us, true);
+    CHECK(urgent.wait_deadline_us == 1'016'666);
+    CHECK(!urgent.extended_for_min_interval);
+  }
+
+  // 3. Multi-refresh-rate matrix: 59.94, 60, 90, 119.88, 120, 144 Hz.
+  //    Covers period/92% interval, on-time, ±1 us boundaries, single and
+  //    repeated late wake-ups, >=1 full-period stall re-anchoring, backpressure
+  //    and recovery, plus long-sequence before/after comparison.
+  struct RateCase {
+    double fps;
+    std::int64_t expected_period_us;
+    std::int64_t expected_min_interval_us;
+  };
+  constexpr RateCase kRates[] = {
+      {59.94, 16683, 15348},
+      {60.0, 16667, 15333},
+      {90.0, 11111, 10222},
+      {119.88, 8342, 7674},
+      {120.0, 8333, 7666},
+      {144.0, 6944, 6388},
+  };
+
+  struct LongSeqResult {
+    int submitted{0};
+    int skipped_min_interval{0};
+    int skipped_backpressure{0};
+    std::int64_t min_interval_us{std::numeric_limits<std::int64_t>::max()};
+    std::int64_t max_interval_us{0};
+    std::int64_t phase_drift_us{0};
+  };
+
+  auto run_virtual_timeline = [](double fps,
+                                 const std::vector<std::int64_t>& wake_jitter_us,
+                                 const std::vector<bool>& backpressure,
+                                 bool use_coordinated_wait) -> LongSeqResult {
+    FramePacer pacer(fps);
+    const std::int64_t period_us = pacer.period_us();
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(fps);
+    LongSeqResult res{};
+    constexpr std::int64_t kAnchorUs = 1'000'000;
+    std::int64_t next_tick_us = 0;
+    std::int64_t last_submit_us = 0;
+
+    for (std::size_t i = 0; i < wake_jitter_us.size(); ++i) {
+      const bool need_immediate = (i == 0);
+      std::int64_t wait_deadline_us = next_tick_us;
+      if (use_coordinated_wait) {
+        wait_deadline_us =
+            resolve_capture_wait_deadline_us(next_tick_us, last_submit_us,
+                                             min_interval_us, need_immediate)
+                .wait_deadline_us;
+      }
+      const std::int64_t actual_us =
+          (wait_deadline_us == 0) ? kAnchorUs
+                                  : (wait_deadline_us + wake_jitter_us[i]);
+      next_tick_us = pacer.next_deadline_us(actual_us);
+
+      const bool spacing_ok = is_capture_min_interval_satisfied(
+          actual_us, last_submit_us, min_interval_us);
+      const bool congested = !need_immediate && backpressure[i];
+      if (congested) {
+        ++res.skipped_backpressure;
+        continue;
+      }
+      if (!need_immediate && !spacing_ok) {
+        ++res.skipped_min_interval;
+        continue;
+      }
+      if (last_submit_us > 0) {
+        const std::int64_t dt = actual_us - last_submit_us;
+        res.min_interval_us = std::min(res.min_interval_us, dt);
+        res.max_interval_us = std::max(res.max_interval_us, dt);
+      }
+      last_submit_us = actual_us;
+      ++res.submitted;
+    }
+    const std::int64_t ideal_next =
+        kAnchorUs + static_cast<std::int64_t>(wake_jitter_us.size()) * period_us;
+    res.phase_drift_us = next_tick_us - ideal_next;
+    return res;
+  };
+
+  for (const auto& tc : kRates) {
+    FramePacer pacer(tc.fps);
+    const std::int64_t period = pacer.period_us();
+    const std::int64_t min_int = compute_min_frame_interval_us(tc.fps);
+    CHECK(period == tc.expected_period_us);
+    CHECK(min_int == tc.expected_min_interval_us);
+
+    // Boundary checks ±1 us around min_int.
+    constexpr std::int64_t kNextTick = 2'000'000;
+    const std::int64_t exact_last = kNextTick - min_int;
+    const auto b_minus1 = resolve_capture_wait_deadline_us(
+        kNextTick, exact_last - 1, min_int, false);
+    CHECK(b_minus1.wait_deadline_us == kNextTick);
+    CHECK(!b_minus1.extended_for_min_interval);
+    const auto b_exact =
+        resolve_capture_wait_deadline_us(kNextTick, exact_last, min_int, false);
+    CHECK(b_exact.wait_deadline_us == kNextTick);
+    CHECK(!b_exact.extended_for_min_interval);
+    const auto b_plus1 = resolve_capture_wait_deadline_us(
+        kNextTick, exact_last + 1, min_int, false);
+    CHECK(b_plus1.wait_deadline_us == kNextTick + 1);
+    CHECK(b_plus1.extended_for_min_interval);
+
+    CHECK(!is_capture_min_interval_satisfied(exact_last + min_int - 1,
+                                             exact_last, min_int));
+    CHECK(is_capture_min_interval_satisfied(exact_last + min_int, exact_last,
+                                            min_int));
+    CHECK(is_capture_min_interval_satisfied(exact_last + min_int + 1,
+                                            exact_last, min_int));
+
+    // Single mild late wake-up (15% of period, > 8% slack so old logic skips)
+    // and repeated mild late wake-ups, followed by recovery to exact grid.
+    const std::int64_t mild_late = (period * 15) / 100;
+    CHECK(mild_late > (period - min_int));
+    CHECK(mild_late < period);
+    {
+      FramePacer rep_pacer(tc.fps);
+      std::int64_t next_tick = rep_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      // 3 repeated mild late wake-ups, then 3 on-time wake-ups.
+      const std::int64_t jitters[] = {mild_late, mild_late, mild_late, 0, 0, 0};
+      for (std::int64_t jitter : jitters) {
+        const auto plan = resolve_capture_wait_deadline_us(
+            next_tick, last_submit, min_int, false);
+        const std::int64_t actual = plan.wait_deadline_us + jitter;
+        next_tick = rep_pacer.next_deadline_us(actual);
+        CHECK(is_capture_min_interval_satisfied(actual, last_submit, min_int));
+        CHECK((actual - last_submit) >= min_int);
+        last_submit = actual;
+      }
+      // Still anchored to exact unshifted grid (1'000'000 + 7 * period).
+      CHECK(next_tick == 1'000'000 + 7 * period);
+    }
+
+    // Falling behind by >= 1 full period re-anchors without catch-up burst.
+    {
+      FramePacer stall_pacer(tc.fps);
+      std::int64_t next_tick = stall_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      const std::int64_t stalled_now = next_tick + period + 500;
+      next_tick = stall_pacer.next_deadline_us(stalled_now);
+      CHECK(next_tick == stalled_now + period);
+      CHECK(is_capture_min_interval_satisfied(stalled_now, last_submit,
+                                              min_int));
+      last_submit = stalled_now;
+      const auto after_stall = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      CHECK(after_stall.wait_deadline_us == stalled_now + period);
+      CHECK(!after_stall.extended_for_min_interval);
+      CHECK((after_stall.wait_deadline_us - last_submit) == period);
+    }
+
+    // Backpressure & recovery: unsubmitted frame must not update last_submit_us.
+    {
+      FramePacer bp_pacer(tc.fps);
+      std::int64_t next_tick = bp_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      // Cycle 1: wakes mildly late, skipped due to backpressure -> last_submit unchanged.
+      const auto w1 = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      const std::int64_t t1 = w1.wait_deadline_us + mild_late;
+      next_tick = bp_pacer.next_deadline_us(t1);
+      // Backpressure clears on Cycle 2: no extension needed and immediate submit.
+      const auto w2 = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      CHECK(w2.wait_deadline_us == next_tick);
+      CHECK(!w2.extended_for_min_interval);
+      CHECK(is_capture_min_interval_satisfied(w2.wait_deadline_us, last_submit,
+                                              min_int));
+    }
+
+    // Long sequence (600 ticks): identical mild late wake-ups + backpressure.
+    std::vector<std::int64_t> long_jitter(600, 0);
+    std::vector<bool> long_bp(600, false);
+    for (std::size_t i = 1; i < long_jitter.size(); i += 5) {
+      long_jitter[i] = mild_late;
+    }
+    for (std::size_t i = 20; i < long_bp.size(); i += 60) {
+      long_bp[i] = true;
+    }
+    const auto old_res = run_virtual_timeline(tc.fps, long_jitter, long_bp, false);
+    const auto new_res = run_virtual_timeline(tc.fps, long_jitter, long_bp, true);
+
+    CHECK(old_res.skipped_min_interval > 0);
+    CHECK(new_res.skipped_min_interval == 0);
+    CHECK(new_res.skipped_backpressure == old_res.skipped_backpressure);
+    CHECK(new_res.submitted == old_res.submitted + old_res.skipped_min_interval);
+    CHECK(new_res.min_interval_us >= min_int);
+    CHECK(new_res.phase_drift_us == 0);
+
+    // Long sequence with >= 1 full-period stalls proves no catch-up burst.
+    std::vector<std::int64_t> stall_jitter(200, 0);
+    std::vector<bool> no_bp(200, false);
+    stall_jitter[25] = period + 250;
+    stall_jitter[100] = period * 2 + 100;
+    stall_jitter[150] = mild_late;
+    const auto stall_res =
+        run_virtual_timeline(tc.fps, stall_jitter, no_bp, true);
+    CHECK(stall_res.skipped_min_interval == 0);
+    CHECK(stall_res.submitted == 200);
+    CHECK(stall_res.min_interval_us >= min_int);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -6696,6 +6986,7 @@ int main() {
   test_legacy_update_artifact_scan_and_cleanup();
   test_frame_rate_and_bitrate_policy();
   test_high_fps_pacing_uses_absolute_deadlines();
+  test_capture_pacing_min_interval_coordination_and_virtual_timeline();
   test_encoder_queue_retries_and_counts_only_replaced_frames();
   test_session_link_oversized_keyframe_requests_local_idr();
   test_bulk_out_chunking_avoids_usb_packet_multiples();

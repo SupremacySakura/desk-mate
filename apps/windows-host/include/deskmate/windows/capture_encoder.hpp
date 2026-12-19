@@ -187,6 +187,7 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
 class FramePacer {
  public:
   explicit FramePacer(double fps);
+  [[nodiscard]] std::int64_t period_us() const noexcept { return period_us_; }
   [[nodiscard]] std::int64_t next_deadline_us(
       std::int64_t submitted_at_us) noexcept;
 
@@ -194,6 +195,30 @@ class FramePacer {
   std::int64_t period_us_;
   std::int64_t next_deadline_us_{-1};
 };
+
+// Computes the 92% minimum inter-submission interval for the paced refresh
+// rate (`(round(1e6 / clamp(fps, 1, 240)) * 92) / 100`) to prevent bursts.
+[[nodiscard]] std::int64_t compute_min_frame_interval_us(double fps) noexcept;
+
+struct CapturePacingWaitDecision {
+  std::int64_t wait_deadline_us{0};
+  bool extended_for_min_interval{false};
+};
+
+// Coordinates the planned FramePacer tick with the 92% minimum submission
+// interval before capture so a slight late wake-up waits only the small delta
+// needed to stay eligible instead of skipping the next whole frame. Preserves
+// the urgent path when there is no prior submit, on the first frame, or when
+// an IDR is forced.
+[[nodiscard]] CapturePacingWaitDecision resolve_capture_wait_deadline_us(
+    std::int64_t next_tick_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us, bool need_immediate) noexcept;
+
+// Returns whether `now_us` satisfies the 92% minimum interval since
+// `last_submit_us` (always true when no prior successful submit exists).
+[[nodiscard]] bool is_capture_min_interval_satisfied(
+    std::int64_t now_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us) noexcept;
 
 // A transient not-ready result leaves the newest sample queued. Only replacing
 // an unsubmitted sample counts as a capture-side drop.
