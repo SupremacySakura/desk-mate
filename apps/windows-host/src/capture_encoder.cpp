@@ -378,30 +378,87 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     runtime_main10_fallback_.store(false, std::memory_order_release);
     parsec_vdd_hdr_limited_.store(false, std::memory_order_release);
 
-    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_ = {};
+    }
+    start_return_ns_ = 0;
+    first_capture_frame_recorded_.store(false, std::memory_order_release);
+    first_capture_frame_ns_.store(0, std::memory_order_release);
+    const std::uint64_t start_total_begin_ns = steady_now_ns();
+    auto finalize_startup_timings = [&](bool mark_return) {
+      const std::uint64_t end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.valid = true;
+      startup_timings_.capture_start_total_ns =
+          end_ns >= start_total_begin_ns ? (end_ns - start_total_begin_ns) : 0U;
+      if (mark_return) {
+        start_return_ns_ = end_ns;
+      }
+    };
+
+    const std::uint64_t mf_begin_ns = steady_now_ns();
+    const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    const std::uint64_t mf_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mf_startup_ns =
+          mf_end_ns >= mf_begin_ns ? (mf_end_ns - mf_begin_ns) : 0U;
+    }
+    if (FAILED(mf_hr)) {
+      finalize_startup_timings(false);
       error = "MFStartup failed";
       return false;
     }
     mf_started_ = true;
-    if (!create_device_and_duplication(error)) {
+    const std::uint64_t d3d_begin_ns = steady_now_ns();
+    const bool d3d_ok = create_device_and_duplication(error);
+    const std::uint64_t d3d_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.d3d_duplication_ns =
+          d3d_end_ns >= d3d_begin_ns ? (d3d_end_ns - d3d_begin_ns) : 0U;
+    }
+    if (!d3d_ok) {
+      finalize_startup_timings(false);
       cleanup_resources();
       return false;
     }
-    if (active_p010_ && !probe_p010_gpu_rtv_support(error)) {
-      runtime_main10_fallback_.store(true, std::memory_order_release);
-      fallback_8bit_.store(true, std::memory_order_release);
-      active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
-                                 std::memory_order_release);
-      cleanup_resources();
-      return false;
+    if (active_p010_) {
+      const std::uint64_t p010_begin_ns = steady_now_ns();
+      const bool p010_ok = probe_p010_gpu_rtv_support(error);
+      const std::uint64_t p010_end_ns = steady_now_ns();
+      {
+        std::lock_guard lock(startup_timings_mutex_);
+        startup_timings_.p010_probe_ns =
+            p010_end_ns >= p010_begin_ns ? (p010_end_ns - p010_begin_ns) : 0U;
+      }
+      if (!p010_ok) {
+        runtime_main10_fallback_.store(true, std::memory_order_release);
+        fallback_8bit_.store(true, std::memory_order_release);
+        active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
+                                   std::memory_order_release);
+        finalize_startup_timings(false);
+        cleanup_resources();
+        return false;
+      }
     }
-    if (!create_encoder(error, false)) {
+    const std::uint64_t enc_begin_ns = steady_now_ns();
+    const bool enc_ok = create_encoder(error, false);
+    const std::uint64_t enc_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.encoder_create_ns =
+          enc_end_ns >= enc_begin_ns ? (enc_end_ns - enc_begin_ns) : 0U;
+    }
+    if (!enc_ok) {
       if (active_p010_) {
         runtime_main10_fallback_.store(true, std::memory_order_release);
         fallback_8bit_.store(true, std::memory_order_release);
         active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
                                    std::memory_order_release);
       }
+      finalize_startup_timings(false);
       cleanup_resources();
       return false;
     }
@@ -415,6 +472,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       capture_wait_event_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     }
     if (work_event_ == nullptr || capture_wait_event_ == nullptr) {
+      finalize_startup_timings(false);
       cleanup_resources();
       error = "CreateEvent failed";
       return false;
@@ -431,6 +489,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         pacing_timer_.reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
       }
     }
+    finalize_startup_timings(true);
     running_.store(true, std::memory_order_release);
     encoder_thread_ = std::thread([this] { encoder_loop(); });
     capture_thread_ = std::thread([this] { capture_loop(); });
@@ -446,6 +505,73 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const std::uint32_t clamped = std::clamp<std::uint32_t>(kbps, 4000U, 120000U);
     pending_dynamic_bitrate_kbps_.store(clamped, std::memory_order_release);
     signal_work();
+  }
+
+  bool apply_quality_live(deskmate::protocol::StreamQualityPreset preset,
+                          std::uint16_t max_bitrate_mbps) override {
+    if (!running_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    std::lock_guard lock(codec_api_mutex_);
+    if (!running_.load(std::memory_order_acquire) || codec_api_ == nullptr) {
+      return false;
+    }
+    const UINT32 target_bps = compute_target_bitrate_bps(
+        options_.width, options_.height,
+        static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
+        preset, max_bitrate_mbps, options_.usb_high_speed_cap);
+    const bool text_sharp =
+        preset == deskmate::protocol::StreamQualityPreset::TextSharp;
+    const bool high_fps = options_.refresh_hz > 65.0;
+    const ULONG cur_qvs =
+        (options_.quality_preset ==
+             deskmate::protocol::StreamQualityPreset::TextSharp &&
+         !high_fps)
+            ? 20U
+            : 0U;
+    const ULONG new_qvs = (text_sharp && !high_fps) ? 20U : 0U;
+
+    if (new_qvs != cur_qvs) {
+      VARIANT qv{};
+      VariantInit(&qv);
+      qv.vt = VT_UI4;
+      qv.ulVal = new_qvs;
+      if (FAILED(codec_api_->SetValue(&kCodecApiCommonQualityVsSpeed, &qv))) {
+        return false;
+      }
+    }
+
+    VARIANT bv{};
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = target_bps;
+    if (FAILED(codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv))) {
+      return false;
+    }
+
+    // Attempt PeakConstrainedVBR bounds and VBV buffer size, but do not fail
+    // the live update when a driver in CBR mode returns E_NOTIMPL or ignores
+    // optional VBV properties while MeanBitRate succeeds.
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = static_cast<ULONG>(
+        static_cast<std::uint64_t>(target_bps) *
+        (text_sharp ? 135ULL : 130ULL) / 100ULL);
+    (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
+
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = static_cast<ULONG>(
+        compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+    (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+
+    options_.quality_preset = preset;
+    options_.max_bitrate_mbps = max_bitrate_mbps;
+    // Clear any stale queued LAN ABR target and sync the applied baseline so
+    // an older ABR update does not overwrite the new quality preset.
+    pending_dynamic_bitrate_kbps_.store(0, std::memory_order_release);
+    last_applied_dynamic_bitrate_kbps_ = target_bps / 1000U;
+    return true;
   }
 
   void notify_desktop_resumed() override {
@@ -541,6 +667,20 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     // Only shown once the NV12 pool had to break its "never reuse a texture
     // the encoder still holds" rule, which points at a driver/MFT stall.
     return out + " poolReuse=" + std::to_string(forced);
+  }
+
+  [[nodiscard]] CaptureStartupTimings startup_timings() const override {
+    CaptureStartupTimings copy{};
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      copy = startup_timings_;
+    }
+    if (first_capture_frame_recorded_.load(std::memory_order_acquire)) {
+      copy.has_first_capture_frame = true;
+      copy.first_capture_frame_ns =
+          first_capture_frame_ns_.load(std::memory_order_acquire);
+    }
+    return copy;
   }
 
   [[nodiscard]] std::string jitter_summary() const override {
@@ -1152,7 +1292,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
     event_gen_.Reset();
-    codec_api_.Reset();
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      codec_api_.Reset();
+      last_applied_dynamic_bitrate_kbps_ = 0;
+    }
     encoder_.Reset();
     is_async_mft_ = false;
     d3d11_encoder_aware_.store(false, std::memory_order_release);
@@ -1180,7 +1324,16 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       CoTaskMemFree(fname);
     }
 
+    const bool record_startup_mft = !running_.load(std::memory_order_acquire);
+    const std::uint64_t act_begin_ns =
+        record_startup_mft ? steady_now_ns() : 0U;
     HRESULT hr = activate->ActivateObject(IID_PPV_ARGS(&encoder_));
+    if (record_startup_mft) {
+      const std::uint64_t act_end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mft_activate_ns +=
+          act_end_ns >= act_begin_ns ? (act_end_ns - act_begin_ns) : 0U;
+    }
     if (FAILED(hr) || encoder_ == nullptr) {
       error = mft_name + " activation failed: " + hex_hr(hr);
       return false;
@@ -1193,11 +1346,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return false;
     };
 
+    deskmate::protocol::StreamQualityPreset quality_preset{};
+    std::uint16_t max_bitrate_mbps = 0;
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      quality_preset = options_.quality_preset;
+      max_bitrate_mbps = options_.max_bitrate_mbps;
+    }
     const UINT32 bitrate = compute_target_bitrate_bps(
         options_.width, options_.height,
         static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
-        options_.quality_preset, options_.max_bitrate_mbps,
-        options_.usb_high_speed_cap);
+        quality_preset, max_bitrate_mbps, options_.usb_high_speed_cap);
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(encoder_->GetAttributes(&attrs)) && attrs != nullptr) {
@@ -1232,6 +1391,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
 
     auto apply_codec_api_pre_type = [&](UINT32 target_bitrate) {
+      std::lock_guard lock(codec_api_mutex_);
       if (codec_api_ == nullptr) {
         (void)encoder_.As(&codec_api_);
       }
@@ -1297,49 +1457,53 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     auto apply_long_gop = [&](int fps_hint) {
-      if (codec_api_ == nullptr) {
-        return;
-      }
       ULONG target_gop = static_cast<ULONG>(std::max(1, fps_hint) * 600);
-      VARIANT min_v{}, max_v{}, step_v{};
-      VariantInit(&min_v);
-      VariantInit(&max_v);
-      VariantInit(&step_v);
-      auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
-        if (var.vt == VT_UI4) return var.ulVal;
-        if (var.vt == VT_I4 && var.lVal >= 0)
-          return static_cast<ULONG>(var.lVal);
-        return fallback;
-      };
-      if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize, &min_v,
-                                                  &max_v, &step_v))) {
-        const ULONG lo = variant_u32(min_v, 1U);
-        const ULONG hi = variant_u32(max_v, target_gop);
-        if (hi > 0 && hi >= lo) {
-          target_gop = std::clamp(target_gop, lo, hi);
+      HRESULT gop_hr = E_FAIL;
+      {
+        std::lock_guard lock(codec_api_mutex_);
+        if (codec_api_ == nullptr) {
+          return;
         }
-      }
-      VariantClear(&min_v);
-      VariantClear(&max_v);
-      VariantClear(&step_v);
+        VARIANT min_v{}, max_v{}, step_v{};
+        VariantInit(&min_v);
+        VariantInit(&max_v);
+        VariantInit(&step_v);
+        auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
+          if (var.vt == VT_UI4) return var.ulVal;
+          if (var.vt == VT_I4 && var.lVal >= 0)
+            return static_cast<ULONG>(var.lVal);
+          return fallback;
+        };
+        if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize,
+                                                    &min_v, &max_v, &step_v))) {
+          const ULONG lo = variant_u32(min_v, 1U);
+          const ULONG hi = variant_u32(max_v, target_gop);
+          if (hi > 0 && hi >= lo) {
+            target_gop = std::clamp(target_gop, lo, hi);
+          }
+        }
+        VariantClear(&min_v);
+        VariantClear(&max_v);
+        VariantClear(&step_v);
 
-      VARIANT v{};
-      VariantInit(&v);
-      v.vt = VT_UI4;
-      v.ulVal = target_gop;
-      HRESULT gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
-      if (FAILED(gop_hr)) {
-        // Some NVIDIA MFT builds reject large GOP values; retry with 0
-        // (infinite GOP) or 65535 before giving up.
-        v.ulVal = 0;
+        VARIANT v{};
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = target_gop;
         gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
-        if (SUCCEEDED(gop_hr)) {
-          target_gop = 0;
-        } else {
-          v.ulVal = 65535;
+        if (FAILED(gop_hr)) {
+          // Some NVIDIA MFT builds reject large GOP values; retry with 0
+          // (infinite GOP) or 65535 before giving up.
+          v.ulVal = 0;
           gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
           if (SUCCEEDED(gop_hr)) {
-            target_gop = 65535;
+            target_gop = 0;
+          } else {
+            v.ulVal = 65535;
+            gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
+            if (SUCCEEDED(gop_hr)) {
+              target_gop = 65535;
+            }
           }
         }
       }
@@ -1380,6 +1544,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
     HRESULT in_hr = E_FAIL;
+    const std::uint64_t type_begin_ns =
+        record_startup_mft ? steady_now_ns() : 0U;
     bool configured = try_configure_mft_types(
         encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
         options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
@@ -1396,6 +1562,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
           &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
           &color_meta_accepted);
+    }
+    if (record_startup_mft) {
+      const std::uint64_t type_end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mft_type_config_ns +=
+          type_end_ns >= type_begin_ns ? (type_end_ns - type_begin_ns) : 0U;
     }
     if (!configured) {
       if (FAILED(out_hr)) {
@@ -1484,8 +1656,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     for (std::size_t fi = 0; fi < search_count; ++fi) {
       IMFActivate** activates = nullptr;
       UINT32 count = 0;
+      const bool record_startup_mft = !running_.load(std::memory_order_acquire);
+      const std::uint64_t enum_begin_ns =
+          record_startup_mft ? steady_now_ns() : 0U;
       const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, search_flags[fi],
                                    &input_type, &output_type, &activates, &count);
+      if (record_startup_mft) {
+        const std::uint64_t enum_end_ns = steady_now_ns();
+        std::lock_guard lock(startup_timings_mutex_);
+        startup_timings_.mft_enum_ns +=
+            enum_end_ns >= enum_begin_ns ? (enum_end_ns - enum_begin_ns) : 0U;
+      }
       if (FAILED(hr) || count == 0 || activates == nullptr) {
         continue;
       }
@@ -1625,6 +1806,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
       if (gdi_fallback_mode_) {
         capture_gdi_fallback();
+        if (!last_nv12_.empty()) {
+          record_first_capture_frame();
+        }
         if (!last_nv12_.empty() && !congested &&
             (need_immediate || spacing_ok)) {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -1729,6 +1913,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         duplication_->ReleaseFrame();
 
         if (copied) {
+          record_first_capture_frame();
           if (!congested && (need_immediate || spacing_ok)) {
             if (record_capture_submit_result(
                     last_submit_us, now_i64,
@@ -1777,6 +1962,28 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     if (mmcs != nullptr) {
       (void)AvRevertMmThreadCharacteristics(mmcs);
+    }
+  }
+
+  static std::uint64_t steady_now_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  void record_first_capture_frame() {
+    if (!first_capture_frame_recorded_.load(std::memory_order_relaxed)) {
+      bool expected = false;
+      if (first_capture_frame_recorded_.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel)) {
+        const std::uint64_t now_ns = steady_now_ns();
+        const std::uint64_t delay_ns =
+            (start_return_ns_ > 0 && now_ns >= start_return_ns_)
+                ? (now_ns - start_return_ns_)
+                : 0U;
+        first_capture_frame_ns_.store(delay_ns, std::memory_order_release);
+      }
     }
   }
 
@@ -4720,6 +4927,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         if (force_keyframe_.load(std::memory_order_acquire) &&
             now - last_idr_retry_ >= std::chrono::milliseconds(120)) {
           last_idr_retry_ = now;
+          std::lock_guard lock(codec_api_mutex_);
           if (codec_api_ != nullptr) {
             VARIANT v{};
             VariantInit(&v);
@@ -4736,41 +4944,46 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       }
     }
 
-    const std::uint32_t pending_kbps =
-        pending_dynamic_bitrate_kbps_.exchange(0, std::memory_order_acq_rel);
-    if (pending_kbps > 0 && codec_api_ != nullptr &&
-        (last_applied_dynamic_bitrate_kbps_ == 0 ||
-         (pending_kbps > last_applied_dynamic_bitrate_kbps_
-              ? (pending_kbps - last_applied_dynamic_bitrate_kbps_)
-              : (last_applied_dynamic_bitrate_kbps_ - pending_kbps)) >= 250U)) {
-      last_applied_dynamic_bitrate_kbps_ = pending_kbps;
-      const UINT32 target_bps = pending_kbps * 1000U;
-      const bool text_sharp =
-          options_.quality_preset ==
-          deskmate::protocol::StreamQualityPreset::TextSharp;
-      VARIANT bv{};
-      VariantInit(&bv);
-      bv.vt = VT_UI4;
-      bv.ulVal = target_bps;
-      (void)codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      const std::uint32_t pending_kbps =
+          pending_dynamic_bitrate_kbps_.exchange(0, std::memory_order_acq_rel);
+      if (pending_kbps > 0 && codec_api_ != nullptr &&
+          (last_applied_dynamic_bitrate_kbps_ == 0 ||
+           (pending_kbps > last_applied_dynamic_bitrate_kbps_
+                ? (pending_kbps - last_applied_dynamic_bitrate_kbps_)
+                : (last_applied_dynamic_bitrate_kbps_ - pending_kbps)) >=
+               250U)) {
+        last_applied_dynamic_bitrate_kbps_ = pending_kbps;
+        const UINT32 target_bps = pending_kbps * 1000U;
+        const bool text_sharp =
+            options_.quality_preset ==
+            deskmate::protocol::StreamQualityPreset::TextSharp;
+        VARIANT bv{};
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = target_bps;
+        (void)codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
 
-      VariantInit(&bv);
-      bv.vt = VT_UI4;
-      bv.ulVal = static_cast<ULONG>(
-          static_cast<std::uint64_t>(target_bps) *
-          (text_sharp ? 135ULL : 130ULL) / 100ULL);
-      (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = static_cast<ULONG>(
+            static_cast<std::uint64_t>(target_bps) *
+            (text_sharp ? 135ULL : 130ULL) / 100ULL);
+        (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
 
-      VariantInit(&bv);
-      bv.vt = VT_UI4;
-      bv.ulVal = static_cast<ULONG>(
-          compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
-      (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = static_cast<ULONG>(
+            compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+        (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+      }
     }
 
     const bool want_keyframe = force_keyframe_.load(std::memory_order_acquire);
     if (want_keyframe) {
       sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+      std::lock_guard lock(codec_api_mutex_);
       if (codec_api_ != nullptr) {
         VARIANT v{};
         VariantInit(&v);
@@ -5238,6 +5451,12 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 
   ComPtr<IMFTransform> encoder_;
   ComPtr<IMFMediaEventGenerator> event_gen_;
+  mutable std::mutex codec_api_mutex_;
+  mutable std::mutex startup_timings_mutex_;
+  CaptureStartupTimings startup_timings_{};
+  std::uint64_t start_return_ns_{0};
+  std::atomic<bool> first_capture_frame_recorded_{false};
+  std::atomic<std::uint64_t> first_capture_frame_ns_{0};
   ComPtr<ICodecAPI> codec_api_;
   std::vector<std::uint8_t> cached_param_sets_;
   std::vector<std::uint8_t> last_nv12_;

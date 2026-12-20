@@ -7507,22 +7507,31 @@ void test_capture_color_request_and_lan_equiv_reuse_matrix() {
     auto in = make_base_eval(true);
     in.cur_quality_revision = 1;
     const auto d = evaluate_capture_reuse(in);
-    CHECK(d.decision == CaptureRestartDecision::Restart);
-    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(d.update_quality_revision);
   }
   {
     auto in = make_base_eval(true);
     in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
     const auto d = evaluate_capture_reuse(in);
-    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
     CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(!d.update_quality_revision);
   }
   {
     auto in = make_base_eval(true);
     in.desired_config.max_bitrate_mbps = 40;
     const auto d = evaluate_capture_reuse(in);
-    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
     CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(!d.update_quality_revision);
   }
   {
     auto in = make_base_eval(true);
@@ -7637,6 +7646,442 @@ void test_capture_color_request_and_lan_equiv_reuse_matrix() {
   }
 }
 
+void test_quality_hot_update_and_startup_timing_diagnostics() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  auto make_nv12_eval = [](bool is_lan, double hz) {
+    StreamProfile prof{};
+    prof.encoder = VideoEncoder::Hevc;
+    prof.pixel_format = PixelFormat::Nv12;
+    prof.resolution = {2848, 1320, static_cast<std::uint16_t>(hz)};
+
+    EffectiveCaptureConfig cfg{};
+    cfg.valid = true;
+    cfg.is_lan = is_lan;
+    cfg.work_mode = WorkMode::ExtendedDisplay;
+    cfg.profile = prof;
+    cfg.refresh_hz = hz;
+    cfg.quality_preset = StreamQualityPreset::Standard;
+    cfg.max_bitrate_mbps = 0;
+    cfg.usb_high_speed_cap = false;
+    cfg.monitor_handle = 0x2001;
+    cfg.monitor_device_name = "\\\\.\\DISPLAY2";
+    cfg.monitor_adapter_low = 7;
+    cfg.monitor_adapter_high = 0;
+    cfg.monitor_target_id = 33;
+    cfg.is_virtual_display = true;
+    cfg.vdd_backend = VirtualDisplayBackend::ParsecVdd;
+    cfg.requested_color_mode = ColorProfileMode::Auto;
+    cfg.effective_color_mode = ColorProfileMode::StandardSrgb;
+    cfg.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Sdr8Bit);
+    cfg.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    cfg.effective_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    cfg.pixel_format = PixelFormat::Nv12;
+    cfg.fallback_8bit = false;
+    cfg.unknown_dynamic_range = false;
+    cfg.peer_supports_hdr10 = true;
+    cfg.hardware_main10_available = false;
+
+    CaptureReuseEvalInput in{};
+    in.is_lan = is_lan;
+    in.capture_running = true;
+    in.has_effective_config = true;
+    in.prev_quality_revision = 0;
+    in.cur_quality_revision = 0;
+    in.prev_color_profile_revision = 0;
+    in.cur_color_profile_revision = 0;
+    in.has_prev_profile = true;
+    in.prev_work_mode = WorkMode::ExtendedDisplay;
+    in.prev_profile = prof;
+    in.prev_refresh_hz = hz;
+    in.prev_active_pixel_format = PixelFormat::Nv12;
+    in.active_config = cfg;
+    in.desired_config = cfg;
+    return in;
+  };
+
+  // 1. Live incident scenario: 120 Hz & 90 Hz HEVC NV12 running, client sends
+  //    TextSharp + 30 Mbps (quality_rev 0 -> 1) -> HotUpdateQuality, no restart.
+  for (double hz : {120.0, 90.0}) {
+    auto in = make_nv12_eval(true, hz);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.max_bitrate_mbps = 30;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.update_quality_revision);
+    CHECK(!d.update_color_profile_revision);
+    CHECK(!d.send_color_profile_ack);
+    CHECK(std::string(capture_restart_decision_name(d.decision)) ==
+          "hot_update_quality");
+  }
+
+  // 2. quality_rev bumped but effective quality_preset & max_bitrate_mbps
+  //    unchanged -> direct ReuseSameConfig with update_quality_revision=true.
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 2;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d.reason == CaptureRestartReason::SameConfig);
+    CHECK(d.update_quality_revision);
+    CHECK(!d.update_color_profile_revision);
+    CHECK(!d.send_color_profile_ack);
+  }
+
+  // 3. quality_rev + equivalent LAN color_profile_rev bumped together.
+  {
+    // 3a. Preset/bitrate unchanged -> ReuseEquivalentLanColorProfile with ack.
+    auto in_equiv = make_nv12_eval(true, 120.0);
+    in_equiv.cur_quality_revision = 1;
+    in_equiv.cur_color_profile_revision = 1;
+    const auto d_equiv = evaluate_capture_reuse(in_equiv);
+    CHECK(d_equiv.decision ==
+          CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d_equiv.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d_equiv.send_color_profile_ack);
+    CHECK(d_equiv.update_color_profile_revision);
+    CHECK(d_equiv.update_quality_revision);
+
+    // 3b. Preset/bitrate changed + equiv LAN color_rev -> HotUpdateQuality with ack.
+    auto in_hot = make_nv12_eval(true, 120.0);
+    in_hot.cur_quality_revision = 1;
+    in_hot.cur_color_profile_revision = 1;
+    in_hot.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_hot.desired_config.max_bitrate_mbps = 30;
+    const auto d_hot = evaluate_capture_reuse(in_hot);
+    CHECK(d_hot.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d_hot.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d_hot.send_color_profile_ack);
+    CHECK(d_hot.update_color_profile_revision);
+    CHECK(d_hot.update_quality_revision);
+  }
+
+  // 4. Structural changes combined with quality_rev bump MUST still Restart.
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.profile.resolution.width = 1920;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ProfileChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.refresh_hz = 60.0;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.pixel_format = PixelFormat::P010;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::PixelFormatChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.work_mode = WorkMode::MirrorDisplay;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::WorkModeChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.monitor_device_name = "\\\\.\\DISPLAY3";
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MonitorSourceChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.force_restart = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ForceRestart);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.has_effective_config = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+  }
+
+  // 5. Hot-update failure fallback & diagnostics counters (plus default
+  //    CaptureEncoder::apply_quality_live returning false for unsupported impl).
+  {
+    auto dummy_cap = make_capture_encoder();
+    CHECK(!dummy_cap->apply_quality_live(StreamQualityPreset::TextSharp, 30));
+    CHECK(!dummy_cap->startup_timings().valid);
+
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 10'000'000'000ULL;
+    diag.reset(t0);
+    diag.record_decision(t0 + 100'000'000ULL,
+                         CaptureRestartDecision::HotUpdateQuality,
+                         CaptureRestartReason::QualityChanged, 1U, 1U);
+    CHECK(diag.quality_hot_update_ok_count == 0U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    diag.record_quality_hot_update(t0 + 110'000'000ULL, true, 1U, 1U);
+    CHECK(diag.quality_hot_update_ok_count == 1U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    CHECK(diag.last_decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(diag.last_reason == CaptureRestartReason::QualityChanged);
+
+    diag.record_quality_hot_update(t0 + 210'000'000ULL, false, 1U, 2U);
+    CHECK(diag.quality_hot_update_ok_count == 1U);
+    CHECK(diag.quality_hot_update_fail_count == 1U);
+    CHECK(diag.last_reason == CaptureRestartReason::QualityHotUpdateFallback);
+    CHECK(std::string(capture_restart_reason_name(diag.last_reason)) ==
+          "quality_hot_update_fallback");
+    diag.record_start_begin(t0 + 215'000'000ULL,
+                            CaptureRestartReason::QualityHotUpdateFallback, 1U,
+                            true, t0 + 200'000'000ULL);
+    diag.record_start_finish(t0 + 415'000'000ULL, true,
+                             CaptureRestartReason::QualityHotUpdateFallback,
+                             1U);
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("hotOk=1 hotFail=1") != std::string::npos);
+    CHECK(text.find("quality_hot_update_fallback") != std::string::npos);
+  }
+
+  // 6. USB channel: quality hot-update & equiv reuse work, while color_rev bump
+  //    and structural changes still Restart.
+  {
+    auto in_usb_hot = make_nv12_eval(false, 120.0);
+    in_usb_hot.cur_quality_revision = 1;
+    in_usb_hot.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_usb_hot.desired_config.max_bitrate_mbps = 30;
+    const auto d_usb_hot = evaluate_capture_reuse(in_usb_hot);
+    CHECK(d_usb_hot.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d_usb_hot.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d_usb_hot.update_quality_revision);
+    CHECK(!d_usb_hot.send_color_profile_ack);
+
+    auto in_usb_same = make_nv12_eval(false, 120.0);
+    in_usb_same.cur_quality_revision = 2;
+    const auto d_usb_same = evaluate_capture_reuse(in_usb_same);
+    CHECK(d_usb_same.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d_usb_same.update_quality_revision);
+
+    auto in_usb_color = make_nv12_eval(false, 120.0);
+    in_usb_color.cur_quality_revision = 1;
+    in_usb_color.cur_color_profile_revision = 1;
+    in_usb_color.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    const auto d_usb_color = evaluate_capture_reuse(in_usb_color);
+    CHECK(d_usb_color.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb_color.reason == CaptureRestartReason::ColorProfileRevChanged);
+
+    auto in_usb_struct = make_nv12_eval(false, 120.0);
+    in_usb_struct.cur_quality_revision = 1;
+    in_usb_struct.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_usb_struct.desired_config.refresh_hz = 90.0;
+    const auto d_usb_struct = evaluate_capture_reuse(in_usb_struct);
+    CHECK(d_usb_struct.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb_struct.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+
+  // 7. Startup stage timings: first start preserved across restarts, cleared on
+  //    reset, first capture/encoded frame delays recorded and formatted.
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 5'000'000'000ULL;
+    diag.reset(t0);
+
+    diag.record_start_begin(t0 + 100'000'000ULL,
+                            CaptureRestartReason::InitialStart, 0U, false, 0U);
+    diag.record_start_finish(t0 + 4'550'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    CaptureStartupTimings first_t{};
+    first_t.valid = true;
+    first_t.stop_prev_ns = 1'000'000ULL;
+    first_t.vdd_topology_ns = 120'000'000ULL;
+    first_t.vdd_create_ns = 2'100'000'000ULL;
+    first_t.monitor_setup_ns = 850'000'000ULL;
+    first_t.mf_startup_ns = 15'000'000ULL;
+    first_t.d3d_duplication_ns = 620'000'000ULL;
+    first_t.p010_probe_ns = 0ULL;
+    first_t.encoder_create_ns = 740'000'000ULL;
+    first_t.mft_enum_ns = 180'000'000ULL;
+    first_t.mft_activate_ns = 400'000'000ULL;
+    first_t.mft_type_config_ns = 160'000'000ULL;
+    first_t.capture_start_total_ns = 1'375'000'000ULL;
+    diag.record_startup_timings(first_t);
+    diag.record_first_capture_frame_delay(45'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 4'680'000'000ULL);
+
+    CHECK(diag.has_first_startup_timings);
+    CHECK(diag.has_last_startup_timings);
+    CHECK(diag.first_startup_timings.vdd_create_ns == 2'100'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_capture_frame);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 45'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_encoded_frame);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          130'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'680'000'000ULL);
+
+    // Subsequent restart updates lastStartup but MUST keep firstStartup intact.
+    diag.record_start_begin(t0 + 6'000'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 1U, true,
+                            t0 + 5'990'000'000ULL);
+    diag.record_start_finish(t0 + 6'300'000'000ULL, true,
+                             CaptureRestartReason::ForceRestart, 1U);
+    CaptureStartupTimings second_t{};
+    second_t.valid = true;
+    second_t.stop_prev_ns = 25'000'000ULL;
+    second_t.encoder_create_ns = 150'000'000ULL;
+    second_t.capture_start_total_ns = 275'000'000ULL;
+    diag.record_startup_timings(second_t);
+    diag.record_first_capture_frame_delay(20'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 6'360'000'000ULL);
+
+    CHECK(diag.first_startup_timings.vdd_create_ns == 2'100'000'000ULL);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 45'000'000ULL);
+    CHECK(diag.last_startup_timings.vdd_create_ns == 0ULL);
+    CHECK(diag.last_startup_timings.stop_prev_ns == 25'000'000ULL);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 20'000'000ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns ==
+          60'000'000ULL);
+
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("firstStartup={") != std::string::npos);
+    CHECK(text.find("vddCreateMs=2100.0") != std::string::npos);
+    CHECK(text.find("mftEnumMs=180.0") != std::string::npos);
+    CHECK(text.find("mftActMs=400.0") != std::string::npos);
+    CHECK(text.find("mftTypeMs=160.0") != std::string::npos);
+    CHECK(text.find("firstCapMs=45.0") != std::string::npos);
+    CHECK(text.find("firstEncMs=130.0") != std::string::npos);
+    CHECK(text.find("firstEncRelMs=4680.0") != std::string::npos);
+    CHECK(text.find("lastStartup={") != std::string::npos);
+    CHECK(text.find("stopPrevMs=25.0") != std::string::npos);
+    CHECK(text.find("firstEncMs=60.0") != std::string::npos);
+
+    // Reset clears all hot-update counters and startup timings.
+    diag.reset(t0 + 9'000'000'000ULL);
+    CHECK(diag.quality_hot_update_ok_count == 0U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    CHECK(!diag.has_first_startup_timings);
+    CHECK(!diag.has_last_startup_timings);
+    CHECK(!diag.first_startup_timings.valid);
+    CHECK(!diag.last_startup_timings.valid);
+    CHECK(!diag.current_start_timings_recorded);
+    CHECK(!diag.current_start_first_encoded_early);
+  }
+
+  // 8. Early first-frame race: on_frame fires BEFORE start_finish and
+  //    record_startup_timings (both initial start and subsequent restart).
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 20'000'000'000ULL;
+    diag.reset(t0);
+
+    // 8a. Initial start: begin -> early first encoded frame -> finish -> timings.
+    diag.record_start_begin(t0 + 100'000'000ULL,
+                            CaptureRestartReason::InitialStart, 0U, false, 0U);
+    diag.record_first_frame_after_start(t0 + 4'620'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    CHECK(!diag.has_first_startup_timings);
+    CHECK(!diag.has_last_startup_timings);
+
+    diag.record_start_finish(t0 + 4'550'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    CaptureStartupTimings first_t{};
+    first_t.valid = true;
+    first_t.vdd_create_ns = 1'900'000'000ULL;
+    first_t.capture_start_total_ns = 1'200'000'000ULL;
+    first_t.has_first_capture_frame = true;
+    first_t.first_capture_frame_ns = 32'000'000ULL;
+    diag.record_startup_timings(first_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.has_first_startup_timings);
+    CHECK(diag.has_last_startup_timings);
+    CHECK(diag.first_startup_timings.has_first_capture_frame);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_encoded_frame);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+
+    // 8b. Restart: begin -> early first encoded frame (before finish & timings)
+    //     MUST NOT overwrite firstStartup or stale lastStartup; finish -> timings
+    //     backfills lastStartup while preserving firstStartup and new firstCapMs.
+    diag.record_start_begin(t0 + 6'000'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 1U, true,
+                            t0 + 5'950'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 6'290'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    // Stale lastStartup MUST stay untouched until record_startup_timings runs.
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    // Premature capture-frame delay update before timings commit is ignored.
+    diag.record_first_capture_frame_delay(999'000'000ULL);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+
+    // Simulate frame arriving slightly before start_done_ns (clamped to 0ms).
+    diag.record_start_finish(t0 + 6'300'000'000ULL, true,
+                             CaptureRestartReason::ForceRestart, 1U);
+    CaptureStartupTimings second_t{};
+    second_t.valid = true;
+    second_t.stop_prev_ns = 18'000'000ULL;
+    second_t.capture_start_total_ns = 250'000'000ULL;
+    second_t.has_first_capture_frame = true;
+    second_t.first_capture_frame_ns = 14'000'000ULL;
+    diag.record_startup_timings(second_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.first_startup_timings.vdd_create_ns == 1'900'000'000ULL);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 14'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns == 0ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          6'290'000'000ULL);
+    CHECK(diag.last_frame_gap_ns == 340'000'000ULL);
+
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("firstCapMs=32.0 firstEncMs=70.0 firstEncRelMs=4620.0") !=
+          std::string::npos);
+    CHECK(text.find("firstCapMs=14.0 firstEncMs=0.0 firstEncRelMs=6290.0") !=
+          std::string::npos);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -7715,6 +8160,7 @@ int main() {
   test_windows_qr_encoder_lan_pair_uri();
   test_windows_zero_win32_native_ui_redline();
   test_capture_color_request_and_lan_equiv_reuse_matrix();
+  test_quality_hot_update_and_startup_timing_diagnostics();
 
   if (failures != 0) {
     return 1;

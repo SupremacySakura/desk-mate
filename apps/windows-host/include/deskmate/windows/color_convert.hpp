@@ -201,6 +201,7 @@ enum class CaptureRestartDecision : std::uint8_t {
   ReuseEquivalentLanColorProfile = 2,
   Restart = 3,
   WaitRetry = 4,
+  HotUpdateQuality = 5,
 };
 
 enum class CaptureRestartReason : std::uint8_t {
@@ -226,6 +227,7 @@ enum class CaptureRestartReason : std::uint8_t {
   CaptureStopped = 19,
   CaptureStartFailed = 20,
   Unknown = 21,
+  QualityHotUpdateFallback = 22,
 };
 
 [[nodiscard]] const char* capture_restart_decision_name(
@@ -261,6 +263,7 @@ struct CaptureReuseDecision {
   CaptureRestartReason reason{CaptureRestartReason::Unknown};
   bool send_color_profile_ack{false};
   bool update_color_profile_revision{false};
+  bool update_quality_revision{false};
 };
 
 [[nodiscard]] CaptureReuseDecision evaluate_capture_reuse(
@@ -278,6 +281,31 @@ struct CaptureDiagEvent {
   bool has_duration{false};
 };
 
+// Monotonic nanosecond breakdown of one capture+encoder startup sequence.
+struct CaptureStartupTimings {
+  bool valid{false};
+  std::uint64_t stop_prev_ns{0};
+  std::uint64_t vdd_topology_ns{0};
+  std::uint64_t vdd_create_ns{0};
+  std::uint64_t monitor_setup_ns{0};
+  std::uint64_t mf_startup_ns{0};
+  std::uint64_t d3d_duplication_ns{0};
+  std::uint64_t p010_probe_ns{0};
+  std::uint64_t encoder_create_ns{0};
+  std::uint64_t mft_enum_ns{0};
+  std::uint64_t mft_activate_ns{0};
+  std::uint64_t mft_type_config_ns{0};
+  std::uint64_t capture_start_total_ns{0};
+  bool has_first_capture_frame{false};
+  std::uint64_t first_capture_frame_ns{0};
+  bool has_first_encoded_frame{false};
+  std::uint64_t first_encoded_frame_from_start_ns{0};
+  std::uint64_t first_encoded_frame_rel_ns{0};
+};
+
+[[nodiscard]] std::string format_capture_startup_timings(
+    const CaptureStartupTimings& timings);
+
 // Bounded per-connection capture lifecycle diagnostics measured in monotonic
 // nanoseconds relative to the same connection origin.
 struct CaptureLifecycleDiagnostics {
@@ -290,6 +318,8 @@ struct CaptureLifecycleDiagnostics {
   std::uint64_t reuse_equiv_color_count{0};
   std::uint64_t restart_count{0};
   std::uint64_t wait_retry_count{0};
+  std::uint64_t quality_hot_update_ok_count{0};
+  std::uint64_t quality_hot_update_fail_count{0};
   bool has_last_decision{false};
   CaptureRestartDecision last_decision{CaptureRestartDecision::InitialStart};
   CaptureRestartReason last_reason{CaptureRestartReason::InitialStart};
@@ -310,6 +340,13 @@ struct CaptureLifecycleDiagnostics {
   std::uint64_t last_frame_gap_ns{0};
   bool has_max_frame_gap{false};
   std::uint64_t max_frame_gap_ns{0};
+  bool has_first_startup_timings{false};
+  CaptureStartupTimings first_startup_timings{};
+  bool has_last_startup_timings{false};
+  CaptureStartupTimings last_startup_timings{};
+  bool current_start_timings_recorded{false};
+  bool current_start_first_encoded_early{false};
+  std::uint64_t current_start_first_encoded_rel_ns{0};
   std::array<CaptureDiagEvent, kMaxCaptureDiagEvents> events{};
   std::size_t event_head{0};
   std::size_t event_count{0};
@@ -318,6 +355,9 @@ struct CaptureLifecycleDiagnostics {
   void record_decision(std::uint64_t now_ns, CaptureRestartDecision decision,
                        CaptureRestartReason reason, std::uint64_t color_rev,
                        std::uint64_t quality_rev) noexcept;
+  void record_quality_hot_update(std::uint64_t now_ns, bool ok,
+                                 std::uint64_t color_rev,
+                                 std::uint64_t quality_rev) noexcept;
   void record_start_begin(std::uint64_t now_ns, CaptureRestartReason reason,
                           std::uint64_t color_rev,
                           bool has_last_frame_before,
@@ -325,6 +365,8 @@ struct CaptureLifecycleDiagnostics {
   void record_start_finish(std::uint64_t now_ns, bool ok,
                            CaptureRestartReason reason,
                            std::uint64_t color_rev) noexcept;
+  void record_startup_timings(const CaptureStartupTimings& timings) noexcept;
+  void record_first_capture_frame_delay(std::uint64_t delay_ns) noexcept;
   void record_first_frame_after_start(std::uint64_t frame_ns) noexcept;
 
  private:
