@@ -1905,7 +1905,7 @@ int main() {
             }
             stop_churn.store(true);
             churn.join();
-            // M1: silence -> live input pumped while silenced -> unplug -> no leak.
+            // M1: silence -> live touch + pen input pumped while silenced -> unplug -> zero leak.
             deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
                                                                  usb_link);
             CHECK(lan_link->lan_silenced.load(std::memory_order_acquire));
@@ -1914,28 +1914,63 @@ int main() {
             silenced_ev.x = 0.77F;
             silenced_ev.y = 0.88F;
             (void)dev_session.send_input(silenced_ev);
+            deskmate::protocol::PenInputEvent silenced_pen{};
+            silenced_pen.phase = deskmate::protocol::PenPhase::Move;
+            silenced_pen.x = 0.33F;
+            silenced_pen.y = 0.44F;
+            (void)dev_session.send_pen_input(silenced_pen);
             for (int i = 0; i < 15; ++i) {
               dev_session.pump();
               (void)enc_io.flush_tx();
               std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            // M2: force_disable authoritative intent reads back (0, 0, gen).
+            // M2: unplug -> authoritative state resumes to (1, 1) with matching gen;
+            // even if a stale snapshot claims lanSilenced=true, authoritative query
+            // wins. Non-silenced force_disable transitions (1, 1) -> (0, 0).
+            deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
+                                                                    usb_link);
+            DMInputEvent leaked_ev{};
+            DMPenInputEvent leaked_pen{};
+            uint64_t leaked_gen = 0;
+            CHECK(dm_bridge_take_input_with_gen_for_link(
+                      bridge, lan_link->link_id, &leaked_ev, 1, &leaked_gen) ==
+                  0);
+            CHECK(dm_bridge_take_pen_input_with_gen_for_link(
+                      bridge, lan_link->link_id, &leaked_pen, 1, &leaked_gen) ==
+                  0);
             int32_t auth_cap = -1, auth_inp = -1;
             uint64_t auth_gen = 0;
+            CHECK(dm_bridge_current_link_intent_for_link(
+                      bridge, lan_link->link_id, &auth_cap, &auth_inp,
+                      &auth_gen) == 1);
+            CHECK(auth_cap == 1 && auth_inp == 1);
+            const auto live_arb_gen =
+                dm_bridge_arbiter_generation_for_link(bridge, lan_link->link_id);
+            CHECK(live_arb_gen == auth_gen);
+            CHECK(dm_bridge_is_lan_silenced_for_link(bridge, lan_link->link_id) ==
+                  0);
+            // Non-silenced force_disable (standby/teardown path) transitions (1,1) -> (0,0).
             deskmate::macos_bridge::publish_authoritative_link_intent(
                 bridge, lan_link, /*force_disable=*/true);
             CHECK(dm_bridge_current_link_intent_for_link(
                       bridge, lan_link->link_id, &auth_cap, &auth_inp,
                       &auth_gen) == 1);
             CHECK(auth_cap == 0 && auth_inp == 0);
-            // Re-silence check after unplug: silenced-period input must not appear.
-            deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
-                                                                    usb_link);
-            DMInputEvent leaked_ev{};
-            uint64_t leaked_gen = 0;
-            CHECK(dm_bridge_take_input_with_gen_for_link(
-                      bridge, lan_link->link_id, &leaked_ev, 1, &leaked_gen) ==
-                  0);
+            // Re-publish normal state, then simulate arbiter bump without publish:
+            // liveArbiterGen > liveIntentGen signals a stale intent callback.
+            deskmate::macos_bridge::publish_authoritative_link_intent(
+                bridge, lan_link);
+            CHECK(dm_bridge_current_link_intent_for_link(
+                      bridge, lan_link->link_id, &auth_cap, &auth_inp,
+                      &auth_gen) == 1);
+            CHECK(auth_cap == 1 && auth_inp == 1);
+            {
+              std::lock_guard lan_lock(bridge->lan_mutex);
+              lan_link->arbiter_generation.fetch_add(1, std::memory_order_acq_rel);
+            }
+            CHECK(dm_bridge_arbiter_generation_for_link(bridge, lan_link->link_id) >
+                  auth_gen);
+            // Re-silence via USB takeover for the next block.
             deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
                                                                  usb_link);
           }

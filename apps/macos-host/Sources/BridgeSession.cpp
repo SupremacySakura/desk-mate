@@ -715,6 +715,27 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             before_cfg_metrics = link->lan_udp_video->metrics();
             link->lan_last_udp_bound.store(before_cfg_metrics.udp_bound,
                                            std::memory_order_release);
+            // Minor M3: if pump_bind_packets triggered a 600ms fallback timeout,
+            // converge pending Udp IDR -> Tcp BEFORE sending this tick's video
+            // batch so a TCP IDR queued in the same tick clears pending cleanly
+            // without requesting a redundant extra IDR.
+            if (link->pending_lan_idr_channel.load(std::memory_order_acquire) ==
+                    static_cast<std::uint8_t>(
+                        DeviceLink::PendingLanIdrChannel::Udp) &&
+                (before_cfg_metrics.fallback_tcp ||
+                 before_cfg_metrics.active_fallback_reason !=
+                     deskmate::platform::LanUdpFallbackReason::None)) {
+              link->pending_lan_idr_channel.store(
+                  static_cast<std::uint8_t>(
+                      DeviceLink::PendingLanIdrChannel::Tcp),
+                  std::memory_order_release);
+              if (request_bridge_keyframe(link, now_ns, 0)) {
+                link->transport_switch_keyframe_requests.fetch_add(
+                    1, std::memory_order_relaxed);
+                link->log("[link " + std::to_string(link->link_id) +
+                          "] converged pending IDR from UDP to TCP before send");
+              }
+            }
             // Delayed bind completion: if we owe an IDR on UDP, trigger it now.
             if (!prev_udp_bound && before_cfg_metrics.udp_bound &&
                 !before_cfg_metrics.fallback_tcp) {

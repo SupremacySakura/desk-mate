@@ -330,7 +330,8 @@ extension AppController {
                     mode: requestedMode,
                     dynamicRangeMode: plan.requestedRange,
                     negotiatedPixelFormat: pixelFormat,
-                    forceFallback8Bit: forceFallback8Bit
+                    forceFallback8Bit: forceFallback8Bit,
+                    revision: channel.lastColorProfileRevision
                 )
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
@@ -1001,13 +1002,22 @@ extension AppController {
                 bridge, linkID, &liveCap, &liveInp, &liveIntentGen
             ) != 0
             let liveArbiterGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+            // If an arbiter switch occurred after this authoritative intent was
+            // published, this callback is stale; wait for the newer generation.
+            if hasAuthoritativeIntent && liveArbiterGen > liveIntentGen {
+                return
+            }
             let gen = hasAuthoritativeIntent ? liveIntentGen : max(liveArbiterGen, linkSnap?.arbiterGeneration ?? 0)
             if gen < channel.lastArbiterGeneration {
                 return
             }
             channel.lastArbiterGeneration = gen
-            let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
-                (linkSnap?.lanSilenced ?? false)
+            // When authoritative intent is available, never OR with a stale
+            // linkSnap.lanSilenced snapshot value.
+            let isLanSilenced = hasAuthoritativeIntent
+                ? (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0)
+                : ((dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
+                    (linkSnap?.lanSilenced ?? false))
             let baseCap: Int32 = hasAuthoritativeIntent ? liveCap : capture
             let baseInp: Int32 = hasAuthoritativeIntent ? liveInp : input
             let effectiveInput: Int32 = isLanSilenced ? 0 : baseInp

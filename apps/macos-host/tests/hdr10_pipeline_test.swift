@@ -872,13 +872,103 @@ private func testAbrAndBitrateHotUpdate() {
         expect(abrCandidate.targetBitRateBps == 18_000_000,
                "candidate committed during 40->18 Mbps ABR drop must start at 18 Mbps, not 40 Mbps")
         abrCandidate.stop()
-        // R4 M5: Old pendingColorProfileAck revision must not be retried once a newer revision arrives.
+        // R5 M6: Failed ABR sync during finalizeColorCandidateCommit MUST abort
+        // replacement and keep active encoder/token intact (never commit 40 Mbps).
+        let abrFailCandidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        abrFailCandidate.propertySetterForTesting = { _, _, _ in -12902 }
+        let failedCommit = pipeline.finalizeColorCandidateCommit(
+            candidate: abrFailCandidate,
+            candidateToken: failedCandidateToken,
+            effectivePreset: .standard,
+            effectiveMax: 40,
+            effectiveConfig: pipeline.activeColorConfig,
+            effectiveFallback: false,
+            updateToken: 0,
+            effectiveRevision: 1
+        )
+        expect(!failedCommit,
+               "finalizeColorCandidateCommit must abort when ABR target write fails")
+        expect(pipeline.currentEncoderTokenForTesting == token2,
+               "aborted ABR candidate commit must keep active encoderToken intact")
+
+        // R5 M4: Real failed candidate creation after nextEncoderToken alloc must
+        // keep active encoder alive and producing real encoded output frames.
+        let emitSem = DispatchSemaphore(value: 0)
+        let emitLock = NSLock()
+        var emittedFrames = 0
+        let emittingEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 18,
+            onFrame: { _ in
+                emitLock.lock()
+                emittedFrames += 1
+                emitLock.unlock()
+                emitSem.signal()
+            },
+            onFailure: { _ in }
+        )
+        let livePipe = CapturePipeline(
+            displayID: CGMainDisplayID(),
+            width: 320,
+            height: 180,
+            frameRate: 60,
+            codec: "hevc",
+            qualityPreset: .standard,
+            maxBitrateMbps: 18,
+            onFrame: { _, _ in },
+            onFailure: { _, _ in }
+        )
+        let liveToken = livePipe.installEncoderForTesting(emittingEncoder, started: true)
+        livePipe.forceRebuildFailureForTesting = true
+        let _ = livePipe.allocateCandidateTokenForTesting()
+        livePipe.updateColorProfile(mode: .displayP3, revision: 2)
+        livePipe.flushCaptureQueueForTesting()
+        expect(livePipe.currentEncoderTokenForTesting == liveToken,
+               "failed color candidate creation must preserve live encoderToken")
+        var nv12Buf: CVPixelBuffer?
+        let nv12Attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        let bufRc = CVPixelBufferCreate(
+            kCFAllocatorDefault, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nv12Attrs as CFDictionary, &nv12Buf
+        )
+        expect(bufRc == kCVReturnSuccess && nv12Buf != nil, "failed to allocate NV12 smoke buffer")
+        emittingEncoder.requestKeyframe()
+        try emittingEncoder.encode(
+            pixelBuffer: nv12Buf!,
+            presentationTime: CMTime(value: 1, timescale: 60),
+            duration: CMTime(value: 1, timescale: 60)
+        )
+        expect(emitSem.wait(timeout: .now() + 3.0) == .success && emittedFrames >= 1,
+               "active encoder must keep emitting real frames after failed candidate creation")
+        emittingEncoder.stop()
+
+        // R4/R5 M5: Old pendingColorProfileAck revision and stale async callback
+        // revision r1 (when currentRevision == r2) must both be rejected.
         expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 1, currentRevision: 2),
                "stale pendingColorProfileAck revision 1 must be dropped when current revision is 2")
         expect(ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 2, currentRevision: 2),
                "matching pendingColorProfileAck revision 2 may be retried")
         expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: nil, currentRevision: 2),
                "nil pendingColorProfileAck must not retry")
+        expect(!ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 1, currentRevision: 2),
+               "late async onColorConfigChanged callback r1 must be dropped when current revision is r2")
+        expect(ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 2, currentRevision: 2),
+               "matching async onColorConfigChanged callback r2 must be accepted")
+        expect(ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 0, currentRevision: 2),
+               "internal non-revision fallback callback (rev 0) must be accepted")
         // Verify candidate concurrent drop 40->18 Mbps where hot-update fails returns nil
         // (must NOT commit stale 40 Mbps candidate).
         let staleCandidate = try VideoEncoderCore(

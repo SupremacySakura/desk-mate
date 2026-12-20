@@ -665,10 +665,16 @@ extension AppController {
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
             },
-            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback in
+            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback, appliedRevision in
                 Task { @MainActor [weak self, weak channel] in
                     guard let self, let channel else { return }
                     guard let expected = weakPipeline, channel.capture === expected else { return }
+                    guard ColorProfileAckRetryPolicy.shouldAcceptCallback(
+                        appliedRevision: appliedRevision,
+                        currentRevision: channel.lastColorProfileRevision
+                    ) else {
+                        return
+                    }
                     channel.resolvedColorConfig = appliedConfig
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
@@ -677,7 +683,8 @@ extension AppController {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if let bridge = self.bridge, channel.linkID > 0 {
-                        self.sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
+                        let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
+                        self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
                         if appliedConfig.pixelFormat == .nv12 &&
                            dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                            dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
