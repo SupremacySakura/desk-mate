@@ -158,6 +158,7 @@ class SessionLink final : public LinkSession {
       const override;
   void set_lan_silenced(bool silenced) override;
   [[nodiscard]] bool is_lan_silenced() const override;
+  [[nodiscard]] std::uint64_t lan_silence_generation() const override;
 
   void pump() override;
   void stop() override;
@@ -221,6 +222,7 @@ class SessionLink final : public LinkSession {
   std::atomic<deskmate::platform::RecoveryRequestSource>
       local_keyframe_source_{deskmate::platform::RecoveryRequestSource::Unknown};
   std::atomic<std::uint64_t> last_local_idr_request_ns_{0};
+  std::atomic<std::uint64_t> lan_silence_generation_{0};
   std::uint32_t next_config_id_{1};
 };
 

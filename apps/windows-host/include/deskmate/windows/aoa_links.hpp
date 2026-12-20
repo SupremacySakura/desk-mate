@@ -117,6 +117,9 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   }
   virtual void set_lan_silenced(bool silenced) { (void)silenced; }
   [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
+  [[nodiscard]] virtual std::uint64_t lan_silence_generation() const {
+    return 0;
+  }
 };
 
 struct PendingVideo {
@@ -325,6 +328,9 @@ class LinkSession {
   }
   virtual void set_lan_silenced(bool silenced) { (void)silenced; }
   [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
+  [[nodiscard]] virtual std::uint64_t lan_silence_generation() const {
+    return 0;
+  }
 
   virtual void pump() = 0;
   virtual void stop() = 0;

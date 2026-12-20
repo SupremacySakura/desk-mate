@@ -2173,11 +2173,11 @@ int main() {
           live_ev.y = 0.25F;
           (void)dev_session.send_input(live_ev);
           CHECK(dev_session.peer_supports_text_input());
-          // Briefly resume LAN to verify a live non-silenced text input arrives
-          // while Streaming, then re-silence and verify silenced text is blocked.
+          // Resume LAN unconditionally to verify a live non-silenced text input
+          // arrives while Streaming, then re-silence and verify silenced text is blocked.
+          deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
+                                                                  usb_link);
           if (dev_session.state() != deskmate::protocol::SessionState::Streaming) {
-            deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
-                                                                    usb_link);
             const std::array<std::uint8_t, 5> kf = {0x00, 0x00, 0x00, 0x01, 0x65};
             CHECK(dm_bridge_submit_video_for_link(bridge, lan_link->link_id,
                                                   kf.data(), kf.size(), 99000U, 1) == 0);
@@ -2189,36 +2189,36 @@ int main() {
               (void)enc_io.flush_tx();
               std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            CHECK(dev_session.state() == deskmate::protocol::SessionState::Streaming);
-            // Non-silenced delivery check.
-            CHECK(dev_session.send_text_input("live-ok").has_value());
-            bool saw_live_text = false;
-            for (int i = 0; i < 40 && !saw_live_text; ++i) {
-              dev_session.pump();
-              (void)enc_io.flush_tx();
-              DMInputEvent ev_tmp{};
-              int32_t is_tx = 0;
-              char tx_buf[64]{};
-              size_t tx_len = 0;
-              uint64_t tx_gen = 0;
-              while (dm_bridge_take_ordered_input_or_text_for_link(
-                         bridge, lan_link->link_id, &ev_tmp, &is_tx, tx_buf,
-                         sizeof(tx_buf), &tx_len, &tx_gen) == 1) {
-                if (is_tx != 0 && std::string(tx_buf, tx_len) == "live-ok") {
-                  saw_live_text = true;
-                }
-              }
-              if (!saw_live_text) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(dev_session.state() == deskmate::protocol::SessionState::Streaming);
+          // Non-silenced delivery check (runs unconditionally).
+          CHECK(dev_session.send_text_input("live-ok").has_value());
+          bool saw_live_text = false;
+          for (int i = 0; i < 40 && !saw_live_text; ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            DMInputEvent ev_tmp{};
+            int32_t is_tx = 0;
+            char tx_buf[64]{};
+            size_t tx_len = 0;
+            uint64_t tx_gen = 0;
+            while (dm_bridge_take_ordered_input_or_text_for_link(
+                       bridge, lan_link->link_id, &ev_tmp, &is_tx, tx_buf,
+                       sizeof(tx_buf), &tx_len, &tx_gen) == 1) {
+              if (is_tx != 0 && std::string(tx_buf, tx_len) == "live-ok") {
+                saw_live_text = true;
               }
             }
-            CHECK(saw_live_text);
-            // Reset callback counter before re-silencing.
-            input_recorder.count.store(0);
-            silenced_text_count.store(0);
-            deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
-                                                                 usb_link);
+            if (!saw_live_text) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
           }
+          CHECK(saw_live_text);
+          // Reset callback counter before re-silencing (runs unconditionally).
+          input_recorder.count.store(0);
+          silenced_text_count.store(0);
+          deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
+                                                               usb_link);
           CHECK(dev_session.state() == deskmate::protocol::SessionState::Streaming);
           CHECK(dev_session.send_text_input("silenced-text").has_value());
           for (int i = 0; i < 20; ++i) {

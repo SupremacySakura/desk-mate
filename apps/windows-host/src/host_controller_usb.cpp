@@ -1400,6 +1400,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     }
 
     // Route incoming reverse touch/key/text events in strict FIFO order.
+    const std::uint64_t batch_silence_gen =
+        ch->session->lan_silence_generation();
     const auto ordered_batch = ch->session->take_ordered_input_and_text();
     const auto pen_batch = ch->session->take_pen_input();
     if ((!ordered_batch.empty() || !pen_batch.empty()) &&
@@ -1408,6 +1410,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         return allow_input_.load(std::memory_order_acquire) &&
                !screen_locked_.load(std::memory_order_acquire) &&
                !ch->session->is_lan_silenced() &&
+               ch->session->lan_silence_generation() == batch_silence_gen &&
                ch->session->input_requested();
       };
       const bool injected_pointer = dispatch_ordered_input_and_pen_batch(

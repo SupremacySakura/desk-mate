@@ -1272,12 +1272,20 @@ deskmate::platform::LanLinkMetrics SessionLink::lan_metrics() const {
 void SessionLink::set_lan_silenced(bool silenced) {
   std::lock_guard lock(session_mutex_);
   if (transport_ != nullptr) {
+    const bool changed = (transport_->is_lan_silenced() != silenced);
     transport_->set_lan_silenced(silenced);
+    if (changed) {
+      lan_silence_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
   }
   if (silenced && session_ != nullptr) {
     (void)session_->take_ordered_input_and_text();
     (void)session_->take_pen_input_events();
   }
+}
+
+std::uint64_t SessionLink::lan_silence_generation() const {
+  return lan_silence_generation_.load(std::memory_order_acquire);
 }
 
 bool SessionLink::is_lan_silenced() const {

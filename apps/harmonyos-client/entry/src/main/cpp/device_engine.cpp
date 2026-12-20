@@ -2650,6 +2650,15 @@ void DeviceEngine::WorkerMain()
             if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
                 {
                     std::lock_guard lock(mutex_);
+                    session_state_ = "reconnecting";
+                    host_capabilities_ = protocol::HostCapabilities{};
+                    input_queue_.clear();
+                    input_seq_queue_.clear();
+                    has_pending_input_.store(false, std::memory_order_release);
+                    text_input_outbound_queue_.clear();
+                    text_input_seq_queue_.clear();
+                    next_outbound_input_seq_ = 0;
+                    has_pending_text_input_.store(false, std::memory_order_release);
                     performance_diagnostics_.NoteReconnectAttempt(
                         "usb_user", SteadyNowNs());
                 }
@@ -2993,6 +3002,22 @@ void DeviceEngine::WorkerMain()
 
             if (session_->is_terminal()) {
                 const auto failure = session_->failure();
+                {
+                    std::lock_guard lock(mutex_);
+                    session_state_ =
+                        (failure.has_value() &&
+                         *failure == protocol::SessionFailure::PeerDisconnected)
+                            ? "disconnected"
+                            : "reconnecting";
+                    host_capabilities_ = protocol::HostCapabilities{};
+                    input_queue_.clear();
+                    input_seq_queue_.clear();
+                    has_pending_input_.store(false, std::memory_order_release);
+                    text_input_outbound_queue_.clear();
+                    text_input_seq_queue_.clear();
+                    next_outbound_input_seq_ = 0;
+                    has_pending_text_input_.store(false, std::memory_order_release);
+                }
                 const bool peer_disconnected =
                     failure.has_value() &&
                     *failure == protocol::SessionFailure::PeerDisconnected;
@@ -3618,6 +3643,15 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             lan_client.prepare_trusted_reconnect(req)) {
             {
                 std::lock_guard lock(mutex_);
+                session_state_ = "reconnecting";
+                host_capabilities_ = protocol::HostCapabilities{};
+                input_queue_.clear();
+                input_seq_queue_.clear();
+                has_pending_input_.store(false, std::memory_order_release);
+                text_input_outbound_queue_.clear();
+                text_input_seq_queue_.clear();
+                next_outbound_input_seq_ = 0;
+                has_pending_text_input_.store(false, std::memory_order_release);
                 performance_diagnostics_.NoteReconnectAttempt(
                     "lan_user", SteadyNowNs());
             }
@@ -3634,6 +3668,15 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 last_error_ =
                     std::string("LAN poll failed: ") + std::strerror(errno);
                 lan_error_ = "io_error";
+                session_state_ = "disconnected";
+                host_capabilities_ = protocol::HostCapabilities{};
+                input_queue_.clear();
+                input_seq_queue_.clear();
+                has_pending_input_.store(false, std::memory_order_release);
+                text_input_outbound_queue_.clear();
+                text_input_seq_queue_.clear();
+                next_outbound_input_seq_ = 0;
+                has_pending_text_input_.store(false, std::memory_order_release);
             }
             NoteDisconnectForObservation("lan_poll_error");
             disconnect_recorded = true;
@@ -4023,6 +4066,18 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         }
 
         if (session_->is_terminal()) {
+            {
+                std::lock_guard lock(mutex_);
+                session_state_ = "disconnected";
+                host_capabilities_ = protocol::HostCapabilities{};
+                input_queue_.clear();
+                input_seq_queue_.clear();
+                has_pending_input_.store(false, std::memory_order_release);
+                text_input_outbound_queue_.clear();
+                text_input_seq_queue_.clear();
+                next_outbound_input_seq_ = 0;
+                has_pending_text_input_.store(false, std::memory_order_release);
+            }
             NoteDisconnectForObservation(
                 session_->failure().has_value()
                     ? std::string(protocol::session_failure_name(

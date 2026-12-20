@@ -8261,6 +8261,27 @@ void test_windows_text_input_lan_silence_and_ordered_fifo() {
       [&](const deskmate::protocol::PenInputEvent&) {});
   CHECK(delivered.size() == 1U && delivered[0] == "first");
   link.set_lan_silenced(false);
+
+  // 4. Mid-batch true->false silence flap inside item 1 callback must still
+  // reject item 2 via lan_silence_generation mismatch.
+  delivered.clear();
+  const std::uint64_t batch_gen = link.lan_silence_generation();
+  (void)dispatch_ordered_input_and_pen_batch(
+      two_texts, {},
+      [&]() {
+        return !link.is_lan_silenced() &&
+               link.lan_silence_generation() == batch_gen &&
+               link.input_requested();
+      },
+      [&](const deskmate::protocol::InputEvent&) {},
+      [&](std::string_view text) {
+        delivered.emplace_back(text);
+        link.set_lan_silenced(true);
+        link.set_lan_silenced(false);
+      },
+      [&](const deskmate::protocol::PenInputEvent&) {});
+  CHECK(delivered.size() == 1U && delivered[0] == "first");
+  CHECK(link.lan_silence_generation() == batch_gen + 2U);
 }
 
 int main() {
