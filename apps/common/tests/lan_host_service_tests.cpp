@@ -1848,6 +1848,291 @@ void test_udp_pacing_virtual_clock_failure_and_short_write_with_fec() {
   }
 }
 
+void test_lan_udp_fallback_diagnostics_lifecycle_and_conservation() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  const std::string key_hex = deskmate::lan::hex_encode(udp_key);
+  std::vector<std::uint8_t> small_frame(64U, 0x11U);
+  small_frame[0] = 0x00;
+  small_frame[1] = 0x00;
+  small_frame[2] = 0x00;
+  small_frame[3] = 0x01;
+  small_frame[4] = 0x65;
+  constexpr std::uint64_t t0 = 1'000'000'000ULL;
+
+  // 1. Host 600ms timeout triggered by pump_bind_packets(), then send_video_frame(),
+  //    then client explicit fallback flag notification, then late bind, then stream switch.
+  {
+    LanUdpVideoSender sender(udp_key, 0x11223344U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40000;
+    cfg.max_shard_payload = 1200;
+    const auto ack = sender.handle_video_config(cfg, t0);
+    CHECK((ack.flags & kLanVideoConfigFlagAck) != 0);
+    CHECK((ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+    auto m = sender.metrics();
+    CHECK(m.udp_open);
+    CHECK(m.udp_state == LanUdpState::AwaitingBind);
+    CHECK(m.config_received_events == 1U);
+    CHECK(m.config_ack_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::None);
+
+    // 599ms: strictly before timeout.
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs - 1ULL);
+    m = sender.metrics();
+    CHECK(!m.fallback_tcp);
+    CHECK(m.host_bind_timeout_events == 0U);
+    CHECK(m.udp_state == LanUdpState::AwaitingBind);
+
+    // 600ms: timeout fires via pump_bind_packets exactly once.
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs);
+    m = sender.metrics();
+    CHECK(m.fallback_tcp);
+    CHECK(m.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.host_bind_timeout_path == LanUdpBindTimeoutPath::PumpBindPackets);
+    CHECK(m.has_host_bind_timeout_ns);
+    CHECK(m.host_bind_timeout_ns == t0 + kLanUdpBindTimeoutNs);
+
+    // send_video_frame at 610ms must NOT double-count host timeout.
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs + 10'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    m = sender.metrics();
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 1U);
+    CHECK(m.fallback_client_flag_frames == 0U);
+    CHECK(m.fallback_udp_open_failed_frames == 0U);
+
+    // Subsequent client explicit FallbackTcp notification at 1200ms on same stream.
+    LanVideoConfigMessage client_fb = cfg;
+    client_fb.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(client_fb, t0 + 1'200'000'000ULL);
+    m = sender.metrics();
+    CHECK(m.client_fallback_flag_events == 1U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason == LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m.first_fallback_ns == t0 + kLanUdpBindTimeoutNs);
+    CHECK(m.latest_fallback_ns == t0 + 1'200'000'000ULL);
+    CHECK(m.udp_state == LanUdpState::FallbackHostBindTimeout);
+
+    // Late bind packet arrives at 1500ms after fallback.
+    UdpSocket client;
+    CHECK(client.bind(0, false, "127.0.0.1"));
+    const auto bind_pkt = build_udp_bind_packet(udp_key, 0x11223344U);
+    CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true)
+              .status == IoStatus::Ok);
+    bool bound = false;
+    for (int i = 0; i < 50 && !bound; ++i) {
+      bound = sender.pump_bind_packets(t0 + 1'500'000'000ULL);
+      if (!bound) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    CHECK(bound);
+    m = sender.metrics();
+    CHECK(m.udp_bound);
+    CHECK(m.fallback_tcp);  // Behavior unchanged.
+    CHECK(m.bind_verified_events == 1U);
+    CHECK(m.late_bind_events == 1U);
+    CHECK(m.has_late_bind_ns);
+    CHECK(m.late_bind_ns == t0 + 1'500'000'000ULL);
+    CHECK(m.udp_state == LanUdpState::LateBindAfterFallback);
+
+    const std::string diag_text = format_lan_udp_diagnostics(m);
+    CHECK(diag_text.find("state=late_bind_after_fallback") != std::string::npos);
+    CHECK(diag_text.find("firstFb=host_bind_timeout") != std::string::npos);
+    CHECK(diag_text.find("latestFb=client_fallback_tcp_flag") != std::string::npos);
+    CHECK(diag_text.find("timeoutPath=pump_bind_packets") != std::string::npos);
+    CHECK(diag_text.find("clientFlag=1") != std::string::npos);
+    CHECK(diag_text.find("clientFlagAfterFb=1") != std::string::npos);
+    CHECK(diag_text.find("hostTimeout=1") != std::string::npos);
+    CHECK(diag_text.find("lateBind=1") != std::string::npos);
+    CHECK(diag_text.find(key_hex) == std::string::npos);  // No key leakage.
+
+    // Stream change (1 -> 2) clears per-stream diagnostics cleanly.
+    LanVideoConfigMessage stream2 = cfg;
+    stream2.video_stream_id = 2;
+    stream2.key_epoch = 1;
+    stream2.flags = 0;
+    (void)sender.handle_video_config(stream2, t0 + 2'000'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.host_bind_timeout_events == 0U);
+    CHECK(m2.client_fallback_flag_events == 0U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m2.late_bind_events == 0U);
+    CHECK(m2.first_fallback_reason == LanUdpFallbackReason::None);
+    CHECK(m2.fallback_config_frames == 0U);
+    CHECK(m2.fallback_host_bind_timeout_frames == 0U);
+    CHECK(m2.diag_video_stream_id == 2U);
+    CHECK(m2.diag_key_epoch == 1U);
+    CHECK(m2.udp_state == LanUdpState::UdpBound);
+  }
+
+  // 2. Host 600ms timeout triggered by send_video_frame() FIRST, then pump_bind_packets().
+  {
+    LanUdpVideoSender sender(udp_key, 0x22334455U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40001;
+    (void)sender.handle_video_config(cfg, t0);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs - 1ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(sender.metrics().fallback_no_bind_frames == 1U);
+    CHECK(sender.metrics().fallback_config_frames == 0U);
+    CHECK(sender.metrics().host_bind_timeout_events == 0U);
+
+    CHECK(sender.send_video_frame(small_frame, 2000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs + 50'000'000ULL);
+    const auto m = sender.metrics();
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.host_bind_timeout_path == LanUdpBindTimeoutPath::SendVideoFrame);
+    CHECK(m.fallback_no_bind_frames == 1U);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 1U);
+    CHECK(m.fallback_attempts == 2U);
+  }
+
+  // 3. Client explicit FallbackTcp flag FIRST, repeated, then pump past 600ms.
+  {
+    LanUdpVideoSender sender(udp_key, 0x33445566U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40002;
+    (void)sender.handle_video_config(cfg, t0);
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, t0 + 100'000'000ULL);
+    (void)sender.handle_video_config(cfg, t0 + 200'000'000ULL);
+    (void)sender.pump_bind_packets(t0 + 700'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + 800'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    const auto m = sender.metrics();
+    CHECK(m.udp_state == LanUdpState::FallbackClientFlag);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m.client_fallback_flag_events == 2U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.host_bind_timeout_events == 0U);
+    CHECK(m.first_fallback_ns == t0 + 100'000'000ULL);
+    CHECK(m.latest_fallback_ns == t0 + 200'000'000ULL);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_client_flag_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 0U);
+  }
+
+  // 4. Local UDP open failure (invalid bind IP) vs pre-config and post-config sends.
+  {
+    LanUdpVideoSender sender(udp_key, 0x44556677U);
+    CHECK(!sender.start(0, true, "256.256.256.256"));
+    auto m = sender.metrics();
+    CHECK(!m.udp_open);
+    CHECK(m.udp_open_failed_events == 1U);
+    CHECK(m.udp_state == LanUdpState::UdpOpenFailed);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::LocalUdpOpenFailed);
+
+    // Pre-config frame keeps fallback_no_bind_frames legacy semantics.
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false, t0) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    m = sender.metrics();
+    CHECK(m.fallback_no_bind_frames == 1U);
+    CHECK(m.fallback_config_frames == 0U);
+    CHECK(m.fallback_udp_open_failed_frames == 1U);
+
+    // Config without FallbackTcp still returns ACK with FallbackTcp flag.
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40003;
+    const auto ack = sender.handle_video_config(cfg, t0 + 10'000'000ULL);
+    CHECK((ack.flags & kLanVideoConfigFlagFallbackTcp) != 0);
+    m = sender.metrics();
+    CHECK(m.udp_state == LanUdpState::UdpOpenFailed);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::LocalUdpOpenFailed);
+    CHECK(m.client_fallback_flag_events == 0U);
+  }
+
+  // 5. Normal bind + duplicate same-stream config + first UDP sent + reset_stream_metrics().
+  {
+    LanUdpVideoSender sender(udp_key, 0x55667788U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    UdpSocket client;
+    CHECK(client.bind(0, false, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 5;
+    cfg.udp_port = client.local_port();
+    (void)sender.handle_video_config(cfg, t0);
+    (void)sender.handle_video_config(cfg, t0 + 10'000'000ULL);
+    const auto bind_pkt = build_udp_bind_packet(udp_key, 0x55667788U);
+    CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true)
+              .status == IoStatus::Ok);
+    bool bound = false;
+    for (int i = 0; i < 50 && !bound; ++i) {
+      bound = sender.pump_bind_packets(t0 + 20'000'000ULL);
+      if (!bound) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    CHECK(bound);
+    CHECK(sender.metrics().udp_state == LanUdpState::UdpBound);
+    CHECK(sender.metrics().config_received_events == 2U);
+    CHECK(sender.metrics().config_ack_events == 2U);
+    CHECK(sender.metrics().bind_verified_events == 1U);
+    CHECK(sender.metrics().late_bind_events == 0U);
+    CHECK(sender.metrics().first_fallback_reason == LanUdpFallbackReason::None);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + 30'000'000ULL) ==
+          LanVideoSendOutcome::UdpSent);
+    auto m_active = sender.metrics();
+    CHECK(m_active.udp_state == LanUdpState::UdpActive);
+    CHECK(m_active.has_first_udp_sent_ns);
+    CHECK(m_active.first_udp_sent_ns == t0 + 30'000'000ULL);
+    CHECK(m_active.udp_frames_sent == 1U);
+    const std::string active_text = format_lan_udp_diagnostics(m_active);
+    CHECK(active_text.find("state=udp_active") != std::string::npos);
+    CHECK(active_text.find("firstUdpMs=30.0") != std::string::npos);
+    CHECK(active_text.find("cfgRx=2") != std::string::npos);
+    CHECK(active_text.find("cfgAck=2") != std::string::npos);
+    CHECK(active_text.find(key_hex) == std::string::npos);
+
+    // Direct reset_stream_metrics() clears diagnostic counters and preserves ABR/link state.
+    LanTransportFeedbackMessage fb{};
+    fb.rtt_us = 12345;
+    fb.jitter_us = 678;
+    fb.loss_ppm = 1000;
+    fb.rx_bitrate_kbps = 20000;
+    (void)sender.on_transport_feedback(fb);
+    const auto target_before = sender.metrics().target_bitrate_kbps;
+    sender.reset_stream_metrics();
+    const auto m_reset = sender.metrics();
+    CHECK(m_reset.udp_frames_sent == 0U);
+    CHECK(m_reset.config_received_events == 0U);
+    CHECK(m_reset.config_ack_events == 0U);
+    CHECK(m_reset.bind_verified_events == 0U);
+    CHECK(!m_reset.has_first_udp_sent_ns);
+    CHECK(m_reset.udp_bound);
+    CHECK(!m_reset.fallback_tcp);
+    CHECK(m_reset.rtt_us == 12345U);
+    CHECK(m_reset.jitter_us == 678U);
+    CHECK(m_reset.loss_ppm == 1000U);
+    CHECK(m_reset.rx_bitrate_kbps == 20000U);
+    CHECK(m_reset.target_bitrate_kbps == target_before);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1864,6 +2149,7 @@ int main() {
   test_pending_handshake_cap_and_concurrent_qr_token_single_use();
   test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes();
   test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback();
+  test_lan_udp_fallback_diagnostics_lifecycle_and_conservation();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

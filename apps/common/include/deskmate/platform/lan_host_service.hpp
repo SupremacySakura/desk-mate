@@ -211,6 +211,36 @@ enum class LanVideoSendOutcome : std::uint8_t {
   Error = 2,
 };
 
+enum class LanUdpFallbackReason : std::uint8_t {
+  None = 0,
+  LocalUdpOpenFailed = 1,
+  ClientFallbackTcpFlag = 2,
+  HostBindTimeout = 3,
+};
+
+enum class LanUdpBindTimeoutPath : std::uint8_t {
+  None = 0,
+  PumpBindPackets = 1,
+  SendVideoFrame = 2,
+};
+
+enum class LanUdpState : std::uint8_t {
+  Idle = 0,
+  UdpOpenFailed = 1,
+  AwaitingBind = 2,
+  UdpBound = 3,
+  UdpActive = 4,
+  FallbackClientFlag = 5,
+  FallbackHostBindTimeout = 6,
+  LateBindAfterFallback = 7,
+};
+
+[[nodiscard]] const char* lan_udp_fallback_reason_name(
+    LanUdpFallbackReason reason) noexcept;
+[[nodiscard]] const char* lan_udp_bind_timeout_path_name(
+    LanUdpBindTimeoutPath path) noexcept;
+[[nodiscard]] const char* lan_udp_state_name(LanUdpState state) noexcept;
+
 struct LanLinkMetrics {
   std::uint32_t rtt_us{0};
   std::uint32_t jitter_us{0};
@@ -252,7 +282,51 @@ struct LanLinkMetrics {
   // not wire-completed).
   std::uint64_t fallback_tcp_sent_frames{0};
   std::uint64_t fallback_resolved_attempts{0};
+
+  // Observation-only UDP lifecycle & fallback diagnostics (no key/secret data).
+  // `fallback_config_frames` retains its exact legacy semantics.
+  bool udp_open{false};
+  LanUdpState udp_state{LanUdpState::Idle};
+  LanUdpFallbackReason first_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpFallbackReason latest_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpBindTimeoutPath host_bind_timeout_path{LanUdpBindTimeoutPath::None};
+  std::uint64_t udp_open_failed_events{0};
+  std::uint64_t client_fallback_flag_events{0};
+  std::uint64_t client_fallback_flag_after_fallback_events{0};
+  std::uint64_t host_bind_timeout_events{0};
+  std::uint64_t late_bind_events{0};
+  std::uint64_t config_received_events{0};
+  std::uint64_t config_ack_events{0};
+  std::uint64_t bind_verified_events{0};
+  std::uint64_t fallback_udp_open_failed_frames{0};
+  std::uint64_t fallback_client_flag_frames{0};
+  std::uint64_t fallback_host_bind_timeout_frames{0};
+  bool has_diag_origin_ns{false};
+  std::uint64_t diag_origin_ns{0};
+  bool has_config_received_ns{false};
+  std::uint64_t last_config_received_ns{0};
+  bool has_config_ack_ns{false};
+  std::uint64_t last_config_ack_ns{0};
+  bool has_bind_verified_ns{false};
+  std::uint64_t bind_verified_ns{0};
+  bool has_late_bind_ns{false};
+  std::uint64_t late_bind_ns{0};
+  bool has_first_udp_sent_ns{false};
+  std::uint64_t first_udp_sent_ns{0};
+  bool has_first_fallback_ns{false};
+  std::uint64_t first_fallback_ns{0};
+  bool has_latest_fallback_ns{false};
+  std::uint64_t latest_fallback_ns{0};
+  bool has_host_bind_timeout_ns{false};
+  std::uint64_t host_bind_timeout_ns{0};
+  std::uint32_t diag_video_stream_id{1};
+  std::uint8_t diag_key_epoch{0};
 };
+
+// Formats observation-only UDP lifecycle & fallback diagnostics for Host logs
+// and diagnostic summaries. Never includes keys, nonces, or sensitive data.
+[[nodiscard]] std::string format_lan_udp_diagnostics(
+    const LanLinkMetrics& metrics);
 
 // Pure accounting state for a single fragmented UDP video frame send loop.
 struct LanUdpFrameSendAccounting {
@@ -417,6 +491,12 @@ class LanUdpVideoSender {
   deskmate::lan::LanAbrController abr_;
   const std::uint32_t configured_max_bitrate_kbps_;
   void reset_stream_metrics_locked() noexcept;
+  void anchor_diag_origin_locked(std::uint64_t now_ns) noexcept;
+  void record_fallback_locked(LanUdpFallbackReason reason,
+                              std::uint64_t now_ns) noexcept;
+  void refresh_udp_state_locked() noexcept;
+  void check_bind_timeout_locked(std::uint64_t now_ns,
+                                 LanUdpBindTimeoutPath path) noexcept;
 
   deskmate::protocol::LanFecMode fec_mode_{
       deskmate::protocol::LanFecMode::Auto};
@@ -426,6 +506,9 @@ class LanUdpVideoSender {
 
   bool fallback_tcp_{false};
   bool udp_bound_{false};
+  bool local_udp_open_failed_{false};
+  bool host_bind_timeout_latched_{false};
+  bool late_bind_recorded_{false};
   std::string bound_peer_ip_;
   std::uint16_t bound_peer_port_{0};
   std::optional<std::uint64_t> config_ack_ns_;

@@ -7206,6 +7206,391 @@ void test_capture_submit_result_failure_and_recovery_regression() {
   }
 }
 
+void test_capture_color_request_and_lan_equiv_reuse_matrix() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Single-source resolve_capture_color_request().
+  {
+    const auto r0_p010 = resolve_capture_color_request(
+        0U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(r0_p010.initial_p010_default_applied);
+    CHECK(r0_p010.dynamic_range_mode == DynamicRangeMode::Sdr10Bit);
+    CHECK(r0_p010.requested_dynamic_range_raw ==
+          static_cast<std::uint8_t>(DynamicRangeMode::Sdr10Bit));
+    CHECK(!r0_p010.unknown_dynamic_range);
+
+    const auto r0_nv12 = resolve_capture_color_request(
+        0U, PixelFormat::Nv12, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(!r0_nv12.initial_p010_default_applied);
+    CHECK(r0_nv12.dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+
+    const auto r1_explicit_sdr8 = resolve_capture_color_request(
+        1U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(!r1_explicit_sdr8.initial_p010_default_applied);
+    CHECK(r1_explicit_sdr8.dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+
+    const auto r1_unknown = resolve_capture_color_request(
+        1U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 99U, true);
+    CHECK(!r1_unknown.initial_p010_default_applied);
+    CHECK(r1_unknown.unknown_dynamic_range);
+    CHECK(r1_unknown.requested_dynamic_range_raw == 99U);
+  }
+
+  StreamProfile p010_profile{};
+  p010_profile.encoder = VideoEncoder::Hevc;
+  p010_profile.pixel_format = PixelFormat::P010;
+  p010_profile.resolution = {1920, 1200, 60};
+
+  auto make_base_effective = [&](bool is_lan) {
+    EffectiveCaptureConfig cfg{};
+    cfg.valid = true;
+    cfg.is_lan = is_lan;
+    cfg.work_mode = WorkMode::ExtendedDisplay;
+    cfg.profile = p010_profile;
+    cfg.refresh_hz = 60.0;
+    cfg.quality_preset = StreamQualityPreset::Standard;
+    cfg.max_bitrate_mbps = 0;
+    cfg.usb_high_speed_cap = false;
+    cfg.monitor_handle = 0x1001;
+    cfg.monitor_device_name = "\\\\.\\DISPLAY2";
+    cfg.monitor_adapter_low = 11;
+    cfg.monitor_adapter_high = 0;
+    cfg.monitor_target_id = 22;
+    cfg.is_virtual_display = true;
+    cfg.vdd_backend = VirtualDisplayBackend::ParsecVdd;
+    cfg.requested_color_mode = ColorProfileMode::Auto;
+    cfg.effective_color_mode = ColorProfileMode::StandardSrgb;
+    cfg.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Sdr10Bit);
+    cfg.requested_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    cfg.effective_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    cfg.pixel_format = PixelFormat::P010;
+    cfg.fallback_8bit = false;
+    cfg.unknown_dynamic_range = false;
+    cfg.peer_supports_hdr10 = true;
+    cfg.hardware_main10_available = true;
+    return cfg;
+  };
+
+  auto make_base_eval = [&](bool is_lan) {
+    CaptureReuseEvalInput in{};
+    in.is_lan = is_lan;
+    in.capture_running = true;
+    in.has_effective_config = true;
+    in.prev_quality_revision = 0;
+    in.cur_quality_revision = 0;
+    in.prev_color_profile_revision = 0;
+    in.cur_color_profile_revision = 1;
+    in.has_prev_profile = true;
+    in.prev_work_mode = WorkMode::ExtendedDisplay;
+    in.prev_profile = p010_profile;
+    in.prev_refresh_hz = 60.0;
+    in.prev_active_pixel_format = PixelFormat::P010;
+    in.active_config = make_base_effective(is_lan);
+    in.desired_config = make_base_effective(is_lan);
+    return in;
+  };
+
+  // 2. LAN P010 initial (color_rev=0) -> equivalent SetColorProfile (color_rev=1)
+  //    -> duplicate notification (color_rev=2) -> reuse, starts stays 1, ACK kept.
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 1'000'000'000ULL;
+    diag.reset(t0);
+
+    // Initial start at +100ms, completes at +350ms (startDur=250ms), first frame at +420ms.
+    diag.record_decision(t0 + 100'000'000ULL, CaptureRestartDecision::InitialStart,
+                         CaptureRestartReason::InitialStart, 0U, 0U);
+    diag.record_start_begin(t0 + 100'000'000ULL, CaptureRestartReason::InitialStart,
+                            0U, false, 0U);
+    diag.record_start_finish(t0 + 350'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    diag.record_first_frame_after_start(t0 + 420'000'000ULL);
+    CHECK(diag.initial_starts == 1U);
+    CHECK(diag.start_succeeded == 1U);
+    CHECK(diag.restart_count == 0U);
+    CHECK(diag.last_start_duration_ns == 250'000'000ULL);
+    CHECK(!diag.has_last_frame_gap);  // Initial start has no prior frame gap.
+
+    // Equivalent rev 0 -> 1 arrives at +4500ms.
+    auto in1 = make_base_eval(true);
+    const auto d1 = evaluate_capture_reuse(in1);
+    CHECK(d1.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d1.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d1.send_color_profile_ack);
+    CHECK(d1.update_color_profile_revision);
+    diag.record_decision(t0 + 4'500'000'000ULL, d1.decision, d1.reason, 1U, 0U);
+
+    // Duplicate equivalent rev 1 -> 2 arrives at +4600ms.
+    auto in2 = make_base_eval(true);
+    in2.prev_color_profile_revision = 1;
+    in2.cur_color_profile_revision = 2;
+    const auto d2 = evaluate_capture_reuse(in2);
+    CHECK(d2.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d2.send_color_profile_ack);
+    CHECK(d2.update_color_profile_revision);
+    diag.record_decision(t0 + 4'600'000'000ULL, d2.decision, d2.reason, 2U, 0U);
+
+    // Same rev 2 -> 2 -> ReuseSameConfig (no extra ACK spam).
+    auto in_same = make_base_eval(true);
+    in_same.prev_color_profile_revision = 2;
+    in_same.cur_color_profile_revision = 2;
+    const auto d_same = evaluate_capture_reuse(in_same);
+    CHECK(d_same.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d_same.reason == CaptureRestartReason::SameConfig);
+    CHECK(!d_same.send_color_profile_ack);
+    CHECK(!d_same.update_color_profile_revision);
+    diag.record_decision(t0 + 4'700'000'000ULL, d_same.decision, d_same.reason,
+                         2U, 0U);
+
+    CHECK(diag.initial_starts == 1U);
+    CHECK(diag.restart_count == 0U);
+    CHECK(diag.reuse_equiv_color_count == 2U);
+    CHECK(diag.reuse_same_config_count == 1U);
+
+    const std::string text_after_reuse = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 4'690'000'000ULL);
+    CHECK(text_after_reuse.find(
+              "captureDiag[starts=1 ok=1 fail=0 reuseSame=1 reuseEquiv=2 restarts=0") !=
+          std::string::npos);
+    CHECK(text_after_reuse.find("startDurMs=250.0") != std::string::npos);
+    CHECK(text_after_reuse.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_after_reuse.find("equiv_lan_color_rev") != std::string::npos);
+
+    std::printf(
+        "[AFTER] P010 LAN rev 0->1->2: starts=%llu restarts=%llu reuseEquiv=%llu reason=%s colorRev=%llu\n",
+        static_cast<unsigned long long>(diag.initial_starts),
+        static_cast<unsigned long long>(diag.restart_count),
+        static_cast<unsigned long long>(diag.reuse_equiv_color_count),
+        capture_restart_reason_name(d2.reason),
+        static_cast<unsigned long long>(diag.last_color_rev));
+
+    // Real restart with prior frame at +4800ms, restart begins +4850ms,
+    // finishes +5050ms (startDur=200ms), first frame after restart at +5180ms
+    // (actual no-frame gap = 380ms, distinct from 200ms startDur).
+    diag.record_start_begin(t0 + 4'850'000'000ULL,
+                            CaptureRestartReason::ColorModeChanged, 3U, true,
+                            t0 + 4'800'000'000ULL);
+    diag.record_start_finish(t0 + 5'050'000'000ULL, true,
+                             CaptureRestartReason::ColorModeChanged, 3U);
+    diag.record_first_frame_after_start(t0 + 5'180'000'000ULL);
+    CHECK(diag.restart_count == 1U);
+    CHECK(diag.last_start_duration_ns == 200'000'000ULL);
+    CHECK(diag.has_last_frame_gap);
+    CHECK(diag.last_frame_gap_ns == 380'000'000ULL);
+    CHECK(diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_after_restart = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    CHECK(text_after_restart.find("startDurMs=200.0") != std::string::npos);
+    CHECK(text_after_restart.find("frameGapMs=380.0") != std::string::npos);
+    CHECK(text_after_restart.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Failed restart records start_failed and clears awaiting_first_frame_after_start.
+    diag.record_start_begin(t0 + 5'300'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 3U, true,
+                            t0 + 5'200'000'000ULL);
+    diag.record_start_finish(t0 + 5'420'000'000ULL, false,
+                             CaptureRestartReason::ForceRestart, 3U);
+    CHECK(diag.start_failed == 1U);
+    CHECK(!diag.awaiting_first_frame_after_start);
+
+    // Bounded ring buffer: push more than kMaxCaptureDiagEvents events.
+    for (std::uint64_t i = 0; i < 20; ++i) {
+      diag.record_decision(t0 + (6'000'000'000ULL + i * 100'000'000ULL),
+                           CaptureRestartDecision::ReuseEquivalentLanColorProfile,
+                           CaptureRestartReason::EquivalentLanColorRev, 4U + i,
+                           0U);
+    }
+    CHECK(diag.event_count == kMaxCaptureDiagEvents);
+  }
+
+  // 3. Real changes must still restart with exact reason.
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_color_mode = ColorProfileMode::DisplayP3;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_color_mode = ColorProfileMode::StandardSrgb;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.effective_color_mode = ColorProfileMode::DisplayP3;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.desired_config.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq);
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::DynamicRangeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.effective_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::DynamicRangeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.fallback_8bit = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::FallbackStateChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.pixel_format = PixelFormat::Nv12;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::PixelFormatChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.cur_quality_revision = 1;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.max_bitrate_mbps = 40;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.profile.resolution.width = 2560;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ProfileChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.refresh_hz = 120.0;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.monitor_device_name = "\\\\.\\DISPLAY3";
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MonitorSourceChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.vdd_backend = VirtualDisplayBackend::MttVdd;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::VddBackendChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.work_mode = WorkMode::MirrorDisplay;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::WorkModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.mirror_source_changed = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MirrorSourceChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.force_restart = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ForceRestart);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.stopping_or_failed = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::CaptureStartFailed);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.capture_running = false;
+    in.has_prev_profile = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::InitialStart);
+    CHECK(d.reason == CaptureRestartReason::InitialStart);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.has_effective_config = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorProfileRevChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.hardware_main10_available = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::CapabilityChanged);
+  }
+
+  // 4. USB control: equivalent color_rev 0 -> 1 MUST keep legacy restart behavior.
+  {
+    auto in_usb = make_base_eval(false);
+    const auto d_usb = evaluate_capture_reuse(in_usb);
+    CHECK(d_usb.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb.reason == CaptureRestartReason::ColorProfileRevChanged);
+    CHECK(!d_usb.send_color_profile_ack);
+    CHECK(!d_usb.update_color_profile_revision);
+    std::printf(
+        "[AFTER] P010 USB control rev 0->1: decision=%s reason=%s (unchanged)\n",
+        capture_restart_decision_name(d_usb.decision),
+        capture_restart_reason_name(d_usb.reason));
+  }
+
+  // 5. AwaitingFirstIdr keeps KeepCurrent behavior intact so IDR requests are
+  //    never swallowed on equivalent reuse.
+  {
+    PixelFormatSyncInput sync_in{};
+    sync_in.requested_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    sync_in.peer_supports_hdr10 = true;
+    sync_in.hevc_active = true;
+    sync_in.hardware_main10_available = true;
+    sync_in.negotiated_pixel_format = PixelFormat::P010;
+    sync_in.active_capture_pixel_format = PixelFormat::P010;
+    sync_in.capture_running = true;
+    sync_in.is_reconfiguring = true;
+    sync_in.awaiting_first_idr = true;
+    sync_in.color_profile_received = true;
+    const auto sp = plan_pixel_format_sync(sync_in);
+    CHECK(sp.kind == PixelFormatSyncKind::KeepCurrent);
+    CHECK(sp.target_pixel_format == PixelFormat::P010);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -7283,6 +7668,7 @@ int main() {
   test_windows_settings_10_groups_and_live_search();
   test_windows_qr_encoder_lan_pair_uri();
   test_windows_zero_win32_native_ui_redline();
+  test_capture_color_request_and_lan_equiv_reuse_matrix();
 
   if (failures != 0) {
     return 1;

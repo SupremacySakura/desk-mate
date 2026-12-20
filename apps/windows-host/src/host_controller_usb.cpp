@@ -411,6 +411,10 @@ void HostController::discovery_loop() {
             ch->mirror_source_device_name =
                 store_.mirror_source_for(final_dev_id, resolved_id.serial);
             ch->last_metric_time = std::chrono::steady_clock::now();
+            ch->capture_diag.reset(static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ch->last_metric_time.time_since_epoch())
+                    .count()));
 
             store_.record_seen_device(final_dev_id, ch->device_name,
                                       resolved_id.manufacturer,
@@ -759,6 +763,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       {
         std::lock_guard lock(mutex_);
         ch->capture_profile.reset();
+        ch->capture_effective_config = {};
+        ch->last_encoded_frame_ns.store(0, std::memory_order_release);
+        ch->pending_first_frame_gen.store(0, std::memory_order_release);
         ch->extended_native_width = 0;
         ch->extended_native_height = 0;
         ch->extended_native_refresh_hz = 0;
@@ -936,6 +943,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->last_metric_frames = ch->session->stats().frames_sent;
         ch->last_metric_tx_bytes = ch->session->stats().tx_bytes;
         ch->last_metric_time = resume_now;
+        ch->capture_diag.reset(resume_now_ns);
         ch->last_metric_captured = resumed_captured;
         ch->last_metric_encoded = resumed_encoded;
         ch->live_fps = 0;
@@ -1059,6 +1067,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           reconnect_timing_ = ch->reconnect_timing;
           last_reconnect_attempts_ = reconnect_timing_.attempts;
           ch->capture_profile.reset();
+          ch->capture_effective_config = {};
+          ch->last_encoded_frame_ns.store(0, std::memory_order_release);
+          ch->pending_first_frame_gen.store(0, std::memory_order_release);
           ch->extended_native_width = 0;
           ch->extended_native_height = 0;
           ch->extended_native_refresh_hz = 0;
@@ -1150,6 +1161,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->last_metric_frames = ch->session->stats().frames_sent;
           ch->last_metric_tx_bytes = ch->session->stats().tx_bytes;
           ch->last_metric_time = std::chrono::steady_clock::now();
+          ch->capture_diag.reset(restart_now_ns);
           ch->last_metric_captured = restart_captured;
           ch->last_metric_encoded = restart_encoded;
           ch->live_fps = 0;

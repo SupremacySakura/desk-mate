@@ -1513,8 +1513,17 @@ std::string HostController::build_diagnostic_locked() const {
        << " frameTooLarge=" << lan.fallback_frame_too_large_frames
        << " sessionGate=" << lan.fallback_session_gate_frames
        << " streamMismatch=" << lan.fallback_stream_mismatch_frames
-       << " sendError=" << lan.fallback_send_error_frames << "]"
-       << " recovery[gen=" << st.idr_recovery_generation
+       << " sendError=" << lan.fallback_send_error_frames << "]";
+    if (ch->is_lan) {
+      ss << " " << deskmate::platform::format_lan_udp_diagnostics(lan);
+    }
+    const std::uint64_t live_last_frame_ns =
+        ch->last_encoded_frame_ns.load(std::memory_order_acquire);
+    ss << " "
+       << format_capture_lifecycle_diagnostic(ch->capture_diag,
+                                              live_last_frame_ns != 0U,
+                                              live_last_frame_ns);
+    ss << " recovery[gen=" << st.idr_recovery_generation
        << " requests=" << st.idr_recovery_requests
        << " peer=" << st.idr_recovery_peer_requests
        << " congestion=" << st.idr_recovery_congestion_requests

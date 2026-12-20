@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <sstream>
 
 namespace deskmate::windows {
 namespace {
@@ -534,6 +536,466 @@ PixelFormatSyncAction plan_pixel_format_sync(
   action.kind = PixelFormatSyncKind::KeepCurrent;
   action.target_pixel_format = input.negotiated_pixel_format;
   return action;
+}
+
+CaptureColorRequest resolve_capture_color_request(
+    std::uint64_t color_profile_revision,
+    deskmate::protocol::PixelFormat target_pixel_format,
+    deskmate::protocol::DynamicRangeMode requested_dynamic_range,
+    std::uint8_t requested_dynamic_range_raw,
+    bool unknown_dynamic_range) noexcept {
+  CaptureColorRequest req{};
+  const bool initial_p010_default =
+      (color_profile_revision == 0U &&
+       target_pixel_format == deskmate::protocol::PixelFormat::P010);
+  if (initial_p010_default) {
+    req.dynamic_range_mode = deskmate::protocol::DynamicRangeMode::Sdr10Bit;
+    req.requested_dynamic_range_raw = static_cast<std::uint8_t>(
+        deskmate::protocol::DynamicRangeMode::Sdr10Bit);
+    req.unknown_dynamic_range = false;
+    req.initial_p010_default_applied = true;
+    return req;
+  }
+  req.dynamic_range_mode = requested_dynamic_range;
+  req.requested_dynamic_range_raw = requested_dynamic_range_raw;
+  req.unknown_dynamic_range = unknown_dynamic_range;
+  req.initial_p010_default_applied = false;
+  return req;
+}
+
+const char* capture_restart_decision_name(
+    CaptureRestartDecision decision) noexcept {
+  switch (decision) {
+    case CaptureRestartDecision::InitialStart:
+      return "initial_start";
+    case CaptureRestartDecision::ReuseSameConfig:
+      return "reuse_same_config";
+    case CaptureRestartDecision::ReuseEquivalentLanColorProfile:
+      return "reuse_equiv_lan_color";
+    case CaptureRestartDecision::Restart:
+      return "restart";
+    case CaptureRestartDecision::WaitRetry:
+      return "wait_retry";
+  }
+  return "unknown";
+}
+
+const char* capture_restart_reason_name(CaptureRestartReason reason) noexcept {
+  switch (reason) {
+    case CaptureRestartReason::InitialStart:
+      return "initial_start";
+    case CaptureRestartReason::SameConfig:
+      return "same_config";
+    case CaptureRestartReason::EquivalentLanColorRev:
+      return "equiv_lan_color_rev";
+    case CaptureRestartReason::ForceRestart:
+      return "force_restart";
+    case CaptureRestartReason::CaptureNotRunning:
+      return "capture_not_running";
+    case CaptureRestartReason::MirrorSourceChanged:
+      return "mirror_source_changed";
+    case CaptureRestartReason::WorkModeChanged:
+      return "work_mode_changed";
+    case CaptureRestartReason::QualityChanged:
+      return "quality_changed";
+    case CaptureRestartReason::ProfileChanged:
+      return "profile_changed";
+    case CaptureRestartReason::RefreshRateChanged:
+      return "refresh_rate_changed";
+    case CaptureRestartReason::PixelFormatChanged:
+      return "pixel_format_changed";
+    case CaptureRestartReason::DynamicRangeChanged:
+      return "dynamic_range_changed";
+    case CaptureRestartReason::ColorModeChanged:
+      return "color_mode_changed";
+    case CaptureRestartReason::FallbackStateChanged:
+      return "fallback_state_changed";
+    case CaptureRestartReason::MonitorSourceChanged:
+      return "monitor_source_changed";
+    case CaptureRestartReason::VddBackendChanged:
+      return "vdd_backend_changed";
+    case CaptureRestartReason::CapabilityChanged:
+      return "capability_changed";
+    case CaptureRestartReason::ColorProfileRevChanged:
+      return "color_profile_rev_changed";
+    case CaptureRestartReason::RetryBackoff:
+      return "retry_backoff";
+    case CaptureRestartReason::CaptureStopped:
+      return "capture_stopped";
+    case CaptureRestartReason::CaptureStartFailed:
+      return "capture_start_failed";
+    case CaptureRestartReason::Unknown:
+    default:
+      return "unknown";
+  }
+}
+
+CaptureReuseDecision evaluate_capture_reuse(
+    const CaptureReuseEvalInput& input) noexcept {
+  if (input.stopping_or_failed) {
+    if (!input.capture_running && input.within_retry_backoff) {
+      return {CaptureRestartDecision::WaitRetry,
+              CaptureRestartReason::RetryBackoff, false, false};
+    }
+    return {CaptureRestartDecision::Restart,
+            input.capture_running ? CaptureRestartReason::CaptureStartFailed
+                                  : CaptureRestartReason::CaptureStopped,
+            false, false};
+  }
+  if (input.force_restart) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::ForceRestart, false, false};
+  }
+
+  const bool same_config =
+      !input.mirror_source_changed &&
+      input.prev_work_mode == input.desired_config.work_mode &&
+      input.prev_quality_revision == input.cur_quality_revision &&
+      input.prev_color_profile_revision == input.cur_color_profile_revision &&
+      input.has_prev_profile &&
+      input.prev_profile == input.desired_config.profile &&
+      input.prev_active_pixel_format == input.desired_config.pixel_format &&
+      std::abs(input.prev_refresh_hz - input.desired_config.refresh_hz) < 0.02;
+
+  if (input.capture_running && same_config) {
+    return {CaptureRestartDecision::ReuseSameConfig,
+            CaptureRestartReason::SameConfig, false, false};
+  }
+  if (!input.capture_running && same_config && input.within_retry_backoff) {
+    return {CaptureRestartDecision::WaitRetry,
+            CaptureRestartReason::RetryBackoff, false, false};
+  }
+  if (!input.capture_running) {
+    if (!input.has_prev_profile) {
+      return {CaptureRestartDecision::InitialStart,
+              CaptureRestartReason::InitialStart, false, false};
+    }
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::CaptureNotRunning, false, false};
+  }
+  if (input.mirror_source_changed) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::MirrorSourceChanged, false, false};
+  }
+  if (input.prev_work_mode != input.desired_config.work_mode) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::WorkModeChanged, false, false};
+  }
+  if (input.prev_quality_revision != input.cur_quality_revision) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::QualityChanged, false, false};
+  }
+  if (!input.has_prev_profile ||
+      input.prev_profile != input.desired_config.profile) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::ProfileChanged, false, false};
+  }
+  if (std::abs(input.prev_refresh_hz - input.desired_config.refresh_hz) >=
+      0.02) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::RefreshRateChanged, false, false};
+  }
+  if (input.prev_active_pixel_format != input.desired_config.pixel_format) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::PixelFormatChanged, false, false};
+  }
+
+  // Only color_profile_revision differs from same_config. Keep USB unchanged.
+  if (!input.is_lan || !input.has_effective_config ||
+      !input.active_config.valid || !input.active_config.is_lan) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::ColorProfileRevChanged, false, false};
+  }
+
+  const auto& act = input.active_config;
+  const auto& des = input.desired_config;
+  if (act.work_mode != des.work_mode) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::WorkModeChanged, false, false};
+  }
+  if (act.profile != des.profile) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::ProfileChanged, false, false};
+  }
+  if (std::abs(act.refresh_hz - des.refresh_hz) >= 0.02) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::RefreshRateChanged, false, false};
+  }
+  if (act.quality_preset != des.quality_preset ||
+      act.max_bitrate_mbps != des.max_bitrate_mbps) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::QualityChanged, false, false};
+  }
+  if (act.usb_high_speed_cap != des.usb_high_speed_cap ||
+      act.peer_supports_hdr10 != des.peer_supports_hdr10 ||
+      act.hardware_main10_available != des.hardware_main10_available) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::CapabilityChanged, false, false};
+  }
+  if (act.monitor_handle != des.monitor_handle ||
+      act.monitor_device_name != des.monitor_device_name ||
+      act.monitor_adapter_low != des.monitor_adapter_low ||
+      act.monitor_adapter_high != des.monitor_adapter_high ||
+      act.monitor_target_id != des.monitor_target_id ||
+      act.is_virtual_display != des.is_virtual_display) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::MonitorSourceChanged, false, false};
+  }
+  if (act.vdd_backend != des.vdd_backend) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::VddBackendChanged, false, false};
+  }
+  if (act.pixel_format != des.pixel_format) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::PixelFormatChanged, false, false};
+  }
+  if (act.fallback_8bit != des.fallback_8bit ||
+      act.unknown_dynamic_range != des.unknown_dynamic_range) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::FallbackStateChanged, false, false};
+  }
+  if (act.requested_dynamic_range != des.requested_dynamic_range ||
+      act.requested_dynamic_range_raw != des.requested_dynamic_range_raw ||
+      act.effective_dynamic_range != des.effective_dynamic_range) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::DynamicRangeChanged, false, false};
+  }
+  if (act.requested_color_mode != des.requested_color_mode ||
+      act.effective_color_mode != des.effective_color_mode) {
+    return {CaptureRestartDecision::Restart,
+            CaptureRestartReason::ColorModeChanged, false, false};
+  }
+
+  return {CaptureRestartDecision::ReuseEquivalentLanColorProfile,
+          CaptureRestartReason::EquivalentLanColorRev, true, true};
+}
+
+void CaptureLifecycleDiagnostics::reset(
+    std::uint64_t connection_origin_ns) noexcept {
+  *this = CaptureLifecycleDiagnostics{};
+  has_origin = true;
+  origin_ns = connection_origin_ns;
+}
+
+std::uint64_t CaptureLifecycleDiagnostics::rel_from_origin(
+    std::uint64_t now_ns) const noexcept {
+  if (!has_origin) {
+    return 0U;
+  }
+  return now_ns >= origin_ns ? (now_ns - origin_ns) : 0U;
+}
+
+void CaptureLifecycleDiagnostics::push_event(
+    const CaptureDiagEvent& event) noexcept {
+  events[event_head] = event;
+  event_head = (event_head + 1U) % kMaxCaptureDiagEvents;
+  if (event_count < kMaxCaptureDiagEvents) {
+    ++event_count;
+  }
+}
+
+void CaptureLifecycleDiagnostics::record_decision(
+    std::uint64_t now_ns, CaptureRestartDecision decision,
+    CaptureRestartReason reason, std::uint64_t color_rev,
+    std::uint64_t quality_rev) noexcept {
+  if (!has_origin) {
+    has_origin = true;
+    origin_ns = now_ns;
+  }
+  const std::uint64_t rel = rel_from_origin(now_ns);
+  has_last_decision = true;
+  last_decision = decision;
+  last_reason = reason;
+  last_decision_rel_ns = rel;
+  last_color_rev = color_rev;
+  last_quality_rev = quality_rev;
+  switch (decision) {
+    case CaptureRestartDecision::ReuseSameConfig:
+      ++reuse_same_config_count;
+      break;
+    case CaptureRestartDecision::ReuseEquivalentLanColorProfile: {
+      ++reuse_equiv_color_count;
+      CaptureDiagEvent ev{};
+      ev.rel_ns = rel;
+      ev.decision = decision;
+      ev.reason = reason;
+      ev.color_rev = color_rev;
+      ev.ok = true;
+      push_event(ev);
+      break;
+    }
+    case CaptureRestartDecision::WaitRetry:
+      ++wait_retry_count;
+      break;
+    case CaptureRestartDecision::InitialStart:
+    case CaptureRestartDecision::Restart:
+      // Counted and appended to event ring in record_start_begin/finish so
+      // aborted attempts before capture->start() do not double-count.
+      break;
+  }
+}
+
+void CaptureLifecycleDiagnostics::record_start_begin(
+    std::uint64_t now_ns, CaptureRestartReason reason, std::uint64_t color_rev,
+    bool has_last_frame_before, std::uint64_t last_frame_before_ns) noexcept {
+  if (!has_origin) {
+    has_origin = true;
+    origin_ns = now_ns;
+  }
+  const std::uint64_t rel = rel_from_origin(now_ns);
+  const bool is_initial = (initial_starts == 0U && start_succeeded == 0U &&
+                           start_failed == 0U);
+  if (is_initial) {
+    ++initial_starts;
+    last_decision = CaptureRestartDecision::InitialStart;
+  } else {
+    ++restart_count;
+    last_decision = CaptureRestartDecision::Restart;
+  }
+  has_last_decision = true;
+  last_reason = reason;
+  last_decision_rel_ns = rel;
+  last_color_rev = color_rev;
+  has_last_start_begin = true;
+  last_start_begin_rel_ns = rel;
+  has_last_frame_before_restart = has_last_frame_before;
+  last_frame_before_restart_rel_ns =
+      has_last_frame_before ? rel_from_origin(last_frame_before_ns) : 0U;
+  awaiting_first_frame_after_start = true;
+}
+
+void CaptureLifecycleDiagnostics::record_start_finish(
+    std::uint64_t now_ns, bool ok, CaptureRestartReason reason,
+    std::uint64_t color_rev) noexcept {
+  if (!has_origin) {
+    has_origin = true;
+    origin_ns = now_ns;
+  }
+  const std::uint64_t rel = rel_from_origin(now_ns);
+  has_last_start_done = true;
+  last_start_done_rel_ns = rel;
+  last_start_duration_ns =
+      (has_last_start_begin && rel >= last_start_begin_rel_ns)
+          ? (rel - last_start_begin_rel_ns)
+          : 0U;
+  if (ok) {
+    ++start_succeeded;
+  } else {
+    ++start_failed;
+    awaiting_first_frame_after_start = false;
+  }
+  CaptureDiagEvent ev{};
+  ev.rel_ns = rel;
+  ev.decision = last_decision;
+  ev.reason = reason;
+  ev.color_rev = color_rev;
+  ev.duration_ns = last_start_duration_ns;
+  ev.ok = ok;
+  ev.has_duration = true;
+  push_event(ev);
+}
+
+void CaptureLifecycleDiagnostics::record_first_frame_after_start(
+    std::uint64_t frame_ns) noexcept {
+  if (!has_origin || !awaiting_first_frame_after_start) {
+    return;
+  }
+  awaiting_first_frame_after_start = false;
+  const std::uint64_t rel = rel_from_origin(frame_ns);
+  has_last_first_frame_after_start = true;
+  last_first_frame_after_start_rel_ns = rel;
+  if (has_last_frame_before_restart &&
+      rel >= last_frame_before_restart_rel_ns) {
+    const std::uint64_t gap = rel - last_frame_before_restart_rel_ns;
+    has_last_frame_gap = true;
+    last_frame_gap_ns = gap;
+    max_frame_gap_ns = std::max(max_frame_gap_ns, gap);
+  }
+}
+
+namespace {
+
+std::string fmt_rel_ms(bool valid, std::uint64_t rel_ns) {
+  if (!valid) {
+    return "none";
+  }
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%.1f",
+                static_cast<double>(rel_ns) / 1'000'000.0);
+  return std::string(buf);
+}
+
+}  // namespace
+
+std::string format_capture_lifecycle_diagnostic(
+    const CaptureLifecycleDiagnostics& diag, bool has_live_last_frame,
+    std::uint64_t live_last_frame_ns) {
+  std::ostringstream ss;
+  const std::uint64_t live_rel =
+      (has_live_last_frame && diag.has_origin &&
+       live_last_frame_ns >= diag.origin_ns)
+          ? (live_last_frame_ns - diag.origin_ns)
+          : 0U;
+  ss << "captureDiag[starts=" << diag.initial_starts
+     << " ok=" << diag.start_succeeded
+     << " fail=" << diag.start_failed
+     << " reuseSame=" << diag.reuse_same_config_count
+     << " reuseEquiv=" << diag.reuse_equiv_color_count
+     << " restarts=" << diag.restart_count
+     << " retry=" << diag.wait_retry_count
+     << " lastDec="
+     << (diag.has_last_decision
+             ? capture_restart_decision_name(diag.last_decision)
+             : "none")
+     << " lastReason="
+     << (diag.has_last_decision
+             ? capture_restart_reason_name(diag.last_reason)
+             : "none")
+     << " lastColorRev=" << diag.last_color_rev
+     << " lastQualRev=" << diag.last_quality_rev
+     << " lastDecMs="
+     << fmt_rel_ms(diag.has_last_decision, diag.last_decision_rel_ns)
+     << " startBeginMs="
+     << fmt_rel_ms(diag.has_last_start_begin, diag.last_start_begin_rel_ns)
+     << " startDoneMs="
+     << fmt_rel_ms(diag.has_last_start_done, diag.last_start_done_rel_ns)
+     << " startDurMs="
+     << fmt_rel_ms(diag.has_last_start_done, diag.last_start_duration_ns)
+     << " lastFrameBeforeMs="
+     << fmt_rel_ms(diag.has_last_frame_before_restart,
+                   diag.last_frame_before_restart_rel_ns)
+     << " firstFrameAfterMs="
+     << fmt_rel_ms(diag.has_last_first_frame_after_start,
+                   diag.last_first_frame_after_start_rel_ns)
+     << " frameGapMs="
+     << fmt_rel_ms(diag.has_last_frame_gap, diag.last_frame_gap_ns)
+     << " maxFrameGapMs="
+     << fmt_rel_ms(diag.has_last_frame_gap, diag.max_frame_gap_ns)
+     << " lastFrameMs=" << fmt_rel_ms(has_live_last_frame && diag.has_origin,
+                                      live_rel);
+  if (diag.event_count > 0U) {
+    ss << " events=[";
+    const std::size_t start_idx =
+        (diag.event_head + kMaxCaptureDiagEvents - diag.event_count) %
+        kMaxCaptureDiagEvents;
+    for (std::size_t i = 0; i < diag.event_count; ++i) {
+      if (i > 0U) {
+        ss << ",";
+      }
+      const auto& ev = diag.events[(start_idx + i) % kMaxCaptureDiagEvents];
+      ss << fmt_rel_ms(true, ev.rel_ns) << "ms:"
+         << capture_restart_decision_name(ev.decision) << "/"
+         << capture_restart_reason_name(ev.reason) << "(cr=" << ev.color_rev
+         << ",ok=" << (ev.ok ? "1" : "0");
+      if (ev.has_duration) {
+        ss << ",dur=" << fmt_rel_ms(true, ev.duration_ns) << "ms";
+      }
+      ss << ")";
+    }
+    ss << "]";
+  }
+  ss << "]";
+  return ss.str();
 }
 
 float sdr_white_level_nits_from_raw(std::uint32_t raw_sdr_white_level) noexcept {

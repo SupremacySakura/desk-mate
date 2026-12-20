@@ -1093,6 +1093,350 @@ void test_udp_bind_retries_exhausted_auto_fallback_tcp() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_client_1200ms_fallback_vs_udp_received_diagnostics() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // Scenario A (virtual sim_now_us + real 127.0.0.1 loopback):
+  // ACK received, zero downlink UDP -> client stays UDP through 900ms,
+  // auto-falls back at 1200ms, sends explicit FallbackTcp flag. Host already
+  // timed out at 600ms so host records firstFb=host_bind_timeout and
+  // clientFlagAfterFb=1.
+  // Scenario B (control): ACK received + real downlink UDP delivered ->
+  // client stays on LAN UDP+FEC past 1200ms and host stays udp_active.
+  const std::string host_store_path = make_temp_store_path("host_fb_cmp");
+  const std::string client_store_path = make_temp_store_path("client_fb_cmp");
+  SteadyClock clock;
+  LanIdentityStore host_store;
+  LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+  LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  LanHostServer server(host_store, pairing, clock);
+  LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-FbCmp";
+  srv_cfg.host_platform = ClientPlatform::Windows;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  LanClientSession lan_client(client_store);
+  LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "MatePad-FbCmp";
+  req.client_platform = ClientPlatform::HarmonyOS;
+  CHECK(lan_client.connect(req) == LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+
+  auto& host_peer = peers[0];
+  CapabilitySet caps;
+  caps.encoders = {VideoEncoder::H264};
+  caps.pixel_formats = {PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+  HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 11;
+  host_cfg.host_capabilities.host_os = HostOs::Windows;
+  host_cfg.host_capabilities.input_capabilities = kInputCapLanUdpFec;
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = ClientPlatform::HarmonyOS;
+  TestDeviceBoundary dev_boundary;
+  SurfaceOwner surface;
+  (void)surface.attach();
+  HostSession host_session(*host_peer.encrypted_io, clock, host_cfg);
+  DeviceSession dev_session(*lan_client.byte_io(), clock, dev_cfg,
+                            &dev_boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_idr && host_session.state() == SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x01};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            VideoSendStatus::Sent);
+      sent_idr = true;
+    }
+    if (host_session.state() == SessionState::Streaming &&
+        dev_session.state() == SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  // Scenario A: stream 11, ACK received, NO downlink UDP sent.
+  constexpr std::uint64_t kT0Ns = 2'000'000'000ULL;
+  std::uint64_t sim_now_us = 2'000'000ULL;
+  CHECK(lan_client.send_video_config(dev_session, 11, 0));
+  bool ack_received = false;
+  bool dev_got_s11_ack = false;
+  for (int i = 0; i < 150; ++i) {
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      const auto ack = host_peer.udp_video->handle_video_config(msg, kT0Ns);
+      CHECK(host_session.send_lan_video_config(ack) == SessionCommandStatus::Ok);
+      ack_received = true;
+    }
+    if (!dev_session.take_lan_video_config_messages().empty()) {
+      dev_got_s11_ack = true;
+    }
+    if (ack_received && dev_got_s11_ack) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(ack_received);
+  CHECK(dev_got_s11_ack);
+
+  LanVideoConfigMessage synthetic_ack{};
+  synthetic_ack.version = kLanVideoConfigEncodingVersion;
+  synthetic_ack.flags = kLanVideoConfigFlagAck;
+  synthetic_ack.udp_port = host_peer.udp_video->local_port();
+  synthetic_ack.max_shard_payload = 1200;
+  synthetic_ack.fec_mode = LanFecMode::Auto;
+  synthetic_ack.key_epoch = 0;
+  synthetic_ack.video_stream_id = 11;
+  lan_client.handle_video_config_ack(synthetic_ack, sim_now_us);
+
+  // Advance 300ms, 600ms, 900ms: client must remain UDP; host times out at 600ms.
+  for (int step = 1; step <= 3; ++step) {
+    sim_now_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+    CHECK(lan_client.stats().udp_active);
+    CHECK(!lan_client.stats().fallback_tcp);
+  }
+  // Scenario A1 (real 127.0.0.1 bind packets arrive, NO downlink UDP sent):
+  // Host verifies bind packets so it does NOT hit 600ms timeout; client stays
+  // UDP through 900ms, auto-falls back at 1200ms and sends explicit FallbackTcp.
+  // Host records firstFb=client_fallback_tcp_flag, hostTimeout=0, clientFlag=1.
+  (void)host_peer.udp_video->pump_bind_packets(kT0Ns + kLanUdpBindTimeoutNs);
+  CHECK(host_peer.udp_video->is_udp_bound());
+  CHECK(host_peer.udp_video->metrics().host_bind_timeout_events == 0U);
+  CHECK(host_peer.udp_video->metrics().first_fallback_reason ==
+        LanUdpFallbackReason::None);
+
+  // Advance to 1200ms (4th 300ms window): client auto-falls back and sends 0x1B FallbackTcp.
+  sim_now_us += kLanUdpBindRetryDelayUs;
+  (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+  CHECK(!lan_client.stats().udp_active);
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().transport_label == "LAN TCP (Fallback)");
+
+  bool host_got_client_fb = false;
+  for (int i = 0; i < 150; ++i) {
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    host_session.pump();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      if ((msg.flags & kLanVideoConfigFlagFallbackTcp) != 0) {
+        (void)host_peer.udp_video->handle_video_config(msg,
+                                                       kT0Ns + 1'200'000'000ULL);
+        host_got_client_fb = true;
+      }
+    }
+    if (host_got_client_fb) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(host_got_client_fb);
+  const auto m_fb_a1 = host_peer.udp_video->metrics();
+  CHECK(m_fb_a1.udp_state == LanUdpState::FallbackClientFlag);
+  CHECK(m_fb_a1.first_fallback_reason ==
+        LanUdpFallbackReason::ClientFallbackTcpFlag);
+  CHECK(m_fb_a1.latest_fallback_reason ==
+        LanUdpFallbackReason::ClientFallbackTcpFlag);
+  CHECK(m_fb_a1.host_bind_timeout_events == 0U);
+  CHECK(m_fb_a1.client_fallback_flag_events == 1U);
+  CHECK(m_fb_a1.client_fallback_flag_after_fallback_events == 0U);
+  CHECK(m_fb_a1.bind_verified_events >= 1U);
+  CHECK(!m_fb_a1.has_first_udp_sent_ns);
+  std::cout << "[SIM-BOUNDARY: virtual sim_now_us + real 127.0.0.1 loopback] "
+            << "bound-no-udp-1200ms: " << format_lan_udp_diagnostics(m_fb_a1)
+            << "\n";
+
+  // Scenario A2 (bind packets blocked/dropped on a fresh sender):
+  // Host hits 600ms timeout first, then receives client's 1200ms FallbackTcp
+  // notification -> host records firstFb=host_bind_timeout and clientFlagAfterFb=1.
+  {
+    std::array<std::uint8_t, deskmate::lan::kAeadKeySize> blocked_key{};
+    blocked_key.fill(0x3CU);
+    LanUdpVideoSender blocked_sender(blocked_key, 0x99887766U);
+    CHECK(blocked_sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage s13_cfg{};
+    s13_cfg.version = kLanVideoConfigEncodingVersion;
+    s13_cfg.udp_port = lan_client.stats().local_udp_port;
+    s13_cfg.max_shard_payload = 1200;
+    s13_cfg.fec_mode = LanFecMode::Auto;
+    s13_cfg.key_epoch = 2;
+    s13_cfg.video_stream_id = 13;
+    const auto s13_ack = blocked_sender.handle_video_config(s13_cfg, kT0Ns);
+    CHECK((s13_ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+    // Point client to a closed ephemeral loopback port so bind bursts never
+    // reach blocked_sender's socket.
+    std::uint16_t dead_port = 0;
+    {
+      UdpSocket tmp;
+      CHECK(tmp.bind(0, false, "127.0.0.1"));
+      dead_port = tmp.local_port();
+    }
+    auto drop_ack = s13_ack;
+    drop_ack.udp_port = dead_port;
+    std::uint64_t t_a2_us = 3'000'000ULL;
+    lan_client.handle_video_config_ack(drop_ack, t_a2_us);
+    for (int step = 1; step <= 3; ++step) {
+      t_a2_us += kLanUdpBindRetryDelayUs;
+      (void)lan_client.pump_media(dev_session, t_a2_us, 16'667ULL, 2'000U);
+      CHECK(lan_client.stats().udp_active);
+    }
+    (void)blocked_sender.pump_bind_packets(kT0Ns + kLanUdpBindTimeoutNs);
+    CHECK(blocked_sender.metrics().first_fallback_reason ==
+          LanUdpFallbackReason::HostBindTimeout);
+    t_a2_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, t_a2_us, 16'667ULL, 2'000U);
+    CHECK(lan_client.stats().fallback_tcp);
+    bool got_a2_fb = false;
+    for (int i = 0; i < 150; ++i) {
+      dev_session.pump();
+      (void)lan_client.flush_tx();
+      host_session.pump();
+      for (const auto& msg : host_session.take_lan_video_config_messages()) {
+        if ((msg.flags & kLanVideoConfigFlagFallbackTcp) != 0 &&
+            msg.video_stream_id == 13U) {
+          (void)blocked_sender.handle_video_config(msg,
+                                                   kT0Ns + 1'200'000'000ULL);
+          got_a2_fb = true;
+        }
+      }
+      if (got_a2_fb) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(got_a2_fb);
+    const auto m_fb_a2 = blocked_sender.metrics();
+    CHECK(m_fb_a2.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m_fb_a2.first_fallback_reason ==
+          LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m_fb_a2.latest_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m_fb_a2.host_bind_timeout_events == 1U);
+    CHECK(m_fb_a2.host_bind_timeout_path ==
+          LanUdpBindTimeoutPath::PumpBindPackets);
+    CHECK(m_fb_a2.client_fallback_flag_events == 1U);
+    CHECK(m_fb_a2.client_fallback_flag_after_fallback_events == 1U);
+    std::cout << "[SIM-BOUNDARY: virtual sim_now_us + closed-loopback-port] "
+              << "blocked-bind-timeout-600ms-then-client-1200ms: "
+              << format_lan_udp_diagnostics(m_fb_a2) << "\n";
+  }
+
+  // Scenario B (control): new stream 12, ACK received AND downlink UDP frame delivered.
+  constexpr std::uint64_t kT1Ns = 5'000'000'000ULL;
+  sim_now_us = 5'000'000ULL;
+  LanVideoConfigMessage s12_cfg{};
+  s12_cfg.version = kLanVideoConfigEncodingVersion;
+  s12_cfg.udp_port = lan_client.stats().local_udp_port;
+  s12_cfg.max_shard_payload = 1200;
+  s12_cfg.fec_mode = LanFecMode::Auto;
+  s12_cfg.key_epoch = 1;
+  s12_cfg.video_stream_id = 12;
+  const auto s12_ack = host_peer.udp_video->handle_video_config(s12_cfg, kT1Ns);
+  CHECK((s12_ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+  lan_client.handle_video_config_ack(s12_ack, sim_now_us);
+  bool s12_bound = false;
+  for (int i = 0; i < 60 && !s12_bound; ++i) {
+    s12_bound = host_peer.udp_video->pump_bind_packets(kT1Ns + 10'000'000ULL);
+    if (!s12_bound) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(s12_bound);
+  std::vector<std::uint8_t> udp_frame(2048U, 0x77U);
+  udp_frame[0] = 0;
+  udp_frame[1] = 0;
+  udp_frame[2] = 0;
+  udp_frame[3] = 1;
+  udp_frame[4] = 0x65;
+  CHECK(host_peer.udp_video->send_video_frame(udp_frame, 50'000ULL, true, false,
+                                              kT1Ns + 20'000'000ULL) ==
+        LanVideoSendOutcome::UdpSent);
+
+  // Pump client media past 1500ms; receiving real UDP keeps client active on UDP+FEC.
+  bool got_udp = false;
+  for (int i = 0; i < 60 && !got_udp; ++i) {
+    const auto out = lan_client.pump_media(dev_session, sim_now_us + 25'000ULL,
+                                           16'667ULL, 2'000U);
+    if (!out.udp_frames.empty()) {
+      got_udp = true;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(got_udp);
+  for (int step = 1; step <= 5; ++step) {
+    (void)lan_client.pump_media(
+        dev_session, sim_now_us + static_cast<std::uint64_t>(step) * kLanUdpBindRetryDelayUs,
+        16'667ULL, 2'000U);
+    CHECK(lan_client.stats().udp_active);
+    CHECK(!lan_client.stats().fallback_tcp);
+  }
+  CHECK(lan_client.stats().udp_active);
+  CHECK(!lan_client.stats().fallback_tcp);
+  const auto m_ok = host_peer.udp_video->metrics();
+  CHECK(m_ok.udp_state == LanUdpState::UdpActive);
+  CHECK(m_ok.has_first_udp_sent_ns);
+  CHECK(m_ok.first_fallback_reason == LanUdpFallbackReason::None);
+  CHECK(m_ok.host_bind_timeout_events == 0U);
+  std::cout << "[SIM-BOUNDARY: virtual sim_now_us + real 127.0.0.1 loopback] "
+            << "udp-received-1500ms: " << format_lan_udp_diagnostics(m_ok)
+            << "\n";
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1101,6 +1445,7 @@ int main() {
   test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check();
   test_full_e2e_session_udp_fec_tcp_fallback_and_abr();
   test_udp_bind_retries_exhausted_auto_fallback_tcp();
+  test_client_1200ms_fallback_vs_udp_received_diagnostics();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

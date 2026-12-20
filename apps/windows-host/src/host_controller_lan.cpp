@@ -520,6 +520,10 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
     ch->mirror_source_device_name =
         store_.mirror_source_for(ch->device_id, ch->lan_fingerprint);
     ch->last_metric_time = std::chrono::steady_clock::now();
+    ch->capture_diag.reset(static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ch->last_metric_time.time_since_epoch())
+            .count()));
     ch->injector =
         std::make_unique<InputInjector>(InjectorTarget{}, nullptr, touch_mode_);
     ch->injector->set_multi_finger_gesture_mode(multi_finger_gesture_mode_);

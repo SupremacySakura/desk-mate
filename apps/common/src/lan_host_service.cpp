@@ -1065,6 +1065,121 @@ LanPacingTimePoint compute_lan_udp_shard_deadline(
   return anchor + std::chrono::microseconds(offset_us);
 }
 
+const char* lan_udp_fallback_reason_name(LanUdpFallbackReason reason) noexcept {
+  switch (reason) {
+    case LanUdpFallbackReason::None:
+      return "none";
+    case LanUdpFallbackReason::LocalUdpOpenFailed:
+      return "local_udp_open_failed";
+    case LanUdpFallbackReason::ClientFallbackTcpFlag:
+      return "client_fallback_tcp_flag";
+    case LanUdpFallbackReason::HostBindTimeout:
+      return "host_bind_timeout";
+  }
+  return "unknown";
+}
+
+const char* lan_udp_bind_timeout_path_name(
+    LanUdpBindTimeoutPath path) noexcept {
+  switch (path) {
+    case LanUdpBindTimeoutPath::None:
+      return "none";
+    case LanUdpBindTimeoutPath::PumpBindPackets:
+      return "pump_bind_packets";
+    case LanUdpBindTimeoutPath::SendVideoFrame:
+      return "send_video_frame";
+  }
+  return "unknown";
+}
+
+const char* lan_udp_state_name(LanUdpState state) noexcept {
+  switch (state) {
+    case LanUdpState::Idle:
+      return "idle";
+    case LanUdpState::UdpOpenFailed:
+      return "udp_open_failed";
+    case LanUdpState::AwaitingBind:
+      return "awaiting_bind";
+    case LanUdpState::UdpBound:
+      return "udp_bound";
+    case LanUdpState::UdpActive:
+      return "udp_active";
+    case LanUdpState::FallbackClientFlag:
+      return "fallback_client_flag";
+    case LanUdpState::FallbackHostBindTimeout:
+      return "fallback_host_bind_timeout";
+    case LanUdpState::LateBindAfterFallback:
+      return "late_bind_after_fallback";
+  }
+  return "unknown";
+}
+
+namespace {
+
+std::string fmt_lan_rel_ms(const LanLinkMetrics& m, bool valid,
+                           std::uint64_t ts_ns) {
+  if (!valid || !m.has_diag_origin_ns) {
+    return "none";
+  }
+  const std::uint64_t rel =
+      ts_ns >= m.diag_origin_ns ? (ts_ns - m.diag_origin_ns) : 0U;
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%.1f",
+                static_cast<double>(rel) / 1'000'000.0);
+  return std::string(buf);
+}
+
+}  // namespace
+
+std::string format_lan_udp_diagnostics(const LanLinkMetrics& metrics) {
+  std::ostringstream ss;
+  ss << "lanUdpDiag[state=" << lan_udp_state_name(metrics.udp_state)
+     << " udpOpen=" << (metrics.udp_open ? "true" : "false")
+     << " streamId=" << metrics.diag_video_stream_id
+     << " epoch=" << static_cast<unsigned>(metrics.diag_key_epoch)
+     << " firstFb=" << lan_udp_fallback_reason_name(metrics.first_fallback_reason)
+     << " latestFb="
+     << lan_udp_fallback_reason_name(metrics.latest_fallback_reason)
+     << " timeoutPath="
+     << lan_udp_bind_timeout_path_name(metrics.host_bind_timeout_path)
+     << " openFail=" << metrics.udp_open_failed_events
+     << " clientFlag=" << metrics.client_fallback_flag_events
+     << " clientFlagAfterFb=" << metrics.client_fallback_flag_after_fallback_events
+     << " hostTimeout=" << metrics.host_bind_timeout_events
+     << " lateBind=" << metrics.late_bind_events
+     << " cfgRx=" << metrics.config_received_events
+     << " cfgAck=" << metrics.config_ack_events
+     << " bindOk=" << metrics.bind_verified_events
+     << " fbFrames[openFail=" << metrics.fallback_udp_open_failed_frames
+     << " clientFlag=" << metrics.fallback_client_flag_frames
+     << " hostTimeout=" << metrics.fallback_host_bind_timeout_frames << "]"
+     << " cfgMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_config_received_ns,
+                       metrics.last_config_received_ns)
+     << " ackMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_config_ack_ns,
+                       metrics.last_config_ack_ns)
+     << " bindMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_bind_verified_ns,
+                       metrics.bind_verified_ns)
+     << " firstUdpMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_first_udp_sent_ns,
+                       metrics.first_udp_sent_ns)
+     << " firstFbMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_first_fallback_ns,
+                       metrics.first_fallback_ns)
+     << " latestFbMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_latest_fallback_ns,
+                       metrics.latest_fallback_ns)
+     << " timeoutMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_host_bind_timeout_ns,
+                       metrics.host_bind_timeout_ns)
+     << " lateBindMs="
+     << fmt_lan_rel_ms(metrics, metrics.has_late_bind_ns, metrics.late_bind_ns)
+     << "]";
+  return ss.str();
+}
+
 // --- LanUdpVideoSender ---
 
 LanUdpVideoSender::LanUdpVideoSender(
@@ -1085,21 +1200,117 @@ LanUdpVideoSender::~LanUdpVideoSender() noexcept {
   deskmate::lan::secure_zero(udp_key_.data(), udp_key_.size());
 }
 
+void LanUdpVideoSender::anchor_diag_origin_locked(
+    std::uint64_t now_ns) noexcept {
+  if (!metrics_.has_diag_origin_ns) {
+    metrics_.has_diag_origin_ns = true;
+    metrics_.diag_origin_ns = now_ns;
+  }
+}
+
+void LanUdpVideoSender::record_fallback_locked(LanUdpFallbackReason reason,
+                                               std::uint64_t now_ns) noexcept {
+  anchor_diag_origin_locked(now_ns);
+  if (metrics_.first_fallback_reason == LanUdpFallbackReason::None) {
+    metrics_.first_fallback_reason = reason;
+  }
+  if (!metrics_.has_first_fallback_ns) {
+    metrics_.has_first_fallback_ns = true;
+    metrics_.first_fallback_ns = now_ns;
+  }
+  metrics_.latest_fallback_reason = reason;
+  metrics_.has_latest_fallback_ns = true;
+  metrics_.latest_fallback_ns = now_ns;
+}
+
+void LanUdpVideoSender::refresh_udp_state_locked() noexcept {
+  metrics_.udp_open = udp_.is_open();
+  metrics_.udp_bound = udp_bound_;
+  metrics_.fallback_tcp = fallback_tcp_;
+  metrics_.diag_video_stream_id = video_stream_id_;
+  metrics_.diag_key_epoch = key_epoch_;
+  if (!udp_.is_open()) {
+    metrics_.udp_state =
+        (local_udp_open_failed_ || metrics_.udp_open_failed_events > 0U ||
+         metrics_.config_received_events > 0U)
+            ? LanUdpState::UdpOpenFailed
+            : LanUdpState::Idle;
+    return;
+  }
+  if (fallback_tcp_) {
+    if (late_bind_recorded_) {
+      metrics_.udp_state = LanUdpState::LateBindAfterFallback;
+      return;
+    }
+    switch (metrics_.first_fallback_reason) {
+      case LanUdpFallbackReason::LocalUdpOpenFailed:
+        metrics_.udp_state = LanUdpState::UdpOpenFailed;
+        return;
+      case LanUdpFallbackReason::HostBindTimeout:
+        metrics_.udp_state = LanUdpState::FallbackHostBindTimeout;
+        return;
+      case LanUdpFallbackReason::ClientFallbackTcpFlag:
+      case LanUdpFallbackReason::None:
+        metrics_.udp_state = LanUdpState::FallbackClientFlag;
+        return;
+    }
+  }
+  if (udp_bound_) {
+    metrics_.udp_state = metrics_.has_first_udp_sent_ns ? LanUdpState::UdpActive
+                                                        : LanUdpState::UdpBound;
+    return;
+  }
+  if (config_ack_ns_.has_value()) {
+    metrics_.udp_state = LanUdpState::AwaitingBind;
+    return;
+  }
+  metrics_.udp_state = LanUdpState::Idle;
+}
+
+void LanUdpVideoSender::check_bind_timeout_locked(
+    std::uint64_t now_ns, LanUdpBindTimeoutPath path) noexcept {
+  const bool was_fallback_tcp = fallback_tcp_;
+  if (!udp_bound_ && config_ack_ns_.has_value() && now_ns >= *config_ack_ns_ &&
+      (now_ns - *config_ack_ns_) >= kLanUdpBindTimeoutNs) {
+    fallback_tcp_ = true;
+    metrics_.fallback_tcp = true;
+    if (!was_fallback_tcp && !host_bind_timeout_latched_) {
+      host_bind_timeout_latched_ = true;
+      ++metrics_.host_bind_timeout_events;
+      metrics_.host_bind_timeout_path = path;
+      metrics_.has_host_bind_timeout_ns = true;
+      metrics_.host_bind_timeout_ns = now_ns;
+      record_fallback_locked(LanUdpFallbackReason::HostBindTimeout, now_ns);
+    }
+    refresh_udp_state_locked();
+  }
+}
+
 bool LanUdpVideoSender::start(std::uint16_t preferred_udp_port,
                               bool allow_loopback,
                               std::string_view bind_ip) {
   std::lock_guard<std::mutex> lock(mutex_);
   allow_loopback_ = allow_loopback;
   udp_.close();
-  if (udp_.bind(preferred_udp_port, /*allow_broadcast=*/false, bind_ip,
-                /*enlarge_buffers=*/true)) {
-    return true;
+  bool opened = udp_.bind(preferred_udp_port, /*allow_broadcast=*/false, bind_ip,
+                          /*enlarge_buffers=*/true);
+  if (!opened && preferred_udp_port != 0) {
+    opened = udp_.bind(0, /*allow_broadcast=*/false, bind_ip,
+                       /*enlarge_buffers=*/true);
   }
-  if (preferred_udp_port != 0) {
-    return udp_.bind(0, /*allow_broadcast=*/false, bind_ip,
-                     /*enlarge_buffers=*/true);
+  if (opened) {
+    local_udp_open_failed_ = false;
+  } else {
+    local_udp_open_failed_ = true;
+    ++metrics_.udp_open_failed_events;
+    if (metrics_.first_fallback_reason == LanUdpFallbackReason::None) {
+      metrics_.first_fallback_reason = LanUdpFallbackReason::LocalUdpOpenFailed;
+    }
+    metrics_.latest_fallback_reason =
+        LanUdpFallbackReason::LocalUdpOpenFailed;
   }
-  return false;
+  refresh_udp_state_locked();
+  return opened;
 }
 
 void LanUdpVideoSender::stop() noexcept {
@@ -1108,6 +1319,7 @@ void LanUdpVideoSender::stop() noexcept {
   udp_bound_ = false;
   bound_peer_ip_.clear();
   bound_peer_port_ = 0;
+  refresh_udp_state_locked();
 }
 
 deskmate::protocol::LanVideoConfigMessage
@@ -1136,9 +1348,27 @@ LanUdpVideoSender::handle_video_config(
   fragmenter_.set_max_shard_payload(shard_payload);
   fragmenter_.update_stream(video_stream_id_, key_epoch_);
 
-  fallback_tcp_ =
+  anchor_diag_origin_locked(now_ns);
+  ++metrics_.config_received_events;
+  metrics_.has_config_received_ns = true;
+  metrics_.last_config_received_ns = now_ns;
+
+  const bool client_requested_tcp =
       (request.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
+  const bool had_prior_fallback =
+      fallback_tcp_ ||
+      metrics_.first_fallback_reason != LanUdpFallbackReason::None;
+  fallback_tcp_ = client_requested_tcp;
   metrics_.fallback_tcp = fallback_tcp_;
+  if (client_requested_tcp) {
+    ++metrics_.client_fallback_flag_events;
+    if (had_prior_fallback) {
+      ++metrics_.client_fallback_flag_after_fallback_events;
+    }
+    record_fallback_locked(LanUdpFallbackReason::ClientFallbackTcpFlag, now_ns);
+  } else if (!udp_.is_open()) {
+    record_fallback_locked(LanUdpFallbackReason::LocalUdpOpenFailed, now_ns);
+  }
   if (!fallback_tcp_ && !udp_bound_) {
     config_ack_ns_ = now_ns;
   }
@@ -1154,6 +1384,10 @@ LanUdpVideoSender::handle_video_config(
   ack.fec_mode = fec_mode_;
   ack.key_epoch = key_epoch_;
   ack.video_stream_id = video_stream_id_;
+  ++metrics_.config_ack_events;
+  metrics_.has_config_ack_ns = true;
+  metrics_.last_config_ack_ns = now_ns;
+  refresh_udp_state_locked();
   return ack;
 }
 
@@ -1179,13 +1413,24 @@ bool LanUdpVideoSender::pump_bind_packets(std::uint64_t now_ns) {
       bound_peer_port_ = peer_port;
       metrics_.udp_bound = true;
       newly_bound = true;
+      anchor_diag_origin_locked(now_ns);
+      ++metrics_.bind_verified_events;
+      if (!metrics_.has_bind_verified_ns) {
+        metrics_.has_bind_verified_ns = true;
+        metrics_.bind_verified_ns = now_ns;
+      }
+      if (fallback_tcp_) {
+        ++metrics_.late_bind_events;
+        late_bind_recorded_ = true;
+        if (!metrics_.has_late_bind_ns) {
+          metrics_.has_late_bind_ns = true;
+          metrics_.late_bind_ns = now_ns;
+        }
+      }
+      refresh_udp_state_locked();
     }
   }
-  if (!udp_bound_ && config_ack_ns_.has_value() && now_ns >= *config_ack_ns_ &&
-      (now_ns - *config_ack_ns_) >= kLanUdpBindTimeoutNs) {
-    fallback_tcp_ = true;
-    metrics_.fallback_tcp = true;
-  }
+  check_bind_timeout_locked(now_ns, LanUdpBindTimeoutPath::PumpBindPackets);
   return newly_bound;
 }
 
@@ -1258,20 +1503,36 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!udp_bound_ && config_ack_ns_.has_value() &&
-        now_ns >= *config_ack_ns_ &&
-        (now_ns - *config_ack_ns_) >= kLanUdpBindTimeoutNs) {
-      fallback_tcp_ = true;
-      metrics_.fallback_tcp = true;
-    }
+    check_bind_timeout_locked(now_ns, LanUdpBindTimeoutPath::SendVideoFrame);
 
     if (!udp_.is_open() || !udp_bound_ || fallback_tcp_) {
       if (fallback_tcp_) {
         ++metrics_.fallback_config_frames;
+        switch (metrics_.first_fallback_reason) {
+          case LanUdpFallbackReason::LocalUdpOpenFailed:
+            ++metrics_.fallback_udp_open_failed_frames;
+            break;
+          case LanUdpFallbackReason::ClientFallbackTcpFlag:
+            ++metrics_.fallback_client_flag_frames;
+            break;
+          case LanUdpFallbackReason::HostBindTimeout:
+            ++metrics_.fallback_host_bind_timeout_frames;
+            break;
+          case LanUdpFallbackReason::None:
+            break;
+        }
       } else {
         ++metrics_.fallback_no_bind_frames;
+        if (!udp_.is_open()) {
+          ++metrics_.fallback_udp_open_failed_frames;
+          if (local_udp_open_failed_ && !metrics_.has_first_fallback_ns) {
+            record_fallback_locked(LanUdpFallbackReason::LocalUdpOpenFailed,
+                                   now_ns);
+          }
+        }
       }
       ++metrics_.fallback_attempts;
+      refresh_udp_state_locked();
       return LanVideoSendOutcome::FallbackToTcp;
     }
     if (annex_b_frame.size() > fragmenter_.max_udp_frame_bytes()) {
@@ -1309,7 +1570,16 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
       });
 
   std::lock_guard<std::mutex> lock(mutex_);
-  return finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
+  const auto outcome =
+      finalize_lan_udp_frame_send_accounting(metrics_, acc, data_shards);
+  if (outcome == LanVideoSendOutcome::UdpSent &&
+      !metrics_.has_first_udp_sent_ns) {
+    anchor_diag_origin_locked(now_ns);
+    metrics_.has_first_udp_sent_ns = true;
+    metrics_.first_udp_sent_ns = now_ns;
+    refresh_udp_state_locked();
+  }
+  return outcome;
 }
 
 void LanUdpVideoSender::record_tcp_fallback_queued(bool queued) noexcept {
@@ -1340,6 +1610,8 @@ void LanUdpVideoSender::reset_stream_metrics_locked() noexcept {
   const std::uint32_t jitter_us = metrics_.jitter_us;
   const std::uint32_t loss_ppm = metrics_.loss_ppm;
   const std::uint32_t rx_bitrate_kbps = metrics_.rx_bitrate_kbps;
+  host_bind_timeout_latched_ = false;
+  late_bind_recorded_ = false;
   metrics_ = LanLinkMetrics{};
   metrics_.rtt_us = rtt_us;
   metrics_.jitter_us = jitter_us;
@@ -1348,6 +1620,7 @@ void LanUdpVideoSender::reset_stream_metrics_locked() noexcept {
   metrics_.target_bitrate_kbps = abr_.target_bitrate_kbps();
   metrics_.udp_bound = udp_bound_;
   metrics_.fallback_tcp = fallback_tcp_;
+  refresh_udp_state_locked();
 }
 
 bool LanUdpVideoSender::is_udp_bound() const noexcept {

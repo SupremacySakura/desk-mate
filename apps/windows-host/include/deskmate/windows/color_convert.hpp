@@ -139,6 +139,203 @@ struct PixelFormatSyncAction {
 [[nodiscard]] PixelFormatSyncAction plan_pixel_format_sync(
     const PixelFormatSyncInput& input) noexcept;
 
+// Computes the effective dynamic-range request sent to CaptureEncoder::start().
+// Before the client sends its first SetColorProfile (color_rev == 0), P010
+// defaults to Sdr10Bit so start and LAN reuse equivalence share one decision.
+struct CaptureColorRequest {
+  deskmate::protocol::DynamicRangeMode dynamic_range_mode{
+      deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+  std::uint8_t requested_dynamic_range_raw{0};
+  bool unknown_dynamic_range{false};
+  bool initial_p010_default_applied{false};
+};
+
+[[nodiscard]] CaptureColorRequest resolve_capture_color_request(
+    std::uint64_t color_profile_revision,
+    deskmate::protocol::PixelFormat target_pixel_format,
+    deskmate::protocol::DynamicRangeMode requested_dynamic_range,
+    std::uint8_t requested_dynamic_range_raw,
+    bool unknown_dynamic_range) noexcept;
+
+// Effective capture parameters saved ONLY after CaptureEncoder::start()
+// succeeds, used to decide whether a LAN color-profile revision bump is
+// semantically equivalent to the already-running capture.
+struct EffectiveCaptureConfig {
+  bool valid{false};
+  bool is_lan{false};
+  deskmate::protocol::WorkMode work_mode{
+      deskmate::protocol::WorkMode::ExtendedDisplay};
+  deskmate::protocol::StreamProfile profile{};
+  double refresh_hz{0.0};
+  deskmate::protocol::StreamQualityPreset quality_preset{
+      deskmate::protocol::StreamQualityPreset::Standard};
+  std::uint16_t max_bitrate_mbps{0};
+  bool usb_high_speed_cap{false};
+  std::uintptr_t monitor_handle{0};
+  std::string monitor_device_name;
+  std::uint32_t monitor_adapter_low{0};
+  std::int32_t monitor_adapter_high{0};
+  std::uint32_t monitor_target_id{0};
+  bool is_virtual_display{false};
+  VirtualDisplayBackend vdd_backend{};
+  deskmate::protocol::ColorProfileMode requested_color_mode{
+      deskmate::protocol::ColorProfileMode::Auto};
+  deskmate::protocol::ColorProfileMode effective_color_mode{
+      deskmate::protocol::ColorProfileMode::StandardSrgb};
+  std::uint8_t requested_dynamic_range_raw{0};
+  deskmate::protocol::DynamicRangeMode requested_dynamic_range{
+      deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+  deskmate::protocol::DynamicRangeMode effective_dynamic_range{
+      deskmate::protocol::DynamicRangeMode::Sdr8Bit};
+  deskmate::protocol::PixelFormat pixel_format{
+      deskmate::protocol::PixelFormat::Nv12};
+  bool fallback_8bit{false};
+  bool unknown_dynamic_range{false};
+  bool peer_supports_hdr10{false};
+  bool hardware_main10_available{false};
+};
+
+enum class CaptureRestartDecision : std::uint8_t {
+  InitialStart = 0,
+  ReuseSameConfig = 1,
+  ReuseEquivalentLanColorProfile = 2,
+  Restart = 3,
+  WaitRetry = 4,
+};
+
+enum class CaptureRestartReason : std::uint8_t {
+  InitialStart = 0,
+  SameConfig = 1,
+  EquivalentLanColorRev = 2,
+  ForceRestart = 3,
+  CaptureNotRunning = 4,
+  MirrorSourceChanged = 5,
+  WorkModeChanged = 6,
+  QualityChanged = 7,
+  ProfileChanged = 8,
+  RefreshRateChanged = 9,
+  PixelFormatChanged = 10,
+  DynamicRangeChanged = 11,
+  ColorModeChanged = 12,
+  FallbackStateChanged = 13,
+  MonitorSourceChanged = 14,
+  VddBackendChanged = 15,
+  CapabilityChanged = 16,
+  ColorProfileRevChanged = 17,
+  RetryBackoff = 18,
+  CaptureStopped = 19,
+  CaptureStartFailed = 20,
+  Unknown = 21,
+};
+
+[[nodiscard]] const char* capture_restart_decision_name(
+    CaptureRestartDecision decision) noexcept;
+[[nodiscard]] const char* capture_restart_reason_name(
+    CaptureRestartReason reason) noexcept;
+
+struct CaptureReuseEvalInput {
+  bool is_lan{false};
+  bool capture_running{false};
+  bool has_effective_config{false};
+  bool force_restart{false};
+  bool stopping_or_failed{false};
+  bool mirror_source_changed{false};
+  bool within_retry_backoff{false};
+  std::uint64_t prev_quality_revision{0};
+  std::uint64_t cur_quality_revision{0};
+  std::uint64_t prev_color_profile_revision{0};
+  std::uint64_t cur_color_profile_revision{0};
+  bool has_prev_profile{false};
+  deskmate::protocol::WorkMode prev_work_mode{
+      deskmate::protocol::WorkMode::ExtendedDisplay};
+  deskmate::protocol::StreamProfile prev_profile{};
+  double prev_refresh_hz{0.0};
+  deskmate::protocol::PixelFormat prev_active_pixel_format{
+      deskmate::protocol::PixelFormat::Nv12};
+  EffectiveCaptureConfig active_config{};
+  EffectiveCaptureConfig desired_config{};
+};
+
+struct CaptureReuseDecision {
+  CaptureRestartDecision decision{CaptureRestartDecision::Restart};
+  CaptureRestartReason reason{CaptureRestartReason::Unknown};
+  bool send_color_profile_ack{false};
+  bool update_color_profile_revision{false};
+};
+
+[[nodiscard]] CaptureReuseDecision evaluate_capture_reuse(
+    const CaptureReuseEvalInput& input) noexcept;
+
+inline constexpr std::size_t kMaxCaptureDiagEvents = 8U;
+
+struct CaptureDiagEvent {
+  std::uint64_t rel_ns{0};
+  CaptureRestartDecision decision{CaptureRestartDecision::InitialStart};
+  CaptureRestartReason reason{CaptureRestartReason::InitialStart};
+  std::uint64_t color_rev{0};
+  std::uint64_t duration_ns{0};
+  bool ok{true};
+  bool has_duration{false};
+};
+
+// Bounded per-connection capture lifecycle diagnostics measured in monotonic
+// nanoseconds relative to the same connection origin.
+struct CaptureLifecycleDiagnostics {
+  bool has_origin{false};
+  std::uint64_t origin_ns{0};
+  std::uint64_t initial_starts{0};
+  std::uint64_t start_succeeded{0};
+  std::uint64_t start_failed{0};
+  std::uint64_t reuse_same_config_count{0};
+  std::uint64_t reuse_equiv_color_count{0};
+  std::uint64_t restart_count{0};
+  std::uint64_t wait_retry_count{0};
+  bool has_last_decision{false};
+  CaptureRestartDecision last_decision{CaptureRestartDecision::InitialStart};
+  CaptureRestartReason last_reason{CaptureRestartReason::InitialStart};
+  std::uint64_t last_decision_rel_ns{0};
+  std::uint64_t last_color_rev{0};
+  std::uint64_t last_quality_rev{0};
+  bool has_last_start_begin{false};
+  std::uint64_t last_start_begin_rel_ns{0};
+  bool has_last_start_done{false};
+  std::uint64_t last_start_done_rel_ns{0};
+  std::uint64_t last_start_duration_ns{0};
+  bool awaiting_first_frame_after_start{false};
+  bool has_last_frame_before_restart{false};
+  std::uint64_t last_frame_before_restart_rel_ns{0};
+  bool has_last_first_frame_after_start{false};
+  std::uint64_t last_first_frame_after_start_rel_ns{0};
+  bool has_last_frame_gap{false};
+  std::uint64_t last_frame_gap_ns{0};
+  std::uint64_t max_frame_gap_ns{0};
+  std::array<CaptureDiagEvent, kMaxCaptureDiagEvents> events{};
+  std::size_t event_head{0};
+  std::size_t event_count{0};
+
+  void reset(std::uint64_t connection_origin_ns) noexcept;
+  void record_decision(std::uint64_t now_ns, CaptureRestartDecision decision,
+                       CaptureRestartReason reason, std::uint64_t color_rev,
+                       std::uint64_t quality_rev) noexcept;
+  void record_start_begin(std::uint64_t now_ns, CaptureRestartReason reason,
+                          std::uint64_t color_rev,
+                          bool has_last_frame_before,
+                          std::uint64_t last_frame_before_ns) noexcept;
+  void record_start_finish(std::uint64_t now_ns, bool ok,
+                           CaptureRestartReason reason,
+                           std::uint64_t color_rev) noexcept;
+  void record_first_frame_after_start(std::uint64_t frame_ns) noexcept;
+
+ private:
+  [[nodiscard]] std::uint64_t rel_from_origin(
+      std::uint64_t now_ns) const noexcept;
+  void push_event(const CaptureDiagEvent& event) noexcept;
+};
+
+[[nodiscard]] std::string format_capture_lifecycle_diagnostic(
+    const CaptureLifecycleDiagnostics& diag, bool has_live_last_frame = false,
+    std::uint64_t live_last_frame_ns = 0);
+
 // Converts Windows DisplayConfig SDRWhiteLevel raw value (tenths of a percent
 // of 80 nits, e.g. 1000 = 80 nits, 3000 = 240 nits) into nits, clamping invalid
 // or extreme values to [80.0, 1000.0].
