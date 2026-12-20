@@ -1356,10 +1356,12 @@ LanUdpVideoSender::handle_video_config(
       deskmate::protocol::kLanMinShardPayload,
       deskmate::protocol::kLanMaxShardPayload);
 
+  bool stream_changed = false;
   if (request.video_stream_id != 0) {
     if (video_stream_id_ != 0 &&
         (video_stream_id_ != request.video_stream_id ||
          key_epoch_ != request.key_epoch)) {
+      stream_changed = true;
       reset_stream_metrics_locked(/*stream_changed=*/true);
     }
     video_stream_id_ = request.video_stream_id;
@@ -1381,7 +1383,8 @@ LanUdpVideoSender::handle_video_config(
   const bool client_requested_tcp =
       (request.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
   const bool had_prior_fallback =
-      fallback_tcp_ || current_fallback_reason_ != LanUdpFallbackReason::None;
+      !stream_changed &&
+      (fallback_tcp_ || current_fallback_reason_ != LanUdpFallbackReason::None);
   fallback_tcp_ = client_requested_tcp;
   metrics_.fallback_tcp = fallback_tcp_;
   if (client_requested_tcp) {

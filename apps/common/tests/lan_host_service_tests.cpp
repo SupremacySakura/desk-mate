@@ -2289,6 +2289,128 @@ void test_lan_udp_fallback_diagnostics_lifecycle_and_conservation() {
   }
 }
 
+void test_stream_change_first_client_fallback_flag_isolated() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x4DU);
+  constexpr std::uint64_t kOrigin = 30'000'000'000ULL;
+
+  // Case A: Old stream hit host 600ms timeout -> switch video_stream_id with
+  // first config carrying FallbackTcp flag -> second flag on new stream.
+  {
+    LanUdpVideoSender sender(udp_key, 0x13579BDFU);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage s1{};
+    s1.video_stream_id = 1;
+    s1.key_epoch = 0;
+    s1.udp_port = 40011;
+    (void)sender.handle_video_config(s1, kOrigin);
+    (void)sender.pump_bind_packets(kOrigin + kLanUdpBindTimeoutNs);
+    CHECK(sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::HostBindTimeout);
+
+    LanVideoConfigMessage s2{};
+    s2.video_stream_id = 2;
+    s2.key_epoch = 0;
+    s2.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(s2, kOrigin + 700'000'000ULL);
+    const auto m1 = sender.metrics();
+    std::cout << "[R2-DIAG] switch-stream-id-first-flag: clientFlag="
+              << m1.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m1.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m1.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m1.active_fallback_reason)
+              << "\n";
+    CHECK(m1.client_fallback_flag_events == 1U);
+    CHECK(m1.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.udp_state == LanUdpState::FallbackClientFlag);
+
+    (void)sender.handle_video_config(s2, kOrigin + 800'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.client_fallback_flag_events == 2U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m2.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m2.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+  }
+
+  // Case B: Old stream in client TCP fallback -> switch key_epoch only with
+  // first config carrying FallbackTcp flag -> second flag on new epoch.
+  {
+    LanUdpVideoSender sender(udp_key, 0x2468ACE0U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage e0{};
+    e0.video_stream_id = 5;
+    e0.key_epoch = 0;
+    e0.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(e0, kOrigin);
+    CHECK(sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    LanVideoConfigMessage e1 = e0;
+    e1.key_epoch = 1;
+    (void)sender.handle_video_config(e1, kOrigin + 200'000'000ULL);
+    const auto m1 = sender.metrics();
+    std::cout << "[R2-DIAG] switch-key-epoch-first-flag: clientFlag="
+              << m1.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m1.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m1.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m1.active_fallback_reason)
+              << "\n";
+    CHECK(m1.client_fallback_flag_events == 1U);
+    CHECK(m1.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    (void)sender.handle_video_config(e1, kOrigin + 300'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.client_fallback_flag_events == 2U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 1U);
+  }
+
+  // Case C: Same-stream host timeout followed by client flag still counts as follow-up.
+  {
+    LanUdpVideoSender sender(udp_key, 0x11112222U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 9;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40012;
+    (void)sender.handle_video_config(cfg, kOrigin);
+    (void)sender.pump_bind_packets(kOrigin + kLanUdpBindTimeoutNs);
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, kOrigin + 1'200'000'000ULL);
+    const auto m = sender.metrics();
+    std::cout << "[R2-DIAG] same-stream-timeout-then-flag: clientFlag="
+              << m.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m.active_fallback_reason)
+              << " latestFb=" << lan_udp_fallback_reason_name(m.latest_fallback_reason)
+              << "\n";
+    CHECK(m.client_fallback_flag_events == 1U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2306,6 +2428,7 @@ int main() {
   test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes();
   test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback();
   test_lan_udp_fallback_diagnostics_lifecycle_and_conservation();
+  test_stream_change_first_client_fallback_flag_isolated();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;
