@@ -523,12 +523,19 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const bool text_sharp =
         preset == deskmate::protocol::StreamQualityPreset::TextSharp;
     const bool high_fps = options_.refresh_hz > 65.0;
+    const ULONG cur_qvs =
+        (options_.quality_preset ==
+             deskmate::protocol::StreamQualityPreset::TextSharp &&
+         !high_fps)
+            ? 20U
+            : 0U;
+    const ULONG new_qvs = (text_sharp && !high_fps) ? 20U : 0U;
 
-    if (!high_fps) {
+    if (new_qvs != cur_qvs) {
       VARIANT qv{};
       VariantInit(&qv);
       qv.vt = VT_UI4;
-      qv.ulVal = text_sharp ? 20U : 0U;
+      qv.ulVal = new_qvs;
       if (FAILED(codec_api_->SetValue(&kCodecApiCommonQualityVsSpeed, &qv))) {
         return false;
       }
@@ -542,22 +549,21 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return false;
     }
 
+    // Attempt PeakConstrainedVBR bounds and VBV buffer size, but do not fail
+    // the live update when a driver in CBR mode returns E_NOTIMPL or ignores
+    // optional VBV properties while MeanBitRate succeeds.
     VariantInit(&bv);
     bv.vt = VT_UI4;
     bv.ulVal = static_cast<ULONG>(
         static_cast<std::uint64_t>(target_bps) *
         (text_sharp ? 135ULL : 130ULL) / 100ULL);
-    if (FAILED(codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv))) {
-      return false;
-    }
+    (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
 
     VariantInit(&bv);
     bv.vt = VT_UI4;
     bv.ulVal = static_cast<ULONG>(
         compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
-    if (FAILED(codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv))) {
-      return false;
-    }
+    (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
 
     options_.quality_preset = preset;
     options_.max_bitrate_mbps = max_bitrate_mbps;

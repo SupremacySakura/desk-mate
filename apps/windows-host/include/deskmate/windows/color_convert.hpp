@@ -344,6 +344,9 @@ struct CaptureLifecycleDiagnostics {
   CaptureStartupTimings first_startup_timings{};
   bool has_last_startup_timings{false};
   CaptureStartupTimings last_startup_timings{};
+  bool current_start_timings_recorded{false};
+  bool current_start_first_encoded_early{false};
+  std::uint64_t current_start_first_encoded_rel_ns{0};
   std::array<CaptureDiagEvent, kMaxCaptureDiagEvents> events{};
   std::size_t event_head{0};
   std::size_t event_count{0};

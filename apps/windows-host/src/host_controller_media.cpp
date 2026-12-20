@@ -1111,7 +1111,9 @@ void HostController::ensure_capture_for_channel(
             std::string first_frame_log;
             {
               std::lock_guard lock(mutex_);
-              if (locked->capture != nullptr) {
+              const bool timings_ready_for_gen =
+                  (locked->capture_startup_timings_gen == start_gen);
+              if (timings_ready_for_gen && locked->capture != nullptr) {
                 const auto enc_timings = locked->capture->startup_timings();
                 if (enc_timings.has_first_capture_frame) {
                   locked->capture_diag.record_first_capture_frame_delay(
@@ -1119,7 +1121,8 @@ void HostController::ensure_capture_for_channel(
                 }
               }
               locked->capture_diag.record_first_frame_after_start(frame_now_ns);
-              if (locked->capture_diag.has_last_startup_timings) {
+              if (timings_ready_for_gen &&
+                  locked->capture_diag.has_last_startup_timings) {
                 first_frame_log =
                     "[link " + std::to_string(locked->link_id) +
                     "] 首帧编码产出 (startGen=" + std::to_string(start_gen) +
@@ -1127,6 +1130,10 @@ void HostController::ensure_capture_for_channel(
                     format_capture_startup_timings(
                         locked->capture_diag.last_startup_timings) +
                     "})";
+              } else {
+                // Defer emitting until record_startup_timings commits this
+                // start_gen so we never drop the log or print stale timings.
+                locked->early_first_frame_log_gen = start_gen;
               }
             }
             if (!first_frame_log.empty()) {
@@ -1304,6 +1311,7 @@ void HostController::ensure_capture_for_channel(
   effective_cfg.peer_supports_hdr10 = cap_opts.peer_supports_hdr10;
   effective_cfg.hardware_main10_available = cap_opts.hardware_main10_available;
   std::uint64_t start_dur_ns = 0;
+  std::string deferred_first_frame_log;
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
@@ -1317,6 +1325,19 @@ void HostController::ensure_capture_for_channel(
     ch->capture_diag.record_start_finish(start_done_ns, true, start_reason,
                                          color_rev);
     ch->capture_diag.record_startup_timings(merged_timings);
+    ch->capture_startup_timings_gen = start_gen;
+    if (ch->early_first_frame_log_gen == start_gen) {
+      ch->early_first_frame_log_gen = 0U;
+      if (ch->capture_diag.has_last_startup_timings) {
+        deferred_first_frame_log =
+            "[link " + std::to_string(ch->link_id) +
+            "] 首帧编码产出 (startGen=" + std::to_string(start_gen) +
+            ", startup={" +
+            format_capture_startup_timings(
+                ch->capture_diag.last_startup_timings) +
+            "})";
+      }
+    }
     start_dur_ns = ch->capture_diag.last_start_duration_ns;
     ch->capture_active.store(true, std::memory_order_release);
     ch->capture_error.clear();
@@ -1325,6 +1346,9 @@ void HostController::ensure_capture_for_channel(
     store_.record_seen_device(ch->device_id, ch->device_name,
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
+  }
+  if (!deferred_first_frame_log.empty()) {
+    append_log(deferred_first_frame_log);
   }
   const bool ack_sent =
       ch->session->send_color_profile_ack(ack_mode, active_dr, active_fb8);

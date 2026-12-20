@@ -916,6 +916,9 @@ void CaptureLifecycleDiagnostics::record_start_begin(
   has_last_frame_before_restart = has_last_frame_before;
   last_frame_before_restart_rel_ns =
       has_last_frame_before ? rel_from_origin(last_frame_before_ns) : 0U;
+  current_start_timings_recorded = false;
+  current_start_first_encoded_early = false;
+  current_start_first_encoded_rel_ns = 0U;
   awaiting_first_frame_after_start = true;
 }
 
@@ -955,16 +958,32 @@ void CaptureLifecycleDiagnostics::record_startup_timings(
   if (!timings.valid) {
     return;
   }
-  last_startup_timings = timings;
+  CaptureStartupTimings merged = timings;
+  if (current_start_first_encoded_early) {
+    const std::uint64_t rel = current_start_first_encoded_rel_ns;
+    const std::uint64_t from_start_ns =
+        (has_last_start_done && rel >= last_start_done_rel_ns)
+            ? (rel - last_start_done_rel_ns)
+            : 0U;
+    merged.has_first_encoded_frame = true;
+    merged.first_encoded_frame_from_start_ns = from_start_ns;
+    merged.first_encoded_frame_rel_ns = rel;
+    current_start_first_encoded_early = false;
+  }
+  last_startup_timings = merged;
   has_last_startup_timings = true;
+  current_start_timings_recorded = true;
   if (!has_first_startup_timings) {
-    first_startup_timings = timings;
+    first_startup_timings = merged;
     has_first_startup_timings = true;
   }
 }
 
 void CaptureLifecycleDiagnostics::record_first_capture_frame_delay(
     std::uint64_t delay_ns) noexcept {
+  if (!current_start_timings_recorded) {
+    return;
+  }
   if (has_last_startup_timings &&
       !last_startup_timings.has_first_capture_frame) {
     last_startup_timings.has_first_capture_frame = true;
@@ -987,21 +1006,26 @@ void CaptureLifecycleDiagnostics::record_first_frame_after_start(
   const std::uint64_t rel = rel_from_origin(frame_ns);
   has_last_first_frame_after_start = true;
   last_first_frame_after_start_rel_ns = rel;
-  const std::uint64_t from_start_ns =
-      (has_last_start_done && rel >= last_start_done_rel_ns)
-          ? (rel - last_start_done_rel_ns)
-          : 0U;
-  if (has_last_startup_timings) {
-    last_startup_timings.has_first_encoded_frame = true;
-    last_startup_timings.first_encoded_frame_from_start_ns = from_start_ns;
-    last_startup_timings.first_encoded_frame_rel_ns = rel;
-  }
-  if (has_first_startup_timings &&
-      !first_startup_timings.has_first_encoded_frame && initial_starts == 1U &&
-      restart_count == 0U) {
-    first_startup_timings.has_first_encoded_frame = true;
-    first_startup_timings.first_encoded_frame_from_start_ns = from_start_ns;
-    first_startup_timings.first_encoded_frame_rel_ns = rel;
+  if (current_start_timings_recorded) {
+    const std::uint64_t from_start_ns =
+        (has_last_start_done && rel >= last_start_done_rel_ns)
+            ? (rel - last_start_done_rel_ns)
+            : 0U;
+    if (has_last_startup_timings) {
+      last_startup_timings.has_first_encoded_frame = true;
+      last_startup_timings.first_encoded_frame_from_start_ns = from_start_ns;
+      last_startup_timings.first_encoded_frame_rel_ns = rel;
+    }
+    if (has_first_startup_timings &&
+        !first_startup_timings.has_first_encoded_frame &&
+        initial_starts == 1U && restart_count == 0U) {
+      first_startup_timings.has_first_encoded_frame = true;
+      first_startup_timings.first_encoded_frame_from_start_ns = from_start_ns;
+      first_startup_timings.first_encoded_frame_rel_ns = rel;
+    }
+  } else {
+    current_start_first_encoded_early = true;
+    current_start_first_encoded_rel_ns = rel;
   }
   if (has_last_frame_before_restart &&
       rel >= last_frame_before_restart_rel_ns) {

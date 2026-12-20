@@ -7982,6 +7982,103 @@ void test_quality_hot_update_and_startup_timing_diagnostics() {
     CHECK(!diag.has_last_startup_timings);
     CHECK(!diag.first_startup_timings.valid);
     CHECK(!diag.last_startup_timings.valid);
+    CHECK(!diag.current_start_timings_recorded);
+    CHECK(!diag.current_start_first_encoded_early);
+  }
+
+  // 8. Early first-frame race: on_frame fires BEFORE start_finish and
+  //    record_startup_timings (both initial start and subsequent restart).
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 20'000'000'000ULL;
+    diag.reset(t0);
+
+    // 8a. Initial start: begin -> early first encoded frame -> finish -> timings.
+    diag.record_start_begin(t0 + 100'000'000ULL,
+                            CaptureRestartReason::InitialStart, 0U, false, 0U);
+    diag.record_first_frame_after_start(t0 + 4'620'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    CHECK(!diag.has_first_startup_timings);
+    CHECK(!diag.has_last_startup_timings);
+
+    diag.record_start_finish(t0 + 4'550'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    CaptureStartupTimings first_t{};
+    first_t.valid = true;
+    first_t.vdd_create_ns = 1'900'000'000ULL;
+    first_t.capture_start_total_ns = 1'200'000'000ULL;
+    first_t.has_first_capture_frame = true;
+    first_t.first_capture_frame_ns = 32'000'000ULL;
+    diag.record_startup_timings(first_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.has_first_startup_timings);
+    CHECK(diag.has_last_startup_timings);
+    CHECK(diag.first_startup_timings.has_first_capture_frame);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_encoded_frame);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+
+    // 8b. Restart: begin -> early first encoded frame (before finish & timings)
+    //     MUST NOT overwrite firstStartup or stale lastStartup; finish -> timings
+    //     backfills lastStartup while preserving firstStartup and new firstCapMs.
+    diag.record_start_begin(t0 + 6'000'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 1U, true,
+                            t0 + 5'950'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 6'290'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    // Stale lastStartup MUST stay untouched until record_startup_timings runs.
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    // Premature capture-frame delay update before timings commit is ignored.
+    diag.record_first_capture_frame_delay(999'000'000ULL);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+
+    // Simulate frame arriving slightly before start_done_ns (clamped to 0ms).
+    diag.record_start_finish(t0 + 6'300'000'000ULL, true,
+                             CaptureRestartReason::ForceRestart, 1U);
+    CaptureStartupTimings second_t{};
+    second_t.valid = true;
+    second_t.stop_prev_ns = 18'000'000ULL;
+    second_t.capture_start_total_ns = 250'000'000ULL;
+    second_t.has_first_capture_frame = true;
+    second_t.first_capture_frame_ns = 14'000'000ULL;
+    diag.record_startup_timings(second_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.first_startup_timings.vdd_create_ns == 1'900'000'000ULL);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 14'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns == 0ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          6'290'000'000ULL);
+    CHECK(diag.last_frame_gap_ns == 340'000'000ULL);
+
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("firstCapMs=32.0 firstEncMs=70.0 firstEncRelMs=4620.0") !=
+          std::string::npos);
+    CHECK(text.find("firstCapMs=14.0 firstEncMs=0.0 firstEncRelMs=6290.0") !=
+          std::string::npos);
   }
 }
 
