@@ -6969,6 +6969,243 @@ void test_capture_pacing_min_interval_coordination_and_virtual_timeline() {
   }
 }
 
+void test_capture_submit_result_failure_and_recovery_regression() {
+  using deskmate::windows::FramePacer;
+  using deskmate::windows::LatestFrameQueue;
+  using deskmate::windows::compute_min_frame_interval_us;
+  using deskmate::windows::is_capture_min_interval_satisfied;
+  using deskmate::windows::record_capture_submit_result;
+  using deskmate::windows::resolve_capture_wait_deadline_us;
+
+  const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+  CHECK(min_interval_us == 7666);
+
+  // 1. Late-wake counterexample (1000000 -> 1009333): injected failure vs.
+  //    success through the production shared `record_capture_submit_result`.
+  {
+    // 1a. Failure at 1009333 keeps baseline at 1000000 -> next wait stays 1016666.
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    CHECK(last_submit_us == 1'000'000);
+
+    const std::int64_t late_us = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(late_us);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(!record_capture_submit_result(last_submit_us, late_us, false));
+    CHECK(last_submit_us == 1'000'000);
+
+    const auto next_after_fail = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(next_after_fail.wait_deadline_us == 1'016'666);
+    CHECK(!next_after_fail.extended_for_min_interval);
+    CHECK(is_capture_min_interval_satisfied(
+        next_after_fail.wait_deadline_us, last_submit_us, min_interval_us));
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       next_after_fail.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'016'666);
+  }
+  {
+    // 1b. Success at 1009333 advances baseline to 1009333 -> next wait 1016999.
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+
+    const std::int64_t late_us = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(late_us);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(record_capture_submit_result(last_submit_us, late_us, true));
+    CHECK(last_submit_us == 1'009'333);
+
+    const auto next_after_ok = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(next_after_ok.wait_deadline_us == 1'016'999);
+    CHECK(next_after_ok.extended_for_min_interval);
+  }
+
+  // 2. First-frame failure keeps last_submit_us == 0 so retry is not throttled.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000, false));
+    CHECK(last_submit_us == 0);
+    CHECK(is_capture_min_interval_satisfied(1'001'000, last_submit_us,
+                                            min_interval_us));
+    const auto retry_wait = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(retry_wait.wait_deadline_us == 1'008'333);
+    CHECK(!retry_wait.extended_for_min_interval);
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       retry_wait.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'008'333);
+  }
+
+  // 3. Consecutive failures preserve baseline and retry flags until success,
+  //    while keeping received_frames separate from successful enqueue.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    int received_frames = 0;
+    bool vp_frame_unencoded = false;
+    bool cursor_dirty = true;
+
+    ++received_frames;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    cursor_dirty = false;
+
+    const std::int64_t failed_attempts[] = {1'009'333, 1'016'666, 1'024'999};
+    cursor_dirty = true;
+    for (std::int64_t attempt_us : failed_attempts) {
+      ++received_frames;
+      next_tick_us = pacer.next_deadline_us(attempt_us);
+      if (record_capture_submit_result(last_submit_us, attempt_us, false)) {
+        vp_frame_unencoded = false;
+        cursor_dirty = false;
+      } else {
+        vp_frame_unencoded = true;
+      }
+      CHECK(last_submit_us == 1'000'000);
+      CHECK(vp_frame_unencoded);
+      CHECK(cursor_dirty);
+      const auto next_wait = resolve_capture_wait_deadline_us(
+          next_tick_us, last_submit_us, min_interval_us, false);
+      CHECK(next_wait.wait_deadline_us == next_tick_us);
+      CHECK(!next_wait.extended_for_min_interval);
+    }
+    CHECK(received_frames == 4);
+
+    // Recovery succeeds and clears retry state.
+    const std::int64_t recover_us = next_tick_us;
+    CHECK(recover_us == 1'033'332);
+    if (record_capture_submit_result(last_submit_us, recover_us, true)) {
+      vp_frame_unencoded = false;
+      cursor_dirty = false;
+    }
+    CHECK(last_submit_us == 1'033'332);
+    CHECK(!vp_frame_unencoded);
+    CHECK(!cursor_dirty);
+  }
+
+  // 4. Queue rejection (stopped/null) vs. successful replacement in
+  //    LatestFrameQueue<..., 1> (evicting an older unconsumed sample still
+  //    counts as the new sample being enqueued).
+  {
+    LatestFrameQueue<std::uint64_t, 1> pending_frames;
+    bool running = false;
+    int dropped_frames = 0;
+    std::int64_t last_submit_us = 0;
+
+    auto try_queue_frame = [&](bool has_sample, std::uint64_t ts_us) -> bool {
+      if (!has_sample || !running) {
+        return false;
+      }
+      auto evicted = pending_frames.replace(ts_us);
+      if (evicted.has_value()) {
+        ++dropped_frames;
+      }
+      return true;
+    };
+
+    // Queue rejects when stopped or sample is null.
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000,
+                                        try_queue_frame(true, 1'000'000)));
+    CHECK(last_submit_us == 0);
+    CHECK(pending_frames.empty());
+
+    running = true;
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000,
+                                        try_queue_frame(false, 1'000'000)));
+    CHECK(last_submit_us == 0);
+    CHECK(pending_frames.empty());
+
+    // First accepted enqueue.
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000,
+                                       try_queue_frame(true, 1'000'000)));
+    CHECK(last_submit_us == 1'000'000);
+    CHECK(dropped_frames == 0);
+    CHECK(pending_frames.peek().value_or(0) == 1'000'000);
+
+    // Replacement while MFT has not drained yet counts as new sample enqueued.
+    FramePacer pacer(120.0);
+    (void)pacer.next_deadline_us(1'000'000);
+    const std::int64_t next_after_replace = pacer.next_deadline_us(1'009'333);
+    CHECK(next_after_replace == 1'016'666);
+    CHECK(record_capture_submit_result(last_submit_us, 1'009'333,
+                                       try_queue_frame(true, 1'009'333)));
+    CHECK(last_submit_us == 1'009'333);
+    CHECK(dropped_frames == 1);
+    CHECK(pending_frames.peek().value_or(0) == 1'009'333);
+    const auto wait_after_replace = resolve_capture_wait_deadline_us(
+        next_after_replace, last_submit_us, min_interval_us, false);
+    CHECK(wait_after_replace.wait_deadline_us == 1'016'999);
+    CHECK(wait_after_replace.extended_for_min_interval);
+  }
+
+  // 5. Backpressure release followed by submit failure then recovery.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+
+    // Backpressure active at late wake 1009333 -> skipped without submitting.
+    next_tick_us = pacer.next_deadline_us(1'009'333);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(last_submit_us == 1'000'000);
+
+    // Backpressure clears at 1016666, but submit fails -> baseline still 1000000.
+    const auto w_clear = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w_clear.wait_deadline_us == 1'016'666);
+    CHECK(!w_clear.extended_for_min_interval);
+    next_tick_us = pacer.next_deadline_us(w_clear.wait_deadline_us);
+    CHECK(!record_capture_submit_result(last_submit_us,
+                                        w_clear.wait_deadline_us, false));
+    CHECK(last_submit_us == 1'000'000);
+
+    // Next tick 1024999 succeeds.
+    const auto w_recover = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w_recover.wait_deadline_us == 1'024'999);
+    CHECK(!w_recover.extended_for_min_interval);
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       w_recover.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'024'999);
+  }
+
+  // 6. Urgent IDR bypasses min-interval wait; failure keeps prior baseline,
+  //    and subsequent success advances baseline.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    (void)pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    const std::int64_t next_tick_us = pacer.next_deadline_us(1'009'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'009'333, true));
+    CHECK(last_submit_us == 1'009'333);
+
+    const auto urgent_wait = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, true);
+    CHECK(urgent_wait.wait_deadline_us == 1'016'666);
+    CHECK(!urgent_wait.extended_for_min_interval);
+
+    // Urgent IDR submit fails -> baseline remains 1009333.
+    CHECK(!record_capture_submit_result(last_submit_us,
+                                        urgent_wait.wait_deadline_us, false));
+    CHECK(last_submit_us == 1'009'333);
+
+    // Urgent IDR retry succeeds -> baseline advances.
+    CHECK(record_capture_submit_result(last_submit_us, 1'016'900, true));
+    CHECK(last_submit_us == 1'016'900);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -6987,6 +7224,7 @@ int main() {
   test_frame_rate_and_bitrate_policy();
   test_high_fps_pacing_uses_absolute_deadlines();
   test_capture_pacing_min_interval_coordination_and_virtual_timeline();
+  test_capture_submit_result_failure_and_recovery_regression();
   test_encoder_queue_retries_and_counts_only_replaced_frames();
   test_session_link_oversized_keyframe_requests_local_idr();
   test_bulk_out_chunking_avoids_usb_packet_multiples();

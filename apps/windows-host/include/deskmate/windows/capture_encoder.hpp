@@ -220,6 +220,13 @@ struct CapturePacingWaitDecision {
     std::int64_t now_us, std::int64_t last_submit_us,
     std::int64_t min_frame_interval_us) noexcept;
 
+// Advances `last_submit_us` to `attempt_us` only when the frame submission
+// actually succeeded (sample accepted by `pending_frames_`), preserving the
+// previous pacing baseline on failure.
+[[nodiscard]] bool record_capture_submit_result(
+    std::int64_t& last_submit_us, std::int64_t attempt_us,
+    bool submitted) noexcept;
+
 // A transient not-ready result leaves the newest sample queued. Only replacing
 // an unsubmitted sample counts as a capture-side drop.
 template <typename Sample, std::size_t Capacity = 1>

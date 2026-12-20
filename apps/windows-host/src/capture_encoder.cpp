@@ -1628,8 +1628,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (!last_nv12_.empty() && !congested &&
             (need_immediate || spacing_ok)) {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
-          submit_nv12(last_nv12_, now_us);
-          last_submit_us = now_i64;
+          (void)record_capture_submit_result(
+              last_submit_us, now_i64, submit_nv12(last_nv12_, now_us));
         }
         continue;
       }
@@ -1638,9 +1638,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         (void)reopen_duplication();
         if (duplication_ == nullptr) {
           if (!congested && (need_immediate || spacing_ok)) {
-            if (submit_cached_frame(now_us)) {
-              last_submit_us = now_i64;
-            } else {
+            if (!record_capture_submit_result(last_submit_us, now_i64,
+                                              submit_cached_frame(now_us))) {
               cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
             }
           }
@@ -1702,9 +1701,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         dupl_null_.store(true, std::memory_order_relaxed);
         (void)reopen_duplication();
         if (!congested && (need_immediate || spacing_ok)) {
-          if (submit_cached_frame(now_us)) {
-            last_submit_us = now_i64;
-          } else {
+          if (!record_capture_submit_result(last_submit_us, now_i64,
+                                            submit_cached_frame(now_us))) {
             cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -1732,10 +1730,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
         if (copied) {
           if (!congested && (need_immediate || spacing_ok)) {
-            if (encode_copied_frame(src_desc, used_gpu_vp, now_us)) {
+            if (record_capture_submit_result(
+                    last_submit_us, now_i64,
+                    encode_copied_frame(src_desc, used_gpu_vp, now_us))) {
               vp_frame_unencoded_ = false;
               cursor_dirty = false;
-              last_submit_us = now_i64;
             } else if (used_gpu_vp) {
               vp_frame_unencoded_ = true;
             }
@@ -1755,17 +1754,19 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             restore_prev_cursor_patch();
             draw_cursor_on_vp_input();
           }
-          if (encode_copied_frame(last_vp_src_desc_, true, now_us)) {
+          if (record_capture_submit_result(
+                  last_submit_us, now_i64,
+                  encode_copied_frame(last_vp_src_desc_, true, now_us))) {
             vp_frame_unencoded_ = false;
             cursor_dirty = false;
-            last_submit_us = now_i64;
           }
-        } else if (cursor_dirty && encode_cursor_only_frame(now_us)) {
+        } else if (cursor_dirty &&
+                   record_capture_submit_result(
+                       last_submit_us, now_i64,
+                       encode_cursor_only_frame(now_us))) {
           cursor_dirty = false;
-          last_submit_us = now_i64;
-        } else if (submit_cached_frame(now_us)) {
-          last_submit_us = now_i64;
-        } else {
+        } else if (!record_capture_submit_result(last_submit_us, now_i64,
+                                                 submit_cached_frame(now_us))) {
           cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
         }
       }
@@ -4319,8 +4320,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
             if (slot_index >= 0) {
               rollback_slot(slot_index);
             }
-            submit_nv12(last_nv12_, timestamp_us);
-            return true;
+            return submit_nv12(last_nv12_, timestamp_us);
           }
         }
         if (direct_gpu) {
@@ -4345,8 +4345,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           if (slot_index >= 0) {
             rollback_slot(slot_index);
           }
-          submit_nv12(last_nv12_, timestamp_us);
-          return true;
+          return submit_nv12(last_nv12_, timestamp_us);
         }
       }
       if (slot_index >= 0) {
@@ -4423,8 +4422,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           last_nv12_);
     }
     device_context_->Unmap(bgra_staging_.Get(), 0);
-    submit_nv12(last_nv12_, timestamp_us);
-    return true;
+    return submit_nv12(last_nv12_, timestamp_us);
   }
 
   bool pump_async_events(std::uint64_t timestamp_us) {
@@ -4629,8 +4627,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       capture_gdi_fallback();
     }
     if (!last_nv12_.empty()) {
-      submit_nv12(last_nv12_, now_us);
-      return true;
+      return submit_nv12(last_nv12_, now_us);
     }
     return false;
   }
@@ -4665,34 +4662,46 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     return queue_frame(std::move(sample), timestamp_us, true, pool_slot);
   }
 
-  void submit_nv12(const std::vector<std::uint8_t>& nv12,
+  bool submit_nv12(const std::vector<std::uint8_t>& nv12,
                    std::uint64_t timestamp_us) {
-    if (nv12.empty() || encoder_ == nullptr) {
-      return;
+    if (nv12.empty() || encoder_ == nullptr ||
+        nv12.size() > (std::numeric_limits<DWORD>::max)()) {
+      return false;
     }
+    const DWORD byte_len = static_cast<DWORD>(nv12.size());
     ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(
-            MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer))) {
-      return;
+    if (FAILED(MFCreateMemoryBuffer(byte_len, &buffer)) || buffer == nullptr) {
+      return false;
     }
     BYTE* dst = nullptr;
-    if (FAILED(buffer->Lock(&dst, nullptr, nullptr))) {
-      return;
+    DWORD max_len = 0;
+    if (FAILED(buffer->Lock(&dst, &max_len, nullptr))) {
+      return false;
+    }
+    if (dst == nullptr || max_len < byte_len) {
+      (void)buffer->Unlock();
+      return false;
     }
     std::memcpy(dst, nv12.data(), nv12.size());
-    buffer->Unlock();
-    buffer->SetCurrentLength(static_cast<DWORD>(nv12.size()));
+    if (FAILED(buffer->Unlock())) {
+      return false;
+    }
+    if (FAILED(buffer->SetCurrentLength(byte_len))) {
+      return false;
+    }
 
     ComPtr<IMFSample> sample;
-    if (FAILED(MFCreateSample(&sample))) {
-      return;
+    if (FAILED(MFCreateSample(&sample)) || sample == nullptr) {
+      return false;
     }
-    sample->AddBuffer(buffer.Get());
-    sample->SetSampleTime(static_cast<LONGLONG>(timestamp_us) * 10);
-    sample->SetSampleDuration(
-        10'000'000LL /
-        std::max<int>(1, encoder_fps_.load(std::memory_order_acquire)));
-    (void)queue_frame(std::move(sample), timestamp_us, false);
+    if (FAILED(sample->AddBuffer(buffer.Get())) ||
+        FAILED(sample->SetSampleTime(static_cast<LONGLONG>(timestamp_us) * 10)) ||
+        FAILED(sample->SetSampleDuration(
+            10'000'000LL /
+            std::max<int>(1, encoder_fps_.load(std::memory_order_acquire))))) {
+      return false;
+    }
+    return queue_frame(std::move(sample), timestamp_us, false);
   }
 
   bool submit_sample(IMFSample* sample, std::uint64_t timestamp_us,

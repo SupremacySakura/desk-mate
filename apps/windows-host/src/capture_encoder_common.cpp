@@ -89,6 +89,16 @@ bool is_capture_min_interval_satisfied(
          (now_us - last_submit_us) >= min_frame_interval_us;
 }
 
+bool record_capture_submit_result(std::int64_t& last_submit_us,
+                                  std::int64_t attempt_us,
+                                  bool submitted) noexcept {
+  if (!submitted) {
+    return false;
+  }
+  last_submit_us = attempt_us;
+  return true;
+}
+
 std::uint32_t compute_target_bitrate_bps(int width, int height, int fps,
                                          bool hevc) noexcept {
   return compute_target_bitrate_bps(
