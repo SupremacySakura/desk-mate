@@ -140,6 +140,251 @@ struct OinkUITestRunner {
             connected: false
         ))
         expect(fluctBuf.stabilityLevel == .offline, "disconnected latest sample should be offline")
+
+        // Zero FPS while actively streaming (non-idle) must be fluctuating, NOT good
+        var stalledBuf = PerformanceSampleRingBuffer(capacity: 60)
+        stalledBuf.append(PerformanceSample(
+            timestamp: 10,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 18000,
+            fallbackReason: "none",
+            isIdleStatic: false,
+            streaming: true
+        ))
+        expect(stalledBuf.stabilityLevel == .fluctuating, "zero FPS while actively streaming must be fluctuating")
+
+        // Zero FPS on normal idle static desktop must stay good (no false alarm)
+        var idleBuf = PerformanceSampleRingBuffer(capacity: 60)
+        idleBuf.append(PerformanceSample(
+            timestamp: 11,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.1,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 18000,
+            fallbackReason: "none",
+            isIdleStatic: true,
+            streaming: true
+        ))
+        expect(idleBuf.stabilityLevel == .good, "zero FPS on idle static desktop should stay good")
+
+        // Zero FPS when connected but waiting to start streaming stays good
+        var waitingBuf = PerformanceSampleRingBuffer(capacity: 60)
+        waitingBuf.append(PerformanceSample(
+            timestamp: 12,
+            fps: 0,
+            rttMs: 0.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN TCP",
+            connected: true,
+            streamKey: "1:1:0:lan",
+            streaming: false
+        ))
+        expect(waitingBuf.stabilityLevel == .good, "zero FPS before streaming starts should stay good")
+
+        // Stream-key change resets ring buffer so previous stream history never leaks
+        var isolatedBuf = PerformanceSampleRingBuffer(capacity: 60)
+        isolatedBuf.append(PerformanceSample(
+            timestamp: 1,
+            fps: 60,
+            rttMs: 5.0,
+            bitrateMbps: 22.0,
+            lossPercent: 4.5,
+            fecRecovered: 9,
+            transportLabel: "LAN TCP (Fallback)",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 15000,
+            fallbackReason: "client_fallback_tcp_flag"
+        ))
+        isolatedBuf.append(PerformanceSample(
+            timestamp: 2,
+            fps: 60,
+            rttMs: 3.0,
+            bitrateMbps: 25.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:2:2:lan",
+            targetBitrateKbps: 25000,
+            fallbackReason: "none"
+        ))
+        expect(isolatedBuf.samples.count == 1, "stream key switch must reset ring buffer history")
+        expect(isolatedBuf.latest?.fallbackReason == "none", "new stream sample must not retain old fallback reason")
+        expect(isolatedBuf.latest?.targetBitrateKbps == 25000, "new stream sample must preserve ABR target bitrate")
+        expect(isolatedBuf.stabilityLevel == .excellent, "new healthy stream should evaluate excellent after switch")
+
+        // R2: Stream A -> offline (empty streamKey) -> Stream B MUST NOT leak Stream A samples
+        var offlineGapBuf = PerformanceSampleRingBuffer(capacity: 60)
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 100,
+            fps: 58,
+            rttMs: 6.0,
+            bitrateMbps: 20.0,
+            lossPercent: 4.0,
+            fecRecovered: 7,
+            transportLabel: "LAN TCP (Fallback)",
+            connected: true,
+            streamKey: "1:1:1:0:lan",
+            fallbackReason: "client_fallback_tcp_flag"
+        ))
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 101,
+            fps: 0,
+            rttMs: 0,
+            bitrateMbps: 0,
+            lossPercent: 0,
+            fecRecovered: 0,
+            transportLabel: "离线",
+            connected: false,
+            streamKey: ""
+        ))
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 102,
+            fps: 60,
+            rttMs: 2.0,
+            bitrateMbps: 24.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:2:1:lan",
+            targetBitrateKbps: 24000,
+            fallbackReason: "none"
+        ))
+        expect(offlineGapBuf.samples.count == 1, "stream A -> offline -> stream B must drop all stream A & offline samples")
+        expect(offlineGapBuf.latest?.streamKey == "1:1:2:1:lan", "latest sample must belong to stream B")
+        expect(offlineGapBuf.stabilityLevel == .excellent, "stream B must evaluate cleanly without stream A loss")
+
+        // R2: Historical idle frame must NOT exempt a real stall; disabled idle pacing
+        // on a healthy static desktop MUST stay good (unless an anomaly signal is active).
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: false
+            ),
+            "stale historical idle frame must NOT exempt a stalled stream"
+        )
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: true,
+                hasActiveAnomaly: false
+            ),
+            "actively advancing idle pacer with no anomaly is healthy static"
+        )
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: false,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: false
+            ),
+            "idle-pacing-off static desktop with no anomaly must be healthy"
+        )
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: false,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: true
+            ),
+            "idle-pacing-off zero FPS with active anomaly must be fluctuating"
+        )
+        var anomalyStaticBuf = PerformanceSampleRingBuffer(capacity: 60)
+        anomalyStaticBuf.append(PerformanceSample(
+            timestamp: 200,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:3:0:lan",
+            isIdleStatic: false,
+            streaming: true,
+            hasActiveAnomaly: true
+        ))
+        expect(anomalyStaticBuf.stabilityLevel == .fluctuating, "active anomaly at 0 FPS must evaluate fluctuating")
+
+        // R3 AC8: Timestamp-based real stall detection:
+        // 1) Panel hidden 10s after 1 idle frame then stalled -> hasRecentIdleOutput == false -> fluctuating.
+        let hiddenStart: TimeInterval = 1000.0
+        let reopenedAt: TimeInterval = 1010.0
+        let recentAfterHidden = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: hiddenStart,
+            lastIdleSubmittedUptime: hiddenStart,
+            nowUptime: reopenedAt
+        )
+        expect(!recentAfterHidden, "1 idle frame 10s ago must not count as recent idle output")
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: recentAfterHidden,
+                hasActiveAnomaly: false
+            ),
+            "reopened panel after 10s stall must not report normal static"
+        )
+
+        // 2) Idle pacer keeps submitting while VT lastEncodedOutputUptime is stalled -> fluctuating.
+        let recentSubmitStalledVT = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: reopenedAt - 6.0,
+            lastIdleSubmittedUptime: reopenedAt - 0.2,
+            nowUptime: reopenedAt
+        )
+        expect(!recentSubmitStalledVT, "submitting without recent VT encoded output must be treated as stalled")
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: recentSubmitStalledVT,
+                hasActiveAnomaly: false
+            ),
+            "VT output stall despite recent idle submit must evaluate fluctuating"
+        )
+
+        // 3) Both idle submit and VT encoded output are recent -> healthy static.
+        let healthyIdleNow = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: reopenedAt - 0.4,
+            lastIdleSubmittedUptime: reopenedAt - 0.5,
+            nowUptime: reopenedAt
+        )
+        expect(healthyIdleNow, "recent idle submit + recent VT encoded output must be healthy")
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: healthyIdleNow,
+                hasActiveAnomaly: false
+            ),
+            "active idle pacing with recent VT output and no anomaly must be normal static"
+        )
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

@@ -45,7 +45,7 @@ private final class BorderlessMonitorPanel: NSPanel {
 }
 
 final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
-    static let expandedSize = NSSize(width: 300, height: 196)
+    static let expandedSize = NSSize(width: 300, height: 218)
     static let miniSize = NSSize(width: 220, height: 40)
 
     let model = PerformanceMonitorModel()
@@ -306,12 +306,24 @@ private struct PerformanceMonitorPanelView: View {
         }()
         let bitrateLabel = connected ? String(format: "%.1fM", sample?.bitrateMbps ?? 0) : "--"
         let channelLabel = connected ? (sample?.transportLabel ?? "USB") : "未连接"
+        let isLanSample = connected && (sample?.transportLabel.uppercased().contains("LAN") == true)
         let fecText: String = {
             guard connected, let sample else { return "60s 采样" }
-            if sample.transportLabel.uppercased().contains("LAN") {
-                return "FEC 恢复 \(sample.fecRecovered)"
+            if isLanSample {
+                return String(format: "丢包 %.1f%% · FEC %llu", sample.lossPercent, sample.fecRecovered)
             }
             return "有线直连"
+        }()
+        let lanStatusLine: String? = {
+            guard isLanSample, let sample else { return nil }
+            var parts: [String] = []
+            if sample.targetBitrateKbps > 0 {
+                parts.append(String(format: "ABR %.1fM", Double(sample.targetBitrateKbps) / 1000.0))
+            }
+            if !sample.fallbackReason.isEmpty && sample.fallbackReason != "none" {
+                parts.append("回退: \(sample.fallbackReason)")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }()
 
         return VStack(spacing: 0) {
@@ -420,6 +432,17 @@ private struct PerformanceMonitorPanelView: View {
                         .foregroundStyle(StudioPalette.text3)
                         .lineLimit(1)
                 }
+                if let lanStatusLine {
+                    HStack {
+                        Text(lanStatusLine)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(StudioPalette.text3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
@@ -430,7 +453,7 @@ private struct PerformanceMonitorPanelView: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
         }
-        .frame(width: 300, height: 196)
+        .frame(width: 300, height: 218)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(StudioPalette.pop)

@@ -101,20 +101,28 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id, int32_t
 int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge, uint64_t link_id,
                                                    uint32_t target_width_px,
                                                    uint32_t target_height_px);
-/* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision. */
+/* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision atomically under snapshot_mutex. */
 int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out);
+int32_t dm_bridge_quality_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                         int32_t *preset_out,
+                                         int32_t *max_bitrate_mbps_out,
+                                         uint64_t *revision_out);
 /* Reads the latest client-requested color profile mode (0=Auto, 1=StandardSrgb, 2=DisplayP3) and monotonic revision. */
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out);
-/* Reads the latest client-requested color profile mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq), and monotonic revision. */
+/* Reads the latest client-requested color profile mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq, or raw unknown byte), and monotonic revision atomically under snapshot_mutex. */
 int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
                                         int32_t *mode_out,
                                         int32_t *dynamic_range_mode_out,
                                         uint64_t *revision_out);
+int32_t dm_bridge_color_profile_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                               int32_t *mode_out,
+                                               int32_t *dynamic_range_raw_out,
+                                               uint64_t *revision_out);
 /* Sends a SetColorProfile Ack with the host's active effective color mode (1=StandardSrgb, 2=DisplayP3). */
 int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
                                                   uint64_t link_id,
@@ -311,6 +319,26 @@ int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge);
 /* Reads LAN transport and ABR metrics for link_id. Returns 1 if link_id exists, 0 otherwise. */
 int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
                                    DMLanLinkMetrics *out_metrics);
+/* Reads the latest authoritative dispatched (capture, input, arbiter_generation) intent atomically. */
+int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *capture_out,
+                                               int32_t *input_out,
+                                               uint64_t *generation_out);
+/* Returns 1 if link_id is a LAN link currently silenced by USB priority takeover, 0 otherwise. */
+int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id);
+/* Returns the monotonic arbiter generation for link_id (0 if missing). */
+uint64_t dm_bridge_arbiter_generation_for_link(DMBridge *bridge, uint64_t link_id);
+/* Returns 1 if link_id is not silenced and its current arbiter generation matches `generation`. */
+int32_t dm_bridge_is_lan_input_generation_valid(DMBridge *bridge, uint64_t link_id,
+                                                uint64_t generation);
+/* Generation-tagged input dequeue APIs for rejecting stale batches across USB takeover. */
+int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                               DMInputEvent *out, int32_t capacity,
+                                               uint64_t *generation_out);
+int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                                   DMPenInputEvent *out, int32_t capacity,
+                                                   uint64_t *generation_out);
 /* Test/diagnostics override: configures custom trust store path, ephemeral ports (0), and loopback acceptance before dm_bridge_start. */
 void dm_bridge_set_lan_test_config(DMBridge *bridge,
                                    const char *trust_store_path,

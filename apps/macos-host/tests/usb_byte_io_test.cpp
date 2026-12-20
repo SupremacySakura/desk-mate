@@ -435,7 +435,8 @@ bool test_multi_device_links_and_policy() {
     ev.kind = deskmate::protocol::InputKind::TouchDown;
     ev.x = 0.25f;
     ev.y = 0.75f;
-    link2->pending_inputs.push_back(ev);
+    link2->pending_inputs.push_back(DeviceLink::QueuedInputItem{
+        ev, link2->arbiter_generation.load(std::memory_order_acquire)});
   }
   DMInputEvent out1[4]{}, out2[4]{};
   if (dm_bridge_take_input_for_link(bridge, 1, out1, 4) != 0 ||
@@ -2369,9 +2370,12 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
   }
 
   // 3. SetColorProfile dynamic_range_mode caching & extended Ack with fallback8Bit flag.
-  link10->cached_color_profile_mode.store(static_cast<std::int32_t>(ColorProfileMode::DisplayP3));
-  link10->cached_dynamic_range_mode.store(static_cast<std::int32_t>(DynamicRangeMode::Hdr10Pq));
-  link10->cached_color_profile_revision.store(3);
+  {
+    std::lock_guard slock(link10->snapshot_mutex);
+    link10->cached_color_profile_mode = static_cast<std::int32_t>(ColorProfileMode::DisplayP3);
+    link10->cached_dynamic_range_mode = static_cast<std::int32_t>(DynamicRangeMode::Hdr10Pq);
+    link10->cached_color_profile_revision = 3;
+  }
   int32_t mode_out = 0, dr_out = 0;
   uint64_t rev_out = 0;
   if (dm_bridge_link_color_profile_ex(bridge, 11, &mode_out, &dr_out, &rev_out) == 0 ||
@@ -2468,13 +2472,16 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
   // 6. Teardown symmetrically resets negotiated_pixel_format, cached_color_profile_mode,
   //    cached_dynamic_range_mode, and cached_color_profile_revision to 0.
   teardown_link(link10);
-  if (link10->negotiated_pixel_format.load() != 0 ||
-      link10->cached_color_profile_mode.load() != 0 ||
-      link10->cached_dynamic_range_mode.load() != 0 ||
-      link10->cached_color_profile_revision.load() != 0) {
-    std::fprintf(stderr, "FAIL teardown_link did not symmetrically reset color profile caches\n");
-    dm_bridge_destroy(bridge);
-    return false;
+  {
+    std::lock_guard slock(link10->snapshot_mutex);
+    if (link10->negotiated_pixel_format.load() != 0 ||
+        link10->cached_color_profile_mode != 0 ||
+        link10->cached_dynamic_range_mode != 0 ||
+        link10->cached_color_profile_revision != 0) {
+      std::fprintf(stderr, "FAIL teardown_link did not symmetrically reset color profile caches\n");
+      dm_bridge_destroy(bridge);
+      return false;
+    }
   }
 
   // 7. start_session symmetrically resets stale cached_color_profile_mode,
@@ -2487,14 +2494,21 @@ bool test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure() {
   fresh_link->io = std::make_unique<UsbByteIo>(
       nullptr, 0x81, 0x01, &fresh_rx, &fresh_tx, &fresh_err, nullptr, nullptr);
   fresh_link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
-  fresh_link->cached_color_profile_mode.store(2);
-  fresh_link->cached_dynamic_range_mode.store(2);
-  fresh_link->cached_color_profile_revision.store(9);
+  {
+    std::lock_guard slock(fresh_link->snapshot_mutex);
+    fresh_link->cached_color_profile_mode = 2;
+    fresh_link->cached_dynamic_range_mode = 2;
+    fresh_link->cached_color_profile_revision = 9;
+  }
   start_session(fresh_link);
-  const bool start_reset_ok =
-      fresh_link->cached_color_profile_mode.load() == 0 &&
-      fresh_link->cached_dynamic_range_mode.load() == 0 &&
-      fresh_link->cached_color_profile_revision.load() == 0;
+  bool start_reset_ok = false;
+  {
+    std::lock_guard slock(fresh_link->snapshot_mutex);
+    start_reset_ok =
+        fresh_link->cached_color_profile_mode == 0 &&
+        fresh_link->cached_dynamic_range_mode == 0 &&
+        fresh_link->cached_color_profile_revision == 0;
+  }
   fresh_link->session.reset();
   fresh_link->io.reset();
   if (!start_reset_ok) {

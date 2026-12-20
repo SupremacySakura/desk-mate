@@ -398,24 +398,64 @@ extension AppController {
                 "未连接设备"
             )
         }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let snap = target.lastBridgeLinkSnapshot
         let isLan = snap?.isLan ?? false
-        let transport = isLan ? (snap?.transport ?? "LAN UDP+FEC") : "USB"
+        let transport = isLan ? (snap?.transport ?? "LAN TCP") : "USB"
         let rttMs = isLan ? (Double(snap?.lanRttUs ?? 0) / 1000.0) : 0.0
         let lossPct = isLan ? (Double(snap?.lanLossPpm ?? 0) / 10000.0) : 0.0
         let fecRec = UInt64(snap?.lanFecRecovered ?? 0)
+        let targetBitrateKbps = isLan ? (snap?.lanTargetBitrateKbps ?? 0) : 0
+        let fallbackReason = isLan ? (snap?.lanActiveFallbackReason ?? "none") : "none"
         let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
+        let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
+        let capStats = target.capture?.statsSnapshot()
+        let backlogDrops = snap?.framesDroppedBacklog ?? 0
+        let backlogIncreased = backlogDrops > target.lastObservedBacklogDrops
+        target.lastObservedBacklogDrops = backlogDrops
+        let backpressureWaits = snap?.lanWriteBackpressureWaits ?? 0
+        let backpressureIncreased = backpressureWaits > target.lastObservedBackpressureWaits
+        target.lastObservedBackpressureWaits = backpressureWaits
+
+        let idlePacingEnabled = (idleFrameRatePolicy != .off)
+        let hasRecentIdleOutput = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
+            lastIdleSubmittedUptime: capStats?.lastIdleSubmittedUptime ?? 0,
+            nowUptime: nowUptime
+        )
+        let hasActiveAnomaly =
+            backlogIncreased ||
+            backpressureIncreased ||
+            ((snap?.idrRejectWindow ?? 0) > 0) ||
+            ((snap?.lanUnrecoverableWindow ?? 0) > 0) ||
+            ((snap?.pendingVideoBytes ?? 0) > 0) ||
+            (lossPct > 2.5) ||
+            (rttMs > 30.0)
+        let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+            streaming: streaming,
+            hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
+            idlePacingEnabled: idlePacingEnabled,
+            hasRecentIdleFrame: hasRecentIdleOutput,
+            hasActiveAnomaly: hasActiveAnomaly
+        )
+        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
         let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
         return (
             PerformanceSample(
-                timestamp: ProcessInfo.processInfo.systemUptime,
+                timestamp: nowUptime,
                 fps: Double(target.liveFps),
                 rttMs: rttMs,
                 bitrateMbps: target.liveBitrateMbps,
                 lossPercent: lossPct,
                 fecRecovered: fecRec,
                 transportLabel: transport,
-                connected: connected
+                connected: connected,
+                streamKey: streamKey,
+                targetBitrateKbps: targetBitrateKbps,
+                fallbackReason: fallbackReason,
+                isIdleStatic: isIdleStatic,
+                streaming: streaming,
+                hasActiveAnomaly: hasActiveAnomaly
             ),
             name
         )

@@ -41,6 +41,24 @@ struct BridgeLinkSnapshot: Decodable {
     let isLan: Bool?
     let transport: String?
     let lanSilenced: Bool?
+    let arbiterGeneration: UInt64?
+    let lanUdpNeedsFirstIdr: Bool?
+    let lanTcpNeedsFirstIdr: Bool?
+    let lanUdpBytesTotalMonotonic: UInt64?
+    let lanTcpBytesSent: UInt64?
+    let lanUdpOpen: Bool?
+    let lanUdpState: String?
+    let lanFirstFallbackReason: String?
+    let lanActiveFallbackReason: String?
+    let lanLatestFallbackReason: String?
+    let lanHasDiagOriginNs: Bool?
+    let lanDiagOriginNs: UInt64?
+    let lanDiagVideoStreamId: UInt32?
+    let lanDiagKeyEpoch: UInt8?
+    let lanWriteBackpressureWaits: UInt64?
+    let idrRequiredRecoveryRequests: UInt64?
+    let transportSwitchKeyframeRequests: UInt64?
+    let backlogDropKeyframeRequests: UInt64?
     let lanRttUs: UInt32?
     let lanJitterUs: UInt32?
     let lanLossPpm: UInt32?
@@ -214,11 +232,12 @@ final class DeviceChannel {
     var negotiatedPixelFormat: StreamPixelFormat = .nv12
     var colorProfileMode: ColorProfileMode = .auto
     var requestedDynamicRangeMode: DynamicRangeMode = .sdr8Bit
+    var requestedDynamicRangeRaw: Int32 = DynamicRangeMode.sdr8Bit.rawValue
     var runtimeMain10FallbackLatched: Bool = false
     var unknownDynamicRangeFallback: Bool = false
     var pendingColorProfileSync: Bool = false
     var pendingColorProfileDynamicRangeRaw: Int32 = 0
-    var pendingColorProfileAck: ResolvedStreamColorConfig? = nil
+    var pendingColorProfileAck: (config: ResolvedStreamColorConfig, revision: UInt64)? = nil
     var effectiveColorSpace: EffectiveColorSpace = .bt709
     var resolvedColorConfig: ResolvedStreamColorConfig = ResolvedStreamColorConfig.resolve(
         codec: "hevc",
@@ -251,6 +270,10 @@ final class DeviceChannel {
     var lastMetricTime: Double = ProcessInfo.processInfo.systemUptime
     var lastMetricFrames: Int = 0
     var lastMetricTxBytes: UInt64 = 0
+    var lastMetricStreamKey: String = ""
+    var lastArbiterGeneration: UInt64 = 0
+    var lastObservedBacklogDrops: UInt64 = 0
+    var lastObservedBackpressureWaits: UInt64 = 0
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
     var nextKeyframeRetry: Double = 0.0
