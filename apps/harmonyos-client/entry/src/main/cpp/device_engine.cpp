@@ -33,10 +33,8 @@
 namespace deskmate::device {
 namespace {
 
-constexpr int kMaxSessionRebuilds = 5;
 constexpr int kTimerIntervalMs = 5;
 constexpr std::size_t kMaxQueuedInput = 256;
-constexpr auto kDecoderStallTimeout = std::chrono::milliseconds(1500);
 constexpr auto kDecoderRecoveryCooldown = std::chrono::milliseconds(1500);
 constexpr std::uint64_t kPerformanceSampleIntervalNs = 100'000'000ULL;
 
@@ -1450,6 +1448,11 @@ bool DeviceEngine::CommitProfile(const StreamProfile &profile,
     performance_diagnostics_.ObserveStream(video_stream_id, now_ns);
     if (stream_changed) {
         observed_recovery_id_ = 0;
+        render_stall_policy_.Reset(
+            static_cast<std::int64_t>(now_ns / 1'000'000ULL),
+            frames_received_,
+            0,
+            /*reset_consecutive=*/true);
     }
     if (active_stream_.has_value() &&
         (active_stream_->config_id != config_id ||
@@ -1899,17 +1902,27 @@ void DeviceEngine::RecoverDecoder(const char *reason)
                 }
             });
         ok = outcome.reopened;
-        stall_last_received_ = frames_received_;
-        stall_last_rendered_ =
+        const std::uint64_t rendered_after =
             decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-        stall_since_ = std::chrono::steady_clock::now();
-        lan_last_rendered_seen_ = stall_last_rendered_;
+        const std::int64_t post_now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        render_stall_policy_.Reset(
+            post_now_ms, frames_received_, rendered_after,
+            /*reset_consecutive=*/false);
+        lan_last_rendered_seen_ = rendered_after;
     } else {
         ok = EnsureDecoder();
-        stall_last_received_ = frames_received_;
-        stall_last_rendered_ =
+        const std::uint64_t rendered_after =
             decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-        stall_since_ = rebuild_start;
+        const std::int64_t post_now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                rebuild_start.time_since_epoch())
+                .count();
+        render_stall_policy_.Reset(
+            post_now_ms, frames_received_, rendered_after,
+            /*reset_consecutive=*/false);
         if (ok && session_ != nullptr &&
             session_->state() == SessionState::Streaming) {
             RequestIdrForObservation(obs_source);
@@ -2382,13 +2395,19 @@ void DeviceEngine::WorkerMain()
         bool is_io_failure = false;
         bool was_streaming_on_link = false;
         bool reconnect_attempt_recorded = false;
+        bool user_initiated_reconnect = false;
         bool enter_disconnected_hold = false;
         bool hung_up = false;
         SessionState last_published_state = SessionState::Idle;
         std::uint64_t last_perf_sample_ns = 0;
-        stall_last_received_ = frames_received_;
-        stall_last_rendered_ = 0;
-        stall_since_ = std::chrono::steady_clock::now();
+        const auto session_start_now = std::chrono::steady_clock::now();
+        render_stall_policy_.Reset(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                session_start_now.time_since_epoch())
+                .count(),
+            frames_received_,
+            0,
+            /*reset_consecutive=*/true);
         last_decoder_recovery_ = {};
         last_clock_sync_ = {};
         {
@@ -2533,6 +2552,7 @@ void DeviceEngine::WorkerMain()
                         "usb_user", SteadyNowNs());
                 }
                 reconnect_attempt_recorded = true;
+                user_initiated_reconnect = true;
                 if (session_ != nullptr) {
                     session_->request_reconnect();
                 }
@@ -2549,10 +2569,16 @@ void DeviceEngine::WorkerMain()
                     pending_work_mode_.store(0, std::memory_order_release);
                     if (target_wm == protocol::WorkMode::ExtendedDisplay ||
                         target_wm == protocol::WorkMode::MirrorDisplay) {
-                        stall_last_received_ = frames_received_;
-                        stall_last_rendered_ =
+                        const auto mode_now = std::chrono::steady_clock::now();
+                        const std::uint64_t rendered_now =
                             decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-                        stall_since_ = std::chrono::steady_clock::now();
+                        render_stall_policy_.Reset(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                mode_now.time_since_epoch())
+                                .count(),
+                            frames_received_,
+                            rendered_now,
+                            /*reset_consecutive=*/true);
                     }
                 }
             }
@@ -2777,22 +2803,36 @@ void DeviceEngine::WorkerMain()
                     decoder_ != nullptr && decoder_->surface_attached() &&
                     current_lifecycle != "background") {
                     const std::uint64_t rendered_now = decoder_->stats().frames_rendered;
-                    if (rendered_now != stall_last_rendered_) {
-                        stall_last_rendered_ = rendered_now;
-                        stall_last_received_ = frames_received_;
-                        stall_since_ = watchdog_now;
-                    } else if (frames_received_ > stall_last_received_) {
-                        if (watchdog_now - stall_since_ >= kDecoderStallTimeout) {
-                            RecoverDecoder("render_stall");
-                        }
-                    } else {
-                        stall_since_ = watchdog_now;
+                    const std::int64_t watchdog_now_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            watchdog_now.time_since_epoch())
+                            .count();
+                    const RenderStallDecision stall_decision =
+                        render_stall_policy_.Evaluate(
+                            watchdog_now_ms, frames_received_, rendered_now);
+                    if (stall_decision == RenderStallDecision::RecoverDecoder) {
+                        RecoverDecoder("render_stall");
+                        const std::uint64_t rendered_after =
+                            decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+                        render_stall_policy_.NoteRecoveryTriggered(
+                            watchdog_now_ms, frames_received_, rendered_after);
+                    } else if (stall_decision == RenderStallDecision::LimitReached) {
+                        OH_LOG_WARN(
+                            LOG_APP,
+                            "render_stall local recovery limit reached (%d); "
+                            "deferring to upper reconnect policy",
+                            kMaxConsecutiveRenderStallRecoveries);
                     }
                 } else {
-                    stall_last_received_ = frames_received_;
-                    stall_last_rendered_ =
+                    const std::uint64_t rendered_now =
                         decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-                    stall_since_ = watchdog_now;
+                    const std::int64_t watchdog_now_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            watchdog_now.time_since_epoch())
+                            .count();
+                    render_stall_policy_.Reset(
+                        watchdog_now_ms, frames_received_, rendered_now,
+                        /*reset_consecutive=*/false);
                 }
                 const VideoDecoder::Stats latest_decoder =
                     decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
@@ -2984,15 +3024,21 @@ void DeviceEngine::WorkerMain()
             has_pending_clipboard_.store(false, std::memory_order_release);
         }
         session_.reset();
-        if (rebuild && is_io_failure && (rebuilds + 1 > kMaxSessionRebuilds) &&
-            !hung_up && !stop_requested_.load()) {
-            {
-                std::lock_guard lock(mutex_);
-                last_error_ = "session rebuild limit reached";
-            }
-            enter_disconnected_hold = true;
-            rebuild = false;
+        const SessionRebuildDecision rebuild_decision = EvaluateSessionRebuild(
+            rebuild,
+            enter_disconnected_hold,
+            is_io_failure,
+            user_initiated_reconnect,
+            hung_up,
+            stop_requested_.load(),
+            rebuilds,
+            kMaxSessionRebuilds);
+        if (rebuild_decision.hit_limit) {
+            std::lock_guard lock(mutex_);
+            last_error_ = "session rebuild limit reached";
         }
+        enter_disconnected_hold = rebuild_decision.enter_disconnected_hold;
+        rebuild = rebuild_decision.rebuild;
         if (enter_disconnected_hold && !hung_up && !stop_requested_.load()) {
             {
                 std::lock_guard lock(mutex_);
@@ -3052,12 +3098,10 @@ void DeviceEngine::WorkerMain()
             performance_diagnostics_.NoteReconnectAttempt(source,
                                                            SteadyNowNs());
         }
-        if (is_io_failure) {
-            ++rebuilds;
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        } else {
-            rebuilds = 0;
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        rebuilds = rebuild_decision.next_rebuilds;
+        if (rebuild_decision.sleep_ms > 0) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(rebuild_decision.sleep_ms));
         }
     }
 
@@ -3435,9 +3479,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     const auto lan_start_now = std::chrono::steady_clock::now();
     const auto lan_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         lan_start_now.time_since_epoch()).count();
-    stall_last_received_ = frames_received_;
-    stall_last_rendered_ = 0;
-    stall_since_ = lan_start_now;
+    render_stall_policy_.Reset(
+        lan_start_ms, frames_received_, 0, /*reset_consecutive=*/true);
     lan_stall_watchdog_.Reset(lan_start_ms);
     lan_recovery_coordinator_.Reset();
     lan_last_rendered_seen_ = 0;
@@ -3533,13 +3576,15 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 if (target_wm == protocol::WorkMode::ExtendedDisplay ||
                     target_wm == protocol::WorkMode::MirrorDisplay) {
                     const auto mode_now = std::chrono::steady_clock::now();
-                    stall_last_received_ = frames_received_;
-                    stall_last_rendered_ =
-                        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
-                    stall_since_ = mode_now;
-                    lan_stall_watchdog_.Reset(
+                    const std::int64_t mode_now_ms =
                         std::chrono::duration_cast<std::chrono::milliseconds>(
-                            mode_now.time_since_epoch()).count());
+                            mode_now.time_since_epoch()).count();
+                    const std::uint64_t rendered_now =
+                        decoder_ != nullptr ? decoder_->stats().frames_rendered : 0;
+                    render_stall_policy_.Reset(
+                        mode_now_ms, frames_received_, rendered_now,
+                        /*reset_consecutive=*/true);
+                    lan_stall_watchdog_.Reset(mode_now_ms);
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include "deskmate/session.hpp"
 #include "mic_capture_lifecycle.hpp"
 #include "mic_capturer.hpp"
+#include "session_reconnect_policy.hpp"
 #include "video_decoder.hpp"
 
 #include <atomic>
@@ -211,9 +212,7 @@ private:
     std::uint64_t performance_generation_ = 0;
     std::uint64_t performance_rx_baseline_bytes_ = 0;
     std::uint64_t session_idr_rejects_ = 0;
-    std::uint64_t stall_last_received_ = 0;
-    std::uint64_t stall_last_rendered_ = 0;
-    std::chrono::steady_clock::time_point stall_since_{};
+    RenderStallRecoveryPolicy render_stall_policy_{};
     std::chrono::steady_clock::time_point last_decoder_recovery_{};
     std::uint64_t sessions_started_ = 0;
     std::uint64_t worker_exits_ = 0;

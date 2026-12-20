@@ -128,6 +128,10 @@ build "$BUILD/harmonyos-mic-lifecycle-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
   "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
 
+build "$BUILD/harmonyos-session-reconnect-policy-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/session_reconnect_policy_test.cpp"
+
 build "$BUILD/harmonyos-performance-diagnostics-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
   "$ROOT/apps/harmonyos-client/tests/harmony_performance_diagnostics_test.cpp" \
@@ -157,6 +161,7 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/lan-host-service-tests"
 "$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
+"$BUILD/harmonyos-session-reconnect-policy-tests"
 "$BUILD/harmonyos-performance-diagnostics-tests"
 "$BUILD/harmonyos-lan-video-recovery-tests"
 echo "==> HarmonyOS real ArkTS DisplayRecoveryWatchdog.ets tests"

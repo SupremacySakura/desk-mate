@@ -121,9 +121,9 @@ def extract_index_mapping_block(index_source: str) -> str:
 
 
 def transpile_watchdog_ets_to_js(ets_source: str) -> str:
-    # Remove interface block
+    # Remove interface blocks
     js = re.sub(
-        r"export\s+interface\s+DisplayRecoveryWatchdogSample\s*\{[^}]*\}",
+        r"export\s+interface\s+(?:DisplayRecoveryWatchdogSample|DisplayHealthyRenderSample)\s*\{[^}]*\}",
         "",
         ets_source,
         flags=re.DOTALL,
@@ -134,9 +134,9 @@ def transpile_watchdog_ets_to_js(ets_source: str) -> str:
     js = re.sub(r"\bprivate\s+", "", js)
     # Strip return type annotations on methods: `): void {`, `): number {`, `): boolean {`
     js = re.sub(r"\)\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*\{", ") {", js)
-    # Strip typed parameter annotations inside parens: `(sample: DisplayRecoveryWatchdogSample)`
+    # Strip typed parameter annotations inside parens
     js = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:number|boolean|string|DisplayRecoveryWatchdogSample)\b",
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:number|boolean|string|DisplayRecoveryWatchdogSample|DisplayHealthyRenderSample)\b",
         r"\1",
         js,
     )
@@ -304,6 +304,10 @@ function makeSample(overrides) {
 // 1. Constants match contract
 check(DISPLAY_RENDER_DEAD_TIMEOUT_MS === 4000, "constants", "4s timeout");
 check(DISPLAY_LOCAL_RECOVERY_GRACE_MS === 2500, "constants", "2.5s single grace");
+check(DISPLAY_RECENT_ACTIVITY_WINDOW_MS === 1500, "constants", "1.5s recent activity window");
+check(DISPLAY_MAX_AUTO_RECONNECT_ATTEMPTS === 1, "constants", "max 1 auto reconnect attempt");
+check(DISPLAY_HEALTHY_RESET_MIN_FRAMES === 30, "constants", "min 30 rendered frames for healthy reset");
+check(DISPLAY_HEALTHY_RESET_MIN_DURATION_MS === 5000, "constants", "min 5000ms for healthy reset");
 
 // 2. Persistent LAN stall without local recovery -> reconnects at 4000ms
 {
@@ -354,17 +358,24 @@ check(DISPLAY_LOCAL_RECOVERY_GRACE_MS === 2500, "constants", "2.5s single grace"
   })), "lan_single_grace", "5100ms triggers reconnect (no second grace extension)");
 }
 
-// 4. USB transport: does NOT get LAN 2.5s grace extension and checks framesReceived only
+// 4. USB transport: gets SINGLE bounded 2.5s local recovery grace and checks framesReceived only
 {
   const wd = new DisplayRecoveryWatchdog();
   wd.reset(1000);
   wd.evaluateRenderDead(makeSample({ nowMs: 1000, isLanTransport: false, framesRendered: 100 }));
-  wd.evaluateRenderDead(makeSample({
+  check(!wd.evaluateRenderDead(makeSample({
     nowMs: 2600, isLanTransport: false, fps: 0, framesReceived: 200, decoderRecoveries: 1
-  }));
-  check(wd.evaluateRenderDead(makeSample({
+  })), "usb_single_grace", "USB local recovery noted at 2600ms");
+  check(!wd.evaluateRenderDead(makeSample({
     nowMs: 5000, isLanTransport: false, fps: 0, framesReceived: 300, decoderRecoveries: 1
-  })), "usb_4s", "USB triggers reconnect at 4s without LAN grace");
+  })), "usb_single_grace", "USB grace prevents premature 4s reconnect");
+  // 2nd decoder recovery MUST NOT extend grace again!
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 5050, isLanTransport: false, fps: 0, framesReceived: 310, decoderRecoveries: 2
+  })), "usb_single_grace", "USB 2nd recovery still inside original grace");
+  check(wd.evaluateRenderDead(makeSample({
+    nowMs: 5100, isLanTransport: false, fps: 0, framesReceived: 320, decoderRecoveries: 3
+  })), "usb_single_grace", "USB triggers reconnect at 5100ms (no infinite grace extension)");
 
   const wdUsbActivity = new DisplayRecoveryWatchdog();
   wdUsbActivity.reset(1000);
@@ -433,6 +444,123 @@ check(DISPLAY_LOCAL_RECOVERY_GRACE_MS === 2500, "constants", "2.5s single grace"
     nowMs: 5000, fps: 0, lanUnrecoverable: 10
   })), "activity_lan_unrecoverable", "lanUnrecoverable triggers 4s reconnect");
 }
+
+// 9. Stale cumulative receive (1 frame early, then static desktop) MUST NOT false-trigger
+{
+  const wd = new DisplayRecoveryWatchdog();
+  wd.reset(1000);
+  wd.evaluateRenderDead(makeSample({ nowMs: 1000, isLanTransport: false, framesRendered: 100, framesReceived: 100 }));
+  // 1 frame arrives at t=1200ms
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 1200, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 101
+  })), "stale_cumulative_rx", "1 early frame does not trigger at 200ms");
+  // Desktop completely static afterwards; no new frames arrive
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 5000, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 101
+  })), "stale_cumulative_rx", "stale framesReceived delta > 1500ms ago must NOT trigger renderDead");
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 9000, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 101
+  })), "stale_cumulative_rx", "still static at 9000ms must NOT trigger renderDead");
+}
+
+// 10. Counter regression / reset to zero and equality unchanged MUST NOT trigger renderDead
+{
+  const wd = new DisplayRecoveryWatchdog();
+  wd.reset(1000);
+  wd.evaluateRenderDead(makeSample({ nowMs: 1000, isLanTransport: false, framesRendered: 100, framesReceived: 100 }));
+  wd.evaluateRenderDead(makeSample({ nowMs: 4000, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 150 }));
+  // Counter resets to zero at t=5000ms (within 1500ms of t=4000 activity)
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 5000, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 0
+  })), "counter_regression", "counter reset to 0 must NOT trigger renderDead");
+  // Equality unchanged afterwards
+  check(!wd.evaluateRenderDead(makeSample({
+    nowMs: 6000, isLanTransport: false, fps: 0, framesRendered: 100, framesReceived: 0
+  })), "counter_regression", "equal counters after reset must NOT trigger renderDead");
+}
+
+// 11. DisplayAutoReconnectPolicy: single-frame recovery MUST NOT clear attempts
+{
+  const policy = new DisplayAutoReconnectPolicy();
+  check(policy.consumeAutoReconnectAttempt(true) === true, "auto_reconnect_single_frame", "1st auto reconnect allowed");
+  check(policy.getAttempts() === 1, "auto_reconnect_single_frame", "attempts=1 after consume");
+
+  // Single frame renders after soft reconnect -> MUST NOT reset attempts!
+  check(policy.observeRenderSample({
+    nowMs: 2000, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 1, decoderRecoveries: 1
+  }) === false, "auto_reconnect_single_frame", "1 frame does not reset attempts");
+  // Static after 1 frame (renderActive becomes false) -> MUST NOT reset attempts!
+  check(policy.observeRenderSample({
+    nowMs: 7500, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: false,
+    framesRendered: 1, decoderRecoveries: 1
+  }) === false, "auto_reconnect_single_frame", "static after 1 frame does not reset attempts");
+  // 2nd stall occurs -> MUST NOT auto reconnect again!
+  check(policy.consumeAutoReconnectAttempt(true) === false, "auto_reconnect_single_frame", "2nd auto reconnect blocked");
+  check(policy.getAttempts() === 1, "auto_reconnect_single_frame", "attempts remains 1");
+}
+
+// 12. DisplayAutoReconnectPolicy: sustained healthy rendering (>=30 frames AND >=5000ms) resets attempts
+{
+  const policy = new DisplayAutoReconnectPolicy();
+  check(policy.consumeAutoReconnectAttempt(true) === true, "auto_reconnect_healthy_reset", "consume 1");
+
+  // Start healthy window at t=1000, rendered=10, recoveries=1
+  check(policy.observeRenderSample({
+    nowMs: 1000, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 10, decoderRecoveries: 1
+  }) === false, "auto_reconnect_healthy_reset", "window start");
+
+  // 30 frames in 2000ms (duration too short) -> does NOT reset
+  check(policy.observeRenderSample({
+    nowMs: 3000, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 40, decoderRecoveries: 1
+  }) === false, "auto_reconnect_healthy_reset", "duration < 5000ms does not reset");
+
+  // 5000ms elapsed with only 29 frames -> does NOT reset
+  check(policy.observeRenderSample({
+    nowMs: 6000, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 39, decoderRecoveries: 1
+  }) === false, "auto_reconnect_healthy_reset", "frames < 30 does not reset");
+
+  // A decoder recovery interrupts the healthy window -> restarts window
+  check(policy.observeRenderSample({
+    nowMs: 6500, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 45, decoderRecoveries: 2
+  }) === false, "auto_reconnect_healthy_reset", "decoder recovery interrupts window");
+
+  // 4999ms after interruption with +30 frames -> still does NOT reset
+  check(policy.observeRenderSample({
+    nowMs: 11499, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 75, decoderRecoveries: 2
+  }) === false, "auto_reconnect_healthy_reset", "4999ms after recovery does not reset");
+
+  // 5000ms after interruption with +30 frames and no new recovery -> RESETS!
+  check(policy.observeRenderSample({
+    nowMs: 11500, isStreaming: true, inForegroundWithSurface: true,
+    reconnectPending: false, renderDead: false, renderActive: true,
+    framesRendered: 75, decoderRecoveries: 2
+  }) === true, "auto_reconnect_healthy_reset", "sustained healthy rendering resets budget");
+  check(policy.getAttempts() === 0, "auto_reconnect_healthy_reset", "attempts reset to 0");
+  check(policy.consumeAutoReconnectAttempt(true) === true, "auto_reconnect_healthy_reset", "can reconnect again after healthy reset");
+}
+
+// 13. DisplayAutoReconnectPolicy: manual reconnect / new physical link resets attempts
+{
+  const policy = new DisplayAutoReconnectPolicy();
+  check(policy.consumeAutoReconnectAttempt(true) === true, "auto_reconnect_manual_reset", "consume 1");
+  check(policy.consumeAutoReconnectAttempt(true) === false, "auto_reconnect_manual_reset", "blocked before reset");
+  policy.resetForNewLinkOrManualReconnect();
+  check(policy.getAttempts() === 0, "auto_reconnect_manual_reset", "attempts reset to 0");
+  check(policy.consumeAutoReconnectAttempt(true) === true, "auto_reconnect_manual_reset", "allowed after manual/new-link reset");
+}
 """
 
 JS_EPILOGUE = r"""
@@ -485,6 +613,25 @@ def main() -> int:
         f"PASS [snapshot_fields] Index.ets passes all {len(index_fields)} "
         f"DisplayRecoveryWatchdogSample fields verbatim"
     )
+    if "this.autoReconnectAttempts = 0;" in index_src:
+        print(
+            "FAIL [index_auto_reconnect_reset] Index.ets must not directly zero "
+            "this.autoReconnectAttempts = 0; route resets through DisplayAutoReconnectPolicy"
+        )
+        return 1
+    if "this.displayAutoReconnectPolicy.observeRenderSample(" not in index_src:
+        print(
+            "FAIL [index_auto_reconnect_wiring] Index.ets does not call "
+            "displayAutoReconnectPolicy.observeRenderSample"
+        )
+        return 1
+    if "this.displayAutoReconnectPolicy.consumeAutoReconnectAttempt(" not in index_src:
+        print(
+            "FAIL [index_auto_reconnect_wiring] Index.ets does not call "
+            "displayAutoReconnectPolicy.consumeAutoReconnectAttempt"
+        )
+        return 1
+    print("PASS [index_auto_reconnect_wiring] Index.ets delegates auto-reconnect budget to DisplayAutoReconnectPolicy")
 
     # Step 2: Extract real Index.ets mapping block and construct a mutated copy
     # with framesReceived <-> framesRendered swapped for the negative self-test.

@@ -6,7 +6,10 @@ import {
   lanTransportDisplayName,
   TrustedLanHost
 } from '../deskmate/LanConnectionManager';
-import { DisplayRecoveryWatchdog } from '../deskmate/DisplayRecoveryWatchdog';
+import {
+  DisplayAutoReconnectPolicy,
+  DisplayRecoveryWatchdog
+} from '../deskmate/DisplayRecoveryWatchdog';
 import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
 import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
@@ -486,6 +489,7 @@ struct Index {
         this.lastRenderProgressAt = 0;
         this.lastRenderedObserved = 0;
         this.displayRecoveryWatchdog.reset(0);
+        this.resetDisplayAutoReconnectBudget();
         this.reconnectBaselineRendered = 0;
         this.reconnectSawTransition = false;
         this.nonStreamingSince = 0;
@@ -557,6 +561,8 @@ struct Index {
           this.lanManager.stopLan();
         }
         this.lanSessionActive = false;
+        this.resetDisplayAutoReconnectBudget();
+        this.displayRecoveryWatchdog.reset(Date.now());
         this.activeTransport = 'usb';
         this.lanHostIp = '';
         this.lanHostName = '';
@@ -581,6 +587,7 @@ struct Index {
   private lastRenderProgressAt: number = 0;
   private lastRenderedObserved: number = 0;
   private readonly displayRecoveryWatchdog: DisplayRecoveryWatchdog = new DisplayRecoveryWatchdog();
+  private readonly displayAutoReconnectPolicy: DisplayAutoReconnectPolicy = new DisplayAutoReconnectPolicy();
   private reconnectBaselineRendered: number = 0;
   private reconnectSawTransition: boolean = false;
   private nonStreamingSince: number = 0;
@@ -1346,7 +1353,13 @@ struct Index {
     this.accessoryLink.reconnect();
   }
 
+  private resetDisplayAutoReconnectBudget(): void {
+    this.displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+    this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
+  }
+
   private handleReconnectUsbAction(): void {
+    this.resetDisplayAutoReconnectBudget();
     if (this.link.state === 'connected') {
       this.triggerReconnect(false);
     } else {
@@ -1485,6 +1498,8 @@ struct Index {
           parsed.session === 'error') {
         if (this.lanSessionActive) {
           this.lanSessionActive = false;
+          this.resetDisplayAutoReconnectBudget();
+          this.displayRecoveryWatchdog.reset(0);
           this.activeTransport = 'usb';
           this.lanHostIp = '';
           this.lanHostName = '';
@@ -1603,7 +1618,6 @@ struct Index {
         this.recordRecentUsbHost();
         if (!this.displayReconnectPending && renderActive) {
           this.nonStreamingSince = 0;
-          this.autoReconnectAttempts = 0;
         }
       } else if (!sessionReady) {
         this.frameReady = false;
@@ -1611,6 +1625,18 @@ struct Index {
           this.recordRecentUsbHost();
         }
       }
+      const renderActiveForBudget: boolean = (now - this.lastRenderProgressAt) < 2000;
+      this.displayAutoReconnectPolicy.observeRenderSample({
+        nowMs: now,
+        isStreaming: parsed.session === 'streaming',
+        inForegroundWithSurface: inForegroundWithSurface,
+        reconnectPending: this.displayReconnectPending,
+        renderDead: watchdogRenderDead,
+        renderActive: renderActiveForBudget,
+        framesRendered: renderedNow,
+        decoderRecoveries: parsed.decoderRecoveries || 0
+      });
+      this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
       if (this.maybeCompletePendingMirrorAutoEnter(parsed)) {
         return;
       }
@@ -1634,7 +1660,6 @@ struct Index {
             this.displayReconnectPending = false;
             this.displayReconnectDeadline = 0;
             this.reconnectSawTransition = false;
-            this.autoReconnectAttempts = 0;
           } else if (now >= this.displayReconnectDeadline) {
             this.displayReconnectPending = false;
             this.displayReconnectDeadline = 0;
@@ -1669,14 +1694,19 @@ struct Index {
             this.syncTouchCapture();
             this.navigate('home');
           } else if (renderDead) {
-            if (this.autoReconnectEnabled && this.autoReconnectAttempts < 1) {
-              this.autoReconnectAttempts += 1;
+            if (this.displayAutoReconnectPolicy.consumeAutoReconnectAttempt(this.autoReconnectEnabled)) {
+              this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
               this.displayReconnectPending = true;
               this.displayReconnectDeadline = now + 5000;
               this.reconnectBaselineRendered = renderedNow;
               this.reconnectSawTransition = false;
               this.triggerReconnect(false);
             } else {
+              this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
+              this.displayReconnectPending = false;
+              this.displayReconnectDeadline = 0;
+              this.reconnectSawTransition = false;
+              this.nonStreamingSince = 0;
               this.frameReady = false;
               this.enteredThisLink = false;
               this.syncTouchCapture();
@@ -2005,7 +2035,10 @@ struct Index {
       } else if ((parsed.workMode === 1 || parsed.workMode === 3) && this.page === 'drawing_tablet') {
         this.drawingTabletHideToken += 1;
         this.sendReleaseAllAndCancel();
-        this.lastRenderProgressAt = Date.now();
+        const resetNow: number = Date.now();
+        this.lastRenderProgressAt = resetNow;
+        this.displayRecoveryWatchdog.reset(resetNow);
+        this.displayAutoReconnectPolicy.clearHealthyWindow();
         this.nonStreamingSince = 0;
         this.displayReconnectPending = false;
         this.reconnectSawTransition = false;
@@ -2519,6 +2552,8 @@ struct Index {
     this.lanHostIp = trimmedIp;
     this.lanFingerprint = fpTrimmed;
     this.lastSyncedLanTrustFp = '';
+    this.resetDisplayAutoReconnectBudget();
+    this.displayRecoveryWatchdog.reset(Date.now());
     this.activeTransport = 'lan_connecting';
     this.frameReady = false;
     this.fps = 0;
@@ -2584,6 +2619,8 @@ struct Index {
       }
     }
     this.lanSessionActive = true;
+    this.resetDisplayAutoReconnectBudget();
+    this.displayRecoveryWatchdog.reset(Date.now());
     this.activeTransport = 'lan_connecting';
     this.frameReady = false;
     this.fps = 0;
@@ -2611,6 +2648,8 @@ struct Index {
     if (this.lanSessionActive) {
       this.lanManager.stopLan();
       this.lanSessionActive = false;
+      this.resetDisplayAutoReconnectBudget();
+      this.displayRecoveryWatchdog.reset(0);
       this.activeTransport = 'usb';
       this.lanHostIp = '';
       this.lanHostName = '';
@@ -2758,11 +2797,12 @@ struct Index {
     const now: number = Date.now();
     this.lastRenderProgressAt = now;
     this.displayRecoveryWatchdog.reset(now);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.displayReconnectDeadline = 0;
     this.reconnectSawTransition = false;
-    this.autoReconnectAttempts = 0;
+    this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
   }
 
   private beginMirrorDisplayEntry(parsed?: EngineSnapshot): boolean {
@@ -2873,7 +2913,10 @@ struct Index {
   private switchKeyboardToDisplayMode(): void {
     this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
-    this.lastRenderProgressAt = Date.now();
+    const resetNow: number = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.reconnectSawTransition = false;
@@ -2909,7 +2952,10 @@ struct Index {
 
   private switchDrawingTabletToDisplayMode(): void {
     this.sendReleaseAllAndCancel();
-    this.lastRenderProgressAt = Date.now();
+    const resetNow: number = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.reconnectSawTransition = false;
@@ -3920,7 +3966,10 @@ struct Index {
           },
           onApplyCustomResolution: () => this.applyCustomResolution(),
           onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
-          onReconnect: () => this.triggerReconnect(false),
+          onReconnect: () => {
+            this.resetDisplayAutoReconnectBudget();
+            this.triggerReconnect(false);
+          },
           onOpenDiagnostics: () => {
             this.inspectedCard = undefined;
             this.diagnosticsReturnPage = 'settings';
