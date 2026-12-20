@@ -166,6 +166,7 @@ extension AppController {
                 channel.lastColorProfileRevision = colorRev
                 channel.runtimeMain10FallbackLatched = false
                 channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                channel.requestedDynamicRangeRaw = dynamicRangeRaw
                 applyPendingOrIncomingColorProfile(
                     for: channel,
                     bridge: bridge,
@@ -290,6 +291,7 @@ extension AppController {
                 dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
             }
         )
+        channel.requestedDynamicRangeRaw = dynamicRangeRaw
         channel.requestedDynamicRangeMode = plan.requestedRange
         channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
 
@@ -429,6 +431,24 @@ extension AppController {
             let lanActiveFallbackReason = linkSnap?.lanActiveFallbackReason ?? "none"
             let lanTargetBitrateKbps = linkSnap?.lanTargetBitrateKbps ?? 0
             let lanDiagVideoStreamId = linkSnap?.lanDiagVideoStreamId ?? 0
+            let lanDiagKeyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
+            let capStats = channel.capture?.statsSnapshot()
+            let idlePacingEnabled = (idleFrameRatePolicy != .off)
+            let hasRecentIdleFrame = channel.lastIdleAdvanceUptime > 0 &&
+                (ProcessInfo.processInfo.systemUptime - channel.lastIdleAdvanceUptime) <= 2.5
+            let hasActiveAnomaly =
+                ((linkSnap?.idrRejectWindow ?? 0) > 0) ||
+                ((linkSnap?.lanUnrecoverableWindow ?? 0) > 0) ||
+                ((linkSnap?.pendingVideoBytes ?? 0) > 0) ||
+                (lanLossPercent > 2.5) ||
+                (lanRttMs > 30.0)
+            let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: summary.streaming,
+                hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
+                idlePacingEnabled: idlePacingEnabled,
+                hasRecentIdleFrame: hasRecentIdleFrame,
+                hasActiveAnomaly: hasActiveAnomaly
+            )
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
@@ -463,6 +483,9 @@ extension AppController {
                 lanActiveFallbackReason: lanActiveFallbackReason,
                 lanTargetBitrateKbps: lanTargetBitrateKbps,
                 lanDiagVideoStreamId: lanDiagVideoStreamId,
+                lanDiagKeyEpoch: lanDiagKeyEpoch,
+                isIdleStatic: isIdleStatic,
+                hasActiveAnomaly: hasActiveAnomaly,
                 error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
             )
         }
@@ -949,15 +972,24 @@ extension AppController {
                 self.syncWindow()
                 return
             }
-            if input >= 0 {
-                channel.inputWanted = input != 0
+            if let gen = linkSnap?.arbiterGeneration {
+                if gen < channel.lastArbiterGeneration {
+                    return
+                }
+                channel.lastArbiterGeneration = gen
+            }
+            let isLanSilenced = (linkSnap?.lanSilenced ?? false)
+            let effectiveInput: Int32 = isLanSilenced ? 0 : input
+            let effectiveCapture: Int32 = isLanSilenced ? 0 : capture
+            if effectiveInput >= 0 {
+                channel.inputWanted = effectiveInput != 0
                 if !channel.inputWanted {
                     channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
                     self.syncMomentumTimer()
                 }
             }
-            if capture >= 0 {
-                channel.captureWanted = capture != 0
+            if effectiveCapture >= 0 {
+                channel.captureWanted = effectiveCapture != 0
                 if channel.captureWanted {
                     channel.destroyDisplayTask?.cancel()
                     channel.destroyDisplayTask = nil
@@ -1154,7 +1186,7 @@ extension AppController {
     func updateLiveMetrics(for channel: DeviceChannel) {
         let now = ProcessInfo.processInfo.systemUptime
         let snap = channel.lastBridgeLinkSnapshot
-        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\((snap?.isLan ?? false) ? "lan" : "usb")"
+        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\((snap?.isLan ?? false) ? "lan" : "usb")"
         let encoded = channel.capture?.encodedFrameCount ?? 0
         if !channel.lastMetricStreamKey.isEmpty && channel.lastMetricStreamKey != streamKey {
             channel.liveFps = 0
@@ -1256,7 +1288,12 @@ extension AppController {
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
-        let canInject = channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
+        let isLanSilenced = channel.lastBridgeLinkSnapshot?.lanSilenced ?? false
+        if isLanSilenced {
+            channel.inputWanted = false
+            channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+        }
+        let canInject = !isLanSilenced && channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
         let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
             powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
         var wokeDisplay = false

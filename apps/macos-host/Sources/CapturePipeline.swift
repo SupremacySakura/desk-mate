@@ -42,14 +42,61 @@ struct CaptureStatsSnapshot {
     let effectiveColorSpaceLabel: String
 }
 
+struct StartupConfigSyncPlan: Equatable {
+    let qualityChanged: Bool
+    let colorChanged: Bool
+    let dynamicRangeRawToReplay: Int32
+    let shouldSendInitialAck: Bool
+
+    static func evaluate(
+        startQualityRevision: UInt64,
+        currentQualityRevision: UInt64,
+        startQualityPreset: StreamQualityPreset,
+        currentQualityPreset: StreamQualityPreset,
+        startMaxBitrateMbps: Int,
+        currentMaxBitrateMbps: Int,
+        startColorProfileRevision: UInt64,
+        currentColorProfileRevision: UInt64,
+        startColorProfileMode: ColorProfileMode,
+        currentColorProfileMode: ColorProfileMode,
+        startDynamicRangeRaw: Int32,
+        currentDynamicRangeRaw: Int32,
+        startDynamicRangeMode: DynamicRangeMode,
+        currentDynamicRangeMode: DynamicRangeMode,
+        startForceFallback8Bit: Bool,
+        currentForceFallback8Bit: Bool
+    ) -> StartupConfigSyncPlan {
+        let qualityChanged =
+            currentQualityRevision != startQualityRevision ||
+            currentQualityPreset != startQualityPreset ||
+            currentMaxBitrateMbps != startMaxBitrateMbps
+        let colorChanged =
+            currentColorProfileRevision != startColorProfileRevision ||
+            currentColorProfileMode != startColorProfileMode ||
+            currentDynamicRangeRaw != startDynamicRangeRaw ||
+            currentDynamicRangeMode != startDynamicRangeMode ||
+            currentForceFallback8Bit != startForceFallback8Bit
+        return StartupConfigSyncPlan(
+            qualityChanged: qualityChanged,
+            colorChanged: colorChanged,
+            dynamicRangeRawToReplay: currentDynamicRangeRaw,
+            shouldSendInitialAck: !colorChanged
+        )
+    }
+}
+
 final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: UInt32
     let width: Int
     let height: Int
     let frameRate: Double
     private let codec: String
+    /// Applied (confirmed on active encoder) quality preset and max bitrate.
     private var qualityPreset: StreamQualityPreset
     private var maxBitrateMbps: Int
+    /// Latest desired quality preset and max bitrate requested by host/client.
+    private var desiredQualityPreset: StreamQualityPreset
+    private var desiredMaxBitrateMbps: Int
     private var negotiatedPixelFormat: StreamPixelFormat
     private var colorProfileMode: ColorProfileMode
     private var requestedDynamicRangeMode: DynamicRangeMode
@@ -161,6 +208,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         self.codec = codec
         self.qualityPreset = qualityPreset
         self.maxBitrateMbps = maxBitrateMbps
+        self.desiredQualityPreset = qualityPreset
+        self.desiredMaxBitrateMbps = maxBitrateMbps
         self.negotiatedPixelFormat = negotiatedPixelFormat
         let wideGamut = Self.displayIsWideGamut(displayID)
         let supportsEDR = Self.displaySupportsEDR(displayID)
@@ -264,21 +313,20 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func requestKeyframe() {
-        encoder?.requestKeyframe()
+        let active = locked { stopping ? nil : encoder }
+        active?.requestKeyframe()
     }
 
     func requestKeyframeForBacklog(minIntervalSeconds: Double = 0.1) {
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldRequest = locked { () -> Bool in
-            guard now - lastBacklogKeyframeUptime >= minIntervalSeconds else {
-                return false
+        let active = locked { () -> VideoEncoderCore? in
+            guard !stopping, now - lastBacklogKeyframeUptime >= minIntervalSeconds else {
+                return nil
             }
             lastBacklogKeyframeUptime = now
-            return true
+            return encoder
         }
-        if shouldRequest {
-            encoder?.requestKeyframe()
-        }
+        active?.requestKeyframe()
     }
 
     func updateDynamicBitrate(kbps: Int) {
@@ -429,21 +477,42 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func updateStreamQuality(preset: StreamQualityPreset, maxBitrateMbps: Int) {
+    /// Synchronizes a newly built color candidate encoder with the latest desired
+    /// quality/bitrate before it becomes the active encoder (preventing an in-flight
+    /// color rebuild from clobbering a concurrent bitrate reduction).
+    @discardableResult
+    static func reconcileCandidateBitrate(
+        candidate: VideoEncoderCore,
+        builtPreset: StreamQualityPreset,
+        builtMaxBitrateMbps: Int,
+        desiredPreset: StreamQualityPreset,
+        desiredMaxBitrateMbps: Int
+    ) -> (appliedPreset: StreamQualityPreset, appliedMaxBitrateMbps: Int) {
+        if builtPreset == desiredPreset && builtMaxBitrateMbps == desiredMaxBitrateMbps {
+            return (builtPreset, builtMaxBitrateMbps)
+        }
+        if candidate.updateStreamBitrateConfig(preset: desiredPreset, maxBitrateMbps: desiredMaxBitrateMbps) {
+            return (desiredPreset, desiredMaxBitrateMbps)
+        }
+        return (builtPreset, builtMaxBitrateMbps)
+    }
+
+    func updateStreamQuality(preset: StreamQualityPreset, maxBitrateMbps nextMaxMbps: Int) {
         captureQueue.async { [weak self] in
             guard let self else { return }
+            let clampedMax = max(0, nextMaxMbps)
             let (action, activeEncoder, colorConfig) = self.locked { () -> (String, VideoEncoderCore?, ResolvedStreamColorConfig) in
+                self.desiredQualityPreset = preset
+                self.desiredMaxBitrateMbps = clampedMax
                 guard !self.stopping, self.started else {
                     self.qualityPreset = preset
-                    self.maxBitrateMbps = maxBitrateMbps
+                    self.maxBitrateMbps = clampedMax
                     return ("none", nil, self.resolvedColorConfig)
                 }
-                if self.qualityPreset == preset && self.maxBitrateMbps == maxBitrateMbps {
+                if !self.colorUpdateInFlight && self.qualityPreset == preset && self.maxBitrateMbps == clampedMax {
                     return ("none", nil, self.resolvedColorConfig)
                 }
                 let prevPreset = self.qualityPreset
-                self.qualityPreset = preset
-                self.maxBitrateMbps = maxBitrateMbps
                 if self.encoder != nil {
                     return (prevPreset == preset ? "hot" : "try_hot", self.encoder, self.resolvedColorConfig)
                 }
@@ -452,19 +521,35 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             guard action != "none" else { return }
             if (action == "hot" || action == "try_hot"),
                let activeEncoder,
-               activeEncoder.updateStreamBitrateConfig(preset: preset, maxBitrateMbps: maxBitrateMbps) {
+               activeEncoder.updateStreamBitrateConfig(preset: preset, maxBitrateMbps: clampedMax) {
+                self.locked {
+                    if self.encoder === activeEncoder {
+                        self.qualityPreset = preset
+                        self.maxBitrateMbps = clampedMax
+                    }
+                }
                 return
             }
             do {
                 let (nextEncoder, appliedConfig, runtimeMain10Fallback) = try self.buildEncoderWithFallback(
                     preset: preset,
-                    maxMbps: maxBitrateMbps,
+                    maxMbps: clampedMax,
                     desiredConfig: colorConfig
+                )
+                let (latestPreset, latestMax) = self.locked { (self.desiredQualityPreset, self.desiredMaxBitrateMbps) }
+                let (effectivePreset, effectiveMax) = Self.reconcileCandidateBitrate(
+                    candidate: nextEncoder,
+                    builtPreset: preset,
+                    builtMaxBitrateMbps: clampedMax,
+                    desiredPreset: latestPreset,
+                    desiredMaxBitrateMbps: latestMax
                 )
                 nextEncoder.requestKeyframe()
                 let (oldEncoder, configChanged, activeStream) = self.locked { () -> (VideoEncoderCore?, Bool, SCStream?) in
                     let prev = self.encoder
                     self.encoder = nextEncoder
+                    self.qualityPreset = effectivePreset
+                    self.maxBitrateMbps = effectiveMax
                     let changed = self.resolvedColorConfig != appliedConfig
                     self.resolvedColorConfig = appliedConfig
                     if runtimeMain10Fallback {
@@ -486,6 +571,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.onColorConfigChanged?(appliedConfig, runtimeMain10Fallback)
                 }
             } catch {
+                // Keep applied qualityPreset/maxBitrateMbps untouched on double failure
+                // so a subsequent retry with the same desired values will not be swallowed.
                 NSLog("DeskMate: hot encoder quality rebuild failed: %@", "\(error)")
             }
         }
@@ -534,7 +621,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 self.colorUpdateToken &+= 1
                 self.colorUpdateInFlight = true
-                return (true, self.qualityPreset, self.maxBitrateMbps, self.stream, self.colorUpdateToken)
+                return (true, self.desiredQualityPreset, self.desiredMaxBitrateMbps, self.stream, self.colorUpdateToken)
             }
             guard shouldRebuild else {
                 self.requestKeyframe()
@@ -547,7 +634,15 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     desiredConfig: desiredConfig
                 )
                 nextEncoder.requestKeyframe()
-                let commitEncoder = { (enc: VideoEncoderCore, cfg: ResolvedStreamColorConfig, runtimeFallback: Bool) in
+                let commitEncoder = { (enc: VideoEncoderCore, encPreset: StreamQualityPreset, encMaxMbps: Int, cfg: ResolvedStreamColorConfig, runtimeFallback: Bool) in
+                    let (latestPreset, latestMax) = self.locked { (self.desiredQualityPreset, self.desiredMaxBitrateMbps) }
+                    let (effectivePreset, effectiveMax) = Self.reconcileCandidateBitrate(
+                        candidate: enc,
+                        builtPreset: encPreset,
+                        builtMaxBitrateMbps: encMaxMbps,
+                        desiredPreset: latestPreset,
+                        desiredMaxBitrateMbps: latestMax
+                    )
                     let (committed, oldEncoder) = self.locked { () -> (Bool, VideoEncoderCore?) in
                         guard !self.stopping, self.started, self.colorUpdateToken == updateToken else {
                             return (false, nil)
@@ -555,6 +650,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                         self.colorUpdateInFlight = false
                         let prev = self.encoder
                         self.encoder = enc
+                        self.qualityPreset = effectivePreset
+                        self.maxBitrateMbps = effectiveMax
                         self.resolvedColorConfig = cfg
                         self.runtimeMain10FallbackOccurred = runtimeFallback
                         return (true, prev)
@@ -568,7 +665,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
                 guard let activeStream else {
-                    commitEncoder(nextEncoder, appliedConfig, encoderFallback)
+                    commitEncoder(nextEncoder, preset, maxMbps, appliedConfig, encoderFallback)
                     return
                 }
                 let updatedConfig = self.makeStreamConfiguration(colorConfig: appliedConfig)
@@ -590,7 +687,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                             return
                         }
                         if error == nil {
-                            commitEncoder(nextEncoder, appliedConfig, encoderFallback)
+                            commitEncoder(nextEncoder, preset, maxMbps, appliedConfig, encoderFallback)
                             return
                         }
                         NSLog(
@@ -649,7 +746,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                                         fallbackEncoder.stop()
                                         return
                                     }
-                                    commitEncoder(fallbackEncoder, fallbackConfig, true)
+                                    commitEncoder(fallbackEncoder, preset, maxMbps, fallbackConfig, true)
                                 }
                             }
                         } catch {
@@ -841,8 +938,12 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             self.stopIdleTimerOnCaptureQueue()
             self.idlePacer.reset()
         }
-        encoder?.stop()
-        encoder = nil
+        let oldEncoder = locked { () -> VideoEncoderCore? in
+            let prev = encoder
+            encoder = nil
+            return prev
+        }
+        oldEncoder?.stop()
     }
 
     func currentFailure() -> String? {

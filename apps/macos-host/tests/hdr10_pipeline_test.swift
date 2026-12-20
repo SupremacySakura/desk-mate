@@ -635,7 +635,9 @@ private func testAbrAndBitrateHotUpdate() {
     expect(sharpAbrAuto == sharpAutoTarget && sharpAbrAuto > stdAbrAuto,
            "textSharp auto ABR ceiling should exceed standard ceiling")
 
-    // 3. Live VideoEncoderCore hot bitrate update, ABR cap enforcement, and stopped failure reporting.
+    // 3. Live VideoEncoderCore hot bitrate update, ABR cap enforcement,
+    //    20.1 -> 20.0 Mbps exact write (no coarse skip), partial VT failure
+    //    cache invalidation, and stopped failure reporting.
     do {
         let encoder = try VideoEncoderCore(
             codec: "hevc",
@@ -663,10 +665,115 @@ private func testAbrAndBitrateHotUpdate() {
         expect(encoder.targetBitRateBps == 12_000_000,
                "ABR decrease must update targetBitRateBps to 12 Mbps")
 
+        // Verify 20.1 Mbps -> 20.0 Mbps is NOT skipped by coarse delta dedup.
+        var avgWrites: [Int] = []
+        var limitWriteCount = 0
+        var failNextDataRateLimit = false
+        encoder.propertySetterForTesting = { _, key, value in
+            if key == kVTCompressionPropertyKey_AverageBitRate,
+               let num = value as? NSNumber {
+                avgWrites.append(num.intValue)
+                return noErr
+            }
+            if key == kVTCompressionPropertyKey_DataRateLimits {
+                limitWriteCount += 1
+                return failNextDataRateLimit ? kVTParameterErr : noErr
+            }
+            return noErr
+        }
+        expect(encoder.updateDynamicBitrate(kbps: 20_100),
+               "setting 20.1 Mbps must succeed")
+        expect(avgWrites.last == 20_100_000,
+               "expected exact 20.1 Mbps AverageBitRate write")
+        expect(encoder.updateDynamicBitrate(kbps: 20_000),
+               "lowering 20.1 -> 20.0 Mbps must succeed")
+        expect(avgWrites.last == 20_000_000,
+               "20.1 -> 20.0 Mbps must NOT be skipped by coarse dedup")
+
+        // Partial VT failure: AverageBitRate succeeds, DataRateLimits fails.
+        // Cache MUST be invalidated so retrying the exact same target writes again.
+        failNextDataRateLimit = true
+        let writesBeforePartialFail = avgWrites.count
+        expect(!encoder.updateDynamicBitrate(kbps: 19_000),
+               "partial VT failure must return false")
+        expect(avgWrites.count == writesBeforePartialFail + 1,
+               "partial failure should have attempted AverageBitRate write")
+        expect(!encoder.hasSyncedBitRateCache,
+               "partial VT failure must invalidate appliedBitRateBps cache")
+        failNextDataRateLimit = false
+        expect(encoder.updateDynamicBitrate(kbps: 19_000),
+               "retry after partial failure must succeed")
+        expect(avgWrites.count == writesBeforePartialFail + 2 && avgWrites.last == 19_000_000,
+               "retry after partial failure must re-write 19 Mbps (no stale dedup)")
+        expect(encoder.hasSyncedBitRateCache,
+               "successful retry restores synced cache")
+        expect(limitWriteCount >= 4, "expected real DataRateLimits writes")
+        encoder.propertySetterForTesting = nil
+
+        // Color candidate rebuild concurrent bitrate reduction (40 -> 18 Mbps).
+        let candidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        let reconciled = CapturePipeline.reconcileCandidateBitrate(
+            candidate: candidate,
+            builtPreset: .standard,
+            builtMaxBitrateMbps: 40,
+            desiredPreset: .standard,
+            desiredMaxBitrateMbps: 18
+        )
+        expect(reconciled.appliedMaxBitrateMbps == 18 && candidate.targetBitRateBps == 18_000_000,
+               "in-flight color candidate must reconcile to concurrent bitrate drop 18 Mbps")
+        candidate.stop()
+
+        // Startup await window receiving unknown dynamic range raw 255 must replay
+        // raw 255 and suppress the stale initial Ack.
+        let startupPlan = StartupConfigSyncPlan.evaluate(
+            startQualityRevision: 0,
+            currentQualityRevision: 1,
+            startQualityPreset: .standard,
+            currentQualityPreset: .standard,
+            startMaxBitrateMbps: 0,
+            currentMaxBitrateMbps: 22,
+            startColorProfileRevision: 0,
+            currentColorProfileRevision: 1,
+            startColorProfileMode: .auto,
+            currentColorProfileMode: .auto,
+            startDynamicRangeRaw: DynamicRangeMode.sdr8Bit.rawValue,
+            currentDynamicRangeRaw: 255,
+            startDynamicRangeMode: .sdr8Bit,
+            currentDynamicRangeMode: .sdr8Bit,
+            startForceFallback8Bit: false,
+            currentForceFallback8Bit: true
+        )
+        expect(startupPlan.qualityChanged, "startup quality revision bump must replay")
+        expect(startupPlan.colorChanged, "startup raw 255 change must replay")
+        expect(startupPlan.dynamicRangeRawToReplay == 255,
+               "startup replay must preserve unknown dynamic range raw 255")
+        expect(!startupPlan.shouldSendInitialAck,
+               "stale initial color_profile_ack must be suppressed when color changed during startup")
+        let replayColorPlan = PixelFormatTransitionPlanner.planColorProfileUpdate(
+            requestedDynamicRangeRaw: startupPlan.dynamicRangeRawToReplay,
+            currentPixelFormat: .nv12,
+            isReconfiguring: false,
+            requestPixelFormatReconfigure: { _ in false }
+        )
+        expect(replayColorPlan.unknownFallback8Bit,
+               "replaying raw 255 must keep unknownFallback8Bit == true")
+
         encoder.stop()
         expect(!encoder.updateDynamicBitrate(kbps: 18_000),
                "ABR update on stopped encoder must return false")
-        expect(encoder.targetBitRateBps == 12_000_000,
+        expect(encoder.targetBitRateBps == 19_000_000,
                "failed ABR update must not mutate configuredBitRate")
         print("PASS ABR validation, cap coordination, and bitrate hot-update tests")
     } catch {

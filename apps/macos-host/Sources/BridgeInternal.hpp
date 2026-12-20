@@ -287,6 +287,7 @@ void handle_mic_control_message_locked(
 bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
                              std::uint64_t now_ns,
                              std::uint64_t min_interval_ns = 0);
+void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link);
 bool should_backoff_lan_tcp_write(bool has_pending_output,
                                   std::uint64_t before_tx_bytes,
                                   std::uint64_t after_tx_bytes,
@@ -305,6 +306,9 @@ void register_and_attach_lan_link(DMBridge *bridge,
                                   bool *start_silenced_out = nullptr);
 void register_and_attach_usb_link(DMBridge *bridge,
                                   const std::shared_ptr<DeviceLink> &usb_link);
+void bind_arbiter_device_identity(DMBridge *bridge,
+                                  const std::string &usb_stable_key,
+                                  const std::string &lan_fingerprint);
 void update_arbiter_usb_link_id(DMBridge *bridge,
                                 const std::shared_ptr<DeviceLink> &usb_link,
                                 std::uint64_t old_link_id,
@@ -351,6 +355,12 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string arbiter_stable_key;
   std::string arbiter_device_key;
   std::atomic<bool> lan_silenced{false};
+  std::atomic<std::uint64_t> arbiter_generation{0};
+  std::atomic<bool> lan_udp_needs_first_idr{false};
+  std::atomic<bool> lan_tcp_needs_first_idr{false};
+  std::atomic<bool> lan_last_udp_bound{false};
+  std::atomic<std::uint64_t> lan_udp_bytes_prev_streams{0};
+  std::atomic<std::uint64_t> lan_udp_bytes_last_raw{0};
   std::atomic<bool> lan_udp_bound{false};
   std::atomic<bool> lan_fallback_tcp{false};
   std::atomic<std::uint32_t> lan_rtt_us{0};
@@ -647,7 +657,7 @@ struct DMBridge {
   std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing;
   std::unique_ptr<deskmate::platform::LanHostServer> lan_server;
   deskmate::platform::LanDiscoveryResponder lan_discovery;
-  // Lock order invariant: lan_mutex -> links_mutex (never acquire lan_mutex while holding links_mutex).
+  // Lock order invariant: lan_mutex -> links_mutex -> input_mutex (never reverse).
   struct ArbiterLinkRecord {
     std::uint64_t link_id{0};
     bool is_lan{false};
@@ -657,6 +667,8 @@ struct DMBridge {
     std::string raw_id_token;
   };
   deskmate::lan::DeviceTransportArbiter transport_arbiter;
+  std::unordered_map<std::string, std::string> arbiter_usb_to_lan_bindings;
+  std::unordered_map<std::string, std::string> arbiter_lan_to_usb_bindings;
   std::unordered_map<std::uint64_t, ArbiterLinkRecord>
       arbiter_records_by_link_id;
   std::unordered_map<std::string, std::unordered_set<std::uint64_t>>

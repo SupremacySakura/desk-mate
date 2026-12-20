@@ -351,6 +351,14 @@ final class VideoEncoderCore {
     let frameRate: Double
     private(set) var qualityPreset: StreamQualityPreset
     private(set) var maxBitrateMbps: Int
+    private var appliedBitRateBps: Int?
+    /// Optional internal test hook to intercept VTSessionSetProperty calls.
+    internal var propertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
+    internal var hasSyncedBitRateCache: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return appliedBitRateBps != nil
+    }
     let effectiveColorSpace: EffectiveColorSpace
     let pixelFormat: StreamPixelFormat
     let dynamicRangeMode: DynamicRangeMode
@@ -542,13 +550,24 @@ final class VideoEncoderCore {
         return min(max(minBps, ceilingBps), requestedBps)
     }
 
+    private func setSessionProperty(
+        _ activeSession: VTCompressionSession,
+        key: CFString,
+        value: CFTypeRef
+    ) -> OSStatus {
+        if let setter = propertySetterForTesting {
+            return setter(activeSession, key, value)
+        }
+        return VTSessionSetProperty(activeSession, key: key, value: value)
+    }
+
     private func applyBitrateProperties(
         session activeSession: VTCompressionSession,
         targetBps: Int,
         preset: StreamQualityPreset,
         qualityHintChanged: Bool = false
     ) -> Bool {
-        let avgStatus = VTSessionSetProperty(
+        let avgStatus = setSessionProperty(
             activeSession,
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: NSNumber(value: targetBps)
@@ -562,23 +581,31 @@ final class VideoEncoderCore {
         let rawBurstBytes = Int(Double(targetBps) / 8.0 * burstMultiplier * burstWindowSec)
         let safeFrameCeilingBytes = max(400_000, Int(600_000.0 * max(1.0, frameRate * burstWindowSec * 0.45)))
         let burstBytes = min(safeFrameCeilingBytes, max(200_000, rawBurstBytes))
-        let limitStatus = VTSessionSetProperty(
+        let limitStatus = setSessionProperty(
             activeSession,
             key: kVTCompressionPropertyKey_DataRateLimits,
             value: [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray
         )
         guard limitStatus == noErr else {
+            // AverageBitRate already succeeded while DataRateLimits failed:
+            // invalidate cache so the next call cannot deduplicate stale state.
+            lock.lock()
+            appliedBitRateBps = nil
+            lock.unlock()
             NSLog("DeskMate: VTSessionSetProperty(DataRateLimits=%d) failed: %d", burstBytes, Int(limitStatus))
             return false
         }
         if qualityHintChanged {
             let qualityValue: NSNumber = (preset == .textSharp) ? NSNumber(value: 0.85) : NSNumber(value: 0.65)
-            let qStatus = VTSessionSetProperty(
+            let qStatus = setSessionProperty(
                 activeSession,
                 key: kVTCompressionPropertyKey_Quality,
                 value: qualityValue
             )
             guard qStatus == noErr else {
+                lock.lock()
+                appliedBitRateBps = nil
+                lock.unlock()
                 NSLog("DeskMate: VTSessionSetProperty(Quality) failed: %d", Int(qStatus))
                 return false
             }
@@ -592,16 +619,13 @@ final class VideoEncoderCore {
         let activeSession = session
         let prevPreset = qualityPreset
         let prevMax = maxBitrateMbps
-        let prevBitRate = configuredBitRate
+        let prevApplied = appliedBitRateBps
         lock.unlock()
 
         guard let activeSession else {
             return false
         }
         let clampedMax = max(0, nextMaxMbps)
-        if prevPreset == preset && prevMax == clampedMax {
-            return true
-        }
         let targetBps = Self.computeTargetBitRate(
             width: width,
             height: height,
@@ -612,11 +636,9 @@ final class VideoEncoderCore {
             pixelFormat: pixelFormat
         )
         let qualityHintChanged = (prevPreset != preset)
-        if !qualityHintChanged && abs(prevBitRate - targetBps) < 250_000 {
-            lock.lock()
-            maxBitrateMbps = clampedMax
-            configuredBitRate = targetBps
-            lock.unlock()
+        // Exact match only: never skip a necessary adjustment (e.g. 20.1 -> 20.0 Mbps)
+        // or skip when cache was invalidated after a partial VT failure.
+        if !qualityHintChanged && prevMax == clampedMax && prevApplied == targetBps {
             return true
         }
         let ok = applyBitrateProperties(
@@ -630,6 +652,7 @@ final class VideoEncoderCore {
             qualityPreset = preset
             maxBitrateMbps = clampedMax
             configuredBitRate = targetBps
+            appliedBitRateBps = targetBps
             lock.unlock()
         }
         return ok
@@ -639,7 +662,7 @@ final class VideoEncoderCore {
     func updateDynamicBitrate(kbps: Int) -> Bool {
         lock.lock()
         let activeSession = session
-        let currentBps = configuredBitRate
+        let prevApplied = appliedBitRateBps
         let preset = qualityPreset
         let capMbps = maxBitrateMbps
         lock.unlock()
@@ -657,7 +680,9 @@ final class VideoEncoderCore {
             maxBitrateMbps: capMbps,
             pixelFormat: pixelFormat
         )
-        if abs(currentBps - targetBps) < 250_000 {
+        // Exact match only: never skip a cap-clamping step like 20.1 -> 20.0 Mbps,
+        // and never skip when cache was invalidated after partial VT failure.
+        if prevApplied == targetBps {
             return true
         }
         let ok = applyBitrateProperties(
@@ -668,6 +693,7 @@ final class VideoEncoderCore {
         if ok {
             lock.lock()
             configuredBitRate = targetBps
+            appliedBitRateBps = targetBps
             lock.unlock()
         }
         return ok
@@ -860,6 +886,7 @@ final class VideoEncoderCore {
         )
         lock.lock()
         configuredBitRate = bitRate
+        appliedBitRateBps = bitRate
         lock.unlock()
         let isHdr10Pq = isP010Main10 && dynamicRangeMode == .hdr10Pq
         let colorPrimaries: CFString

@@ -227,6 +227,107 @@ struct OinkUITestRunner {
         expect(isolatedBuf.latest?.fallbackReason == "none", "new stream sample must not retain old fallback reason")
         expect(isolatedBuf.latest?.targetBitrateKbps == 25000, "new stream sample must preserve ABR target bitrate")
         expect(isolatedBuf.stabilityLevel == .excellent, "new healthy stream should evaluate excellent after switch")
+
+        // R2: Stream A -> offline (empty streamKey) -> Stream B MUST NOT leak Stream A samples
+        var offlineGapBuf = PerformanceSampleRingBuffer(capacity: 60)
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 100,
+            fps: 58,
+            rttMs: 6.0,
+            bitrateMbps: 20.0,
+            lossPercent: 4.0,
+            fecRecovered: 7,
+            transportLabel: "LAN TCP (Fallback)",
+            connected: true,
+            streamKey: "1:1:1:0:lan",
+            fallbackReason: "client_fallback_tcp_flag"
+        ))
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 101,
+            fps: 0,
+            rttMs: 0,
+            bitrateMbps: 0,
+            lossPercent: 0,
+            fecRecovered: 0,
+            transportLabel: "离线",
+            connected: false,
+            streamKey: ""
+        ))
+        offlineGapBuf.append(PerformanceSample(
+            timestamp: 102,
+            fps: 60,
+            rttMs: 2.0,
+            bitrateMbps: 24.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:2:1:lan",
+            targetBitrateKbps: 24000,
+            fallbackReason: "none"
+        ))
+        expect(offlineGapBuf.samples.count == 1, "stream A -> offline -> stream B must drop all stream A & offline samples")
+        expect(offlineGapBuf.latest?.streamKey == "1:1:2:1:lan", "latest sample must belong to stream B")
+        expect(offlineGapBuf.stabilityLevel == .excellent, "stream B must evaluate cleanly without stream A loss")
+
+        // R2: Historical idle frame must NOT exempt a real stall; disabled idle pacing
+        // on a healthy static desktop MUST stay good (unless an anomaly signal is active).
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: false
+            ),
+            "stale historical idle frame must NOT exempt a stalled stream"
+        )
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: true,
+                hasActiveAnomaly: false
+            ),
+            "actively advancing idle pacer with no anomaly is healthy static"
+        )
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: false,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: false
+            ),
+            "idle-pacing-off static desktop with no anomaly must be healthy"
+        )
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: false,
+                hasRecentIdleFrame: false,
+                hasActiveAnomaly: true
+            ),
+            "idle-pacing-off zero FPS with active anomaly must be fluctuating"
+        )
+        var anomalyStaticBuf = PerformanceSampleRingBuffer(capacity: 60)
+        anomalyStaticBuf.append(PerformanceSample(
+            timestamp: 200,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:3:0:lan",
+            isIdleStatic: false,
+            streaming: true,
+            hasActiveAnomaly: true
+        ))
+        expect(anomalyStaticBuf.stabilityLevel == .fluctuating, "active anomaly at 0 FPS must evaluate fluctuating")
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

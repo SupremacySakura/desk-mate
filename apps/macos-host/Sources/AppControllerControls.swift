@@ -398,6 +398,7 @@ extension AppController {
                 "未连接设备"
             )
         }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let snap = target.lastBridgeLinkSnapshot
         let isLan = snap?.isLan ?? false
         let transport = isLan ? (snap?.transport ?? "LAN TCP") : "USB"
@@ -409,16 +410,44 @@ extension AppController {
         let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
         let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
         let capStats = target.capture?.statsSnapshot()
-        let isIdleStatic = (target.liveFps == 0) && streaming &&
-            ((capStats?.encodedFrames ?? 0) > 0) &&
-            ((capStats?.idlePacedFrames ?? 0) > 0) &&
-            ((snap?.lanUnrecoverable ?? 0) == 0) &&
-            (lossPct <= 2.5)
-        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(isLan ? "lan" : "usb")"
+        let currentIdlePaced = capStats?.idlePacedFrames ?? 0
+        if currentIdlePaced > target.lastObservedIdlePacedFrames {
+            target.lastObservedIdlePacedFrames = currentIdlePaced
+            target.lastIdleAdvanceUptime = nowUptime
+        } else if currentIdlePaced < target.lastObservedIdlePacedFrames {
+            target.lastObservedIdlePacedFrames = currentIdlePaced
+            target.lastIdleAdvanceUptime = 0
+        }
+        let backlogDrops = snap?.framesDroppedBacklog ?? 0
+        let backlogIncreased = backlogDrops > target.lastObservedBacklogDrops
+        target.lastObservedBacklogDrops = backlogDrops
+        let backpressureWaits = snap?.lanWriteBackpressureWaits ?? 0
+        let backpressureIncreased = backpressureWaits > target.lastObservedBackpressureWaits
+        target.lastObservedBackpressureWaits = backpressureWaits
+
+        let idlePacingEnabled = (idleFrameRatePolicy != .off)
+        let hasRecentIdleFrame = target.lastIdleAdvanceUptime > 0 &&
+            (nowUptime - target.lastIdleAdvanceUptime) <= 2.5
+        let hasActiveAnomaly =
+            backlogIncreased ||
+            backpressureIncreased ||
+            ((snap?.idrRejectWindow ?? 0) > 0) ||
+            ((snap?.lanUnrecoverableWindow ?? 0) > 0) ||
+            ((snap?.pendingVideoBytes ?? 0) > 0) ||
+            (lossPct > 2.5) ||
+            (rttMs > 30.0)
+        let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+            streaming: streaming,
+            hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
+            idlePacingEnabled: idlePacingEnabled,
+            hasRecentIdleFrame: hasRecentIdleFrame,
+            hasActiveAnomaly: hasActiveAnomaly
+        )
+        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
         let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
         return (
             PerformanceSample(
-                timestamp: ProcessInfo.processInfo.systemUptime,
+                timestamp: nowUptime,
                 fps: Double(target.liveFps),
                 rttMs: rttMs,
                 bitrateMbps: target.liveBitrateMbps,
@@ -430,7 +459,8 @@ extension AppController {
                 targetBitrateKbps: targetBitrateKbps,
                 fallbackReason: fallbackReason,
                 isIdleStatic: isIdleStatic,
-                streaming: streaming
+                streaming: streaming,
+                hasActiveAnomaly: hasActiveAnomaly
             ),
             name
         )

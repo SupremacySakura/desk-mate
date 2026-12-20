@@ -223,7 +223,9 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     link->pending_capture_intent = -1;
     link->pending_input_intent = -1;
   }
+  bool should_dispatch = false;
   if (dispatch_capture >= 0 || dispatch_input >= 0) {
+    std::lock_guard lan_lock(bridge->lan_mutex);
     if (link->is_lan_link &&
         link->lan_silenced.load(std::memory_order_acquire)) {
       if (dispatch_capture > 0) {
@@ -239,10 +241,13 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     if (dispatch_input >= 0) {
       link->last_dispatched_input_intent.store(dispatch_input);
     }
+    should_dispatch = true;
+  }
+  if (should_dispatch) {
     dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
   }
   if (result == 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -271,7 +276,7 @@ int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge,
     }
   }
   if (result == 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -915,14 +920,13 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard lock(link->input_mutex);
   if (link->is_lan_link &&
       link->lan_silenced.load(std::memory_order_acquire)) {
-    std::lock_guard lock(link->input_mutex);
     link->pending_inputs.clear();
     link->pending_pen_inputs.clear();
     return 0;
   }
-  std::lock_guard lock(link->input_mutex);
   const int32_t count = std::min<int32_t>(
       capacity, static_cast<int32_t>(link->pending_inputs.size()));
   for (int32_t index = 0; index < count; ++index) {
@@ -961,14 +965,13 @@ int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard lock(link->input_mutex);
   if (link->is_lan_link &&
       link->lan_silenced.load(std::memory_order_acquire)) {
-    std::lock_guard lock(link->input_mutex);
     link->pending_inputs.clear();
     link->pending_pen_inputs.clear();
     return 0;
   }
-  std::lock_guard lock(link->input_mutex);
   const int32_t count = std::min<int32_t>(
       capacity, static_cast<int32_t>(link->pending_pen_inputs.size()));
   for (int32_t index = 0; index < count; ++index) {
@@ -1008,7 +1011,7 @@ int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
       for (auto &existing : link->pending_touch_bar_tx) {
         if (existing.opcode == op) {
           existing.body.assign(body, body + body_len);
-          link->wake_cv.notify_one();
+          signal_link_tx_wakeup(link);
           return 0;
         }
       }
@@ -1023,7 +1026,7 @@ int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
     }
     link->pending_touch_bar_tx.push_back(std::move(msg));
   }
-  link->wake_cv.notify_one();
+  signal_link_tx_wakeup(link);
   return 0;
 }
 
@@ -1415,7 +1418,7 @@ int32_t dm_bridge_request_refresh_hz_for_link(DMBridge *bridge,
     }
   }
   if (initiated_hz > 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return initiated_hz;
 }
@@ -1529,20 +1532,23 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       aggregate = 0;
     }
     if (dispatch_capture >= 0 || dispatch_input >= 0) {
-      if (link->is_lan_link &&
-          link->lan_silenced.load(std::memory_order_acquire)) {
-        if (dispatch_capture > 0) {
-          dispatch_capture = 0;
+      {
+        std::lock_guard lan_lock(bridge->lan_mutex);
+        if (link->is_lan_link &&
+            link->lan_silenced.load(std::memory_order_acquire)) {
+          if (dispatch_capture > 0) {
+            dispatch_capture = 0;
+          }
+          if (dispatch_input > 0) {
+            dispatch_input = 0;
+          }
         }
-        if (dispatch_input > 0) {
-          dispatch_input = 0;
+        if (dispatch_capture >= 0) {
+          link->last_dispatched_capture_intent.store(dispatch_capture);
         }
-      }
-      if (dispatch_capture >= 0) {
-        link->last_dispatched_capture_intent.store(dispatch_capture);
-      }
-      if (dispatch_input >= 0) {
-        link->last_dispatched_input_intent.store(dispatch_input);
+        if (dispatch_input >= 0) {
+          link->last_dispatched_input_intent.store(dispatch_input);
+        }
       }
       dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
     }
@@ -1984,7 +1990,22 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->backlog_drop_keyframe_requests.load(
                       std::memory_order_relaxed)
                << ",\"lanSilenced\":"
-               << (link->lan_silenced.load() ? "true" : "false")
+               << (link->lan_silenced.load(std::memory_order_acquire) ? "true"
+                                                                      : "false")
+               << ",\"arbiterGeneration\":"
+               << link->arbiter_generation.load(std::memory_order_acquire)
+               << ",\"lanUdpNeedsFirstIdr\":"
+               << (link->lan_udp_needs_first_idr.load(std::memory_order_acquire)
+                       ? "true"
+                       : "false")
+               << ",\"lanTcpNeedsFirstIdr\":"
+               << (link->lan_tcp_needs_first_idr.load(std::memory_order_acquire)
+                       ? "true"
+                       : "false")
+               << ",\"lanUdpBytesTotalMonotonic\":"
+               << (link->lan_udp_bytes_prev_streams.load(
+                       std::memory_order_relaxed) +
+                   link->lan_udp_bytes_last_raw.load(std::memory_order_relaxed))
                << ",\"lanRttUs\":" << link->lan_rtt_us.load()
                << ",\"lanJitterUs\":" << link->lan_jitter_us.load()
                << ",\"lanLossPpm\":" << link->lan_loss_ppm.load()

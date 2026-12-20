@@ -30,6 +30,7 @@ struct PerformanceSample: Equatable {
     let fallbackReason: String
     let isIdleStatic: Bool
     let streaming: Bool
+    let hasActiveAnomaly: Bool
 
     init(
         timestamp: TimeInterval,
@@ -44,7 +45,8 @@ struct PerformanceSample: Equatable {
         targetBitrateKbps: UInt32 = 0,
         fallbackReason: String = "none",
         isIdleStatic: Bool = false,
-        streaming: Bool = true
+        streaming: Bool = true,
+        hasActiveAnomaly: Bool = false
     ) {
         self.timestamp = timestamp
         self.fps = fps
@@ -59,23 +61,58 @@ struct PerformanceSample: Equatable {
         self.fallbackReason = fallbackReason
         self.isIdleStatic = isIdleStatic
         self.streaming = streaming
+        self.hasActiveAnomaly = hasActiveAnomaly
     }
 }
 
 struct PerformanceSampleRingBuffer: Equatable {
     let capacity: Int
     private(set) var samples: [PerformanceSample] = []
+    private var activeStreamKey: String = ""
 
     init(capacity: Int = 60) {
         self.capacity = max(1, capacity)
     }
 
+    static func isNormalStaticZeroFps(
+        streaming: Bool,
+        hasEncodedAnyFrame: Bool,
+        idlePacingEnabled: Bool,
+        hasRecentIdleFrame: Bool,
+        hasActiveAnomaly: Bool
+    ) -> Bool {
+        guard streaming, hasEncodedAnyFrame, !hasActiveAnomaly else {
+            return false
+        }
+        if idlePacingEnabled {
+            // Historical cumulative idle frames do NOT exempt a real stall;
+            // the idle pacer must still be advancing in the current window.
+            return hasRecentIdleFrame
+        }
+        // When idle pacing is explicitly disabled, a zero-FPS static desktop
+        // with no anomaly signals (no backlog, no IDR reject, no send stall,
+        // no high loss/RTT) is healthy rather than fluctuating.
+        return true
+    }
+
     mutating func append(_ sample: PerformanceSample) {
-        if !sample.streamKey.isEmpty,
-           let previous = samples.last,
-           !previous.streamKey.isEmpty,
-           previous.streamKey != sample.streamKey {
+        if !sample.connected {
             samples.removeAll()
+            activeStreamKey = ""
+            samples.append(sample)
+            return
+        }
+        let prevDisconnected = samples.last.map { !$0.connected } ?? false
+        if prevDisconnected {
+            samples.removeAll()
+        }
+        if !sample.streamKey.isEmpty {
+            if !activeStreamKey.isEmpty && activeStreamKey != sample.streamKey {
+                samples.removeAll()
+            } else if samples.contains(where: { !$0.streamKey.isEmpty && $0.streamKey != sample.streamKey }) {
+                samples.removeAll()
+            }
+            activeStreamKey = sample.streamKey
         }
         samples.append(sample)
         if samples.count > capacity {
@@ -85,6 +122,7 @@ struct PerformanceSampleRingBuffer: Equatable {
 
     mutating func reset() {
         samples.removeAll()
+        activeStreamKey = ""
     }
 
     var latest: PerformanceSample? {
@@ -111,7 +149,7 @@ struct PerformanceSampleRingBuffer: Equatable {
         let maxRtt = recent.map(\.rttMs).max() ?? latest.rttMs
         let currentFps = latest.fps
 
-        if avgLoss > 2.5 || latest.lossPercent > 2.5 || maxRtt > 30.0 {
+        if latest.hasActiveAnomaly || avgLoss > 2.5 || latest.lossPercent > 2.5 || maxRtt > 30.0 {
             return .fluctuating
         }
         if currentFps > 0 && currentFps < 30.0 {

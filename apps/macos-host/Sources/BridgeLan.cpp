@@ -44,17 +44,36 @@ bool is_generic_arbiter_name(std::string_view canonical_name) {
       "android accessory",
       "android device",
       "deskmate",
+      "deskmate device",
+      "deskmate 设备",
       "device",
       "harmonyos",
+      "hdc device",
+      "hdc 设备",
+      "lan device",
       "lan 设备",
       "phone",
       "tablet",
       "unknown",
       "usb accessory",
       "usb device",
+      "usb 设备",
   };
   for (const auto name : kGenericNames) {
     if (canonical_name == name) {
+      return true;
+    }
+  }
+  // Reject synthesized "<manufacturer> 设备" / "<manufacturer> device" placeholders
+  // produced by BridgeDiscovery when the device reports a generic model name.
+  static constexpr std::string_view kPlaceholderSuffixes[] = {
+      " 设备",
+      " device",
+  };
+  for (const auto suffix : kPlaceholderSuffixes) {
+    if (canonical_name.size() > suffix.size() &&
+        canonical_name.compare(canonical_name.size() - suffix.size(),
+                               suffix.size(), suffix) == 0) {
       return true;
     }
   }
@@ -120,7 +139,24 @@ std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
     }
   }
 
-  // 2. Exact cross-transport hardware identifier match (serial == fingerprint).
+  // 2. Explicit paired USB <-> LAN identity binding.
+  {
+    const auto &bind_map = is_lan ? bridge->arbiter_lan_to_usb_bindings
+                                  : bridge->arbiter_usb_to_lan_bindings;
+    const auto bind_it = bind_map.find(stable_key);
+    if (bind_it != bind_map.end()) {
+      const std::string &peer_stable = bind_it->second;
+      for (const auto &kv : bridge->arbiter_records_by_link_id) {
+        if (kv.second.is_lan != is_lan &&
+            kv.second.stable_key == peer_stable) {
+          return kv.second.arbiter_key;
+        }
+      }
+      return is_lan ? stable_key : peer_stable;
+    }
+  }
+
+  // 3. Exact cross-transport hardware identifier match (serial == fingerprint).
   if (!raw_id_token.empty()) {
     std::string matched_key;
     bool ambiguous = false;
@@ -144,10 +180,25 @@ std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
     }
   }
 
-  // 3. Unambiguous canonical-name match across opposite transports (USB <-> LAN).
-  // Rejects generic names, normalization collisions (preserves punctuation and
-  // UTF-8), and any ambiguity where multiple distinct devices share the same name.
+  // 4. Strictly guarded canonical-name fallback across opposite transports.
+  // Refuses generic/placeholder names, refuses pairing when both sides carry
+  // distinct non-empty stable hardware identifiers (e.g. serial != fingerprint),
+  // refuses when multiple trusted devices share that name, and refuses any
+  // ambiguity among active peers.
   if (!is_generic_arbiter_name(canonical_name)) {
+    // Reject if trust store already knows more than one LAN device with this name.
+    if (bridge->lan_identity_store.is_loaded()) {
+      int trusted_same_name = 0;
+      for (const auto &trusted : bridge->lan_identity_store.trusted_devices()) {
+        if (trim_and_collapse_lower(trusted.device_name) == canonical_name) {
+          ++trusted_same_name;
+          if (trusted_same_name > 1) {
+            return stable_key;
+          }
+        }
+      }
+    }
+
     for (const auto &kv : bridge->arbiter_records_by_link_id) {
       const auto &rec = kv.second;
       if (rec.is_lan == is_lan && rec.stable_key != stable_key &&
@@ -161,6 +212,12 @@ std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
     for (const auto &kv : bridge->arbiter_records_by_link_id) {
       const auto &rec = kv.second;
       if (rec.is_lan == is_lan || rec.canonical_name != canonical_name) {
+        continue;
+      }
+      // If both sides carry non-empty stable hardware IDs that do NOT match,
+      // never merge them merely by device name (fixes LAN A -> USB B -> LAN B).
+      if (!raw_id_token.empty() && !rec.raw_id_token.empty() &&
+          raw_id_token != rec.raw_id_token) {
         continue;
       }
       if (arbiter_key_has_other_same_transport_stable_key_locked(
@@ -221,11 +278,17 @@ void remove_arbiter_record_locked(DMBridge *bridge, std::uint64_t link_id,
   }
 }
 
+struct SilencedLanTarget {
+  std::shared_ptr<DeviceLink> link;
+  std::uint64_t generation{0};
+  bool was_active{false};
+};
+
 void register_usb_link_locked(
     DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link,
     const UsbDeviceIdentity &identity, bool insert_into_links,
     std::string *key_out,
-    std::vector<std::shared_ptr<DeviceLink>> *silenced_targets_out) {
+    std::vector<SilencedLanTarget> *silenced_targets_out) {
   if (usb_link->link_id == 0) {
     usb_link->link_id = bridge->next_link_id++;
   }
@@ -270,9 +333,25 @@ void register_usb_link_locked(
       const auto &other = pair.second;
       if (other != nullptr && other->is_lan_link &&
           other->arbiter_device_key == key) {
+        const std::uint64_t next_gen =
+            other->arbiter_generation.fetch_add(1, std::memory_order_acq_rel) +
+            1ULL;
         other->lan_silenced.store(true, std::memory_order_release);
+        // Lock order: lan_mutex -> links_mutex -> input_mutex.
+        // Clearing inside input_mutex after setting lan_silenced=true guarantees
+        // no concurrent producer/consumer can retain or dequeue residual events.
+        {
+          std::lock_guard input_lock(other->input_mutex);
+          other->pending_inputs.clear();
+          other->pending_pen_inputs.clear();
+        }
+        const bool was_capture =
+            other->last_dispatched_capture_intent.exchange(0) != 0;
+        const bool was_input =
+            other->last_dispatched_input_intent.exchange(0) != 0;
         if (silenced_targets_out != nullptr) {
-          silenced_targets_out->push_back(other);
+          silenced_targets_out->push_back(
+              SilencedLanTarget{other, next_gen, was_capture || was_input});
         }
       }
     }
@@ -284,21 +363,16 @@ void register_usb_link_locked(
 
 void finalize_silenced_lan_targets(
     DMBridge *bridge, const std::string &key,
-    const std::vector<std::shared_ptr<DeviceLink>> &silenced_targets) {
-  for (const auto &other : silenced_targets) {
+    const std::vector<SilencedLanTarget> &silenced_targets) {
+  for (const auto &target : silenced_targets) {
+    const auto &other = target.link;
     if (other == nullptr) {
       continue;
     }
-    {
-      std::lock_guard input_lock(other->input_mutex);
-      other->pending_inputs.clear();
-      other->pending_pen_inputs.clear();
-    }
-    const bool was_capture =
-        other->last_dispatched_capture_intent.exchange(0) != 0;
-    const bool was_input =
-        other->last_dispatched_input_intent.exchange(0) != 0;
-    if (was_capture || was_input) {
+    if (target.was_active &&
+        other->lan_silenced.load(std::memory_order_acquire) &&
+        other->arbiter_generation.load(std::memory_order_acquire) ==
+            target.generation) {
       dispatch_intent(bridge, other->link_id, 0, 0);
     }
     other->log("[lan] silenced duplicate LAN stream (USB wired link active for " +
@@ -634,12 +708,31 @@ void register_and_attach_lan_link(DMBridge *bridge,
     start_silenced = bridge->transport_arbiter.is_lan_silenced(arbiter_key);
     lan_link->arbiter_stable_key = stable_key;
     lan_link->arbiter_device_key = arbiter_key;
+    lan_link->arbiter_generation.fetch_add(1, std::memory_order_acq_rel);
     lan_link->lan_silenced.store(start_silenced, std::memory_order_release);
+    if (start_silenced) {
+      std::lock_guard input_lock(lan_link->input_mutex);
+      lan_link->pending_inputs.clear();
+      lan_link->pending_pen_inputs.clear();
+    }
     bridge->links.emplace(lan_link->link_id, lan_link);
   }
   if (start_silenced_out != nullptr) {
     *start_silenced_out = start_silenced;
   }
+}
+
+void bind_arbiter_device_identity(DMBridge *bridge,
+                                  const std::string &usb_stable_key,
+                                  const std::string &lan_fingerprint) {
+  if (bridge == nullptr || usb_stable_key.empty() || lan_fingerprint.empty()) {
+    return;
+  }
+  const std::string lan_stable_key =
+      "lan:" + trim_and_collapse_lower(lan_fingerprint);
+  std::lock_guard lock(bridge->lan_mutex);
+  bridge->arbiter_usb_to_lan_bindings[usb_stable_key] = lan_stable_key;
+  bridge->arbiter_lan_to_usb_bindings[lan_stable_key] = usb_stable_key;
 }
 
 void register_and_attach_usb_link(DMBridge *bridge,
@@ -657,7 +750,7 @@ void register_and_attach_usb_link(DMBridge *bridge,
     }
   }
   std::string key;
-  std::vector<std::shared_ptr<DeviceLink>> silenced_targets;
+  std::vector<SilencedLanTarget> silenced_targets;
   {
     std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
     if (valid) {
@@ -711,7 +804,7 @@ void notify_arbiter_usb_connected(DMBridge *bridge,
     identity = usb_link->active_device;
   }
   std::string key;
-  std::vector<std::shared_ptr<DeviceLink>> silenced_targets;
+  std::vector<SilencedLanTarget> silenced_targets;
   {
     std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
     register_usb_link_locked(bridge, usb_link, identity, false, &key,
@@ -726,7 +819,11 @@ void notify_arbiter_usb_disconnected(
     return;
   }
   std::string key;
-  std::vector<std::shared_ptr<DeviceLink>> resumed_targets;
+  struct ResumedTarget {
+    std::shared_ptr<DeviceLink> link;
+    std::uint64_t generation{0};
+  };
+  std::vector<ResumedTarget> resumed_targets;
   {
     std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
     bool key_now_empty = false;
@@ -747,14 +844,19 @@ void notify_arbiter_usb_disconnected(
         const auto &other = pair.second;
         if (other != nullptr && other->is_lan_link &&
             other->arbiter_device_key == key) {
+          const std::uint64_t next_gen =
+              other->arbiter_generation.fetch_add(1,
+                                                  std::memory_order_acq_rel) +
+              1ULL;
           other->lan_silenced.store(false, std::memory_order_release);
           other->needs_keyframe.store(true, std::memory_order_release);
-          resumed_targets.push_back(other);
+          resumed_targets.push_back(ResumedTarget{other, next_gen});
         }
       }
     }
   }
-  for (const auto &other : resumed_targets) {
+  for (const auto &target : resumed_targets) {
+    const auto &other = target.link;
     bool capture_wanted = false;
     bool input_wanted = false;
     {
@@ -764,13 +866,20 @@ void notify_arbiter_usb_disconnected(
         input_wanted = other->session->input_injection_intent();
       }
     }
-    if (other->lan_silenced.load(std::memory_order_acquire)) {
-      continue;
+    int32_t capture_int = 0;
+    int32_t input_int = 0;
+    {
+      std::lock_guard lock(bridge->lan_mutex);
+      if (other->lan_silenced.load(std::memory_order_acquire) ||
+          other->arbiter_generation.load(std::memory_order_acquire) !=
+              target.generation) {
+        continue;
+      }
+      capture_int = capture_wanted ? 1 : 0;
+      input_int = input_wanted ? 1 : 0;
+      other->last_dispatched_capture_intent.store(capture_int);
+      other->last_dispatched_input_intent.store(input_int);
     }
-    const int32_t capture_int = capture_wanted ? 1 : 0;
-    const int32_t input_int = input_wanted ? 1 : 0;
-    other->last_dispatched_capture_intent.store(capture_int);
-    other->last_dispatched_input_intent.store(input_int);
     dispatch_intent(bridge, other->link_id, capture_int, input_int);
     other->wake_cv.notify_all();
     other->log("[lan] resumed LAN stream after USB disconnect for " + key);

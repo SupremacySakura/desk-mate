@@ -24,11 +24,12 @@ extension HostWindow {
             fecRecovered: session.lanFecRecovered,
             transportLabel: session.transportLabel,
             connected: session.linked,
-            streamKey: "\(session.linkID):\(session.lanDiagVideoStreamId):\(session.isLan ? "lan" : "usb")",
+            streamKey: "\(session.linkID):\(session.lanDiagVideoStreamId):\(session.lanDiagKeyEpoch):\(session.isLan ? "lan" : "usb")",
             targetBitrateKbps: session.lanTargetBitrateKbps,
             fallbackReason: session.lanActiveFallbackReason,
-            isIdleStatic: false,
-            streaming: session.streaming
+            isIdleStatic: session.isIdleStatic,
+            streaming: session.streaming,
+            hasActiveAnomaly: session.hasActiveAnomaly
         )
         return PerformanceSampleRingBuffer.evaluateStability(samples: [sample])
     }

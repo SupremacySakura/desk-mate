@@ -41,6 +41,10 @@ struct BridgeLinkSnapshot: Decodable {
     let isLan: Bool?
     let transport: String?
     let lanSilenced: Bool?
+    let arbiterGeneration: UInt64?
+    let lanUdpNeedsFirstIdr: Bool?
+    let lanTcpNeedsFirstIdr: Bool?
+    let lanUdpBytesTotalMonotonic: UInt64?
     let lanTcpBytesSent: UInt64?
     let lanUdpOpen: Bool?
     let lanUdpState: String?
@@ -228,6 +232,7 @@ final class DeviceChannel {
     var negotiatedPixelFormat: StreamPixelFormat = .nv12
     var colorProfileMode: ColorProfileMode = .auto
     var requestedDynamicRangeMode: DynamicRangeMode = .sdr8Bit
+    var requestedDynamicRangeRaw: Int32 = DynamicRangeMode.sdr8Bit.rawValue
     var runtimeMain10FallbackLatched: Bool = false
     var unknownDynamicRangeFallback: Bool = false
     var pendingColorProfileSync: Bool = false
@@ -266,6 +271,11 @@ final class DeviceChannel {
     var lastMetricFrames: Int = 0
     var lastMetricTxBytes: UInt64 = 0
     var lastMetricStreamKey: String = ""
+    var lastArbiterGeneration: UInt64 = 0
+    var lastObservedIdlePacedFrames: Int = 0
+    var lastIdleAdvanceUptime: Double = 0
+    var lastObservedBacklogDrops: UInt64 = 0
+    var lastObservedBackpressureWaits: UInt64 = 0
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
     var nextKeyframeRetry: Double = 0.0

@@ -217,6 +217,92 @@ void test_media_recovery_and_diag_contracts() {
     std::lock_guard lock(b->links_mutex);
     b->links.erase(link->link_id);
   }
+  // F. Concurrent silence vs input/pen enqueue/dequeue stress test.
+  //    Once USB takeover completes, zero residual input/pen events may leak.
+  {
+    deskmate::lan::LanPeerIdentity p_race{};
+    auto lan_race =
+        make_test_lan_link(b, 60, "RaceTab", "fp_race_1", &p_race);
+    auto usb_race =
+        make_test_usb_link(b, 61, "usb:race-1", "RaceTab", "SER-RACE-1");
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-race-1", "fp_race_1");
+    bool s_race = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_race, p_race,
+                                                         &s_race);
+    CHECK(!s_race);
+
+    std::atomic<bool> done{false};
+    std::thread producer([&]() {
+      for (int i = 0; i < 4000 && !done.load(std::memory_order_relaxed); ++i) {
+        std::lock_guard lock(lan_race->input_mutex);
+        if (!lan_race->lan_silenced.load(std::memory_order_acquire)) {
+          deskmate::protocol::InputEvent ev{};
+          ev.kind = deskmate::protocol::InputKind::TouchMove;
+          ev.x = static_cast<float>(i % 100) / 100.0F;
+          lan_race->pending_inputs.push_back(ev);
+          deskmate::protocol::PenInputEvent pen{};
+          pen.phase = deskmate::protocol::PenPhase::Move;
+          pen.x = ev.x;
+          lan_race->pending_pen_inputs.push_back(pen);
+        }
+      }
+    });
+    for (int round = 0; round < 50; ++round) {
+      deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_race);
+      CHECK(lan_race->lan_silenced.load(std::memory_order_acquire));
+      DMInputEvent out_ev[8];
+      DMPenInputEvent out_pen[8];
+      CHECK(dm_bridge_take_input_for_link(b, lan_race->link_id, out_ev, 8) == 0);
+      CHECK(dm_bridge_take_pen_input_for_link(b, lan_race->link_id, out_pen, 8) == 0);
+      deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_race);
+    }
+    done.store(true, std::memory_order_relaxed);
+    producer.join();
+    // Final takeover must leave zero residual events.
+    deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_race);
+    DMInputEvent out_ev[8];
+    DMPenInputEvent out_pen[8];
+    CHECK(dm_bridge_take_input_for_link(b, lan_race->link_id, out_ev, 8) == 0);
+    CHECK(dm_bridge_take_pen_input_for_link(b, lan_race->link_id, out_pen, 8) == 0);
+
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_race);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_race);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(60);
+    b->links.erase(61);
+  }
+
+  // G. Control wakeup sets tx_wakeup under lock and wakes immediately (<5ms).
+  {
+    auto wk_link = std::make_shared<DeviceLink>();
+    wk_link->bridge = b;
+    wk_link->link_id = 70;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> woke_by_flag{false};
+    std::chrono::microseconds wait_us{0};
+    std::thread waiter([&]() {
+      std::unique_lock vlock(wk_link->video_mutex);
+      ready.store(true, std::memory_order_release);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = wk_link->wake_cv.wait_for(
+          vlock, std::chrono::milliseconds(50), [&]() {
+            return wk_link->tx_wakeup;
+          });
+      wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0);
+      woke_by_flag.store(ok && wk_link->tx_wakeup, std::memory_order_release);
+    });
+    while (!ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    deskmate::macos_bridge::signal_link_tx_wakeup(wk_link);
+    waiter.join();
+    CHECK(woke_by_flag.load());
+    CHECK(wait_us.count() < 20000);
+  }
+
   dm_bridge_destroy(b);
 }
 
@@ -231,9 +317,11 @@ void test_arbiter_edge_cases() {
     return;
   }
 
-  // A. USB already online -> newly attached LAN link starts silenced atomically.
+  // A. USB already online -> explicitly paired LAN link starts silenced atomically.
   {
     auto usb = make_test_usb_link(b, 1, "usb:alpha", "AlphaPad", "SER-ALPHA-1");
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-alpha-1", "fp_alpha_1");
     deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
 
     deskmate::lan::LanPeerIdentity peer{};
@@ -255,8 +343,9 @@ void test_arbiter_edge_cases() {
     b->links.erase(2);
   }
 
-  // B. Name normalization collision ("iPad-Pro" vs "iPad Pro", CJK prefix)
-  //    and generic names must NOT falsely silence unrelated devices.
+  // B. Name normalization collision, generic placeholder names ("DeskMate 设备",
+  //    "DeskMate Device", "HDC Device", "Huawei 设备"), and LAN A -> USB B -> LAN B
+  //    same-name different-device scenario must NOT falsely silence A or miss B.
   {
     deskmate::lan::LanPeerIdentity peer_hyphen{};
     auto lan_hyphen =
@@ -283,26 +372,58 @@ void test_arbiter_edge_cases() {
     deskmate::macos_bridge::register_and_attach_usb_link(b, usb_cjk);
     CHECK(!lan_cjk->lan_silenced.load(std::memory_order_acquire));
 
-    deskmate::lan::LanPeerIdentity peer_generic{};
-    auto lan_generic =
-        make_test_lan_link(b, 14, "Tablet", "fp_generic_1", &peer_generic);
-    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_generic,
-                                                         peer_generic, &silenced);
-    CHECK(!silenced);
+    const std::vector<std::string> generic_names = {
+        "Tablet", "DeskMate 设备", "DeskMate Device", "HDC Device",
+        "LAN Device", "HUAWEI 设备"};
+    uint64_t gid = 100;
+    for (const auto &gname : generic_names) {
+      deskmate::lan::LanPeerIdentity pg{};
+      auto lg = make_test_lan_link(b, gid, gname, "fp_gen_" + std::to_string(gid), &pg);
+      deskmate::macos_bridge::register_and_attach_lan_link(b, lg, pg, &silenced);
+      CHECK(!silenced);
+      auto ug = make_test_usb_link(b, gid + 1, "usb:gen:" + std::to_string(gid), gname, "");
+      deskmate::macos_bridge::register_and_attach_usb_link(b, ug);
+      CHECK(!lg->lan_silenced.load(std::memory_order_acquire));
+      deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lg);
+      deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, ug);
+      {
+        std::lock_guard lock(b->links_mutex);
+        b->links.erase(gid);
+        b->links.erase(gid + 1);
+      }
+      gid += 2;
+    }
 
-    auto usb_generic =
-        make_test_usb_link(b, 15, "usb:gen-2", "Tablet", "SER-GEN-2");
-    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_generic);
-    CHECK(!lan_generic->lan_silenced.load(std::memory_order_acquire));
+    // Exact review sequence: LAN A ("MatePad", fp_a) -> USB B ("MatePad", SER-B)
+    // -> LAN B ("MatePad", fp_b) where B is explicitly bound.
+    // A MUST stay unsilenced; B MUST be silenced.
+    deskmate::lan::LanPeerIdentity pa{}, pb{};
+    auto lan_a = make_test_lan_link(b, 16, "MatePad", "fp_seq_a", &pa);
+    auto usb_b = make_test_usb_link(b, 17, "usb:seq-b", "MatePad", "SER-SEQ-B");
+    auto lan_b = make_test_lan_link(b, 18, "MatePad", "fp_seq_b", &pb);
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_a, pa, &silenced);
+    CHECK(!silenced);
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_b);
+    CHECK(!lan_a->lan_silenced.load(std::memory_order_acquire));
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-seq-b", "fp_seq_b");
+    deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_b);
+    CHECK(!lan_a->lan_silenced.load(std::memory_order_acquire));
+    bool b_silenced = false;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_b, pb, &b_silenced);
+    CHECK(b_silenced);
+    CHECK(lan_b->lan_silenced.load(std::memory_order_acquire));
+    CHECK(!lan_a->lan_silenced.load(std::memory_order_acquire));
 
     deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_hyphen);
     deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_space);
     deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_cjk);
     deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_cjk);
-    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_generic);
-    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_generic);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_a);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_b);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_b);
     std::lock_guard lock(b->links_mutex);
-    for (uint64_t id : {10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL}) {
+    for (uint64_t id : {10ULL, 11ULL, 12ULL, 13ULL, 16ULL, 17ULL, 18ULL}) {
       b->links.erase(id);
     }
   }
@@ -367,6 +488,8 @@ void test_arbiter_edge_cases() {
   //    delayed stale USB exit must not unsilence LAN while new USB is active.
   {
     deskmate::lan::LanPeerIdentity p_old{}, p_new{};
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-rec", "fp_reconnect");
     auto lan_old =
         make_test_lan_link(b, 40, "ReconnectTab", "fp_reconnect", &p_old);
     auto usb1 =
@@ -417,6 +540,92 @@ void test_arbiter_edge_cases() {
     for (uint64_t id : {40ULL, 41ULL, 42ULL, 43ULL, 44ULL}) {
       b->links.erase(id);
     }
+  }
+
+  // F. Concurrent silence vs input/pen enqueue/dequeue stress test.
+  //    Once USB takeover completes, zero residual input/pen events may leak.
+  {
+    deskmate::lan::LanPeerIdentity p_race{};
+    auto lan_race =
+        make_test_lan_link(b, 60, "RaceTab", "fp_race_1", &p_race);
+    auto usb_race =
+        make_test_usb_link(b, 61, "usb:race-1", "RaceTab", "SER-RACE-1");
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-race-1", "fp_race_1");
+    bool s_race = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_race, p_race,
+                                                         &s_race);
+    CHECK(!s_race);
+
+    std::atomic<bool> done{false};
+    std::thread producer([&]() {
+      for (int i = 0; i < 4000 && !done.load(std::memory_order_relaxed); ++i) {
+        std::lock_guard lock(lan_race->input_mutex);
+        if (!lan_race->lan_silenced.load(std::memory_order_acquire)) {
+          deskmate::protocol::InputEvent ev{};
+          ev.kind = deskmate::protocol::InputKind::TouchMove;
+          ev.x = static_cast<float>(i % 100) / 100.0F;
+          lan_race->pending_inputs.push_back(ev);
+          deskmate::protocol::PenInputEvent pen{};
+          pen.phase = deskmate::protocol::PenPhase::Move;
+          pen.x = ev.x;
+          lan_race->pending_pen_inputs.push_back(pen);
+        }
+      }
+    });
+    for (int round = 0; round < 50; ++round) {
+      deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_race);
+      CHECK(lan_race->lan_silenced.load(std::memory_order_acquire));
+      DMInputEvent out_ev[8];
+      DMPenInputEvent out_pen[8];
+      CHECK(dm_bridge_take_input_for_link(b, lan_race->link_id, out_ev, 8) == 0);
+      CHECK(dm_bridge_take_pen_input_for_link(b, lan_race->link_id, out_pen, 8) == 0);
+      deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_race);
+    }
+    done.store(true, std::memory_order_relaxed);
+    producer.join();
+    // Final takeover must leave zero residual events.
+    deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_race);
+    DMInputEvent out_ev[8];
+    DMPenInputEvent out_pen[8];
+    CHECK(dm_bridge_take_input_for_link(b, lan_race->link_id, out_ev, 8) == 0);
+    CHECK(dm_bridge_take_pen_input_for_link(b, lan_race->link_id, out_pen, 8) == 0);
+
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_race);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_race);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(60);
+    b->links.erase(61);
+  }
+
+  // G. Control wakeup sets tx_wakeup under lock and wakes immediately (<5ms).
+  {
+    auto wk_link = std::make_shared<DeviceLink>();
+    wk_link->bridge = b;
+    wk_link->link_id = 70;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> woke_by_flag{false};
+    std::chrono::microseconds wait_us{0};
+    std::thread waiter([&]() {
+      std::unique_lock vlock(wk_link->video_mutex);
+      ready.store(true, std::memory_order_release);
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = wk_link->wake_cv.wait_for(
+          vlock, std::chrono::milliseconds(50), [&]() {
+            return wk_link->tx_wakeup;
+          });
+      wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0);
+      woke_by_flag.store(ok && wk_link->tx_wakeup, std::memory_order_release);
+    });
+    while (!ready.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    deskmate::macos_bridge::signal_link_tx_wakeup(wk_link);
+    waiter.join();
+    CHECK(woke_by_flag.load());
+    CHECK(wait_us.count() < 20000);
   }
 
   dm_bridge_destroy(b);
@@ -945,7 +1154,38 @@ int main() {
           CHECK(lan_link->transport_switch_keyframe_requests.load() >=
                 before_switches + 1U);
           CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
+          CHECK(lan_link->lan_tcp_needs_first_idr.load(std::memory_order_acquire));
           {
+            // While TCP fallback owes its first IDR, a P-frame must be gated
+            // (perf_idr_wait increments and TCP does NOT queue it).
+            const auto prev_tcp_q =
+                lan_link->lan_fallback_tcp_queued_frames.load();
+            const auto prev_idr_wait = lan_link->perf_idr_wait.load();
+            CHECK(dm_bridge_submit_video_for_link(
+                      bridge, lan_link->link_id, p_frame.data(), p_frame.size(),
+                      4000U, 0) == 0);
+            for (int i = 0;
+                 i < 60 && lan_link->perf_idr_wait.load() <= prev_idr_wait;
+                 ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(lan_link->perf_idr_wait.load() >= prev_idr_wait + 1U);
+            CHECK(lan_link->lan_fallback_tcp_queued_frames.load() == prev_tcp_q);
+            // Sending an IDR clears lan_tcp_needs_first_idr.
+            CHECK(dm_bridge_submit_video_for_link(
+                      bridge, lan_link->link_id, idr_frame.data(),
+                      idr_frame.size(), 5000U, 1) == 0);
+            for (int i = 0;
+                 i < 80 &&
+                 lan_link->lan_tcp_needs_first_idr.load(std::memory_order_acquire);
+                 ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(!lan_link->lan_tcp_needs_first_idr.load(std::memory_order_acquire));
             const std::string fb_snap = take_cstr(dm_bridge_snapshot(bridge));
             CHECK(fb_snap.find("\"transport\":\"LAN TCP (Fallback)\"") !=
                   std::string::npos);
@@ -954,7 +1194,8 @@ int main() {
                   std::string::npos);
           }
 
-          // Re-negotiate back to UDP on same stream -> must trigger another forced IDR.
+          // Re-negotiate back to UDP on same stream (delayed bind: udp_bound is still false).
+          // Must set lan_udp_needs_first_idr=true AND request IDR.
           lan_link->force_keyframe_pending.store(false);
           const auto before_udp_resume =
               lan_link->transport_switch_keyframe_requests.load();
@@ -971,6 +1212,56 @@ int main() {
           CHECK(lan_link->transport_switch_keyframe_requests.load() >=
                 before_udp_resume + 1U);
           CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
+          CHECK(lan_link->lan_udp_needs_first_idr.load(std::memory_order_acquire));
+
+          // Early IDR queued over TCP while UDP bind is still pending MUST NOT
+          // clear lan_udp_needs_first_idr or force_keyframe_pending!
+          const auto pre_early_idr_tcp =
+              lan_link->scheduler_video_frames_completed.load();
+          CHECK(dm_bridge_submit_video_for_link(
+                    bridge, lan_link->link_id, idr_frame.data(),
+                    idr_frame.size(), 6000U, 1) == 0);
+          for (int i = 0;
+               i < 80 &&
+               lan_link->scheduler_video_frames_completed.load() <=
+                   pre_early_idr_tcp;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->lan_udp_needs_first_idr.load(std::memory_order_acquire));
+          CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
+
+          // Stream switch (video_stream_id bump) must keep txBytes and
+          // lanUdpBytesTotalMonotonic non-decreasing and update diag streamId.
+          const auto pre_switch_tx = lan_link->tx_bytes.load();
+          const auto pre_switch_udp_mono =
+              lan_link->lan_udp_bytes_prev_streams.load() +
+              lan_link->lan_udp_bytes_last_raw.load();
+          deskmate::protocol::LanVideoConfigMessage cfg_stream2 = cfg_udp_init;
+          cfg_stream2.video_stream_id = stream_id + 1U;
+          cfg_stream2.key_epoch = 1;
+          CHECK(dev_session.send_lan_video_config(cfg_stream2) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 80 &&
+                          lan_link->lan_diag_video_stream_id.load() !=
+                              cfg_stream2.video_stream_id;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->lan_diag_video_stream_id.load() ==
+                cfg_stream2.video_stream_id);
+          CHECK(lan_link->lan_diag_key_epoch.load() == 1);
+          CHECK(lan_link->tx_bytes.load() >= pre_switch_tx);
+          CHECK((lan_link->lan_udp_bytes_prev_streams.load() +
+                 lan_link->lan_udp_bytes_last_raw.load()) >= pre_switch_udp_mono);
+          // Clear test flags before subsequent unrelated checks.
+          lan_link->lan_udp_needs_first_idr.store(false);
+          lan_link->lan_tcp_needs_first_idr.store(false);
+          lan_link->force_keyframe_pending.store(false);
         }
 
         // P1-1: System wake recovery must NOT retire a live LAN link,

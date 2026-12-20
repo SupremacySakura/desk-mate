@@ -638,11 +638,15 @@ extension AppController {
             fallbackHz: targetFrameRate(for: channel),
             sourceDisplayRefreshHz: displaySession.info.refreshRate
         )
+        let startQualityRevision = channel.lastQualityRevision
         let startQualityPreset = channel.qualityPreset
         let startMaxBitrateMbps = channel.maxBitrateMbps
+        let startColorProfileRevision = channel.lastColorProfileRevision
         let startColorProfileMode = channel.colorProfileMode
+        let startDynamicRangeRaw = channel.requestedDynamicRangeRaw
         let startDynamicRangeMode = channel.requestedDynamicRangeMode
         let startForceFallback8Bit = channel.unknownDynamicRangeFallback
+        let boundLinkID = channel.linkID
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
@@ -689,7 +693,7 @@ extension AppController {
             },
             onFrame: { [weak self] frame in
                 guard !isDryRun else { return }
-                self?.submit(frame, for: channel)
+                self?.submit(frame, linkID: boundLinkID, sourcePipeline: weakPipeline)
             },
             onFailure: { [weak self, weak channel] message, recoverable in
                 Task { @MainActor [weak self, weak channel] in
@@ -766,8 +770,28 @@ extension AppController {
                channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                 channel.runtimeMain10FallbackLatched = true
             }
+            let syncPlan = StartupConfigSyncPlan.evaluate(
+                startQualityRevision: startQualityRevision,
+                currentQualityRevision: channel.lastQualityRevision,
+                startQualityPreset: startQualityPreset,
+                currentQualityPreset: channel.qualityPreset,
+                startMaxBitrateMbps: startMaxBitrateMbps,
+                currentMaxBitrateMbps: channel.maxBitrateMbps,
+                startColorProfileRevision: startColorProfileRevision,
+                currentColorProfileRevision: channel.lastColorProfileRevision,
+                startColorProfileMode: startColorProfileMode,
+                currentColorProfileMode: channel.colorProfileMode,
+                startDynamicRangeRaw: startDynamicRangeRaw,
+                currentDynamicRangeRaw: channel.requestedDynamicRangeRaw,
+                startDynamicRangeMode: startDynamicRangeMode,
+                currentDynamicRangeMode: channel.requestedDynamicRangeMode,
+                startForceFallback8Bit: startForceFallback8Bit,
+                currentForceFallback8Bit: channel.unknownDynamicRangeFallback
+            )
             if let bridge, channel.linkID > 0 {
-                sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                if syncPlan.shouldSendInitialAck {
+                    sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                }
                 if appliedConfig.pixelFormat == .nv12 &&
                    dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                    dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
@@ -778,25 +802,18 @@ extension AppController {
                     )
                 }
             }
-            let qualityChangedDuringStart =
-                channel.qualityPreset != startQualityPreset ||
-                channel.maxBitrateMbps != startMaxBitrateMbps
-            let colorChangedDuringStart =
-                channel.colorProfileMode != startColorProfileMode ||
-                channel.requestedDynamicRangeMode != startDynamicRangeMode ||
-                channel.unknownDynamicRangeFallback != startForceFallback8Bit
-            if qualityChangedDuringStart {
+            if syncPlan.qualityChanged {
                 pipeline.updateStreamQuality(
                     preset: channel.qualityPreset,
                     maxBitrateMbps: channel.maxBitrateMbps
                 )
             }
-            if colorChangedDuringStart {
+            if syncPlan.colorChanged {
                 if let bridge, channel.linkID > 0 {
                     applyPendingOrIncomingColorProfile(
                         for: channel,
                         bridge: bridge,
-                        dynamicRangeRaw: channel.requestedDynamicRangeMode.rawValue
+                        dynamicRangeRaw: syncPlan.dynamicRangeRawToReplay
                     )
                 } else {
                     let syncedConfig = pipeline.updateColorProfile(
@@ -996,8 +1013,8 @@ extension AppController {
         }
     }
 
-    func submit(_ frame: EncodedFrame, for channel: DeviceChannel) {
-        guard let bridge, channel.capture != nil else { return }
+    func submit(_ frame: EncodedFrame, linkID: UInt64, sourcePipeline: CapturePipeline?) {
+        guard let bridge, linkID > 0, let sourcePipeline else { return }
         let seconds = CMTimeGetSeconds(frame.presentationTime)
         let ptsUs = seconds.isFinite && seconds >= 0
             ? UInt64(seconds * 1_000_000)
@@ -1006,7 +1023,7 @@ extension AppController {
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return dm_bridge_submit_video_for_link(
                 bridge,
-                channel.linkID,
+                linkID,
                 base,
                 frame.annexB.count,
                 ptsUs,
@@ -1014,7 +1031,7 @@ extension AppController {
             )
         }
         if submitRc == -2, !frame.keyframe {
-            channel.capture?.requestKeyframeForBacklog()
+            sourcePipeline.requestKeyframeForBacklog()
         }
     }
 }
