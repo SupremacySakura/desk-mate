@@ -92,6 +92,13 @@ class CaptureEncoder {
                      FailureCallback on_failure, std::string& error) = 0;
   virtual void request_keyframe() = 0;
   virtual void set_dynamic_bitrate_kbps(std::uint32_t kbps) { (void)kbps; }
+  virtual bool apply_quality_live(
+      deskmate::protocol::StreamQualityPreset preset,
+      std::uint16_t max_bitrate_mbps) {
+    (void)preset;
+    (void)max_bitrate_mbps;
+    return false;
+  }
   virtual void notify_desktop_resumed() { request_keyframe(); }
   virtual void stop() = 0;
   virtual void set_congestion_probe(std::function<bool()> is_congested) {
@@ -109,6 +116,9 @@ class CaptureEncoder {
   [[nodiscard]] virtual std::uint64_t usb_congestion_skips() const { return 0; }
   [[nodiscard]] virtual std::string status_summary() const { return {}; }
   [[nodiscard]] virtual std::string jitter_summary() const { return {}; }
+  [[nodiscard]] virtual CaptureStartupTimings startup_timings() const {
+    return {};
+  }
   [[nodiscard]] virtual EffectiveColorSpace effective_color_space() const {
     return EffectiveColorSpace::Bt709;
   }
