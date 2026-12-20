@@ -29,8 +29,13 @@ ROOT = Path(__file__).resolve().parents[3]
 ETS_ROOT = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "ets"
 TRANSITION_ETS = ETS_ROOT / "deskmate" / "DisplayTransitionState.ets"
 UI_MODELS_ETS = ETS_ROOT / "deskmate" / "UiModels.ets"
+THEME_TOKENS_ETS = ETS_ROOT / "deskmate" / "ThemeTokens.ets"
 DIAG_VIEW_ETS = ETS_ROOT / "components" / "DiagnosticsView.ets"
+SETTINGS_CONTROLS_ETS = ETS_ROOT / "components" / "SettingsControls.ets"
 SETTINGS_VIEW_ETS = ETS_ROOT / "components" / "SettingsView.ets"
+MODE_GRID_VIEW_ETS = ETS_ROOT / "components" / "ModeGridView.ets"
+DISPLAY_HUD_ETS = ETS_ROOT / "components" / "DisplayHudOverlay.ets"
+STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
 INDEX_ETS = ETS_ROOT / "pages" / "Index.ets"
 
 
@@ -92,6 +97,113 @@ def extract_connection_health_js(ui_models_source: str) -> str:
         js,
     )
     return js
+
+
+def extract_should_return_home_js(ui_models_source: str) -> str:
+    match = re.search(
+        r"(export\s+function\s+shouldReturnHomeOnDisconnect\s*\(.*?\n\})",
+        ui_models_source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError("shouldReturnHomeOnDisconnect not found in UiModels.ets")
+    js = match.group(1)
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\)\s*:\s*boolean\s*\{", ") {", js)
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|boolean|number)\b",
+        r"\1",
+        js,
+    )
+    return js
+
+
+def verify_step1_ui_and_wiring() -> None:
+    controls_src = SETTINGS_CONTROLS_ETS.read_text(encoding="utf-8")
+    settings_src = SETTINGS_VIEW_ETS.read_text(encoding="utf-8")
+    mode_grid_src = MODE_GRID_VIEW_ETS.read_text(encoding="utf-8")
+    hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
+    glyph_data_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
+    theme_src = THEME_TOKENS_ETS.read_text(encoding="utf-8")
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+
+    # 1. Theme token propagation: SettingsControls, SettingsView, ModeGridView
+    if "theme().inv" in controls_src or "theme().onInv" in controls_src:
+        raise AssertionError("SettingsControls.ets still references theme().inv/onInv")
+    if "this.theme().primary" not in controls_src or "this.theme().onPrimary" not in controls_src:
+        raise AssertionError("SettingsControls.ets missing theme().primary/onPrimary binding")
+    if "theme().inv" in settings_src or "theme().onInv" in settings_src:
+        raise AssertionError("SettingsView.ets still references theme().inv/onInv")
+    slider_count = len(re.findall(r"\bSlider\s*\(", settings_src))
+    block_color_count = len(re.findall(r"\.blockColor\(\s*this\.theme\(\)\.primary\s*\)", settings_src))
+    selected_color_count = len(re.findall(r"\.selectedColor\(\s*this\.theme\(\)\.primary\s*\)", settings_src))
+    track_color_count = len(re.findall(r"\.trackColor\(\s*this\.theme\(\)\.well\s*\)", settings_src))
+    if slider_count < 3 or block_color_count < slider_count or selected_color_count < slider_count or track_color_count < slider_count:
+        raise AssertionError(
+            f"SettingsView.ets sliders missing theme colors: sliders={slider_count}, "
+            f"block={block_color_count}, selected={selected_color_count}, track={track_color_count}"
+        )
+    if "theme().inv" in mode_grid_src or "theme().onInv" in mode_grid_src:
+        raise AssertionError("ModeGridView.ets still references theme().inv/onInv")
+
+    # 2. SettingsView preset sync for customColorDraft
+    if not re.search(r"@StorageProp\(ACCENT_PRESET_STORAGE_KEY\)\s+@Watch\('syncCustomColorDraft'\)", settings_src):
+        raise AssertionError("SettingsView.ets accentPreset missing @Watch('syncCustomColorDraft')")
+    if not re.search(r"@StorageProp\(CUSTOM_ACCENT_HEX_STORAGE_KEY\)\s+@Watch\('syncCustomColorDraft'\)", settings_src):
+        raise AssertionError("SettingsView.ets customAccentHex missing @Watch('syncCustomColorDraft')")
+    if "this.customColorDraft = preset.hex;" not in settings_src:
+        raise AssertionError("SettingsView.ets accentPresetDot click does not sync customColorDraft")
+    if "this.theme().primary" not in re.search(r"syncCustomColorDraft\s*\(\s*\)\s*:\s*void\s*\{[^}]*\}", settings_src).group(0):
+        raise AssertionError("SettingsView.ets syncCustomColorDraft does not read this.theme().primary")
+
+    # 3. Verify all ThemeTokens preset onPrimary values satisfy luminance rule
+    for m in re.finditer(r"hex:\s*'(#[0-9A-Fa-f]{6})'.*?onPrimary:\s*'(#[0-9A-Fa-f]{6})'", theme_src, re.DOTALL):
+        hx, onp = m.group(1), m.group(2)
+        r, g, b = int(hx[1:3], 16) / 255.0, int(hx[3:5], 16) / 255.0, int(hx[5:7], 16) / 255.0
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        expected = "#1B1C22" if lum > 0.62 else "#FFFFFF"
+        if onp.upper() != expected:
+            raise AssertionError(f"ThemeTokens preset {hx} lum={lum:.3f} expected onPrimary={expected}, got {onp}")
+
+    # 4. DisplayHudOverlay theme colors, quick telemetry toggle, wireless metrics, hitTest, glyph validity
+    for forbidden in ("#3D82FF", "#60A5FA", "#93C5FD", "#DBEAFE", "#BF16243A"):
+        if forbidden in hud_src:
+            raise AssertionError(f"DisplayHudOverlay.ets still contains hardcoded color {forbidden}")
+    for required in (
+        "onToggleShowFps",
+        "telemetryPillButton",
+        "activeTransport",
+        "lanRttMs",
+        "lanLossPct",
+        "this.theme().primary",
+        "this.theme().primarySoft",
+        "this.theme().onPrimary",
+        "this.wakeFromIdle();",
+        "this.onToggleShowFps();",
+    ):
+        if required not in hud_src:
+            raise AssertionError(f"DisplayHudOverlay.ets missing required token: {required}")
+    telemetry_fn = re.search(r"private telemetryCapsule\(\)\s*\{.*?\n  \}", hud_src, re.DOTALL)
+    if not telemetry_fn or ".hitTestBehavior(HitTestMode.None)" not in telemetry_fn.group(0):
+        raise AssertionError("DisplayHudOverlay.ets telemetryCapsule() missing HitTestMode.None")
+    if hud_src.count("this.telemetryPillButton()") < 2:
+        raise AssertionError("DisplayHudOverlay.ets telemetryPillButton() must appear on both left and right docks")
+
+    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_data_src))
+    for gname in re.findall(r"StudioGlyph\(\s*\{[^}]*name:\s*'([^']+)'", hud_src, re.DOTALL):
+        if gname not in valid_glyphs:
+            raise AssertionError(f"DisplayHudOverlay.ets uses unknown StudioGlyph name: {gname}")
+
+    # 5. Index.ets wiring for HUD & disconnect-return-home
+    for required in (
+        "shouldReturnHomeOnDisconnect(",
+        "onToggleShowFps: () => this.toggleShowFps(!this.showFps)",
+        "activeTransport: this.activeTransport",
+        "lanRttMs: this.lanRttMs",
+        "lanLossPct: this.lanLossPct",
+    ):
+        if required not in index_src:
+            raise AssertionError(f"Index.ets missing required Step 1 wiring: {required}")
 
 
 def extract_index_rtt_mapping_js(index_source: str) -> str:
@@ -458,9 +570,37 @@ def main() -> int:
         print("FAIL [rtt_hardcode] Index.ets still contains hardcoded 'USB RTT ${'")
         return 1
 
+    verify_step1_ui_and_wiring()
+
     transition_js = transpile_display_transition(transition_src)
     health_js = extract_connection_health_js(ui_models_src)
+    return_home_js = extract_should_return_home_js(ui_models_src)
     rtt_block_js = extract_index_rtt_mapping_js(index_src)
+
+    return_home_test_js = r"""
+// 7. shouldReturnHomeOnDisconnect() real ArkTS tests
+{
+  const devicePages = ['modes', 'mode_grid', 'display', 'keyboard', 'keyboard_trackpad', 'drawing_tablet'];
+  for (const p of devicePages) {
+    // Active user disconnect -> return home
+    check(shouldReturnHomeOnDisconnect(p, true, true, false, false) === true, "rh_active_usb_" + p, "active disconnect should return home");
+    check(shouldReturnHomeOnDisconnect(p, false, true, true, false) === true, "rh_active_lan_" + p, "active LAN disconnect should return home");
+    // Passive disconnect (both link and LAN dropped) -> return home
+    check(shouldReturnHomeOnDisconnect(p, false, false, false, false) === true, "rh_passive_" + p, "passive disconnect should return home");
+    // Grace period protects against jumping home
+    check(shouldReturnHomeOnDisconnect(p, false, false, false, true) === false, "rh_grace_" + p, "grace period must hold page");
+    check(shouldReturnHomeOnDisconnect(p, false, true, false, true) === false, "rh_grace_disc_" + p, "grace period must hold page");
+    // Still connected over USB or LAN -> stay on page
+    check(shouldReturnHomeOnDisconnect(p, true, false, false, false) === false, "rh_stay_usb_" + p, "connected USB must stay");
+    check(shouldReturnHomeOnDisconnect(p, false, false, true, false) === false, "rh_stay_lan_" + p, "connected LAN must stay");
+  }
+  const nonDevicePages = ['home', 'settings', 'diagnostics', 'about'];
+  for (const p of nonDevicePages) {
+    check(shouldReturnHomeOnDisconnect(p, false, true, false, false) === false, "rh_non_device_" + p, "non-device page must not redirect");
+    check(shouldReturnHomeOnDisconnect(p, false, false, false, false) === false, "rh_non_device_p_" + p, "non-device page must not redirect");
+  }
+}
+"""
 
     rtt_test_js = f"""
 function evalRttRow(ctx, parsed) {{
@@ -497,7 +637,22 @@ if (failures > 0) {
 }
 print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT label tests passed");
 """
-    full_js = prelude + transition_js + "\n" + health_js + "\n" + JS_TEST_BODY + "\n" + rtt_test_js + "\n" + epilogue
+    full_js = (
+        prelude
+        + transition_js
+        + "\n"
+        + health_js
+        + "\n"
+        + return_home_js
+        + "\n"
+        + JS_TEST_BODY
+        + "\n"
+        + return_home_test_js
+        + "\n"
+        + rtt_test_js
+        + "\n"
+        + epilogue
+    )
 
     engine_cmd = find_js_engine()
     with tempfile.NamedTemporaryFile(

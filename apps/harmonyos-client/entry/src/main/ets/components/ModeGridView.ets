@@ -481,9 +481,9 @@ export struct ModeGridView {
                   .iconSize(13)
                   .fontSize(12)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(this.theme().onInv)
-                  .iconColor(this.theme().onInv)
-                  .backgroundColor(this.theme().inv)
+                  .fontColor(this.theme().onPrimary)
+                  .iconColor(this.theme().onPrimary)
+                  .backgroundColor(this.theme().primary)
                   .padding({ left: 12, right: 12, top: 7, bottom: 7 })
                   .textIconSpace(5)
                   .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {

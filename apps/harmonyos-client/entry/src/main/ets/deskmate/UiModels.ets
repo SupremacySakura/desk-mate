@@ -565,6 +565,26 @@ export interface DiagnosticRow {
 }
 
 export type Page = 'home' | 'modes' | 'settings' | 'diagnostics' | 'about' | 'display' | 'keyboard' | 'drawing_tablet';
+
+export function shouldReturnHomeOnDisconnect(
+  page: string,
+  linkConnected: boolean,
+  disconnected: boolean,
+  lanSessionActive: boolean,
+  displayReconnectPending: boolean
+): boolean {
+  const isDevicePage: boolean =
+    page === 'modes' ||
+    page === 'mode_grid' ||
+    page === 'display' ||
+    page === 'keyboard' ||
+    page === 'keyboard_trackpad' ||
+    page === 'drawing_tablet';
+  if (!isDevicePage || displayReconnectPending) {
+    return false;
+  }
+  return disconnected || (!linkConnected && !lanSessionActive);
+}
 export type SettingsCategory =
   'video' | 'screen' | 'link' | 'touch' | 'stylus' | 'audio' | 'clipboard' | 'ui' | 'diag' | 'about';
 

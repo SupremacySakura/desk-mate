@@ -92,6 +92,7 @@ import {
   resolveTargetResolutionDims,
   resolveUsbHostIdentity,
   serializeRecentHosts,
+  shouldReturnHomeOnDisconnect,
   streamQualityDisplayName,
   upsertRecentHost,
   WorkModeId,
@@ -516,7 +517,13 @@ struct Index {
           } else {
             this.keyboardReconnectState = 'failed';
           }
-        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          snapshot.state === 'disconnected',
+          this.lanSessionActive,
+          this.displayReconnectPending
+        )) {
           if (this.page === 'drawing_tablet') {
             this.drawingTabletHideToken += 1;
           }
@@ -1405,7 +1412,13 @@ struct Index {
               this.keyboardReconnectState = 'failed';
             }
           }
-        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          this.link.state === 'disconnected',
+          this.lanSessionActive,
+          this.displayReconnectPending
+        )) {
           if (this.page === 'drawing_tablet') {
             this.sendReleaseAllAndCancel();
           }
@@ -1547,7 +1560,13 @@ struct Index {
           this.sendReleaseAllAndCancel();
           this.enteredThisLink = false;
           this.navigate('home');
-        } else if (this.page === 'display') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          parsed.session === 'disconnected',
+          this.lanSessionActive,
+          false
+        )) {
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
           this.displayReconnectDeadline = 0;
@@ -2644,6 +2663,38 @@ struct Index {
     }
   }
 
+  private cleanupAndReturnHomeOnDisconnect(): void {
+    this.defaultConnectModeController.resetSession();
+    this.clearPendingMirrorAutoEnter();
+    this.displayTransition.clear();
+    this.syncDisplayTransitionUi();
+    this.micGate.onDisconnect();
+    this.micActive = false;
+    this.micMuted = false;
+    this.audioDownlinkActive = false;
+    this.displayReconnectPending = false;
+    this.displayReconnectDeadline = 0;
+    this.reconnectSawTransition = false;
+    this.nonStreamingSince = 0;
+    this.syncBackgroundAudioKeepAlive(false);
+    this.syncTouchCapture();
+    if (shouldReturnHomeOnDisconnect(this.page, false, true, false, false)) {
+      if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
+        this.clearKeyboardReconnectState();
+        this.sendReleaseAllAndCancel();
+      }
+      if (this.page === 'drawing_tablet') {
+        this.drawingTabletHideToken += 1;
+      }
+      this.enteredThisLink = false;
+      this.navigate('home');
+    }
+  }
+
+  private toggleShowFps(enabled: boolean): void {
+    this.showFps = enabled;
+  }
+
   private handleDisconnectUsb(): void {
     if (this.lanSessionActive) {
       this.lanManager.stopLan();
@@ -2664,10 +2715,13 @@ struct Index {
       this.engine = this.latestEngineJson;
       this.syncAccessoryPreemptionPolicy();
       this.refreshLanHosts();
+      this.cleanupAndReturnHomeOnDisconnect();
       this.showToast('已断开局域网会话');
       return;
     }
     this.accessoryLink.disconnectSession();
+    this.frameReady = false;
+    this.cleanupAndReturnHomeOnDisconnect();
     this.showToast('已断开 USB 会话，点击重新连接即可恢复');
   }
 
@@ -3911,7 +3965,7 @@ struct Index {
           appBundleName: this.appBundleName,
           onBack: () => this.navigate(this.settingsReturnPage),
           onToggleShowFps: (enabled: boolean) => {
-            this.showFps = enabled;
+            this.toggleShowFps(enabled);
           },
           onSelectDefaultConnectMode: (mode: string) => {
             this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
@@ -4391,6 +4445,9 @@ struct Index {
           linkRttMs: this.linkRttMs,
           decodeAvgMs: this.decodeAvgMs,
           batteryLevel: this.batteryLevel,
+          activeTransport: this.activeTransport,
+          lanRttMs: this.lanRttMs,
+          lanLossPct: this.lanLossPct,
           padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
           padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
           padTop: Math.max(10, this.currentDisplayViewport().safeTopVp + 8),
@@ -4403,6 +4460,7 @@ struct Index {
             this.penOnlyMode = !this.penOnlyMode;
             this.onCanvasGestureSettingsChanged();
           },
+          onToggleShowFps: () => this.toggleShowFps(!this.showFps),
           onToggleMicMute: () => this.toggleLocalMicMute(),
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);

@@ -50,7 +50,7 @@ export struct SettingsPillSegment {
             .fontColor(
               opt.enabled === false
                 ? this.theme().text3
-                : (this.selectedValue === opt.value ? this.theme().onInv : this.theme().text2)
+                : (this.selectedValue === opt.value ? this.theme().onPrimary : this.theme().text2)
             )
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -62,7 +62,7 @@ export struct SettingsPillSegment {
         })
         .enabled(opt.enabled !== false)
         .opacity(opt.enabled === false ? 0.45 : 1.0)
-        .backgroundColor(this.selectedValue === opt.value ? this.theme().inv : Color.Transparent)
+        .backgroundColor(this.selectedValue === opt.value ? this.theme().primary : Color.Transparent)
         .borderRadius(RADIUS_PILL)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
         .onClick(() => this.onSelect(opt.value))

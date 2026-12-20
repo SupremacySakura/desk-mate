@@ -203,8 +203,8 @@ export struct SettingsView {
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
-  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
-  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) @Watch('syncCustomColorDraft') private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) @Watch('syncCustomColorDraft') private customAccentHex: string = '#F5B82E';
 
   @State private settingsCategory: SettingsCategory = 'video';
   @State private mobileExpandedCategory: string = 'video';
@@ -257,7 +257,12 @@ export struct SettingsView {
   onToggleUserReduceMotion: (enabled: boolean) => void = () => {};
 
   aboutToAppear(): void {
-    this.customColorDraft = this.customAccentHex;
+    this.syncCustomColorDraft();
+  }
+
+  syncCustomColorDraft(): void {
+    this.customColorDraft = this.theme().primary;
+    this.customColorError = '';
   }
 
   private theme(): OinkPalette {
@@ -424,7 +429,11 @@ export struct SettingsView {
         color: this.accentPreset === preset.id ? this.theme().text : this.theme().border
       })
       .accessibilityText(preset.name)
-      .onClick(() => this.onSelectAccentPreset(preset.id))
+      .onClick(() => {
+        this.customColorDraft = preset.hex;
+        this.customColorError = '';
+        this.onSelectAccentPreset(preset.id);
+      })
   }
 
   @Builder
@@ -703,6 +712,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => {
             const rounded: number = val < 5 ? 0 : Math.round(val / 5) * 5;
@@ -919,6 +929,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadSpeed(val))
 
@@ -951,6 +962,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadScrollSpeed(val))
 
@@ -1158,8 +1170,8 @@ export struct SettingsView {
             .padding({ left: 12, right: 12 })
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().onInv)
-            .backgroundColor(this.theme().inv)
+            .fontColor(this.theme().onPrimary)
+            .backgroundColor(this.theme().primary)
             .onClick(() => this.applyCustomColor())
         }
         .width('100%')
@@ -1243,8 +1255,8 @@ export struct SettingsView {
           .padding({ left: 12, right: 12 })
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().onInv)
-          .backgroundColor(this.theme().inv)
+          .fontColor(this.theme().onPrimary)
+          .backgroundColor(this.theme().primary)
           .onClick(() => this.onCopyDiagnostics())
       }
       .width('100%')

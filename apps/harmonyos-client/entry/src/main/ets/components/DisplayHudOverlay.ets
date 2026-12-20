@@ -1,10 +1,19 @@
 import { curves } from '@kit.ArkUI';
+import { lanTransportDisplayName } from '../deskmate/LanConnectionManager';
 import {
   projectMomentum,
   REDUCE_MOTION_STORAGE_KEY,
   rubberbandOffset,
   uiSpringAnimateParam
 } from '../deskmate/Motion';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 import { StudioGlyph } from './StudioGlyph';
 
 const IDLE_DIM_DELAY_MS: number = 3500;
@@ -33,17 +42,25 @@ export struct DisplayHudOverlay {
   @Prop linkRttMs: number = -1;
   @Prop decodeAvgMs: number = -1;
   @Prop batteryLevel: number = -1;
+  @Prop activeTransport: string = 'usb';
+  @Prop lanRttMs: number = -1;
+  @Prop lanLossPct: number = 0;
   @Prop @Watch('onBoundsChanged') padLeft: number = 14;
   @Prop @Watch('onBoundsChanged') padRight: number = 14;
   @Prop @Watch('onBoundsChanged') padTop: number = 10;
   @Prop @Watch('onBoundsChanged') padBottom: number = 10;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
 
   onReturnHome: () => void = () => {};
   onSwitchToKeyboard: () => void = () => {};
   onToggleMirrorMode: () => void = () => {};
   onToggleOrientation: () => void = () => {};
   onTogglePenOnlyMode: () => void = () => {};
+  onToggleShowFps: () => void = () => {};
   onToggleMicMute: () => void = () => {};
   onToggleControls: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
@@ -82,6 +99,40 @@ export struct DisplayHudOverlay {
 
   onBoundsChanged(): void {
     this.reclampDockedPosition();
+  }
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private isLanTransport(): boolean {
+    return this.activeTransport.startsWith('lan');
+  }
+
+  private transportShortLabel(): string {
+    if (this.activeTransport === 'lan_udp_fec') {
+      return 'Wi-Fi UDP';
+    }
+    if (this.activeTransport === 'lan_tcp') {
+      return 'Wi-Fi TCP';
+    }
+    if (this.activeTransport === 'lan_connecting') {
+      return 'Wi-Fi 连接中';
+    }
+    return lanTransportDisplayName(this.activeTransport);
+  }
+
+  private effectiveRttMs(): number {
+    return this.isLanTransport() && this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs;
+  }
+
+  private effectiveLossPct(): number {
+    return this.isLanTransport() ? Math.max(this.lanLossPct, this.dropRatePct) : this.dropRatePct;
   }
 
   private pillSize(): number {
@@ -219,7 +270,7 @@ export struct DisplayHudOverlay {
             StudioGlyph({
               name: 'edit',
               glyphSize: 9,
-              color: '#93C5FD'
+              color: this.theme().primary
             })
           }
           .position({ x: this.pillSize() - 13, y: this.pillSize() - 13 })
@@ -314,24 +365,24 @@ export struct DisplayHudOverlay {
         StudioGlyph({
           name: 'edit',
           glyphSize: 15,
-          color: this.penOnlyMode ? '#60A5FA' : '#F4F4F6'
+          color: this.penOnlyMode ? this.theme().onPrimary : '#F4F4F6'
         })
         Text('仅笔防误触')
           .fontSize(this.isPhone ? 12 : 12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.penOnlyMode ? '#DBEAFE' : '#F4F4F6')
+          .fontColor(this.penOnlyMode ? this.theme().onPrimary : '#F4F4F6')
       }
       .alignItems(VerticalAlign.Center)
     }
     .height(this.pillSize())
     .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.penOnlyMode ? '#BF16243A' : '#9914161A')
+    .backgroundColor(this.penOnlyMode ? this.theme().primary : '#9914161A')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
       adaptiveColor: AdaptiveColor.DEFAULT,
       scale: 0.85
     })
-    .border({ width: 0.8, color: this.penOnlyMode ? '#7060A5FA' : '#29FFFFFF' })
+    .border({ width: 0.8, color: this.penOnlyMode ? this.theme().primary : '#29FFFFFF' })
     .borderRadius(999)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .transition(this.hudControlTransition())
@@ -339,6 +390,41 @@ export struct DisplayHudOverlay {
     .onClick(() => {
       this.wakeFromIdle();
       this.onTogglePenOnlyMode();
+    })
+  }
+
+  @Builder
+  private telemetryPillButton() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        StudioGlyph({
+          name: 'performance',
+          glyphSize: 15,
+          color: this.showFps ? this.theme().primary : '#F4F4F6'
+        })
+        Text(this.showFps ? '隐藏性能' : '性能显示')
+          .fontSize(this.isPhone ? 12 : 12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F4F4F6')
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .height(this.pillSize())
+    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
+    .backgroundColor(this.showFps ? this.theme().primarySoft : '#9914161A')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.85
+    })
+    .border({ width: 0.8, color: this.showFps ? this.theme().primary : '#29FFFFFF' })
+    .borderRadius(999)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .transition(this.hudControlTransition())
+    .accessibilityText(this.showFps ? '隐藏性能显示' : '开启性能显示')
+    .onClick(() => {
+      this.wakeFromIdle();
+      this.onToggleShowFps();
     })
   }
 
@@ -489,7 +575,7 @@ export struct DisplayHudOverlay {
         StudioGlyph({
           name: 'display',
           glyphSize: 15,
-          color: this.isMirrorMode ? '#3D82FF' : '#F4F4F6'
+          color: this.isMirrorMode ? this.theme().primary : '#F4F4F6'
         })
         Text(this.isMirrorMode ? '扩展' : '镜像')
           .fontSize(this.isPhone ? 12 : 12.5)
@@ -500,13 +586,13 @@ export struct DisplayHudOverlay {
     }
     .height(this.pillSize())
     .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor('#9914161A')
+    .backgroundColor(this.isMirrorMode ? this.theme().primarySoft : '#9914161A')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
       adaptiveColor: AdaptiveColor.DEFAULT,
       scale: 0.85
     })
-    .border({ width: 0.8, color: this.isMirrorMode ? '#663D82FF' : '#29FFFFFF' })
+    .border({ width: 0.8, color: this.isMirrorMode ? this.theme().primary : '#29FFFFFF' })
     .borderRadius(999)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .transition(this.hudControlTransition())
@@ -549,7 +635,14 @@ export struct DisplayHudOverlay {
           .width(6)
           .height(6)
           .borderRadius(3)
-          .backgroundColor('#3D82FF')
+          .backgroundColor(this.theme().primary)
+        if (this.isLanTransport()) {
+          Text(this.transportShortLabel())
+            .fontSize(this.isPhone ? 10 : 11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().primary)
+          Divider().vertical(true).height(11).color('#26FFFFFF')
+        }
         Row({ space: 3 }) {
           Text(`Rx ${this.rxFps} / Rd ${this.fps}`)
             .fontSize(this.isPhone ? 11 : 12.5)
@@ -589,12 +682,16 @@ export struct DisplayHudOverlay {
         }
       }
       Row({ space: this.isPhone ? 6 : 9 }) {
-        Text(`丢帧 ${this.dropRatePct.toFixed(2)}%`)
+        Text(this.isLanTransport()
+          ? `丢包 ${this.effectiveLossPct().toFixed(2)}%`
+          : `丢帧 ${this.dropRatePct.toFixed(2)}%`)
           .fontSize(this.isPhone ? 10 : 11)
-          .fontColor(this.dropRatePct > 0 ? '#F8717D' : '#A3A6B1')
+          .fontColor(this.effectiveLossPct() > 0 ? '#F8717D' : '#A3A6B1')
           .fontFeature('"tnum" 1')
         Divider().vertical(true).height(10).color('#26FFFFFF')
-        Text(`链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
+        Text(this.isLanTransport()
+          ? `RTT ${this.effectiveRttMs() >= 0 ? this.effectiveRttMs().toFixed(1) + ' ms' : '--'}`
+          : `链路 ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'}`)
           .fontSize(this.isPhone ? 10 : 11)
           .fontColor('#A3A6B1')
           .fontFeature('"tnum" 1')
@@ -657,6 +754,7 @@ export struct DisplayHudOverlay {
               this.orientationPillButton()
             }
             this.keyboardPillButton()
+            this.telemetryPillButton()
             this.penOnlyPillButton()
             if (this.micActive) {
               this.micPillButton()
@@ -674,6 +772,7 @@ export struct DisplayHudOverlay {
               this.micPillButton()
             }
             this.penOnlyPillButton()
+            this.telemetryPillButton()
             this.keyboardPillButton()
             if (!this.isMirrorMode) {
               this.orientationPillButton()
