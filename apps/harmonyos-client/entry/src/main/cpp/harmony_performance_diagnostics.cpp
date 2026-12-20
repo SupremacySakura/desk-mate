@@ -154,6 +154,7 @@ void HarmonyPerformanceDiagnostics::ObserveDecoderRebuild(
     decoder_idr_wait_rejects_ = 0;
     decoder_queue_overflow_drops_ = 0;
     decoder_keyframe_superseded_drops_ = 0;
+    decoder_jitter_ = DecoderJitterSnapshot{};
 }
 
 void HarmonyPerformanceDiagnostics::ResetForNewStream(std::uint64_t now_ns)
@@ -223,6 +224,7 @@ void HarmonyPerformanceDiagnostics::ResetForNewGeneration(std::uint64_t now_ns)
     decoder_idr_wait_rejects_ = 0;
     decoder_queue_overflow_drops_ = 0;
     decoder_keyframe_superseded_drops_ = 0;
+    decoder_jitter_ = DecoderJitterSnapshot{};
     recovery_.reset(now_ns);
 }
 
@@ -329,6 +331,12 @@ void HarmonyPerformanceDiagnostics::ObserveDecoderObservationCounters(
     decoder_idr_wait_rejects_ = idr_wait_rejects;
     decoder_queue_overflow_drops_ = queue_overflow_drops;
     decoder_keyframe_superseded_drops_ = keyframe_superseded_drops;
+}
+
+void HarmonyPerformanceDiagnostics::ObserveDecoderJitter(
+    const DecoderJitterSnapshot &jitter)
+{
+    decoder_jitter_ = jitter;
 }
 
 void HarmonyPerformanceDiagnostics::ObserveRecoveryRequest(
@@ -474,7 +482,32 @@ std::string HarmonyPerformanceDiagnostics::ToJson(std::uint64_t now_ns) const
          << "\"decoderQueueOverflow\":" << decoder_queue_overflow_drops_ << ","
          << "\"decoderKeyframeSuperseded\":"
          << decoder_keyframe_superseded_drops_ << ","
-         << "\"decoderIdrWaitRejects\":" << decoder_idr_wait_rejects_ << "}";
+         << "\"decoderIdrWaitRejects\":" << decoder_idr_wait_rejects_ << ","
+         << "\"decoderJitter\":{"
+         << "\"pushAvgGapMs\":" << JsonDouble(decoder_jitter_.push_avg_gap_ms) << ","
+         << "\"pushMaxGapMs\":" << JsonDouble(decoder_jitter_.push_max_gap_ms) << ","
+         << "\"outMinGapMs\":" << JsonDouble(decoder_jitter_.out_min_gap_ms) << ","
+         << "\"outAvgGapMs\":" << JsonDouble(decoder_jitter_.out_avg_gap_ms) << ","
+         << "\"outMaxGapMs\":" << JsonDouble(decoder_jitter_.out_max_gap_ms) << ","
+         << "\"frames5s\":" << decoder_jitter_.frames_5s << ","
+         << "\"pushJitter2x\":" << decoder_jitter_.push_jitter_2x_frames << ","
+         << "\"pushJitter3x\":" << decoder_jitter_.push_jitter_3x_frames << ","
+         << "\"outJitter2x\":" << decoder_jitter_.out_jitter_2x_frames << ","
+         << "\"outJitter3x\":" << decoder_jitter_.out_jitter_3x_frames << ","
+         << "\"queueWaitAvgMs\":" << JsonDouble(decoder_jitter_.queue_wait_avg_ms) << ","
+         << "\"queueWaitMaxMs\":" << JsonDouble(decoder_jitter_.queue_wait_max_ms) << ","
+         << "\"queueDepthMax\":" << decoder_jitter_.queue_depth_max << ","
+         << "\"winPushMaxGapMs\":" << JsonDouble(decoder_jitter_.win_push_max_gap_ms) << ","
+         << "\"winOutMinGapMs\":" << JsonDouble(decoder_jitter_.win_out_min_gap_ms) << ","
+         << "\"winOutAvgGapMs\":" << JsonDouble(decoder_jitter_.win_out_avg_gap_ms) << ","
+         << "\"winOutMaxGapMs\":" << JsonDouble(decoder_jitter_.win_out_max_gap_ms) << ","
+         << "\"winFrames\":" << decoder_jitter_.win_frames << ","
+         << "\"winPushJitter2x\":" << decoder_jitter_.win_push_jitter_2x_frames << ","
+         << "\"winPushJitter3x\":" << decoder_jitter_.win_push_jitter_3x_frames << ","
+         << "\"winOutJitter2x\":" << decoder_jitter_.win_out_jitter_2x_frames << ","
+         << "\"winOutJitter3x\":" << decoder_jitter_.win_out_jitter_3x_frames << ","
+         << "\"winQueueWaitMaxMs\":" << JsonDouble(decoder_jitter_.win_queue_wait_max_ms)
+         << "}}";
     return json.str();
 }
 

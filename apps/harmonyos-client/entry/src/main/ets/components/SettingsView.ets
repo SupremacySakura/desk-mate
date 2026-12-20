@@ -53,6 +53,7 @@ import {
   DEFAULT_TRACKPAD_SPEED,
   DISPLAY_ORIENTATION_OPTIONS,
   DYNAMIC_RANGE_OPTIONS,
+  evaluateConnectionHealth,
   formatTrackpadScrollSpeed,
   formatTrackpadSpeed,
   LAN_FEC_OPTIONS,
@@ -182,6 +183,12 @@ export struct SettingsView {
   @Prop linkRttMs: number = -1;
   @Prop lanRttMs: number = -1;
   @Prop dropRatePct: number = 0;
+  @Prop lanLossPct: number = 0;
+  @Prop targetRefreshHz: number = 60;
+  @Prop decoderOutMaxGapMs: number = 0;
+  @Prop decoderPushMaxGapMs: number = 0;
+  @Prop waitingForKeyframe: boolean = false;
+  @Prop recovering: boolean = false;
   @Prop copiedSummary: boolean = false;
 
   @Prop activeCodec: string = '';
@@ -296,19 +303,22 @@ export struct SettingsView {
   }
 
   private diagHeadline(): string {
-    if (!this.isConnected) {
-      return '● 等待连接';
-    }
-    const rtt: number = this.activeTransport.startsWith('lan') && this.lanRttMs >= 0
-      ? this.lanRttMs
-      : this.linkRttMs;
-    if (this.frameReady && (rtt < 0 || rtt <= 15) && this.dropRatePct < 2) {
-      return '● 连接非常稳定';
-    }
-    if (this.frameReady && (rtt < 0 || rtt <= 35)) {
-      return '● 连接良好';
-    }
-    return '● 存在波动';
+    const isLan: boolean = this.activeTransport.startsWith('lan');
+    const rtt: number = isLan && this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs;
+    const loss: number = isLan ? Math.max(this.lanLossPct, this.dropRatePct) : this.dropRatePct;
+    return evaluateConnectionHealth({
+      connected: this.isConnected,
+      frameReady: this.frameReady,
+      channelLabel: lanTransportDisplayName(this.activeTransport),
+      rttMs: rtt,
+      lossPct: loss,
+      fps: this.fps,
+      targetRefreshHz: this.targetRefreshHz,
+      decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+      decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+      waitingForKeyframe: this.waitingForKeyframe,
+      recovering: this.recovering
+    }).title;
   }
 
   private diagSummaryLine(): string {

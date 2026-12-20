@@ -113,10 +113,16 @@ void VideoDecoder::Wake()
     control_cv_.notify_one();
 }
 
-void VideoDecoder::Enqueue(Event event)
+void VideoDecoder::Enqueue(Event event, bool count_input, bool count_output)
 {
     {
         std::lock_guard lock(mutex_);
+        if (count_input) {
+            ++stats_.input_callbacks;
+        }
+        if (count_output) {
+            ++stats_.output_callbacks;
+        }
         if (events_.size() > 256) {
             events_.pop_front();
             ++stats_.stale_callbacks;
@@ -169,15 +175,11 @@ void VideoDecoder::OnNeedInputBuffer(OH_AVCodec *, std::uint32_t index,
     if (self == nullptr) {
         return;
     }
-    {
-        std::lock_guard lock(self->mutex_);
-        ++self->stats_.input_callbacks;
-    }
     Event event;
     event.kind = Event::Kind::InputReady;
     event.index = index;
     event.buffer = buffer;
-    self->Enqueue(event);
+    self->Enqueue(event, /*count_input=*/true, /*count_output=*/false);
 }
 
 void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
@@ -186,10 +188,6 @@ void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
     auto *self = static_cast<VideoDecoder *>(user_data);
     if (self == nullptr) {
         return;
-    }
-    {
-        std::lock_guard lock(self->mutex_);
-        ++self->stats_.output_callbacks;
     }
     Event event;
     event.kind = Event::Kind::OutputReady;
@@ -201,7 +199,7 @@ void VideoDecoder::OnNewOutputBuffer(OH_AVCodec *, std::uint32_t index,
             event.pts_us = attr.pts;
         }
     }
-    self->Enqueue(event);
+    self->Enqueue(event, /*count_input=*/false, /*count_output=*/true);
 }
 
 const HardwareCapabilities &VideoDecoder::ProbeHardwareCapabilities()
@@ -395,14 +393,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool l
         consecutive_errors_ = 0;
         needs_recovery_.store(false, std::memory_order_release);
         last_render_target_ns_ = 0;
-        last_push_ns_ = 0;
-        last_out_ns_ = 0;
-        win_start_ns_ = 0;
-        win_frames_ = 0;
-        win_push_max_ns_ = 0;
-        win_out_min_ns_ = 0;
-        win_out_max_ns_ = 0;
-        win_out_sum_ns_ = 0;
+        jitter_tracker_.Reset(config.frame_rate);
         inflight_pts_ns_.clear();
         pending_keyframe_pts_us_.clear();
         decode_ema_ms_ = -1.0;
@@ -554,13 +545,6 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
     const std::int64_t push_now_ns = NowNs();
     {
         std::lock_guard lock(mutex_);
-        if (last_push_ns_ > 0 && push_now_ns > last_push_ns_) {
-            const std::int64_t gap = push_now_ns - last_push_ns_;
-            if (gap > win_push_max_ns_) {
-                win_push_max_ns_ = gap;
-            }
-        }
-        last_push_ns_ = push_now_ns;
         const VideoPushOutcome outcome = ApplyVideoDecoderPush(
             recovery_policy_, push_counters_, queued_.size(), push_now_ns,
             keyframe, lan_mode_);
@@ -582,9 +566,11 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
             queued_.clear();
         }
         if (outcome.decision != VideoPushDecision::Enqueue) {
+            jitter_tracker_.OnPush(push_now_ns, queued_.size());
             return true;
         }
-        queued_.push_back(PendingFrame{std::move(access_unit), pts_us, keyframe});
+        queued_.push_back(PendingFrame{std::move(access_unit), pts_us, push_now_ns, keyframe});
+        jitter_tracker_.OnPush(push_now_ns, queued_.size());
     }
     // Wake the dedicated decoder control thread immediately without blocking
     // the USB I/O thread on OH_VideoDecoder or SurfaceFlinger calls.
@@ -752,26 +738,37 @@ void VideoDecoder::ControlLoop()
 void VideoDecoder::DrainEventsAndPump()
 {
     std::deque<Event> events;
+    bool has_input_ready = false;
+    bool has_error = false;
     {
         std::lock_guard lock(mutex_);
         events.swap(events_);
+        for (const Event &event : events) {
+            if (event.kind == Event::Kind::InputReady) {
+                if (input_ready_.size() > 32) {
+                    input_ready_.pop_front();
+                    ++stats_.stale_callbacks;
+                }
+                input_ready_.emplace_back(event.index, event.buffer);
+                has_input_ready = true;
+            } else if (event.kind == Event::Kind::Error) {
+                has_error = true;
+            }
+        }
+    }
+    // Feed queued access units immediately before blocking on output rendering
+    // so the hardware decoder pipeline does not stall behind SurfaceFlinger calls.
+    if (has_input_ready && !has_error &&
+        codec_ != nullptr && open_.load(std::memory_order_acquire)) {
+        PumpFrames();
     }
     for (const Event &event : events) {
         if (codec_ == nullptr || !open_.load(std::memory_order_acquire)) {
             return;
         }
         switch (event.kind) {
-            case Event::Kind::InputReady: {
-                {
-                    std::lock_guard lock(mutex_);
-                    if (input_ready_.size() > 32) {
-                        input_ready_.pop_front();
-                        ++stats_.stale_callbacks;
-                    }
-                    input_ready_.emplace_back(event.index, event.buffer);
-                }
+            case Event::Kind::InputReady:
                 break;
-            }
             case Event::Kind::OutputReady: {
                 // Keep output spacing bounded against sub-frame USB bursts so
                 // two decoded frames do not collapse into the same panel VSync.
@@ -808,11 +805,7 @@ void VideoDecoder::DrainEventsAndPump()
                     }
                 } else {
                     bool log_window = false;
-                    double fps_5s = 0.0;
-                    double push_max_ms = 0.0;
-                    double out_min_ms = 0.0;
-                    double out_avg_ms = 0.0;
-                    double out_max_ms = 0.0;
+                    DecoderJitterSnapshot jitter_snap{};
                     std::uint64_t rendered = 0;
                     std::uint64_t dropped = 0;
                     std::uint64_t errors = 0;
@@ -849,59 +842,35 @@ void VideoDecoder::DrainEventsAndPump()
                                 }
                             }
                         }
-                        if (win_start_ns_ == 0) {
-                            win_start_ns_ = now_ns;
-                        }
-                        if (last_out_ns_ > 0 && now_ns > last_out_ns_) {
-                            const std::int64_t gap = now_ns - last_out_ns_;
-                            win_out_sum_ns_ += gap;
-                            if (win_out_min_ns_ == 0 || gap < win_out_min_ns_) {
-                                win_out_min_ns_ = gap;
-                            }
-                            if (gap > win_out_max_ns_) {
-                                win_out_max_ns_ = gap;
-                            }
-                        }
-                        last_out_ns_ = now_ns;
-                        ++win_frames_;
-                        const std::int64_t elapsed_ns = now_ns - win_start_ns_;
-                        if (elapsed_ns >= 5'000'000'000LL) {
-                            fps_5s = static_cast<double>(win_frames_) *
-                                     1'000'000'000.0 /
-                                     static_cast<double>(elapsed_ns);
-                            push_max_ms = static_cast<double>(win_push_max_ns_) / 1'000'000.0;
-                            out_min_ms = static_cast<double>(win_out_min_ns_) / 1'000'000.0;
-                            out_avg_ms = win_frames_ > 0
-                                             ? (static_cast<double>(win_out_sum_ns_) /
-                                                static_cast<double>(win_frames_) / 1'000'000.0)
-                                             : 0.0;
-                            out_max_ms = static_cast<double>(win_out_max_ns_) / 1'000'000.0;
-                            stats_.push_max_gap_ms = push_max_ms;
-                            stats_.out_min_gap_ms = out_min_ms;
-                            stats_.out_avg_gap_ms = out_avg_ms;
-                            stats_.out_max_gap_ms = out_max_ms;
-                            stats_.frames_5s = win_frames_;
+                        if (jitter_tracker_.OnOutput(now_ns)) {
+                            jitter_snap = jitter_tracker_.snapshot();
                             rendered = stats_.frames_rendered;
                             dropped = stats_.frames_dropped;
                             errors = stats_.output_errors;
-                            win_start_ns_ = now_ns;
-                            win_frames_ = 0;
-                            win_push_max_ns_ = 0;
-                            win_out_min_ns_ = 0;
-                            win_out_max_ns_ = 0;
-                            win_out_sum_ns_ = 0;
                             log_window = true;
                         }
                     }
                     if (log_window) {
                         OH_LOG_INFO(LOG_APP,
                                     "jitter5s fps=%{public}.2f target=%{public}.2f "
-                                    "pushMax=%{public}.2fms out(min=%{public}.2f "
-                                    "avg=%{public}.2f max=%{public}.2f)ms "
+                                    "push(avg=%{public}.2f max=%{public}.2f j2=%{public}llu j3=%{public}llu) "
+                                    "out(min=%{public}.2f avg=%{public}.2f max=%{public}.2f j2=%{public}llu j3=%{public}llu) "
+                                    "qWait(avg=%{public}.2f max=%{public}.2f depthMax=%{public}u) "
                                     "rendered=%{public}llu dropped=%{public}llu "
                                     "err=%{public}llu",
-                                    fps_5s, config_.frame_rate, push_max_ms,
-                                    out_min_ms, out_avg_ms, out_max_ms,
+                                    jitter_snap.fps_5s, config_.frame_rate,
+                                    jitter_snap.push_avg_gap_ms,
+                                    jitter_snap.push_max_gap_ms,
+                                    static_cast<unsigned long long>(jitter_snap.push_jitter_2x_frames),
+                                    static_cast<unsigned long long>(jitter_snap.push_jitter_3x_frames),
+                                    jitter_snap.out_min_gap_ms,
+                                    jitter_snap.out_avg_gap_ms,
+                                    jitter_snap.out_max_gap_ms,
+                                    static_cast<unsigned long long>(jitter_snap.out_jitter_2x_frames),
+                                    static_cast<unsigned long long>(jitter_snap.out_jitter_3x_frames),
+                                    jitter_snap.queue_wait_avg_ms,
+                                    jitter_snap.queue_wait_max_ms,
+                                    jitter_snap.queue_depth_max,
                                     static_cast<unsigned long long>(rendered),
                                     static_cast<unsigned long long>(dropped),
                                     static_cast<unsigned long long>(errors));
@@ -918,18 +887,26 @@ void VideoDecoder::DrainEventsAndPump()
                 break;
             }
             case Event::Kind::StreamChanged: {
-                std::lock_guard lock(mutex_);
-                ++stats_.stream_changes;
-                if (event.width > 0) {
-                    stats_.width = event.width;
+                std::int32_t log_w = 0;
+                std::int32_t log_h = 0;
+                std::int32_t log_fmt = 0;
+                {
+                    std::lock_guard lock(mutex_);
+                    ++stats_.stream_changes;
+                    if (event.width > 0) {
+                        stats_.width = event.width;
+                    }
+                    if (event.height > 0) {
+                        stats_.height = event.height;
+                    }
+                    stats_.pixel_format = event.pixel_format;
+                    log_w = stats_.width;
+                    log_h = stats_.height;
+                    log_fmt = stats_.pixel_format;
                 }
-                if (event.height > 0) {
-                    stats_.height = event.height;
-                }
-                stats_.pixel_format = event.pixel_format;
                 OH_LOG_INFO(LOG_APP,
                             "stream changed %{public}dx%{public}d format=%{public}d",
-                            stats_.width, stats_.height, stats_.pixel_format);
+                            log_w, log_h, log_fmt);
                 break;
             }
         }
@@ -952,6 +929,7 @@ void VideoDecoder::PumpFrames()
             }
             frame = std::move(queued_.front());
             queued_.pop_front();
+            jitter_tracker_.OnQueuePop(frame.enqueued_ns, NowNs());
             index = input_ready_.front().first;
             buffer = input_ready_.front().second;
             input_ready_.pop_front();
@@ -965,7 +943,32 @@ void VideoDecoder::PumpFrames()
 VideoDecoder::Stats VideoDecoder::stats() const
 {
     std::lock_guard lock(mutex_);
-    return stats_;
+    Stats out = stats_;
+    const DecoderJitterSnapshot jitter = jitter_tracker_.snapshot();
+    out.push_max_gap_ms = jitter.push_max_gap_ms;
+    out.push_avg_gap_ms = jitter.push_avg_gap_ms;
+    out.out_min_gap_ms = jitter.out_min_gap_ms;
+    out.out_avg_gap_ms = jitter.out_avg_gap_ms;
+    out.out_max_gap_ms = jitter.out_max_gap_ms;
+    out.frames_5s = jitter.frames_5s;
+    out.push_jitter_2x_frames = jitter.push_jitter_2x_frames;
+    out.push_jitter_3x_frames = jitter.push_jitter_3x_frames;
+    out.out_jitter_2x_frames = jitter.out_jitter_2x_frames;
+    out.out_jitter_3x_frames = jitter.out_jitter_3x_frames;
+    out.queue_wait_avg_ms = jitter.queue_wait_avg_ms;
+    out.queue_wait_max_ms = jitter.queue_wait_max_ms;
+    out.queue_depth_max = jitter.queue_depth_max;
+    out.win_push_max_gap_ms = jitter.win_push_max_gap_ms;
+    out.win_out_min_gap_ms = jitter.win_out_min_gap_ms;
+    out.win_out_avg_gap_ms = jitter.win_out_avg_gap_ms;
+    out.win_out_max_gap_ms = jitter.win_out_max_gap_ms;
+    out.win_frames = jitter.win_frames;
+    out.win_push_jitter_2x_frames = jitter.win_push_jitter_2x_frames;
+    out.win_push_jitter_3x_frames = jitter.win_push_jitter_3x_frames;
+    out.win_out_jitter_2x_frames = jitter.win_out_jitter_2x_frames;
+    out.win_out_jitter_3x_frames = jitter.win_out_jitter_3x_frames;
+    out.win_queue_wait_max_ms = jitter.win_queue_wait_max_ms;
+    return out;
 }
 
 std::string VideoDecoder::last_error() const

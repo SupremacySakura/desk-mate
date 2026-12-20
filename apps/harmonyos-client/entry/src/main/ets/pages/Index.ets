@@ -353,6 +353,10 @@ struct Index {
   @State private bitrateMbps: number = 0;
   @State private decodeAvgMs: number = -1;
   @State private linkRttMs: number = -1;
+  @State private decoderOutMaxGapMs: number = 0;
+  @State private decoderPushMaxGapMs: number = 0;
+  @State private decoderWaitingForKeyframe: boolean = false;
+  @State private effectiveTargetRefreshHz: number = 60;
   @State private batteryLevel: number = -1;
   @State private activeCodec: string = '';
   @State private activeResolution: string = '';
@@ -1572,7 +1576,18 @@ struct Index {
         parsed.decoderKeyframesRendered || 0,
         parsed.decoderOpens || 0,
         parsed.workModeAckRevision || 0,
-        now
+        now,
+        {
+          inForegroundWithSurface: inForegroundWithSurface,
+          workMode: parsed.workMode || this.currentWorkMode,
+          framesReceived: receivedNow,
+          framesRendered: renderedNow,
+          framesDroppedWaitingKeyframe: parsed.decoderWaitingKeyframeDrops || 0,
+          lanUnrecoverable: parsed.lanUnrecoverable || 0,
+          decoderRecoveries: parsed.decoderRecoveries || 0,
+          waitingForKeyframe: parsed.decoderWaitingForKeyframe === true,
+          reconnectPending: this.displayReconnectPending
+        }
       );
       this.syncDisplayTransitionUi();
 
@@ -1851,6 +1866,10 @@ struct Index {
       this.bitrateMbps = 0;
       this.decodeAvgMs = -1;
       this.linkRttMs = -1;
+      this.decoderOutMaxGapMs = 0;
+      this.decoderPushMaxGapMs = 0;
+      this.decoderWaitingForKeyframe = false;
+      this.effectiveTargetRefreshHz = 60;
       this.activeCodec = '';
       this.activeResolution = '';
       this.droppedFrames = 0;
@@ -2013,6 +2032,24 @@ struct Index {
     this.linkRttMs = (parsed.linkRttMs !== undefined && parsed.linkRttMs >= 0)
       ? parsed.linkRttMs
       : -1;
+    const outMaxCandidate: number = Math.max(
+      parsed.decoderOutMaxGapMs || 0,
+      parsed.decoderWinOutMaxGapMs || 0
+    );
+    const pushMaxCandidate: number = Math.max(
+      parsed.decoderPushMaxGapMs || 0,
+      parsed.decoderWinPushMaxGapMs || 0
+    );
+    this.decoderOutMaxGapMs = outMaxCandidate > 0 ? outMaxCandidate : 0;
+    this.decoderPushMaxGapMs = pushMaxCandidate > 0 ? pushMaxCandidate : 0;
+    this.decoderWaitingForKeyframe = parsed.decoderWaitingForKeyframe === true;
+    const refreshCandidate: number =
+      parsed.preferredRefreshHz !== undefined && parsed.preferredRefreshHz > 0
+        ? parsed.preferredRefreshHz
+        : (parsed.displayRefreshHz !== undefined && parsed.displayRefreshHz > 0
+          ? parsed.displayRefreshHz
+          : this.preferredRefreshHz);
+    this.effectiveTargetRefreshHz = refreshCandidate > 0 ? refreshCandidate : 60;
     this.refreshBatteryLevel(false);
 
     const now: number = Date.now();
@@ -3473,11 +3510,24 @@ struct Index {
       return rows;
     }
     const dropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
+    const pushAvg: string = (parsed.decoderPushAvgGapMs || 0).toFixed(2);
     const pushMax: string = (parsed.decoderPushMaxGapMs || 0).toFixed(2);
+    const winPushMax: string = (parsed.decoderWinPushMaxGapMs || 0).toFixed(2);
     const outMin: string = (parsed.decoderOutMinGapMs || 0).toFixed(2);
     const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
     const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
+    const winOutMax: string = (parsed.decoderWinOutMaxGapMs || 0).toFixed(2);
+    const qWaitAvg: string = (parsed.decoderQueueWaitAvgMs || 0).toFixed(2);
+    const qWaitMax: string = (parsed.decoderQueueWaitMaxMs || 0).toFixed(2);
     const refreshLabel: string = parsed.preferredRefreshLabel || refreshDisplayName(this.preferredRefreshHz);
+    const isLanRow: boolean =
+      this.lanSessionActive ||
+      this.activeTransport.startsWith('lan') ||
+      (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+    const rowRttMs: number = isLanRow
+      ? (this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs)
+      : this.linkRttMs;
+    const rowRttLabel: string = isLanRow ? 'LAN RTT' : 'USB RTT';
     const rows: Array<DiagnosticRow> = [
       { label: '连接状态', value: this.statusTitle() },
       { label: '传输通道', value: lanTransportDisplayName(this.activeTransport) },
@@ -3508,8 +3558,8 @@ struct Index {
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
-      { label: '链路与解码延迟', value: `USB RTT ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
-      { label: '解码抖动(5s)', value: `pushMax ${pushMax}ms · out ${outMin}/${outAvg}/${outMax}ms (${parsed.decoderFrames5s || 0}帧)` },
+      { label: '链路与解码延迟', value: `${rowRttLabel} ${rowRttMs >= 0 ? rowRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
+      { label: '解码抖动(5s)', value: `push ${pushAvg}/${pushMax}ms (实时${winPushMax}ms, 2x:${parsed.decoderPushJitter2x || 0} 3x:${parsed.decoderPushJitter3x || 0}) · out ${outMin}/${outAvg}/${outMax}ms (实时${winOutMax}ms, 2x:${parsed.decoderOutJitter2x || 0} 3x:${parsed.decoderOutJitter3x || 0}) · 排队 ${qWaitAvg}/${qWaitMax}ms (深${parsed.decoderQueueDepthMax || 0}) · ${parsed.decoderFrames5s || 0}帧` },
       { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
@@ -3788,6 +3838,12 @@ struct Index {
           linkRttMs: this.linkRttMs,
           lanRttMs: this.lanRttMs,
           dropRatePct: this.dropRatePct,
+          lanLossPct: this.lanLossPct,
+          targetRefreshHz: this.effectiveTargetRefreshHz,
+          decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+          decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          waitingForKeyframe: this.decoderWaitingForKeyframe,
+          recovering: this.displayTransitionVisible || this.displayReconnectPending,
           copiedSummary: this.copiedDiagnosticSummary,
           activeCodec: this.activeCodec,
           activeResolution: this.activeResolution,
@@ -3940,6 +3996,11 @@ struct Index {
           lanRttMs: this.lanRttMs,
           dropRatePct: this.dropRatePct,
           lanLossPct: this.lanLossPct,
+          targetRefreshHz: this.effectiveTargetRefreshHz,
+          decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+          decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          waitingForKeyframe: this.decoderWaitingForKeyframe,
+          recovering: this.displayTransitionVisible || this.displayReconnectPending,
           copiedSummary: this.copiedDiagnosticSummary,
           hasInspectedCard: this.inspectedCard !== undefined,
           inspectedCard: this.inspectedCard ?? EMPTY_COMPUTER_CARD,

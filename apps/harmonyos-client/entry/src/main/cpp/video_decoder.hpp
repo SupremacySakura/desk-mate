@@ -14,6 +14,7 @@
 #include <multimedia/player_framework/native_avcodec_base.h>
 #include <multimedia/player_framework/native_avcodec_videodecoder.h>
 
+#include "harmony_performance_diagnostics.hpp"
 #include "video_recovery_policy.hpp"
 
 namespace deskmate::device {
@@ -86,10 +87,28 @@ public:
         std::int32_t height = 0;
         std::int32_t pixel_format = 0;
         double push_max_gap_ms = 0.0;
+        double push_avg_gap_ms = 0.0;
         double out_min_gap_ms = 0.0;
         double out_avg_gap_ms = 0.0;
         double out_max_gap_ms = 0.0;
         std::uint64_t frames_5s = 0;
+        std::uint64_t push_jitter_2x_frames = 0;
+        std::uint64_t push_jitter_3x_frames = 0;
+        std::uint64_t out_jitter_2x_frames = 0;
+        std::uint64_t out_jitter_3x_frames = 0;
+        double queue_wait_avg_ms = 0.0;
+        double queue_wait_max_ms = 0.0;
+        std::uint32_t queue_depth_max = 0;
+        double win_push_max_gap_ms = 0.0;
+        double win_out_min_gap_ms = 0.0;
+        double win_out_avg_gap_ms = 0.0;
+        double win_out_max_gap_ms = 0.0;
+        std::uint64_t win_frames = 0;
+        std::uint64_t win_push_jitter_2x_frames = 0;
+        std::uint64_t win_push_jitter_3x_frames = 0;
+        std::uint64_t win_out_jitter_2x_frames = 0;
+        std::uint64_t win_out_jitter_3x_frames = 0;
+        double win_queue_wait_max_ms = 0.0;
         double decode_avg_ms = -1.0;
     };
 
@@ -123,6 +142,7 @@ private:
     struct PendingFrame {
         std::vector<std::uint8_t> bytes;
         std::int64_t pts_us = 0;
+        std::int64_t enqueued_ns = 0;
         bool keyframe = false;
     };
 
@@ -156,7 +176,7 @@ private:
     void PumpFrames();
     void NoteResult(const char *operation, OH_AVErrCode result);
     void MarkRecoveryNeeded(const char *reason);
-    void Enqueue(Event event);
+    void Enqueue(Event event, bool count_input = false, bool count_output = false);
     void Wake();
     void SetError(std::string message);
     void ApplySurfaceColorSpace(void *native_window);
@@ -175,14 +195,7 @@ private:
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
     std::int64_t last_render_target_ns_ = 0;
-    std::int64_t last_push_ns_ = 0;
-    std::int64_t last_out_ns_ = 0;
-    std::int64_t win_start_ns_ = 0;
-    std::uint64_t win_frames_ = 0;
-    std::int64_t win_push_max_ns_ = 0;
-    std::int64_t win_out_min_ns_ = 0;
-    std::int64_t win_out_max_ns_ = 0;
-    std::int64_t win_out_sum_ns_ = 0;
+    DecoderJitterTracker jitter_tracker_{};
 
     mutable std::mutex mutex_;
     std::condition_variable control_cv_;

@@ -9,7 +9,11 @@ import {
   resolveOinkPalette,
   SYSTEM_DARK_MODE_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
-import { DiagnosticRow } from '../deskmate/UiModels';
+import {
+  ConnectionHealthResult,
+  DiagnosticRow,
+  evaluateConnectionHealth
+} from '../deskmate/UiModels';
 import { ComputerCardModel, EMPTY_COMPUTER_CARD } from './HomeView';
 import { StudioGlyph } from './StudioGlyph';
 
@@ -70,6 +74,11 @@ export struct DiagnosticsView {
   @Prop lanRttMs: number = -1;
   @Prop dropRatePct: number = 0;
   @Prop lanLossPct: number = 0;
+  @Prop targetRefreshHz: number = 60;
+  @Prop decoderOutMaxGapMs: number = 0;
+  @Prop decoderPushMaxGapMs: number = 0;
+  @Prop waitingForKeyframe: boolean = false;
+  @Prop recovering: boolean = false;
   @Prop copiedSummary: boolean = false;
   @Prop rows: Array<DiagnosticRow> = [];
   @Prop hasInspectedCard: boolean = false;
@@ -147,12 +156,27 @@ export struct DiagnosticsView {
     return this.dropRatePct;
   }
 
+  private connectionHealth(): ConnectionHealthResult {
+    return evaluateConnectionHealth({
+      connected: this.isConnectedActive() && !this.isInspectingOtherDevice(),
+      frameReady: this.frameReady,
+      channelLabel: lanTransportDisplayName(this.activeTransport),
+      rttMs: this.effectiveRttMs(),
+      lossPct: this.effectiveLossPct(),
+      fps: this.fps,
+      targetRefreshHz: this.targetRefreshHz,
+      decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+      decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+      waitingForKeyframe: this.waitingForKeyframe,
+      recovering: this.recovering
+    });
+  }
+
   private stabilityPct(): number {
     if (this.isInspectingOtherDevice() || !this.isConnectedActive()) {
       return -1;
     }
-    const loss: number = this.effectiveLossPct();
-    return Math.max(0, Math.min(100, Math.round(100 - loss)));
+    return this.connectionHealth().stabilityPct;
   }
 
   private healthTitle(): string {
@@ -168,18 +192,7 @@ export struct DiagnosticsView {
       }
       return '● 未连接 · 离线';
     }
-    if (!this.isConnectedActive()) {
-      return '● 等待连接';
-    }
-    const rtt: number = this.effectiveRttMs();
-    const stab: number = this.stabilityPct();
-    if (this.frameReady && (rtt < 0 || rtt <= 15) && stab >= 98) {
-      return '● 连接非常稳定';
-    }
-    if (this.frameReady && (rtt < 0 || rtt <= 35) && stab >= 92) {
-      return '● 连接良好';
-    }
-    return '● 存在波动';
+    return this.connectionHealth().title;
   }
 
   private healthColor(): string {
@@ -192,8 +205,7 @@ export struct DiagnosticsView {
     if (!this.isConnectedActive()) {
       return this.theme().text2;
     }
-    const title: string = this.healthTitle();
-    if (title.includes('波动')) {
+    if (this.connectionHealth().isUnstable) {
       return this.theme().unpaired;
     }
     return this.theme().onlineText;
@@ -212,14 +224,7 @@ export struct DiagnosticsView {
       }
       return '当前未与该设备建立连接 · 请确认电脑端已开启且处于同一局域网';
     }
-    if (!this.isConnectedActive()) {
-      return '请使用 USB 数据线直连，或在首页通过局域网配对电脑';
-    }
-    const ch: string = lanTransportDisplayName(this.activeTransport);
-    if (this.frameReady && this.fps > 0) {
-      return `${ch} · ${this.fps} FPS 流畅运行`;
-    }
-    return `${ch} · 正在同步画面参数`;
+    return this.connectionHealth().subtitle;
   }
 
   private channelValueText(): string {

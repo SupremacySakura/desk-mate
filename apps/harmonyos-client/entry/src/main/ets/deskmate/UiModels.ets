@@ -48,6 +48,32 @@ export interface EnginePerformanceReconnect {
   lastSource?: string;
 }
 
+export interface EnginePerformanceDecoderJitter {
+  pushAvgGapMs?: number;
+  pushMaxGapMs?: number;
+  outMinGapMs?: number;
+  outAvgGapMs?: number;
+  outMaxGapMs?: number;
+  frames5s?: number;
+  pushJitter2x?: number;
+  pushJitter3x?: number;
+  outJitter2x?: number;
+  outJitter3x?: number;
+  queueWaitAvgMs?: number;
+  queueWaitMaxMs?: number;
+  queueDepthMax?: number;
+  winPushMaxGapMs?: number;
+  winOutMinGapMs?: number;
+  winOutAvgGapMs?: number;
+  winOutMaxGapMs?: number;
+  winFrames?: number;
+  winPushJitter2x?: number;
+  winPushJitter3x?: number;
+  winOutJitter2x?: number;
+  winOutJitter3x?: number;
+  winQueueWaitMaxMs?: number;
+}
+
 export interface EnginePerformance {
   streamId?: number;
   generation?: number;
@@ -87,6 +113,7 @@ export interface EnginePerformance {
   decoderQueueOverflow?: number;
   decoderKeyframeSuperseded?: number;
   decoderIdrWaitRejects?: number;
+  decoderJitter?: EnginePerformanceDecoderJitter;
 }
 
 export interface EngineSnapshot {
@@ -115,10 +142,23 @@ export interface EngineSnapshot {
   decoderDeferredIdrPending?: boolean;
   decoderErrors?: number;
   decoderPushMaxGapMs?: number;
+  decoderPushAvgGapMs?: number;
   decoderOutMinGapMs?: number;
   decoderOutAvgGapMs?: number;
   decoderOutMaxGapMs?: number;
   decoderFrames5s?: number;
+  decoderPushJitter2x?: number;
+  decoderPushJitter3x?: number;
+  decoderOutJitter2x?: number;
+  decoderOutJitter3x?: number;
+  decoderQueueWaitAvgMs?: number;
+  decoderQueueWaitMaxMs?: number;
+  decoderQueueDepthMax?: number;
+  decoderWinPushMaxGapMs?: number;
+  decoderWinOutMinGapMs?: number;
+  decoderWinOutAvgGapMs?: number;
+  decoderWinOutMaxGapMs?: number;
+  decoderWinFrames?: number;
   decodeAvgMs?: number;
   linkRttMs?: number;
   decoderOpens: number;
@@ -246,6 +286,131 @@ export function normalizeStreamQualityPreset(value: number): number {
 
 export function streamQualityDisplayName(preset: number): string {
   return normalizeStreamQualityPreset(preset) === 1 ? '文字清晰' : '标准';
+}
+
+export interface ConnectionHealthInput {
+  connected: boolean;
+  frameReady: boolean;
+  channelLabel: string;
+  rttMs: number;
+  lossPct: number;
+  fps: number;
+  targetRefreshHz: number;
+  decoderOutMaxGapMs: number;
+  decoderPushMaxGapMs: number;
+  waitingForKeyframe: boolean;
+  recovering: boolean;
+}
+
+export interface ConnectionHealthResult {
+  stabilityPct: number;
+  title: string;
+  subtitle: string;
+  isUnstable: boolean;
+  hasSevereJitter: boolean;
+  hasModerateJitter: boolean;
+  worstGapMs: number;
+}
+
+export function evaluateConnectionHealth(input: ConnectionHealthInput): ConnectionHealthResult {
+  if (!input.connected) {
+    return {
+      stabilityPct: -1,
+      title: '● 等待连接',
+      subtitle: '请使用 USB 数据线直连，或在首页通过局域网配对电脑',
+      isUnstable: false,
+      hasSevereJitter: false,
+      hasModerateJitter: false,
+      worstGapMs: 0
+    };
+  }
+
+  const rawHz: number = input.targetRefreshHz > 0 ? input.targetRefreshHz : 60;
+  const effectiveHz: number = Math.max(24, Math.min(240, rawHz >= 1000 ? rawHz / 100 : rawHz));
+  const idealIntervalMs: number = 1000 / effectiveHz;
+  const outMax: number = input.decoderOutMaxGapMs > 0 ? input.decoderOutMaxGapMs : 0;
+  const pushMax: number = input.decoderPushMaxGapMs > 0 ? input.decoderPushMaxGapMs : 0;
+  const worstGapMs: number = Math.max(outMax, pushMax);
+  const severeJitter: boolean = worstGapMs >= Math.max(35, idealIntervalMs * 3.0);
+  const moderateJitter: boolean =
+    !severeJitter && worstGapMs >= Math.max(26, idealIntervalMs * 2.2);
+
+  const loss: number = input.lossPct > 0 ? input.lossPct : 0;
+  let stabilityPct: number = Math.max(0, Math.min(100, Math.round(100 - loss)));
+  if (input.recovering || input.waitingForKeyframe) {
+    stabilityPct = Math.min(stabilityPct, 70);
+  } else if (severeJitter) {
+    const excessPenalty: number = Math.min(25, Math.round((worstGapMs / idealIntervalMs - 2) * 5));
+    stabilityPct = Math.min(stabilityPct, Math.max(40, 85 - excessPenalty));
+  } else if (moderateJitter) {
+    stabilityPct = Math.min(stabilityPct, 91);
+  }
+
+  const ch: string = input.channelLabel;
+  if (input.waitingForKeyframe || input.recovering) {
+    return {
+      stabilityPct: stabilityPct,
+      title: '● 存在波动',
+      subtitle: input.waitingForKeyframe
+        ? `${ch} · 正在等待关键帧恢复画面`
+        : `${ch} · 正在恢复画面连接`,
+      isUnstable: true,
+      hasSevereJitter: severeJitter,
+      hasModerateJitter: moderateJitter,
+      worstGapMs: worstGapMs
+    };
+  }
+
+  if (severeJitter) {
+    return {
+      stabilityPct: stabilityPct,
+      title: '● 存在波动',
+      subtitle: `${ch} · 帧间隔波动较大（峰值 ${worstGapMs.toFixed(1)} ms）`,
+      isUnstable: true,
+      hasSevereJitter: true,
+      hasModerateJitter: false,
+      worstGapMs: worstGapMs
+    };
+  }
+
+  if (input.frameReady && !moderateJitter &&
+      (input.rttMs < 0 || input.rttMs <= 15) && stabilityPct >= 98) {
+    return {
+      stabilityPct: stabilityPct,
+      title: '● 连接非常稳定',
+      subtitle: input.fps > 0 ? `${ch} · ${input.fps} FPS 流畅运行` : `${ch} · 正在同步画面参数`,
+      isUnstable: false,
+      hasSevereJitter: false,
+      hasModerateJitter: false,
+      worstGapMs: worstGapMs
+    };
+  }
+
+  if (input.frameReady && (input.rttMs < 0 || input.rttMs <= 35) && stabilityPct >= 91) {
+    return {
+      stabilityPct: stabilityPct,
+      title: '● 连接良好',
+      subtitle: moderateJitter
+        ? `${ch} · ${input.fps > 0 ? `${input.fps} FPS · ` : ''}帧间隔偶有波动（峰值 ${worstGapMs.toFixed(1)} ms）`
+        : (input.fps > 0 ? `${ch} · ${input.fps} FPS 稳定运行` : `${ch} · 正在同步画面参数`),
+      isUnstable: false,
+      hasSevereJitter: false,
+      hasModerateJitter: moderateJitter,
+      worstGapMs: worstGapMs
+    };
+  }
+
+  return {
+    stabilityPct: stabilityPct,
+    title: '● 存在波动',
+    subtitle: input.frameReady && input.fps > 0
+      ? `${ch} · ${input.fps} FPS · 链路存在波动`
+      : `${ch} · 正在同步画面参数`,
+    isUnstable: true,
+    hasSevereJitter: false,
+    hasModerateJitter: moderateJitter,
+    worstGapMs: worstGapMs
+  };
 }
 
 export function normalizeMaxBitrateMbps(value: number): number {

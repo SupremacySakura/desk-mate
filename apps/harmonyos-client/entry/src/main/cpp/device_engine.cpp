@@ -1709,6 +1709,31 @@ void DeviceEngine::ObservePerformance(
         performance_diagnostics_.ObserveMeasuredRxBytes(session_rx_bytes,
                                                           now_ns);
     }
+    DecoderJitterSnapshot jitter_snap{};
+    jitter_snap.push_avg_gap_ms = decoder_stats.push_avg_gap_ms;
+    jitter_snap.push_max_gap_ms = decoder_stats.push_max_gap_ms;
+    jitter_snap.out_min_gap_ms = decoder_stats.out_min_gap_ms;
+    jitter_snap.out_avg_gap_ms = decoder_stats.out_avg_gap_ms;
+    jitter_snap.out_max_gap_ms = decoder_stats.out_max_gap_ms;
+    jitter_snap.frames_5s = decoder_stats.frames_5s;
+    jitter_snap.push_jitter_2x_frames = decoder_stats.push_jitter_2x_frames;
+    jitter_snap.push_jitter_3x_frames = decoder_stats.push_jitter_3x_frames;
+    jitter_snap.out_jitter_2x_frames = decoder_stats.out_jitter_2x_frames;
+    jitter_snap.out_jitter_3x_frames = decoder_stats.out_jitter_3x_frames;
+    jitter_snap.queue_wait_avg_ms = decoder_stats.queue_wait_avg_ms;
+    jitter_snap.queue_wait_max_ms = decoder_stats.queue_wait_max_ms;
+    jitter_snap.queue_depth_max = decoder_stats.queue_depth_max;
+    jitter_snap.win_push_max_gap_ms = decoder_stats.win_push_max_gap_ms;
+    jitter_snap.win_out_min_gap_ms = decoder_stats.win_out_min_gap_ms;
+    jitter_snap.win_out_avg_gap_ms = decoder_stats.win_out_avg_gap_ms;
+    jitter_snap.win_out_max_gap_ms = decoder_stats.win_out_max_gap_ms;
+    jitter_snap.win_frames = decoder_stats.win_frames;
+    jitter_snap.win_push_jitter_2x_frames = decoder_stats.win_push_jitter_2x_frames;
+    jitter_snap.win_push_jitter_3x_frames = decoder_stats.win_push_jitter_3x_frames;
+    jitter_snap.win_out_jitter_2x_frames = decoder_stats.win_out_jitter_2x_frames;
+    jitter_snap.win_out_jitter_3x_frames = decoder_stats.win_out_jitter_3x_frames;
+    jitter_snap.win_queue_wait_max_ms = decoder_stats.win_queue_wait_max_ms;
+    performance_diagnostics_.ObserveDecoderJitter(jitter_snap);
     performance_diagnostics_.ObserveDecoderObservationCounters(
         decoder_stats.idr_wait_rejects,
         decoder_stats.queue_overflow_drops,
@@ -1981,13 +2006,16 @@ void DeviceEngine::DrainVideo()
         expected_stream_id = decoder_stream_id_;
     }
     const bool paused = session_->state() == SessionState::Paused;
+    std::uint64_t batch_transport_rx = 0;
+    std::uint64_t batch_rx = 0;
+    std::uint64_t batch_dropped = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> completed_recoveries;
     for (auto &frame : frames) {
         if (paused ||
             (expected_stream_id != 0 &&
              frame.header.video_stream_id != expected_stream_id)) {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_dropped_;
+            ++batch_transport_rx;
+            ++batch_dropped;
             continue;
         }
         const bool keyframe =
@@ -1996,17 +2024,23 @@ void DeviceEngine::DrainVideo()
         if (decoder_->Push(std::move(frame.payload),
                            static_cast<std::int64_t>(frame.header.timestamp_us),
                            keyframe)) {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_received_;
+            ++batch_transport_rx;
+            ++batch_rx;
             if (recovery_id.has_value()) {
-                performance_diagnostics_.ObserveRecoveryCompletion(
-                    *recovery_id, SteadyNowNs());
+                completed_recoveries.emplace_back(*recovery_id, SteadyNowNs());
             }
         } else {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_dropped_;
+            ++batch_transport_rx;
+            ++batch_dropped;
+        }
+    }
+    if (batch_transport_rx > 0 || !completed_recoveries.empty()) {
+        std::lock_guard lock(mutex_);
+        frames_transport_received_ += batch_transport_rx;
+        frames_received_ += batch_rx;
+        frames_dropped_ += batch_dropped;
+        for (const auto &[rid, done_ns] : completed_recoveries) {
+            performance_diagnostics_.ObserveRecoveryCompletion(rid, done_ns);
         }
     }
     if (decoder_->consume_keyframe_request() &&
@@ -3078,18 +3112,22 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             drain_now.time_since_epoch())
             .count();
     auto tcp_frames = session_->take_video_frames();
+    std::uint64_t tcp_batch_transport_rx = 0;
+    std::uint64_t tcp_batch_rx = 0;
+    std::uint64_t tcp_batch_dropped = 0;
+    std::uint64_t tcp_batch_bytes = 0;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> tcp_completed_recoveries;
     for (auto &frame : tcp_frames) {
         lan_client.note_tcp_fallback_frame();
         const std::uint64_t payload_bytes =
             static_cast<std::uint64_t>(frame.payload.size());
         const std::optional<std::uint32_t> recovery_id = frame.recovery_id;
+        ++tcp_batch_transport_rx;
+        tcp_batch_bytes += payload_bytes;
         if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.header.video_stream_id != expected_stream_id)) {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            tcp_video_payload_bytes_ += payload_bytes;
-            ++frames_dropped_;
+            ++tcp_batch_dropped;
             continue;
         }
         const bool keyframe =
@@ -3103,19 +3141,22 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                 lan_recovery_coordinator_.OnKeyframeEnqueued(
                     drain_now_ms, was_waiting);
             }
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            tcp_video_payload_bytes_ += payload_bytes;
-            ++frames_received_;
+            ++tcp_batch_rx;
             if (recovery_id.has_value()) {
-                performance_diagnostics_.ObserveRecoveryCompletion(
-                    *recovery_id, SteadyNowNs());
+                tcp_completed_recoveries.emplace_back(*recovery_id, SteadyNowNs());
             }
         } else {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            tcp_video_payload_bytes_ += payload_bytes;
-            ++frames_dropped_;
+            ++tcp_batch_dropped;
+        }
+    }
+    if (tcp_batch_transport_rx > 0 || !tcp_completed_recoveries.empty()) {
+        std::lock_guard lock(mutex_);
+        frames_transport_received_ += tcp_batch_transport_rx;
+        tcp_video_payload_bytes_ += tcp_batch_bytes;
+        frames_received_ += tcp_batch_rx;
+        frames_dropped_ += tcp_batch_dropped;
+        for (const auto &[rid, done_ns] : tcp_completed_recoveries) {
+            performance_diagnostics_.ObserveRecoveryCompletion(rid, done_ns);
         }
     }
     const std::uint64_t now_us = static_cast<std::uint64_t>(
@@ -3148,13 +3189,15 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                             udp_now_ns);
     }
     ObserveAutoRecovery(platform::RecoveryRequestSource::Unknown, udp_now_ns);
+    std::uint64_t udp_batch_transport_rx = 0;
+    std::uint64_t udp_batch_rx = 0;
+    std::uint64_t udp_batch_dropped = 0;
     for (auto &frame : media.udp_frames) {
+        ++udp_batch_transport_rx;
         if (paused || decoder_ == nullptr ||
             (expected_stream_id != 0 &&
              frame.video_stream_id != expected_stream_id)) {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_dropped_;
+            ++udp_batch_dropped;
             continue;
         }
         const bool keyframe = frame.is_keyframe;
@@ -3167,14 +3210,16 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
                 lan_recovery_coordinator_.OnKeyframeEnqueued(
                     post_pump_ms, was_waiting);
             }
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_received_;
+            ++udp_batch_rx;
         } else {
-            std::lock_guard lock(mutex_);
-            ++frames_transport_received_;
-            ++frames_dropped_;
+            ++udp_batch_dropped;
         }
+    }
+    if (udp_batch_transport_rx > 0) {
+        std::lock_guard lock(mutex_);
+        frames_transport_received_ += udp_batch_transport_rx;
+        frames_received_ += udp_batch_rx;
+        frames_dropped_ += udp_batch_dropped;
     }
     lan_recovery_coordinator_.SyncProtocolRecoveryState(
         session_->recovery_gated(), session_->recovery_id());
@@ -3416,7 +3461,9 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             break;
         }
         pollfd wake_pfd{created_wake_fd, POLLIN, 0};
-        const int ready = ::poll(&wake_pfd, 1, 2);
+        const int poll_timeout_ms =
+            (session_->state() == SessionState::Streaming) ? 1 : 2;
+        const int ready = ::poll(&wake_pfd, 1, poll_timeout_ms);
         if (ready < 0 && errno != EINTR) {
             {
                 std::lock_guard lock(mutex_);
@@ -3937,10 +3984,23 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"decoderDeferredIdrPending\":" << (decoder_stats.deferred_idr_pending ? "true" : "false") << ","
          << "\"decoderErrors\":" << decoder_stats.output_errors << ","
          << "\"decoderPushMaxGapMs\":" << decoder_stats.push_max_gap_ms << ","
+         << "\"decoderPushAvgGapMs\":" << decoder_stats.push_avg_gap_ms << ","
          << "\"decoderOutMinGapMs\":" << decoder_stats.out_min_gap_ms << ","
          << "\"decoderOutAvgGapMs\":" << decoder_stats.out_avg_gap_ms << ","
          << "\"decoderOutMaxGapMs\":" << decoder_stats.out_max_gap_ms << ","
          << "\"decoderFrames5s\":" << decoder_stats.frames_5s << ","
+         << "\"decoderPushJitter2x\":" << decoder_stats.push_jitter_2x_frames << ","
+         << "\"decoderPushJitter3x\":" << decoder_stats.push_jitter_3x_frames << ","
+         << "\"decoderOutJitter2x\":" << decoder_stats.out_jitter_2x_frames << ","
+         << "\"decoderOutJitter3x\":" << decoder_stats.out_jitter_3x_frames << ","
+         << "\"decoderQueueWaitAvgMs\":" << decoder_stats.queue_wait_avg_ms << ","
+         << "\"decoderQueueWaitMaxMs\":" << decoder_stats.queue_wait_max_ms << ","
+         << "\"decoderQueueDepthMax\":" << decoder_stats.queue_depth_max << ","
+         << "\"decoderWinPushMaxGapMs\":" << decoder_stats.win_push_max_gap_ms << ","
+         << "\"decoderWinOutMinGapMs\":" << decoder_stats.win_out_min_gap_ms << ","
+         << "\"decoderWinOutAvgGapMs\":" << decoder_stats.win_out_avg_gap_ms << ","
+         << "\"decoderWinOutMaxGapMs\":" << decoder_stats.win_out_max_gap_ms << ","
+         << "\"decoderWinFrames\":" << decoder_stats.win_frames << ","
          << "\"decodeAvgMs\":" << decoder_stats.decode_avg_ms << ","
          << "\"linkRttMs\":" << link_rtt_ms_ << ","
          << "\"decoderOpens\":" << decoder_opens_ << ","
