@@ -164,6 +164,13 @@ extension AppController {
             if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
+                if let pendingAck = channel.pendingColorProfileAck,
+                   !ColorProfileAckRetryPolicy.shouldRetry(
+                       pendingRevision: pendingAck.revision,
+                       currentRevision: colorRev
+                   ) {
+                    channel.pendingColorProfileAck = nil
+                }
                 channel.runtimeMain10FallbackLatched = false
                 channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
                 channel.requestedDynamicRangeRaw = dynamicRangeRaw
@@ -262,9 +269,20 @@ extension AppController {
 
     func sendColorProfileAck(
         _ config: ResolvedStreamColorConfig,
+        revision: UInt64,
         for channel: DeviceChannel,
         bridge: OpaquePointer
     ) {
+        if revision < channel.lastColorProfileRevision {
+            if let pending = channel.pendingColorProfileAck,
+               !ColorProfileAckRetryPolicy.shouldRetry(
+                   pendingRevision: pending.revision,
+                   currentRevision: channel.lastColorProfileRevision
+               ) {
+                channel.pendingColorProfileAck = nil
+            }
+            return
+        }
         let rc = dm_bridge_send_color_profile_ack_ex_for_link(
             bridge,
             channel.linkID,
@@ -272,7 +290,7 @@ extension AppController {
             config.effectiveDynamicRange.rawValue,
             config.fallback8Bit ? 1 : 0
         )
-        channel.pendingColorProfileAck = (rc == 0) ? nil : config
+        channel.pendingColorProfileAck = (rc == 0) ? nil : (config: config, revision: revision)
     }
 
     func applyPendingOrIncomingColorProfile(
@@ -317,7 +335,7 @@ extension AppController {
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
                 if capture.activeColorConfig == resolvedConfig {
-                    sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
+                    sendColorProfileAck(resolvedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                 }
             } else {
                 let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
@@ -334,7 +352,7 @@ extension AppController {
                 )
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
+                sendColorProfileAck(resolvedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
             }
         }
     }
@@ -976,16 +994,24 @@ extension AppController {
                 self.syncWindow()
                 return
             }
-            let liveGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
-            let gen = max(liveGen, linkSnap?.arbiterGeneration ?? 0)
+            var liveCap: Int32 = capture
+            var liveInp: Int32 = input
+            var liveIntentGen: UInt64 = 0
+            let hasAuthoritativeIntent = dm_bridge_current_link_intent_for_link(
+                bridge, linkID, &liveCap, &liveInp, &liveIntentGen
+            ) != 0
+            let liveArbiterGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+            let gen = hasAuthoritativeIntent ? liveIntentGen : max(liveArbiterGen, linkSnap?.arbiterGeneration ?? 0)
             if gen < channel.lastArbiterGeneration {
                 return
             }
             channel.lastArbiterGeneration = gen
             let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
                 (linkSnap?.lanSilenced ?? false)
-            let effectiveInput: Int32 = isLanSilenced ? 0 : input
-            let effectiveCapture: Int32 = isLanSilenced ? 0 : capture
+            let baseCap: Int32 = hasAuthoritativeIntent ? liveCap : capture
+            let baseInp: Int32 = hasAuthoritativeIntent ? liveInp : input
+            let effectiveInput: Int32 = isLanSilenced ? 0 : baseInp
+            let effectiveCapture: Int32 = isLanSilenced ? 0 : baseCap
             if effectiveInput >= 0 {
                 channel.inputWanted = effectiveInput != 0
                 if !channel.inputWanted {
@@ -1124,7 +1150,14 @@ extension AppController {
             if let bridge, channel.linkID > 0,
                channel.bridgeState == "streaming",
                let pendingAck = channel.pendingColorProfileAck {
-                sendColorProfileAck(pendingAck, for: channel, bridge: bridge)
+                if ColorProfileAckRetryPolicy.shouldRetry(
+                    pendingRevision: pendingAck.revision,
+                    currentRevision: channel.lastColorProfileRevision
+                ) {
+                    sendColorProfileAck(pendingAck.config, revision: pendingAck.revision, for: channel, bridge: bridge)
+                } else {
+                    channel.pendingColorProfileAck = nil
+                }
             }
             if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&

@@ -836,15 +836,49 @@ private func testAbrAndBitrateHotUpdate() {
         )
         let token2 = pipeline.installEncoderForTesting(replacementEncoder, started: true)
         expect(token2 != token1, "replacing encoder must advance encoderToken")
+        // R4 M4: Allocating a candidate token (e.g. inside buildEncoderWithFallback
+        // before candidate creation/config fails) MUST NOT mutate active encoderToken.
+        let failedCandidateToken = pipeline.allocateCandidateTokenForTesting()
+        expect(failedCandidateToken != token2, "candidate allocator must yield a fresh token")
+        expect(pipeline.currentEncoderTokenForTesting == token2,
+               "allocating a candidate token must not mutate active encoderToken")
         // Stale token1 must NOT request keyframe on replacementEncoder.
         replacementEncoder.clearPendingKeyframeForTesting()
         pipeline.requestKeyframeForBacklog(expectedEncoderToken: token1, minIntervalSeconds: 0)
         expect(!replacementEncoder.pendingKeyframeRequestedForTesting,
                "stale encoderToken must not request keyframe on the new active encoder")
-        // Matching token2 DOES request keyframe on replacementEncoder.
+        // Matching token2 STILL requests keyframe on replacementEncoder after failed candidate alloc.
         pipeline.requestKeyframeForBacklog(expectedEncoderToken: token2, minIntervalSeconds: 0)
         expect(replacementEncoder.pendingKeyframeRequestedForTesting,
                "matching encoderToken must request keyframe on the active encoder")
+        // R4 M6: Persist ABR drop (40 -> 18 Mbps while maxBitrateMbps stays 40) and
+        // apply it to the color candidate BEFORE commit so it starts at 18 Mbps.
+        pipeline.updateDynamicBitrate(kbps: 18_000)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 18_000,
+               "CapturePipeline must persist latest ABR target kbps across candidate rebuilds")
+        let abrCandidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        expect(CapturePipeline.applyAbrTargetBeforeCommit(candidate: abrCandidate, targetKbps: 18_000),
+               "applying latest ABR target (18 Mbps) to candidate before commit must succeed")
+        expect(abrCandidate.targetBitRateBps == 18_000_000,
+               "candidate committed during 40->18 Mbps ABR drop must start at 18 Mbps, not 40 Mbps")
+        abrCandidate.stop()
+        // R4 M5: Old pendingColorProfileAck revision must not be retried once a newer revision arrives.
+        expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 1, currentRevision: 2),
+               "stale pendingColorProfileAck revision 1 must be dropped when current revision is 2")
+        expect(ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 2, currentRevision: 2),
+               "matching pendingColorProfileAck revision 2 may be retried")
+        expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: nil, currentRevision: 2),
+               "nil pendingColorProfileAck must not retry")
         // Verify candidate concurrent drop 40->18 Mbps where hot-update fails returns nil
         // (must NOT commit stale 40 Mbps candidate).
         let staleCandidate = try VideoEncoderCore(

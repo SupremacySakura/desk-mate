@@ -270,7 +270,8 @@ std::shared_ptr<DeviceLink> first_link(DMBridge *bridge);
 void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
                      int32_t input);
 void publish_authoritative_link_intent(
-    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link);
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    bool force_disable = false);
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
 void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
                         const std::string &text);

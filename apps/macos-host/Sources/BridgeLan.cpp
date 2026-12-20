@@ -1009,6 +1009,33 @@ int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
   return 1;
 }
 
+int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *capture_out,
+                                               int32_t *input_out,
+                                               uint64_t *generation_out) {
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard intent_lock(link->intent_dispatch_mutex);
+  if (capture_out != nullptr) {
+    *capture_out =
+        link->last_dispatched_capture_intent.load(std::memory_order_acquire);
+  }
+  if (input_out != nullptr) {
+    *input_out =
+        link->last_dispatched_input_intent.load(std::memory_order_acquire);
+  }
+  if (generation_out != nullptr) {
+    *generation_out = link->has_dispatched_intent
+                          ? link->last_dispatched_intent_gen
+                          : link->arbiter_generation.load(
+                                std::memory_order_acquire);
+  }
+  return link->has_dispatched_intent ? 1 : 0;
+}
+
 int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = deskmate::macos_bridge::find_link(bridge, link_id);
   if (link == nullptr || !link->is_lan_link) {

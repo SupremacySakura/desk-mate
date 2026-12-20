@@ -44,6 +44,16 @@ struct CaptureStatsSnapshot {
     let lastIdleSubmittedUptime: TimeInterval
 }
 
+enum ColorProfileAckRetryPolicy {
+    static func shouldRetry(
+        pendingRevision: UInt64?,
+        currentRevision: UInt64
+    ) -> Bool {
+        guard let pendingRevision else { return false }
+        return pendingRevision == currentRevision
+    }
+}
+
 struct StartupConfigSyncPlan: Equatable {
     let qualityChanged: Bool
     let colorChanged: Bool
@@ -110,7 +120,12 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let idlePacer: IdleFramePacer
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
+    // Monotonic allocator for candidate encoder tokens; NEVER mutates encoderToken.
+    private var nextEncoderTokenCounter: UInt64 = 0
+    // Token representing ONLY the currently active self.encoder.
     private var encoderToken: UInt64 = 0
+    // Latest valid ABR target bitrate (kbps) persisted across candidate rebuilds.
+    private var lastAbrTargetKbps: UInt32 = 0
     private var stream: SCStream?
     private var idleTimer: DispatchSourceTimer?
     private var started = false
@@ -271,22 +286,32 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.sync {}
     }
 
+    internal var currentAbrTargetKbpsForTesting: UInt32 {
+        locked { lastAbrTargetKbps }
+    }
+
+    internal func allocateCandidateTokenForTesting() -> UInt64 {
+        nextEncoderToken()
+    }
+
     internal func installEncoderForTesting(_ testEncoder: VideoEncoderCore, started: Bool = true) -> UInt64 {
         return locked {
-            encoderToken &+= 1
-            if encoderToken == 0 { encoderToken = 1 }
+            nextEncoderTokenCounter &+= 1
+            if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
+            let token = nextEncoderTokenCounter
             self.encoder = testEncoder
+            self.encoderToken = token
             self.started = started
             self.stopping = false
-            return encoderToken
+            return token
         }
     }
 
     private func nextEncoderToken() -> UInt64 {
         return locked {
-            encoderToken &+= 1
-            if encoderToken == 0 { encoderToken = 1 }
-            return encoderToken
+            nextEncoderTokenCounter &+= 1
+            if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
+            return nextEncoderTokenCounter
         }
     }
 
@@ -389,7 +414,12 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     func updateDynamicBitrate(kbps: Int) {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            let activeEncoder = self.locked { self.encoder }
+            let activeEncoder = self.locked { () -> VideoEncoderCore? in
+                if kbps > 0 {
+                    self.lastAbrTargetKbps = UInt32(clamping: kbps)
+                }
+                return self.encoder
+            }
             guard let activeEncoder else { return }
             let ok = activeEncoder.updateDynamicBitrate(kbps: kbps)
             self.locked { self.lastDynamicBitrateUpdateSucceeded = ok }
@@ -397,6 +427,15 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 NSLog("DeskMate: dynamic ABR bitrate update to %dkbps failed", kbps)
             }
         }
+    }
+
+    @discardableResult
+    static func applyAbrTargetBeforeCommit(
+        candidate: VideoEncoderCore,
+        targetKbps: UInt32
+    ) -> Bool {
+        guard targetKbps > 0 else { return true }
+        return candidate.updateDynamicBitrate(kbps: Int(targetKbps))
     }
 
     func updateIdleFrameRatePolicy(_ policy: IdleFrameRatePolicy) {
@@ -771,6 +810,13 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                             return
                         }
                     }
+                    let abrTargetKbps = self.locked { self.lastAbrTargetKbps }
+                    if abrTargetKbps > 0 {
+                        _ = Self.applyAbrTargetBeforeCommit(
+                            candidate: candidateEnc,
+                            targetKbps: abrTargetKbps
+                        )
+                    }
                     let (committed, oldEncoder) = self.locked { () -> (Bool, VideoEncoderCore?) in
                         guard !self.stopping, self.started, self.colorUpdateToken == updateToken else {
                             return (false, nil)
@@ -1073,8 +1119,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             self.idlePacer.reset()
         }
         let oldEncoder = locked { () -> VideoEncoderCore? in
-            encoderToken &+= 1
-            if encoderToken == 0 { encoderToken = 1 }
+            nextEncoderTokenCounter &+= 1
+            if nextEncoderTokenCounter == 0 { nextEncoderTokenCounter = 1 }
+            encoderToken = nextEncoderTokenCounter
             let prev = encoder
             encoder = nil
             return prev

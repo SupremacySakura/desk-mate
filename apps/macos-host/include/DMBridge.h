@@ -319,6 +319,12 @@ int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge);
 /* Reads LAN transport and ABR metrics for link_id. Returns 1 if link_id exists, 0 otherwise. */
 int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
                                    DMLanLinkMetrics *out_metrics);
+/* Reads the latest authoritative dispatched (capture, input, arbiter_generation) intent atomically. */
+int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *capture_out,
+                                               int32_t *input_out,
+                                               uint64_t *generation_out);
 /* Returns 1 if link_id is a LAN link currently silenced by USB priority takeover, 0 otherwise. */
 int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id);
 /* Returns the monotonic arbiter generation for link_id (0 if missing). */

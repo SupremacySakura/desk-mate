@@ -677,7 +677,7 @@ extension AppController {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if let bridge = self.bridge, channel.linkID > 0 {
-                        self.sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                        self.sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                         if appliedConfig.pixelFormat == .nv12 &&
                            dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                            dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
@@ -786,6 +786,9 @@ extension AppController {
                 if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &liveColorModeRaw, &liveDynamicRangeRaw, &liveColorRev) != 0,
                    liveColorRev != channel.lastColorProfileRevision {
                     channel.lastColorProfileRevision = liveColorRev
+                    if let pendingAck = channel.pendingColorProfileAck, pendingAck.revision < liveColorRev {
+                        channel.pendingColorProfileAck = nil
+                    }
                     channel.runtimeMain10FallbackLatched = false
                     channel.colorProfileMode = ColorProfileMode(rawValue: liveColorModeRaw) ?? .auto
                     channel.requestedDynamicRangeRaw = liveDynamicRangeRaw
@@ -814,7 +817,7 @@ extension AppController {
             )
             if let bridge, channel.linkID > 0 {
                 if syncPlan.shouldSendInitialAck {
-                    sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                    sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                 }
                 if appliedConfig.pixelFormat == .nv12 &&
                    dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&

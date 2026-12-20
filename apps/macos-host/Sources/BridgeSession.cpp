@@ -120,7 +120,8 @@ void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
 }
 
 void publish_authoritative_link_intent(
-    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link) {
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    bool force_disable) {
   if (bridge == nullptr || link == nullptr) {
     return;
   }
@@ -134,8 +135,9 @@ void publish_authoritative_link_intent(
   {
     std::lock_guard lan_lock(bridge->lan_mutex);
     const bool silenced =
-        link->is_lan_link &&
-        link->lan_silenced.load(std::memory_order_acquire);
+        force_disable ||
+        (link->is_lan_link &&
+         link->lan_silenced.load(std::memory_order_acquire));
     gen = link->arbiter_generation.load(std::memory_order_acquire);
     std::lock_guard session_lock(link->session_mutex);
     if (!silenced && link->session != nullptr && !link->session->is_terminal()) {
@@ -464,9 +466,8 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
     link->bridge->virtual_mic_shm.reset_silence();
   }
-  if (link->last_dispatched_capture_intent.exchange(0) != 0) {
-    dispatch_intent(link->bridge, link->link_id, 0, 0);
-  }
+  publish_authoritative_link_intent(link->bridge, link,
+                                    /*force_disable=*/true);
   {
     std::lock_guard lock(link->input_mutex);
     link->pending_inputs.clear();
@@ -628,6 +629,15 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     bool disconnected_by_policy = false;
     auto next_status_log = std::chrono::steady_clock::now();
     auto next_perf_log = next_status_log;
+    // Persisted across ticks so 600ms bind timeouts inside pump_bind_packets
+    // never overwrite the transition comparison baseline.
+    bool have_prev_lan_metrics = false;
+    bool prev_fallback_tcp = false;
+    bool prev_udp_active = false;
+    deskmate::platform::LanUdpFallbackReason prev_active_fb =
+        deskmate::platform::LanUdpFallbackReason::None;
+    std::uint32_t prev_stream_id = 0;
+    std::uint8_t prev_key_epoch = 0;
 
     for (;;) {
       if (link->stop_requested.load() || bridge->stop_requested.load()) {
@@ -642,8 +652,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       bool terminal = false;
       bool has_pending_output = false;
       bool write_blocked = false;
-      bool got_new_input = false;
       std::uint64_t input_arbiter_gen = 0;
+      std::uint64_t gen_before_pump = 0;
+      bool silenced_before_pump = false;
+      std::vector<deskmate::protocol::InputEvent> pending_input_batch;
+      std::vector<deskmate::protocol::PenInputEvent> pending_pen_batch;
       std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
       bool need_publish_intent = false;
       {
@@ -685,14 +698,16 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           bool lan_made_progress =
               !audio_batch.empty() || !tb_tx_batch.empty();
           deskmate::platform::LanLinkMetrics before_cfg_metrics{};
-          bool have_prev_lan_metrics = false;
           std::uint32_t orig_stream_id = 0;
           std::uint8_t orig_key_epoch = 0;
           if (link->is_lan_link && link->lan_udp_video != nullptr) {
             const auto pre_pump_metrics = link->lan_udp_video->metrics();
-            have_prev_lan_metrics = true;
-            orig_stream_id = pre_pump_metrics.diag_video_stream_id;
-            orig_key_epoch = pre_pump_metrics.diag_key_epoch;
+            orig_stream_id = have_prev_lan_metrics
+                                 ? prev_stream_id
+                                 : pre_pump_metrics.diag_video_stream_id;
+            orig_key_epoch = have_prev_lan_metrics
+                                 ? prev_key_epoch
+                                 : pre_pump_metrics.diag_key_epoch;
             const bool prev_udp_bound =
                 link->lan_last_udp_bound.load(std::memory_order_acquire) ||
                 pre_pump_metrics.udp_bound;
@@ -858,6 +873,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
             }
           }
+          gen_before_pump =
+              link->arbiter_generation.load(std::memory_order_acquire);
+          silenced_before_pump =
+              link->is_lan_link &&
+              link->lan_silenced.load(std::memory_order_acquire);
           link->session->pump();
           if (link->session->state() ==
                   deskmate::protocol::SessionState::Streaming &&
@@ -880,20 +900,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           bool lan_stream_switched = false;
           deskmate::platform::LanLinkMetrics latest_lan_metrics{};
           if (link->is_lan_link && link->lan_udp_video != nullptr) {
-            // Refresh before_cfg_metrics so tail UDP bytes sent in this tick
-            // are preserved accurately when lan_cfgs triggers a stream reset.
+            // Refresh before_cfg_metrics strictly to preserve tail UDP bytes
+            // sent before lan_cfgs; do NOT overwrite persisted prev_* baseline.
             before_cfg_metrics = link->lan_udp_video->metrics();
             link->lan_udp_video->set_stream_bitrate_limit_mbps(
                 link->session->stream_quality().max_bitrate_mbps);
-            bool prev_fallback_tcp = before_cfg_metrics.fallback_tcp;
-            bool prev_udp_active =
-                before_cfg_metrics.udp_open && before_cfg_metrics.udp_bound &&
-                !before_cfg_metrics.fallback_tcp &&
-                before_cfg_metrics.active_fallback_reason ==
-                    deskmate::platform::LanUdpFallbackReason::None;
-            auto prev_active_fb = before_cfg_metrics.active_fallback_reason;
-            auto prev_stream_id = before_cfg_metrics.diag_video_stream_id;
-            auto prev_key_epoch = before_cfg_metrics.diag_key_epoch;
             const auto lan_cfgs =
                 link->session->take_lan_video_config_messages();
             if (!lan_cfgs.empty()) {
@@ -1015,11 +1026,23 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 ((orig_stream_id != 0 && m.diag_video_stream_id != 0 &&
                   orig_stream_id != m.diag_video_stream_id) ||
                  orig_key_epoch != m.diag_key_epoch);
-            if (have_prev_lan_metrics &&
+            const auto cur_pending_ch =
+                static_cast<DeviceLink::PendingLanIdrChannel>(
+                    link->pending_lan_idr_channel.load(
+                        std::memory_order_acquire));
+            const bool fallback_changed =
+                have_prev_lan_metrics &&
                 prev_active_fb != m.active_fallback_reason &&
                 m.active_fallback_reason !=
-                    deskmate::platform::LanUdpFallbackReason::None) {
-              // Automatically clears any pending Udp state (e.g. bind timeout).
+                    deskmate::platform::LanUdpFallbackReason::None;
+            const bool pending_udp_fell_back =
+                cur_pending_ch == DeviceLink::PendingLanIdrChannel::Udp &&
+                (m.fallback_tcp ||
+                 m.active_fallback_reason !=
+                     deskmate::platform::LanUdpFallbackReason::None);
+            if (fallback_changed || pending_udp_fell_back) {
+              // Unconditionally converge pending UDP IDR to TCP on fallback
+              // (including 600ms bind timeout) to prevent 100ms IDR storms.
               link->pending_lan_idr_channel.store(
                   static_cast<std::uint8_t>(
                       DeviceLink::PendingLanIdrChannel::Tcp),
@@ -1028,9 +1051,18 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 link->transport_switch_keyframe_requests.fetch_add(
                     1, std::memory_order_relaxed);
                 link->log("[link " + std::to_string(link->link_id) +
-                          "] requested IDR after LAN fallback reason change");
+                          "] requested IDR after LAN fallback convergence to TCP");
               }
             }
+            have_prev_lan_metrics = true;
+            prev_fallback_tcp = m.fallback_tcp;
+            prev_udp_active =
+                m.udp_open && m.udp_bound && !m.fallback_tcp &&
+                m.active_fallback_reason ==
+                    deskmate::platform::LanUdpFallbackReason::None;
+            prev_active_fb = m.active_fallback_reason;
+            prev_stream_id = m.diag_video_stream_id;
+            prev_key_epoch = m.diag_key_epoch;
             // Single-writer accumulation preserving tail UDP bytes from before
             // lan_cfgs, published as ONE atomic value to eliminate double-count
             // or rollback races during snapshot reads.
@@ -1199,37 +1231,13 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           if (link->io != nullptr) {
             write_blocked = link->io->consume_write_blocked();
           }
-          const std::uint64_t gen_before_input =
-              link->arbiter_generation.load(std::memory_order_acquire);
-          auto input_batch = link->session->take_input_events();
-          auto pen_batch = link->session->take_pen_input_events();
-          if (!input_batch.empty() || !pen_batch.empty()) {
+          // B1 lock order fix: only extract input/pen batches while holding
+          // session_mutex; validate generation and enqueue under
+          // lan_mutex -> input_mutex AFTER session_mutex is released.
+          pending_input_batch = link->session->take_input_events();
+          pending_pen_batch = link->session->take_pen_input_events();
+          if (!pending_input_batch.empty() || !pending_pen_batch.empty()) {
             lan_made_progress = true;
-            std::lock_guard lan_lock(bridge->lan_mutex);
-            std::lock_guard input_lock(link->input_mutex);
-            const bool valid_gen =
-                !link->is_lan_link ||
-                (!link->lan_silenced.load(std::memory_order_acquire) &&
-                 link->arbiter_generation.load(std::memory_order_acquire) ==
-                     gen_before_input);
-            if (valid_gen) {
-              input_arbiter_gen = gen_before_input;
-              for (const auto &event : input_batch) {
-                if (link->pending_inputs.size() >= 512) {
-                  link->pending_inputs.pop_front();
-                }
-                link->pending_inputs.push_back(
-                    DeviceLink::QueuedInputItem{event, gen_before_input});
-              }
-              for (const auto &pen : pen_batch) {
-                if (link->pending_pen_inputs.size() >= 512) {
-                  link->pending_pen_inputs.pop_front();
-                }
-                link->pending_pen_inputs.push_back(
-                    DeviceLink::QueuedPenInputItem{pen, gen_before_input});
-              }
-              got_new_input = true;
-            }
           }
           auto tb_rx_batch = link->session->take_touch_bar_messages();
           if (!tb_rx_batch.empty()) {
@@ -1493,20 +1501,54 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           link->pending_input_intent = -1;
         }
       }
+      // B1 & M1: session_mutex is released; validate against generation and
+      // silenced state captured BEFORE session->pump() under
+      // lan_mutex -> input_mutex.
+      bool should_dispatch_input = false;
+      if (!pending_input_batch.empty() || !pending_pen_batch.empty()) {
+        std::lock_guard lan_lock(bridge->lan_mutex);
+        std::lock_guard input_lock(link->input_mutex);
+        const bool lan_silenced =
+            link->is_lan_link &&
+            link->lan_silenced.load(std::memory_order_acquire);
+        const std::uint64_t current_gen =
+            link->arbiter_generation.load(std::memory_order_acquire);
+        const bool valid_gen =
+            !link->is_lan_link ||
+            (!silenced_before_pump && !lan_silenced &&
+             current_gen == gen_before_pump);
+        if (valid_gen) {
+          input_arbiter_gen = gen_before_pump;
+          for (const auto &event : pending_input_batch) {
+            if (link->pending_inputs.size() >= 512) {
+              link->pending_inputs.pop_front();
+            }
+            link->pending_inputs.push_back(
+                DeviceLink::QueuedInputItem{event, gen_before_pump});
+          }
+          for (const auto &pen : pending_pen_batch) {
+            if (link->pending_pen_inputs.size() >= 512) {
+              link->pending_pen_inputs.pop_front();
+            }
+            link->pending_pen_inputs.push_back(
+                DeviceLink::QueuedPenInputItem{pen, gen_before_pump});
+          }
+          should_dispatch_input = true;
+        }
+      }
       if (need_publish_intent) {
         publish_authoritative_link_intent(bridge, link);
       }
-      bool should_dispatch_input = false;
-      {
+      if (should_dispatch_input) {
         std::lock_guard lan_lock(bridge->lan_mutex);
         const bool lan_silenced =
             link->is_lan_link &&
             link->lan_silenced.load(std::memory_order_acquire);
         const std::uint64_t current_gen =
             link->arbiter_generation.load(std::memory_order_acquire);
-        if (got_new_input && !lan_silenced &&
-            (!link->is_lan_link || current_gen == input_arbiter_gen)) {
-          should_dispatch_input = true;
+        if (lan_silenced ||
+            (link->is_lan_link && current_gen != input_arbiter_gen)) {
+          should_dispatch_input = false;
         }
       }
       if (should_dispatch_input) {
@@ -1677,9 +1719,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           "[link " + std::to_string(link->link_id) +
           "] disconnected by host policy; keeping USB standby for "
           "device-initiated reconnect");
-      if (link->last_dispatched_capture_intent.exchange(0) != 0) {
-        dispatch_intent(bridge, link->link_id, 0, 0);
-      }
+      publish_authoritative_link_intent(bridge, link, /*force_disable=*/true);
       {
         std::lock_guard lock(link->session_mutex);
         link->needs_keyframe.store(false);

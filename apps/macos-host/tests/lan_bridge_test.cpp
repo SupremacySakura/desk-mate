@@ -1496,9 +1496,89 @@ int main() {
                     std::memory_order_acquire) ==
                 static_cast<std::uint8_t>(DeviceLink::PendingLanIdrChannel::Udp));
 
-          // Now send a REAL DMBD UDP bind packet from loopback -> host must bind,
-          // trigger IDR, gate P-frames until UDP sends IDR, then clear to None
-          // with needs_keyframe == false.
+          // R4 M3: Real UDP renegotiation WITHOUT bind triggers 600ms timeout;
+          // pending_lan_idr_channel must converge Udp -> Tcp and clear cleanly
+          // after 1 TCP IDR with zero 100ms keyframe storm.
+          {
+            bool hit_bind_timeout = false;
+            for (int i = 0; i < 180; ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              if (lan_link->lan_active_fallback_reason.load(
+                      std::memory_order_acquire) ==
+                  static_cast<std::uint8_t>(
+                      deskmate::platform::LanUdpFallbackReason::
+                          HostBindTimeout)) {
+                hit_bind_timeout = true;
+                break;
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(hit_bind_timeout);
+            CHECK(lan_link->pending_lan_idr_channel.load(
+                      std::memory_order_acquire) ==
+                  static_cast<std::uint8_t>(
+                      DeviceLink::PendingLanIdrChannel::Tcp));
+            CHECK(dm_bridge_submit_video_for_link(
+                      bridge, lan_link->link_id, idr_frame.data(),
+                      idr_frame.size(), 6100U, 1) == 0);
+            for (int i = 0;
+                 i < 80 &&
+                 lan_link->pending_lan_idr_channel.load(
+                     std::memory_order_acquire) !=
+                     static_cast<std::uint8_t>(
+                         DeviceLink::PendingLanIdrChannel::None);
+                 ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(lan_link->pending_lan_idr_channel.load(
+                      std::memory_order_acquire) ==
+                  static_cast<std::uint8_t>(
+                      DeviceLink::PendingLanIdrChannel::None));
+            CHECK(!lan_link->force_keyframe_pending.load(
+                std::memory_order_acquire));
+            CHECK(!lan_link->needs_keyframe.load(std::memory_order_acquire));
+            const auto sw_kf_after =
+                lan_link->transport_switch_keyframe_requests.load();
+            const auto idr_rec_after =
+                lan_link->idr_required_recovery_requests.load();
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+            CHECK(dm_bridge_submit_video_for_link(
+                      bridge, lan_link->link_id, p_frame.data(), p_frame.size(),
+                      6200U, 0) == 0);
+            for (int i = 0; i < 20; ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(lan_link->transport_switch_keyframe_requests.load() ==
+                  sw_kf_after);
+            CHECK(lan_link->idr_required_recovery_requests.load() ==
+                  idr_rec_after);
+            CHECK(!lan_link->needs_keyframe.load(std::memory_order_acquire));
+          }
+
+          // Re-negotiate UDP again (same stream, still unbound) and now send a
+          // REAL DMBD UDP bind packet from loopback -> host must bind, trigger
+          // IDR, gate P-frames until UDP sends IDR, then clear to None with
+          // needs_keyframe == false.
+          const auto before_real_bind_reqs =
+              lan_link->transport_switch_keyframe_requests.load();
+          CHECK(dev_session.send_lan_video_config(cfg_udp_init) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0;
+               i < 80 &&
+               lan_link->pending_lan_idr_channel.load(
+                   std::memory_order_acquire) !=
+                   static_cast<std::uint8_t>(
+                       DeviceLink::PendingLanIdrChannel::Udp);
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
           deskmate::platform::UdpSocket udp_peer;
           CHECK(udp_peer.bind(0, false, "127.0.0.1"));
           const auto udp_port = lan_link->lan_udp_video != nullptr
@@ -1521,7 +1601,7 @@ int main() {
           }
           CHECK(udp_bound_ok);
           CHECK(lan_link->transport_switch_keyframe_requests.load() >=
-                before_udp_resume + 1U);
+                before_real_bind_reqs + 1U);
           CHECK(lan_link->pending_lan_idr_channel.load(
                     std::memory_order_acquire) ==
                 static_cast<std::uint8_t>(DeviceLink::PendingLanIdrChannel::Udp));
@@ -1596,30 +1676,60 @@ int main() {
           const auto pre_tail_udp_total =
               lan_link->lan_udp_bytes_total.load(std::memory_order_acquire);
           CHECK(pre_tail_udp_total > 0);
+          // Exact R4 AC8/AC9: wait for tail UDP IDR to complete, record
+          // tail_before_switch, bump key_epoch on active stream_id (so
+          // HostSession and LanUdpVideoSender match stream_id for real UDP
+          // sends while still triggering reset_stream_metrics_locked(true)),
+          // verify lan_udp_bytes_total == tail_before_switch, then send 1 new
+          // UDP IDR and verify lan_udp_bytes_total == tail_before_switch + new_bytes.
           const auto pre_switch_tx = lan_link->tx_bytes.load();
-          const auto pre_switch_udp_total = pre_tail_udp_total;
-          deskmate::protocol::LanVideoConfigMessage cfg_stream2 = cfg_udp_init;
-          cfg_stream2.video_stream_id = stream_id + 1U;
-          cfg_stream2.key_epoch = 2;
+          const auto pre_tail_frames = lan_link->lan_udp_frames_sent.load();
           CHECK(dm_bridge_submit_video_for_link(
                     bridge, lan_link->link_id, idr_frame.data(),
                     idr_frame.size(), 8500U, 1) == 0);
-          CHECK(dev_session.send_lan_video_config(cfg_stream2) ==
-                deskmate::protocol::SessionCommandStatus::Ok);
           for (int i = 0; i < 80 &&
-                          lan_link->lan_diag_video_stream_id.load() !=
-                              cfg_stream2.video_stream_id;
+                          lan_link->lan_udp_frames_sent.load() <= pre_tail_frames;
                ++i) {
             dev_session.pump();
             (void)enc_io.flush_tx();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
           }
-          CHECK(lan_link->lan_diag_video_stream_id.load() ==
-                cfg_stream2.video_stream_id);
+          const auto tail_before_switch =
+              lan_link->lan_udp_bytes_total.load(std::memory_order_acquire);
+          CHECK(tail_before_switch > 0);
+          deskmate::protocol::LanVideoConfigMessage cfg_stream2 = cfg_udp_init;
+          cfg_stream2.video_stream_id = stream_id;
+          cfg_stream2.key_epoch = 2;
+          CHECK(dev_session.send_lan_video_config(cfg_stream2) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 80 && lan_link->lan_diag_key_epoch.load() != 2;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
           CHECK(lan_link->lan_diag_key_epoch.load() == 2);
           CHECK(lan_link->tx_bytes.load() >= pre_switch_tx);
-          CHECK(lan_link->lan_udp_bytes_total.load(std::memory_order_acquire) >=
-                pre_switch_udp_total);
+          CHECK(lan_link->lan_udp_bytes_total.load(std::memory_order_acquire) ==
+                tail_before_switch);
+          const auto pre_s2_frames = lan_link->lan_udp_frames_sent.load();
+          CHECK(dm_bridge_submit_video_for_link(
+                    bridge, lan_link->link_id, idr_frame.data(),
+                    idr_frame.size(), 8800U, 1) == 0);
+          for (int i = 0;
+               i < 80 &&
+               lan_link->lan_udp_frames_sent.load() <= pre_s2_frames;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          const auto new_stream_bytes =
+              lan_link->lan_udp_bytes_sent.load(std::memory_order_acquire);
+          CHECK(new_stream_bytes > 0);
+          CHECK(lan_link->lan_udp_bytes_total.load(
+                    std::memory_order_acquire) ==
+                tail_before_switch + new_stream_bytes);
           {
             const std::string sw_snap = take_cstr(dm_bridge_snapshot(bridge));
             CHECK(extract_json_int(sw_snap, "idrRejectWindow") == 0);
@@ -1765,6 +1875,70 @@ int main() {
                     bridge, lan_link->link_id, &out_pen, 1, &g_pen) == 0);
           CHECK(dm_bridge_is_lan_input_generation_valid(
                     bridge, lan_link->link_id, pre_gen) == 0);
+
+          // R4 B1/M1/M2: Concurrent live input from dev_session + USB
+          // plug/unplug + publish_authoritative_link_intent must NEVER deadlock,
+          // must NEVER leak silenced-period input across USB unplug, and
+          // dm_bridge_current_link_intent_for_link must reflect force_disable.
+          {
+            std::atomic<bool> stop_churn{false};
+            std::thread churn([&]() {
+              for (int i = 0; i < 40 && !stop_churn.load(); ++i) {
+                deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
+                                                                     usb_link);
+                deskmate::macos_bridge::publish_authoritative_link_intent(
+                    bridge, lan_link);
+                deskmate::macos_bridge::notify_arbiter_usb_disconnected(
+                    bridge, usb_link);
+                deskmate::macos_bridge::publish_authoritative_link_intent(
+                    bridge, lan_link);
+              }
+            });
+            for (int i = 0; i < 40; ++i) {
+              deskmate::protocol::InputEvent ev{};
+              ev.kind = deskmate::protocol::InputKind::TouchMove;
+              ev.x = 0.4F;
+              ev.y = 0.6F;
+              (void)dev_session.send_input(ev);
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+            }
+            stop_churn.store(true);
+            churn.join();
+            // M1: silence -> live input pumped while silenced -> unplug -> no leak.
+            deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
+                                                                 usb_link);
+            CHECK(lan_link->lan_silenced.load(std::memory_order_acquire));
+            deskmate::protocol::InputEvent silenced_ev{};
+            silenced_ev.kind = deskmate::protocol::InputKind::TouchMove;
+            silenced_ev.x = 0.77F;
+            silenced_ev.y = 0.88F;
+            (void)dev_session.send_input(silenced_ev);
+            for (int i = 0; i < 15; ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            // M2: force_disable authoritative intent reads back (0, 0, gen).
+            int32_t auth_cap = -1, auth_inp = -1;
+            uint64_t auth_gen = 0;
+            deskmate::macos_bridge::publish_authoritative_link_intent(
+                bridge, lan_link, /*force_disable=*/true);
+            CHECK(dm_bridge_current_link_intent_for_link(
+                      bridge, lan_link->link_id, &auth_cap, &auth_inp,
+                      &auth_gen) == 1);
+            CHECK(auth_cap == 0 && auth_inp == 0);
+            // Re-silence check after unplug: silenced-period input must not appear.
+            deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge,
+                                                                    usb_link);
+            DMInputEvent leaked_ev{};
+            uint64_t leaked_gen = 0;
+            CHECK(dm_bridge_take_input_with_gen_for_link(
+                      bridge, lan_link->link_id, &leaked_ev, 1, &leaked_gen) ==
+                  0);
+            deskmate::macos_bridge::notify_arbiter_usb_connected(bridge,
+                                                                 usb_link);
+          }
 
           // Live input packet sent by the silenced LAN peer must not fire callback.
           deskmate::protocol::InputEvent live_ev{};

@@ -237,7 +237,7 @@ final class DeviceChannel {
     var unknownDynamicRangeFallback: Bool = false
     var pendingColorProfileSync: Bool = false
     var pendingColorProfileDynamicRangeRaw: Int32 = 0
-    var pendingColorProfileAck: ResolvedStreamColorConfig? = nil
+    var pendingColorProfileAck: (config: ResolvedStreamColorConfig, revision: UInt64)? = nil
     var effectiveColorSpace: EffectiveColorSpace = .bt709
     var resolvedColorConfig: ResolvedStreamColorConfig = ResolvedStreamColorConfig.resolve(
         codec: "hevc",
