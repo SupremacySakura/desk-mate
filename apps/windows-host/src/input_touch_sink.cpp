@@ -1264,4 +1264,129 @@ std::unique_ptr<TouchInputSink> make_win32_touch_sink() {
 #endif
 }
 
+std::vector<std::uint16_t> utf8_to_utf16_code_units(std::string_view utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  std::vector<std::uint16_t> out;
+  out.reserve(utf8.size());
+  const std::size_t n = utf8.size();
+  std::size_t i = 0;
+  while (i < n) {
+    const auto b0 = static_cast<std::uint8_t>(utf8[i]);
+    std::uint32_t code_point = 0;
+    if (b0 < 0x80U) {
+      code_point = b0;
+      i += 1;
+    } else if (b0 >= 0xC2U && b0 <= 0xDFU) {
+      if (i + 1 >= n) {
+        return {};
+      }
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      if (b1 < 0x80U || b1 > 0xBFU) {
+        return {};
+      }
+      code_point =
+          ((static_cast<std::uint32_t>(b0 & 0x1FU)) << 6U) |
+          static_cast<std::uint32_t>(b1 & 0x3FU);
+      i += 2;
+    } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+      if (i + 2 >= n) {
+        return {};
+      }
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      const auto b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+      if (b2 < 0x80U || b2 > 0xBFU) {
+        return {};
+      }
+      if (b0 == 0xE0U) {
+        if (b1 < 0xA0U || b1 > 0xBFU) {
+          return {};
+        }
+      } else if (b0 == 0xEDU) {
+        // Reject UTF-16 surrogates (U+D800..U+DFFF).
+        if (b1 < 0x80U || b1 > 0x9FU) {
+          return {};
+        }
+      } else if (b1 < 0x80U || b1 > 0xBFU) {
+        return {};
+      }
+      code_point =
+          ((static_cast<std::uint32_t>(b0 & 0x0FU)) << 12U) |
+          ((static_cast<std::uint32_t>(b1 & 0x3FU)) << 6U) |
+          static_cast<std::uint32_t>(b2 & 0x3FU);
+      i += 3;
+    } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+      if (i + 3 >= n) {
+        return {};
+      }
+      const auto b1 = static_cast<std::uint8_t>(utf8[i + 1]);
+      const auto b2 = static_cast<std::uint8_t>(utf8[i + 2]);
+      const auto b3 = static_cast<std::uint8_t>(utf8[i + 3]);
+      if (b2 < 0x80U || b2 > 0xBFU || b3 < 0x80U || b3 > 0xBFU) {
+        return {};
+      }
+      if (b0 == 0xF0U) {
+        if (b1 < 0x90U || b1 > 0xBFU) {
+          return {};
+        }
+      } else if (b0 == 0xF4U) {
+        if (b1 < 0x80U || b1 > 0x8FU) {
+          return {};
+        }
+      } else if (b1 < 0x80U || b1 > 0xBFU) {
+        return {};
+      }
+      code_point =
+          ((static_cast<std::uint32_t>(b0 & 0x07U)) << 18U) |
+          ((static_cast<std::uint32_t>(b1 & 0x3FU)) << 12U) |
+          ((static_cast<std::uint32_t>(b2 & 0x3FU)) << 6U) |
+          static_cast<std::uint32_t>(b3 & 0x3FU);
+      i += 4;
+    } else {
+      return {};
+    }
+
+    if (code_point <= 0xFFFFU) {
+      out.push_back(static_cast<std::uint16_t>(code_point));
+    } else {
+      const std::uint32_t adjusted = code_point - 0x10000U;
+      out.push_back(static_cast<std::uint16_t>(0xD800U + (adjusted >> 10U)));
+      out.push_back(static_cast<std::uint16_t>(0xDC00U + (adjusted & 0x3FFU)));
+    }
+  }
+  return out;
+}
+
+bool inject_text_input(std::string_view utf8) {
+  const std::vector<std::uint16_t> units = utf8_to_utf16_code_units(utf8);
+  if (units.empty()) {
+    return false;
+  }
+#ifdef _WIN32
+  std::vector<INPUT> inputs;
+  inputs.reserve(units.size() * 2U);
+  for (const std::uint16_t unit : units) {
+    INPUT down{};
+    down.type = INPUT_KEYBOARD;
+    down.ki.wVk = 0;
+    down.ki.wScan = static_cast<WORD>(unit);
+    down.ki.dwFlags = KEYEVENTF_UNICODE;
+    inputs.push_back(down);
+
+    INPUT up{};
+    up.type = INPUT_KEYBOARD;
+    up.ki.wVk = 0;
+    up.ki.wScan = static_cast<WORD>(unit);
+    up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    inputs.push_back(up);
+  }
+  const UINT sent =
+      SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  return sent == static_cast<UINT>(inputs.size());
+#else
+  return false;
+#endif
+}
+
 }  // namespace deskmate::windows

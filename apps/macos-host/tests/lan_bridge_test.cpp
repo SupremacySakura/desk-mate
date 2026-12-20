@@ -117,6 +117,82 @@ std::shared_ptr<DeviceLink> make_test_lan_link(
   return link;
 }
 
+void test_text_input_callback_and_silence_gating() {
+  struct TextRecorder {
+    DMBridge *bridge{nullptr};
+    std::mutex mutex;
+    std::vector<std::tuple<uint64_t, std::string, uint64_t>> items;
+    std::atomic<int> gen_valid_checks{0};
+  };
+
+  auto callback = [](uint64_t link_id, const char *utf8_text, size_t utf8_len,
+                     uint64_t arbiter_gen, void *ctx) {
+    auto *rec = static_cast<TextRecorder *>(ctx);
+    // Must not deadlock when re-checking generation inside callback.
+    const int valid =
+        dm_bridge_is_lan_input_generation_valid(rec->bridge, link_id, arbiter_gen);
+    rec->gen_valid_checks.fetch_add(valid);
+    std::lock_guard lock(rec->mutex);
+    rec->items.emplace_back(link_id, std::string(utf8_text, utf8_len),
+                            arbiter_gen);
+  };
+
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1200;
+  cfg.refresh_hz = 60;
+  DMBridge *bridge = dm_bridge_create(&cfg);
+  CHECK(bridge != nullptr);
+  CHECK((bridge->host_capabilities.input_capabilities &
+         deskmate::protocol::kInputCapTextInput) != 0);
+
+  TextRecorder rec;
+  rec.bridge = bridge;
+  dm_bridge_set_link_text_input_callback(bridge, callback, &rec);
+
+  deskmate::lan::LanPeerIdentity peer{};
+  auto lan_link =
+      make_test_lan_link(bridge, 42, "Pad-Text", "fp-text-01", &peer);
+  lan_link->arbiter_generation.store(5, std::memory_order_release);
+  lan_link->lan_silenced.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links[lan_link->link_id] = lan_link;
+  }
+
+  const std::vector<deskmate::protocol::TextInputMessage> batch{
+      {"你好🚀"}};
+
+  // 1. Active LAN + matching generation delivers text & allows re-entrant gen check.
+  CHECK(deskmate::macos_bridge::gate_and_dispatch_text_inputs(
+      bridge, lan_link, batch, /*silenced_before_pump=*/false, 5));
+  CHECK(rec.items.size() == 1);
+  CHECK(std::get<0>(rec.items[0]) == 42);
+  CHECK(std::get<1>(rec.items[0]) == "你好🚀");
+  CHECK(std::get<2>(rec.items[0]) == 5);
+  CHECK(rec.gen_valid_checks.load() == 1);
+
+  // 2. silenced_before_pump blocks delivery.
+  CHECK(!deskmate::macos_bridge::gate_and_dispatch_text_inputs(
+      bridge, lan_link, batch, /*silenced_before_pump=*/true, 5));
+  CHECK(rec.items.size() == 1);
+
+  // 3. Stale generation (cross-generation replug/arbiter switch) blocks delivery.
+  lan_link->arbiter_generation.store(6, std::memory_order_release);
+  CHECK(!deskmate::macos_bridge::gate_and_dispatch_text_inputs(
+      bridge, lan_link, batch, /*silenced_before_pump=*/false, 5));
+  CHECK(rec.items.size() == 1);
+
+  // 4. Silenced LAN blocks delivery even with matching generation.
+  lan_link->lan_silenced.store(true, std::memory_order_release);
+  CHECK(!deskmate::macos_bridge::gate_and_dispatch_text_inputs(
+      bridge, lan_link, batch, /*silenced_before_pump=*/false, 6));
+  CHECK(rec.items.size() == 1);
+
+  dm_bridge_set_link_text_input_callback(bridge, nullptr, nullptr);
+  dm_bridge_destroy(bridge);
+}
+
 void test_media_recovery_and_diag_contracts() {
   DMBridgeConfig cfg{};
   cfg.width = 1920;
@@ -1975,20 +2051,31 @@ int main() {
                                                                  usb_link);
           }
 
-          // Live input packet sent by the silenced LAN peer must not fire callback.
+          // Live input and text-input packets sent by the silenced LAN peer must not fire callbacks.
+          std::atomic<int> silenced_text_count{0};
+          dm_bridge_set_link_text_input_callback(
+              bridge,
+              [](uint64_t, const char *, size_t, uint64_t, void *ctx) {
+                static_cast<std::atomic<int> *>(ctx)->fetch_add(1);
+              },
+              &silenced_text_count);
           deskmate::protocol::InputEvent live_ev{};
           live_ev.kind = deskmate::protocol::InputKind::TouchMove;
           live_ev.x = 0.25F;
           live_ev.y = 0.25F;
           (void)dev_session.send_input(live_ev);
+          CHECK(dev_session.peer_supports_text_input());
+          (void)dev_session.send_text_input("silenced-text");
           for (int i = 0; i < 20; ++i) {
             dev_session.pump();
             (void)enc_io.flush_tx();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
           }
           CHECK(input_recorder.count.load() == 0);
+          CHECK(silenced_text_count.load() == 0);
           CHECK(dm_bridge_take_input_with_gen_for_link(bridge, lan_link->link_id,
                                                        &out_ev, 1, &g_in) == 0);
+          dm_bridge_set_link_text_input_callback(bridge, nullptr, nullptr);
         }
         dm_bridge_set_link_input_callback(bridge, nullptr, nullptr);
 
@@ -2030,6 +2117,7 @@ int main() {
   std::remove(trust_path.c_str());
 
   test_arbiter_edge_cases();
+  test_text_input_callback_and_silence_gating();
   test_media_recovery_and_diag_contracts();
 
   if (g_failures == 0) {

@@ -104,7 +104,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapCanvasNativeTouch |
       deskmate::protocol::kInputCapColorProfile |
       deskmate::protocol::kInputCapMicUplink |
-      deskmate::protocol::kInputCapLanUdpFec;
+      deskmate::protocol::kInputCapLanUdpFec |
+      deskmate::protocol::kInputCapTextInput;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -1024,6 +1025,15 @@ SessionLink::take_clipboard_texts() {
     return {};
   }
   return session_->take_clipboard_texts();
+}
+
+std::vector<deskmate::protocol::TextInputMessage>
+SessionLink::take_text_input_messages() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_text_input_messages();
 }
 
 std::uint32_t SessionLink::take_keyframe_request() {

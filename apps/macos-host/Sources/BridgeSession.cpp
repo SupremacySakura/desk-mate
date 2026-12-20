@@ -185,6 +185,47 @@ void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
                                   bridge->link_clipboard_context);
 }
 
+void dispatch_text_input(DMBridge *bridge, std::uint64_t link_id,
+                         const std::string &text, std::uint64_t arbiter_gen) {
+  if (bridge == nullptr || bridge->link_text_input_callback == nullptr ||
+      text.empty()) {
+    return;
+  }
+  bridge->link_text_input_callback(link_id, text.c_str(), text.size(),
+                                   arbiter_gen,
+                                   bridge->link_text_input_context);
+}
+
+bool gate_and_dispatch_text_inputs(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    const std::vector<deskmate::protocol::TextInputMessage> &batch,
+    bool silenced_before_pump, std::uint64_t gen_before_pump) {
+  if (bridge == nullptr || link == nullptr || batch.empty()) {
+    return false;
+  }
+  std::uint64_t dispatch_gen = 0;
+  {
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    const bool lan_silenced =
+        link->is_lan_link &&
+        link->lan_silenced.load(std::memory_order_acquire);
+    const std::uint64_t current_gen =
+        link->arbiter_generation.load(std::memory_order_acquire);
+    const bool valid_gen =
+        !link->is_lan_link ||
+        (!silenced_before_pump && !lan_silenced &&
+         current_gen == gen_before_pump);
+    if (!valid_gen) {
+      return false;
+    }
+    dispatch_gen = gen_before_pump;
+  }
+  for (const auto &msg : batch) {
+    dispatch_text_input(bridge, link->link_id, msg.text, dispatch_gen);
+  }
+  return true;
+}
+
 bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
                              std::uint64_t now_ns,
                              std::uint64_t min_interval_ns) {
@@ -658,6 +699,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       std::vector<deskmate::protocol::InputEvent> pending_input_batch;
       std::vector<deskmate::protocol::PenInputEvent> pending_pen_batch;
       std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
+      std::vector<deskmate::protocol::TextInputMessage> text_input_rx_batch;
       bool need_publish_intent = false;
       {
         std::lock_guard lock(link->session_mutex);
@@ -1275,6 +1317,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           if (!clipboard_rx_batch.empty()) {
             lan_made_progress = true;
           }
+          text_input_rx_batch = link->session->take_text_input_messages();
+          if (!text_input_rx_batch.empty()) {
+            lan_made_progress = true;
+          }
           if (link->is_lan_link && link->lan_tcp_io != nullptr &&
               should_backoff_lan_tcp_write(
                   has_pending_output, before_lan_tx_bytes, lan_tcp_tx_bytes,
@@ -1579,6 +1625,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         for (const auto &clip : clipboard_rx_batch) {
           dispatch_clipboard(bridge, link->link_id, clip.text);
         }
+      }
+      if (!text_input_rx_batch.empty()) {
+        (void)gate_and_dispatch_text_inputs(bridge, link, text_input_rx_batch,
+                                            silenced_before_pump,
+                                            gen_before_pump);
       }
       const auto now = std::chrono::steady_clock::now();
       if (bridge->perf_trace && (now >= next_perf_log || terminal)) {

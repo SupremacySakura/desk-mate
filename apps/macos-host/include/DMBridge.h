@@ -40,6 +40,9 @@ typedef void (*DMLinkIntentCallback)(uint64_t link_id, int32_t capture, int32_t 
 typedef void (*DMLinkInputCallback)(uint64_t link_id, void *context);
 typedef void (*DMLinkClipboardCallback)(uint64_t link_id, const char *utf8_text,
                                         size_t utf8_len, void *context);
+typedef void (*DMLinkTextInputCallback)(uint64_t link_id, const char *utf8_text,
+                                        size_t utf8_len, uint64_t arbiter_gen,
+                                        void *context);
 
 typedef struct DMClipboardGuard DMClipboardGuard;
 
@@ -78,6 +81,9 @@ void dm_bridge_set_link_input_callback(DMBridge *bridge,
 void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
                                            DMLinkClipboardCallback callback,
                                            void *context);
+void dm_bridge_set_link_text_input_callback(DMBridge *bridge,
+                                            DMLinkTextInputCallback callback,
+                                            void *context);
 
 /* Starts the USB/AOA/session worker. Returns 0 on success. */
 int32_t dm_bridge_start(DMBridge *bridge);

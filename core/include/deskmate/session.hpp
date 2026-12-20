@@ -86,6 +86,8 @@ class HostSession {
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
   [[nodiscard]] std::vector<PenInputEvent> take_pen_input_events();
+  [[nodiscard]] std::vector<TextInputMessage> take_text_input_messages();
+  [[nodiscard]] std::uint64_t text_input_messages_dropped() const;
   [[nodiscard]] SessionCommandStatus send_tablet_target_info(
       const TabletTargetInfoMessage& info);
   [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
@@ -159,6 +161,8 @@ class DeviceSession {
   [[nodiscard]] std::size_t pending_uplink_audio_packets() const;
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus send_pen_input(const PenInputEvent& event);
+  [[nodiscard]] bool peer_supports_text_input() const;
+  [[nodiscard]] Result<bool> send_text_input(std::string_view utf8);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
   [[nodiscard]] bool last_work_mode_rejected() const;
   [[nodiscard]] std::uint64_t work_mode_rejection_count() const;

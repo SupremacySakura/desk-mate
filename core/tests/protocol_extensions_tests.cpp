@@ -945,6 +945,88 @@ void test_hdr10_capability_dynamic_range_mode_and_sanitize() {
         DynamicRangeMode::Sdr10Bit);
 }
 
+void test_text_input_codec_and_validation() {
+  using deskmate::protocol::ControlMessage;
+  using deskmate::protocol::ControlOpcode;
+  using deskmate::protocol::decode_control_payload;
+  using deskmate::protocol::decode_text_input;
+  using deskmate::protocol::encode_control_payload;
+  using deskmate::protocol::encode_text_input;
+  using deskmate::protocol::is_touch_bar_opcode;
+  using deskmate::protocol::kInputCapTextInput;
+  using deskmate::protocol::kMaxNonVideoPayload;
+  using deskmate::protocol::kMaxTextInputBytes;
+  using deskmate::protocol::kTextInputHeaderSize;
+  using deskmate::protocol::TextInputMessage;
+
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::TextInput), 0x1DU);
+  CHECK_EQ(kInputCapTextInput, 0x2000U);
+  CHECK_EQ(kMaxTextInputBytes, 4000U);
+  CHECK(kTextInputHeaderSize + kMaxTextInputBytes <= kMaxNonVideoPayload - 10U);
+  CHECK(!is_touch_bar_opcode(ControlOpcode::TextInput));
+
+  // Roundtrip ASCII, Chinese UTF-8, 4-byte Emoji, mixed, and max-size payload.
+  const std::vector<std::string> valid_cases{
+      "Hello, DeskMate!",
+      "你好，桌伴副屏！",
+      "🚀🎉🔥",
+      "Mix 中文 + English + 🚀 end",
+      std::string(kMaxTextInputBytes, 'a'),
+  };
+  for (const auto& text : valid_cases) {
+    const TextInputMessage msg{text};
+    const auto encoded = encode_text_input(msg);
+    CHECK(encoded.has_value());
+    CHECK_EQ(encoded.value().size(), kTextInputHeaderSize + text.size());
+
+    const auto decoded = decode_text_input(encoded.value());
+    CHECK(decoded.has_value());
+    CHECK(decoded.value() == msg);
+
+    ControlMessage ctrl;
+    ctrl.opcode = ControlOpcode::TextInput;
+    ctrl.config_id = 7;
+    ctrl.body = encoded.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire.has_value());
+    const auto ctrl_back = decode_control_payload(wire.value());
+    CHECK(ctrl_back.has_value());
+    CHECK(ctrl_back.value().opcode == ControlOpcode::TextInput);
+    const auto body_back = decode_text_input(ctrl_back.value().body);
+    CHECK(body_back.has_value());
+    CHECK(body_back.value() == msg);
+  }
+
+  // Encode rejections: empty, oversized, invalid UTF-8.
+  CHECK(!encode_text_input(TextInputMessage{""}));
+  CHECK(!encode_text_input(
+      TextInputMessage{std::string(kMaxTextInputBytes + 1U, 'x')}));
+  CHECK(!encode_text_input(TextInputMessage{std::string("bad\xED\xA0\x80", 6)}));
+  CHECK(!encode_text_input(TextInputMessage{std::string("\xE4\xB8", 2)}));
+  CHECK(!encode_text_input(TextInputMessage{std::string("\xF0\x28\x8C\x28", 4)}));
+
+  // Decode rejections: truncated header, bad version/flags, length=0, >max,
+  // truncated body, trailing garbage, invalid UTF-8.
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 1}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{2, 0, 1, 0, 'a'}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 1, 1, 0, 'a'}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 0, 0}));
+  {
+    const std::uint16_t too_big = static_cast<std::uint16_t>(kMaxTextInputBytes + 1U);
+    std::vector<std::uint8_t> body{
+        1, 0, static_cast<std::uint8_t>(too_big & 0xFFU),
+        static_cast<std::uint8_t>((too_big >> 8U) & 0xFFU)};
+    body.resize(kTextInputHeaderSize + too_big, 'z');
+    CHECK(!decode_text_input(body));
+  }
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 5, 0, 'a', 'b'}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 1, 0, 'a', 'b'}));
+  CHECK(!decode_text_input(
+      std::vector<std::uint8_t>{1, 0, 3, 0, 0xED, 0xA0, 0x80}));
+  CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 1, 0, 0xFF}));
+}
+
 }  // namespace
 
 int main() {
@@ -963,6 +1045,8 @@ int main() {
        test_canvas_native_touch_color_profile_mic_control_and_uplink_audio},
       {"hdr10 capability dynamic range mode and sanitize",
        test_hdr10_capability_dynamic_range_mode_and_sanitize},
+      {"text input codec and validation",
+       test_text_input_codec_and_validation},
   };
   return deskmate::test::run_test_suite(tests,
                                         "All protocol extension tests passed");

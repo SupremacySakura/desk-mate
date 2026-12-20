@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -219,6 +220,9 @@ class TouchInputSink {
 };
 
 [[nodiscard]] std::unique_ptr<TouchInputSink> make_win32_touch_sink();
+[[nodiscard]] std::vector<std::uint16_t> utf8_to_utf16_code_units(
+    std::string_view utf8);
+[[nodiscard]] bool inject_text_input(std::string_view utf8);
 
 // Translates normalized client touch/scroll/key events into Windows input via
 // the 4 selectable interaction modes (Compatible Gestures, Single-Touch Only,

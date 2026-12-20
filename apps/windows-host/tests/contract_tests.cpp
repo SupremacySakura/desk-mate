@@ -8082,6 +8082,38 @@ void test_quality_hot_update_and_startup_timing_diagnostics() {
   }
 }
 
+void test_windows_text_input_utf16_conversion() {
+  using deskmate::windows::utf8_to_utf16_code_units;
+  CHECK(deskmate::protocol::kInputCapTextInput == 0x2000U);
+  CHECK(utf8_to_utf16_code_units("").empty());
+
+  const auto ascii = utf8_to_utf16_code_units("Hello!");
+  const std::vector<std::uint16_t> expected_ascii{'H', 'e', 'l', 'l', 'o', '!'};
+  CHECK(ascii == expected_ascii);
+
+  const auto zh = utf8_to_utf16_code_units("你好桌伴");
+  const std::vector<std::uint16_t> expected_zh{0x4F60, 0x597D, 0x684C, 0x4F34};
+  CHECK(zh == expected_zh);
+
+  // 🚀 (U+1F680) -> surrogate pair (0xD83D, 0xDE80).
+  const auto emoji = utf8_to_utf16_code_units("🚀");
+  const std::vector<std::uint16_t> expected_emoji{0xD83D, 0xDE80};
+  CHECK(emoji == expected_emoji);
+
+  const auto mixed = utf8_to_utf16_code_units("A中🚀B");
+  const std::vector<std::uint16_t> expected_mixed{0x0041, 0x4E2D, 0xD83D,
+                                                  0xDE80, 0x0042};
+  CHECK(mixed == expected_mixed);
+
+  // Invalid UTF-8 sequences must return empty vector.
+  CHECK(utf8_to_utf16_code_units(std::string_view("\x80", 1)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xE4\xB8", 2)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xED\xA0\x80", 3)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xC0\xAF", 2)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xF4\x90\x80\x80", 4))
+            .empty());
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -8161,6 +8193,7 @@ int main() {
   test_windows_zero_win32_native_ui_redline();
   test_capture_color_request_and_lan_equiv_reuse_matrix();
   test_quality_hot_update_and_startup_timing_diagnostics();
+  test_windows_text_input_utf16_conversion();
 
   if (failures != 0) {
     return 1;

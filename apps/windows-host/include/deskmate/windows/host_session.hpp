@@ -61,6 +61,8 @@ class SessionLink final : public LinkSession {
       std::string_view utf8) override;
   [[nodiscard]] std::vector<deskmate::protocol::ReceivedClipboardText>
   take_clipboard_texts() override;
+  [[nodiscard]] std::vector<deskmate::protocol::TextInputMessage>
+  take_text_input_messages() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
   [[nodiscard]] deskmate::platform::RecoveryRequestSource

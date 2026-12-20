@@ -947,8 +947,8 @@ extension AppController {
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
         // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
-        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec)
-        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000
+        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec) | 0x2000 (TextInput)
+        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000 | 0x2000
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         _ = dm_bridge_set_lan_enabled(bridge, lanEnabled ? 1 : 0)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
@@ -973,6 +973,24 @@ extension AppController {
             let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
             DispatchQueue.main.async {
                 controller.handleRemoteClipboardText(text)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())
+        dm_bridge_set_link_text_input_callback(bridge, { linkID, utf8Ptr, utf8Len, arbiterGen, context in
+            guard let context, let utf8Ptr, utf8Len > 0 else { return }
+            let data = Data(bytes: utf8Ptr, count: utf8Len)
+            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async {
+                guard let liveBridge = controller.bridge,
+                      dm_bridge_is_lan_input_generation_valid(liveBridge, linkID, arbiterGen) != 0,
+                      let channel = controller.channels[linkID],
+                      channel.inputWanted,
+                      controller.allowInput,
+                      controller.cachedInputPermission,
+                      !controller.powerPolicy.isInputBlocked else {
+                    return
+                }
+                channel.inputEngine.injectText(text)
             }
         }, Unmanaged.passUnretained(self).toOpaque())
 

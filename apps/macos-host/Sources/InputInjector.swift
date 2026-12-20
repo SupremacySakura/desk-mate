@@ -1792,6 +1792,52 @@ final class TouchInputEngine {
         activeModifierFlags = []
     }
 
+    static func splitUtf16Chunks(_ text: String, maxCodeUnits: Int = 20) -> [[UniChar]] {
+        guard !text.isEmpty, maxCodeUnits > 0 else { return [] }
+        let codeUnits = Array(text.utf16)
+        var chunks: [[UniChar]] = []
+        var index = 0
+        while index < codeUnits.count {
+            var end = min(index + maxCodeUnits, codeUnits.count)
+            if end < codeUnits.count {
+                let last = codeUnits[end - 1]
+                let next = codeUnits[end]
+                // Never split a UTF-16 surrogate pair across chunk boundaries.
+                if (0xD800...0xDBFF).contains(last) &&
+                   (0xDC00...0xDFFF).contains(next) &&
+                   (end - index) > 1 {
+                    end -= 1
+                }
+            }
+            chunks.append(Array(codeUnits[index..<end]))
+            index = end
+        }
+        return chunks
+    }
+
+    func injectText(_ text: String) {
+        guard !text.isEmpty else { return }
+        guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { return }
+        let chunks = Self.splitUtf16Chunks(text, maxCodeUnits: 20)
+        guard !chunks.isEmpty else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        for chunk in chunks {
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                continue
+            }
+            keyDown.flags = []
+            keyUp.flags = []
+            chunk.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                keyDown.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                keyUp.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+            }
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
+    }
+
     private func modifierFlag(forKeyCode code: CGKeyCode) -> CGEventFlags? {
         switch code {
         case 56, 60: return .maskShift

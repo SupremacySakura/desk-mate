@@ -48,6 +48,7 @@ TOUCH_BAR_ACTION_ROUTER_TEST := $(OBJ_DIR)/touch-bar-action-router-test
 WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
 LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
 OINK_UI_TEST := $(OBJ_DIR)/oink-ui-test
+TEXT_INPUT_TEST := $(OBJ_DIR)/text-input-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 INPUT_TEST_SOURCES := \
@@ -349,7 +350,19 @@ $(OINK_UI_TEST): $(ROOT)/tests/oink_ui_test.swift $(ROOT)/Sources/OinkTheme.swif
 		"$(ROOT)/Sources/OinkTheme.swift" \
 		"$(ROOT)/Sources/PerformanceMetrics.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST)
+$(TEXT_INPUT_TEST): $(ROOT)/tests/text_input_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		$(INPUT_TEST_SOURCES) \
+		"$(HID_OBJC_OBJECT)" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(LAN_BRIDGE_TEST)"
@@ -365,6 +378,7 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(TOUCH_BAR_ACTION_ROUTER_TEST)"
 	@"$(WINDOW_SNAPBACK_TEST)"
 	@"$(OINK_UI_TEST)"
+	@"$(TEXT_INPUT_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

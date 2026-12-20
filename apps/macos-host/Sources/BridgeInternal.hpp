@@ -275,6 +275,12 @@ void publish_authoritative_link_intent(
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
 void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
                         const std::string &text);
+void dispatch_text_input(DMBridge *bridge, std::uint64_t link_id,
+                         const std::string &text, std::uint64_t arbiter_gen);
+bool gate_and_dispatch_text_inputs(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    const std::vector<deskmate::protocol::TextInputMessage> &batch,
+    bool silenced_before_pump, std::uint64_t gen_before_pump);
 void recreate_link_io(const std::shared_ptr<DeviceLink> &link);
 void start_session(const std::shared_ptr<DeviceLink> &link);
 void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
@@ -675,7 +681,8 @@ struct DMBridge {
           deskmate::protocol::kInputCapCanvasNativeTouch |
           deskmate::protocol::kInputCapColorProfile |
           deskmate::protocol::kInputCapMicUplink |
-          deskmate::protocol::kInputCapLanUdpFec};
+          deskmate::protocol::kInputCapLanUdpFec |
+          deskmate::protocol::kInputCapTextInput};
 
   std::atomic<bool> lan_enabled{true};
   std::atomic<bool> lan_stop_requested{false};
@@ -735,6 +742,8 @@ struct DMBridge {
   void *link_input_context = nullptr;
   DMLinkClipboardCallback link_clipboard_callback = nullptr;
   void *link_clipboard_context = nullptr;
+  DMLinkTextInputCallback link_text_input_callback = nullptr;
+  void *link_text_input_context = nullptr;
 
   const bool perf_trace = std::getenv("DESKMATE_PERF_TRACE") != nullptr;
 

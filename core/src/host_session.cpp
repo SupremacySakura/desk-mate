@@ -142,6 +142,10 @@ struct HostSession::Impl final : EndpointCore {
       handle_lan_transport_feedback_impl(header, message);
       return;
     }
+    if (message.opcode == ControlOpcode::TextInput) {
+      handle_text_input(message);
+      return;
+    }
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
@@ -332,6 +336,30 @@ struct HostSession::Impl final : EndpointCore {
     return peer_supports_clipboard_sync_ &&
            ((host_capabilities_.input_capabilities & kInputCapClipboardSync) !=
             0);
+  }
+
+  void handle_text_input(const ControlMessage& message) {
+    if (state() != SessionState::Streaming || !input_injection_intent_ ||
+        (host_capabilities_.input_capabilities & kInputCapTextInput) == 0) {
+      return;
+    }
+    auto decoded = decode_text_input(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (text_input_messages_.size() >= kMaxQueuedTextInputMessages) {
+      text_input_messages_.erase(text_input_messages_.begin());
+      ++text_input_messages_dropped_;
+    }
+    text_input_messages_.push_back(std::move(decoded.value()));
+  }
+
+  std::vector<TextInputMessage> take_text_input_messages() {
+    return std::exchange(text_input_messages_, {});
+  }
+
+  [[nodiscard]] std::uint64_t text_input_messages_dropped() const {
+    return text_input_messages_dropped_;
   }
 
   void handle_clipboard_sync(const ControlMessage& message) {
@@ -1489,6 +1517,7 @@ struct HostSession::Impl final : EndpointCore {
     // replaced.
     input_events_.clear();
     pen_input_events_.clear();
+    text_input_messages_.clear();
     if (boundary_ != nullptr) {
       boundary_->set_input_injection_intent(enabled);
     }
@@ -1584,6 +1613,8 @@ struct HostSession::Impl final : EndpointCore {
   std::uint64_t input_events_dropped_{};
   std::vector<PenInputEvent> pen_input_events_;
   std::uint64_t pen_input_events_dropped_{};
+  std::vector<TextInputMessage> text_input_messages_;
+  std::uint64_t text_input_messages_dropped_{};
   std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
   std::vector<ReceivedAudioFrame> received_uplink_audio_frames_;
@@ -1728,6 +1759,12 @@ std::vector<InputEvent> HostSession::take_input_events() {
 }
 std::vector<PenInputEvent> HostSession::take_pen_input_events() {
   return impl_->take_pen_input_events();
+}
+std::vector<TextInputMessage> HostSession::take_text_input_messages() {
+  return impl_->take_text_input_messages();
+}
+std::uint64_t HostSession::text_input_messages_dropped() const {
+  return impl_->text_input_messages_dropped();
 }
 SessionCommandStatus HostSession::send_tablet_target_info(
     const TabletTargetInfoMessage& info) {

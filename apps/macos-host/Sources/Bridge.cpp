@@ -740,6 +740,16 @@ void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
   bridge->link_clipboard_context = context;
 }
 
+void dm_bridge_set_link_text_input_callback(DMBridge *bridge,
+                                            DMLinkTextInputCallback callback,
+                                            void *context) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->link_text_input_callback = callback;
+  bridge->link_text_input_context = context;
+}
+
 int32_t dm_bridge_start(DMBridge *bridge) {
   if (bridge == nullptr || bridge->discovery_worker.joinable()) {
     return -1;

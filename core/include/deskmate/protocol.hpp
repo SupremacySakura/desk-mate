@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -45,6 +46,7 @@ inline constexpr std::uint16_t kInputCapColorProfile = 0x0200;
 inline constexpr std::uint16_t kInputCapMicUplink = 0x0400;
 inline constexpr std::uint16_t kInputCapHdr10 = 0x0800;
 inline constexpr std::uint16_t kInputCapLanUdpFec = 0x1000;
+inline constexpr std::uint16_t kInputCapTextInput = 0x2000;
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -214,6 +216,17 @@ struct LanTransportFeedbackMessage {
                          const LanTransportFeedbackMessage&) = default;
 };
 
+inline constexpr std::uint8_t kTextInputEncodingVersion = 1;
+inline constexpr std::size_t kTextInputHeaderSize = 4;
+inline constexpr std::size_t kMaxTextInputBytes = 4000;
+
+struct TextInputMessage {
+  std::string text;
+
+  friend bool operator==(const TextInputMessage&,
+                         const TextInputMessage&) = default;
+};
+
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_set_work_mode(
     const SetWorkModeMessage& message);
 [[nodiscard]] Result<SetWorkModeMessage> decode_set_work_mode(
@@ -256,6 +269,11 @@ struct LanTransportFeedbackMessage {
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_lan_transport_feedback(
     const LanTransportFeedbackMessage& message);
 [[nodiscard]] Result<LanTransportFeedbackMessage> decode_lan_transport_feedback(
+    std::span<const std::uint8_t> body);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_text_input(
+    const TextInputMessage& message);
+[[nodiscard]] Result<TextInputMessage> decode_text_input(
     std::span<const std::uint8_t> body);
 
 [[nodiscard]] std::string_view work_mode_name(WorkMode mode) noexcept;

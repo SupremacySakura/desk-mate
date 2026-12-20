@@ -1443,6 +1443,19 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
       touch_bar_.tick(ch->link_id, send_tb);
 
+      const auto text_batch = ch->session->take_text_input_messages();
+      if (!text_batch.empty()) {
+        const bool allow_text =
+            allow_input_.load(std::memory_order_acquire) &&
+            !screen_locked_.load(std::memory_order_acquire) &&
+            ch->session->input_requested();
+        if (allow_text) {
+          for (const auto& msg : text_batch) {
+            (void)inject_text_input(msg.text);
+          }
+        }
+      }
+
       const auto clip_batch = ch->session->take_clipboard_texts();
       if (!clip_batch.empty() &&
           clipboard_sync_enabled_.load(std::memory_order_acquire)) {
