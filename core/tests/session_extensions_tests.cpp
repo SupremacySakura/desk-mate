@@ -1550,6 +1550,29 @@ void test_text_input_session_roundtrip_capability_gate_and_queue_bound() {
   CHECK_EQ(bounded.front().text, std::string("msg-6"));
   CHECK_EQ(bounded.back().text, std::string("msg-69"));
 
+  // Mixed ordered FIFO regression: "中" (0x1D) -> Backspace (Input) -> "文" (0x1D).
+  CHECK(pair.host.input_injection_intent());
+  CHECK(pair.device.send_text_input("中").has_value());
+  deskmate::protocol::InputEvent bs_ev{};
+  bs_ev.kind = deskmate::protocol::InputKind::Key;
+  bs_ev.flags = deskmate::protocol::kKeyFlagDown;
+  bs_ev.keycode = 0x2A;
+  CHECK(pair.device.send_input(bs_ev) == SessionCommandStatus::Ok);
+  CHECK(pair.device.send_text_input("文").has_value());
+  for (int i = 0; i < 10; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto ordered = pair.host.take_ordered_input_and_text();
+  CHECK_EQ(ordered.size(), 3U);
+  CHECK(ordered[0].is_text && ordered[0].text.text == "中");
+  CHECK(!ordered[1].is_text &&
+        ordered[1].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[1].input.keycode == 0x2AU);
+  CHECK(ordered[2].is_text && ordered[2].text.text == "文");
+  CHECK(ordered[0].seq < ordered[1].seq && ordered[1].seq < ordered[2].seq);
+  CHECK(pair.host.take_ordered_input_and_text().empty());
+
   // Drop when host input injection intent is withdrawn (ScreenLocked).
   CHECK_EQ(static_cast<int>(pair.host.handle_host_event(HostEvent::ScreenLocked)),
            static_cast<int>(SessionCommandStatus::Ok));

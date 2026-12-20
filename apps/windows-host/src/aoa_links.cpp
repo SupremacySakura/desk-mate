@@ -1033,7 +1033,33 @@ SessionLink::take_text_input_messages() {
   if (session_ == nullptr) {
     return {};
   }
-  return session_->take_text_input_messages();
+  auto msgs = session_->take_text_input_messages();
+  if (transport_ != nullptr && transport_->is_lan_silenced()) {
+    return {};
+  }
+  return msgs;
+}
+
+std::vector<deskmate::protocol::OrderedHostInputItem>
+SessionLink::take_ordered_input_and_text() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  auto items = session_->take_ordered_input_and_text();
+  if (transport_ != nullptr && transport_->is_lan_silenced()) {
+    return {};
+  }
+  std::uint64_t input_count = 0;
+  for (const auto& item : items) {
+    if (!item.is_text) {
+      ++input_count;
+    }
+  }
+  if (input_count > 0) {
+    input_events_.fetch_add(input_count, std::memory_order_relaxed);
+  }
+  return items;
 }
 
 std::uint32_t SessionLink::take_keyframe_request() {

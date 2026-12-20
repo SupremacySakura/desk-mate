@@ -193,6 +193,114 @@ void test_text_input_callback_and_silence_gating() {
   dm_bridge_destroy(bridge);
 }
 
+void test_ordered_text_and_key_fifo_delivery() {
+  struct OrderRecorder {
+    std::mutex mutex;
+    std::vector<std::string> events;
+  };
+  OrderRecorder rec;
+
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1200;
+  cfg.refresh_hz = 60;
+  DMBridge *bridge = dm_bridge_create(&cfg);
+  CHECK(bridge != nullptr);
+
+  deskmate::lan::LanPeerIdentity peer{};
+  auto lan_link =
+      make_test_lan_link(bridge, 43, "Pad-FIFO", "fp-fifo-01", &peer);
+  lan_link->arbiter_generation.store(7, std::memory_order_release);
+  lan_link->lan_silenced.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links[lan_link->link_id] = lan_link;
+  }
+
+  dm_bridge_set_link_text_input_callback(
+      bridge,
+      [](uint64_t, const char *utf8_text, size_t utf8_len, uint64_t,
+         void *ctx) {
+        auto *r = static_cast<OrderRecorder *>(ctx);
+        std::lock_guard lock(r->mutex);
+        r->events.push_back("text:" + std::string(utf8_text, utf8_len));
+      },
+      &rec);
+
+  // Path 1: dm_bridge_take_ordered_input_or_text_for_link preserves strict FIFO.
+  deskmate::protocol::InputEvent bs{};
+  bs.kind = deskmate::protocol::InputKind::Key;
+  bs.keycode = 0x2A;
+  {
+    std::lock_guard lock(lan_link->input_mutex);
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{{}, 7, true, "中"});
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{bs, 7, false, {}});
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{{}, 7, true, "文"});
+  }
+  std::vector<std::string> seen;
+  for (;;) {
+    DMInputEvent ev{};
+    int32_t is_text = 0;
+    char buf[128]{};
+    size_t len = 0;
+    uint64_t gen = 0;
+    const int32_t rc = dm_bridge_take_ordered_input_or_text_for_link(
+        bridge, lan_link->link_id, &ev, &is_text, buf, sizeof(buf), &len, &gen);
+    if (rc <= 0) {
+      break;
+    }
+    CHECK(gen == 7);
+    if (is_text != 0) {
+      seen.push_back("text:" + std::string(buf, len));
+    } else {
+      seen.push_back("key:" + std::to_string(ev.keycode));
+    }
+  }
+  CHECK(seen.size() == 3);
+  CHECK(seen[0] == "text:中");
+  CHECK(seen[1] == "key:42");
+  CHECK(seen[2] == "text:文");
+
+  // Path 2: Legacy dm_bridge_take_input_with_gen_for_link dispatches text barrier
+  // BEFORE returning the following key event.
+  {
+    std::lock_guard lock(lan_link->input_mutex);
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{{}, 7, true, "中"});
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{bs, 7, false, {}});
+  }
+  DMInputEvent out_ev{};
+  uint64_t out_gen = 0;
+  CHECK(dm_bridge_take_input_with_gen_for_link(bridge, lan_link->link_id,
+                                               &out_ev, 4, &out_gen) == 1);
+  CHECK(out_ev.keycode == 0x2A);
+  CHECK(rec.events.size() == 1 && rec.events[0] == "text:中");
+
+  // Path 3: Silenced LAN clears both queued text and key items atomically.
+  {
+    std::lock_guard lock(lan_link->input_mutex);
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{{}, 7, true, "dropped"});
+    lan_link->pending_inputs.push_back(
+        DeviceLink::QueuedInputItem{bs, 7, false, {}});
+  }
+  lan_link->lan_silenced.store(true, std::memory_order_release);
+  int32_t is_text = 0;
+  size_t len = 0;
+  char buf[64]{};
+  CHECK(dm_bridge_take_ordered_input_or_text_for_link(
+            bridge, lan_link->link_id, &out_ev, &is_text, buf, sizeof(buf),
+            &len, &out_gen) == -1);
+  CHECK(lan_link->pending_inputs.empty());
+
+  dm_bridge_set_link_text_input_callback(bridge, nullptr, nullptr);
+  dm_bridge_destroy(bridge);
+}
+
 void test_media_recovery_and_diag_contracts() {
   DMBridgeConfig cfg{};
   cfg.width = 1920;
@@ -2065,7 +2173,24 @@ int main() {
           live_ev.y = 0.25F;
           (void)dev_session.send_input(live_ev);
           CHECK(dev_session.peer_supports_text_input());
-          (void)dev_session.send_text_input("silenced-text");
+          // Send a keyframe so dev_session transitions to Streaming before
+          // asserting send_text_input succeeds on the silenced LAN link.
+          if (dev_session.state() != deskmate::protocol::SessionState::Streaming) {
+            const std::array<std::uint8_t, 5> kf = {0x00, 0x00, 0x00, 0x01, 0x65};
+            (void)dm_bridge_submit_video_for_link(bridge, lan_link->link_id,
+                                                  kf.data(), kf.size(), 99000U, 1);
+            for (int i = 0;
+                 i < 30 &&
+                 dev_session.state() != deskmate::protocol::SessionState::Streaming;
+                 ++i) {
+              dev_session.pump();
+              (void)enc_io.flush_tx();
+              std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+          }
+          if (dev_session.state() == deskmate::protocol::SessionState::Streaming) {
+            CHECK(dev_session.send_text_input("silenced-text").has_value());
+          }
           for (int i = 0; i < 20; ++i) {
             dev_session.pump();
             (void)enc_io.flush_tx();
@@ -2118,6 +2243,7 @@ int main() {
 
   test_arbiter_edge_cases();
   test_text_input_callback_and_silence_gating();
+  test_ordered_text_and_key_fifo_delivery();
   test_media_recovery_and_diag_contracts();
 
   if (g_failures == 0) {

@@ -936,6 +936,93 @@ int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_i
   if (link == nullptr) {
     return 0;
   }
+  int32_t count = 0;
+  std::string pending_text;
+  std::uint64_t pending_text_gen = 0;
+  {
+    // Lock order: lan_mutex -> input_mutex.
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    std::lock_guard lock(link->input_mutex);
+    if (link->is_lan_link &&
+        link->lan_silenced.load(std::memory_order_acquire)) {
+      link->pending_inputs.clear();
+      link->pending_pen_inputs.clear();
+      return 0;
+    }
+    const std::uint64_t current_gen =
+        link->arbiter_generation.load(std::memory_order_acquire);
+    if (link->is_lan_link) {
+      while (!link->pending_inputs.empty() &&
+             link->pending_inputs.front().arbiter_gen != current_gen) {
+        link->pending_inputs.pop_front();
+      }
+    }
+    while (count < capacity && !link->pending_inputs.empty()) {
+      const auto &item = link->pending_inputs.front();
+      if (link->is_lan_link && item.arbiter_gen != current_gen) {
+        link->pending_inputs.pop_front();
+        continue;
+      }
+      if (item.is_text) {
+        if (count > 0) {
+          // Stop before the text barrier so preceding inputs run first.
+          break;
+        }
+        pending_text = item.text;
+        pending_text_gen = current_gen;
+        link->pending_inputs.pop_front();
+        break;
+      }
+      const auto &event = item.event;
+      out[count].kind = static_cast<int32_t>(event.kind);
+      out[count].pointer_id = event.pointer_id;
+      out[count].flags = event.flags;
+      out[count].x = event.x;
+      out[count].y = event.y;
+      out[count].dx = event.dx;
+      out[count].dy = event.dy;
+      out[count].keycode = event.keycode;
+      out[count].timestamp_us = event.timestamp_us;
+      link->pending_inputs.pop_front();
+      ++count;
+    }
+    if (count > 0) {
+      link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+      if (generation_out != nullptr) {
+        *generation_out = current_gen;
+      }
+    }
+  }
+  if (count == 0 && !pending_text.empty()) {
+    // Dispatch text outside lan_mutex/input_mutex, then let caller drain next input.
+    deskmate::macos_bridge::dispatch_text_input(bridge, link_id, pending_text,
+                                                pending_text_gen);
+    return dm_bridge_take_input_with_gen_for_link(bridge, link_id, out,
+                                                  capacity, generation_out);
+  }
+  return count;
+}
+
+int32_t dm_bridge_take_ordered_input_or_text_for_link(
+    DMBridge *bridge, uint64_t link_id, DMInputEvent *event_out,
+    int32_t *is_text_out, char *text_buf, size_t text_cap,
+    size_t *text_len_out, uint64_t *generation_out) {
+  if (is_text_out != nullptr) {
+    *is_text_out = 0;
+  }
+  if (text_len_out != nullptr) {
+    *text_len_out = 0;
+  }
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
+  if (bridge == nullptr || event_out == nullptr || is_text_out == nullptr) {
+    return 0;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
   // Lock order: lan_mutex -> input_mutex.
   std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
@@ -943,43 +1030,49 @@ int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_i
       link->lan_silenced.load(std::memory_order_acquire)) {
     link->pending_inputs.clear();
     link->pending_pen_inputs.clear();
-    return 0;
+    return -1;
   }
   const std::uint64_t current_gen =
       link->arbiter_generation.load(std::memory_order_acquire);
-  if (link->is_lan_link) {
-    while (!link->pending_inputs.empty() &&
-           link->pending_inputs.front().arbiter_gen != current_gen) {
-      link->pending_inputs.pop_front();
-    }
-  }
-  int32_t count = 0;
-  while (count < capacity && !link->pending_inputs.empty()) {
-    const auto &item = link->pending_inputs.front();
+  while (!link->pending_inputs.empty()) {
+    auto item = link->pending_inputs.front();
     if (link->is_lan_link && item.arbiter_gen != current_gen) {
       link->pending_inputs.pop_front();
       continue;
     }
-    const auto &event = item.event;
-    out[count].kind = static_cast<int32_t>(event.kind);
-    out[count].pointer_id = event.pointer_id;
-    out[count].flags = event.flags;
-    out[count].x = event.x;
-    out[count].y = event.y;
-    out[count].dx = event.dx;
-    out[count].dy = event.dy;
-    out[count].keycode = event.keycode;
-    out[count].timestamp_us = event.timestamp_us;
     link->pending_inputs.pop_front();
-    ++count;
-  }
-  if (count > 0) {
-    link->input_events.fetch_add(static_cast<std::uint64_t>(count));
     if (generation_out != nullptr) {
       *generation_out = current_gen;
     }
+    if (item.is_text) {
+      *is_text_out = 1;
+      const size_t copy_len =
+          (text_buf != nullptr && text_cap > 0)
+              ? std::min(item.text.size(), text_cap)
+              : 0;
+      if (copy_len > 0) {
+        std::memcpy(text_buf, item.text.data(), copy_len);
+      }
+      if (text_len_out != nullptr) {
+        *text_len_out = copy_len;
+      }
+      return 1;
+    }
+    *is_text_out = 0;
+    const auto &event = item.event;
+    event_out->kind = static_cast<int32_t>(event.kind);
+    event_out->pointer_id = event.pointer_id;
+    event_out->flags = event.flags;
+    event_out->x = event.x;
+    event_out->y = event.y;
+    event_out->dx = event.dx;
+    event_out->dy = event.dy;
+    event_out->keycode = event.keycode;
+    event_out->timestamp_us = event.timestamp_us;
+    link->input_events.fetch_add(1);
+    return 1;
   }
-  return count;
+  return 0;
 }
 
 int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,

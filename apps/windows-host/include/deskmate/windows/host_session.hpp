@@ -63,6 +63,8 @@ class SessionLink final : public LinkSession {
   take_clipboard_texts() override;
   [[nodiscard]] std::vector<deskmate::protocol::TextInputMessage>
   take_text_input_messages() override;
+  [[nodiscard]] std::vector<deskmate::protocol::OrderedHostInputItem>
+  take_ordered_input_and_text() override;
   [[nodiscard]] std::uint32_t take_keyframe_request() override;
   [[nodiscard]] bool consume_local_keyframe_request() override;
   [[nodiscard]] deskmate::platform::RecoveryRequestSource
@@ -74,6 +76,9 @@ class SessionLink final : public LinkSession {
     return capture_intent_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool input_requested() const override {
+    if (is_lan_silenced()) {
+      return false;
+    }
     return input_intent_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::optional<deskmate::protocol::StreamProfile>

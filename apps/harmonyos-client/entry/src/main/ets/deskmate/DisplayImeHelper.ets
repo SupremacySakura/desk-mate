@@ -39,6 +39,38 @@ export function processDisplayImeChange(
   };
 }
 
+export interface DisplayImeSubmitResult {
+  kind: 'ignore' | 'commit' | 'enter';
+  text: string;
+  resetValue: string;
+}
+
+export function processDisplayImeSubmit(
+  rawValue: string,
+  isComposing: boolean
+): DisplayImeSubmitResult {
+  if (isComposing) {
+    return {
+      kind: 'ignore',
+      text: '',
+      resetValue: rawValue
+    };
+  }
+  const residual: string = rawValue.split(DISPLAY_IME_SENTINEL).join('');
+  if (residual.length > 0) {
+    return {
+      kind: 'commit',
+      text: residual,
+      resetValue: DISPLAY_IME_SENTINEL
+    };
+  }
+  return {
+    kind: 'enter',
+    text: '',
+    resetValue: DISPLAY_IME_SENTINEL
+  };
+}
+
 export interface DisplayImeHidStroke {
   usage: number;
   shift: boolean;

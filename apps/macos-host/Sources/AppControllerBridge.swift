@@ -1364,16 +1364,20 @@ extension AppController {
         let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
             powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
         var wokeDisplay = false
-        var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
+        var event = DMInputEvent()
+        var textBuffer = [CChar](repeating: 0, count: 4096)
+        var droppedCount: Int32 = 0
         while true {
+            var isText: Int32 = 0
+            var textLen: Int = 0
             var batchGen: UInt64 = 0
-            let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
-                guard let base = pointer.baseAddress else { return 0 }
-                return dm_bridge_take_input_with_gen_for_link(
-                    bridge, channel.linkID, base, Int32(pointer.count), &batchGen
+            let result = textBuffer.withUnsafeMutableBufferPointer { textPtr -> Int32 in
+                guard let base = textPtr.baseAddress else { return 0 }
+                return dm_bridge_take_ordered_input_or_text_for_link(
+                    bridge, channel.linkID, &event, &isText, base, textPtr.count, &textLen, &batchGen
                 )
             }
-            if count <= 0 { break }
+            if result <= 0 { break }
             if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
                 channel.inputWanted = false
                 channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
@@ -1381,45 +1385,49 @@ extension AppController {
                 break
             }
             if canInject {
-                let bounds: CGRect
-                if channel.workMode == 4 || channel.workMode == 3 {
-                    bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
-                } else {
-                    bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
-                }
-                if !channel.loggedFirstInputBatch {
-                    channel.loggedFirstInputBatch = true
-                    NSLog("DeskMate: [link %llu] injecting touch batch count=%d mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
-                          channel.linkID, count, touchInputMode.rawValue,
-                          bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
-                }
-                var abortedForTakeover = false
-                for index in 0..<Int(count) {
-                    if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
-                        channel.inputWanted = false
-                        channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
-                        abortedForTakeover = true
-                        break
+                if isText != 0 {
+                    if textLen > 0 {
+                        let data = textBuffer.withUnsafeBytes { raw -> Data in
+                            guard let base = raw.baseAddress else { return Data() }
+                            return Data(bytes: base, count: min(textLen, raw.count))
+                        }
+                        if let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                            channel.inputEngine.injectText(text)
+                        }
                     }
-                    _ = channel.inputEngine.process(DMInputEventValue(buffer[index]), displayBounds: bounds)
+                } else {
+                    let bounds: CGRect
+                    if channel.workMode == 4 || channel.workMode == 3 {
+                        bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
+                    } else {
+                        bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                    }
+                    if !channel.loggedFirstInputBatch {
+                        channel.loggedFirstInputBatch = true
+                        NSLog("DeskMate: [link %llu] injecting ordered input mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
+                              channel.linkID, touchInputMode.rawValue,
+                              bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
+                    }
+                    _ = channel.inputEngine.process(DMInputEventValue(event), displayBounds: bounds)
+                    syncMomentumTimer()
                 }
-                syncMomentumTimer()
-                if abortedForTakeover { break }
             } else {
+                droppedCount += 1
                 if shouldWakeDisplayOnInput && !wokeDisplay {
                     wokeDisplay = true
                     powerKeepAlive.declareUserActivityToWakeDisplay()
                 }
-                let now = ProcessInfo.processInfo.systemUptime
-                if (now - channel.lastBlockedInputLogTime) >= 2.0 {
-                    channel.lastBlockedInputLogTime = now
-                    NSLog("DeskMate: [link %llu] dropped %d touch events (inputWanted=%d allowInput=%d ax=%d postEvent=%d hasDisplay=%d)",
-                          channel.linkID, count, channel.inputWanted ? 1 : 0, allowInput ? 1 : 0,
-                          cachedAXPermission ? 1 : 0, cachedPostEventPermission ? 1 : 0,
-                          channel.displaySession != nil ? 1 : 0)
-                }
             }
-            if count < Int32(buffer.count) { break }
+        }
+        if droppedCount > 0 && !shouldWakeDisplayOnInput {
+            let now = ProcessInfo.processInfo.systemUptime
+            if (now - channel.lastBlockedInputLogTime) >= 2.0 {
+                channel.lastBlockedInputLogTime = now
+                NSLog("DeskMate: [link %llu] dropped %d ordered input/text events (inputWanted=%d allowInput=%d ax=%d postEvent=%d hasDisplay=%d)",
+                      channel.linkID, droppedCount, channel.inputWanted ? 1 : 0, allowInput ? 1 : 0,
+                      cachedAXPermission ? 1 : 0, cachedPostEventPermission ? 1 : 0,
+                      channel.displaySession != nil ? 1 : 0)
+            }
         }
 
         var penBuffer = [DMPenInputEvent](repeating: DMPenInputEvent(), count: 64)

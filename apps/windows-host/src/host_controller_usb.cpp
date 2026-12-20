@@ -1399,33 +1399,52 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                  "] 首帧视频已编码并开始发送到设备");
     }
 
-    // Route incoming reverse touch/key events to this link's InputInjector.
-    const auto input_batch = ch->session->take_input();
+    // Route incoming reverse touch/key/text events in strict FIFO order.
+    const auto ordered_batch = ch->session->take_ordered_input_and_text();
     const auto pen_batch = ch->session->take_pen_input();
-    if (!input_batch.empty() || !pen_batch.empty()) {
+    if (!ordered_batch.empty() || !pen_batch.empty()) {
       const bool allow = allow_input_.load(std::memory_order_acquire) &&
                          !screen_locked_.load(std::memory_order_acquire) &&
+                         !ch->session->is_lan_silenced() &&
                          ch->session->input_requested();
       if (allow && ch->injector != nullptr) {
-        std::lock_guard ilock(ch->injector_mutex);
-        std::size_t in_idx = 0;
+        bool injected_pointer = false;
+        std::size_t ord_idx = 0;
         std::size_t pen_idx = 0;
-        while (in_idx < input_batch.size() && pen_idx < pen_batch.size()) {
-          if (input_batch[in_idx].timestamp_us <=
-              pen_batch[pen_idx].timestamp_us) {
-            (void)ch->injector->inject(input_batch[in_idx++]);
+        while (ord_idx < ordered_batch.size() && pen_idx < pen_batch.size()) {
+          if (ordered_batch[ord_idx].is_text) {
+            (void)inject_text_input(ordered_batch[ord_idx++].text.text);
+          } else if (ordered_batch[ord_idx].input.timestamp_us <=
+                     pen_batch[pen_idx].timestamp_us) {
+            std::lock_guard ilock(ch->injector_mutex);
+            (void)ch->injector->inject(ordered_batch[ord_idx++].input);
+            injected_pointer = true;
           } else {
+            std::lock_guard ilock(ch->injector_mutex);
             (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
+            injected_pointer = true;
           }
         }
-        while (in_idx < input_batch.size()) {
-          (void)ch->injector->inject(input_batch[in_idx++]);
+        while (ord_idx < ordered_batch.size()) {
+          const auto& item = ordered_batch[ord_idx++];
+          if (item.is_text) {
+            (void)inject_text_input(item.text.text);
+          } else {
+            std::lock_guard ilock(ch->injector_mutex);
+            (void)ch->injector->inject(item.input);
+            injected_pointer = true;
+          }
         }
-        while (pen_idx < pen_batch.size()) {
-          (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
+        if (pen_idx < pen_batch.size()) {
+          std::lock_guard ilock(ch->injector_mutex);
+          while (pen_idx < pen_batch.size()) {
+            (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
+          }
+          injected_pointer = true;
         }
-        if (touch_mode_atomic_.load(std::memory_order_acquire) !=
-            TouchInputMode::NativeTouch) {
+        if (injected_pointer &&
+            touch_mode_atomic_.load(std::memory_order_acquire) !=
+                TouchInputMode::NativeTouch) {
           ch->last_mouse_ns.store(now_ns, std::memory_order_release);
         }
       }
@@ -1442,19 +1461,6 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         touch_bar_.handle_incoming(ch->link_id, tb_msg, send_tb);
       }
       touch_bar_.tick(ch->link_id, send_tb);
-
-      const auto text_batch = ch->session->take_text_input_messages();
-      if (!text_batch.empty()) {
-        const bool allow_text =
-            allow_input_.load(std::memory_order_acquire) &&
-            !screen_locked_.load(std::memory_order_acquire) &&
-            ch->session->input_requested();
-        if (allow_text) {
-          for (const auto& msg : text_batch) {
-            (void)inject_text_input(msg.text);
-          }
-        }
-      }
 
       const auto clip_batch = ch->session->take_clipboard_texts();
       if (!clip_batch.empty() &&

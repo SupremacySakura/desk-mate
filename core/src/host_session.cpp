@@ -257,8 +257,10 @@ struct HostSession::Impl final : EndpointCore {
     InputEvent event = decoded.value();
     event.timestamp_us = header.timestamp_us;
     input_events_.push_back(event);
+    input_event_seqs_.push_back(++next_input_rx_seq_);
     if (input_events_.size() > kMaxQueuedInputEvents) {
       input_events_.erase(input_events_.begin());
+      input_event_seqs_.erase(input_event_seqs_.begin());
       ++input_events_dropped_;
     }
   }
@@ -266,6 +268,7 @@ struct HostSession::Impl final : EndpointCore {
   std::vector<InputEvent> take_input_events() {
     std::vector<InputEvent> events;
     events.swap(input_events_);
+    input_event_seqs_.clear();
     return events;
   }
 
@@ -349,13 +352,59 @@ struct HostSession::Impl final : EndpointCore {
     }
     if (text_input_messages_.size() >= kMaxQueuedTextInputMessages) {
       text_input_messages_.erase(text_input_messages_.begin());
+      text_input_seqs_.erase(text_input_seqs_.begin());
       ++text_input_messages_dropped_;
     }
     text_input_messages_.push_back(std::move(decoded.value()));
+    text_input_seqs_.push_back(++next_input_rx_seq_);
   }
 
   std::vector<TextInputMessage> take_text_input_messages() {
+    text_input_seqs_.clear();
     return std::exchange(text_input_messages_, {});
+  }
+
+  std::vector<OrderedHostInputItem> take_ordered_input_and_text() {
+    std::vector<OrderedHostInputItem> out;
+    out.reserve(input_events_.size() + text_input_messages_.size());
+    std::size_t in_idx = 0;
+    std::size_t tx_idx = 0;
+    while (in_idx < input_events_.size() && tx_idx < text_input_messages_.size()) {
+      const std::uint64_t in_seq =
+          in_idx < input_event_seqs_.size() ? input_event_seqs_[in_idx] : 0;
+      const std::uint64_t tx_seq =
+          tx_idx < text_input_seqs_.size() ? text_input_seqs_[tx_idx] : 0;
+      OrderedHostInputItem item{};
+      if (in_seq <= tx_seq) {
+        item.seq = in_seq;
+        item.is_text = false;
+        item.input = input_events_[in_idx++];
+      } else {
+        item.seq = tx_seq;
+        item.is_text = true;
+        item.text = std::move(text_input_messages_[tx_idx++]);
+      }
+      out.push_back(std::move(item));
+    }
+    while (in_idx < input_events_.size()) {
+      OrderedHostInputItem item{};
+      item.seq = in_idx < input_event_seqs_.size() ? input_event_seqs_[in_idx] : 0;
+      item.is_text = false;
+      item.input = input_events_[in_idx++];
+      out.push_back(std::move(item));
+    }
+    while (tx_idx < text_input_messages_.size()) {
+      OrderedHostInputItem item{};
+      item.seq = tx_idx < text_input_seqs_.size() ? text_input_seqs_[tx_idx] : 0;
+      item.is_text = true;
+      item.text = std::move(text_input_messages_[tx_idx++]);
+      out.push_back(std::move(item));
+    }
+    input_events_.clear();
+    input_event_seqs_.clear();
+    text_input_messages_.clear();
+    text_input_seqs_.clear();
+    return out;
   }
 
   [[nodiscard]] std::uint64_t text_input_messages_dropped() const {
@@ -1516,8 +1565,10 @@ struct HostSession::Impl final : EndpointCore {
     // injected after the screen locks, the session pauses, or the stream is
     // replaced.
     input_events_.clear();
+    input_event_seqs_.clear();
     pen_input_events_.clear();
     text_input_messages_.clear();
+    text_input_seqs_.clear();
     if (boundary_ != nullptr) {
       boundary_->set_input_injection_intent(enabled);
     }
@@ -1609,11 +1660,14 @@ struct HostSession::Impl final : EndpointCore {
   bool pause_after_reconfiguration_{};
   std::optional<std::uint64_t> reconfiguration_ack_retry_ns_;
   std::set<std::uint32_t> retired_config_ids_;
+  std::uint64_t next_input_rx_seq_{0};
   std::vector<InputEvent> input_events_;
+  std::vector<std::uint64_t> input_event_seqs_;
   std::uint64_t input_events_dropped_{};
   std::vector<PenInputEvent> pen_input_events_;
   std::uint64_t pen_input_events_dropped_{};
   std::vector<TextInputMessage> text_input_messages_;
+  std::vector<std::uint64_t> text_input_seqs_;
   std::uint64_t text_input_messages_dropped_{};
   std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
@@ -1762,6 +1816,9 @@ std::vector<PenInputEvent> HostSession::take_pen_input_events() {
 }
 std::vector<TextInputMessage> HostSession::take_text_input_messages() {
   return impl_->take_text_input_messages();
+}
+std::vector<OrderedHostInputItem> HostSession::take_ordered_input_and_text() {
+  return impl_->take_ordered_input_and_text();
 }
 std::uint64_t HostSession::text_input_messages_dropped() const {
   return impl_->text_input_messages_dropped();

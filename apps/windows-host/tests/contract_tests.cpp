@@ -2913,10 +2913,17 @@ void test_windows_clipboard_sync_session_and_loop_guard() {
       return tx_->write(src);
     }
     [[nodiscard]] bool alive() const override { return true; }
+    void set_lan_silenced(bool silenced) override {
+      silenced_.store(silenced, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_lan_silenced() const override {
+      return silenced_.load(std::memory_order_acquire);
+    }
 
    private:
     std::shared_ptr<Pipe> rx_;
     std::shared_ptr<Pipe> tx_;
+    std::atomic<bool> silenced_{false};
   };
 
   auto h2d = std::make_shared<Pipe>();
@@ -8114,6 +8121,121 @@ void test_windows_text_input_utf16_conversion() {
             .empty());
 }
 
+void test_windows_text_input_lan_silence_and_ordered_fifo() {
+  using namespace deskmate::platform;
+  using namespace deskmate::windows;
+
+  struct Pipe {
+    std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t offset{0};
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) {
+      std::lock_guard lock(mu);
+      if (offset == bytes.size()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), bytes.size() - offset);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset), n,
+                  dst.begin());
+      offset += n;
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+    deskmate::protocol::IoResult write(std::span<const std::uint8_t> src) {
+      std::lock_guard lock(mu);
+      bytes.insert(bytes.end(), src.begin(), src.end());
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+  };
+  class PipeTransport final : public LinkTransport {
+   public:
+    PipeTransport(std::shared_ptr<Pipe> rx, std::shared_ptr<Pipe> tx)
+        : rx_(std::move(rx)), tx_(std::move(tx)) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return rx_->read(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      return tx_->write(src);
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+    void set_lan_silenced(bool silenced) override {
+      silenced_.store(silenced, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_lan_silenced() const override {
+      return silenced_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::shared_ptr<Pipe> rx_;
+    std::shared_ptr<Pipe> tx_;
+    std::atomic<bool> silenced_{false};
+  };
+
+  auto h2d = std::make_shared<Pipe>();
+  auto d2h = std::make_shared<Pipe>();
+  AoaIdentity id;
+  id.product = "Pad-WinText";
+  id.port_path = "lan:win-text";
+  SessionLink link(std::make_unique<PipeTransport>(d2h, h2d), id, 77U,
+                   0x22334455U, 1U, 1920, 1200, 60, false, true);
+  deskmate::protocol::SteadyClock clock;
+  PipeTransport dev_io(h2d, d2h);
+  deskmate::protocol::DeviceSession device(
+      dev_io, clock,
+      make_device_session_config(0x66778899U, 1920, 1200, 60, false),
+      nullptr);
+  device.start();
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 1U,
+                    true);
+  link.pump();
+  device.pump();
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(device.peer_supports_text_input());
+  CHECK(link.input_requested());
+
+  // 1. Non-silenced: ordered FIFO preserves "中" -> Backspace(0x2A) -> "文".
+  CHECK(device.send_text_input("中").has_value());
+  deskmate::protocol::InputEvent bs{};
+  bs.kind = deskmate::protocol::InputKind::Key;
+  bs.flags = deskmate::protocol::kKeyFlagDown;
+  bs.keycode = 0x2AU;
+  CHECK(device.send_input(bs) == deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(device.send_text_input("文").has_value());
+  for (int i = 0; i < 8; ++i) {
+    device.pump();
+    link.pump();
+  }
+  const auto items = link.take_ordered_input_and_text();
+  CHECK(items.size() == 3U);
+  CHECK(items[0].is_text && items[0].text.text == "中");
+  CHECK(!items[1].is_text && items[1].input.keycode == 0x2AU);
+  CHECK(items[2].is_text && items[2].text.text == "文");
+
+  // 2. Silenced LAN link must deny input_requested and drop text/ordered batches.
+  link.set_lan_silenced(true);
+  CHECK(!link.input_requested());
+  CHECK(device.send_text_input("silenced-win").has_value());
+  CHECK(device.send_input(bs) == deskmate::protocol::SessionCommandStatus::Ok);
+  for (int i = 0; i < 8; ++i) {
+    device.pump();
+    link.pump();
+  }
+  CHECK(link.take_text_input_messages().empty());
+  CHECK(link.take_ordered_input_and_text().empty());
+
+  // 3. After un-silencing, previously dropped messages must not replay.
+  link.set_lan_silenced(false);
+  CHECK(link.input_requested());
+  CHECK(link.take_ordered_input_and_text().empty());
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -8194,6 +8316,7 @@ int main() {
   test_capture_color_request_and_lan_equiv_reuse_matrix();
   test_quality_hot_update_and_startup_timing_diagnostics();
   test_windows_text_input_utf16_conversion();
+  test_windows_text_input_lan_silence_and_ordered_fifo();
 
   if (failures != 0) {
     return 1;

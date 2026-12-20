@@ -1345,8 +1345,10 @@ bool DeviceEngine::SendTextInput(const std::string &utf8)
         }
         if (text_input_outbound_queue_.size() >= 64) {
             text_input_outbound_queue_.pop_front();
+            text_input_seq_queue_.pop_front();
         }
         text_input_outbound_queue_.push_back(utf8);
+        text_input_seq_queue_.push_back(++next_outbound_input_seq_);
         has_pending_text_input_.store(true, std::memory_order_release);
     }
     const int fd = wake_fd_.load(std::memory_order_acquire);
@@ -1402,6 +1404,7 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
         std::lock_guard lock(mutex_);
         if (input_queue_.size() >= kMaxQueuedInput) {
             input_queue_.pop_front();
+            input_seq_queue_.pop_front();
             ++input_events_rejected_;
         }
         InputEvent event;
@@ -1418,6 +1421,7 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
         input_queue_.push_back(event);
+        input_seq_queue_.push_back(++next_outbound_input_seq_);
         has_pending_input_.store(true, std::memory_order_release);
     }
     const int fd = wake_fd_.load(std::memory_order_acquire);
@@ -1427,6 +1431,71 @@ bool DeviceEngine::SendInput(std::uint8_t kind, std::uint8_t pointer_id,
         (void)written;
     }
     return true;
+}
+
+void DeviceEngine::DrainOrderedInputAndText()
+{
+    if (!has_pending_input_.load(std::memory_order_acquire) &&
+        !has_pending_text_input_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::deque<InputEvent> pending_input;
+    std::deque<std::uint64_t> pending_input_seqs;
+    std::deque<std::string> pending_text;
+    std::deque<std::uint64_t> pending_text_seqs;
+    {
+        std::lock_guard lock(mutex_);
+        has_pending_input_.store(false, std::memory_order_release);
+        has_pending_text_input_.store(false, std::memory_order_release);
+        pending_input.swap(input_queue_);
+        pending_input_seqs.swap(input_seq_queue_);
+        pending_text.swap(text_input_outbound_queue_);
+        pending_text_seqs.swap(text_input_seq_queue_);
+    }
+    std::uint64_t sent = 0;
+    std::uint64_t rejected = 0;
+    std::size_t in_idx = 0;
+    std::size_t tx_idx = 0;
+    while (in_idx < pending_input.size() && tx_idx < pending_text.size()) {
+        const std::uint64_t in_seq =
+            in_idx < pending_input_seqs.size() ? pending_input_seqs[in_idx] : 0;
+        const std::uint64_t tx_seq =
+            tx_idx < pending_text_seqs.size() ? pending_text_seqs[tx_idx] : 0;
+        if (in_seq <= tx_seq) {
+            if (session_ != nullptr &&
+                session_->send_input(pending_input[in_idx++]) == SessionCommandStatus::Ok) {
+                ++sent;
+            } else {
+                ++rejected;
+            }
+        } else {
+            if (session_ != nullptr) {
+                (void)session_->send_text_input(pending_text[tx_idx++]);
+            } else {
+                ++tx_idx;
+            }
+        }
+    }
+    while (in_idx < pending_input.size()) {
+        if (session_ != nullptr &&
+            session_->send_input(pending_input[in_idx++]) == SessionCommandStatus::Ok) {
+            ++sent;
+        } else {
+            ++rejected;
+        }
+    }
+    while (tx_idx < pending_text.size()) {
+        if (session_ != nullptr) {
+            (void)session_->send_text_input(pending_text[tx_idx++]);
+        } else {
+            ++tx_idx;
+        }
+    }
+    if (sent > 0 || rejected > 0) {
+        std::lock_guard lock(mutex_);
+        input_events_sent_ += sent;
+        input_events_rejected_ += rejected;
+    }
 }
 
 bool DeviceEngine::SendPenInput(std::uint8_t phase, std::uint16_t flags,
@@ -2457,6 +2526,7 @@ void DeviceEngine::WorkerMain()
             clipboard_inbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
             text_input_outbound_queue_.clear();
+            text_input_seq_queue_.clear();
             has_pending_text_input_.store(false, std::memory_order_release);
             ++mic_.session_gen;
             ++mic_.request_gen;
@@ -2531,28 +2601,7 @@ void DeviceEngine::WorkerMain()
             if (woke_by_eventfd) {
                 PumpTimer();
             }
-            if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
-                std::deque<InputEvent> pending_input;
-                {
-                    std::lock_guard lock(mutex_);
-                    pending_input.swap(input_queue_);
-                }
-                std::uint64_t sent = 0;
-                std::uint64_t rejected = 0;
-                for (const InputEvent &event : pending_input) {
-                    if (session_ != nullptr &&
-                        session_->send_input(event) == SessionCommandStatus::Ok) {
-                        ++sent;
-                    } else {
-                        ++rejected;
-                    }
-                }
-                if (sent > 0 || rejected > 0) {
-                    std::lock_guard lock(mutex_);
-                    input_events_sent_ += sent;
-                    input_events_rejected_ += rejected;
-                }
-            }
+            DrainOrderedInputAndText();
             if (has_pending_pen_input_.exchange(false, std::memory_order_acq_rel)) {
                 std::deque<protocol::PenInputEvent> pending_pen;
                 {
@@ -2691,18 +2740,6 @@ void DeviceEngine::WorkerMain()
                 for (const auto &clip_utf8 : pending_clip) {
                     if (session_ != nullptr) {
                         (void)session_->send_clipboard_text(clip_utf8);
-                    }
-                }
-            }
-            if (has_pending_text_input_.exchange(false, std::memory_order_acq_rel)) {
-                std::deque<std::string> pending_text;
-                {
-                    std::lock_guard lock(mutex_);
-                    pending_text.swap(text_input_outbound_queue_);
-                }
-                for (const auto &text_utf8 : pending_text) {
-                    if (session_ != nullptr) {
-                        (void)session_->send_text_input(text_utf8);
                     }
                 }
             }
@@ -3065,6 +3102,7 @@ void DeviceEngine::WorkerMain()
             clipboard_outbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
             text_input_outbound_queue_.clear();
+            text_input_seq_queue_.clear();
             has_pending_text_input_.store(false, std::memory_order_release);
         }
         session_.reset();
@@ -3482,6 +3520,7 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         clipboard_inbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
         text_input_outbound_queue_.clear();
+        text_input_seq_queue_.clear();
         has_pending_text_input_.store(false, std::memory_order_release);
         ++mic_.session_gen;
         ++mic_.request_gen;
@@ -3569,28 +3608,7 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             PumpTimer();
         }
 
-        if (has_pending_input_.exchange(false, std::memory_order_acq_rel)) {
-            std::deque<InputEvent> pending_input;
-            {
-                std::lock_guard lock(mutex_);
-                pending_input.swap(input_queue_);
-            }
-            std::uint64_t sent = 0;
-            std::uint64_t rejected = 0;
-            for (const InputEvent &event : pending_input) {
-                if (session_ != nullptr &&
-                    session_->send_input(event) == SessionCommandStatus::Ok) {
-                    ++sent;
-                } else {
-                    ++rejected;
-                }
-            }
-            if (sent > 0 || rejected > 0) {
-                std::lock_guard lock(mutex_);
-                input_events_sent_ += sent;
-                input_events_rejected_ += rejected;
-            }
-        }
+        DrainOrderedInputAndText();
         if (has_pending_pen_input_.exchange(false, std::memory_order_acq_rel)) {
             std::deque<protocol::PenInputEvent> pending_pen;
             {
@@ -3711,18 +3729,6 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             for (const auto &clip_utf8 : pending_clip) {
                 if (session_ != nullptr) {
                     (void)session_->send_clipboard_text(clip_utf8);
-                }
-            }
-        }
-        if (has_pending_text_input_.exchange(false, std::memory_order_acq_rel)) {
-            std::deque<std::string> pending_text;
-            {
-                std::lock_guard lock(mutex_);
-                pending_text.swap(text_input_outbound_queue_);
-            }
-            for (const auto &text_utf8 : pending_text) {
-                if (session_ != nullptr) {
-                    (void)session_->send_text_input(text_utf8);
                 }
             }
         }
@@ -4009,7 +4015,14 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         clipboard_outbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
         text_input_outbound_queue_.clear();
+        text_input_seq_queue_.clear();
         has_pending_text_input_.store(false, std::memory_order_release);
+        input_queue_.clear();
+        input_seq_queue_.clear();
+        has_pending_input_.store(false, std::memory_order_release);
+        if (reconnect && !stop_requested_.load()) {
+            session_state_ = "starting";
+        }
     }
     session_.reset();
     lan_client.disconnect();
@@ -4021,7 +4034,11 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         std::lock_guard lock(mutex_);
         if (reconnect && !stop_requested_.load()) {
             input_queue_.clear();
+            input_seq_queue_.clear();
             pen_input_queue_.clear();
+            text_input_outbound_queue_.clear();
+            text_input_seq_queue_.clear();
+            has_pending_text_input_.store(false, std::memory_order_release);
             touchbar_outbound_queue_.clear();
             session_state_ = "starting";
             lan_transport_label_ = "lan_connecting";

@@ -16,6 +16,13 @@
 
 namespace deskmate::protocol {
 
+struct OrderedHostInputItem {
+  std::uint64_t seq{0};
+  bool is_text{false};
+  InputEvent input{};
+  TextInputMessage text{};
+};
+
 class HostSession {
  public:
   HostSession(ByteIo& io, MonotonicClock& clock, HostSessionConfig config,
@@ -87,6 +94,7 @@ class HostSession {
   [[nodiscard]] std::vector<InputEvent> take_input_events();
   [[nodiscard]] std::vector<PenInputEvent> take_pen_input_events();
   [[nodiscard]] std::vector<TextInputMessage> take_text_input_messages();
+  [[nodiscard]] std::vector<OrderedHostInputItem> take_ordered_input_and_text();
   [[nodiscard]] std::uint64_t text_input_messages_dropped() const;
   [[nodiscard]] SessionCommandStatus send_tablet_target_info(
       const TabletTargetInfoMessage& info);

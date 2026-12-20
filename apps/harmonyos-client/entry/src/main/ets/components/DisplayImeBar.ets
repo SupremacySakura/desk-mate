@@ -1,4 +1,8 @@
-import { DISPLAY_IME_SENTINEL, processDisplayImeChange } from '../deskmate/DisplayImeHelper';
+import {
+  DISPLAY_IME_SENTINEL,
+  processDisplayImeChange,
+  processDisplayImeSubmit
+} from '../deskmate/DisplayImeHelper';
 import {
   ACCENT_PRESET_STORAGE_KEY,
   APPEARANCE_MODE_STORAGE_KEY,
@@ -111,7 +115,7 @@ export struct DisplayImeBar {
           }
 
           TextInput({
-            text: this.draft,
+            text: $$this.draft,
             placeholder: '',
             controller: this.inputController
           })
@@ -126,7 +130,7 @@ export struct DisplayImeBar {
             .padding({ left: 10, right: 10, top: 4, bottom: 4 })
             .enterKeyType(EnterKeyType.Send)
             .onChange((value: string, previewText?: PreviewText) => {
-              if (this.suppressChange) {
+              if (this.suppressChange && value === DISPLAY_IME_SENTINEL) {
                 return;
               }
               const hasPreview: boolean =
@@ -137,26 +141,31 @@ export struct DisplayImeBar {
                 this.draft = res.resetValue;
                 return;
               }
+              this.isComposing = false;
               if (res.kind === 'commit') {
+                this.draft = value;
                 this.onCommitText(res.text);
                 this.resetDraftToSentinel();
                 return;
               }
               if (res.kind === 'backspace') {
+                this.draft = '';
                 this.onSendSpecialKey('backspace');
                 this.resetDraftToSentinel();
                 return;
               }
-              this.isComposing = false;
               if (this.draft !== res.resetValue) {
                 this.resetDraftToSentinel();
               }
             })
             .onSubmit((_enterKey: EnterKeyType, event: SubmitEvent) => {
               event.keepEditableState();
-              const residual: string = this.draft.split(DISPLAY_IME_SENTINEL).join('');
-              if (residual.length > 0) {
-                this.onCommitText(residual);
+              const res = processDisplayImeSubmit(this.draft, this.isComposing);
+              if (res.kind === 'ignore') {
+                return;
+              }
+              if (res.kind === 'commit') {
+                this.onCommitText(res.text);
                 this.resetDraftToSentinel();
                 return;
               }

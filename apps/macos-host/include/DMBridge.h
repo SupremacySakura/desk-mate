@@ -342,6 +342,13 @@ int32_t dm_bridge_is_lan_input_generation_valid(DMBridge *bridge, uint64_t link_
 int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
                                                DMInputEvent *out, int32_t capacity,
                                                uint64_t *generation_out);
+/* Pops the next ordered input or UTF-8 text-input item atomically in FIFO order.
+   Returns 1 on item popped (*is_text_out==0 for DMInputEvent, ==1 for UTF-8 text),
+   0 if empty, or -1 if silenced/stale. */
+int32_t dm_bridge_take_ordered_input_or_text_for_link(
+    DMBridge *bridge, uint64_t link_id, DMInputEvent *event_out,
+    int32_t *is_text_out, char *text_buf, size_t text_cap,
+    size_t *text_len_out, uint64_t *generation_out);
 int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
                                                    DMPenInputEvent *out, int32_t capacity,
                                                    uint64_t *generation_out);

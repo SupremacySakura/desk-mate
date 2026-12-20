@@ -346,6 +346,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   struct QueuedInputItem {
     deskmate::protocol::InputEvent event{};
     std::uint64_t arbiter_gen{0};
+    bool is_text{false};
+    std::string text{};
   };
 
   struct QueuedPenInputItem {

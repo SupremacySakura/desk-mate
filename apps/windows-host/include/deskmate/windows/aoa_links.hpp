@@ -188,6 +188,10 @@ class LinkSession {
   take_text_input_messages() {
     return {};
   }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::OrderedHostInputItem>
+  take_ordered_input_and_text() {
+    return {};
+  }
   [[nodiscard]] virtual std::uint32_t take_keyframe_request() = 0;
   // True when a frame was dropped mid-GOP and the capture side must emit a
   // fresh IDR before any further P-frame can be decoded by the device.

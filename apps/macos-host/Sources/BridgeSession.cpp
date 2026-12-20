@@ -696,10 +696,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       std::uint64_t input_arbiter_gen = 0;
       std::uint64_t gen_before_pump = 0;
       bool silenced_before_pump = false;
-      std::vector<deskmate::protocol::InputEvent> pending_input_batch;
+      std::vector<deskmate::protocol::OrderedHostInputItem> ordered_input_batch;
       std::vector<deskmate::protocol::PenInputEvent> pending_pen_batch;
       std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
-      std::vector<deskmate::protocol::TextInputMessage> text_input_rx_batch;
       bool need_publish_intent = false;
       {
         std::lock_guard lock(link->session_mutex);
@@ -1297,9 +1296,9 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           // B1 lock order fix: only extract input/pen batches while holding
           // session_mutex; validate generation and enqueue under
           // lan_mutex -> input_mutex AFTER session_mutex is released.
-          pending_input_batch = link->session->take_input_events();
+          ordered_input_batch = link->session->take_ordered_input_and_text();
           pending_pen_batch = link->session->take_pen_input_events();
-          if (!pending_input_batch.empty() || !pending_pen_batch.empty()) {
+          if (!ordered_input_batch.empty() || !pending_pen_batch.empty()) {
             lan_made_progress = true;
           }
           auto tb_rx_batch = link->session->take_touch_bar_messages();
@@ -1315,10 +1314,6 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           }
           clipboard_rx_batch = link->session->take_clipboard_texts();
           if (!clipboard_rx_batch.empty()) {
-            lan_made_progress = true;
-          }
-          text_input_rx_batch = link->session->take_text_input_messages();
-          if (!text_input_rx_batch.empty()) {
             lan_made_progress = true;
           }
           if (link->is_lan_link && link->lan_tcp_io != nullptr &&
@@ -1572,7 +1567,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       // silenced state captured BEFORE session->pump() under
       // lan_mutex -> input_mutex.
       bool should_dispatch_input = false;
-      if (!pending_input_batch.empty() || !pending_pen_batch.empty()) {
+      if (!ordered_input_batch.empty() || !pending_pen_batch.empty()) {
         std::lock_guard lan_lock(bridge->lan_mutex);
         std::lock_guard input_lock(link->input_mutex);
         const bool lan_silenced =
@@ -1586,12 +1581,17 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
              current_gen == gen_before_pump);
         if (valid_gen) {
           input_arbiter_gen = gen_before_pump;
-          for (const auto &event : pending_input_batch) {
+          for (const auto &item : ordered_input_batch) {
             if (link->pending_inputs.size() >= 512) {
               link->pending_inputs.pop_front();
             }
-            link->pending_inputs.push_back(
-                DeviceLink::QueuedInputItem{event, gen_before_pump});
+            if (item.is_text) {
+              link->pending_inputs.push_back(DeviceLink::QueuedInputItem{
+                  {}, gen_before_pump, true, item.text.text});
+            } else {
+              link->pending_inputs.push_back(DeviceLink::QueuedInputItem{
+                  item.input, gen_before_pump, false, {}});
+            }
           }
           for (const auto &pen : pending_pen_batch) {
             if (link->pending_pen_inputs.size() >= 512) {
@@ -1625,11 +1625,6 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         for (const auto &clip : clipboard_rx_batch) {
           dispatch_clipboard(bridge, link->link_id, clip.text);
         }
-      }
-      if (!text_input_rx_batch.empty()) {
-        (void)gate_and_dispatch_text_inputs(bridge, link, text_input_rx_batch,
-                                            silenced_before_pump,
-                                            gen_before_pump);
       }
       const auto now = std::chrono::steady_clock::now();
       if (bridge->perf_trace && (now >= next_perf_log || terminal)) {

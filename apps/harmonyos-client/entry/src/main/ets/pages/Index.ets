@@ -2830,15 +2830,27 @@ struct Index {
       return;
     }
     if (this.hostSupportsTextInput) {
-      native.sendTextInput(text);
+      const rc: number = native.sendTextInput(text);
+      if (rc !== 0) {
+        this.showDisplayGestureToast(
+          rc === -1 ? '文本过长或为空，未发送' : '当前连接暂不支持直写文本',
+          1800
+        );
+      }
       return;
     }
     const fallback = mapTextToAsciiHidFallback(text);
     for (let i = 0; i < fallback.strokes.length; i++) {
       const stroke = fallback.strokes[i];
-      const modMask: number = stroke.shift ? HID_MOD_SHIFT : 0;
-      native.sendInput(KEY_KIND, 0, modMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
-      native.sendInput(KEY_KIND, 0, modMask, 0, 0, 0, 0, stroke.usage);
+      if (stroke.shift) {
+        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, 0xE1);
+        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
+        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT, 0, 0, 0, 0, stroke.usage);
+        native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, 0xE1);
+      } else {
+        native.sendInput(KEY_KIND, 0, HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
+        native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, stroke.usage);
+      }
     }
     if (fallback.hasNonAscii && !this.imeLegacyHintShownThisSession) {
       this.imeLegacyHintShownThisSession = true;

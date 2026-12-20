@@ -148,6 +148,7 @@ private:
     void EnqueueMicControlLocked(const protocol::MicControlMessage &msg);
     void StopMicCaptureInternal();
     void PumpTimer();
+    void DrainOrderedInputAndText();
 
     mutable std::mutex mutex_;
     std::thread worker_;
@@ -199,7 +200,9 @@ private:
     bool foreground_recovery_requested_ = false;
     bool pending_decoder_recovery_ = false;
     const char *pending_decoder_recovery_reason_ = nullptr;
+    std::uint64_t next_outbound_input_seq_ = 0;
     std::deque<protocol::InputEvent> input_queue_;
+    std::deque<std::uint64_t> input_seq_queue_;
     std::deque<protocol::PenInputEvent> pen_input_queue_;
     std::uint64_t frames_received_ = 0;
     std::uint64_t frames_transport_received_ = 0;
@@ -262,6 +265,7 @@ private:
     std::deque<std::string> clipboard_outbound_queue_;
     std::atomic<bool> has_pending_text_input_{false};
     std::deque<std::string> text_input_outbound_queue_;
+    std::deque<std::uint64_t> text_input_seq_queue_;
     std::deque<std::string> clipboard_inbound_queue_;
     bool clipboard_sync_negotiated_ = false;
     mutable std::mutex clipboard_cb_mutex_;

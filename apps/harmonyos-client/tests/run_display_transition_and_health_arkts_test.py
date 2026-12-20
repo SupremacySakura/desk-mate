@@ -48,7 +48,7 @@ STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
 DEVICE_ENGINE_HPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.hpp"
 DEVICE_ENGINE_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.cpp"
 NAPI_INIT_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "napi_init.cpp"
-DEVICE_INDEX_DTS = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "types" / "libdeskmate_device" / "index.d.ts"
+DEVICE_INDEX_DTS = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "types" / "libdeskmate_device" / "Index.d.ts"
 BG_KEEPER_ETS = ETS_ROOT / "deskmate" / "BackgroundAudioKeeper.ets"
 ENTRY_ABILITY_ETS = ETS_ROOT / "entryability" / "EntryAbility.ets"
 MODULE_JSON5 = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "module.json5"
@@ -794,7 +794,7 @@ def transpile_display_ime_helper(ets_source: str) -> str:
     js = re.sub(r"\bexport\s+", "", js)
     js = re.sub(r"\)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined\s*\{", ") {", js)
     js = re.sub(
-        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeAsciiFallback|string|number|boolean)\s*\{",
+        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeSubmitResult|DisplayImeAsciiFallback|string|number|boolean)\s*\{",
         ") {",
         js,
     )
@@ -836,8 +836,10 @@ def verify_display_ime_static_wiring() -> None:
         "ACCENT_PRESET_STORAGE_KEY",
         "CUSTOM_ACCENT_HEX_STORAGE_KEY",
         "resolveOinkPalette",
+        "$$this.draft",
         "keepEditableState()",
         "processDisplayImeChange(",
+        "processDisplayImeSubmit(",
         "deskmate_display_ime_input",
         "stopEditing()",
         "focusControl.requestFocus",
@@ -852,6 +854,8 @@ def verify_display_ime_static_wiring() -> None:
         "hostSupportsTextInput",
         "DisplayImeBar({",
         "native.sendTextInput(",
+        "rc !== 0",
+        "0xE1",
         "mapTextToAsciiHidFallback(",
         "this.displayImeOpen = false",
         "imeActive: this.displayImeOpen",
@@ -866,7 +870,7 @@ def verify_display_ime_static_wiring() -> None:
     assert "hostSupportsTextInput?: boolean;" in ui_models_src
 
     eng_hpp = DEVICE_ENGINE_HPP.read_text(encoding="utf-8")
-    for token in ("SendTextInput(", "text_input_outbound_queue_", "has_pending_text_input_"):
+    for token in ("SendTextInput(", "DrainOrderedInputAndText(", "text_input_outbound_queue_", "has_pending_text_input_"):
         assert token in eng_hpp, f"device_engine.hpp missing '{token}'"
 
     eng_cpp = DEVICE_ENGINE_CPP.read_text(encoding="utf-8")
@@ -1151,6 +1155,32 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
 
   const fbMixed = mapTextToAsciiHidFallback('Hi中文!');
   check(fbMixed.hasNonAscii === true && fbMixed.strokes.length === 3, 'ime_fb_mixed', JSON.stringify(fbMixed));
+
+  // processDisplayImeSubmit: never send raw pinyin preview while composing.
+  const subComp = processDisplayImeSubmit(DISPLAY_IME_SENTINEL + 'nihao', true);
+  check(subComp.kind === 'ignore' && subComp.text === '', 'ime_submit_composing_ignored', JSON.stringify(subComp));
+
+  const subEmpty = processDisplayImeSubmit(DISPLAY_IME_SENTINEL, false);
+  check(subEmpty.kind === 'enter' && subEmpty.text === '', 'ime_submit_enter', JSON.stringify(subEmpty));
+
+  const subResidual = processDisplayImeSubmit(DISPLAY_IME_SENTINEL + '你好', false);
+  check(subResidual.kind === 'commit' && subResidual.text === '你好' && subResidual.resetValue === DISPLAY_IME_SENTINEL,
+    'ime_submit_residual_commit', JSON.stringify(subResidual));
+
+  // Two-way reset sequence: type 'a' -> reset to sentinel -> type 'b' emits only 'a' and 'b'.
+  let draft = DISPLAY_IME_SENTINEL;
+  const emitted = [];
+  const step1 = processDisplayImeChange(draft + 'a', false);
+  check(step1.kind === 'commit' && step1.text === 'a', 'ime_seq_a', JSON.stringify(step1));
+  emitted.push(step1.text);
+  draft = step1.resetValue;
+  check(draft === DISPLAY_IME_SENTINEL, 'ime_seq_reset', JSON.stringify(draft));
+  const echo = processDisplayImeChange(draft, false);
+  check(echo.kind === 'noop', 'ime_seq_echo_noop', JSON.stringify(echo));
+  const step2 = processDisplayImeChange(draft + 'b', false);
+  check(step2.kind === 'commit' && step2.text === 'b', 'ime_seq_b', JSON.stringify(step2));
+  emitted.push(step2.text);
+  check(emitted.join(',') === 'a,b', 'ime_seq_no_dup_ab', JSON.stringify(emitted));
 }
 """
     full_js = (
