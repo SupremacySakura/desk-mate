@@ -224,8 +224,20 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     link->pending_input_intent = -1;
   }
   if (dispatch_capture >= 0 || dispatch_input >= 0) {
+    if (link->is_lan_link &&
+        link->lan_silenced.load(std::memory_order_acquire)) {
+      if (dispatch_capture > 0) {
+        dispatch_capture = 0;
+      }
+      if (dispatch_input > 0) {
+        dispatch_input = 0;
+      }
+    }
     if (dispatch_capture >= 0) {
       link->last_dispatched_capture_intent.store(dispatch_capture);
+    }
+    if (dispatch_input >= 0) {
+      link->last_dispatched_input_intent.store(dispatch_input);
     }
     dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
   }
@@ -894,6 +906,13 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  if (link->is_lan_link &&
+      link->lan_silenced.load(std::memory_order_acquire)) {
+    std::lock_guard lock(link->input_mutex);
+    link->pending_inputs.clear();
+    link->pending_pen_inputs.clear();
+    return 0;
+  }
   std::lock_guard lock(link->input_mutex);
   const int32_t count = std::min<int32_t>(
       capacity, static_cast<int32_t>(link->pending_inputs.size()));
@@ -931,6 +950,13 @@ int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
   }
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
+    return 0;
+  }
+  if (link->is_lan_link &&
+      link->lan_silenced.load(std::memory_order_acquire)) {
+    std::lock_guard lock(link->input_mutex);
+    link->pending_inputs.clear();
+    link->pending_pen_inputs.clear();
     return 0;
   }
   std::lock_guard lock(link->input_mutex);
@@ -1474,8 +1500,20 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       aggregate = 0;
     }
     if (dispatch_capture >= 0 || dispatch_input >= 0) {
+      if (link->is_lan_link &&
+          link->lan_silenced.load(std::memory_order_acquire)) {
+        if (dispatch_capture > 0) {
+          dispatch_capture = 0;
+        }
+        if (dispatch_input > 0) {
+          dispatch_input = 0;
+        }
+      }
       if (dispatch_capture >= 0) {
         link->last_dispatched_capture_intent.store(dispatch_capture);
+      }
+      if (dispatch_input >= 0) {
+        link->last_dispatched_input_intent.store(dispatch_input);
       }
       dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
     }

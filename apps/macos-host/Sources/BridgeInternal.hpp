@@ -290,6 +290,16 @@ std::string default_lan_trust_store_path();
 void start_lan_services(DMBridge *bridge);
 void stop_lan_services(DMBridge *bridge);
 void update_lan_host_name(DMBridge *bridge, const std::string &host_name);
+void register_and_attach_lan_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &lan_link,
+                                  const deskmate::lan::LanPeerIdentity &peer,
+                                  bool *start_silenced_out = nullptr);
+void register_and_attach_usb_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link);
+void update_arbiter_usb_link_id(DMBridge *bridge,
+                                const std::shared_ptr<DeviceLink> &usb_link,
+                                std::uint64_t old_link_id,
+                                std::uint64_t new_link_id);
 void notify_arbiter_usb_connected(DMBridge *bridge,
                                   const std::shared_ptr<DeviceLink> &usb_link);
 void notify_arbiter_usb_disconnected(
@@ -328,6 +338,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::unique_ptr<deskmate::platform::LanUdpVideoSender> lan_udp_video;
   std::string lan_peer_ip;
   std::string lan_fingerprint;
+  // Guarded by bridge->lan_mutex.
+  std::string arbiter_stable_key;
   std::string arbiter_device_key;
   std::atomic<bool> lan_silenced{false};
   std::atomic<bool> lan_udp_bound{false};
@@ -450,6 +462,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
+  std::atomic<int32_t> last_dispatched_input_intent{0};
   int32_t pending_capture_intent = -1;
   int32_t pending_input_intent = -1;
 
@@ -608,7 +621,22 @@ struct DMBridge {
   std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing;
   std::unique_ptr<deskmate::platform::LanHostServer> lan_server;
   deskmate::platform::LanDiscoveryResponder lan_discovery;
+  // Lock order invariant: lan_mutex -> links_mutex (never acquire lan_mutex while holding links_mutex).
+  struct ArbiterLinkRecord {
+    std::uint64_t link_id{0};
+    bool is_lan{false};
+    std::string stable_key;
+    std::string arbiter_key;
+    std::string canonical_name;
+    std::string raw_id_token;
+  };
   deskmate::lan::DeviceTransportArbiter transport_arbiter;
+  std::unordered_map<std::uint64_t, ArbiterLinkRecord>
+      arbiter_records_by_link_id;
+  std::unordered_map<std::string, std::unordered_set<std::uint64_t>>
+      arbiter_usb_links_by_key;
+  std::unordered_map<std::string, std::unordered_set<std::uint64_t>>
+      arbiter_lan_links_by_key;
   std::string lan_trust_store_path_override;
   std::uint16_t lan_tcp_port_override{deskmate::lan::kDefaultLanControlPort};
   std::uint16_t lan_udp_video_port_override{

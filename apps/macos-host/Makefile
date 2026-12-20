@@ -320,7 +320,7 @@ $(HDR10_PIPELINE_TEST): $(ROOT)/tests/hdr10_pipeline_test.swift $(ROOT)/Sources/
 		"$(ROOT)/Sources/CapturePipeline.swift" \
 		"$(OBJC_OBJECT)" "$<"
 
-$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift | $(OBJ_DIR)
+$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift $(ROOT)/Sources/LanDiscoveryPublisher.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
 $(TOUCH_BAR_ACTION_ROUTER_TEST): $(ROOT)/tests/touch_bar_action_router_test.swift $(ROOT)/Sources/TouchBarActionRouter.swift | $(OBJ_DIR)

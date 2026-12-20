@@ -778,7 +778,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           }
           auto input_batch = link->session->take_input_events();
           auto pen_batch = link->session->take_pen_input_events();
-          if (!input_batch.empty() || !pen_batch.empty()) {
+          const bool input_suppressed =
+              link->is_lan_link &&
+              link->lan_silenced.load(std::memory_order_acquire);
+          if (!input_suppressed && (!input_batch.empty() || !pen_batch.empty())) {
             std::lock_guard input_lock(link->input_mutex);
             for (const auto &event : input_batch) {
               if (link->pending_inputs.size() >= 512) {
@@ -1030,19 +1033,28 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           link->pending_input_intent = -1;
         }
       }
+      const bool lan_silenced =
+          link->is_lan_link &&
+          link->lan_silenced.load(std::memory_order_acquire);
       if (dispatch_capture_intent >= 0 || dispatch_input_intent >= 0) {
-        if (link->is_lan_link &&
-            link->lan_silenced.load(std::memory_order_acquire) &&
-            dispatch_capture_intent > 0) {
-          dispatch_capture_intent = 0;
+        if (lan_silenced) {
+          if (dispatch_capture_intent > 0) {
+            dispatch_capture_intent = 0;
+          }
+          if (dispatch_input_intent > 0) {
+            dispatch_input_intent = 0;
+          }
         }
         if (dispatch_capture_intent >= 0) {
           link->last_dispatched_capture_intent.store(dispatch_capture_intent);
         }
+        if (dispatch_input_intent >= 0) {
+          link->last_dispatched_input_intent.store(dispatch_input_intent);
+        }
         dispatch_intent(bridge, link->link_id, dispatch_capture_intent,
                         dispatch_input_intent);
       }
-      if (got_new_input) {
+      if (got_new_input && !lan_silenced) {
         dispatch_input(bridge, link->link_id);
       }
       if (!clipboard_rx_batch.empty()) {
@@ -1345,6 +1357,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         bridge->last_reconnect_source = "standby_resume";
       }
 
+      std::uint64_t old_id = link->link_id;
       std::uint64_t next_id = 0;
       {
         std::lock_guard lock(bridge->links_mutex);
@@ -1356,6 +1369,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->link_id = next_id;
         bridge->links.emplace(next_id, link);
       }
+      update_arbiter_usb_link_id(bridge, link, old_id, next_id);
       {
         std::lock_guard lock(bridge->device_policy_mutex);
         bridge->manually_disconnected_ids.erase(dev_id);

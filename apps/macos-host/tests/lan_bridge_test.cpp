@@ -5,6 +5,7 @@
 #include "deskmate/platform/lan_socket.hpp"
 #include "deskmate/session.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,261 @@ void on_test_link_intent(uint64_t link_id, int32_t capture, int32_t input,
   }
 }
 
+void check(bool cond, const char *expr, int line);
+
+#define CHECK(expr) check((expr), #expr, __LINE__)
+
+struct InputCallbackRecorder {
+  std::atomic<int> count{0};
+  std::atomic<uint64_t> last_link_id{0};
+};
+
+void on_test_link_input(uint64_t link_id, void *ctx) {
+  if (ctx != nullptr) {
+    auto *rec = static_cast<InputCallbackRecorder *>(ctx);
+    rec->last_link_id.store(link_id);
+    rec->count.fetch_add(1);
+  }
+}
+
+std::shared_ptr<DeviceLink> make_test_usb_link(DMBridge *bridge,
+                                               std::uint64_t link_id,
+                                               const std::string &id,
+                                               const std::string &name,
+                                               const std::string &serial = "") {
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = bridge;
+  link->link_id = link_id;
+  link->is_lan_link = false;
+  link->active_device_valid = true;
+  link->active_device.id = id;
+  link->active_device.name = name;
+  link->active_device.serial = serial;
+  return link;
+}
+
+std::shared_ptr<DeviceLink> make_test_lan_link(
+    DMBridge *bridge, std::uint64_t link_id, const std::string &name,
+    const std::string &fingerprint, deskmate::lan::LanPeerIdentity *peer_out) {
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = bridge;
+  link->link_id = link_id;
+  link->is_lan_link = true;
+  link->lan_fingerprint = fingerprint;
+  link->active_device_valid = true;
+  link->active_device.id = "lan:" + fingerprint;
+  link->active_device.name = name;
+  link->active_device.serial = fingerprint;
+  if (peer_out != nullptr) {
+    peer_out->device_name = name;
+    peer_out->fingerprint = fingerprint;
+    peer_out->platform = deskmate::protocol::ClientPlatform::Android;
+  }
+  return link;
+}
+
+void test_arbiter_edge_cases() {
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.refresh_hz = 60;
+  DMBridge *b = dm_bridge_create(&cfg);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // A. USB already online -> newly attached LAN link starts silenced atomically.
+  {
+    auto usb = make_test_usb_link(b, 1, "usb:alpha", "AlphaPad", "SER-ALPHA-1");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
+
+    deskmate::lan::LanPeerIdentity peer{};
+    auto lan = make_test_lan_link(b, 2, "AlphaPad", "fp_alpha_1", &peer);
+    bool start_silenced = false;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan, peer,
+                                                         &start_silenced);
+    CHECK(start_silenced);
+    CHECK(lan->lan_silenced.load(std::memory_order_acquire));
+    CHECK(deskmate::macos_bridge::find_link(b, 2) == lan);
+
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb);
+    CHECK(!lan->lan_silenced.load(std::memory_order_acquire));
+    CHECK(lan->needs_keyframe.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(1);
+    b->links.erase(2);
+  }
+
+  // B. Name normalization collision ("iPad-Pro" vs "iPad Pro", CJK prefix)
+  //    and generic names must NOT falsely silence unrelated devices.
+  {
+    deskmate::lan::LanPeerIdentity peer_hyphen{};
+    auto lan_hyphen =
+        make_test_lan_link(b, 10, "iPad-Pro", "fp_ipad_hyphen", &peer_hyphen);
+    bool silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_hyphen,
+                                                         peer_hyphen, &silenced);
+    CHECK(!silenced);
+
+    auto usb_space =
+        make_test_usb_link(b, 11, "usb:ipad-space", "iPad Pro", "SER-IPAD-SPC");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_space);
+    CHECK(!lan_hyphen->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::lan::LanPeerIdentity peer_cjk{};
+    auto lan_cjk =
+        make_test_lan_link(b, 12, "我的平板 Pro", "fp_cjk_mine", &peer_cjk);
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_cjk, peer_cjk,
+                                                         &silenced);
+    CHECK(!silenced);
+
+    auto usb_cjk =
+        make_test_usb_link(b, 13, "usb:cjk-yours", "你的平板 Pro", "SER-CJK-2");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_cjk);
+    CHECK(!lan_cjk->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::lan::LanPeerIdentity peer_generic{};
+    auto lan_generic =
+        make_test_lan_link(b, 14, "Tablet", "fp_generic_1", &peer_generic);
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_generic,
+                                                         peer_generic, &silenced);
+    CHECK(!silenced);
+
+    auto usb_generic =
+        make_test_usb_link(b, 15, "usb:gen-2", "Tablet", "SER-GEN-2");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_generic);
+    CHECK(!lan_generic->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_hyphen);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_space);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_cjk);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_cjk);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_generic);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_generic);
+    std::lock_guard lock(b->links_mutex);
+    for (uint64_t id : {10ULL, 11ULL, 12ULL, 13ULL, 14ULL, 15ULL}) {
+      b->links.erase(id);
+    }
+  }
+
+  // C. Two identical-name LAN devices with distinct fingerprints:
+  //    neither should be falsely silenced when an unmatched USB peer arrives,
+  //    and disconnecting one LAN peer must not clear the other.
+  {
+    deskmate::lan::LanPeerIdentity p1{}, p2{};
+    auto lan1 = make_test_lan_link(b, 20, "MatePad Pro", "fp_mp_1", &p1);
+    auto lan2 = make_test_lan_link(b, 21, "MatePad Pro", "fp_mp_2", &p2);
+    bool s1 = true, s2 = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan1, p1, &s1);
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan2, p2, &s2);
+    CHECK(!s1 && !s2);
+
+    auto usb_unknown =
+        make_test_usb_link(b, 22, "usb:mp-unk", "MatePad Pro", "SER-MP-UNK");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_unknown);
+    CHECK(!lan1->lan_silenced.load(std::memory_order_acquire));
+    CHECK(!lan2->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan1);
+    {
+      std::lock_guard lock(b->lan_mutex);
+      CHECK(b->transport_arbiter.active_transport("lan:fp_mp_2") ==
+            deskmate::lan::TransportKind::Lan);
+    }
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan2);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_unknown);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(20);
+    b->links.erase(21);
+    b->links.erase(22);
+  }
+
+  // D. Exact serial == fingerprint match silences LAN even with different names.
+  {
+    deskmate::lan::LanPeerIdentity peer{};
+    auto lan = make_test_lan_link(b, 30, "LAN Alias", "fp_exact_99", &peer);
+    bool silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan, peer,
+                                                         &silenced);
+    CHECK(!silenced);
+
+    auto usb =
+        make_test_usb_link(b, 31, "usb:exact", "USB Alias", "fp_exact_99");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
+    CHECK(lan->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb);
+    CHECK(!lan->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(30);
+    b->links.erase(31);
+  }
+
+  // E. Delayed stale LAN exit must not clobber new LAN registration;
+  //    delayed stale USB exit must not unsilence LAN while new USB is active.
+  {
+    deskmate::lan::LanPeerIdentity p_old{}, p_new{};
+    auto lan_old =
+        make_test_lan_link(b, 40, "ReconnectTab", "fp_reconnect", &p_old);
+    auto usb1 =
+        make_test_usb_link(b, 41, "usb:rec-1", "ReconnectTab", "SER-REC");
+    auto lan_new =
+        make_test_lan_link(b, 42, "ReconnectTab", "fp_reconnect", &p_new);
+    bool s_old = true, s_new = false;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_old, p_old,
+                                                         &s_old);
+    CHECK(!s_old);
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb1);
+    CHECK(lan_old->lan_silenced.load(std::memory_order_acquire));
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_new, p_new,
+                                                         &s_new);
+    CHECK(s_new);
+
+    // Delayed exit of lan_old (called twice) must NOT clear lan_new.
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_old);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_old);
+    {
+      std::lock_guard lock(b->lan_mutex);
+      CHECK(b->transport_arbiter.link_state("lan:fp_reconnect").has_value());
+      CHECK(b->transport_arbiter.link_state("lan:fp_reconnect")->lan_connected);
+    }
+
+    // New USB attaches, old USB exits late -> lan_new MUST stay silenced.
+    auto usb2 =
+        make_test_usb_link(b, 43, "usb:rec-1", "ReconnectTab", "SER-REC");
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb2);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb1);
+    CHECK(lan_new->lan_silenced.load(std::memory_order_acquire));
+
+    // Standby resume updates USB link_id from 43 -> 44.
+    deskmate::macos_bridge::update_arbiter_usb_link_id(b, usb2, 43, 44);
+    usb2->link_id = 44;
+    // Stale disconnect with old id 43 is ignored.
+    auto stale_usb_43 =
+        make_test_usb_link(b, 43, "usb:rec-1", "ReconnectTab", "SER-REC");
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, stale_usb_43);
+    CHECK(lan_new->lan_silenced.load(std::memory_order_acquire));
+
+    // Real disconnect with updated id 44 resumes lan_new.
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb2);
+    CHECK(!lan_new->lan_silenced.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_new);
+    std::lock_guard lock(b->links_mutex);
+    for (uint64_t id : {40ULL, 41ULL, 42ULL, 43ULL, 44ULL}) {
+      b->links.erase(id);
+    }
+  }
+
+  dm_bridge_destroy(b);
+}
+
 int g_failures = 0;
 
 void check(bool cond, const char *expr, int line) {
@@ -70,8 +326,6 @@ void check(bool cond, const char *expr, int line) {
     ++g_failures;
   }
 }
-
-#define CHECK(expr) check((expr), #expr, __LINE__)
 
 std::string take_cstr(char *ptr) {
   if (ptr == nullptr) {
@@ -515,10 +769,42 @@ int main() {
                 extract_json_int(snap_idr1, "idrRecoveryLastWaitNs"));
         }
 
-        // Simulate same-device USB plug-in -> LAN must be silenced with intent (0, 0).
+        // P1-1: System wake recovery must NOT retire a live LAN link,
+        // while still retiring an absent USB link.
+        {
+          auto absent_usb = make_test_usb_link(bridge, 99901, "usb:absent-wake",
+                                               "AbsentUsb", "SER-ABSENT");
+          absent_usb->active_bus = 250;
+          absent_usb->active_address = 250;
+          {
+            std::lock_guard lock(bridge->links_mutex);
+            bridge->links.emplace(absent_usb->link_id, absent_usb);
+          }
+          dm_bridge_handle_system_wake(bridge);
+          for (int i = 0; i < 150 &&
+                          !absent_usb->stop_requested.load();
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          CHECK(absent_usb->stop_requested.load());
+          CHECK(!lan_link->stop_requested.load());
+          {
+            std::lock_guard lock(bridge->links_mutex);
+            bridge->links.erase(absent_usb->link_id);
+          }
+        }
+
+        // Simulate same-device USB plug-in -> LAN must be silenced with intent (0, 0),
+        // and reverse input/pen injection from the silenced LAN link must be suppressed.
+        InputCallbackRecorder input_recorder;
+        dm_bridge_set_link_input_callback(bridge, on_test_link_input,
+                                          &input_recorder);
         intent_recorder.clear();
         auto usb_link = std::make_shared<DeviceLink>();
         usb_link->bridge = bridge;
+        usb_link->link_id = 99902;
         usb_link->is_lan_link = false;
         usb_link->active_device_valid = true;
         usb_link->active_device.id = "usb:test-serial";
@@ -526,6 +812,7 @@ int main() {
         deskmate::macos_bridge::notify_arbiter_usb_connected(bridge, usb_link);
         CHECK(lan_link->lan_silenced.load(std::memory_order_acquire));
         CHECK(lan_link->last_dispatched_capture_intent.load() == 0);
+        CHECK(lan_link->last_dispatched_input_intent.load() == 0);
         {
           const auto evs = intent_recorder.snapshot();
           bool saw_silence = false;
@@ -537,6 +824,44 @@ int main() {
           }
           CHECK(saw_silence);
         }
+        {
+          // Seed queued input + pen events and confirm C API drops them while silenced.
+          {
+            std::lock_guard lock(lan_link->input_mutex);
+            deskmate::protocol::InputEvent ev{};
+            ev.kind = deskmate::protocol::InputKind::TouchMove;
+            ev.x = 0.5F;
+            ev.y = 0.5F;
+            lan_link->pending_inputs.push_back(ev);
+            deskmate::protocol::PenInputEvent pen{};
+            pen.phase = deskmate::protocol::PenPhase::Move;
+            pen.x = 0.5F;
+            pen.y = 0.5F;
+            lan_link->pending_pen_inputs.push_back(pen);
+          }
+          DMInputEvent out_ev{};
+          DMPenInputEvent out_pen{};
+          CHECK(dm_bridge_take_input_for_link(bridge, lan_link->link_id,
+                                              &out_ev, 1) == 0);
+          CHECK(dm_bridge_take_pen_input_for_link(bridge, lan_link->link_id,
+                                                  &out_pen, 1) == 0);
+
+          // Live input packet sent by the silenced LAN peer must not fire callback.
+          deskmate::protocol::InputEvent live_ev{};
+          live_ev.kind = deskmate::protocol::InputKind::TouchMove;
+          live_ev.x = 0.25F;
+          live_ev.y = 0.25F;
+          (void)dev_session.send_input(live_ev);
+          for (int i = 0; i < 20; ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(input_recorder.count.load() == 0);
+          CHECK(dm_bridge_take_input_for_link(bridge, lan_link->link_id,
+                                              &out_ev, 1) == 0);
+        }
+        dm_bridge_set_link_input_callback(bridge, nullptr, nullptr);
 
         // Simulate USB unplug -> LAN must resume and re-dispatch capture/input intent (1, 1).
         intent_recorder.clear();
@@ -545,6 +870,7 @@ int main() {
         CHECK(!lan_link->lan_silenced.load(std::memory_order_acquire));
         CHECK(lan_link->needs_keyframe.load(std::memory_order_acquire));
         CHECK(lan_link->last_dispatched_capture_intent.load() == 1);
+        CHECK(lan_link->last_dispatched_input_intent.load() == 1);
         {
           const auto evs = intent_recorder.snapshot();
           bool saw_resume = false;
@@ -573,6 +899,8 @@ int main() {
   dm_bridge_stop(bridge);
   dm_bridge_destroy(bridge);
   std::remove(trust_path.c_str());
+
+  test_arbiter_edge_cases();
 
   if (g_failures == 0) {
     std::cout << "lan_bridge_test: ALL PASSED\n";
