@@ -1117,6 +1117,22 @@ napi_value SendClipboardText(napi_env env, napi_callback_info info)
                      text)));
 }
 
+napi_value SendTextInput(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string text;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], text) || text.empty() ||
+        text.size() > deskmate::protocol::kMaxTextInputBytes) {
+        return Int32(env, -1);
+    }
+    return Int32(
+        env, deskmate::device::DeviceEngine::Instance().SendTextInput(text)
+                 ? 0
+                 : -2);
+}
+
 napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1510,6 +1526,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"touchBarStateJson", nullptr, TouchBarStateJson, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"sendClipboardText", nullptr, SendClipboardText, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"sendTextInput", nullptr, SendTextInput, nullptr, nullptr,
          nullptr, napi_default, nullptr},
         {"setClipboardCallback", nullptr, SetClipboardCallback, nullptr,
          nullptr, nullptr, napi_default, nullptr},

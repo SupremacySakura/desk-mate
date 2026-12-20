@@ -42,7 +42,13 @@ DRAWING_TABLET_ETS = ETS_ROOT / "components" / "DrawingTabletView.ets"
 EXPRESS_KEYS_MODAL_ETS = ETS_ROOT / "components" / "ExpressKeysEditorModal.ets"
 PRESSURE_CURVE_MODAL_ETS = ETS_ROOT / "components" / "PressureCurveModal.ets"
 DISPLAY_HUD_ETS = ETS_ROOT / "components" / "DisplayHudOverlay.ets"
+DISPLAY_IME_BAR_ETS = ETS_ROOT / "components" / "DisplayImeBar.ets"
+DISPLAY_IME_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayImeHelper.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
+DEVICE_ENGINE_HPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.hpp"
+DEVICE_ENGINE_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.cpp"
+NAPI_INIT_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "napi_init.cpp"
+DEVICE_INDEX_DTS = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "types" / "libdeskmate_device" / "index.d.ts"
 BG_KEEPER_ETS = ETS_ROOT / "deskmate" / "BackgroundAudioKeeper.ets"
 ENTRY_ABILITY_ETS = ETS_ROOT / "entryability" / "EntryAbility.ets"
 MODULE_JSON5 = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "module.json5"
@@ -778,7 +784,117 @@ function makeHealth(overrides) {
 """
 
 
+def transpile_display_ime_helper(ets_source: str) -> str:
+    js = re.sub(
+        r"export\s+interface\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*\}",
+        "",
+        ets_source,
+        flags=re.DOTALL,
+    )
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined\s*\{", ") {", js)
+    js = re.sub(
+        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeAsciiFallback|string|number|boolean)\s*\{",
+        ") {",
+        js,
+    )
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Array<[^>]+>",
+        r"\1",
+        js,
+    )
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined",
+        r"\1",
+        js,
+    )
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|number|boolean)\b",
+        r"\1",
+        js,
+    )
+    return js
+
+
+def verify_display_ime_static_wiring() -> None:
+    glyph_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
+    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_src))
+    assert valid_glyphs, "No glyphs parsed from StudioGlyphData.ets"
+
+    hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
+    assert "imePillButton(" in hud_src, "DisplayHudOverlay missing imePillButton"
+    assert "onToggleIme" in hud_src, "DisplayHudOverlay missing onToggleIme"
+    assert "Text('输入法')" in hud_src, "DisplayHudOverlay missing '输入法' label"
+    ime_builder = hud_src.split("private imePillButton()", 1)[1].split("@Builder", 1)[0]
+    for gname in re.findall(r"name:\s*'([^']+)'", ime_builder):
+        assert gname in valid_glyphs, f"imePillButton uses unknown glyph '{gname}'"
+
+    bar_src = DISPLAY_IME_BAR_ETS.read_text(encoding="utf-8")
+    for token in (
+        "APPEARANCE_MODE_STORAGE_KEY",
+        "SYSTEM_DARK_MODE_STORAGE_KEY",
+        "ACCENT_PRESET_STORAGE_KEY",
+        "CUSTOM_ACCENT_HEX_STORAGE_KEY",
+        "resolveOinkPalette",
+        "keepEditableState()",
+        "processDisplayImeChange(",
+        "deskmate_display_ime_input",
+        "stopEditing()",
+        "focusControl.requestFocus",
+    ):
+        assert token in bar_src, f"DisplayImeBar.ets missing '{token}'"
+    for banned in ("#3D82FF", "#60A5FA"):
+        assert banned.lower() not in bar_src.lower(), f"DisplayImeBar.ets contains legacy blue {banned}"
+
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+    for token in (
+        "displayImeOpen",
+        "hostSupportsTextInput",
+        "DisplayImeBar({",
+        "native.sendTextInput(",
+        "mapTextToAsciiHidFallback(",
+        "this.displayImeOpen = false",
+        "imeActive: this.displayImeOpen",
+        "onToggleIme:",
+    ):
+        assert token in index_src, f"Index.ets missing '{token}'"
+    assert index_src.count("this.displayImeOpen = false") >= 5, (
+        "Index.ets must close displayImeOpen on disconnect/leave/hide/background/close"
+    )
+
+    ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
+    assert "hostSupportsTextInput?: boolean;" in ui_models_src
+
+    eng_hpp = DEVICE_ENGINE_HPP.read_text(encoding="utf-8")
+    for token in ("SendTextInput(", "text_input_outbound_queue_", "has_pending_text_input_"):
+        assert token in eng_hpp, f"device_engine.hpp missing '{token}'"
+
+    eng_cpp = DEVICE_ENGINE_CPP.read_text(encoding="utf-8")
+    for token in (
+        "DeviceEngine::SendTextInput",
+        "kMaxTextInputBytes",
+        "kInputCapTextInput",
+        "send_text_input(",
+        '\\"hostSupportsTextInput\\":',
+    ):
+        assert token in eng_cpp, f"device_engine.cpp missing '{token}'"
+    assert eng_cpp.count("send_text_input(") >= 2, (
+        "device_engine.cpp must drain text_input_outbound_queue_ in both USB and LAN loops"
+    )
+    assert eng_cpp.count("text_input_outbound_queue_.clear()") >= 4, (
+        "device_engine.cpp must clear text_input_outbound_queue_ in all session teardown/rebuild blocks"
+    )
+
+    napi_src = NAPI_INIT_CPP.read_text(encoding="utf-8")
+    assert '"sendTextInput"' in napi_src and "SendTextInput" in napi_src
+
+    dts_src = DEVICE_INDEX_DTS.read_text(encoding="utf-8")
+    assert "export const sendTextInput: (text: string) => number;" in dts_src
+    print("PASS: static wiring for HarmonyOS 0x1D TextInput + DisplayImeBar + DisplayHudOverlay verified")
+
+
 def main() -> int:
+    verify_display_ime_static_wiring()
     transition_src = TRANSITION_ETS.read_text(encoding="utf-8")
     ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
     diag_view_src = DIAG_VIEW_ETS.read_text(encoding="utf-8")
@@ -1001,6 +1117,42 @@ if (failures > 0) {
 }
 print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT label tests passed");
 """
+    ime_helper_js = transpile_display_ime_helper(
+        DISPLAY_IME_HELPER_ETS.read_text(encoding="utf-8")
+    )
+    ime_helper_test_js = r"""
+// DisplayImeHelper unit tests
+{
+  const rComp = processDisplayImeChange(DISPLAY_IME_SENTINEL + 'nihao', true);
+  check(rComp.kind === 'composing' && rComp.text === '' && rComp.resetValue === DISPLAY_IME_SENTINEL + 'nihao',
+    'ime_composing', JSON.stringify(rComp));
+
+  const rCommit = processDisplayImeChange(DISPLAY_IME_SENTINEL + '你好🚀', false);
+  check(rCommit.kind === 'commit' && rCommit.text === '你好🚀' && rCommit.resetValue === DISPLAY_IME_SENTINEL,
+    'ime_commit_zh_emoji', JSON.stringify(rCommit));
+
+  const rBs = processDisplayImeChange('', false);
+  check(rBs.kind === 'backspace' && rBs.text === '' && rBs.resetValue === DISPLAY_IME_SENTINEL,
+    'ime_backspace', JSON.stringify(rBs));
+
+  const rNoop = processDisplayImeChange(DISPLAY_IME_SENTINEL, false);
+  check(rNoop.kind === 'noop' && rNoop.text === '' && rNoop.resetValue === DISPLAY_IME_SENTINEL,
+    'ime_noop', JSON.stringify(rNoop));
+
+  const fbAscii = mapTextToAsciiHidFallback('Ab1 !\n\t');
+  check(!fbAscii.hasNonAscii && fbAscii.strokes.length === 7, 'ime_fb_ascii_len', JSON.stringify(fbAscii));
+  check(fbAscii.strokes[0].usage === 0x04 && fbAscii.strokes[0].shift === true, 'ime_fb_A', JSON.stringify(fbAscii.strokes[0]));
+  check(fbAscii.strokes[1].usage === 0x05 && fbAscii.strokes[1].shift === false, 'ime_fb_b', JSON.stringify(fbAscii.strokes[1]));
+  check(fbAscii.strokes[2].usage === 0x1E && fbAscii.strokes[2].shift === false, 'ime_fb_1', JSON.stringify(fbAscii.strokes[2]));
+  check(fbAscii.strokes[3].usage === 0x2C && fbAscii.strokes[3].shift === false, 'ime_fb_space', JSON.stringify(fbAscii.strokes[3]));
+  check(fbAscii.strokes[4].usage === 0x1E && fbAscii.strokes[4].shift === true, 'ime_fb_bang', JSON.stringify(fbAscii.strokes[4]));
+  check(fbAscii.strokes[5].usage === 0x28 && fbAscii.strokes[5].shift === false, 'ime_fb_enter', JSON.stringify(fbAscii.strokes[5]));
+  check(fbAscii.strokes[6].usage === 0x2B && fbAscii.strokes[6].shift === false, 'ime_fb_tab', JSON.stringify(fbAscii.strokes[6]));
+
+  const fbMixed = mapTextToAsciiHidFallback('Hi中文!');
+  check(fbMixed.hasNonAscii === true && fbMixed.strokes.length === 3, 'ime_fb_mixed', JSON.stringify(fbMixed));
+}
+"""
     full_js = (
         prelude
         + theme_hex_js
@@ -1013,6 +1165,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + "\n"
         + return_home_js
         + "\n"
+        + ime_helper_js
+        + "\n"
         + JS_TEST_BODY
         + "\n"
         + return_home_test_js
@@ -1022,6 +1176,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + bg_keep_alive_test_js
         + "\n"
         + rtt_test_js
+        + "\n"
+        + ime_helper_test_js
         + "\n"
         + epilogue
     )

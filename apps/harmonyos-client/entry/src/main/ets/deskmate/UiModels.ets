@@ -186,6 +186,7 @@ export interface EngineSnapshot {
   hostSupportsHdr10?: boolean;
   hostSupportsMicUplink?: boolean;
   hostSupportsClipboardSync?: boolean;
+  hostSupportsTextInput?: boolean;
   tabletTargetWidth?: number;
   tabletTargetHeight?: number;
   hostOs?: string;

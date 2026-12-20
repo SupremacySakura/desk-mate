@@ -94,6 +94,7 @@ public:
     using ClipboardCallback = std::function<void(const std::string &)>;
 
     ClipboardSendStatus SendClipboardText(const std::string &utf8);
+    bool SendTextInput(const std::string &utf8);
     void SetClipboardCallback(ClipboardCallback callback);
     std::string TakeClipboardText();
     void SetPreferredCodec(const std::string &codec);
@@ -259,6 +260,8 @@ private:
 
     std::atomic<bool> has_pending_clipboard_{false};
     std::deque<std::string> clipboard_outbound_queue_;
+    std::atomic<bool> has_pending_text_input_{false};
+    std::deque<std::string> text_input_outbound_queue_;
     std::deque<std::string> clipboard_inbound_queue_;
     bool clipboard_sync_negotiated_ = false;
     mutable std::mutex clipboard_cb_mutex_;

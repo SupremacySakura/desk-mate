@@ -116,6 +116,8 @@ import {
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
+import { DisplayImeBar, DisplayImeSpecialKey } from '../components/DisplayImeBar';
+import { mapTextToAsciiHidFallback } from '../deskmate/DisplayImeHelper';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
 import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
@@ -146,7 +148,9 @@ import { PressureCurveModal } from '../components/PressureCurveModal';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
 import {
+  HID_FLAG_KEY_DOWN,
   HID_FLAG_RELEASE_ALL,
+  HID_MOD_SHIFT,
   KEY_KIND,
   TP_FLAG_SURFACE,
   TP_KIND_CANCEL,
@@ -288,6 +292,9 @@ struct Index {
   @State private hostSupportsStylusPen: boolean = false;
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
+  @State private hostSupportsTextInput: boolean = false;
+  @State private displayImeOpen: boolean = false;
+  private imeLegacyHintShownThisSession: boolean = false;
   @State private hostSupportsColorProfile: boolean = false;
   @State private hostSupportsHdr10: boolean = false;
   @State private hostSupportsMicUplink: boolean = false;
@@ -455,6 +462,9 @@ struct Index {
         this.hostSupportsStylusPen = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsTextInput = false;
+        this.displayImeOpen = false;
+        this.imeLegacyHintShownThisSession = false;
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -1572,6 +1582,9 @@ struct Index {
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsTextInput = false;
+        this.displayImeOpen = false;
+        this.imeLegacyHintShownThisSession = false;
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -1903,6 +1916,7 @@ struct Index {
 
   onPageHide(): void {
     this.pressureCurveModalOpen = false;
+    this.displayImeOpen = false;
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastVisible = false;
@@ -2038,6 +2052,9 @@ struct Index {
       }
       if (parsed.hostSupportsClipboardSync !== undefined) {
         this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+      }
+      if (parsed.hostSupportsTextInput !== undefined) {
+        this.hostSupportsTextInput = parsed.hostSupportsTextInput;
       }
       if (parsed.hostSupportsColorProfile !== undefined) {
         this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
@@ -2219,6 +2236,7 @@ struct Index {
       this.micGate.onTrueBackground();
       this.micActive = false;
       this.micMuted = false;
+      this.displayImeOpen = false;
       if (this.page === 'keyboard') {
         this.sendReleaseAllAndCancel();
       }
@@ -2791,6 +2809,46 @@ struct Index {
     }
   }
 
+  private handleDisplayImeSpecialKey(key: DisplayImeSpecialKey): void {
+    if (this.link.state !== 'connected' || this.isDisconnected()) {
+      return;
+    }
+    let usage: number = 0x28;
+    if (key === 'backspace') {
+      usage = 0x2A;
+    } else if (key === 'escape') {
+      usage = 0x29;
+    } else if (key === 'tab') {
+      usage = 0x2B;
+    }
+    native.sendInput(KEY_KIND, 0, HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
+    native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, usage);
+  }
+
+  private handleDisplayImeCommitText(text: string): void {
+    if (text.length === 0 || this.link.state !== 'connected' || this.isDisconnected()) {
+      return;
+    }
+    if (this.hostSupportsTextInput) {
+      native.sendTextInput(text);
+      return;
+    }
+    const fallback = mapTextToAsciiHidFallback(text);
+    for (let i = 0; i < fallback.strokes.length; i++) {
+      const stroke = fallback.strokes[i];
+      const modMask: number = stroke.shift ? HID_MOD_SHIFT : 0;
+      native.sendInput(KEY_KIND, 0, modMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
+      native.sendInput(KEY_KIND, 0, modMask, 0, 0, 0, 0, stroke.usage);
+    }
+    if (fallback.hasNonAscii && !this.imeLegacyHintShownThisSession) {
+      this.imeLegacyHintShownThisSession = true;
+      this.showDisplayGestureToast(
+        '电脑端版本较旧，仅支持英文按键；升级电脑端可支持中文输入法',
+        2400
+      );
+    }
+  }
+
   private sendReleaseAllAndCancel(): void {
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
@@ -3284,6 +3342,7 @@ struct Index {
       this.drawingTabletHideToken += 1;
     }
     if (page !== 'display') {
+      this.displayImeOpen = false;
       this.clearAutoRotateTimer();
       this.displayTransition.clear();
       this.syncDisplayTransitionUi();
@@ -3313,6 +3372,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.page === 'display' && this.displayImeOpen) {
+      this.displayImeOpen = false;
+      return true;
+    }
     if (this.pressureCurveModalOpen) {
       this.pressureCurveModalOpen = false;
       return true;
@@ -4482,6 +4545,7 @@ struct Index {
           isMirrorMode: this.currentWorkMode === 3,
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+          imeActive: this.displayImeOpen,
           penOnlyMode: this.penOnlyMode,
           micActive: this.micActive,
           micMuted: this.micMuted,
@@ -4515,6 +4579,9 @@ struct Index {
           },
           onToggleShowFps: () => this.toggleShowFps(!this.showFps),
           onToggleMicMute: () => this.toggleLocalMicMute(),
+          onToggleIme: () => {
+            this.displayImeOpen = !this.displayImeOpen;
+          },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
           },
@@ -4524,6 +4591,25 @@ struct Index {
             });
           }
         })
+
+        if (this.displayImeOpen) {
+          DisplayImeBar({
+            isPhone: this.isPhone,
+            hostSupportsTextInput: this.hostSupportsTextInput,
+            padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
+            padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
+            padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
+            onCommitText: (text: string) => {
+              this.handleDisplayImeCommitText(text);
+            },
+            onSendSpecialKey: (key: DisplayImeSpecialKey) => {
+              this.handleDisplayImeSpecialKey(key);
+            },
+            onClose: () => {
+              this.displayImeOpen = false;
+            }
+          })
+        }
 
         if (this.displayGestureToastVisible && this.displayGestureToastText.length > 0) {
           Row({ space: 7 }) {

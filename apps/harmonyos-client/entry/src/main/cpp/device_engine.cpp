@@ -1330,6 +1330,34 @@ DeviceEngine::ClipboardSendStatus DeviceEngine::SendClipboardText(
     return ClipboardSendStatus::Queued;
 }
 
+bool DeviceEngine::SendTextInput(const std::string &utf8)
+{
+    if (utf8.empty() || utf8.size() > protocol::kMaxTextInputBytes ||
+        !protocol::is_valid_utf8(utf8)) {
+        return false;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (!running_.load(std::memory_order_acquire) ||
+            session_state_ != "streaming" ||
+            (host_capabilities_.input_capabilities & protocol::kInputCapTextInput) == 0) {
+            return false;
+        }
+        if (text_input_outbound_queue_.size() >= 64) {
+            text_input_outbound_queue_.pop_front();
+        }
+        text_input_outbound_queue_.push_back(utf8);
+        has_pending_text_input_.store(true, std::memory_order_release);
+    }
+    const int fd = wake_fd_.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const std::uint64_t value = 1;
+        const ssize_t written = ::write(fd, &value, sizeof(value));
+        (void)written;
+    }
+    return true;
+}
+
 void DeviceEngine::SetClipboardCallback(ClipboardCallback callback)
 {
     std::deque<std::string> pending;
@@ -2428,6 +2456,8 @@ void DeviceEngine::WorkerMain()
             clipboard_outbound_queue_.clear();
             clipboard_inbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
+            text_input_outbound_queue_.clear();
+            has_pending_text_input_.store(false, std::memory_order_release);
             ++mic_.session_gen;
             ++mic_.request_gen;
             mic_.active_session_gen = 0;
@@ -2661,6 +2691,18 @@ void DeviceEngine::WorkerMain()
                 for (const auto &clip_utf8 : pending_clip) {
                     if (session_ != nullptr) {
                         (void)session_->send_clipboard_text(clip_utf8);
+                    }
+                }
+            }
+            if (has_pending_text_input_.exchange(false, std::memory_order_acq_rel)) {
+                std::deque<std::string> pending_text;
+                {
+                    std::lock_guard lock(mutex_);
+                    pending_text.swap(text_input_outbound_queue_);
+                }
+                for (const auto &text_utf8 : pending_text) {
+                    if (session_ != nullptr) {
+                        (void)session_->send_text_input(text_utf8);
                     }
                 }
             }
@@ -3022,6 +3064,8 @@ void DeviceEngine::WorkerMain()
             clipboard_sync_negotiated_ = false;
             clipboard_outbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
+            text_input_outbound_queue_.clear();
+            has_pending_text_input_.store(false, std::memory_order_release);
         }
         session_.reset();
         const SessionRebuildDecision rebuild_decision = EvaluateSessionRebuild(
@@ -3437,6 +3481,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         clipboard_outbound_queue_.clear();
         clipboard_inbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
+        text_input_outbound_queue_.clear();
+        has_pending_text_input_.store(false, std::memory_order_release);
         ++mic_.session_gen;
         ++mic_.request_gen;
         mic_.active_session_gen = 0;
@@ -3665,6 +3711,18 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             for (const auto &clip_utf8 : pending_clip) {
                 if (session_ != nullptr) {
                     (void)session_->send_clipboard_text(clip_utf8);
+                }
+            }
+        }
+        if (has_pending_text_input_.exchange(false, std::memory_order_acq_rel)) {
+            std::deque<std::string> pending_text;
+            {
+                std::lock_guard lock(mutex_);
+                pending_text.swap(text_input_outbound_queue_);
+            }
+            for (const auto &text_utf8 : pending_text) {
+                if (session_ != nullptr) {
+                    (void)session_->send_text_input(text_utf8);
                 }
             }
         }
@@ -3950,6 +4008,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         clipboard_sync_negotiated_ = false;
         clipboard_outbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
+        text_input_outbound_queue_.clear();
+        has_pending_text_input_.store(false, std::memory_order_release);
     }
     session_.reset();
     lan_client.disconnect();
@@ -4078,6 +4138,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"activePixelFormat\":\"" << active_pixel_format_ << "\","
          << "\"hdrFallback8Bit\":" << (hdr_fallback_8bit_.load(std::memory_order_acquire) ? "true" : "false") << ","
          << "\"hostSupportsClipboardSync\":" << (clipboard_sync_negotiated_ ? "true" : "false") << ","
+         << "\"hostSupportsTextInput\":" << ((host_capabilities_.input_capabilities & protocol::kInputCapTextInput) != 0 ? "true" : "false") << ","
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
