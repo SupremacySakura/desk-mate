@@ -201,6 +201,68 @@ void test_known_decoder_rebuild_vs_genuine_rollback() {
   CHECK(diagnostics.submit().rollback_count == 1);
 }
 
+void test_decoder_jitter_tracker_and_json() {
+  deskmate::device::DecoderJitterTracker tracker(5'000'000'000LL);
+  tracker.Reset(90.0);  // ideal ~11.111 ms; 2x ~22.222 ms; 3x ~33.333 ms
+
+  // Push gaps: 11ms (ok), 25ms (2x), 52.33ms (3x & 2x), 11ms (ok)
+  tracker.OnPush(1'000'000'000LL, 1);
+  tracker.OnQueuePop(1'000'000'000LL, 1'002'000'000LL);  // 2ms wait
+  tracker.OnPush(1'011'000'000LL, 3);
+  tracker.OnQueuePop(1'011'000'000LL, 1'019'000'000LL);  // 8ms wait
+  tracker.OnPush(1'036'000'000LL, 2);                    // 25ms gap (2x)
+  tracker.OnPush(1'088'330'000LL, 1);                    // 52.33ms gap (3x)
+  tracker.OnPush(1'099'330'000LL, 1);                    // 11ms gap
+
+  // Output gaps: 11ms (ok), 48.76ms (3x & 2x), 4'950ms (triggers rollover -> 3x & 2x)
+  CHECK(!tracker.OnOutput(1'000'000'000LL));
+  CHECK(!tracker.OnOutput(1'011'000'000LL));
+  CHECK(!tracker.OnOutput(1'059'760'000LL));
+  const auto live = tracker.snapshot();
+  CHECK(live.win_frames == 3);
+  CHECK(std::fabs(live.win_push_max_gap_ms - 52.33) < 0.01);
+  CHECK(std::fabs(live.win_out_max_gap_ms - 48.76) < 0.01);
+  CHECK(live.win_push_jitter_2x_frames == 2);
+  CHECK(live.win_push_jitter_3x_frames == 1);
+  CHECK(live.win_out_jitter_2x_frames == 1);
+  CHECK(live.win_out_jitter_3x_frames == 1);
+  CHECK(std::fabs(live.win_queue_wait_max_ms - 8.0) < 0.01);
+
+  // Trigger 5s window rollover
+  CHECK(tracker.OnOutput(6'000'000'000LL));
+  const auto done = tracker.snapshot();
+  CHECK(done.frames_5s == 4);
+  CHECK(done.win_frames == 0);
+  CHECK(std::fabs(done.push_max_gap_ms - 52.33) < 0.01);
+  CHECK(std::fabs(done.push_avg_gap_ms - ((11.0 + 25.0 + 52.33 + 11.0) / 4.0)) < 0.01);
+  CHECK(std::fabs(done.out_min_gap_ms - 11.0) < 0.01);
+  CHECK(std::fabs(done.out_max_gap_ms - 4940.24) < 0.02);
+  CHECK(done.push_jitter_2x_frames == 2);
+  CHECK(done.push_jitter_3x_frames == 1);
+  CHECK(done.out_jitter_2x_frames == 2);
+  CHECK(done.out_jitter_3x_frames == 2);
+  CHECK(std::fabs(done.queue_wait_avg_ms - 5.0) < 0.01);
+  CHECK(std::fabs(done.queue_wait_max_ms - 8.0) < 0.01);
+  CHECK(done.queue_depth_max == 3);
+
+  // Verify JSON integration preserves legacy fields and emits decoderJitter.
+  HarmonyPerformanceDiagnostics diagnostics(1000);
+  diagnostics.ObserveGeneration(1, 100);
+  diagnostics.ObserveStream(1, 100);
+  diagnostics.ObserveDecoderJitter(done);
+  const std::string json = diagnostics.ToJson(200);
+  CHECK(json.find("\"decoderJitter\":{") != std::string::npos);
+  CHECK(json.find("\"pushMaxGapMs\":52.33") != std::string::npos);
+  CHECK(json.find("\"pushJitter2x\":2") != std::string::npos);
+  CHECK(json.find("\"pushJitter3x\":1") != std::string::npos);
+  CHECK(json.find("\"outJitter2x\":2") != std::string::npos);
+  CHECK(json.find("\"outJitter3x\":2") != std::string::npos);
+  CHECK(json.find("\"queueWaitAvgMs\":5") != std::string::npos);
+  CHECK(json.find("\"queueWaitMaxMs\":8") != std::string::npos);
+  CHECK(json.find("\"queueDepthMax\":3") != std::string::npos);
+  CHECK(json.find("\"decoderQueueOverflow\":0") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +270,7 @@ int main() {
   test_rollback_and_stream_reset();
   test_transport_accounting_and_json();
   test_known_decoder_rebuild_vs_genuine_rollback();
+  test_decoder_jitter_tracker_and_json();
   if (failures != 0) {
     std::fprintf(stderr, "%d Harmony performance diagnostic test(s) failed\n",
                  failures);

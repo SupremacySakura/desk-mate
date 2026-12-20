@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Offline ArkTS/JS regression test runner for:
+1. Real DisplayTransitionState.ets:
+   - First-frame wait overlay ('正在协商画面…' / '等待桌面端下发首帧画面') and auto-clear on render progress
+   - Mid-stream abnormal stall overlay ('正在恢复画面…' + keyframe/recovery subtitle) and auto-clear only on actual render progress
+   - Normal static desktop must NOT trigger '正在恢复画面…'
+   - Hard 10s timeout guard latches so overlay does not flicker back immediately
+   - Existing mode switch, orientation switch, workMode rejection, non-video mode & background behaviors
+2. Real evaluateConnectionHealth() from UiModels.ets + DiagnosticsView.ets / SettingsView.ets wiring:
+   - High jitter (90 Hz with outMaxGapMs=48.76 / pushMaxGapMs=52.33) reports '● 存在波动', not '流畅运行' or '连接非常稳定'
+   - Recovery / waitingForKeyframe state reports '● 存在波动'
+   - Normal low-jitter 90 Hz / 60 Hz / USB links keep '● 连接非常稳定' and '流畅运行'
+3. Real Index.ets diagnostic RTT row logic:
+   - Wireless channels display 'LAN RTT' (preferring lanRttMs >= 0 ? lanRttMs : linkRttMs) and never 'USB RTT'
+   - USB channel keeps 'USB RTT'
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+ETS_ROOT = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "ets"
+TRANSITION_ETS = ETS_ROOT / "deskmate" / "DisplayTransitionState.ets"
+UI_MODELS_ETS = ETS_ROOT / "deskmate" / "UiModels.ets"
+DIAG_VIEW_ETS = ETS_ROOT / "components" / "DiagnosticsView.ets"
+SETTINGS_VIEW_ETS = ETS_ROOT / "components" / "SettingsView.ets"
+INDEX_ETS = ETS_ROOT / "pages" / "Index.ets"
+
+
+def find_js_engine() -> list[str]:
+    jsc = Path(
+        "/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc"
+    )
+    if jsc.exists() and os.access(jsc, os.X_OK):
+        return [str(jsc)]
+    node = shutil.which("node")
+    if node:
+        return [node]
+    raise RuntimeError(
+        "No JavaScript engine found (checked macOS JavaScriptCore jsc and node)"
+    )
+
+
+def transpile_display_transition(ets_source: str) -> str:
+    js = re.sub(
+        r"export\s+interface\s+DisplayTransitionHealthSample\s*\{[^}]*\}",
+        "",
+        ets_source,
+        flags=re.DOTALL,
+    )
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\bpublic\s+", "", js)
+    js = re.sub(r"\bprivate\s+", "", js)
+    js = re.sub(r"\breadonly\s+", "", js)
+    # Strip return type annotations on methods: `): void {`
+    js = re.sub(r"\)\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*\{", ") {", js)
+    # Strip parameter/variable type annotations (`foo?: Type` or `foo: Type`)
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:\s*"
+        r"(?:number|boolean|string|DisplayTransitionHealthSample)\b",
+        r"\1",
+        js,
+    )
+    return js
+
+
+def extract_connection_health_js(ui_models_source: str) -> str:
+    match = re.search(
+        r"(export\s+function\s+evaluateConnectionHealth\s*\(.*?\n\})",
+        ui_models_source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError("evaluateConnectionHealth not found in UiModels.ets")
+    js = match.group(1)
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(
+        r"\)\s*:\s*ConnectionHealthResult\s*\{",
+        ") {",
+        js,
+    )
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:ConnectionHealthInput|number|boolean|string)\b",
+        r"\1",
+        js,
+    )
+    return js
+
+
+def extract_index_rtt_mapping_js(index_source: str) -> str:
+    match = re.search(
+        r"(const\s+isLanRow\s*:\s*boolean\s*=.*?const\s+rowRttLabel\s*:\s*string\s*=.*?;)",
+        index_source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError("Index.ets RTT label mapping block not found")
+    row_match = re.search(
+        r"(\{\s*label:\s*'链路与解码延迟',\s*value:\s*`[^`]+`\s*\})",
+        index_source,
+    )
+    if not row_match:
+        raise AssertionError("Index.ets '链路与解码延迟' row not found")
+    block = match.group(1) + "\nconst rttRow = " + row_match.group(1) + ";\nreturn rttRow;"
+    block = re.sub(
+        r"\b(const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:number|boolean|string)\s*=",
+        r"\1 \2 =",
+        block,
+    )
+    return block
+
+
+JS_TEST_BODY = r"""
+let failures = 0;
+function check(cond, name, detail) {
+  if (!cond) {
+    print("FAIL [" + name + "] " + detail);
+    failures++;
+  }
+}
+
+function makeHealth(overrides) {
+  return Object.assign({
+    inForegroundWithSurface: true,
+    workMode: 1,
+    framesReceived: 100,
+    framesRendered: 100,
+    framesDroppedWaitingKeyframe: 0,
+    lanUnrecoverable: 0,
+    decoderRecoveries: 0,
+    waitingForKeyframe: false,
+    reconnectPending: false,
+  }, overrides || {});
+}
+
+// 1. First frame pending shows '正在协商画面…' and auto-clears once framesRendered advances
+{
+  const dt = new DisplayTransitionState();
+  dt.onSessionSample(true, true, 'starting', 1, 0, 0, 0, 1000, makeHealth({ framesReceived: 0, framesRendered: 0 }));
+  check(dt.isVisible(), "first_frame", "visible before first frame");
+  check(dt.getTitle() === '正在协商画面…', "first_frame", "title mismatch: " + dt.getTitle());
+  check(dt.getSubtitle() === '等待桌面端下发首帧画面', "first_frame", "subtitle mismatch: " + dt.getSubtitle());
+
+  dt.onSessionSample(true, true, 'streaming', 1, 0, 1, 0, 1500, makeHealth({ framesReceived: 1, framesRendered: 0 }));
+  check(dt.isVisible(), "first_frame", "still visible while rendered == 0");
+
+  dt.onSessionSample(true, true, 'streaming', 1, 1, 1, 0, 1600, makeHealth({ framesReceived: 2, framesRendered: 1 }));
+  check(!dt.isVisible(), "first_frame", "auto-clears after first frame renders");
+}
+
+// 2. Mid-stream abnormal stall (waitingForKeyframe / drops / unrecoverable / recovery) shows '正在恢复画面…'
+{
+  const dt = new DisplayTransitionState();
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, 1000, makeHealth({ framesReceived: 100, framesRendered: 100 }));
+  check(!dt.isVisible(), "stall_wait_kf", "healthy baseline hidden");
+
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, 1500, makeHealth({
+    framesReceived: 120, framesRendered: 100, waitingForKeyframe: true
+  }));
+  check(!dt.isVisible(), "stall_wait_kf", "not shown before 1200ms threshold");
+
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, 2200, makeHealth({
+    framesReceived: 140, framesRendered: 100, waitingForKeyframe: true, framesDroppedWaitingKeyframe: 5
+  }));
+  check(dt.isVisible(), "stall_wait_kf", "shown at 1200ms abnormal stall");
+  check(dt.getReason() === 'stall_recovery', "stall_wait_kf", "reason mismatch: " + dt.getReason());
+  check(dt.getTitle() === '正在恢复画面…', "stall_wait_kf", "title mismatch: " + dt.getTitle());
+  check(dt.getSubtitle().indexOf('关键帧') >= 0, "stall_wait_kf", "subtitle should mention keyframe: " + dt.getSubtitle());
+
+  // Even if waitingForKeyframe clears before the frame renders, overlay stays visible until framesRendered advances
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, 2300, makeHealth({
+    framesReceived: 141, framesRendered: 100, waitingForKeyframe: false
+  }));
+  check(dt.isVisible(), "stall_wait_kf", "stays visible until render actually advances");
+
+  // Render advances -> auto-clears!
+  dt.onSessionSample(true, true, 'streaming', 1, 11, 1, 0, 2350, makeHealth({
+    framesReceived: 142, framesRendered: 101, waitingForKeyframe: false
+  }));
+  check(!dt.isVisible(), "stall_wait_kf", "auto-clears after rendered count advances");
+}
+
+// 2B. reconnectPending / reconfiguring / awaiting_first_idr triggers '正在恢复画面…' after first frame
+{
+  const dt = new DisplayTransitionState();
+  dt.onSessionSample(true, true, 'streaming', 1, 5, 1, 0, 1000, makeHealth({ framesReceived: 50, framesRendered: 50 }));
+  dt.onSessionSample(true, true, 'streaming', 1, 5, 1, 0, 1100, makeHealth({
+    framesReceived: 50, framesRendered: 50, reconnectPending: true
+  }));
+  check(dt.isVisible(), "stall_reconnect", "shown immediately on reconnectPending");
+  check(dt.getTitle() === '正在恢复画面…', "stall_reconnect", "title mismatch: " + dt.getTitle());
+  dt.onSessionSample(true, true, 'streaming', 1, 6, 1, 0, 1400, makeHealth({
+    framesReceived: 52, framesRendered: 51, reconnectPending: false
+  }));
+  check(!dt.isVisible(), "stall_reconnect", "clears after render advances");
+
+  const dt2 = new DisplayTransitionState();
+  dt2.onSessionSample(true, true, 'streaming', 1, 5, 1, 0, 1000, makeHealth({ framesReceived: 50, framesRendered: 50 }));
+  dt2.onSessionSample(true, true, 'awaiting_first_idr', 1, 5, 1, 0, 1050, makeHealth({
+    framesReceived: 50, framesRendered: 50
+  }));
+  check(dt2.isVisible(), "reconfigure_awaiting_idr", "shown on awaiting_first_idr");
+  check(dt2.getReason() === 'reconfigure', "reconfigure_awaiting_idr", "expected reason reconfigure, got " + dt2.getReason());
+  check(dt2.getTitle() === '正在重新协商画面…', "reconfigure_awaiting_idr", "title mismatch: " + dt2.getTitle());
+  dt2.onSessionSample(true, true, 'streaming', 1, 6, 1, 0, 1300, makeHealth({
+    framesReceived: 52, framesRendered: 51
+  }));
+  check(!dt2.isVisible(), "reconfigure_awaiting_idr", "clears when keyframe renders");
+
+  const dt3 = new DisplayTransitionState();
+  dt3.onSessionSample(true, true, 'streaming', 1, 5, 1, 0, 1000, makeHealth({ framesReceived: 50, framesRendered: 50 }));
+  dt3.onSessionSample(true, true, 'reconfiguring', 1, 5, 1, 0, 1050, makeHealth({
+    framesReceived: 50, framesRendered: 50
+  }));
+  check(dt3.isVisible(), "reconfigure_stage", "shown on reconfiguring");
+  check(dt3.getReason() === 'reconfigure', "reconfigure_stage", "expected reason reconfigure, got " + dt3.getReason());
+  check(dt3.getTitle() === '正在重新协商画面…', "reconfigure_stage", "title mismatch: " + dt3.getTitle());
+  dt3.onSessionSample(true, true, 'streaming', 1, 6, 1, 0, 1300, makeHealth({
+    framesReceived: 52, framesRendered: 51
+  }));
+  check(!dt3.isVisible(), "reconfigure_stage", "clears when keyframe renders");
+}
+
+// 3. Normal static desktop must NOT trigger '正在恢复画面…'
+{
+  const dt = new DisplayTransitionState();
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, 1000, makeHealth({ framesReceived: 100, framesRendered: 100 }));
+  for (let t = 2000; t <= 12000; t += 1000) {
+    dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 0, t, makeHealth({ framesReceived: 100, framesRendered: 100 }));
+    check(!dt.isVisible(), "static_desktop", "static desktop must not show overlay at t=" + t);
+  }
+}
+
+// 4. Hard 10s timeout guard latches so overlay does not flicker back on the next poll
+{
+  const dt = new DisplayTransitionState();
+  dt.onSessionSample(true, true, 'streaming', 1, 0, 1, 0, 1000, makeHealth({ framesReceived: 0, framesRendered: 0 }));
+  check(dt.isVisible(), "first_frame_timeout", "visible initially");
+  dt.onSessionSample(true, true, 'streaming', 1, 0, 1, 0, 11000, makeHealth({ framesReceived: 0, framesRendered: 0 }));
+  check(!dt.isVisible(), "first_frame_timeout", "clears at 10s timeout");
+  dt.onSessionSample(true, true, 'streaming', 1, 0, 1, 0, 11500, makeHealth({ framesReceived: 0, framesRendered: 0 }));
+  check(!dt.isVisible(), "first_frame_timeout", "stays latched after timeout");
+}
+
+// 5. Mode switch / orientation switch / workMode rejection preserved
+{
+  const dt = new DisplayTransitionState();
+  dt.beginModeSwitch(DisplayTransitionState.WORK_MODE_MIRROR, 5, 1, 2, 1000);
+  check(dt.isVisible() && dt.getTitle() === '正在切换为镜像主屏…', "mode_switch", "mirror switch title");
+  dt.onSessionSample(true, true, 'streaming', 1, 5, 1, 2, 1100, makeHealth({ workMode: 1, framesRendered: 10 }));
+  check(dt.isVisible(), "mode_switch", "stays visible before mirror ack");
+  dt.onSessionSample(true, true, 'streaming', 3, 6, 1, 3, 1400, makeHealth({ workMode: 3, framesRendered: 11 }));
+  check(!dt.isVisible(), "mode_switch", "clears on mirror keyframe render");
+
+  dt.beginOrientationSwitch(true, 6, 1, 2000);
+  check(dt.isVisible() && dt.getTitle() === '正在切换为竖屏副屏…', "orientation_switch", "portrait title");
+  dt.onWorkModeRejected();
+  check(!dt.isVisible(), "workmode_rejected", "clears on rejection");
+}
+
+// 6. Health evaluation: jitter, recovery, and smooth USB/LAN streams
+{
+  // 90 Hz severe jitter (exact reported values, even with jitter3x === 1)
+  const hJitter = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 4.5,
+    lossPct: 0,
+    fps: 89,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 48.76,
+    decoderPushMaxGapMs: 52.33,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hJitter.title === '● 存在波动', "health_jitter_90hz", "expected 存在波动, got " + hJitter.title);
+  check(hJitter.subtitle.indexOf('流畅运行') < 0, "health_jitter_90hz", "must not say 流畅运行: " + hJitter.subtitle);
+  check(hJitter.stabilityPct < 90, "health_jitter_90hz", "stabilityPct should reflect jitter, got " + hJitter.stabilityPct);
+  check(hJitter.isUnstable === true, "health_jitter_90hz", "isUnstable expected true");
+
+  // Repeated severe stall (>= 500ms AND jitter3x >= 2) MUST report 存在波动
+  const hRepeatStall = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 4.0,
+    lossPct: 0,
+    fps: 89,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 650,
+    decoderPushMaxGapMs: 650,
+    decoderOutJitter3x: 2,
+    decoderPushJitter3x: 2,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hRepeatStall.title === '● 存在波动', "health_repeat_stall", "expected 存在波动, got " + hRepeatStall.title);
+  check(hRepeatStall.subtitle.indexOf('流畅运行') < 0, "health_repeat_stall", "must not say 流畅运行: " + hRepeatStall.subtitle);
+  check(hRepeatStall.hasSevereJitter === true, "health_repeat_stall", "hasSevereJitter expected true");
+
+  // Static desktop (fps=0 or fps=3, long idle gap, zero loss, not waiting/recovering) -> 非常稳定 on USB & LAN
+  for (const [label, ch, fpsVal] of [
+    ["static_usb_0", "USB-C", 0],
+    ["static_usb_3", "USB-C", 3],
+    ["static_lan_0", "LAN UDP+FEC", 0],
+    ["static_lan_3", "LAN UDP+FEC", 3],
+  ]) {
+    const hs = evaluateConnectionHealth({
+      connected: true,
+      frameReady: true,
+      channelLabel: ch,
+      rttMs: 3.0,
+      lossPct: 0,
+      fps: fpsVal,
+      targetRefreshHz: 90,
+      decoderOutMaxGapMs: 1200,
+      decoderPushMaxGapMs: 1200,
+      decoderOutJitter3x: 1,
+      decoderPushJitter3x: 1,
+      waitingForKeyframe: false,
+      recovering: false,
+    });
+    check(hs.title === '● 连接非常稳定', label, "expected 连接非常稳定, got " + hs.title);
+    check(hs.subtitle.indexOf('帧间隔波动较大') < 0, label, "must not falsely warn jitter: " + hs.subtitle);
+    check(hs.stabilityPct === 100, label, "expected 100%, got " + hs.stabilityPct);
+  }
+
+  // Wake from 2s idle into smooth 90 FPS (single >=500ms spike, jitter3x <= 1, loss < 0.5%) -> 非常稳定
+  const hWake = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.5,
+    lossPct: 0,
+    fps: 90,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 2000,
+    decoderPushMaxGapMs: 2000,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hWake.title === '● 连接非常稳定', "health_idle_wake", "expected 连接非常稳定, got " + hWake.title);
+  check(hWake.subtitle.indexOf('帧间隔波动较大') < 0, "health_idle_wake", "must not falsely warn jitter: " + hWake.subtitle);
+  check(hWake.stabilityPct === 100, "health_idle_wake", "expected 100%, got " + hWake.stabilityPct);
+
+  // Wake spike WITH elevated packet loss (>= 0.5%) still flags 存在波动
+  const hWakeLoss = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.5,
+    lossPct: 0.8,
+    fps: 90,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 1200,
+    decoderPushMaxGapMs: 1200,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hWakeLoss.title === '● 存在波动', "health_wake_with_loss", "expected 存在波动, got " + hWakeLoss.title);
+
+  // Recovering / waitingForKeyframe state
+  const hRecover = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.0,
+    lossPct: 0,
+    fps: 0,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 12.0,
+    decoderPushMaxGapMs: 12.0,
+    waitingForKeyframe: true,
+    recovering: true,
+  });
+  check(hRecover.title === '● 存在波动', "health_recovering", "expected 存在波动, got " + hRecover.title);
+  check(hRecover.subtitle.indexOf('流畅运行') < 0, "health_recovering", "must not say 流畅运行: " + hRecover.subtitle);
+
+  // Smooth 90 Hz LAN
+  const hLanOk = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.2,
+    lossPct: 0,
+    fps: 90,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 13.5,
+    decoderPushMaxGapMs: 14.0,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hLanOk.title === '● 连接非常稳定', "health_lan_ok", "expected 连接非常稳定, got " + hLanOk.title);
+  check(hLanOk.subtitle.indexOf('流畅运行') >= 0, "health_lan_ok", "expected 流畅运行, got " + hLanOk.subtitle);
+  check(hLanOk.stabilityPct === 100, "health_lan_ok", "expected 100%, got " + hLanOk.stabilityPct);
+
+  // Smooth 60 Hz USB
+  const hUsbOk = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'USB-C',
+    rttMs: 1.8,
+    lossPct: 0,
+    fps: 60,
+    targetRefreshHz: 60,
+    decoderOutMaxGapMs: 18.2,
+    decoderPushMaxGapMs: 19.1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hUsbOk.title === '● 连接非常稳定', "health_usb_ok", "expected 连接非常稳定, got " + hUsbOk.title);
+  check(hUsbOk.subtitle === 'USB-C · 60 FPS 流畅运行', "health_usb_ok", "unexpected subtitle: " + hUsbOk.subtitle);
+}
+"""
+
+
+def main() -> int:
+    transition_src = TRANSITION_ETS.read_text(encoding="utf-8")
+    ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
+    diag_view_src = DIAG_VIEW_ETS.read_text(encoding="utf-8")
+    settings_view_src = SETTINGS_VIEW_ETS.read_text(encoding="utf-8")
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+
+    # Verify both views call the shared evaluator
+    if "evaluateConnectionHealth(" not in diag_view_src:
+        print("FAIL [wiring] DiagnosticsView.ets does not call evaluateConnectionHealth")
+        return 1
+    if "evaluateConnectionHealth(" not in settings_view_src:
+        print("FAIL [wiring] SettingsView.ets does not call evaluateConnectionHealth")
+        return 1
+    if "decoderOutJitter3x" not in diag_view_src or "decoderPushJitter3x" not in diag_view_src:
+        print("FAIL [wiring] DiagnosticsView.ets missing jitter3x forwarding")
+        return 1
+    if "decoderOutJitter3x" not in settings_view_src or "decoderPushJitter3x" not in settings_view_src:
+        print("FAIL [wiring] SettingsView.ets missing jitter3x forwarding")
+        return 1
+    if "winOutJitter3x" not in index_src or "winPushJitter3x" not in index_src:
+        print("FAIL [wiring] Index.ets missing completed+live window jitter3x merge")
+        return 1
+    if re.search(r"\bany\b", re.search(r"export interface ConnectionHealthInput.*", ui_models_src, re.DOTALL).group(0)):
+        print("FAIL [strict_arkts] Found 'any' in ConnectionHealth/evaluateConnectionHealth block")
+        return 1
+    if "USB RTT ${" in index_src:
+        print("FAIL [rtt_hardcode] Index.ets still contains hardcoded 'USB RTT ${'")
+        return 1
+
+    transition_js = transpile_display_transition(transition_src)
+    health_js = extract_connection_health_js(ui_models_src)
+    rtt_block_js = extract_index_rtt_mapping_js(index_src)
+
+    rtt_test_js = f"""
+function evalRttRow(ctx, parsed) {{
+  return (function() {{
+{rtt_block_js}
+  }}).call(ctx);
+}}
+
+// Wireless LAN with lanRttMs available
+{{
+  const row = evalRttRow({{ lanSessionActive: true, activeTransport: 'lan_udp_fec', lanRttMs: 6.4, linkRttMs: 9.9, decodeAvgMs: 3.12 }}, {{ transport: 'lan_udp_fec' }});
+  check(row.value.indexOf('LAN RTT 6.4 ms') === 0, "rtt_lan_primary", "unexpected value: " + row.value);
+  check(row.value.indexOf('USB RTT') < 0, "rtt_lan_primary", "must not report USB RTT: " + row.value);
+}}
+// Wireless LAN falling back to linkRttMs when lanRttMs < 0
+{{
+  const row = evalRttRow({{ lanSessionActive: true, activeTransport: 'lan_tcp', lanRttMs: -1, linkRttMs: 8.2, decodeAvgMs: 2.5 }}, {{ transport: 'lan_tcp' }});
+  check(row.value.indexOf('LAN RTT 8.2 ms') === 0, "rtt_lan_fallback", "unexpected value: " + row.value);
+  check(row.value.indexOf('USB RTT') < 0, "rtt_lan_fallback", "must not report USB RTT: " + row.value);
+}}
+// USB channel keeps USB RTT
+{{
+  const row = evalRttRow({{ lanSessionActive: false, activeTransport: 'usb', lanRttMs: -1, linkRttMs: 1.5, decodeAvgMs: 1.8 }}, {{ transport: 'usb' }});
+  check(row.value.indexOf('USB RTT 1.5 ms') === 0, "rtt_usb", "unexpected value: " + row.value);
+}}
+"""
+
+    prelude = 'if (typeof print === "undefined") { var print = console.log; }\n'
+    epilogue = r"""
+if (failures > 0) {
+  print("FAILED: " + failures + " DisplayTransitionState/Health/RTT assertion(s) failed");
+  if (typeof quit === "function") quit(1);
+  if (typeof process !== "undefined") process.exit(1);
+}
+print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT label tests passed");
+"""
+    full_js = prelude + transition_js + "\n" + health_js + "\n" + JS_TEST_BODY + "\n" + rtt_test_js + "\n" + epilogue
+
+    engine_cmd = find_js_engine()
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".js", encoding="utf-8", delete=False
+    ) as tf:
+        tf.write(full_js)
+        temp_path = tf.name
+    try:
+        proc = subprocess.run(
+            engine_cmd + [temp_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.stdout:
+            print(proc.stdout, end="")
+        if proc.stderr:
+            print(proc.stderr, end="", file=sys.stderr)
+        return proc.returncode
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

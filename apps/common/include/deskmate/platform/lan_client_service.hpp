@@ -24,6 +24,8 @@ namespace deskmate::platform {
 inline constexpr std::uint64_t kLanFeedbackIntervalUs = 250'000ULL;
 inline constexpr std::uint64_t kLanUdpBindRetryDelayUs = 300'000ULL;
 inline constexpr std::uint8_t kLanUdpBindMaxRetries = 3U;
+inline constexpr std::uint8_t kLanUdpRenegotiateMaxAttempts = 2U;
+inline constexpr std::uint64_t kLanUdpRenegotiateBaseDelayUs = 600'000ULL;
 
 struct DiscoveredLanHost {
   std::string ip;
@@ -123,6 +125,9 @@ struct LanClientStats {
   std::uint64_t tcp_total_bytes_received{0};
   std::uint64_t tcp_total_bytes_sent{0};
   std::uint32_t rx_bitrate_kbps{0};
+  std::uint32_t udp_renegotiate_attempts{0};
+  std::uint32_t udp_renegotiate_successes{0};
+  bool udp_fallback_recoverable{false};
   LanClientError last_error{LanClientError::None};
   std::string last_error_detail;
 };
@@ -189,6 +194,8 @@ class LanClientSession {
  private:
   void send_udp_bind_burst();
   void reset_stream_stats_locked() noexcept;
+  void reset_udp_renegotiation_state() noexcept;
+  void sync_renegotiation_stats_locked() noexcept;
   void set_error(LanClientError err, std::string detail);
 
   LanIdentityStore& identity_store_;
@@ -214,6 +221,13 @@ class LanClientSession {
   bool udp_active_{false};
   bool fallback_tcp_{false};
   bool received_any_udp_{false};
+  bool recoverable_udp_fallback_{false};
+  bool renegotiate_in_flight_{false};
+  bool renegotiate_seen_tcp_frame_{false};
+  std::uint8_t udp_renegotiate_attempts_{0};
+  std::uint32_t udp_renegotiate_successes_{0};
+  std::uint32_t pending_self_fallback_acks_{0};
+  std::uint64_t renegotiate_earliest_us_{0};
   std::optional<std::uint32_t> last_tcp_video_seq_;
   std::optional<std::uint32_t> legacy_udp_keyframe_for_request_;
   std::uint64_t tcp_rx_baseline_{0};

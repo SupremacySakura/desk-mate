@@ -1437,6 +1437,437 @@ void test_client_1200ms_fallback_vs_udp_received_diagnostics() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_udp_drain_first_renegotiation_and_budget_reset() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  const std::string host_store_path = make_temp_store_path("host_reneg");
+  const std::string client_store_path = make_temp_store_path("client_reneg");
+  SteadyClock clock;
+  LanIdentityStore host_store;
+  LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+  LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  LanHostServer server(host_store, pairing, clock);
+  LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-Reneg";
+  srv_cfg.host_platform = ClientPlatform::Windows;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  LanClientSession lan_client(client_store);
+  LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "MatePad-Reneg";
+  req.client_platform = ClientPlatform::HarmonyOS;
+  CHECK(lan_client.connect(req) == LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+
+  auto& host_peer = peers[0];
+  CapabilitySet caps;
+  caps.encoders = {VideoEncoder::H264};
+  caps.pixel_formats = {PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+  HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 20;
+  host_cfg.host_capabilities.host_os = HostOs::Windows;
+  host_cfg.host_capabilities.input_capabilities = kInputCapLanUdpFec;
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = ClientPlatform::HarmonyOS;
+  TestDeviceBoundary dev_boundary;
+  SurfaceOwner surface;
+  (void)surface.attach();
+  HostSession host_session(*host_peer.encrypted_io, clock, host_cfg);
+  DeviceSession dev_session(*lan_client.byte_io(), clock, dev_cfg,
+                            &dev_boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_init_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_init_idr && host_session.state() == SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x01};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            VideoSendStatus::Sent);
+      sent_init_idr = true;
+    }
+    if (host_session.state() == SessionState::Streaming &&
+        dev_session.state() == SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+  // Drain the initial handshake IDR from dev_session's queue so subsequent
+  // send_tcp_frame() calls only observe genuinely new TCP frames.
+  (void)dev_session.take_video_frames();
+
+  auto pump_tcp_pair = [&](int iters = 20) {
+    std::vector<LanVideoConfigMessage> host_cfgs;
+    for (int i = 0; i < iters; ++i) {
+      dev_session.pump();
+      (void)lan_client.flush_tx();
+      host_session.pump();
+      (void)host_peer.encrypted_io->flush_tx();
+      for (const auto& msg : host_session.take_lan_video_config_messages()) {
+        host_cfgs.push_back(msg);
+      }
+      if (!host_cfgs.empty() && i >= 2) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return host_cfgs;
+  };
+  auto send_tcp_frame = [&](std::uint64_t ts_us, bool keyframe, std::uint8_t tag) {
+    std::vector<std::uint8_t> frame = {
+        0x00, 0x00, 0x00, 0x01, static_cast<std::uint8_t>(keyframe ? 0x65 : 0x41), tag};
+    CHECK(host_session.send_video_frame(frame, ts_us, keyframe) ==
+          VideoSendStatus::Sent);
+    for (int i = 0; i < 60; ++i) {
+      host_session.pump();
+      (void)host_peer.encrypted_io->flush_tx();
+      dev_session.pump();
+      (void)dev_session.take_video_frames();
+      if (const auto& last = dev_session.last_good_frame();
+          last.has_value() && last->header.timestamp_us == ts_us) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+  };
+  auto make_annex_b = [](std::uint8_t fill) {
+    std::vector<std::uint8_t> buf(1024U, fill);
+    buf[0] = 0;
+    buf[1] = 0;
+    buf[2] = 0;
+    buf[3] = 1;
+    buf[4] = 0x65;
+    return buf;
+  };
+
+  // --- Scenario 1: Startup encoder-restart silence > 1.2s -> recoverable fallback
+  // -> host resumes TCP frames -> same-stream UDP renegotiation restores UDP+FEC.
+  std::uint64_t host_ns = 2'000'000'000ULL;
+  std::uint64_t sim_us = 2'000'000ULL;
+  LanVideoConfigMessage s20_req{};
+  s20_req.version = kLanVideoConfigEncodingVersion;
+  s20_req.udp_port = lan_client.stats().local_udp_port;
+  s20_req.max_shard_payload = 1200;
+  s20_req.fec_mode = LanFecMode::Auto;
+  s20_req.key_epoch = 0;
+  s20_req.video_stream_id = 20;
+  const auto s20_ack = host_peer.udp_video->handle_video_config(s20_req, host_ns);
+  CHECK((s20_ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+  lan_client.handle_video_config_ack(s20_ack, sim_us);
+
+  // Let host bind, then simulate > 1.2s encoder restart silence (no UDP sent).
+  bool s20_bound = false;
+  for (int i = 0; i < 60 && !s20_bound; ++i) {
+    s20_bound = host_peer.udp_video->pump_bind_packets(host_ns + 10'000'000ULL);
+    if (!s20_bound) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(s20_bound);
+  for (int step = 1; step <= 4; ++step) {
+    sim_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  }
+  const auto st_fb = lan_client.stats();
+  CHECK(!st_fb.udp_active);
+  CHECK(st_fb.fallback_tcp);
+  CHECK(st_fb.udp_fallback_recoverable);
+  CHECK(st_fb.transport_label == "LAN TCP (Fallback)");
+
+  // Host receives client's startup FallbackTcp and echoes ACK with FallbackTcp + open udp_port.
+  auto fb_msgs = pump_tcp_pair(60);
+  CHECK(!fb_msgs.empty());
+  bool saw_fb_flag = false;
+  for (const auto& msg : fb_msgs) {
+    if ((msg.flags & kLanVideoConfigFlagFallbackTcp) != 0) {
+      saw_fb_flag = true;
+      const auto fb_ack =
+          host_peer.udp_video->handle_video_config(msg, host_ns + 1'200'000'000ULL);
+      CHECK(host_session.send_lan_video_config(fb_ack) == SessionCommandStatus::Ok);
+    }
+  }
+  CHECK(saw_fb_flag);
+  (void)pump_tcp_pair(10);
+  (void)lan_client.pump_media(dev_session, sim_us + 10'000ULL, 16'667ULL, 2'000U);
+  // Self-fallback ACK echo MUST preserve recoverable status.
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().udp_fallback_recoverable);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+
+  // Host resumes sending TCP frame on stream 20 after restart空窗.
+  CHECK(send_tcp_frame(50'000ULL, true, 0x10));
+  // Before cooldown expires, client does not renegotiate yet.
+  (void)lan_client.pump_media(dev_session, sim_us + 100'000ULL, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+  // After cooldown expires, client sends same-stream non-fallback LanVideoConfig.
+  sim_us += kLanUdpRenegotiateBaseDelayUs;
+  (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 1U);
+  auto reneg_msgs = pump_tcp_pair(60);
+  bool saw_reneg = false;
+  for (const auto& msg : reneg_msgs) {
+    if (msg.video_stream_id == 20U &&
+        (msg.flags & kLanVideoConfigFlagFallbackTcp) == 0) {
+      saw_reneg = true;
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, host_ns + 1'800'000'000ULL);
+      CHECK((ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+      CHECK(host_session.send_lan_video_config(ack) == SessionCommandStatus::Ok);
+    }
+  }
+  CHECK(saw_reneg);
+  for (int i = 0; i < 60; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.pump_media(dev_session, sim_us + 10'000ULL, 16'667ULL, 2'000U);
+    if (lan_client.stats().udp_active) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(lan_client.stats().udp_active);
+  CHECK(!lan_client.stats().fallback_tcp);
+  bool bound_after_reneg = false;
+  for (int i = 0; i < 60 && !bound_after_reneg; ++i) {
+    bound_after_reneg =
+        host_peer.udp_video->pump_bind_packets(host_ns + 1'850'000'000ULL);
+    if (!bound_after_reneg) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(bound_after_reneg);
+  CHECK(host_peer.udp_video->send_video_frame(
+            make_annex_b(0x55), 80'000ULL, true, false,
+            host_ns + 1'860'000'000ULL) == LanVideoSendOutcome::UdpSent);
+  bool recovered_udp = false;
+  for (int i = 0; i < 60 && !recovered_udp; ++i) {
+    const auto out =
+        lan_client.pump_media(dev_session, sim_us + 30'000ULL, 16'667ULL, 2'000U);
+    if (!out.udp_frames.empty()) {
+      recovered_udp = true;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(recovered_udp);
+  CHECK(lan_client.stats().udp_active);
+  CHECK(!lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().transport_label == "LAN UDP+FEC");
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 1U);
+  CHECK(lan_client.stats().udp_renegotiate_successes == 1U);
+
+  // --- Scenario 2: UDP packet already waiting in socket buffer right at the
+  // bind-retry timeout boundary MUST be drained first without false fallback.
+  host_ns = 6'000'000'000ULL;
+  sim_us = 6'000'000ULL;
+  LanVideoConfigMessage s21_req = s20_req;
+  s21_req.video_stream_id = 21;
+  s21_req.key_epoch = 0;
+  const auto s21_ack = host_peer.udp_video->handle_video_config(s21_req, host_ns);
+  lan_client.handle_video_config_ack(s21_ack, sim_us);
+  bool s21_bound = false;
+  for (int i = 0; i < 60 && !s21_bound; ++i) {
+    s21_bound = host_peer.udp_video->pump_bind_packets(host_ns + 5'000'000ULL);
+    if (!s21_bound) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(s21_bound);
+  // Advance through first 3 retry windows without any UDP packet arriving.
+  for (int step = 1; step <= 3; ++step) {
+    sim_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+    CHECK(lan_client.stats().udp_active);
+  }
+  // Place UDP frame into client socket buffer BEFORE calling pump_media at the 4th window!
+  CHECK(host_peer.udp_video->send_video_frame(
+            make_annex_b(0x66), 120'000ULL, true, false,
+            host_ns + 910'000'000ULL) == LanVideoSendOutcome::UdpSent);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  sim_us += kLanUdpBindRetryDelayUs;
+  const auto boundary_out =
+      lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  CHECK(!boundary_out.udp_frames.empty());
+  CHECK(lan_client.stats().udp_active);
+  CHECK(!lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().transport_label == "LAN UDP+FEC");
+
+  // --- Scenario 3: Real UDP unreachable / dropped -> finite renegotiation budget
+  // (kLanUdpRenegotiateMaxAttempts == 2), then stable TCP fallback with no oscillation.
+  std::uint16_t dead_port = 0;
+  {
+    UdpSocket tmp;
+    CHECK(tmp.bind(0, false, "127.0.0.1"));
+    dead_port = tmp.local_port();
+  }
+  sim_us = 10'000'000ULL;
+  LanVideoConfigMessage s22_ack{};
+  s22_ack.version = kLanVideoConfigEncodingVersion;
+  s22_ack.flags = kLanVideoConfigFlagAck;
+  s22_ack.udp_port = dead_port;
+  s22_ack.max_shard_payload = 1200;
+  s22_ack.fec_mode = LanFecMode::Auto;
+  s22_ack.key_epoch = 0;
+  s22_ack.video_stream_id = 22;
+  // Seed stream 22 on host_session so TCP frames share video_stream_id=22.
+  CHECK(lan_client.send_video_config(dev_session, 22, 0));
+  (void)pump_tcp_pair(30);
+  lan_client.handle_video_config_ack(s22_ack, sim_us);
+
+  // Use a separate HostSession stream_id matching 22? Notice host_session uses
+  // video_stream_id=20; reconfigure its active stream via a synthetic TCP frame
+  // helper directly using stream_id=20 with a dead UDP port instead so
+  // session.last_good_frame()->header.video_stream_id matches cleanly!
+  sim_us = 12'000'000ULL;
+  LanVideoConfigMessage s20_dead_ack = s22_ack;
+  s20_dead_ack.video_stream_id = 20;
+  s20_dead_ack.key_epoch = 1;  // fresh epoch on stream 20 -> budget reset
+  lan_client.handle_video_config_ack(s20_dead_ack, sim_us);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+  for (int attempt = 1; attempt <= static_cast<int>(kLanUdpRenegotiateMaxAttempts); ++attempt) {
+    // Exhaust bind retries -> recoverable fallback.
+    for (int step = 1; step <= 4; ++step) {
+      sim_us += kLanUdpBindRetryDelayUs;
+      (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+    }
+    CHECK(lan_client.stats().fallback_tcp);
+    CHECK(lan_client.stats().udp_fallback_recoverable);
+    // Drain fallback config sent by client so TCP buffer stays clean.
+    (void)pump_tcp_pair(20);
+    // Host keeps sending TCP frames; after backoff client sends renegotiation.
+    CHECK(send_tcp_frame(200'000ULL + static_cast<std::uint64_t>(attempt) * 16'000ULL,
+                         true, static_cast<std::uint8_t>(0x20 + attempt)));
+    sim_us += (kLanUdpRenegotiateBaseDelayUs << (attempt - 1));
+    (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+    CHECK(lan_client.stats().udp_renegotiate_attempts ==
+          static_cast<std::uint32_t>(attempt));
+    auto msgs = pump_tcp_pair(30);
+    bool got_reneg = false;
+    for (const auto& m : msgs) {
+      if ((m.flags & kLanVideoConfigFlagFallbackTcp) == 0 &&
+          m.video_stream_id == 20U && m.key_epoch == 1U) {
+        got_reneg = true;
+      }
+    }
+    CHECK(got_reneg);
+    // Host ACKs with dead port -> UDP still unreachable.
+    lan_client.handle_video_config_ack(s20_dead_ack, sim_us);
+  }
+  // Exhaust final attempt's bind retries -> permanently non-recoverable TCP fallback.
+  for (int step = 1; step <= 4; ++step) {
+    sim_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  }
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(!lan_client.stats().udp_fallback_recoverable);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == kLanUdpRenegotiateMaxAttempts);
+  CHECK(lan_client.stats().udp_renegotiate_successes == 0U);
+  // Even with continuous new TCP frames and huge elapsed time, NO more renegotiations.
+  CHECK(send_tcp_frame(400'000ULL, true, 0x33));
+  sim_us += 10'000'000ULL;
+  (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == kLanUdpRenegotiateMaxAttempts);
+  CHECK(lan_client.stats().fallback_tcp);
+
+  // --- Scenario 4: key_epoch / video_stream_id change resets renegotiation budget.
+  LanVideoConfigMessage s20_ep2_ack = s20_dead_ack;
+  s20_ep2_ack.key_epoch = 2;
+  lan_client.handle_video_config_ack(s20_ep2_ack, sim_us);
+  CHECK(lan_client.stats().udp_active);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+  CHECK(lan_client.stats().udp_renegotiate_successes == 0U);
+  for (int step = 1; step <= 4; ++step) {
+    sim_us += kLanUdpBindRetryDelayUs;
+    (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  }
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().udp_fallback_recoverable);
+
+  // --- Scenario 5: Host-forced TCP (FallbackTcp flag OR udp_port == 0) disables
+  // automatic renegotiation completely.
+  LanVideoConfigMessage host_forced_flag{};
+  host_forced_flag.version = kLanVideoConfigEncodingVersion;
+  host_forced_flag.flags = kLanVideoConfigFlagAck | kLanVideoConfigFlagFallbackTcp;
+  host_forced_flag.udp_port = 40000;
+  host_forced_flag.max_shard_payload = 1200;
+  host_forced_flag.fec_mode = LanFecMode::Auto;
+  host_forced_flag.key_epoch = 3;
+  host_forced_flag.video_stream_id = 20;
+  lan_client.handle_video_config_ack(host_forced_flag, sim_us);
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(!lan_client.stats().udp_fallback_recoverable);
+  CHECK(lan_client.stats().transport_label == "LAN TCP");
+  CHECK(send_tcp_frame(500'000ULL, true, 0x44));
+  sim_us += 10'000'000ULL;
+  (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+
+  LanVideoConfigMessage host_forced_zero_port = host_forced_flag;
+  host_forced_zero_port.flags = kLanVideoConfigFlagAck;
+  host_forced_zero_port.udp_port = 0;
+  host_forced_zero_port.key_epoch = 4;
+  lan_client.handle_video_config_ack(host_forced_zero_port, sim_us);
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(!lan_client.stats().udp_fallback_recoverable);
+  CHECK(lan_client.stats().transport_label == "LAN TCP");
+  CHECK(send_tcp_frame(520'000ULL, true, 0x45));
+  sim_us += 10'000'000ULL;
+  (void)lan_client.pump_media(dev_session, sim_us, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_renegotiate_attempts == 0U);
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1446,6 +1877,7 @@ int main() {
   test_full_e2e_session_udp_fec_tcp_fallback_and_abr();
   test_udp_bind_retries_exhausted_auto_fallback_tcp();
   test_client_1200ms_fallback_vs_udp_received_diagnostics();
+  test_udp_drain_first_renegotiation_and_budget_reset();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;
