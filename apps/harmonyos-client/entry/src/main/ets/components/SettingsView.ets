@@ -187,6 +187,8 @@ export struct SettingsView {
   @Prop targetRefreshHz: number = 60;
   @Prop decoderOutMaxGapMs: number = 0;
   @Prop decoderPushMaxGapMs: number = 0;
+  @Prop decoderOutJitter3x: number = 0;
+  @Prop decoderPushJitter3x: number = 0;
   @Prop waitingForKeyframe: boolean = false;
   @Prop recovering: boolean = false;
   @Prop copiedSummary: boolean = false;
@@ -316,6 +318,8 @@ export struct SettingsView {
       targetRefreshHz: this.targetRefreshHz,
       decoderOutMaxGapMs: this.decoderOutMaxGapMs,
       decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+      decoderOutJitter3x: this.decoderOutJitter3x,
+      decoderPushJitter3x: this.decoderPushJitter3x,
       waitingForKeyframe: this.waitingForKeyframe,
       recovering: this.recovering
     }).title;

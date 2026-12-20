@@ -355,6 +355,8 @@ struct Index {
   @State private linkRttMs: number = -1;
   @State private decoderOutMaxGapMs: number = 0;
   @State private decoderPushMaxGapMs: number = 0;
+  @State private decoderOutJitter3x: number = 0;
+  @State private decoderPushJitter3x: number = 0;
   @State private decoderWaitingForKeyframe: boolean = false;
   @State private effectiveTargetRefreshHz: number = 60;
   @State private batteryLevel: number = -1;
@@ -1868,6 +1870,8 @@ struct Index {
       this.linkRttMs = -1;
       this.decoderOutMaxGapMs = 0;
       this.decoderPushMaxGapMs = 0;
+      this.decoderOutJitter3x = 0;
+      this.decoderPushJitter3x = 0;
       this.decoderWaitingForKeyframe = false;
       this.effectiveTargetRefreshHz = 60;
       this.activeCodec = '';
@@ -2042,6 +2046,12 @@ struct Index {
     );
     this.decoderOutMaxGapMs = outMaxCandidate > 0 ? outMaxCandidate : 0;
     this.decoderPushMaxGapMs = pushMaxCandidate > 0 ? pushMaxCandidate : 0;
+    const outJitter3xCompleted: number = parsed.decoderOutJitter3x || 0;
+    const outJitter3xWin: number = parsed.performance?.decoderJitter?.winOutJitter3x || 0;
+    const pushJitter3xCompleted: number = parsed.decoderPushJitter3x || 0;
+    const pushJitter3xWin: number = parsed.performance?.decoderJitter?.winPushJitter3x || 0;
+    this.decoderOutJitter3x = Math.max(0, outJitter3xCompleted + outJitter3xWin);
+    this.decoderPushJitter3x = Math.max(0, pushJitter3xCompleted + pushJitter3xWin);
     this.decoderWaitingForKeyframe = parsed.decoderWaitingForKeyframe === true;
     const refreshCandidate: number =
       parsed.preferredRefreshHz !== undefined && parsed.preferredRefreshHz > 0
@@ -3842,6 +3852,8 @@ struct Index {
           targetRefreshHz: this.effectiveTargetRefreshHz,
           decoderOutMaxGapMs: this.decoderOutMaxGapMs,
           decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          decoderOutJitter3x: this.decoderOutJitter3x,
+          decoderPushJitter3x: this.decoderPushJitter3x,
           waitingForKeyframe: this.decoderWaitingForKeyframe,
           recovering: this.displayTransitionVisible || this.displayReconnectPending,
           copiedSummary: this.copiedDiagnosticSummary,
@@ -3999,6 +4011,8 @@ struct Index {
           targetRefreshHz: this.effectiveTargetRefreshHz,
           decoderOutMaxGapMs: this.decoderOutMaxGapMs,
           decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          decoderOutJitter3x: this.decoderOutJitter3x,
+          decoderPushJitter3x: this.decoderPushJitter3x,
           waitingForKeyframe: this.decoderWaitingForKeyframe,
           recovering: this.displayTransitionVisible || this.displayReconnectPending,
           copiedSummary: this.copiedDiagnosticSummary,

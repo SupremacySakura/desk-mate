@@ -170,6 +170,7 @@ function makeHealth(overrides) {
     framesReceived: 140, framesRendered: 100, waitingForKeyframe: true, framesDroppedWaitingKeyframe: 5
   }));
   check(dt.isVisible(), "stall_wait_kf", "shown at 1200ms abnormal stall");
+  check(dt.getReason() === 'stall_recovery', "stall_wait_kf", "reason mismatch: " + dt.getReason());
   check(dt.getTitle() === '正在恢复画面…', "stall_wait_kf", "title mismatch: " + dt.getTitle());
   check(dt.getSubtitle().indexOf('关键帧') >= 0, "stall_wait_kf", "subtitle should mention keyframe: " + dt.getSubtitle());
 
@@ -205,12 +206,26 @@ function makeHealth(overrides) {
   dt2.onSessionSample(true, true, 'awaiting_first_idr', 1, 5, 1, 0, 1050, makeHealth({
     framesReceived: 50, framesRendered: 50
   }));
-  check(dt2.isVisible(), "stall_awaiting_idr", "shown on awaiting_first_idr");
-  check(dt2.getTitle() === '正在恢复画面…', "stall_awaiting_idr", "title mismatch: " + dt2.getTitle());
+  check(dt2.isVisible(), "reconfigure_awaiting_idr", "shown on awaiting_first_idr");
+  check(dt2.getReason() === 'reconfigure', "reconfigure_awaiting_idr", "expected reason reconfigure, got " + dt2.getReason());
+  check(dt2.getTitle() === '正在重新协商画面…', "reconfigure_awaiting_idr", "title mismatch: " + dt2.getTitle());
   dt2.onSessionSample(true, true, 'streaming', 1, 6, 1, 0, 1300, makeHealth({
     framesReceived: 52, framesRendered: 51
   }));
-  check(!dt2.isVisible(), "stall_awaiting_idr", "clears when streaming resumes");
+  check(!dt2.isVisible(), "reconfigure_awaiting_idr", "clears when keyframe renders");
+
+  const dt3 = new DisplayTransitionState();
+  dt3.onSessionSample(true, true, 'streaming', 1, 5, 1, 0, 1000, makeHealth({ framesReceived: 50, framesRendered: 50 }));
+  dt3.onSessionSample(true, true, 'reconfiguring', 1, 5, 1, 0, 1050, makeHealth({
+    framesReceived: 50, framesRendered: 50
+  }));
+  check(dt3.isVisible(), "reconfigure_stage", "shown on reconfiguring");
+  check(dt3.getReason() === 'reconfigure', "reconfigure_stage", "expected reason reconfigure, got " + dt3.getReason());
+  check(dt3.getTitle() === '正在重新协商画面…', "reconfigure_stage", "title mismatch: " + dt3.getTitle());
+  dt3.onSessionSample(true, true, 'streaming', 1, 6, 1, 0, 1300, makeHealth({
+    framesReceived: 52, framesRendered: 51
+  }));
+  check(!dt3.isVisible(), "reconfigure_stage", "clears when keyframe renders");
 }
 
 // 3. Normal static desktop must NOT trigger '正在恢复画面…'
@@ -252,17 +267,19 @@ function makeHealth(overrides) {
 
 // 6. Health evaluation: jitter, recovery, and smooth USB/LAN streams
 {
-  // 90 Hz severe jitter (exact reported values)
+  // 90 Hz severe jitter (exact reported values, even with jitter3x === 1)
   const hJitter = evaluateConnectionHealth({
     connected: true,
     frameReady: true,
     channelLabel: 'LAN UDP+FEC',
     rttMs: 4.5,
     lossPct: 0,
-    fps: 90,
+    fps: 89,
     targetRefreshHz: 90,
     decoderOutMaxGapMs: 48.76,
     decoderPushMaxGapMs: 52.33,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
     waitingForKeyframe: false,
     recovering: false,
   });
@@ -270,6 +287,91 @@ function makeHealth(overrides) {
   check(hJitter.subtitle.indexOf('流畅运行') < 0, "health_jitter_90hz", "must not say 流畅运行: " + hJitter.subtitle);
   check(hJitter.stabilityPct < 90, "health_jitter_90hz", "stabilityPct should reflect jitter, got " + hJitter.stabilityPct);
   check(hJitter.isUnstable === true, "health_jitter_90hz", "isUnstable expected true");
+
+  // Repeated severe stall (>= 500ms AND jitter3x >= 2) MUST report 存在波动
+  const hRepeatStall = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 4.0,
+    lossPct: 0,
+    fps: 89,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 650,
+    decoderPushMaxGapMs: 650,
+    decoderOutJitter3x: 2,
+    decoderPushJitter3x: 2,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hRepeatStall.title === '● 存在波动', "health_repeat_stall", "expected 存在波动, got " + hRepeatStall.title);
+  check(hRepeatStall.subtitle.indexOf('流畅运行') < 0, "health_repeat_stall", "must not say 流畅运行: " + hRepeatStall.subtitle);
+  check(hRepeatStall.hasSevereJitter === true, "health_repeat_stall", "hasSevereJitter expected true");
+
+  // Static desktop (fps=0 or fps=3, long idle gap, zero loss, not waiting/recovering) -> 非常稳定 on USB & LAN
+  for (const [label, ch, fpsVal] of [
+    ["static_usb_0", "USB-C", 0],
+    ["static_usb_3", "USB-C", 3],
+    ["static_lan_0", "LAN UDP+FEC", 0],
+    ["static_lan_3", "LAN UDP+FEC", 3],
+  ]) {
+    const hs = evaluateConnectionHealth({
+      connected: true,
+      frameReady: true,
+      channelLabel: ch,
+      rttMs: 3.0,
+      lossPct: 0,
+      fps: fpsVal,
+      targetRefreshHz: 90,
+      decoderOutMaxGapMs: 1200,
+      decoderPushMaxGapMs: 1200,
+      decoderOutJitter3x: 1,
+      decoderPushJitter3x: 1,
+      waitingForKeyframe: false,
+      recovering: false,
+    });
+    check(hs.title === '● 连接非常稳定', label, "expected 连接非常稳定, got " + hs.title);
+    check(hs.subtitle.indexOf('帧间隔波动较大') < 0, label, "must not falsely warn jitter: " + hs.subtitle);
+    check(hs.stabilityPct === 100, label, "expected 100%, got " + hs.stabilityPct);
+  }
+
+  // Wake from 2s idle into smooth 90 FPS (single >=500ms spike, jitter3x <= 1, loss < 0.5%) -> 非常稳定
+  const hWake = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.5,
+    lossPct: 0,
+    fps: 90,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 2000,
+    decoderPushMaxGapMs: 2000,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hWake.title === '● 连接非常稳定', "health_idle_wake", "expected 连接非常稳定, got " + hWake.title);
+  check(hWake.subtitle.indexOf('帧间隔波动较大') < 0, "health_idle_wake", "must not falsely warn jitter: " + hWake.subtitle);
+  check(hWake.stabilityPct === 100, "health_idle_wake", "expected 100%, got " + hWake.stabilityPct);
+
+  // Wake spike WITH elevated packet loss (>= 0.5%) still flags 存在波动
+  const hWakeLoss = evaluateConnectionHealth({
+    connected: true,
+    frameReady: true,
+    channelLabel: 'LAN UDP+FEC',
+    rttMs: 3.5,
+    lossPct: 0.8,
+    fps: 90,
+    targetRefreshHz: 90,
+    decoderOutMaxGapMs: 1200,
+    decoderPushMaxGapMs: 1200,
+    decoderOutJitter3x: 1,
+    decoderPushJitter3x: 1,
+    waitingForKeyframe: false,
+    recovering: false,
+  });
+  check(hWakeLoss.title === '● 存在波动', "health_wake_with_loss", "expected 存在波动, got " + hWakeLoss.title);
 
   // Recovering / waitingForKeyframe state
   const hRecover = evaluateConnectionHealth({
@@ -339,6 +441,18 @@ def main() -> int:
         return 1
     if "evaluateConnectionHealth(" not in settings_view_src:
         print("FAIL [wiring] SettingsView.ets does not call evaluateConnectionHealth")
+        return 1
+    if "decoderOutJitter3x" not in diag_view_src or "decoderPushJitter3x" not in diag_view_src:
+        print("FAIL [wiring] DiagnosticsView.ets missing jitter3x forwarding")
+        return 1
+    if "decoderOutJitter3x" not in settings_view_src or "decoderPushJitter3x" not in settings_view_src:
+        print("FAIL [wiring] SettingsView.ets missing jitter3x forwarding")
+        return 1
+    if "winOutJitter3x" not in index_src or "winPushJitter3x" not in index_src:
+        print("FAIL [wiring] Index.ets missing completed+live window jitter3x merge")
+        return 1
+    if re.search(r"\bany\b", re.search(r"export interface ConnectionHealthInput.*", ui_models_src, re.DOTALL).group(0)):
+        print("FAIL [strict_arkts] Found 'any' in ConnectionHealth/evaluateConnectionHealth block")
         return 1
     if "USB RTT ${" in index_src:
         print("FAIL [rtt_hardcode] Index.ets still contains hardcoded 'USB RTT ${'")

@@ -298,6 +298,8 @@ export interface ConnectionHealthInput {
   targetRefreshHz: number;
   decoderOutMaxGapMs: number;
   decoderPushMaxGapMs: number;
+  decoderOutJitter3x?: number;
+  decoderPushJitter3x?: number;
   waitingForKeyframe: boolean;
   recovering: boolean;
 }
@@ -331,11 +333,29 @@ export function evaluateConnectionHealth(input: ConnectionHealthInput): Connecti
   const outMax: number = input.decoderOutMaxGapMs > 0 ? input.decoderOutMaxGapMs : 0;
   const pushMax: number = input.decoderPushMaxGapMs > 0 ? input.decoderPushMaxGapMs : 0;
   const worstGapMs: number = Math.max(outMax, pushMax);
-  const severeJitter: boolean = worstGapMs >= Math.max(35, idealIntervalMs * 3.0);
-  const moderateJitter: boolean =
-    !severeJitter && worstGapMs >= Math.max(26, idealIntervalMs * 2.2);
-
+  const outJitter3x: number =
+    input.decoderOutJitter3x !== undefined && input.decoderOutJitter3x > 0
+      ? input.decoderOutJitter3x
+      : 0;
+  const pushJitter3x: number =
+    input.decoderPushJitter3x !== undefined && input.decoderPushJitter3x > 0
+      ? input.decoderPushJitter3x
+      : 0;
+  const maxJitter3x: number = Math.max(outJitter3x, pushJitter3x);
   const loss: number = input.lossPct > 0 ? input.lossPct : 0;
+  const activeDynamicStream: boolean = input.frameReady && input.fps >= 15;
+  const singleIdleWakeSpike: boolean =
+    worstGapMs >= 500 && loss < 0.5 && maxJitter3x <= 1;
+  const severeJitter: boolean =
+    activeDynamicStream &&
+    worstGapMs >= Math.max(35, idealIntervalMs * 3.0) &&
+    !singleIdleWakeSpike;
+  const moderateJitter: boolean =
+    activeDynamicStream &&
+    !severeJitter &&
+    !singleIdleWakeSpike &&
+    worstGapMs >= Math.max(26, idealIntervalMs * 2.2);
+
   let stabilityPct: number = Math.max(0, Math.min(100, Math.round(100 - loss)));
   if (input.recovering || input.waitingForKeyframe) {
     stabilityPct = Math.min(stabilityPct, 70);

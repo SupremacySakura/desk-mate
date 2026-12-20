@@ -293,11 +293,24 @@ export class DisplayTransitionState {
           }
           return;
         }
+        if (isReconfiguringStage) {
+          this.visible = true;
+          this.reason = 'reconfigure';
+          this.title = '正在重新协商画面…';
+          this.subtitle = '等待桌面端下发首帧画面';
+          this.startedAtMs = nowMs;
+          this.baselineKeyframesRendered = keyframesRendered > 0 ? keyframesRendered : 0;
+          this.baselineFramesRendered = renderedNow;
+          this.baselineDecoderOpens = decoderOpens > 0 ? decoderOpens : 0;
+          this.baselineWorkModeAckRevision = workModeAckRevision > 0 ? workModeAckRevision : 0;
+          this.targetWorkMode = 0;
+          this.sawNonStreaming = true;
+          return;
+        }
         const shouldShowStall: boolean =
           abnormalActivity &&
           this.stallTimedOutAtRendered !== renderedNow &&
           (health.reconnectPending ||
-            isReconfiguringStage ||
             stallElapsedMs >= DisplayTransitionState.STALL_SHOW_DELAY_MS);
         if (shouldShowStall) {
           this.visible = true;
