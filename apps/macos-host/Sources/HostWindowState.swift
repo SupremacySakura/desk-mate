@@ -36,6 +36,10 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let lanRttMs: Double
     let lanLossPercent: Double
     let lanFecRecovered: UInt64
+    let lanSilenced: Bool
+    let lanActiveFallbackReason: String
+    let lanTargetBitrateKbps: UInt32
+    let lanDiagVideoStreamId: UInt32
     let error: String?
 
     var id: UInt64 { linkID }

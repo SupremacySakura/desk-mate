@@ -140,6 +140,93 @@ struct OinkUITestRunner {
             connected: false
         ))
         expect(fluctBuf.stabilityLevel == .offline, "disconnected latest sample should be offline")
+
+        // Zero FPS while actively streaming (non-idle) must be fluctuating, NOT good
+        var stalledBuf = PerformanceSampleRingBuffer(capacity: 60)
+        stalledBuf.append(PerformanceSample(
+            timestamp: 10,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 18000,
+            fallbackReason: "none",
+            isIdleStatic: false,
+            streaming: true
+        ))
+        expect(stalledBuf.stabilityLevel == .fluctuating, "zero FPS while actively streaming must be fluctuating")
+
+        // Zero FPS on normal idle static desktop must stay good (no false alarm)
+        var idleBuf = PerformanceSampleRingBuffer(capacity: 60)
+        idleBuf.append(PerformanceSample(
+            timestamp: 11,
+            fps: 0,
+            rttMs: 4.0,
+            bitrateMbps: 0.1,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 18000,
+            fallbackReason: "none",
+            isIdleStatic: true,
+            streaming: true
+        ))
+        expect(idleBuf.stabilityLevel == .good, "zero FPS on idle static desktop should stay good")
+
+        // Zero FPS when connected but waiting to start streaming stays good
+        var waitingBuf = PerformanceSampleRingBuffer(capacity: 60)
+        waitingBuf.append(PerformanceSample(
+            timestamp: 12,
+            fps: 0,
+            rttMs: 0.0,
+            bitrateMbps: 0.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN TCP",
+            connected: true,
+            streamKey: "1:1:0:lan",
+            streaming: false
+        ))
+        expect(waitingBuf.stabilityLevel == .good, "zero FPS before streaming starts should stay good")
+
+        // Stream-key change resets ring buffer so previous stream history never leaks
+        var isolatedBuf = PerformanceSampleRingBuffer(capacity: 60)
+        isolatedBuf.append(PerformanceSample(
+            timestamp: 1,
+            fps: 60,
+            rttMs: 5.0,
+            bitrateMbps: 22.0,
+            lossPercent: 4.5,
+            fecRecovered: 9,
+            transportLabel: "LAN TCP (Fallback)",
+            connected: true,
+            streamKey: "1:1:1:lan",
+            targetBitrateKbps: 15000,
+            fallbackReason: "client_fallback_tcp_flag"
+        ))
+        isolatedBuf.append(PerformanceSample(
+            timestamp: 2,
+            fps: 60,
+            rttMs: 3.0,
+            bitrateMbps: 25.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "LAN UDP+FEC",
+            connected: true,
+            streamKey: "1:2:2:lan",
+            targetBitrateKbps: 25000,
+            fallbackReason: "none"
+        ))
+        expect(isolatedBuf.samples.count == 1, "stream key switch must reset ring buffer history")
+        expect(isolatedBuf.latest?.fallbackReason == "none", "new stream sample must not retain old fallback reason")
+        expect(isolatedBuf.latest?.targetBitrateKbps == 25000, "new stream sample must preserve ABR target bitrate")
+        expect(isolatedBuf.stabilityLevel == .excellent, "new healthy stream should evaluate excellent after switch")
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

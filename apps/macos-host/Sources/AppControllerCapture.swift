@@ -638,6 +638,11 @@ extension AppController {
             fallbackHz: targetFrameRate(for: channel),
             sourceDisplayRefreshHz: displaySession.info.refreshRate
         )
+        let startQualityPreset = channel.qualityPreset
+        let startMaxBitrateMbps = channel.maxBitrateMbps
+        let startColorProfileMode = channel.colorProfileMode
+        let startDynamicRangeMode = channel.requestedDynamicRangeMode
+        let startForceFallback8Bit = channel.unknownDynamicRangeFallback
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
@@ -645,12 +650,12 @@ extension AppController {
             height: captureHeight,
             frameRate: captureFrameRate,
             codec: captureCodec,
-            qualityPreset: channel.qualityPreset,
-            maxBitrateMbps: channel.maxBitrateMbps,
+            qualityPreset: startQualityPreset,
+            maxBitrateMbps: startMaxBitrateMbps,
             negotiatedPixelFormat: capturePixelFormat,
-            colorProfileMode: channel.colorProfileMode,
-            dynamicRangeMode: channel.requestedDynamicRangeMode,
-            forceFallback8Bit: channel.unknownDynamicRangeFallback,
+            colorProfileMode: startColorProfileMode,
+            dynamicRangeMode: startDynamicRangeMode,
+            forceFallback8Bit: startForceFallback8Bit,
             idleFrameRatePolicy: idleFrameRatePolicy,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
@@ -771,6 +776,37 @@ extension AppController {
                         channel.linkID,
                         StreamPixelFormat.nv12.rawValue
                     )
+                }
+            }
+            let qualityChangedDuringStart =
+                channel.qualityPreset != startQualityPreset ||
+                channel.maxBitrateMbps != startMaxBitrateMbps
+            let colorChangedDuringStart =
+                channel.colorProfileMode != startColorProfileMode ||
+                channel.requestedDynamicRangeMode != startDynamicRangeMode ||
+                channel.unknownDynamicRangeFallback != startForceFallback8Bit
+            if qualityChangedDuringStart {
+                pipeline.updateStreamQuality(
+                    preset: channel.qualityPreset,
+                    maxBitrateMbps: channel.maxBitrateMbps
+                )
+            }
+            if colorChangedDuringStart {
+                if let bridge, channel.linkID > 0 {
+                    applyPendingOrIncomingColorProfile(
+                        for: channel,
+                        bridge: bridge,
+                        dynamicRangeRaw: channel.requestedDynamicRangeMode.rawValue
+                    )
+                } else {
+                    let syncedConfig = pipeline.updateColorProfile(
+                        mode: channel.colorProfileMode,
+                        dynamicRangeMode: channel.requestedDynamicRangeMode,
+                        forceFallback8Bit: channel.unknownDynamicRangeFallback
+                    )
+                    channel.resolvedColorConfig = syncedConfig
+                    channel.effectiveColorSpace = syncedConfig.effectiveColorSpace
+                    channel.activeCapturePixelFormat = syncedConfig.pixelFormat
                 }
             }
             pipeline.requestKeyframe()
@@ -966,7 +1002,7 @@ extension AppController {
         let ptsUs = seconds.isFinite && seconds >= 0
             ? UInt64(seconds * 1_000_000)
             : DispatchTime.now().uptimeNanoseconds / 1_000
-        _ = frame.annexB.withUnsafeBytes { raw -> Int32 in
+        let submitRc = frame.annexB.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return dm_bridge_submit_video_for_link(
                 bridge,
@@ -976,6 +1012,9 @@ extension AppController {
                 ptsUs,
                 frame.keyframe ? 1 : 0
             )
+        }
+        if submitRc == -2, !frame.keyframe {
+            channel.capture?.requestKeyframeForBacklog()
         }
     }
 }

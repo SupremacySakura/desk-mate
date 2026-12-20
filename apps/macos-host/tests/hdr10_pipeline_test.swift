@@ -553,6 +553,127 @@ private func testAnnexBLengthPrefixedConversion() {
     print("PASS AnnexB.convertLengthPrefixed 256..511/1/multi-NAL/error-path regression tests")
 }
 
+private func testAbrAndBitrateHotUpdate() {
+    // 1. User maxBitrateMbps cap must bound ABR target bitrate.
+    let capped = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 80_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(capped == 20_000_000, "ABR must respect user maxBitrateMbps=20 cap, got \(capped)")
+
+    let lowered = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 10_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(lowered == 10_000_000, "ABR below user cap should follow requested bitrate, got \(lowered)")
+
+    let floored = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 1_000,
+        width: 1920,
+        height: 1080,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(floored == 4_000_000, "ABR must floor at 4 Mbps, got \(floored)")
+
+    // 2. Auto mode (maxBitrateMbps == 0) coordinates with preset target ceiling.
+    let stdAutoTarget = VideoEncoderCore.computeTargetBitRate(
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    let stdAbrAuto = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 100_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    expect(stdAbrAuto == stdAutoTarget, "auto-mode ABR must match preset target ceiling")
+
+    let sharpAutoTarget = VideoEncoderCore.computeTargetBitRate(
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    let sharpAbrAuto = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 100_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    expect(sharpAbrAuto == sharpAutoTarget && sharpAbrAuto > stdAbrAuto,
+           "textSharp auto ABR ceiling should exceed standard ceiling")
+
+    // 3. Live VideoEncoderCore hot bitrate update, ABR cap enforcement, and stopped failure reporting.
+    do {
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 0,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        expect(encoder.updateStreamBitrateConfig(preset: .standard, maxBitrateMbps: 25),
+               "online bitrate-only hot update must succeed")
+        expect(encoder.targetBitRateBps == 25_000_000,
+               "targetBitRateBps must update to 25 Mbps after hot update")
+        expect(encoder.updateDynamicBitrate(kbps: 80_000),
+               "ABR update clamped to cap must succeed")
+        expect(encoder.targetBitRateBps == 25_000_000,
+               "ABR update must remain clamped to maxBitrateMbps=25")
+        expect(encoder.updateDynamicBitrate(kbps: 12_000),
+               "ABR decrease within cap must succeed")
+        expect(encoder.targetBitRateBps == 12_000_000,
+               "ABR decrease must update targetBitRateBps to 12 Mbps")
+
+        encoder.stop()
+        expect(!encoder.updateDynamicBitrate(kbps: 18_000),
+               "ABR update on stopped encoder must return false")
+        expect(encoder.targetBitRateBps == 12_000_000,
+               "failed ABR update must not mutate configuredBitRate")
+        print("PASS ABR validation, cap coordination, and bitrate hot-update tests")
+    } catch {
+        expect(false, "failed to create test VideoEncoderCore: \(error)")
+    }
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -563,5 +684,6 @@ private enum Hdr10PipelineTest {
         testHardwareMain10ProbeAndEncodeSmoke()
         testHdrMetadataInsertionModePolicy()
         testAnnexBLengthPrefixedConversion()
+        testAbrAndBitrateHotUpdate()
     }
 }

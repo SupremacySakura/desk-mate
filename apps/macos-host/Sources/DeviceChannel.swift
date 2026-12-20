@@ -41,6 +41,20 @@ struct BridgeLinkSnapshot: Decodable {
     let isLan: Bool?
     let transport: String?
     let lanSilenced: Bool?
+    let lanTcpBytesSent: UInt64?
+    let lanUdpOpen: Bool?
+    let lanUdpState: String?
+    let lanFirstFallbackReason: String?
+    let lanActiveFallbackReason: String?
+    let lanLatestFallbackReason: String?
+    let lanHasDiagOriginNs: Bool?
+    let lanDiagOriginNs: UInt64?
+    let lanDiagVideoStreamId: UInt32?
+    let lanDiagKeyEpoch: UInt8?
+    let lanWriteBackpressureWaits: UInt64?
+    let idrRequiredRecoveryRequests: UInt64?
+    let transportSwitchKeyframeRequests: UInt64?
+    let backlogDropKeyframeRequests: UInt64?
     let lanRttUs: UInt32?
     let lanJitterUs: UInt32?
     let lanLossPpm: UInt32?
@@ -251,6 +265,7 @@ final class DeviceChannel {
     var lastMetricTime: Double = ProcessInfo.processInfo.systemUptime
     var lastMetricFrames: Int = 0
     var lastMetricTxBytes: UInt64 = 0
+    var lastMetricStreamKey: String = ""
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
     var nextKeyframeRetry: Double = 0.0

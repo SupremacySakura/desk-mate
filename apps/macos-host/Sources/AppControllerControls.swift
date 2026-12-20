@@ -400,11 +400,21 @@ extension AppController {
         }
         let snap = target.lastBridgeLinkSnapshot
         let isLan = snap?.isLan ?? false
-        let transport = isLan ? (snap?.transport ?? "LAN UDP+FEC") : "USB"
+        let transport = isLan ? (snap?.transport ?? "LAN TCP") : "USB"
         let rttMs = isLan ? (Double(snap?.lanRttUs ?? 0) / 1000.0) : 0.0
         let lossPct = isLan ? (Double(snap?.lanLossPpm ?? 0) / 10000.0) : 0.0
         let fecRec = UInt64(snap?.lanFecRecovered ?? 0)
+        let targetBitrateKbps = isLan ? (snap?.lanTargetBitrateKbps ?? 0) : 0
+        let fallbackReason = isLan ? (snap?.lanActiveFallbackReason ?? "none") : "none"
         let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
+        let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
+        let capStats = target.capture?.statsSnapshot()
+        let isIdleStatic = (target.liveFps == 0) && streaming &&
+            ((capStats?.encodedFrames ?? 0) > 0) &&
+            ((capStats?.idlePacedFrames ?? 0) > 0) &&
+            ((snap?.lanUnrecoverable ?? 0) == 0) &&
+            (lossPct <= 2.5)
+        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(isLan ? "lan" : "usb")"
         let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
         return (
             PerformanceSample(
@@ -415,7 +425,12 @@ extension AppController {
                 lossPercent: lossPct,
                 fecRecovered: fecRec,
                 transportLabel: transport,
-                connected: connected
+                connected: connected,
+                streamKey: streamKey,
+                targetBitrateKbps: targetBitrateKbps,
+                fallbackReason: fallbackReason,
+                isIdleStatic: isIdleStatic,
+                streaming: streaming
             ),
             name
         )

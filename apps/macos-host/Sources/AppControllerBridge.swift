@@ -425,6 +425,10 @@ extension AppController {
             let lanRttMs = isLan ? (Double(linkSnap?.lanRttUs ?? 0) / 1000.0) : 0.0
             let lanLossPercent = isLan ? (Double(linkSnap?.lanLossPpm ?? 0) / 10000.0) : 0.0
             let lanFecRecovered = UInt64(linkSnap?.lanFecRecovered ?? 0)
+            let lanSilenced = linkSnap?.lanSilenced ?? false
+            let lanActiveFallbackReason = linkSnap?.lanActiveFallbackReason ?? "none"
+            let lanTargetBitrateKbps = linkSnap?.lanTargetBitrateKbps ?? 0
+            let lanDiagVideoStreamId = linkSnap?.lanDiagVideoStreamId ?? 0
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
@@ -455,6 +459,10 @@ extension AppController {
                 lanRttMs: lanRttMs,
                 lanLossPercent: lanLossPercent,
                 lanFecRecovered: lanFecRecovered,
+                lanSilenced: lanSilenced,
+                lanActiveFallbackReason: lanActiveFallbackReason,
+                lanTargetBitrateKbps: lanTargetBitrateKbps,
+                lanDiagVideoStreamId: lanDiagVideoStreamId,
                 error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
             )
         }
@@ -796,16 +804,32 @@ extension AppController {
                 let udpBytes = linkSnap?.lanUdpBytesSent ?? 0
                 let udpDataBytes = linkSnap?.lanUdpDataBytesSent ?? 0
                 let udpFecBytes = linkSnap?.lanUdpFecBytesSent ?? 0
-                let tcpBytes = linkSnap?.txBytes ?? 0
+                let tcpBytes = linkSnap?.lanTcpBytesSent ?? linkSnap?.tcpBytesWritten ?? linkSnap?.txBytes ?? 0
+                let activeFb = linkSnap?.lanActiveFallbackReason ?? "none"
+                let firstFb = linkSnap?.lanFirstFallbackReason ?? "none"
+                let latestFb = linkSnap?.lanLatestFallbackReason ?? "none"
+                let udpState = linkSnap?.lanUdpState ?? "unknown"
+                let streamId = linkSnap?.lanDiagVideoStreamId ?? 0
+                let keyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
+                let originNs = linkSnap?.lanDiagOriginNs ?? 0
+                let backpressureWaits = linkSnap?.lanWriteBackpressureWaits ?? 0
+                let idrReqRecover = linkSnap?.idrRequiredRecoveryRequests ?? 0
+                let switchKf = linkSnap?.transportSwitchKeyframeRequests ?? 0
+                let backlogKf = linkSnap?.backlogDropKeyframeRequests ?? 0
                 return String(
-                    format: "\n  lan transport=%@ silenced=%d rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu abrTarget=%ukbps\n  lan-bytes udp=%llu(data=%llu fec=%llu) tcp=%llu udpCompleted=%llu(win=%llu) tcpFallback(attempts=%llu queued=%llu rejected=%llu resolved=%llu) failed=%llu partial=%llu udpWin=%llu tcpWin=%llu fecWin=%llu\n  fallback-reasons noBind=%llu config=%llu tooLarge=%llu sessionGate=%llu streamMismatch=%llu sendError=%llu",
+                    format: "\n  lan transport=%@ silenced=%d udpState=%@ streamId=%u epoch=%u originNs=%llu rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu abrTarget=%ukbps\n  lan-bytes total=%llu udp=%llu(data=%llu fec=%llu) tcp=%llu udpCompleted=%llu(win=%llu) tcpFallback(attempts=%llu queued=%llu rejected=%llu resolved=%llu) failed=%llu partial=%llu udpWin=%llu tcpWin=%llu fecWin=%llu\n  fallback-state active=%@ first=%@ latest=%@ backpressureWaits=%llu kfRecover(idrReq=%llu switch=%llu backlog=%llu)\n  fallback-reasons noBind=%llu config=%llu tooLarge=%llu sessionGate=%llu streamMismatch=%llu sendError=%llu",
                     transportLabel,
                     (linkSnap?.lanSilenced ?? false) ? 1 : 0,
+                    udpState,
+                    streamId,
+                    UInt32(keyEpoch),
+                    originNs,
                     rttMs,
                     jitterMs,
                     lossPct,
                     linkSnap?.lanFecRecovered ?? 0,
                     linkSnap?.lanTargetBitrateKbps ?? 0,
+                    linkSnap?.txBytes ?? 0,
                     udpBytes,
                     udpDataBytes,
                     udpFecBytes,
@@ -821,6 +845,13 @@ extension AppController {
                     linkSnap?.lanUdpWindowBytes ?? 0,
                     linkSnap?.lanTcpWindowBytes ?? 0,
                     linkSnap?.lanFecWindow ?? 0,
+                    activeFb,
+                    firstFb,
+                    latestFb,
+                    backpressureWaits,
+                    idrReqRecover,
+                    switchKf,
+                    backlogKf,
                     linkSnap?.lanFallbackNoBindFrames ?? 0,
                     linkSnap?.lanFallbackConfigFrames ?? 0,
                     linkSnap?.lanFallbackTooLargeFrames ?? 0,
@@ -1033,9 +1064,10 @@ extension AppController {
                 drainInput(bridge, for: channel)
                 if let snap = channel.lastBridgeLinkSnapshot,
                    snap.isLan == true,
+                   !(snap.lanSilenced ?? false),
                    let targetKbps = snap.lanTargetBitrateKbps,
                    targetKbps > 0 {
-                    // The encoder deduplicates against its own configured rate.
+                    // The encoder enforces maxBitrateMbps/preset caps and deduplicates.
                     // A channel can outlive (or still be waiting for) its encoder.
                     channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
                 }
@@ -1121,9 +1153,21 @@ extension AppController {
 
     func updateLiveMetrics(for channel: DeviceChannel) {
         let now = ProcessInfo.processInfo.systemUptime
+        let snap = channel.lastBridgeLinkSnapshot
+        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\((snap?.isLan ?? false) ? "lan" : "usb")"
+        let encoded = channel.capture?.encodedFrameCount ?? 0
+        if !channel.lastMetricStreamKey.isEmpty && channel.lastMetricStreamKey != streamKey {
+            channel.liveFps = 0
+            channel.liveBitrateMbps = 0.0
+            channel.lastMetricTime = now
+            channel.lastMetricFrames = encoded
+            channel.lastMetricTxBytes = channel.txBytes
+            channel.lastMetricStreamKey = streamKey
+            return
+        }
+        channel.lastMetricStreamKey = streamKey
         let dt = now - channel.lastMetricTime
         guard dt >= 0.45 else { return }
-        let encoded = channel.capture?.encodedFrameCount ?? 0
         if channel.capture != nil && encoded >= channel.lastMetricFrames {
             channel.liveFps = Int((Double(encoded - channel.lastMetricFrames) / dt).rounded())
         } else {

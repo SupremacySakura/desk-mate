@@ -840,6 +840,15 @@ int32_t dm_bridge_submit_video_for_link(DMBridge *bridge, uint64_t link_id,
       if (keyframe == 0) {
         link->frames_dropped_backlog.fetch_add(1);
         link->frames_rejected.fetch_add(1);
+        const std::uint64_t now_ns =
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
+          link->backlog_drop_keyframe_requests.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         return -2;
       }
       /* A keyframe supersedes the whole backlog: nothing older can be decoded.
@@ -1202,18 +1211,38 @@ int32_t dm_clipboard_guard_evaluate_outgoing(DMClipboardGuard *guard,
 
 int32_t dm_bridge_needs_keyframe_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
-  return link != nullptr && link->needs_keyframe.load() ? 1 : 0;
+  return link != nullptr &&
+                 (link->needs_keyframe.load() ||
+                  link->force_keyframe_pending.load(std::memory_order_acquire))
+             ? 1
+             : 0;
 }
 
 int32_t dm_bridge_needs_keyframe(DMBridge *bridge) {
   auto link = first_link(bridge);
-  return link != nullptr && link->needs_keyframe.load() ? 1 : 0;
+  return link != nullptr &&
+                 (link->needs_keyframe.load() ||
+                  link->force_keyframe_pending.load(std::memory_order_acquire))
+             ? 1
+             : 0;
 }
 
 uint32_t dm_bridge_keyframe_request_id_for_link(DMBridge *bridge,
                                                 uint64_t link_id) {
   auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->keyframe_request_id.load() : 0;
+  if (link == nullptr) {
+    return 0;
+  }
+  const uint32_t req = link->keyframe_request_id.load();
+  if (req != 0) {
+    return req;
+  }
+  if (link->force_keyframe_pending.load(std::memory_order_acquire)) {
+    const uint32_t seq =
+        link->force_keyframe_seq.load(std::memory_order_acquire);
+    return 0x80000000U | (seq & 0x3FFFFFFFU);
+  }
+  return 0;
 }
 
 uint32_t dm_bridge_keyframe_request_id(DMBridge *bridge) {
@@ -1883,12 +1912,77 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
                << ",\"transport\":\""
                << (link->is_lan_link
-                       ? ((link->lan_udp_bound.load() &&
-                           !link->lan_fallback_tcp.load())
+                       ? ((link->lan_udp_bound.load(std::memory_order_relaxed) &&
+                           !link->lan_fallback_tcp.load(
+                               std::memory_order_relaxed) &&
+                           static_cast<deskmate::platform::LanUdpFallbackReason>(
+                               link->lan_active_fallback_reason.load(
+                                   std::memory_order_relaxed)) ==
+                               deskmate::platform::LanUdpFallbackReason::None)
                               ? "LAN UDP+FEC"
-                              : "LAN TCP")
+                              : ((link->lan_fallback_tcp.load(
+                                      std::memory_order_relaxed) ||
+                                  static_cast<
+                                      deskmate::platform::LanUdpFallbackReason>(
+                                      link->lan_active_fallback_reason.load(
+                                          std::memory_order_relaxed)) !=
+                                      deskmate::platform::LanUdpFallbackReason::
+                                          None)
+                                     ? "LAN TCP (Fallback)"
+                                     : "LAN TCP"))
                        : "USB")
                << "\""
+               << ",\"lanTcpBytesSent\":"
+               << link->lan_tcp_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpOpen\":"
+               << (link->lan_udp_open.load(std::memory_order_relaxed) ? "true"
+                                                                      : "false")
+               << ",\"lanUdpState\":\""
+               << json_escape(deskmate::platform::lan_udp_state_name(
+                      static_cast<deskmate::platform::LanUdpState>(
+                          link->lan_udp_state.load(std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanFirstFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_first_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanActiveFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_active_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanLatestFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_latest_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanHasDiagOriginNs\":"
+               << (link->lan_has_diag_origin_ns.load(std::memory_order_relaxed)
+                       ? "true"
+                       : "false")
+               << ",\"lanDiagOriginNs\":"
+               << link->lan_diag_origin_ns.load(std::memory_order_relaxed)
+               << ",\"lanDiagVideoStreamId\":"
+               << link->lan_diag_video_stream_id.load(std::memory_order_relaxed)
+               << ",\"lanDiagKeyEpoch\":"
+               << static_cast<unsigned>(
+                      link->lan_diag_key_epoch.load(std::memory_order_relaxed))
+               << ",\"lanWriteBackpressureWaits\":"
+               << link->lan_write_backpressure_waits.load(
+                      std::memory_order_relaxed)
+               << ",\"idrRequiredRecoveryRequests\":"
+               << link->idr_required_recovery_requests.load(
+                      std::memory_order_relaxed)
+               << ",\"transportSwitchKeyframeRequests\":"
+               << link->transport_switch_keyframe_requests.load(
+                      std::memory_order_relaxed)
+               << ",\"backlogDropKeyframeRequests\":"
+               << link->backlog_drop_keyframe_requests.load(
+                      std::memory_order_relaxed)
                << ",\"lanSilenced\":"
                << (link->lan_silenced.load() ? "true" : "false")
                << ",\"lanRttUs\":" << link->lan_rtt_us.load()

@@ -349,8 +349,8 @@ final class VideoEncoderCore {
     let width: Int
     let height: Int
     let frameRate: Double
-    let qualityPreset: StreamQualityPreset
-    let maxBitrateMbps: Int
+    private(set) var qualityPreset: StreamQualityPreset
+    private(set) var maxBitrateMbps: Int
     let effectiveColorSpace: EffectiveColorSpace
     let pixelFormat: StreamPixelFormat
     let dynamicRangeMode: DynamicRangeMode
@@ -513,36 +513,164 @@ final class VideoEncoderCore {
         lock.unlock()
     }
 
-    func updateDynamicBitrate(kbps: Int) {
-        let clampedKbps = min(120_000, max(4_000, kbps))
-        let targetBps = clampedKbps * 1_000
-        lock.lock()
-        guard let activeSession = session else {
-            lock.unlock()
-            return
+    static func effectiveDynamicBitrateBps(
+        requestedKbps: Int,
+        width: Int,
+        height: Int,
+        frameRate: Double,
+        codec: String,
+        qualityPreset: StreamQualityPreset,
+        maxBitrateMbps: Int,
+        pixelFormat: StreamPixelFormat = .nv12
+    ) -> Int {
+        let minBps = 4_000_000
+        let ceilingBps: Int
+        if maxBitrateMbps > 0 {
+            ceilingBps = min(120, max(5, maxBitrateMbps)) * 1_000_000
+        } else {
+            ceilingBps = computeTargetBitRate(
+                width: width,
+                height: height,
+                frameRate: frameRate,
+                codec: codec,
+                qualityPreset: qualityPreset,
+                maxBitrateMbps: 0,
+                pixelFormat: pixelFormat
+            )
         }
-        if abs(configuredBitRate - targetBps) < 250_000 {
-            lock.unlock()
-            return
-        }
-        configuredBitRate = targetBps
-        lock.unlock()
+        let requestedBps = max(minBps, min(120_000_000, requestedKbps * 1_000))
+        return min(max(minBps, ceilingBps), requestedBps)
+    }
 
-        _ = VTSessionSetProperty(
+    private func applyBitrateProperties(
+        session activeSession: VTCompressionSession,
+        targetBps: Int,
+        preset: StreamQualityPreset,
+        qualityHintChanged: Bool = false
+    ) -> Bool {
+        let avgStatus = VTSessionSetProperty(
             activeSession,
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: NSNumber(value: targetBps)
         )
+        guard avgStatus == noErr else {
+            NSLog("DeskMate: VTSessionSetProperty(AverageBitRate=%d) failed: %d", targetBps, Int(avgStatus))
+            return false
+        }
         let burstWindowSec = 0.25
-        let burstMultiplier = (qualityPreset == .textSharp) ? 1.35 : 1.25
+        let burstMultiplier = (preset == .textSharp) ? 1.35 : 1.25
         let rawBurstBytes = Int(Double(targetBps) / 8.0 * burstMultiplier * burstWindowSec)
         let safeFrameCeilingBytes = max(400_000, Int(600_000.0 * max(1.0, frameRate * burstWindowSec * 0.45)))
         let burstBytes = min(safeFrameCeilingBytes, max(200_000, rawBurstBytes))
-        _ = VTSessionSetProperty(
+        let limitStatus = VTSessionSetProperty(
             activeSession,
             key: kVTCompressionPropertyKey_DataRateLimits,
             value: [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray
         )
+        guard limitStatus == noErr else {
+            NSLog("DeskMate: VTSessionSetProperty(DataRateLimits=%d) failed: %d", burstBytes, Int(limitStatus))
+            return false
+        }
+        if qualityHintChanged {
+            let qualityValue: NSNumber = (preset == .textSharp) ? NSNumber(value: 0.85) : NSNumber(value: 0.65)
+            let qStatus = VTSessionSetProperty(
+                activeSession,
+                key: kVTCompressionPropertyKey_Quality,
+                value: qualityValue
+            )
+            guard qStatus == noErr else {
+                NSLog("DeskMate: VTSessionSetProperty(Quality) failed: %d", Int(qStatus))
+                return false
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func updateStreamBitrateConfig(preset: StreamQualityPreset, maxBitrateMbps nextMaxMbps: Int) -> Bool {
+        lock.lock()
+        let activeSession = session
+        let prevPreset = qualityPreset
+        let prevMax = maxBitrateMbps
+        let prevBitRate = configuredBitRate
+        lock.unlock()
+
+        guard let activeSession else {
+            return false
+        }
+        let clampedMax = max(0, nextMaxMbps)
+        if prevPreset == preset && prevMax == clampedMax {
+            return true
+        }
+        let targetBps = Self.computeTargetBitRate(
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            codec: codec,
+            qualityPreset: preset,
+            maxBitrateMbps: clampedMax,
+            pixelFormat: pixelFormat
+        )
+        let qualityHintChanged = (prevPreset != preset)
+        if !qualityHintChanged && abs(prevBitRate - targetBps) < 250_000 {
+            lock.lock()
+            maxBitrateMbps = clampedMax
+            configuredBitRate = targetBps
+            lock.unlock()
+            return true
+        }
+        let ok = applyBitrateProperties(
+            session: activeSession,
+            targetBps: targetBps,
+            preset: preset,
+            qualityHintChanged: qualityHintChanged
+        )
+        if ok {
+            lock.lock()
+            qualityPreset = preset
+            maxBitrateMbps = clampedMax
+            configuredBitRate = targetBps
+            lock.unlock()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func updateDynamicBitrate(kbps: Int) -> Bool {
+        lock.lock()
+        let activeSession = session
+        let currentBps = configuredBitRate
+        let preset = qualityPreset
+        let capMbps = maxBitrateMbps
+        lock.unlock()
+
+        guard let activeSession else {
+            return false
+        }
+        let targetBps = Self.effectiveDynamicBitrateBps(
+            requestedKbps: kbps,
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            codec: codec,
+            qualityPreset: preset,
+            maxBitrateMbps: capMbps,
+            pixelFormat: pixelFormat
+        )
+        if abs(currentBps - targetBps) < 250_000 {
+            return true
+        }
+        let ok = applyBitrateProperties(
+            session: activeSession,
+            targetBps: targetBps,
+            preset: preset
+        )
+        if ok {
+            lock.lock()
+            configuredBitRate = targetBps
+            lock.unlock()
+        }
+        return ok
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, duration: CMTime) throws {

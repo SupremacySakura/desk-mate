@@ -23,7 +23,12 @@ extension HostWindow {
             lossPercent: session.lanLossPercent,
             fecRecovered: session.lanFecRecovered,
             transportLabel: session.transportLabel,
-            connected: session.linked
+            connected: session.linked,
+            streamKey: "\(session.linkID):\(session.lanDiagVideoStreamId):\(session.isLan ? "lan" : "usb")",
+            targetBitrateKbps: session.lanTargetBitrateKbps,
+            fallbackReason: session.lanActiveFallbackReason,
+            isIdleStatic: false,
+            streaming: session.streaming
         )
         return PerformanceSampleRingBuffer.evaluateStability(samples: [sample])
     }
@@ -46,7 +51,19 @@ extension HostWindow {
         }()
         let connectionSub: String = {
             guard let session else { return "插入数据线或扫码配对" }
-            return session.isLan ? "UDP + RS-FEC" : "AOA 低延迟通道"
+            guard session.isLan else { return "AOA 低延迟通道" }
+            if session.lanSilenced {
+                return "已静默（USB 优先接管）"
+            }
+            if session.transportLabel == "LAN UDP+FEC" {
+                return "LAN UDP+FEC"
+            }
+            if session.transportLabel.contains("Fallback") || session.lanActiveFallbackReason != "none" {
+                return session.lanActiveFallbackReason == "none"
+                    ? "LAN TCP (Fallback)"
+                    : "LAN TCP (Fallback) · \(session.lanActiveFallbackReason)"
+            }
+            return "LAN TCP"
         }()
 
         let smoothnessTitle: String = {

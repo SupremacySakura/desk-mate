@@ -25,6 +25,41 @@ struct PerformanceSample: Equatable {
     let fecRecovered: UInt64
     let transportLabel: String
     let connected: Bool
+    let streamKey: String
+    let targetBitrateKbps: UInt32
+    let fallbackReason: String
+    let isIdleStatic: Bool
+    let streaming: Bool
+
+    init(
+        timestamp: TimeInterval,
+        fps: Double,
+        rttMs: Double,
+        bitrateMbps: Double,
+        lossPercent: Double,
+        fecRecovered: UInt64,
+        transportLabel: String,
+        connected: Bool,
+        streamKey: String = "",
+        targetBitrateKbps: UInt32 = 0,
+        fallbackReason: String = "none",
+        isIdleStatic: Bool = false,
+        streaming: Bool = true
+    ) {
+        self.timestamp = timestamp
+        self.fps = fps
+        self.rttMs = rttMs
+        self.bitrateMbps = bitrateMbps
+        self.lossPercent = lossPercent
+        self.fecRecovered = fecRecovered
+        self.transportLabel = transportLabel
+        self.connected = connected
+        self.streamKey = streamKey
+        self.targetBitrateKbps = targetBitrateKbps
+        self.fallbackReason = fallbackReason
+        self.isIdleStatic = isIdleStatic
+        self.streaming = streaming
+    }
 }
 
 struct PerformanceSampleRingBuffer: Equatable {
@@ -36,6 +71,12 @@ struct PerformanceSampleRingBuffer: Equatable {
     }
 
     mutating func append(_ sample: PerformanceSample) {
+        if !sample.streamKey.isEmpty,
+           let previous = samples.last,
+           !previous.streamKey.isEmpty,
+           previous.streamKey != sample.streamKey {
+            samples.removeAll()
+        }
         samples.append(sample)
         if samples.count > capacity {
             samples.removeFirst(samples.count - capacity)
@@ -62,13 +103,28 @@ struct PerformanceSampleRingBuffer: Equatable {
         guard let latest = samples.last, latest.connected else {
             return .offline
         }
-        let recent = Array(samples.suffix(5)).filter(\.connected)
+        let matchingKey = latest.streamKey
+        let recent = Array(samples.suffix(5)).filter { sample in
+            sample.connected && (matchingKey.isEmpty || sample.streamKey.isEmpty || sample.streamKey == matchingKey)
+        }
         let avgLoss = recent.isEmpty ? latest.lossPercent : (recent.map(\.lossPercent).reduce(0, +) / Double(recent.count))
         let maxRtt = recent.map(\.rttMs).max() ?? latest.rttMs
         let currentFps = latest.fps
 
-        if avgLoss > 2.5 || latest.lossPercent > 2.5 || maxRtt > 30.0 || (currentFps > 0 && currentFps < 30.0) {
+        if avgLoss > 2.5 || latest.lossPercent > 2.5 || maxRtt > 30.0 {
             return .fluctuating
+        }
+        if currentFps > 0 && currentFps < 30.0 {
+            return .fluctuating
+        }
+        if currentFps <= 0 {
+            if latest.isIdleStatic {
+                return .good
+            }
+            if latest.streaming {
+                return .fluctuating
+            }
+            return .good
         }
         if currentFps >= 55.0 && maxRtt <= 12.0 && avgLoss <= 0.5 {
             return .excellent

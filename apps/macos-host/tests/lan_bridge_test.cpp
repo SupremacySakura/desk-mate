@@ -64,6 +64,7 @@ void on_test_link_intent(uint64_t link_id, int32_t capture, int32_t input,
 }
 
 void check(bool cond, const char *expr, int line);
+std::string take_cstr(char *ptr);
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
@@ -114,6 +115,109 @@ std::shared_ptr<DeviceLink> make_test_lan_link(
     peer_out->platform = deskmate::protocol::ClientPlatform::Android;
   }
   return link;
+}
+
+void test_media_recovery_and_diag_contracts() {
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.refresh_hz = 60;
+  DMBridge *b = dm_bridge_create(&cfg);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // 1. P1-3 debounce on request_bridge_keyframe.
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = b;
+  link->link_id = 700;
+  link->is_lan_link = true;
+  {
+    std::lock_guard lock(b->links_mutex);
+    b->links.emplace(link->link_id, link);
+  }
+  CHECK(deskmate::macos_bridge::request_bridge_keyframe(
+      link, 1'000'000'000ULL, 100'000'000ULL));
+  const std::uint32_t first_id =
+      dm_bridge_keyframe_request_id_for_link(b, link->link_id);
+  CHECK(first_id != 0);
+  CHECK(!deskmate::macos_bridge::request_bridge_keyframe(
+      link, 1'050'000'000ULL, 100'000'000ULL));
+  CHECK(deskmate::macos_bridge::request_bridge_keyframe(
+      link, 1'120'000'000ULL, 100'000'000ULL));
+  const std::uint32_t second_id =
+      dm_bridge_keyframe_request_id_for_link(b, link->link_id);
+  CHECK(second_id != 0 && second_id != first_id);
+  // Immediate override (min_interval_ns == 0) bypasses debounce.
+  CHECK(deskmate::macos_bridge::request_bridge_keyframe(
+      link, 1'125'000'000ULL, 0));
+  link->force_keyframe_pending.store(false);
+  link->needs_keyframe.store(false);
+  link->keyframe_request_id.store(0);
+  link->last_force_keyframe_ns.store(0);
+
+  // 2. P1-4 16-frame queue full drop returns -2 and triggers IDR recovery.
+  const std::array<std::uint8_t, 5> p_frame = {0x00, 0x00, 0x00, 0x01, 0x41};
+  for (int i = 0; i < 16; ++i) {
+    CHECK(dm_bridge_submit_video_for_link(
+              b, link->link_id, p_frame.data(), p_frame.size(),
+              static_cast<std::uint64_t>(i * 1000), 0) == 0);
+  }
+  CHECK(dm_bridge_submit_video_for_link(
+            b, link->link_id, p_frame.data(), p_frame.size(), 16000U, 0) == -2);
+  CHECK(link->frames_dropped_backlog.load() == 1U);
+  CHECK(link->backlog_drop_keyframe_requests.load() == 1U);
+  CHECK(dm_bridge_needs_keyframe_for_link(b, link->link_id) == 1);
+
+  // 3. P1-4 TCP WouldBlock backoff predicate.
+  CHECK(deskmate::macos_bridge::should_backoff_lan_tcp_write(
+      true, 100, 100, 50, 50, false));
+  CHECK(!deskmate::macos_bridge::should_backoff_lan_tcp_write(
+      true, 100, 120, 50, 50, false));
+  CHECK(!deskmate::macos_bridge::should_backoff_lan_tcp_write(
+      true, 100, 100, 50, 60, false));
+  CHECK(!deskmate::macos_bridge::should_backoff_lan_tcp_write(
+      true, 100, 100, 50, 50, true));
+  CHECK(!deskmate::macos_bridge::should_backoff_lan_tcp_write(
+      false, 100, 100, 50, 50, false));
+
+  // 4. P2-3 Snapshot transport string distinguishes UDP+FEC / TCP Fallback / TCP
+  //    and exposes total txBytes (TCP + UDP).
+  link->lan_tcp_bytes_sent.store(1200);
+  link->lan_udp_bytes_sent.store(8800);
+  link->tx_bytes.store(1200 + 8800);
+  link->lan_udp_bound.store(true);
+  link->lan_fallback_tcp.store(false);
+  link->lan_active_fallback_reason.store(static_cast<std::uint8_t>(
+      deskmate::platform::LanUdpFallbackReason::None));
+  std::string snap = take_cstr(dm_bridge_snapshot(b));
+  CHECK(snap.find("\"transport\":\"LAN UDP+FEC\"") != std::string::npos);
+  CHECK(snap.find("\"txBytes\":10000") != std::string::npos);
+  CHECK(snap.find("\"lanTcpBytesSent\":1200") != std::string::npos);
+  CHECK(snap.find("\"lanUdpBytesSent\":8800") != std::string::npos);
+  CHECK(snap.find("\"lanActiveFallbackReason\":\"none\"") != std::string::npos);
+
+  link->lan_fallback_tcp.store(true);
+  link->lan_active_fallback_reason.store(static_cast<std::uint8_t>(
+      deskmate::platform::LanUdpFallbackReason::ClientFallbackTcpFlag));
+  snap = take_cstr(dm_bridge_snapshot(b));
+  CHECK(snap.find("\"transport\":\"LAN TCP (Fallback)\"") != std::string::npos);
+  CHECK(snap.find("\"lanActiveFallbackReason\":\"client_fallback_tcp_flag\"") !=
+        std::string::npos);
+
+  link->lan_udp_bound.store(false);
+  link->lan_fallback_tcp.store(false);
+  link->lan_active_fallback_reason.store(static_cast<std::uint8_t>(
+      deskmate::platform::LanUdpFallbackReason::None));
+  snap = take_cstr(dm_bridge_snapshot(b));
+  CHECK(snap.find("\"transport\":\"LAN TCP\"") != std::string::npos);
+
+  {
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(link->link_id);
+  }
+  dm_bridge_destroy(b);
 }
 
 void test_arbiter_edge_cases() {
@@ -612,6 +716,11 @@ int main() {
           CHECK(lan_link->lan_fallback_tcp_rejected_frames.load() >= 1U);
           CHECK(lan_link->lan_fallback_tcp_queued_frames.load() == 0U);
           CHECK(lan_link->lan_udp_frames_sent.load() == 0U);
+          // P1-3: IdrRequired rejection MUST immediately request a keyframe.
+          CHECK(lan_link->idr_required_recovery_requests.load() >= 1U);
+          CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
+          CHECK(dm_bridge_needs_keyframe_for_link(bridge, lan_link->link_id) == 1);
+          CHECK(dm_bridge_keyframe_request_id_for_link(bridge, lan_link->link_id) != 0);
 
           // 2) IDR frame -> UDP falls back (no bind) and TCP enqueues + writes.
           const std::array<std::uint8_t, 8> idr_frame = {
@@ -630,6 +739,7 @@ int main() {
           CHECK(lan_link->scheduler_video_frames_enqueued.load() >= 1U);
           CHECK(lan_link->scheduler_video_frames_completed.load() >= 1U);
           CHECK(lan_link->lan_udp_frames_sent.load() == 0U);
+          CHECK(!lan_link->force_keyframe_pending.load(std::memory_order_acquire));
 
           DMLanLinkMetrics lm{};
           CHECK(dm_bridge_link_lan_metrics(bridge, lan_link->link_id, &lm) != 0);
@@ -695,6 +805,23 @@ int main() {
           CHECK(snap.find("\"idrRecoveryFirstWriteSemantics\":\"record_written\"") !=
                 std::string::npos);
           CHECK(snap.find("\"configFirstFrameRequests\":0") !=
+                std::string::npos);
+          CHECK(snap.find("\"lanTcpBytesSent\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpOpen\":") != std::string::npos);
+          CHECK(snap.find("\"lanUdpState\":") != std::string::npos);
+          CHECK(snap.find("\"lanFirstFallbackReason\":") != std::string::npos);
+          CHECK(snap.find("\"lanActiveFallbackReason\":") != std::string::npos);
+          CHECK(snap.find("\"lanLatestFallbackReason\":") != std::string::npos);
+          CHECK(snap.find("\"lanHasDiagOriginNs\":") != std::string::npos);
+          CHECK(snap.find("\"lanDiagOriginNs\":") != std::string::npos);
+          CHECK(snap.find("\"lanDiagVideoStreamId\":") != std::string::npos);
+          CHECK(snap.find("\"lanDiagKeyEpoch\":") != std::string::npos);
+          CHECK(snap.find("\"lanWriteBackpressureWaits\":") != std::string::npos);
+          CHECK(snap.find("\"idrRequiredRecoveryRequests\":") !=
+                std::string::npos);
+          CHECK(snap.find("\"transportSwitchKeyframeRequests\":") !=
+                std::string::npos);
+          CHECK(snap.find("\"backlogDropKeyframeRequests\":") !=
                 std::string::npos);
 
           // 3) Peer IDR request over live LAN session -> verify paired source,
@@ -767,6 +894,83 @@ int main() {
                 extract_json_int(snap_idr1, "idrRecoveryCompleted"));
           CHECK(extract_json_int(snap_idr2, "idrRecoveryLastWaitNs") ==
                 extract_json_int(snap_idr1, "idrRecoveryLastWaitNs"));
+
+          // 4) Live LanVideoConfig fallback TCP <-> re-negotiate UDP triggers forced IDR.
+          std::uint32_t stream_id = 1U;
+          {
+            std::lock_guard slock(lan_link->session_mutex);
+            if (lan_link->session != nullptr &&
+                lan_link->session->active_video_stream().has_value()) {
+              stream_id =
+                  lan_link->session->active_video_stream()->video_stream_id;
+            }
+          }
+          deskmate::protocol::LanVideoConfigMessage cfg_udp_init{};
+          cfg_udp_init.version =
+              deskmate::protocol::kLanVideoConfigEncodingVersion;
+          cfg_udp_init.flags = 0;
+          cfg_udp_init.udp_port = 19821;
+          cfg_udp_init.max_shard_payload = 1200;
+          cfg_udp_init.video_stream_id = stream_id;
+          CHECK(dev_session.send_lan_video_config(cfg_udp_init) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 60 &&
+                          lan_link->lan_diag_video_stream_id.load() != stream_id;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          // Clear any initial keyframe pending before testing explicit transitions.
+          lan_link->force_keyframe_pending.store(false);
+          const auto before_switches =
+              lan_link->transport_switch_keyframe_requests.load();
+
+          // Switch to TCP fallback via client flag.
+          deskmate::protocol::LanVideoConfigMessage cfg_tcp{};
+          cfg_tcp.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+          cfg_tcp.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+          cfg_tcp.max_shard_payload = 1200;
+          cfg_tcp.video_stream_id = stream_id;
+          CHECK(dev_session.send_lan_video_config(cfg_tcp) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 80 &&
+                          lan_link->transport_switch_keyframe_requests.load() <=
+                              before_switches;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->transport_switch_keyframe_requests.load() >=
+                before_switches + 1U);
+          CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
+          {
+            const std::string fb_snap = take_cstr(dm_bridge_snapshot(bridge));
+            CHECK(fb_snap.find("\"transport\":\"LAN TCP (Fallback)\"") !=
+                  std::string::npos);
+            CHECK(fb_snap.find(
+                      "\"lanActiveFallbackReason\":\"client_fallback_tcp_flag\"") !=
+                  std::string::npos);
+          }
+
+          // Re-negotiate back to UDP on same stream -> must trigger another forced IDR.
+          lan_link->force_keyframe_pending.store(false);
+          const auto before_udp_resume =
+              lan_link->transport_switch_keyframe_requests.load();
+          CHECK(dev_session.send_lan_video_config(cfg_udp_init) ==
+                deskmate::protocol::SessionCommandStatus::Ok);
+          for (int i = 0; i < 80 &&
+                          lan_link->transport_switch_keyframe_requests.load() <=
+                              before_udp_resume;
+               ++i) {
+            dev_session.pump();
+            (void)enc_io.flush_tx();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          CHECK(lan_link->transport_switch_keyframe_requests.load() >=
+                before_udp_resume + 1U);
+          CHECK(lan_link->force_keyframe_pending.load(std::memory_order_acquire));
         }
 
         // P1-1: System wake recovery must NOT retire a live LAN link,
@@ -901,6 +1105,7 @@ int main() {
   std::remove(trust_path.c_str());
 
   test_arbiter_edge_cases();
+  test_media_recovery_and_diag_contracts();
 
   if (g_failures == 0) {
     std::cout << "lan_bridge_test: ALL PASSED\n";

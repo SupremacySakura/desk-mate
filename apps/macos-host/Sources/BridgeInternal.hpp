@@ -284,6 +284,15 @@ bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
 void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);
+bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
+                             std::uint64_t now_ns,
+                             std::uint64_t min_interval_ns = 0);
+bool should_backoff_lan_tcp_write(bool has_pending_output,
+                                  std::uint64_t before_tx_bytes,
+                                  std::uint64_t after_tx_bytes,
+                                  std::uint64_t before_rx_bytes,
+                                  std::uint64_t after_rx_bytes,
+                                  bool made_progress) noexcept;
 
 // BridgeLan.cpp
 std::string default_lan_trust_store_path();
@@ -368,6 +377,23 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> lan_fallback_tcp_queued_frames{0};
   std::atomic<std::uint64_t> lan_fallback_tcp_rejected_frames{0};
   std::atomic<std::uint64_t> lan_fallback_resolved_attempts{0};
+  std::atomic<bool> lan_udp_open{false};
+  std::atomic<std::uint8_t> lan_udp_state{0};
+  std::atomic<std::uint8_t> lan_first_fallback_reason{0};
+  std::atomic<std::uint8_t> lan_active_fallback_reason{0};
+  std::atomic<std::uint8_t> lan_latest_fallback_reason{0};
+  std::atomic<std::uint64_t> lan_tcp_bytes_sent{0};
+  std::atomic<bool> lan_has_diag_origin_ns{false};
+  std::atomic<std::uint64_t> lan_diag_origin_ns{0};
+  std::atomic<std::uint32_t> lan_diag_video_stream_id{0};
+  std::atomic<std::uint8_t> lan_diag_key_epoch{0};
+  std::atomic<std::uint64_t> lan_write_backpressure_waits{0};
+  std::atomic<std::uint64_t> idr_required_recovery_requests{0};
+  std::atomic<std::uint64_t> transport_switch_keyframe_requests{0};
+  std::atomic<std::uint64_t> backlog_drop_keyframe_requests{0};
+  std::atomic<bool> force_keyframe_pending{false};
+  std::atomic<std::uint32_t> force_keyframe_seq{0};
+  std::atomic<std::uint64_t> last_force_keyframe_ns{0};
   std::atomic<std::uint64_t> scheduler_video_frames_enqueued{0};
   std::atomic<std::uint64_t> scheduler_video_frames_submitted{0};
   std::atomic<std::uint64_t> scheduler_video_frames_completed{0};
