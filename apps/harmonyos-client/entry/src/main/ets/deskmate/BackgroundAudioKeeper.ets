@@ -7,24 +7,143 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const DOMAIN: number = 0x3210;
 const TAG: string = 'DeskMateBgAudio';
 
+export interface BackgroundKeepAliveInput {
+  linkConnected: boolean;
+  sessionStage: string;
+  page: string;
+  workMode: number;
+  audioActive: boolean;
+  audioPlaybackEnabled: boolean;
+  suppressedByUserCancel: boolean;
+}
+
+export interface BackgroundKeepAlivePlan {
+  active: boolean;
+  bgModes: Array<string>;
+  avSessionWanted: boolean;
+}
+
+export function evaluateBackgroundKeepAlive(input: BackgroundKeepAliveInput): BackgroundKeepAlivePlan {
+  if (input.suppressedByUserCancel || !input.linkConnected) {
+    return {
+      active: false,
+      bgModes: [],
+      avSessionWanted: false
+    };
+  }
+  const stageActive: boolean =
+    input.sessionStage === 'streaming' ||
+    input.sessionStage === 'reconfiguring' ||
+    input.sessionStage === 'awaiting_first_idr';
+  if (!stageActive) {
+    return {
+      active: false,
+      bgModes: [],
+      avSessionWanted: false
+    };
+  }
+  const inWorkModePage: boolean =
+    input.page === 'display' ||
+    input.page === 'keyboard' ||
+    input.page === 'drawing_tablet' ||
+    (input.page === 'modes' && input.workMode >= 1 && input.workMode <= 4);
+  if (!inWorkModePage) {
+    return {
+      active: false,
+      bgModes: [],
+      avSessionWanted: false
+    };
+  }
+  const bgModes: Array<string> = ['multiDeviceConnection'];
+  const avSessionWanted: boolean = input.audioActive && input.audioPlaybackEnabled;
+  if (avSessionWanted) {
+    bgModes.push('audioPlayback');
+  }
+  return {
+    active: true,
+    bgModes: bgModes,
+    avSessionWanted: avSessionWanted
+  };
+}
+
+function sameBgModes(a: Array<string>, b: Array<string>): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i: number = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Manages HarmonyOS NEXT compliant background audio keep-alive
- * (AUDIO_PLAYBACK continuous task + AVSession media session).
- *
- * Strictly bound to active USB audio streaming from the host:
- * starts only when host audio packets are actively playing, and stops
- * immediately when audio routing stops or the USB session disconnects.
+ * Manages HarmonyOS NEXT compliant background keep-alive across all 4 work modes:
+ * - Always requests 'multiDeviceConnection' while actively connected in a work mode.
+ * - Dynamically adds 'audioPlayback' + AVSession strictly while real host audio is playing
+ *   and audio playback is enabled; drops 'audioPlayback' + AVSession immediately when silent
+ *   or disabled while preserving 'multiDeviceConnection'.
+ * - Never auto re-requests after system/user cancellation ('continuousTaskCancel').
  */
 export class BackgroundAudioKeeper {
   private session: avSession.AVSession | undefined = undefined;
   private running: boolean = false;
+  private activeBgModes: Array<string> = [];
   private desiredActive: boolean = false;
+  private desiredBgModes: Array<string> = [];
+  private desiredAvSessionWanted: boolean = false;
   private lastTitle: string = '';
+  private cancelListenerRegistered: boolean = false;
+  private onSystemCancelled: () => void = () => {};
   private queue: Promise<void> = Promise.resolve();
+
+  private readonly handleTaskCancel = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+    hilog.info(DOMAIN, TAG, 'continuousTaskCancel received: reason=%{public}d id=%{public}d', info.reason, info.id);
+    this.desiredActive = false;
+    this.desiredBgModes = [];
+    this.desiredAvSessionWanted = false;
+    this.running = false;
+    this.activeBgModes = [];
+    this.lastTitle = '';
+    this.enqueue(async () => {
+      await this.ensureSessionStopped();
+    });
+    this.onSystemCancelled();
+  };
+
+  setSystemCancelCallback(cb: () => void): void {
+    this.onSystemCancelled = cb;
+  }
+
+  private ensureTaskCancelListener(): void {
+    if (this.cancelListenerRegistered) {
+      return;
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', this.handleTaskCancel);
+      this.cancelListenerRegistered = true;
+    } catch (err) {
+      const e: BusinessError = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'register continuousTaskCancel failed: %{public}d %{public}s', e.code, e.message);
+    }
+  }
+
+  private removeTaskCancelListener(): void {
+    if (!this.cancelListenerRegistered) {
+      return;
+    }
+    this.cancelListenerRegistered = false;
+    try {
+      backgroundTaskManager.off('continuousTaskCancel', this.handleTaskCancel);
+    } catch (_err) {
+      // Ignore listener teardown errors.
+    }
+  }
 
   private enqueue(op: () => Promise<void>): void {
     this.queue = this.queue.then(op).catch((err: Error) => {
-      hilog.warn(DOMAIN, TAG, 'bg audio op failed: %{public}s', err.message);
+      hilog.warn(DOMAIN, TAG, 'bg keep-alive op failed: %{public}s', err.message);
     });
   }
 
@@ -34,22 +153,50 @@ export class BackgroundAudioKeeper {
     hostName: string,
     bundleName: string
   ): void {
+    const plan: BackgroundKeepAlivePlan = active
+      ? { active: true, bgModes: ['multiDeviceConnection', 'audioPlayback'], avSessionWanted: true }
+      : { active: false, bgModes: [], avSessionWanted: false };
+    this.syncKeepAlive(context, plan, hostName, bundleName);
+  }
+
+  syncKeepAlive(
+    context: common.UIAbilityContext | undefined,
+    plan: BackgroundKeepAlivePlan,
+    hostName: string,
+    bundleName: string
+  ): void {
     const cleanHost: string = hostName.trim();
     const title: string = cleanHost.length > 0 ? `${cleanHost} · 音频输出` : '桌伴副屏 · 音频输出';
-    if (active === this.desiredActive && (!active || title === this.lastTitle)) {
+    const nextModes: Array<string> = plan.active ? plan.bgModes.slice() : [];
+    const nextAvWanted: boolean = plan.active && plan.avSessionWanted;
+
+    if (
+      plan.active === this.desiredActive &&
+      nextAvWanted === this.desiredAvSessionWanted &&
+      sameBgModes(nextModes, this.desiredBgModes) &&
+      (!nextAvWanted || title === this.lastTitle)
+    ) {
       return;
     }
-    this.desiredActive = active;
-    if (active) {
-      this.lastTitle = title;
+
+    this.desiredActive = plan.active;
+    this.desiredBgModes = nextModes;
+    this.desiredAvSessionWanted = nextAvWanted;
+
+    if (plan.active && nextModes.length > 0) {
+      this.lastTitle = nextAvWanted ? title : '';
       if (context === undefined) {
         return;
       }
+      this.ensureTaskCancelListener();
+      const targetModes: Array<string> = nextModes.slice();
+      const targetAv: boolean = nextAvWanted;
+      const targetTitle: string = title;
       this.enqueue(async () => {
-        if (!this.desiredActive) {
+        if (!this.desiredActive || !sameBgModes(targetModes, this.desiredBgModes)) {
           return;
         }
-        await this.ensureStarted(context, title, bundleName);
+        await this.ensureRunning(context, targetModes, targetAv, targetTitle, bundleName);
       });
     } else {
       this.lastTitle = '';
@@ -63,7 +210,10 @@ export class BackgroundAudioKeeper {
   }
 
   dispose(context: common.UIAbilityContext | undefined): void {
+    this.removeTaskCancelListener();
     this.desiredActive = false;
+    this.desiredBgModes = [];
+    this.desiredAvSessionWanted = false;
     this.lastTitle = '';
     this.enqueue(async () => {
       await this.ensureStopped(context);
@@ -77,7 +227,7 @@ export class BackgroundAudioKeeper {
     if (this.session === undefined) {
       try {
         const created: avSession.AVSession =
-          await avSession.createAVSession(context, 'DeskMateUsbAudio', 'audio');
+          await avSession.createAVSession(context, 'DeskMateAudio', 'audio');
         this.session = created;
         created.on('play', () => {
           this.updatePlaybackState(avSession.PlaybackState.PLAYBACK_STATE_PLAY);
@@ -86,9 +236,20 @@ export class BackgroundAudioKeeper {
           this.updatePlaybackState(avSession.PlaybackState.PLAYBACK_STATE_PAUSE);
         });
         created.on('stop', () => {
-          this.desiredActive = false;
+          this.desiredAvSessionWanted = false;
+          const nextModes: Array<string> = this.desiredBgModes.filter((m: string) => m !== 'audioPlayback');
+          this.desiredBgModes = nextModes;
+          this.lastTitle = '';
           this.enqueue(async () => {
-            await this.ensureStopped(context);
+            await this.ensureSessionStopped();
+            if (this.running && nextModes.length > 0) {
+              try {
+                await backgroundTaskManager.updateBackgroundRunning(context, nextModes);
+                this.activeBgModes = nextModes.slice();
+              } catch (_err) {
+                // Ignore update failure during stop.
+              }
+            }
           });
         });
       } catch (err) {
@@ -103,9 +264,9 @@ export class BackgroundAudioKeeper {
     }
     try {
       const metadata: avSession.AVMetadata = {
-        assetId: 'deskmate_usb_audio',
+        assetId: 'deskmate_audio_output',
         title: title,
-        artist: '桌伴副屏 · USB 有线音频'
+        artist: '桌伴副屏 · 音频输出'
       };
       await this.session.setAVMetadata(metadata);
       await this.session.setAVPlaybackState({
@@ -126,61 +287,65 @@ export class BackgroundAudioKeeper {
     this.session.setAVPlaybackState({ state: state }).catch(() => {});
   }
 
-  private async ensureStarted(
+  private async ensureRunning(
     context: common.UIAbilityContext,
+    bgModes: Array<string>,
+    avSessionWanted: boolean,
     title: string,
     bundleName: string
   ): Promise<void> {
-    await this.ensureSession(context, title);
-    if (this.running) {
+    if (avSessionWanted) {
+      await this.ensureSession(context, title);
+    } else {
+      await this.ensureSessionStopped();
+    }
+
+    if (!this.running) {
+      const resolvedBundle: string = bundleName.trim().length > 0
+        ? bundleName.trim()
+        : context.abilityInfo.bundleName;
+      const abilityName: string = context.abilityInfo.name.length > 0
+        ? context.abilityInfo.name
+        : 'EntryAbility';
+      const agentInfo: wantAgent.WantAgentInfo = {
+        wants: [
+          {
+            bundleName: resolvedBundle,
+            abilityName: abilityName
+          }
+        ],
+        actionType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 0,
+        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      };
+      try {
+        const agent: WantAgent = await wantAgent.getWantAgent(agentInfo);
+        await backgroundTaskManager.startBackgroundRunning(context, bgModes, agent);
+        this.running = true;
+        this.activeBgModes = bgModes.slice();
+        hilog.info(DOMAIN, TAG, 'background running started: %{public}s', bgModes.join(','));
+      } catch (err) {
+        const e: BusinessError = err as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'startBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
+      }
       return;
     }
-    const resolvedBundle: string = bundleName.trim().length > 0
-      ? bundleName.trim()
-      : context.abilityInfo.bundleName;
-    const abilityName: string = context.abilityInfo.name.length > 0
-      ? context.abilityInfo.name
-      : 'EntryAbility';
-    const agentInfo: wantAgent.WantAgentInfo = {
-      wants: [
-        {
-          bundleName: resolvedBundle,
-          abilityName: abilityName
-        }
-      ],
-      actionType: wantAgent.OperationType.START_ABILITY,
-      requestCode: 0,
-      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-    };
-    try {
-      const agent: WantAgent = await wantAgent.getWantAgent(agentInfo);
-      await backgroundTaskManager.startBackgroundRunning(
-        context,
-        backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK,
-        agent
-      );
-      this.running = true;
-      hilog.info(DOMAIN, TAG, 'AUDIO_PLAYBACK background running started');
-    } catch (err) {
-      const e: BusinessError = err as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'startBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
+
+    if (!sameBgModes(this.activeBgModes, bgModes)) {
+      try {
+        await backgroundTaskManager.updateBackgroundRunning(context, bgModes);
+        this.activeBgModes = bgModes.slice();
+        hilog.info(DOMAIN, TAG, 'background running updated: %{public}s', bgModes.join(','));
+      } catch (err) {
+        const e: BusinessError = err as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'updateBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
+        this.running = false;
+        this.activeBgModes = [];
+      }
     }
   }
 
-  private async ensureStopped(
-    context: common.UIAbilityContext | undefined
-  ): Promise<void> {
-    if (this.running && context !== undefined) {
-      try {
-        await backgroundTaskManager.stopBackgroundRunning(context);
-        hilog.info(DOMAIN, TAG, 'AUDIO_PLAYBACK background running stopped');
-      } catch (err) {
-        const e: BusinessError = err as BusinessError;
-        hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
-      }
-    }
-    this.running = false;
-
+  private async ensureSessionStopped(): Promise<void> {
     const activeSession: avSession.AVSession | undefined = this.session;
     this.session = undefined;
     if (activeSession !== undefined) {
@@ -209,5 +374,22 @@ export class BackgroundAudioKeeper {
         // Ignore destroy failure.
       }
     }
+  }
+
+  private async ensureStopped(
+    context: common.UIAbilityContext | undefined
+  ): Promise<void> {
+    if (this.running && context !== undefined) {
+      try {
+        await backgroundTaskManager.stopBackgroundRunning(context);
+        hilog.info(DOMAIN, TAG, 'background running stopped');
+      } catch (err) {
+        const e: BusinessError = err as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'stopBackgroundRunning failed: %{public}d %{public}s', e.code, e.message);
+      }
+    }
+    this.running = false;
+    this.activeBgModes = [];
+    await this.ensureSessionStopped();
   }
 }

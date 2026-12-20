@@ -43,6 +43,9 @@ EXPRESS_KEYS_MODAL_ETS = ETS_ROOT / "components" / "ExpressKeysEditorModal.ets"
 PRESSURE_CURVE_MODAL_ETS = ETS_ROOT / "components" / "PressureCurveModal.ets"
 DISPLAY_HUD_ETS = ETS_ROOT / "components" / "DisplayHudOverlay.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
+BG_KEEPER_ETS = ETS_ROOT / "deskmate" / "BackgroundAudioKeeper.ets"
+ENTRY_ABILITY_ETS = ETS_ROOT / "entryability" / "EntryAbility.ets"
+MODULE_JSON5 = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "module.json5"
 INDEX_ETS = ETS_ROOT / "pages" / "Index.ets"
 
 
@@ -352,6 +355,93 @@ def extract_theme_hex_helpers_js(theme_source: str) -> str:
     )
     js = js.replace("fallback = '#F5B82E'", "fallback = '#F5B82E'")
     return js
+
+
+def extract_bg_keep_alive_js(keeper_source: str) -> str:
+    match = re.search(
+        r"(export function evaluateBackgroundKeepAlive\s*\(.*?\n\})",
+        keeper_source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError("evaluateBackgroundKeepAlive not found in BackgroundAudioKeeper.ets")
+    js = match.group(1)
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\)\s*:\s*BackgroundKeepAlivePlan\s*\{", ") {", js)
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Array<string>",
+        r"\1",
+        js,
+    )
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:BackgroundKeepAliveInput|boolean|string|number)\b",
+        r"\1",
+        js,
+    )
+    return js
+
+
+def verify_step2b_background_keep_alive() -> None:
+    import json
+
+    module_text = MODULE_JSON5.read_text(encoding="utf-8")
+    module_data = json.loads(module_text)
+    permissions = [p["name"] for p in module_data["module"]["requestPermissions"]]
+    expected_perms = [
+        "ohos.permission.INTERNET",
+        "ohos.permission.VIBRATE",
+        "ohos.permission.KEEP_BACKGROUND_RUNNING",
+        "ohos.permission.MICROPHONE",
+    ]
+    if permissions != expected_perms:
+        raise AssertionError(f"module.json5 permissions changed unexpectedly: {permissions}")
+
+    abilities = module_data["module"]["abilities"]
+    entry = next(a for a in abilities if a["name"] == "EntryAbility")
+    bg_modes = entry.get("backgroundModes", [])
+    if "multiDeviceConnection" not in bg_modes or "audioPlayback" not in bg_modes:
+        raise AssertionError(f"module.json5 backgroundModes missing required modes: {bg_modes}")
+    if "audioRecording" in bg_modes:
+        raise AssertionError("module.json5 must NOT declare audioRecording")
+    if bg_modes != ["multiDeviceConnection", "audioPlayback"]:
+        raise AssertionError(f"module.json5 backgroundModes unexpected order/values: {bg_modes}")
+
+    keeper_src = BG_KEEPER_ETS.read_text(encoding="utf-8")
+    for required in (
+        "export interface BackgroundKeepAliveInput",
+        "export interface BackgroundKeepAlivePlan",
+        "export function evaluateBackgroundKeepAlive",
+        "startBackgroundRunning(context, bgModes, agent)",
+        "updateBackgroundRunning(context, bgModes)",
+        "stopBackgroundRunning(context)",
+        "on('continuousTaskCancel', this.handleTaskCancel)",
+        "off('continuousTaskCancel', this.handleTaskCancel)",
+        "setSystemCancelCallback(",
+        "桌伴副屏 · 音频输出",
+    ):
+        if required not in keeper_src:
+            raise AssertionError(f"BackgroundAudioKeeper.ets missing required token: {required}")
+    if "audioRecording" in keeper_src:
+        raise AssertionError("BackgroundAudioKeeper.ets must not reference audioRecording")
+    if re.search(r":\s*any\b", keeper_src):
+        raise AssertionError("BackgroundAudioKeeper.ets must not use 'any'")
+
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+    for required in (
+        "evaluateBackgroundKeepAlive(",
+        "syncKeepAlive(",
+        "stopBackgroundKeepAlive()",
+        "bgKeepAliveSuppressedByCancel",
+        "setSystemCancelCallback(",
+    ):
+        if required not in index_src:
+            raise AssertionError(f"Index.ets missing Step 2b keep-alive wiring: {required}")
+
+    ability_src = ENTRY_ABILITY_ETS.read_text(encoding="utf-8")
+    if "native.noteLifecycle('background');" not in ability_src:
+        raise AssertionError("EntryAbility.ets onBackground() must preserve native.noteLifecycle('background')")
+    if "stopBackgroundRunning(this.context)" not in ability_src:
+        raise AssertionError("EntryAbility.ets onDestroy() must call stopBackgroundRunning(this.context)")
 
 
 def extract_index_rtt_mapping_js(index_source: str) -> str:
@@ -720,13 +810,125 @@ def main() -> int:
 
     verify_step1_ui_and_wiring()
     verify_step2_ui_and_wiring()
+    verify_step2b_background_keep_alive()
 
     theme_src = THEME_TOKENS_ETS.read_text(encoding="utf-8")
+    keeper_src = BG_KEEPER_ETS.read_text(encoding="utf-8")
     theme_hex_js = extract_theme_hex_helpers_js(theme_src)
+    bg_keep_alive_js = extract_bg_keep_alive_js(keeper_src)
     transition_js = transpile_display_transition(transition_src)
     health_js = extract_connection_health_js(ui_models_src)
     return_home_js = extract_should_return_home_js(ui_models_src)
     rtt_block_js = extract_index_rtt_mapping_js(index_src)
+
+    bg_keep_alive_test_js = r"""
+// 9. evaluateBackgroundKeepAlive() real ArkTS tests
+{
+  function sameModes(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  // All 4 work modes stay alive with multiDeviceConnection even without audio
+  const silentModes = [
+    ['extend_display', 'display', 1],
+    ['mirror_display', 'display', 3],
+    ['keyboard_trackpad', 'keyboard', 2],
+    ['drawing_tablet', 'drawing_tablet', 4],
+    ['modes_extend', 'modes', 1],
+    ['modes_mirror', 'modes', 3],
+    ['modes_keyboard', 'modes', 2],
+    ['modes_tablet', 'modes', 4],
+  ];
+  for (const [label, page, wm] of silentModes) {
+    const p = evaluateBackgroundKeepAlive({
+      linkConnected: true,
+      sessionStage: 'streaming',
+      page: page,
+      workMode: wm,
+      audioActive: false,
+      audioPlaybackEnabled: true,
+      suppressedByUserCancel: false,
+    });
+    check(p.active === true, 'bg_silent_' + label, 'expected active=true');
+    check(sameModes(p.bgModes, ['multiDeviceConnection']), 'bg_silent_modes_' + label, 'got ' + JSON.stringify(p.bgModes));
+    check(p.avSessionWanted === false, 'bg_silent_av_' + label, 'expected avSessionWanted=false');
+  }
+
+  // Active stages: reconfiguring & awaiting_first_idr also keep multiDeviceConnection alive
+  for (const st of ['reconfiguring', 'awaiting_first_idr']) {
+    const p = evaluateBackgroundKeepAlive({
+      linkConnected: true,
+      sessionStage: st,
+      page: 'display',
+      workMode: 1,
+      audioActive: false,
+      audioPlaybackEnabled: true,
+      suppressedByUserCancel: false,
+    });
+    check(p.active === true && sameModes(p.bgModes, ['multiDeviceConnection']) && p.avSessionWanted === false,
+      'bg_stage_' + st, 'unexpected plan: ' + JSON.stringify(p));
+  }
+
+  // Real audio + enabled -> adds audioPlayback + avSessionWanted=true
+  const pAudioOn = evaluateBackgroundKeepAlive({
+    linkConnected: true,
+    sessionStage: 'streaming',
+    page: 'display',
+    workMode: 1,
+    audioActive: true,
+    audioPlaybackEnabled: true,
+    suppressedByUserCancel: false,
+  });
+  check(pAudioOn.active === true, 'bg_audio_on', 'expected active=true');
+  check(sameModes(pAudioOn.bgModes, ['multiDeviceConnection', 'audioPlayback']), 'bg_audio_on_modes', 'got ' + JSON.stringify(pAudioOn.bgModes));
+  check(pAudioOn.avSessionWanted === true, 'bg_audio_on_av', 'expected avSessionWanted=true');
+
+  // Audio playback disabled -> falls back to multiDeviceConnection only, avSessionWanted=false
+  const pAudioDisabled = evaluateBackgroundKeepAlive({
+    linkConnected: true,
+    sessionStage: 'streaming',
+    page: 'display',
+    workMode: 1,
+    audioActive: true,
+    audioPlaybackEnabled: false,
+    suppressedByUserCancel: false,
+  });
+  check(pAudioDisabled.active === true, 'bg_audio_disabled', 'expected active=true');
+  check(sameModes(pAudioDisabled.bgModes, ['multiDeviceConnection']), 'bg_audio_disabled_modes', 'got ' + JSON.stringify(pAudioDisabled.bgModes));
+  check(pAudioDisabled.avSessionWanted === false, 'bg_audio_disabled_av', 'expected avSessionWanted=false');
+
+  // Audio stopped -> falls back to multiDeviceConnection only, avSessionWanted=false
+  const pAudioStop = evaluateBackgroundKeepAlive({
+    linkConnected: true,
+    sessionStage: 'streaming',
+    page: 'display',
+    workMode: 1,
+    audioActive: false,
+    audioPlaybackEnabled: true,
+    suppressedByUserCancel: false,
+  });
+  check(pAudioStop.active === true && sameModes(pAudioStop.bgModes, ['multiDeviceConnection']) && pAudioStop.avSessionWanted === false,
+    'bg_audio_stop', 'unexpected plan: ' + JSON.stringify(pAudioStop));
+
+  // Disconnected, home, terminal stages, suppressedByUserCancel -> inactive, [], false
+  const inactiveCases = [
+    ['disconnected_link', { linkConnected: false, sessionStage: 'streaming', page: 'display', workMode: 1, audioActive: true, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['home_page', { linkConnected: true, sessionStage: 'streaming', page: 'home', workMode: 1, audioActive: true, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['modes_invalid_wm', { linkConnected: true, sessionStage: 'streaming', page: 'modes', workMode: 0, audioActive: false, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['stage_disconnected', { linkConnected: true, sessionStage: 'disconnected', page: 'display', workMode: 1, audioActive: true, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['stage_stopped', { linkConnected: true, sessionStage: 'stopped', page: 'keyboard', workMode: 2, audioActive: false, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['stage_failed', { linkConnected: true, sessionStage: 'failed', page: 'drawing_tablet', workMode: 4, audioActive: false, audioPlaybackEnabled: true, suppressedByUserCancel: false }],
+    ['user_cancelled', { linkConnected: true, sessionStage: 'streaming', page: 'display', workMode: 1, audioActive: true, audioPlaybackEnabled: true, suppressedByUserCancel: true }],
+  ];
+  for (const [name, inp] of inactiveCases) {
+    const p = evaluateBackgroundKeepAlive(inp);
+    check(p.active === false && p.bgModes.length === 0 && p.avSessionWanted === false,
+      'bg_inactive_' + name, 'expected inactive empty plan, got ' + JSON.stringify(p));
+  }
+}
+"""
 
     theme_hex_test_js = r"""
 // 8. hexWithAlpha / hexToRgba real ArkTS helper tests
@@ -803,6 +1005,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         prelude
         + theme_hex_js
         + "\n"
+        + bg_keep_alive_js
+        + "\n"
         + transition_js
         + "\n"
         + health_js
@@ -814,6 +1018,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + return_home_test_js
         + "\n"
         + theme_hex_test_js
+        + "\n"
+        + bg_keep_alive_test_js
         + "\n"
         + rtt_test_js
         + "\n"

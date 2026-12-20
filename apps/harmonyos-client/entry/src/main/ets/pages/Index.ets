@@ -10,7 +10,11 @@ import {
   DisplayAutoReconnectPolicy,
   DisplayRecoveryWatchdog
 } from '../deskmate/DisplayRecoveryWatchdog';
-import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
+import {
+  BackgroundAudioKeeper,
+  BackgroundKeepAlivePlan,
+  evaluateBackgroundKeepAlive
+} from '../deskmate/BackgroundAudioKeeper';
 import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
   computeDisplayMetricsPx,
@@ -499,7 +503,7 @@ struct Index {
         this.recentHostRecordedSig = '';
         this.latestEngineJson = '{}';
         this.engine = '{}';
-        this.syncBackgroundAudioKeepAlive(false);
+        this.stopBackgroundKeepAlive();
         this.syncTouchCapture();
         if (this.page === 'keyboard') {
           const calmDisconnect: boolean =
@@ -564,6 +568,7 @@ struct Index {
         this.link = snapshot;
       }
       if (becameConnected) {
+        this.bgKeepAliveSuppressedByCancel = false;
         if (this.lanSessionActive) {
           this.lanManager.stopLan();
         }
@@ -619,6 +624,9 @@ struct Index {
   private keyboardReconnectTimer: number = -1;
   private keyboardWorkModeLastSentAt: number = 0;
   private backgroundAudioKeeper: BackgroundAudioKeeper = new BackgroundAudioKeeper();
+  private bgKeepAliveSuppressedByCancel: boolean = false;
+  private lastKeepAliveSessionStage: string = '';
+  private lastKeepAliveAudioActive: boolean = false;
   private clipboardEchoGuard: ClipboardEchoGuard = new ClipboardEchoGuard();
   private lanManager: LanConnectionManager = new LanConnectionManager();
 
@@ -664,12 +672,38 @@ struct Index {
     }
   }
 
-  private syncBackgroundAudioKeepAlive(active: boolean): void {
-    const hostName: string = active ? this.activeHostIdentity().name : '';
-    this.backgroundAudioKeeper.sync(
+  private syncBackgroundAudioKeepAlive(sessionStage?: string, audioActive?: boolean): void {
+    if (sessionStage !== undefined) {
+      this.lastKeepAliveSessionStage = sessionStage;
+    }
+    if (audioActive !== undefined) {
+      this.lastKeepAliveAudioActive = audioActive;
+    }
+    const plan: BackgroundKeepAlivePlan = evaluateBackgroundKeepAlive({
+      linkConnected: this.link.state === 'connected',
+      sessionStage: this.lastKeepAliveSessionStage,
+      page: this.page,
+      workMode: this.currentWorkMode,
+      audioActive: this.lastKeepAliveAudioActive,
+      audioPlaybackEnabled: this.audioPlaybackEnabled,
+      suppressedByUserCancel: this.bgKeepAliveSuppressedByCancel
+    });
+    const hostName: string = plan.active ? this.activeHostIdentity().name : '';
+    this.backgroundAudioKeeper.syncKeepAlive(
       this.resolveAbilityContext(),
-      active,
+      plan,
       hostName,
+      this.appBundleName
+    );
+  }
+
+  private stopBackgroundKeepAlive(): void {
+    this.lastKeepAliveSessionStage = '';
+    this.lastKeepAliveAudioActive = false;
+    this.backgroundAudioKeeper.syncKeepAlive(
+      this.resolveAbilityContext(),
+      { active: false, bgModes: [], avSessionWanted: false },
+      '',
       this.appBundleName
     );
   }
@@ -1323,6 +1357,7 @@ struct Index {
   }
 
   private triggerReconnect(forceHard: boolean = false): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.codecChangedWhileConnected = false;
     this.refreshChangedWhileConnected = false;
     this.resolutionChangedWhileConnected = false;
@@ -1366,6 +1401,7 @@ struct Index {
   }
 
   private handleReconnectUsbAction(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.resetDisplayAutoReconnectBudget();
     if (this.link.state === 'connected') {
       this.triggerReconnect(false);
@@ -1395,7 +1431,7 @@ struct Index {
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
         this.syncDisplayTransitionUi();
-        this.syncBackgroundAudioKeepAlive(false);
+        this.stopBackgroundKeepAlive();
         if (onKeyboardPage) {
           const calmLinkDrop: boolean =
             this.link.state === 'disconnected' &&
@@ -1435,9 +1471,7 @@ struct Index {
       if (parsed === undefined) {
         return;
       }
-      const audioKeepAliveWanted: boolean =
-        parsed.session === 'streaming' && parsed.audioActive === true && this.audioPlaybackEnabled;
-      this.syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
+      this.syncBackgroundAudioKeepAlive(parsed.session, parsed.audioActive === true);
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
@@ -1765,6 +1799,9 @@ struct Index {
 
   aboutToAppear(): void {
     this.isDisappeared = false;
+    this.backgroundAudioKeeper.setSystemCancelCallback(() => {
+      this.bgKeepAliveSuppressedByCancel = true;
+    });
     this.syncPressureCurveFromStorage();
     this.loadBundleMetadata();
     this.refreshBatteryLevel(true);
@@ -2568,6 +2605,7 @@ struct Index {
       ? matchedDiscovered.hostName
       : (matchedTrusted !== undefined && matchedTrusted.name.length > 0 ? matchedTrusted.name : trimmedIp);
     this.lanSessionActive = true;
+    this.bgKeepAliveSuppressedByCancel = false;
     this.lanHostIp = trimmedIp;
     this.lanFingerprint = fpTrimmed;
     this.lastSyncedLanTrustFp = '';
@@ -2638,6 +2676,7 @@ struct Index {
       }
     }
     this.lanSessionActive = true;
+    this.bgKeepAliveSuppressedByCancel = false;
     this.resetDisplayAutoReconnectBudget();
     this.displayRecoveryWatchdog.reset(Date.now());
     this.activeTransport = 'lan_connecting';
@@ -2676,7 +2715,7 @@ struct Index {
     this.displayReconnectDeadline = 0;
     this.reconnectSawTransition = false;
     this.nonStreamingSince = 0;
-    this.syncBackgroundAudioKeepAlive(false);
+    this.stopBackgroundKeepAlive();
     this.syncTouchCapture();
     if (shouldReturnHomeOnDisconnect(this.page, false, true, false, false)) {
       if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
@@ -2782,6 +2821,7 @@ struct Index {
     this.keyboardReconnectState = 'reconnecting';
     this.keyboardReconnectAttempt = 0;
     if (immediate) {
+      this.bgKeepAliveSuppressedByCancel = false;
       this.runKeyboardReconnectStep();
     } else {
       this.keyboardReconnectTimer = setTimeout(() => {
@@ -2954,6 +2994,7 @@ struct Index {
   }
 
   private enterKeyboardTrackpadMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.clearKeyboardReconnectState();
     this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'keyboard_trackpad';
@@ -2965,6 +3006,7 @@ struct Index {
   }
 
   private switchKeyboardToDisplayMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
     const resetNow: number = Date.now();
@@ -2995,6 +3037,7 @@ struct Index {
   }
 
   private enterDrawingTabletMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'drawing_tablet';
     this.recordLastWorkMode('drawing_tablet');
@@ -3005,6 +3048,7 @@ struct Index {
   }
 
   private switchDrawingTabletToDisplayMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.sendReleaseAllAndCancel();
     const resetNow: number = Date.now();
     this.lastRenderProgressAt = resetNow;
@@ -3061,6 +3105,7 @@ struct Index {
     const baselineWorkModeAckRevision: number =
       parsed !== undefined ? (parsed.workModeAckRevision || 0) : 0;
     this.currentWorkMode = nextMode;
+    this.bgKeepAliveSuppressedByCancel = false;
     this.lastDisplayWorkMode = nextMode;
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
     this.recordLastWorkMode(this.activeWorkModeId);
@@ -3092,6 +3137,7 @@ struct Index {
           this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
           return;
         }
+        this.bgKeepAliveSuppressedByCancel = false;
         if (mode.id === 'mirror_display') {
           this.defaultConnectModeController.markActiveSessionConsumed();
           if (!this.beginMirrorDisplayEntry()) {
@@ -3252,10 +3298,12 @@ struct Index {
     this.page = page;
     if (page === 'home') {
       this.activeWorkModeId = '';
+      this.stopBackgroundKeepAlive();
       this.refreshLanHosts();
       this.startLanHomePollTimer();
     } else {
       this.stopLanHomePollTimer();
+      this.syncBackgroundAudioKeepAlive();
     }
     if (page === 'display') {
       this.refreshBatteryLevel(true);
@@ -4050,9 +4098,7 @@ struct Index {
           onToggleAudioPlayback: (enabled: boolean) => {
             this.audioPlaybackEnabled = enabled;
             native.setAudioPlaybackEnabled(enabled);
-            if (!enabled) {
-              this.syncBackgroundAudioKeepAlive(false);
-            }
+            this.syncBackgroundAudioKeepAlive();
           },
           onToggleMicAec: (enabled: boolean) => {
             this.micAecEnabled = enabled;
