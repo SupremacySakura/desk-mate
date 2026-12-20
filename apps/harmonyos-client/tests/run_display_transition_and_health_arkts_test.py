@@ -34,6 +34,13 @@ DIAG_VIEW_ETS = ETS_ROOT / "components" / "DiagnosticsView.ets"
 SETTINGS_CONTROLS_ETS = ETS_ROOT / "components" / "SettingsControls.ets"
 SETTINGS_VIEW_ETS = ETS_ROOT / "components" / "SettingsView.ets"
 MODE_GRID_VIEW_ETS = ETS_ROOT / "components" / "ModeGridView.ets"
+KEYBOARD_TRACKPAD_ETS = ETS_ROOT / "components" / "KeyboardTrackpadView.ets"
+TRACKPAD_PANEL_ETS = ETS_ROOT / "components" / "TrackpadPanel.ets"
+KEYBOARD_PANEL_ETS = ETS_ROOT / "components" / "KeyboardPanel.ets"
+TOUCHBAR_PANEL_ETS = ETS_ROOT / "components" / "TouchBarPanel.ets"
+DRAWING_TABLET_ETS = ETS_ROOT / "components" / "DrawingTabletView.ets"
+EXPRESS_KEYS_MODAL_ETS = ETS_ROOT / "components" / "ExpressKeysEditorModal.ets"
+PRESSURE_CURVE_MODAL_ETS = ETS_ROOT / "components" / "PressureCurveModal.ets"
 DISPLAY_HUD_ETS = ETS_ROOT / "components" / "DisplayHudOverlay.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
 INDEX_ETS = ETS_ROOT / "pages" / "Index.ets"
@@ -204,6 +211,147 @@ def verify_step1_ui_and_wiring() -> None:
     ):
         if required not in index_src:
             raise AssertionError(f"Index.ets missing required Step 1 wiring: {required}")
+
+
+def verify_step2_ui_and_wiring() -> None:
+    glyph_data_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
+    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_data_src))
+    mode_grid_src = MODE_GRID_VIEW_ETS.read_text(encoding="utf-8")
+    hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+    pressure_src = PRESSURE_CURVE_MODAL_ETS.read_text(encoding="utf-8")
+
+    # 1. ModeGridView.ets: 2-column grid, subtitle in grid card, unified bottom control card
+    grid_rows_fn = re.search(
+        r"private gridRows\(.*?\n  \}", mode_grid_src, re.DOTALL
+    )
+    if not grid_rows_fn:
+        raise AssertionError("ModeGridView.ets missing gridRows()")
+    if "const cols: number = 2;" not in grid_rows_fn.group(0):
+        raise AssertionError("ModeGridView.ets gridRows() must use 2 columns (not 4)")
+    grid_card_fn = re.search(
+        r"private modeGridCard\(.*?\n  \}", mode_grid_src, re.DOTALL
+    )
+    if not grid_card_fn or "this.modeSubtitle(spec)" not in grid_card_fn.group(0):
+        raise AssertionError("ModeGridView.ets modeGridCard() must display modeSubtitle(spec)")
+    if "this.bottomControlCard()" not in mode_grid_src:
+        raise AssertionError("ModeGridView.ets missing unified bottomControlCard()")
+    bottom_card_fn = re.search(
+        r"private bottomControlCard\(.*?\n  \}", mode_grid_src, re.DOTALL
+    )
+    if not bottom_card_fn or "this.theme().card" not in bottom_card_fn.group(0):
+        raise AssertionError("ModeGridView.ets bottomControlCard() must use theme().card")
+    if "calc(" in mode_grid_src:
+        raise AssertionError("ModeGridView.ets must not use CSS calc() in ArkUI")
+    for gname in re.findall(r"glyph:\s*'([^']+)'", mode_grid_src):
+        if gname not in valid_glyphs:
+            raise AssertionError(f"ModeGridView.ets MODE_COVERS uses unknown glyph: {gname}")
+
+    # 2. All Step 2 views/modals: no hardcoded #3D82FF/#60A5FA/#2E7BFF, no theme().inv/onInv, Oink linked
+    step2_paths = [
+        MODE_GRID_VIEW_ETS,
+        KEYBOARD_TRACKPAD_ETS,
+        TRACKPAD_PANEL_ETS,
+        KEYBOARD_PANEL_ETS,
+        TOUCHBAR_PANEL_ETS,
+        DRAWING_TABLET_ETS,
+        EXPRESS_KEYS_MODAL_ETS,
+        PRESSURE_CURVE_MODAL_ETS,
+        DISPLAY_HUD_ETS,
+    ]
+    for path in step2_paths:
+        src = path.read_text(encoding="utf-8")
+        for forbidden in ("#3D82FF", "#60A5FA", "#2E7BFF"):
+            if re.search(re.escape(forbidden), src, re.IGNORECASE):
+                raise AssertionError(f"{path.name} still contains hardcoded blue {forbidden}")
+        if "theme().inv" in src or "theme().onInv" in src:
+            raise AssertionError(f"{path.name} still references theme().inv/onInv")
+        if "resolveOinkPalette" not in src:
+            raise AssertionError(f"{path.name} missing resolveOinkPalette binding")
+        for key_name in (
+            "APPEARANCE_MODE_STORAGE_KEY",
+            "SYSTEM_DARK_MODE_STORAGE_KEY",
+            "ACCENT_PRESET_STORAGE_KEY",
+            "CUSTOM_ACCENT_HEX_STORAGE_KEY",
+        ):
+            if key_name not in src:
+                raise AssertionError(f"{path.name} missing @StorageProp key {key_name}")
+        # Strict glyph validation across every StudioGlyph call in Step 2 components
+        for gname in re.findall(r"StudioGlyph\(\s*\{[^}]*name:\s*'([^']+)'", src, re.DOTALL):
+            if gname not in valid_glyphs:
+                raise AssertionError(f"{path.name} uses unknown StudioGlyph name: {gname}")
+
+    # 3. No legacy dm_* color resources in keyboard/trackpad files
+    for path in (KEYBOARD_TRACKPAD_ETS, TRACKPAD_PANEL_ETS, KEYBOARD_PANEL_ETS):
+        src = path.read_text(encoding="utf-8")
+        if "app.color.dm_" in src:
+            raise AssertionError(f"{path.name} still references legacy $r('app.color.dm_*')")
+
+    # 4. PressureCurveModal redraws canvases when theme changes
+    for key_name in (
+        "APPEARANCE_MODE_STORAGE_KEY",
+        "SYSTEM_DARK_MODE_STORAGE_KEY",
+        "ACCENT_PRESET_STORAGE_KEY",
+        "CUSTOM_ACCENT_HEX_STORAGE_KEY",
+    ):
+        pat = rf"@StorageProp\({key_name}\)\s+@Watch\('onThemeChanged'\)"
+        if not re.search(pat, pressure_src):
+            raise AssertionError(f"PressureCurveModal.ets {key_name} missing @Watch('onThemeChanged')")
+
+    # 5. DisplayHudOverlay warm charcoal glass + HitTestMode.None preserved
+    for old_glass in ("#9914161A", "#D914161A"):
+        if old_glass in hud_src:
+            raise AssertionError(f"DisplayHudOverlay.ets still contains cool glass {old_glass}")
+    if "#B81B1A18" not in hud_src or "#D91B1A18" not in hud_src:
+        raise AssertionError("DisplayHudOverlay.ets missing Oink warm charcoal glass tones")
+    build_tail = hud_src[hud_src.rfind("build()"):]
+    if ".hitTestBehavior(HitTestMode.None)" not in build_tail:
+        raise AssertionError("DisplayHudOverlay.ets root Stack missing HitTestMode.None")
+
+    # 6. Index.ets display transition loading overlay uses Oink palette card + bg + primary
+    transition_block = re.search(
+        r"if \(this\.page === 'display' && this\.displayTransitionVisible && this\.transitionMaskEnabled\) \{.*?\n        \}",
+        index_src,
+        re.DOTALL,
+    )
+    if not transition_block:
+        raise AssertionError("Index.ets display transition overlay block not found")
+    tb = transition_block.group(0)
+    for token in (
+        "this.currentPalette().bg",
+        "this.currentPalette().card",
+        "this.currentPalette().border",
+        "this.currentPalette().primary",
+        "this.currentPalette().text",
+        "this.currentPalette().text2",
+    ):
+        if token not in tb:
+            raise AssertionError(f"Index.ets display transition overlay missing {token}")
+
+
+def extract_theme_hex_helpers_js(theme_source: str) -> str:
+    match = re.search(
+        r"(const HEX_COLOR_PATTERN.*?return fallback;\s*\})",
+        theme_source,
+        re.DOTALL,
+    )
+    helpers_match = re.search(
+        r"(export function hexWithAlpha.*?^export function hexToRgba.*?^\})",
+        theme_source,
+        re.DOTALL | re.MULTILINE,
+    )
+    if not match or not helpers_match:
+        raise AssertionError("hexWithAlpha/hexToRgba helpers not found in ThemeTokens.ets")
+    js = match.group(1) + "\n" + helpers_match.group(1)
+    js = re.sub(r"\bexport\s+", "", js)
+    js = re.sub(r"\)\s*:\s*(?:string|boolean|number)\s*\{", ") {", js)
+    js = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|boolean|number|RegExp)\b",
+        r"\1",
+        js,
+    )
+    js = js.replace("fallback = '#F5B82E'", "fallback = '#F5B82E'")
+    return js
 
 
 def extract_index_rtt_mapping_js(index_source: str) -> str:
@@ -571,11 +719,25 @@ def main() -> int:
         return 1
 
     verify_step1_ui_and_wiring()
+    verify_step2_ui_and_wiring()
 
+    theme_src = THEME_TOKENS_ETS.read_text(encoding="utf-8")
+    theme_hex_js = extract_theme_hex_helpers_js(theme_src)
     transition_js = transpile_display_transition(transition_src)
     health_js = extract_connection_health_js(ui_models_src)
     return_home_js = extract_should_return_home_js(ui_models_src)
     rtt_block_js = extract_index_rtt_mapping_js(index_src)
+
+    theme_hex_test_js = r"""
+// 8. hexWithAlpha / hexToRgba real ArkTS helper tests
+{
+  check(hexWithAlpha('#F5B82E', 0x4A) === '#4AF5B82E', 'hex_alpha_amber', 'got ' + hexWithAlpha('#F5B82E', 0x4A));
+  check(hexWithAlpha('#2e7bff', 0x00) === '#002E7BFF', 'hex_alpha_zero', 'got ' + hexWithAlpha('#2e7bff', 0x00));
+  check(hexWithAlpha('#2e7bff', 0xFF) === '#FF2E7BFF', 'hex_alpha_ff', 'got ' + hexWithAlpha('#2e7bff', 0xFF));
+  check(hexToRgba('#F5B82E', 0.28) === 'rgba(245, 184, 46, 0.28)', 'hex_rgba_amber', 'got ' + hexToRgba('#F5B82E', 0.28));
+  check(hexToRgba('invalid', 2) === 'rgba(245, 184, 46, 1.00)', 'hex_rgba_clamp', 'got ' + hexToRgba('invalid', 2));
+}
+"""
 
     return_home_test_js = r"""
 // 7. shouldReturnHomeOnDisconnect() real ArkTS tests
@@ -639,6 +801,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
 """
     full_js = (
         prelude
+        + theme_hex_js
+        + "\n"
         + transition_js
         + "\n"
         + health_js
@@ -648,6 +812,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + JS_TEST_BODY
         + "\n"
         + return_home_test_js
+        + "\n"
+        + theme_hex_test_js
         + "\n"
         + rtt_test_js
         + "\n"

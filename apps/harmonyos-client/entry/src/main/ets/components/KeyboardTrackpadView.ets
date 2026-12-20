@@ -8,6 +8,7 @@ import {
   ACCENT_PRESET_STORAGE_KEY,
   APPEARANCE_MODE_STORAGE_KEY,
   CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
   OinkPalette,
   resolveOinkPalette,
   SYSTEM_DARK_MODE_STORAGE_KEY,
@@ -303,17 +304,17 @@ export struct KeyboardTrackpadView {
       if (!this.isPhone) {
         Text(label)
           .fontSize(10.5)
-          .fontColor($r('app.color.dm_ink_muted'))
-          .opacity(0.45)
+          .fontColor(this.theme().text3)
+          .opacity(0.55)
       }
     }
     .width('100%')
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor($r('app.color.dm_subtle'))
-    .opacity(0.68)
-    .border({ width: 0.7, color: $r('app.color.dm_soft_hairline') })
+    .backgroundColor(this.theme().well)
+    .opacity(0.85)
+    .border({ width: 0.8, color: this.theme().divider })
     .borderRadius(14)
     .shadow({ radius: 4, color: '#08000000', offsetX: 0, offsetY: 1 })
     .hitTestBehavior(HitTestMode.Block)
@@ -330,8 +331,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'macos' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'macos' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'macos' ? this.theme().inv : Color.Transparent)
+        .fontColor(this.osLayout === 'macos' ? this.theme().onPrimary : this.theme().text2)
+        .backgroundColor(this.osLayout === 'macos' ? this.theme().primary : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'macos'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
@@ -342,15 +343,16 @@ export struct KeyboardTrackpadView {
         .padding({ left: this.isPhone ? 9 : 11, right: this.isPhone ? 9 : 11 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(this.osLayout === 'windows' ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.osLayout === 'windows' ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
-        .backgroundColor(this.osLayout === 'windows' ? this.theme().inv : Color.Transparent)
+        .fontColor(this.osLayout === 'windows' ? this.theme().onPrimary : this.theme().text2)
+        .backgroundColor(this.osLayout === 'windows' ? this.theme().primary : Color.Transparent)
         .shadow(this.segThumbShadow(this.osLayout === 'windows'))
         .borderRadius(7)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
         .onClick(() => this.selectOsLayout('windows'))
     }
     .padding(2.5)
-    .backgroundColor($r('app.color.dm_subtle'))
+    .backgroundColor(this.theme().well)
+    .border({ width: 0.7, color: this.theme().divider })
     .borderRadius(9)
     .flexShrink(0)
     .alignItems(VerticalAlign.Center)
@@ -363,8 +365,8 @@ export struct KeyboardTrackpadView {
       .padding({ left: 9, right: 9 })
       .fontSize(this.isPhone ? 10.5 : 11)
       .fontWeight(FontWeight.Medium)
-      .fontColor($r('app.color.dm_ink_secondary'))
-      .backgroundColor($r('app.color.dm_subtle'))
+      .fontColor(this.theme().text2)
+      .backgroundColor(this.theme().well)
       .borderRadius(8)
       .flexShrink(0)
       .enabled(!this.isSpeedAtDefault())
@@ -382,12 +384,12 @@ export struct KeyboardTrackpadView {
       StudioGlyph({
         name: 'close',
         glyphSize: 13,
-        color: $r('app.color.dm_ink_secondary')
+        color: this.theme().text2
       })
     }
     .width(this.isPhone ? 24 : 26)
     .height(this.isPhone ? 24 : 26)
-    .backgroundColor($r('app.color.dm_subtle'))
+    .backgroundColor(this.theme().well)
     .borderRadius(8)
     .flexShrink(0)
     .accessibilityText('收起调校面板')
@@ -401,7 +403,7 @@ export struct KeyboardTrackpadView {
       Text(`指针 ${formatTrackpadSpeed(this.trackpadSpeed)}`)
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink'))
+        .fontColor(this.theme().text)
         .fontFeature('"tnum" 1')
         .width(this.isPhone ? 68 : 76)
       Slider({
@@ -412,8 +414,9 @@ export struct KeyboardTrackpadView {
         style: SliderStyle.OutSet
       })
         .layoutWeight(1)
-        .selectedColor($r('app.color.dm_accent'))
-        .trackColor($r('app.color.dm_subtle'))
+        .blockColor(this.theme().primary)
+        .selectedColor(this.theme().primary)
+        .trackColor(this.theme().well)
         .onChange((val: number) => this.onChangeTrackpadSpeed(val))
     }
     .layoutWeight(1)
@@ -426,7 +429,7 @@ export struct KeyboardTrackpadView {
       Text(`滚动 ${formatTrackpadScrollSpeed(this.trackpadScrollSpeed)}`)
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink'))
+        .fontColor(this.theme().text)
         .fontFeature('"tnum" 1')
         .width(this.isPhone ? 68 : 76)
       Slider({
@@ -437,8 +440,9 @@ export struct KeyboardTrackpadView {
         style: SliderStyle.OutSet
       })
         .layoutWeight(1)
-        .selectedColor($r('app.color.dm_accent'))
-        .trackColor($r('app.color.dm_subtle'))
+        .blockColor(this.theme().primary)
+        .selectedColor(this.theme().primary)
+        .trackColor(this.theme().well)
         .onChange((val: number) => this.onChangeTrackpadScrollSpeed(val))
     }
     .layoutWeight(1)
@@ -452,12 +456,12 @@ export struct KeyboardTrackpadView {
         StudioGlyph({
           name: 'edit',
           glyphSize: this.isPhone ? 11.5 : 12.5,
-          color: $r('app.color.dm_accent')
+          color: this.theme().primaryDeep
         })
         Text(this.isPhone ? `场景 · ${this.activeSceneName}` : `自定义 Touch Bar 场景 · ${this.activeSceneName}`)
           .fontSize(this.isPhone ? 10.5 : 11)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_accent'))
+          .fontColor(this.theme().primaryDeep)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -465,8 +469,8 @@ export struct KeyboardTrackpadView {
     }
     .height(this.isPhone ? 24 : 26)
     .padding({ left: 9, right: 10 })
-    .backgroundColor($r('app.color.dm_accent_soft'))
-    .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+    .backgroundColor(this.theme().primarySoft)
+    .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x5C) })
     .borderRadius(8)
     .constraintSize({ maxWidth: this.isPhone ? 140 : 230 })
     .flexShrink(0)
@@ -481,7 +485,7 @@ export struct KeyboardTrackpadView {
         Row({ space: 6 }) {
           Text('键位')
             .fontSize(10.5)
-            .fontColor($r('app.color.dm_ink_muted'))
+            .fontColor(this.theme().text3)
           this.osLayoutSegmentControl()
           this.touchBarSceneEntryButton()
           Blank()
@@ -499,9 +503,9 @@ export struct KeyboardTrackpadView {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+      .backgroundColor(this.theme().card)
+      .border({ width: 0.8, color: this.theme().border })
       .borderRadius(12)
       .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
     } else {
@@ -509,17 +513,17 @@ export struct KeyboardTrackpadView {
         Row({ space: 6 }) {
           Text('键位')
             .fontSize(11.5)
-            .fontColor($r('app.color.dm_ink_muted'))
+            .fontColor(this.theme().text3)
           this.osLayoutSegmentControl()
         }
         .alignItems(VerticalAlign.Center)
         .flexShrink(0)
 
-        Divider().vertical(true).height(18).color($r('app.color.dm_soft_hairline'))
+        Divider().vertical(true).height(18).color(this.theme().divider)
 
         this.touchBarSceneEntryButton()
 
-        Divider().vertical(true).height(18).color($r('app.color.dm_soft_hairline'))
+        Divider().vertical(true).height(18).color(this.theme().divider)
 
         this.pointerSliderRow()
         this.scrollSliderRow()
@@ -527,9 +531,9 @@ export struct KeyboardTrackpadView {
         this.closeTuningButton()
       }
       .width('100%')
-      .padding({ left: 12, right: 10, top: 6, bottom: 6 })
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .padding({ left: 12, right: 10, top: 7, bottom: 7 })
+      .backgroundColor(this.theme().card)
+      .border({ width: 0.8, color: this.theme().border })
       .borderRadius(12)
       .alignItems(VerticalAlign.Center)
       .transition(panelExpandTransition(this.effectiveReduceMotion(), -6, 0.28, true))
@@ -538,18 +542,18 @@ export struct KeyboardTrackpadView {
 
   @Builder
   private topToolbar() {
-    Row({ space: 6 }) {
+    Row({ space: 8 }) {
       Button({ type: ButtonType.Normal }) {
         StudioGlyph({
           name: 'back',
           glyphSize: 15,
-          color: $r('app.color.dm_ink')
+          color: this.theme().text
         })
       }
-      .width(this.isPhone ? 30 : 32)
-      .height(this.isPhone ? 30 : 32)
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .width(this.isPhone ? 30 : 34)
+      .height(this.isPhone ? 30 : 34)
+      .backgroundColor(this.theme().card)
+      .border({ width: 0.8, color: this.theme().border })
       .borderRadius(this.isPhone ? 9 : 10)
       .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
       .flexShrink(0)
@@ -566,24 +570,26 @@ export struct KeyboardTrackpadView {
           .height(6.5)
           .borderRadius(3.25)
           .backgroundColor(this.reconnectState === 'failed'
-            ? $r('app.color.dm_danger')
+            ? this.theme().danger
             : (this.reconnectState === 'reconnecting'
-              ? $r('app.color.dm_warning')
-              : $r('app.color.dm_positive')))
+              ? this.theme().unpaired
+              : this.theme().online))
           .shadow({ radius: 5, color: this.reconnectState === 'failed'
-            ? '#66FF4D6D'
-            : (this.reconnectState === 'reconnecting' ? '#66FFB020' : '#6636CF8E'), offsetX: 0, offsetY: 0 })
+            ? hexWithAlpha(this.theme().danger, 0x66)
+            : (this.reconnectState === 'reconnecting'
+              ? hexWithAlpha(this.theme().unpaired, 0x66)
+              : hexWithAlpha(this.theme().online, 0x66)), offsetX: 0, offsetY: 0 })
         Text(this.isPhone ? hostOsDisplayName(this.hostOs) : `${this.hostName} · ${trackpadBackendLabel(this.trackpadBackend)}`)
           .fontSize(this.isPhone ? 11 : 11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.dm_ink'))
+          .fontColor(this.theme().text)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
-      .height(this.isPhone ? 30 : 32)
-      .padding({ left: 9, right: 10 })
-      .backgroundColor($r('app.color.dm_surface'))
-      .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+      .height(this.isPhone ? 30 : 34)
+      .padding({ left: 10, right: 11 })
+      .backgroundColor(this.theme().card)
+      .border({ width: 0.8, color: this.theme().border })
       .borderRadius(this.isPhone ? 9 : 10)
       .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
       .constraintSize({ maxWidth: this.isPhone ? 96 : 240 })
@@ -593,15 +599,15 @@ export struct KeyboardTrackpadView {
 
       if (this.layoutMode === 'keyboard' && !this.isPhone) {
         Button(this.touchBarExpanded ? '收起歌词条' : '展开歌词条', { type: ButtonType.Normal })
-          .height(32)
-          .padding({ left: 10, right: 10 })
+          .height(34)
+          .padding({ left: 11, right: 11 })
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.touchBarExpanded ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
-          .backgroundColor(this.touchBarExpanded ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+          .fontColor(this.touchBarExpanded ? this.theme().primaryDeep : this.theme().text2)
+          .backgroundColor(this.touchBarExpanded ? this.theme().primarySoft : this.theme().card)
           .border({
             width: 0.8,
-            color: this.touchBarExpanded ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+            color: this.touchBarExpanded ? hexWithAlpha(this.theme().primary, 0x66) : this.theme().border
           })
           .borderRadius(10)
           .flexShrink(0)
@@ -612,21 +618,22 @@ export struct KeyboardTrackpadView {
       Row({ space: 2 }) {
         ForEach(this.isPhone ? PHONE_PERIPHERAL_LAYOUT_OPTIONS : PERIPHERAL_LAYOUT_OPTIONS, (item: PeripheralLayoutOption) => {
           Button(item.label, { type: ButtonType.Normal })
-            .height(this.isPhone ? 25 : 27)
-            .padding({ left: this.isPhone ? 7.5 : 10, right: this.isPhone ? 7.5 : 10 })
+            .height(this.isPhone ? 25 : 28)
+            .padding({ left: this.isPhone ? 8 : 11, right: this.isPhone ? 8 : 11 })
             .fontSize(this.isPhone ? 10.5 : 11.5)
             .fontWeight(this.layoutMode === item.id ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.layoutMode === item.id ? this.theme().onInv : $r('app.color.dm_ink_secondary'))
-            .backgroundColor(this.layoutMode === item.id ? this.theme().inv : Color.Transparent)
+            .fontColor(this.layoutMode === item.id ? this.theme().onPrimary : this.theme().text2)
+            .backgroundColor(this.layoutMode === item.id ? this.theme().primary : Color.Transparent)
             .shadow(this.segThumbShadow(this.layoutMode === item.id))
             .borderRadius(this.isPhone ? 7 : 8)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.setLayoutMode(item.id))
         }, (item: PeripheralLayoutOption) => `layout:${item.id}`)
       }
-      .height(this.isPhone ? 30 : 32)
+      .height(this.isPhone ? 30 : 34)
       .padding(2.5)
-      .backgroundColor($r('app.color.dm_subtle'))
+      .backgroundColor(this.theme().well)
+      .border({ width: 0.7, color: this.theme().divider })
       .borderRadius(this.isPhone ? 9 : 10)
       .flexShrink(0)
       .alignItems(VerticalAlign.Center)
@@ -636,15 +643,15 @@ export struct KeyboardTrackpadView {
           StudioGlyph({
             name: 'settings',
             glyphSize: 15,
-            color: this.tuningPanelExpanded ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary')
+            color: this.tuningPanelExpanded ? this.theme().primaryDeep : this.theme().text2
           })
         }
         .width(30)
         .height(30)
-        .backgroundColor(this.tuningPanelExpanded ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+        .backgroundColor(this.tuningPanelExpanded ? this.theme().primarySoft : this.theme().card)
         .border({
           width: 0.8,
-          color: this.tuningPanelExpanded ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+          color: this.tuningPanelExpanded ? hexWithAlpha(this.theme().primary, 0x66) : this.theme().border
         })
         .borderRadius(9)
         .flexShrink(0)
@@ -657,21 +664,21 @@ export struct KeyboardTrackpadView {
             StudioGlyph({
               name: 'settings',
               glyphSize: 15,
-              color: this.tuningPanelExpanded ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary')
+              color: this.tuningPanelExpanded ? this.theme().primaryDeep : this.theme().text2
             })
             Text('调校')
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.tuningPanelExpanded ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+              .fontColor(this.tuningPanelExpanded ? this.theme().primaryDeep : this.theme().text2)
           }
           .alignItems(VerticalAlign.Center)
         }
-        .height(32)
-        .padding({ left: 9, right: 10 })
-        .backgroundColor(this.tuningPanelExpanded ? $r('app.color.dm_accent_soft') : $r('app.color.dm_surface'))
+        .height(34)
+        .padding({ left: 10, right: 11 })
+        .backgroundColor(this.tuningPanelExpanded ? this.theme().primarySoft : this.theme().card)
         .border({
           width: 0.8,
-          color: this.tuningPanelExpanded ? $r('app.color.dm_accent_border') : $r('app.color.dm_hairline')
+          color: this.tuningPanelExpanded ? hexWithAlpha(this.theme().primary, 0x66) : this.theme().border
         })
         .borderRadius(10)
         .flexShrink(0)
@@ -681,14 +688,14 @@ export struct KeyboardTrackpadView {
       }
 
       Button('切回副屏', { type: ButtonType.Normal })
-        .height(this.isPhone ? 30 : 32)
-        .padding({ left: this.isPhone ? 9.5 : 11, right: this.isPhone ? 9.5 : 11 })
+        .height(this.isPhone ? 30 : 34)
+        .padding({ left: this.isPhone ? 10 : 12, right: this.isPhone ? 10 : 12 })
         .fontSize(this.isPhone ? 11.5 : 12)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent_fg'))
-        .backgroundColor($r('app.color.dm_accent'))
+        .fontColor(this.theme().onPrimary)
+        .backgroundColor(this.theme().primary)
         .borderRadius(this.isPhone ? 9 : 10)
-        .shadow({ radius: 8, color: '#382E7BFF', offsetX: 0, offsetY: 2 })
+        .shadow({ radius: 8, color: hexWithAlpha(this.theme().primary, 0x38), offsetX: 0, offsetY: 2 })
         .flexShrink(0)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
@@ -698,7 +705,7 @@ export struct KeyboardTrackpadView {
     }
     .width('100%')
     .height(this.isPhone ? 38 : 44)
-    .padding({ left: 4, right: 4 })
+    .padding({ left: 2, right: 2 })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -709,7 +716,7 @@ export struct KeyboardTrackpadView {
         .width(7)
         .height(7)
         .borderRadius(3.5)
-        .backgroundColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger') : $r('app.color.dm_warning'))
+        .backgroundColor(this.reconnectState === 'failed' ? this.theme().danger : this.theme().unpaired)
         .flexShrink(0)
       Text(this.reconnectState === 'failed'
         ? '自动重连失败，请检查数据线或电脑端状态'
@@ -718,7 +725,7 @@ export struct KeyboardTrackpadView {
           : '连接已断开，正在自动重连…'))
         .fontSize(this.isPhone ? 11 : 12)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger') : $r('app.color.dm_warning'))
+        .fontColor(this.reconnectState === 'failed' ? this.theme().danger : this.theme().unpaired)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
@@ -728,8 +735,8 @@ export struct KeyboardTrackpadView {
         .padding({ left: 10, right: 10 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_accent_fg'))
-        .backgroundColor($r('app.color.dm_accent'))
+        .fontColor(this.theme().onPrimary)
+        .backgroundColor(this.theme().primary)
         .borderRadius(7)
         .flexShrink(0)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -740,9 +747,9 @@ export struct KeyboardTrackpadView {
         .padding({ left: 9, right: 9 })
         .fontSize(this.isPhone ? 10.5 : 11.5)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink_secondary'))
-        .backgroundColor($r('app.color.dm_subtle'))
-        .border({ width: 0.7, color: $r('app.color.dm_hairline') })
+        .fontColor(this.theme().text2)
+        .backgroundColor(this.theme().well)
+        .border({ width: 0.7, color: this.theme().border })
         .borderRadius(7)
         .flexShrink(0)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
@@ -753,10 +760,12 @@ export struct KeyboardTrackpadView {
     }
     .width('100%')
     .padding({ left: 12, right: 10, top: 6, bottom: 6 })
-    .backgroundColor(this.reconnectState === 'failed' ? $r('app.color.dm_danger_soft') : $r('app.color.dm_warning_soft'))
+    .backgroundColor(this.reconnectState === 'failed' ? this.theme().dangerSoft : this.theme().unpairedSoft)
     .border({
       width: 0.8,
-      color: this.reconnectState === 'failed' ? $r('app.color.dm_danger_border') : $r('app.color.dm_warning_border')
+      color: this.reconnectState === 'failed'
+        ? hexWithAlpha(this.theme().danger, 0x55)
+        : hexWithAlpha(this.theme().unpaired, 0x55)
     })
     .borderRadius(11)
     .alignItems(VerticalAlign.Center)
@@ -901,7 +910,7 @@ export struct KeyboardTrackpadView {
         top: Math.max(6, this.padTop),
         bottom: Math.max(8, this.padBottom)
       })
-      .backgroundColor($r('app.color.dm_canvas'))
+      .backgroundColor(this.theme().bg)
 
       if (this.touchBarEditorOpen) {
         TouchBarEditorModal({

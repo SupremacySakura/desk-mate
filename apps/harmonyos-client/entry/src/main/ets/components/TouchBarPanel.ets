@@ -15,7 +15,16 @@ import {
   KeyboardOsLayout
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
-import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 import {
   createDefaultTouchBarConfig,
   findSceneById,
@@ -123,6 +132,31 @@ export struct TouchBarPanel {
 
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private effectiveAccentPrimaryGlow(): string {
+    return this.hasArtAccent ? this.accentPrimaryGlow : hexWithAlpha(this.theme().primary, 0x36);
+  }
+
+  private effectiveAccentSecondaryGlow(): string {
+    return this.hasArtAccent ? this.accentSecondaryGlow : hexWithAlpha(this.theme().primary, 0x1A);
+  }
+
+  private effectiveAccentSolidHex(): string {
+    return this.hasArtAccent ? this.accentSolidHex : this.theme().primary;
+  }
 
   private effectiveReduceMotion(): boolean {
     return this.reduceMotion || this.userReduceMotion;
@@ -159,9 +193,10 @@ export struct TouchBarPanel {
   @State private artDataUri: string = '';
   @State private artPixelMap: image.PixelMap | null = null;
   @State private artRenderKeys: Array<string> = [];
-  @State private accentPrimaryGlow: string = '#383D82FF';
-  @State private accentSecondaryGlow: string = '#2E9B63FF';
-  @State private accentSolidHex: string = '#4C82FF';
+  @State private hasArtAccent: boolean = false;
+  @State private accentPrimaryGlow: string = '#36F5B82E';
+  @State private accentSecondaryGlow: string = '#1AF5B82E';
+  @State private accentSolidHex: string = '#F5B82E';
   @State private spectrumBars: Array<number> = DEFAULT_SPECTRUM;
   @State private spectrumSeq: number = 0;
   @State private spectrumPeak: number = 0;
@@ -589,11 +624,13 @@ export struct TouchBarPanel {
         this.accentPrimaryGlow = argbHex(0x46, r, g, b);
         this.accentSecondaryGlow = argbHex(0x2C, Math.min(255, b + 55), Math.min(255, r + 35), Math.min(255, g + 70));
         this.accentSolidHex = argbHex(0xFF, Math.max(85, r), Math.max(85, g), Math.max(105, b));
+        this.hasArtAccent = true;
       } else {
         this.clearArtwork();
-        this.accentPrimaryGlow = '#383D82FF';
-        this.accentSecondaryGlow = '#2E9B63FF';
-        this.accentSolidHex = '#4C82FF';
+        this.hasArtAccent = false;
+        this.accentPrimaryGlow = hexWithAlpha(this.theme().primary, 0x36);
+        this.accentSecondaryGlow = hexWithAlpha(this.theme().primary, 0x1A);
+        this.accentSolidHex = this.theme().primary;
       }
 
       if (parsed.spectrum !== null && parsed.spectrum.bands.length > 0) {
@@ -928,7 +965,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#FFB020';
     }
-    return '#3D82FF';
+    return this.theme().primary;
   }
 
   private centerModeBgTint(): string {
@@ -941,7 +978,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#22FFB020';
     }
-    return '#223D82FF';
+    return hexWithAlpha(this.theme().primary, 0x26);
   }
 
   private centerModeBorderTint(): string {
@@ -954,7 +991,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#48FFB020';
     }
-    return '#483D82FF';
+    return hexWithAlpha(this.theme().primary, 0x52);
   }
 
   private lyricLineProgressPct(): string {
@@ -1167,7 +1204,7 @@ export struct TouchBarPanel {
           StudioGlyph({
             name: 'music',
             glyphSize: 20,
-            color: '#E8F0FF'
+            color: '#F4F4F6'
           })
         }
       }
@@ -1177,7 +1214,7 @@ export struct TouchBarPanel {
       .backgroundColor('#24FFFFFF')
       .border({ width: 0.7, color: '#38FFFFFF' })
       .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
-        ? { radius: 8 + Math.round((this.spectrumPeak / 255.0) * 10), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
+        ? { radius: 8 + Math.round((this.spectrumPeak / 255.0) * 10), color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 }
         : { radius: 6, color: '#26000000', offsetX: 0, offsetY: 2 })
       .flexShrink(0)
 
@@ -1218,9 +1255,9 @@ export struct TouchBarPanel {
                 .linearGradient({
                   direction: GradientDirection.Right,
                   colors: [
-                    ['#00E5FF', 0.0],
-                    [this.accentSolidHex, 0.55],
-                    ['#FF5CA8', 1.0]
+                    [this.effectiveAccentSolidHex(), 0.0],
+                    [hexWithAlpha(this.effectiveAccentSolidHex(), 0xCC), 0.6],
+                    ['#FF8AA5', 1.0]
                   ]
                 })
 
@@ -1230,7 +1267,7 @@ export struct TouchBarPanel {
                   .height(this.isScrubbingMedia ? 12 : 8)
                   .borderRadius(this.isScrubbingMedia ? 6 : 4)
                   .backgroundColor('#FFFFFF')
-                  .shadow({ radius: this.isScrubbingMedia ? 8 : 4, color: this.accentSolidHex, offsetX: 0, offsetY: 0 })
+                  .shadow({ radius: this.isScrubbingMedia ? 8 : 4, color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 })
                   .offset({
                     x: Math.max(0, Math.min(Math.max(0, this.mediaScrubWidthVp - (this.isScrubbingMedia ? 12 : 8)),
                       this.mediaProgressRatio() * this.mediaScrubWidthVp - (this.isScrubbingMedia ? 6 : 4))),
@@ -1297,7 +1334,7 @@ export struct TouchBarPanel {
             StudioGlyph({
               name: 'music',
               glyphSize: 14,
-              color: '#E8F0FF'
+              color: '#F4F4F6'
             })
           }
         }
@@ -1307,7 +1344,7 @@ export struct TouchBarPanel {
         .backgroundColor('#24FFFFFF')
         .border({ width: 0.6, color: '#30FFFFFF' })
         .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
-          ? { radius: 5 + Math.round((this.spectrumPeak / 255.0) * 7), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
+          ? { radius: 5 + Math.round((this.spectrumPeak / 255.0) * 7), color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 }
           : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
         .flexShrink(0)
 
@@ -1389,14 +1426,14 @@ export struct TouchBarPanel {
             StudioGlyph({
               name: this.mediaPlaying ? 'pause' : 'play',
               glyphSize: 14,
-              color: '#FFFFFF'
+              color: this.mediaPlaying ? this.theme().onPrimary : '#FFFFFF'
             })
           }
             .width(24)
             .height(24)
             .padding(0)
-            .backgroundColor(this.mediaPlaying ? '#3A3D82FF' : '#22FFFFFF')
-            .border({ width: 0.6, color: this.mediaPlaying ? '#666EA8FF' : '#24FFFFFF' })
+            .backgroundColor(this.mediaPlaying ? this.theme().primary : '#22FFFFFF')
+            .border({ width: 0.6, color: this.mediaPlaying ? this.theme().primary : '#24FFFFFF' })
             .borderRadius(6)
             .accessibilityText(this.mediaPlaying ? '暂停' : '播放')
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
@@ -1431,7 +1468,7 @@ export struct TouchBarPanel {
           .borderRadius(1)
           .linearGradient({
             direction: GradientDirection.Right,
-            colors: [['#00E5FF', 0.0], [this.accentSolidHex, 0.55], ['#FF5CA8', 1.0]]
+            colors: [[this.effectiveAccentSolidHex(), 0.0], [hexWithAlpha(this.effectiveAccentSolidHex(), 0xCC), 0.6], ['#FF8AA5', 1.0]]
           })
       }
     }
@@ -1520,7 +1557,7 @@ export struct TouchBarPanel {
               color: slotAccentBorder(slot.accentColor, this.isSlotHighlighted(slot))
             })
             .shadow(this.isSlotHighlighted(slot)
-              ? { radius: 10, color: '#663D82FF', offsetX: 0, offsetY: 0 }
+              ? { radius: 10, color: hexWithAlpha(this.theme().primary, 0x66), offsetX: 0, offsetY: 0 }
               : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
             .scale(this.isSlotHighlighted(slot) ? { x: 0.93, y: 0.93 } : { x: 1, y: 1 })
             .borderRadius(8)
@@ -1551,8 +1588,8 @@ export struct TouchBarPanel {
           .fontFeature('"tnum" 1')
       }
       .padding({ left: 8, right: 9, top: 5, bottom: 5 })
-      .backgroundColor('#1E3D82FF')
-      .border({ width: 0.6, color: '#383D82FF' })
+      .backgroundColor(hexWithAlpha(this.theme().primary, 0x20))
+      .border({ width: 0.6, color: hexWithAlpha(this.theme().primary, 0x42) })
       .borderRadius(8)
 
       Row({ space: 4 }) {
@@ -1724,14 +1761,14 @@ export struct TouchBarPanel {
                 StudioGlyph({
                   name: 'audio',
                   glyphSize: this.isPhone ? 16 : 17,
-                  color: '#3CE0FF'
+                  color: this.theme().primary
                 })
               }
                 .width(this.isPhone ? 28 : 30)
                 .height(this.isPhone ? 26 : 30)
                 .padding(0)
-                .backgroundColor('#2800C8FF')
-                .border({ width: 0.7, color: '#553D82FF' })
+                .backgroundColor(hexWithAlpha(this.theme().primary, 0x26))
+                .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x55) })
                 .borderRadius(8)
                 .accessibilityText('调节音量')
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -1741,7 +1778,7 @@ export struct TouchBarPanel {
                 StudioGlyph({
                   name: this.isMuted ? 'audio-off' : 'audio-low',
                   glyphSize: this.isPhone ? 16 : 17,
-                  color: this.isMuted ? '#FF6B81' : '#D4E4FF'
+                  color: this.isMuted ? '#FF6B81' : '#E5E3DF'
                 })
               }
                 .width(this.isPhone ? 28 : 30)
@@ -1804,16 +1841,16 @@ export struct TouchBarPanel {
     }
     .width('100%')
     .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-    .backgroundColor('#0D0F14')
+    .backgroundColor('#151413')
     .linearGradient({
       direction: GradientDirection.Right,
       colors: [
-        [this.accentPrimaryGlow, 0.0],
-        [this.accentSecondaryGlow, 0.45],
-        ['#1800E5FF', 1.0]
+        [this.effectiveAccentPrimaryGlow(), 0.0],
+        [this.effectiveAccentSecondaryGlow(), 0.55],
+        ['#0A151413', 1.0]
       ]
     })
-    .border({ width: 0.85, color: '#2CFFFFFF' })
+    .border({ width: 0.85, color: '#24FFFFFF' })
     .borderRadius(13)
     .shadow({ radius: 16, color: '#38000000', offsetX: 0, offsetY: 4 })
     .flexShrink(0)

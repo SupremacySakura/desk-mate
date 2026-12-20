@@ -4394,28 +4394,35 @@ struct Index {
         }
       } else {
         if (this.page === 'display' && this.displayTransitionVisible && this.transitionMaskEnabled) {
-          Column({ space: 12 }) {
-            LoadingProgress()
-              .width(36)
-              .height(36)
-              .color(this.currentPalette().primary)
-            Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4EFE6')
-              .maxLines(1)
-            if (this.displayTransitionSubtitle.length > 0) {
-              Text(this.displayTransitionSubtitle)
-                .fontSize(12.5)
-                .fontColor('#A89F94')
+          Column() {
+            Column({ space: 12 }) {
+              LoadingProgress()
+                .width(36)
+                .height(36)
+                .color(this.currentPalette().primary)
+              Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.currentPalette().text)
                 .maxLines(1)
+              if (this.displayTransitionSubtitle.length > 0) {
+                Text(this.displayTransitionSubtitle)
+                  .fontSize(12.5)
+                  .fontColor(this.currentPalette().text2)
+                  .maxLines(1)
+              }
             }
+            .padding({ left: 28, right: 28, top: 24, bottom: 24 })
+            .borderRadius(16)
+            .backgroundColor(this.currentPalette().card)
+            .border({ width: 1, color: this.currentPalette().border })
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
           .height('100%')
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .backgroundColor('#141210')
+          .backgroundColor(this.currentPalette().bg)
           .zIndex(5)
         }
         // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
@@ -4482,12 +4489,12 @@ struct Index {
             Text(this.displayGestureToastText)
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F4EFE6')
+              .fontColor('#F4F4F6')
               .maxLines(1)
           }
           .padding({ left: 13, right: 14, top: 8, bottom: 8 })
           .borderRadius(14)
-          .backgroundColor('#E61A1714')
+          .backgroundColor('#E61B1A18')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
             colorMode: ThemeColorMode.DARK,
             adaptiveColor: AdaptiveColor.DEFAULT,

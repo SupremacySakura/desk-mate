@@ -277,3 +277,19 @@ export function resolveOinkPalette(
     botCircle: '#E9E9EE'
   };
 }
+
+export function hexWithAlpha(hex: string, alphaByte: number): string {
+  const clamped: number = Math.min(255, Math.max(0, Math.round(alphaByte)));
+  const alphaHex: string = clamped.toString(16).padStart(2, '0').toUpperCase();
+  const normalized: string = normalizeHexColor(hex, '#F5B82E');
+  return `#${alphaHex}${normalized.substring(1)}`;
+}
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const normalized: string = normalizeHexColor(hex, '#F5B82E');
+  const r: number = parseInt(normalized.substring(1, 3), 16);
+  const g: number = parseInt(normalized.substring(3, 5), 16);
+  const b: number = parseInt(normalized.substring(5, 7), 16);
+  const clampedAlpha: number = Math.min(1, Math.max(0, alpha));
+  return `rgba(${r}, ${g}, ${b}, ${clampedAlpha.toFixed(2)})`;
+}
