@@ -691,9 +691,9 @@ extension AppController {
                     self.syncWindow()
                 }
             },
-            onFrame: { [weak self] frame in
+            onFrame: { [weak self] frame, capturedToken in
                 guard !isDryRun else { return }
-                self?.submit(frame, linkID: boundLinkID, sourcePipeline: weakPipeline)
+                self?.submit(frame, linkID: boundLinkID, sourcePipeline: weakPipeline, expectedEncoderToken: capturedToken)
             },
             onFailure: { [weak self, weak channel] message, recoverable in
                 Task { @MainActor [weak self, weak channel] in
@@ -769,6 +769,30 @@ extension AppController {
             if pipeline.didTriggerRuntimeMain10Fallback() && appliedConfig.pixelFormat == .nv12 &&
                channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                 channel.runtimeMain10FallbackLatched = true
+            }
+            if let bridge, channel.linkID > 0 {
+                var livePresetRaw: Int32 = 0
+                var liveMaxMbpsRaw: Int32 = 0
+                var liveQualityRev: UInt64 = 0
+                if dm_bridge_quality_state_for_link(bridge, channel.linkID, &livePresetRaw, &liveMaxMbpsRaw, &liveQualityRev) != 0,
+                   liveQualityRev != channel.lastQualityRevision {
+                    channel.lastQualityRevision = liveQualityRev
+                    channel.qualityPreset = StreamQualityPreset(rawValue: livePresetRaw) ?? .standard
+                    channel.maxBitrateMbps = Int(max(0, liveMaxMbpsRaw))
+                }
+                var liveColorModeRaw: Int32 = 0
+                var liveDynamicRangeRaw: Int32 = 0
+                var liveColorRev: UInt64 = 0
+                if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &liveColorModeRaw, &liveDynamicRangeRaw, &liveColorRev) != 0,
+                   liveColorRev != channel.lastColorProfileRevision {
+                    channel.lastColorProfileRevision = liveColorRev
+                    channel.runtimeMain10FallbackLatched = false
+                    channel.colorProfileMode = ColorProfileMode(rawValue: liveColorModeRaw) ?? .auto
+                    channel.requestedDynamicRangeRaw = liveDynamicRangeRaw
+                    let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(liveDynamicRangeRaw)
+                    channel.requestedDynamicRangeMode = decoded.mode
+                    channel.unknownDynamicRangeFallback = decoded.unknownFallback8Bit
+                }
             }
             let syncPlan = StartupConfigSyncPlan.evaluate(
                 startQualityRevision: startQualityRevision,
@@ -1013,7 +1037,12 @@ extension AppController {
         }
     }
 
-    func submit(_ frame: EncodedFrame, linkID: UInt64, sourcePipeline: CapturePipeline?) {
+    func submit(
+        _ frame: EncodedFrame,
+        linkID: UInt64,
+        sourcePipeline: CapturePipeline?,
+        expectedEncoderToken: UInt64
+    ) {
         guard let bridge, linkID > 0, let sourcePipeline else { return }
         let seconds = CMTimeGetSeconds(frame.presentationTime)
         let ptsUs = seconds.isFinite && seconds >= 0
@@ -1031,7 +1060,7 @@ extension AppController {
             )
         }
         if submitRc == -2, !frame.keyframe {
-            sourcePipeline.requestKeyframeForBacklog()
+            sourcePipeline.requestKeyframeForBacklog(expectedEncoderToken: expectedEncoderToken)
         }
     }
 }

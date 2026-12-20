@@ -328,6 +328,63 @@ struct OinkUITestRunner {
             hasActiveAnomaly: true
         ))
         expect(anomalyStaticBuf.stabilityLevel == .fluctuating, "active anomaly at 0 FPS must evaluate fluctuating")
+
+        // R3 AC8: Timestamp-based real stall detection:
+        // 1) Panel hidden 10s after 1 idle frame then stalled -> hasRecentIdleOutput == false -> fluctuating.
+        let hiddenStart: TimeInterval = 1000.0
+        let reopenedAt: TimeInterval = 1010.0
+        let recentAfterHidden = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: hiddenStart,
+            lastIdleSubmittedUptime: hiddenStart,
+            nowUptime: reopenedAt
+        )
+        expect(!recentAfterHidden, "1 idle frame 10s ago must not count as recent idle output")
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: recentAfterHidden,
+                hasActiveAnomaly: false
+            ),
+            "reopened panel after 10s stall must not report normal static"
+        )
+
+        // 2) Idle pacer keeps submitting while VT lastEncodedOutputUptime is stalled -> fluctuating.
+        let recentSubmitStalledVT = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: reopenedAt - 6.0,
+            lastIdleSubmittedUptime: reopenedAt - 0.2,
+            nowUptime: reopenedAt
+        )
+        expect(!recentSubmitStalledVT, "submitting without recent VT encoded output must be treated as stalled")
+        expect(
+            !PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: recentSubmitStalledVT,
+                hasActiveAnomaly: false
+            ),
+            "VT output stall despite recent idle submit must evaluate fluctuating"
+        )
+
+        // 3) Both idle submit and VT encoded output are recent -> healthy static.
+        let healthyIdleNow = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: reopenedAt - 0.4,
+            lastIdleSubmittedUptime: reopenedAt - 0.5,
+            nowUptime: reopenedAt
+        )
+        expect(healthyIdleNow, "recent idle submit + recent VT encoded output must be healthy")
+        expect(
+            PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: true,
+                hasEncodedAnyFrame: true,
+                idlePacingEnabled: true,
+                hasRecentIdleFrame: healthyIdleNow,
+                hasActiveAnomaly: false
+            ),
+            "active idle pacing with recent VT output and no anomaly must be normal static"
+        )
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

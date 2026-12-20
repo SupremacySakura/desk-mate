@@ -223,28 +223,8 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     link->pending_capture_intent = -1;
     link->pending_input_intent = -1;
   }
-  bool should_dispatch = false;
   if (dispatch_capture >= 0 || dispatch_input >= 0) {
-    std::lock_guard lan_lock(bridge->lan_mutex);
-    if (link->is_lan_link &&
-        link->lan_silenced.load(std::memory_order_acquire)) {
-      if (dispatch_capture > 0) {
-        dispatch_capture = 0;
-      }
-      if (dispatch_input > 0) {
-        dispatch_input = 0;
-      }
-    }
-    if (dispatch_capture >= 0) {
-      link->last_dispatched_capture_intent.store(dispatch_capture);
-    }
-    if (dispatch_input >= 0) {
-      link->last_dispatched_input_intent.store(dispatch_input);
-    }
-    should_dispatch = true;
-  }
-  if (should_dispatch) {
-    dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+    publish_authoritative_link_intent(bridge, link);
   }
   if (result == 0) {
     signal_link_tx_wakeup(link);
@@ -285,20 +265,27 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out) {
+  return dm_bridge_quality_state_for_link(bridge, link_id, preset_out,
+                                          max_bitrate_mbps_out, revision_out);
+}
+
+int32_t dm_bridge_quality_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                         int32_t *preset_out,
+                                         int32_t *max_bitrate_mbps_out,
+                                         uint64_t *revision_out) {
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard snap_lock(link->snapshot_mutex);
   if (preset_out != nullptr) {
-    *preset_out = link->cached_quality_preset.load(std::memory_order_relaxed);
+    *preset_out = link->cached_quality_preset;
   }
   if (max_bitrate_mbps_out != nullptr) {
-    *max_bitrate_mbps_out =
-        link->cached_max_bitrate_mbps.load(std::memory_order_relaxed);
+    *max_bitrate_mbps_out = link->cached_max_bitrate_mbps;
   }
   if (revision_out != nullptr) {
-    *revision_out =
-        link->cached_quality_revision.load(std::memory_order_relaxed);
+    *revision_out = link->cached_quality_revision;
   }
   return 1;
 }
@@ -306,29 +293,36 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out) {
-  return dm_bridge_link_color_profile_ex(bridge, link_id, mode_out, nullptr,
-                                         revision_out);
+  return dm_bridge_color_profile_state_for_link(bridge, link_id, mode_out,
+                                                nullptr, revision_out);
 }
 
 int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
                                         int32_t *mode_out,
                                         int32_t *dynamic_range_mode_out,
                                         uint64_t *revision_out) {
+  return dm_bridge_color_profile_state_for_link(
+      bridge, link_id, mode_out, dynamic_range_mode_out, revision_out);
+}
+
+int32_t dm_bridge_color_profile_state_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *mode_out,
+                                               int32_t *dynamic_range_raw_out,
+                                               uint64_t *revision_out) {
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard snap_lock(link->snapshot_mutex);
   if (mode_out != nullptr) {
-    *mode_out =
-        link->cached_color_profile_mode.load(std::memory_order_relaxed);
+    *mode_out = link->cached_color_profile_mode;
   }
-  if (dynamic_range_mode_out != nullptr) {
-    *dynamic_range_mode_out =
-        link->cached_dynamic_range_mode.load(std::memory_order_relaxed);
+  if (dynamic_range_raw_out != nullptr) {
+    *dynamic_range_raw_out = link->cached_dynamic_range_mode;
   }
   if (revision_out != nullptr) {
-    *revision_out =
-        link->cached_color_profile_revision.load(std::memory_order_relaxed);
+    *revision_out = link->cached_color_profile_revision;
   }
   return 1;
 }
@@ -607,14 +601,21 @@ void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
       continue;
     }
     if (link->mic_enabled.exchange(false, std::memory_order_acq_rel)) {
-      std::lock_guard lock(link->session_mutex);
-      if (link->session != nullptr) {
-        deskmate::protocol::MicControlMessage stop_msg{};
-        stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
-        stop_msg.flags = 0;
-        stop_msg.sample_rate_hz = 48000U;
-        stop_msg.channels = 1U;
-        (void)link->session->send_mic_control(stop_msg);
+      bool sent_stop = false;
+      {
+        std::lock_guard lock(link->session_mutex);
+        if (link->session != nullptr) {
+          deskmate::protocol::MicControlMessage stop_msg{};
+          stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+          stop_msg.flags = 0;
+          stop_msg.sample_rate_hz = 48000U;
+          stop_msg.channels = 1U;
+          sent_stop = link->session->send_mic_control(stop_msg) ==
+                      deskmate::protocol::SessionCommandStatus::Ok;
+        }
+      }
+      if (sent_stop) {
+        signal_link_tx_wakeup(link);
       }
     }
     link->mic_muted.store(false, std::memory_order_release);
@@ -678,7 +679,7 @@ int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
     }
   }
   if (initiated != 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return initiated;
 }
@@ -911,8 +912,13 @@ int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
   return 0;
 }
 
-int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
-                                      DMInputEvent *out, int32_t capacity) {
+int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                               DMInputEvent *out,
+                                               int32_t capacity,
+                                               uint64_t *generation_out) {
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
   if (bridge == nullptr || out == nullptr || capacity <= 0) {
     return 0;
   }
@@ -920,6 +926,8 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  // Lock order: lan_mutex -> input_mutex.
+  std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
   if (link->is_lan_link &&
       link->lan_silenced.load(std::memory_order_acquire)) {
@@ -927,23 +935,47 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
     link->pending_pen_inputs.clear();
     return 0;
   }
-  const int32_t count = std::min<int32_t>(
-      capacity, static_cast<int32_t>(link->pending_inputs.size()));
-  for (int32_t index = 0; index < count; ++index) {
-    const auto &event = link->pending_inputs.front();
-    out[index].kind = static_cast<int32_t>(event.kind);
-    out[index].pointer_id = event.pointer_id;
-    out[index].flags = event.flags;
-    out[index].x = event.x;
-    out[index].y = event.y;
-    out[index].dx = event.dx;
-    out[index].dy = event.dy;
-    out[index].keycode = event.keycode;
-    out[index].timestamp_us = event.timestamp_us;
-    link->pending_inputs.pop_front();
+  const std::uint64_t current_gen =
+      link->arbiter_generation.load(std::memory_order_acquire);
+  if (link->is_lan_link) {
+    while (!link->pending_inputs.empty() &&
+           link->pending_inputs.front().arbiter_gen != current_gen) {
+      link->pending_inputs.pop_front();
+    }
   }
-  link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+  int32_t count = 0;
+  while (count < capacity && !link->pending_inputs.empty()) {
+    const auto &item = link->pending_inputs.front();
+    if (link->is_lan_link && item.arbiter_gen != current_gen) {
+      link->pending_inputs.pop_front();
+      continue;
+    }
+    const auto &event = item.event;
+    out[count].kind = static_cast<int32_t>(event.kind);
+    out[count].pointer_id = event.pointer_id;
+    out[count].flags = event.flags;
+    out[count].x = event.x;
+    out[count].y = event.y;
+    out[count].dx = event.dx;
+    out[count].dy = event.dy;
+    out[count].keycode = event.keycode;
+    out[count].timestamp_us = event.timestamp_us;
+    link->pending_inputs.pop_front();
+    ++count;
+  }
+  if (count > 0) {
+    link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+    if (generation_out != nullptr) {
+      *generation_out = current_gen;
+    }
+  }
   return count;
+}
+
+int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                      DMInputEvent *out, int32_t capacity) {
+  return dm_bridge_take_input_with_gen_for_link(bridge, link_id, out, capacity,
+                                                nullptr);
 }
 
 int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
@@ -955,9 +987,14 @@ int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
   return dm_bridge_take_input_for_link(bridge, link->link_id, out, capacity);
 }
 
-int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
-                                          DMPenInputEvent *out,
-                                          int32_t capacity) {
+int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge,
+                                                   uint64_t link_id,
+                                                   DMPenInputEvent *out,
+                                                   int32_t capacity,
+                                                   uint64_t *generation_out) {
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
   if (bridge == nullptr || out == nullptr || capacity <= 0) {
     return 0;
   }
@@ -965,6 +1002,8 @@ int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  // Lock order: lan_mutex -> input_mutex.
+  std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
   if (link->is_lan_link &&
       link->lan_silenced.load(std::memory_order_acquire)) {
@@ -972,23 +1011,48 @@ int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
     link->pending_pen_inputs.clear();
     return 0;
   }
-  const int32_t count = std::min<int32_t>(
-      capacity, static_cast<int32_t>(link->pending_pen_inputs.size()));
-  for (int32_t index = 0; index < count; ++index) {
-    const auto &pen = link->pending_pen_inputs.front();
-    out[index].phase = static_cast<int32_t>(pen.phase);
-    out[index].flags = pen.flags;
-    out[index].x = pen.x;
-    out[index].y = pen.y;
-    out[index].pressure = pen.pressure;
-    out[index].tilt_x = pen.tilt_x;
-    out[index].tilt_y = pen.tilt_y;
-    out[index].twist = pen.twist;
-    out[index].timestamp_us = pen.timestamp_us;
-    link->pending_pen_inputs.pop_front();
+  const std::uint64_t current_gen =
+      link->arbiter_generation.load(std::memory_order_acquire);
+  if (link->is_lan_link) {
+    while (!link->pending_pen_inputs.empty() &&
+           link->pending_pen_inputs.front().arbiter_gen != current_gen) {
+      link->pending_pen_inputs.pop_front();
+    }
   }
-  link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+  int32_t count = 0;
+  while (count < capacity && !link->pending_pen_inputs.empty()) {
+    const auto &item = link->pending_pen_inputs.front();
+    if (link->is_lan_link && item.arbiter_gen != current_gen) {
+      link->pending_pen_inputs.pop_front();
+      continue;
+    }
+    const auto &pen = item.event;
+    out[count].phase = static_cast<int32_t>(pen.phase);
+    out[count].flags = pen.flags;
+    out[count].x = pen.x;
+    out[count].y = pen.y;
+    out[count].pressure = pen.pressure;
+    out[count].tilt_x = pen.tilt_x;
+    out[count].tilt_y = pen.tilt_y;
+    out[count].twist = pen.twist;
+    out[count].timestamp_us = pen.timestamp_us;
+    link->pending_pen_inputs.pop_front();
+    ++count;
+  }
+  if (count > 0) {
+    link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+    if (generation_out != nullptr) {
+      *generation_out = current_gen;
+    }
+  }
   return count;
+}
+
+int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                          DMPenInputEvent *out,
+                                          int32_t capacity) {
+  return dm_bridge_take_pen_input_with_gen_for_link(bridge, link_id, out,
+                                                    capacity, nullptr);
 }
 
 int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
@@ -1532,25 +1596,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       aggregate = 0;
     }
     if (dispatch_capture >= 0 || dispatch_input >= 0) {
-      {
-        std::lock_guard lan_lock(bridge->lan_mutex);
-        if (link->is_lan_link &&
-            link->lan_silenced.load(std::memory_order_acquire)) {
-          if (dispatch_capture > 0) {
-            dispatch_capture = 0;
-          }
-          if (dispatch_input > 0) {
-            dispatch_input = 0;
-          }
-        }
-        if (dispatch_capture >= 0) {
-          link->last_dispatched_capture_intent.store(dispatch_capture);
-        }
-        if (dispatch_input >= 0) {
-          link->last_dispatched_input_intent.store(dispatch_input);
-        }
-      }
-      dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+      publish_authoritative_link_intent(bridge, link);
     }
   }
   return any_session ? aggregate : -1;
@@ -1869,6 +1915,15 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     if (index > 0) {
       links_json << ",";
     }
+    std::int32_t snap_dynamic_range_mode = 0;
+    std::int32_t snap_quality_preset = 0;
+    std::int32_t snap_max_bitrate_mbps = 0;
+    {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      snap_dynamic_range_mode = link->cached_dynamic_range_mode;
+      snap_quality_preset = link->cached_quality_preset;
+      snap_max_bitrate_mbps = link->cached_max_bitrate_mbps;
+    }
     links_json << "{\"linkId\":" << link->link_id << ",\"state\":\""
                << json_escape(state) << "\""
                << ",\"running\":" << (link_running ? "true" : "false")
@@ -1877,8 +1932,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->negotiated_refresh_hz.load()
                << ",\"negotiatedPixelFormat\":"
                << link->negotiated_pixel_format.load()
-               << ",\"dynamicRangeMode\":"
-               << link->cached_dynamic_range_mode.load()
+               << ",\"dynamicRangeMode\":" << snap_dynamic_range_mode
                << ",\"inputEnabled\":" << (input_enabled ? "true" : "false")
                << ",\"clipboardSyncNegotiated\":"
                << (clipboard_sync_negotiated ? "true" : "false")
@@ -1913,8 +1967,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"clientPlatform\":\""
                << json_escape(client_platform) << "\""
                << ",\"workMode\":" << link->cached_work_mode.load()
-               << ",\"qualityPreset\":" << link->cached_quality_preset.load()
-               << ",\"maxBitrateMbps\":" << link->cached_max_bitrate_mbps.load()
+               << ",\"qualityPreset\":" << snap_quality_preset
+               << ",\"maxBitrateMbps\":" << snap_max_bitrate_mbps
                << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
                << ",\"transport\":\""
                << (link->is_lan_link
@@ -1994,18 +2048,26 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                                                                       : "false")
                << ",\"arbiterGeneration\":"
                << link->arbiter_generation.load(std::memory_order_acquire)
+               << ",\"pendingLanIdrChannel\":"
+               << static_cast<unsigned>(
+                      link->pending_lan_idr_channel.load(
+                          std::memory_order_acquire))
                << ",\"lanUdpNeedsFirstIdr\":"
-               << (link->lan_udp_needs_first_idr.load(std::memory_order_acquire)
+               << (static_cast<DeviceLink::PendingLanIdrChannel>(
+                       link->pending_lan_idr_channel.load(
+                           std::memory_order_acquire)) ==
+                           DeviceLink::PendingLanIdrChannel::Udp
                        ? "true"
                        : "false")
                << ",\"lanTcpNeedsFirstIdr\":"
-               << (link->lan_tcp_needs_first_idr.load(std::memory_order_acquire)
+               << (static_cast<DeviceLink::PendingLanIdrChannel>(
+                       link->pending_lan_idr_channel.load(
+                           std::memory_order_acquire)) ==
+                           DeviceLink::PendingLanIdrChannel::Tcp
                        ? "true"
                        : "false")
                << ",\"lanUdpBytesTotalMonotonic\":"
-               << (link->lan_udp_bytes_prev_streams.load(
-                       std::memory_order_relaxed) +
-                   link->lan_udp_bytes_last_raw.load(std::memory_order_relaxed))
+               << link->lan_udp_bytes_total.load(std::memory_order_acquire)
                << ",\"lanRttUs\":" << link->lan_rtt_us.load()
                << ",\"lanJitterUs\":" << link->lan_jitter_us.load()
                << ",\"lanLossPpm\":" << link->lan_loss_ppm.load()

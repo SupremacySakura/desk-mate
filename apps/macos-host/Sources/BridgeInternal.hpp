@@ -269,6 +269,8 @@ std::shared_ptr<DeviceLink> find_link(DMBridge *bridge, std::uint64_t link_id);
 std::shared_ptr<DeviceLink> first_link(DMBridge *bridge);
 void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
                      int32_t input);
+void publish_authoritative_link_intent(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link);
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
 void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
                         const std::string &text);
@@ -334,6 +336,22 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
     std::uint64_t pts_us{};
   };
 
+  struct QueuedInputItem {
+    deskmate::protocol::InputEvent event{};
+    std::uint64_t arbiter_gen{0};
+  };
+
+  struct QueuedPenInputItem {
+    deskmate::protocol::PenInputEvent event{};
+    std::uint64_t arbiter_gen{0};
+  };
+
+  enum class PendingLanIdrChannel : std::uint8_t {
+    None = 0,
+    Tcp = 1,
+    Udp = 2,
+  };
+
   DMBridge *bridge = nullptr;
   std::uint64_t link_id = 0;
 
@@ -356,11 +374,12 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string arbiter_device_key;
   std::atomic<bool> lan_silenced{false};
   std::atomic<std::uint64_t> arbiter_generation{0};
-  std::atomic<bool> lan_udp_needs_first_idr{false};
-  std::atomic<bool> lan_tcp_needs_first_idr{false};
+  std::atomic<std::uint8_t> pending_lan_idr_channel{0};
   std::atomic<bool> lan_last_udp_bound{false};
-  std::atomic<std::uint64_t> lan_udp_bytes_prev_streams{0};
-  std::atomic<std::uint64_t> lan_udp_bytes_last_raw{0};
+  // Written exclusively by link_worker thread.
+  std::uint64_t lan_udp_bytes_prev_streams{0};
+  // Single authoritative monotonic UDP bytes total (prev streams + current stream).
+  std::atomic<std::uint64_t> lan_udp_bytes_total{0};
   std::atomic<bool> lan_udp_bound{false};
   std::atomic<bool> lan_fallback_tcp{false};
   std::atomic<std::uint32_t> lan_rtt_us{0};
@@ -449,8 +468,15 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> frames_dropped_backlog{0};
 
   std::mutex input_mutex;
-  std::deque<deskmate::protocol::InputEvent> pending_inputs;
-  std::deque<deskmate::protocol::PenInputEvent> pending_pen_inputs;
+  std::deque<QueuedInputItem> pending_inputs;
+  std::deque<QueuedPenInputItem> pending_pen_inputs;
+
+  // Lock order invariant: intent_dispatch_mutex is ALWAYS outermost relative to
+  // bridge->lan_mutex and link->session_mutex. Serializes all intent callbacks
+  // for a link so an older silence can never land after a newer resume.
+  std::mutex intent_dispatch_mutex;
+  std::uint64_t last_dispatched_intent_gen{0};
+  bool has_dispatched_intent{false};
 
   std::mutex touch_bar_mutex;
   std::deque<deskmate::protocol::ReceivedTouchBarMessage> pending_touch_bar_tx;
@@ -483,12 +509,14 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> negotiated_pixel_format{0};
   std::atomic<std::int32_t> max_supported_refresh_hz{0};
   std::atomic<std::int32_t> cached_work_mode{1};
-  std::atomic<std::int32_t> cached_quality_preset{0};
-  std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
-  std::atomic<std::uint64_t> cached_quality_revision{0};
-  std::atomic<std::int32_t> cached_color_profile_mode{0};
-  std::atomic<std::int32_t> cached_dynamic_range_mode{0};
-  std::atomic<std::uint64_t> cached_color_profile_revision{0};
+  // Guarded by snapshot_mutex so (preset, max_bitrate_mbps, revision) and
+  // (color_mode, dynamic_range_mode, revision) are read/written atomically.
+  std::int32_t cached_quality_preset{0};
+  std::int32_t cached_max_bitrate_mbps{0};
+  std::uint64_t cached_quality_revision{0};
+  std::int32_t cached_color_profile_mode{0};
+  std::int32_t cached_dynamic_range_mode{0};
+  std::uint64_t cached_color_profile_revision{0};
   std::atomic<bool> mic_enabled{false};
   std::atomic<bool> mic_muted{false};
   std::atomic<bool> mic_permission_denied{false};

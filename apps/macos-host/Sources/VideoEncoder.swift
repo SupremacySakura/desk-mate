@@ -354,10 +354,22 @@ final class VideoEncoderCore {
     private var appliedBitRateBps: Int?
     /// Optional internal test hook to intercept VTSessionSetProperty calls.
     internal var propertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
+    /// Optional init-time property setter hook (e.g. injecting DataRateLimits failure during createSession).
+    internal let initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
     internal var hasSyncedBitRateCache: Bool {
         lock.lock()
         defer { lock.unlock() }
         return appliedBitRateBps != nil
+    }
+    internal var pendingKeyframeRequestedForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return forceKeyframeNext
+    }
+    internal func clearPendingKeyframeForTesting() {
+        lock.lock()
+        forceKeyframeNext = false
+        lock.unlock()
     }
     let effectiveColorSpace: EffectiveColorSpace
     let pixelFormat: StreamPixelFormat
@@ -369,6 +381,7 @@ final class VideoEncoderCore {
     private let callbackContext = EncoderCallbackContext()
     private var retainedCallbackContext: Unmanaged<EncoderCallbackContext>?
     private var session: VTCompressionSession?
+    private var invalidated = false
     private var parameterSets = Data()
     private var forceKeyframeNext = true
     private var framesEncoded = 0
@@ -467,6 +480,7 @@ final class VideoEncoderCore {
         effectiveColorSpace: EffectiveColorSpace = .bt709,
         pixelFormat: StreamPixelFormat = .nv12,
         dynamicRangeMode: DynamicRangeMode = .sdr8Bit,
+        initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -482,6 +496,7 @@ final class VideoEncoderCore {
         self.effectiveColorSpace = effectiveColorSpace
         self.pixelFormat = (codec == "hevc" && pixelFormat == .p010) ? .p010 : .nv12
         self.dynamicRangeMode = (self.pixelFormat == .p010) ? dynamicRangeMode : .sdr8Bit
+        self.initPropertySetterForTesting = initPropertySetterForTesting
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -517,7 +532,9 @@ final class VideoEncoderCore {
 
     func requestKeyframe() {
         lock.lock()
-        forceKeyframeNext = true
+        if !invalidated && session != nil {
+            forceKeyframeNext = true
+        }
         lock.unlock()
     }
 
@@ -742,6 +759,7 @@ final class VideoEncoderCore {
 
     func stop() {
         lock.lock()
+        invalidated = true
         let activeSession = session
         session = nil
         lock.unlock()
@@ -886,7 +904,7 @@ final class VideoEncoderCore {
         )
         lock.lock()
         configuredBitRate = bitRate
-        appliedBitRateBps = bitRate
+        appliedBitRateBps = nil
         lock.unlock()
         let isHdr10Pq = isP010Main10 && dynamicRangeMode == .hdr10Pq
         let colorPrimaries: CFString
@@ -1035,8 +1053,24 @@ final class VideoEncoderCore {
             }
         }
 
+        var dataRateLimitsSucceeded = false
         for (key, value) in optionalProperties {
-            _ = VTSessionSetProperty(created, key: key, value: value)
+            let optStatus: OSStatus
+            if let hook = initPropertySetterForTesting {
+                optStatus = hook(created, key, value)
+            } else {
+                optStatus = VTSessionSetProperty(created, key: key, value: value)
+            }
+            if key == kVTCompressionPropertyKey_DataRateLimits {
+                if optStatus == noErr {
+                    dataRateLimitsSucceeded = true
+                } else {
+                    NSLog(
+                        "DeskMate VideoEncoder: initial DataRateLimits set failed (%d); leaving appliedBitRateBps cache unset",
+                        Int(optStatus)
+                    )
+                }
+            }
         }
 
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(created)
@@ -1047,7 +1081,12 @@ final class VideoEncoderCore {
             releaseCallbackContext()
             throw EncoderError.sessionPreparation(prepareStatus)
         }
+        lock.lock()
         session = created
+        // Only mark appliedBitRateBps synced when BOTH AverageBitRate (required)
+        // and DataRateLimits returned noErr.
+        appliedBitRateBps = dataRateLimitsSucceeded ? bitRate : nil
+        lock.unlock()
     }
 
     private func releaseCallbackContext() {

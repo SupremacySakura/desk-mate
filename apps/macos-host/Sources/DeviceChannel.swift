@@ -272,8 +272,6 @@ final class DeviceChannel {
     var lastMetricTxBytes: UInt64 = 0
     var lastMetricStreamKey: String = ""
     var lastArbiterGeneration: UInt64 = 0
-    var lastObservedIdlePacedFrames: Int = 0
-    var lastIdleAdvanceUptime: Double = 0
     var lastObservedBacklogDrops: UInt64 = 0
     var lastObservedBackpressureWaits: UInt64 = 0
     var liveFps: Int = 0

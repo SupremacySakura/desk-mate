@@ -74,6 +74,19 @@ struct PerformanceSampleRingBuffer: Equatable {
         self.capacity = max(1, capacity)
     }
 
+    static func hasRecentIdleOutput(
+        lastEncodedOutputUptime: TimeInterval,
+        lastIdleSubmittedUptime: TimeInterval,
+        nowUptime: TimeInterval,
+        maxAgeSeconds: TimeInterval = 2.5
+    ) -> Bool {
+        let hasRecentEncoded = lastEncodedOutputUptime > 0 &&
+            (nowUptime - lastEncodedOutputUptime) <= maxAgeSeconds
+        let hasRecentIdle = lastIdleSubmittedUptime > 0 &&
+            (nowUptime - lastIdleSubmittedUptime) <= maxAgeSeconds
+        return hasRecentEncoded && hasRecentIdle
+    }
+
     static func isNormalStaticZeroFps(
         streaming: Bool,
         hasEncodedAnyFrame: Bool,

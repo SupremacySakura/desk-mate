@@ -151,8 +151,8 @@ extension AppController {
             var presetRaw: Int32 = 0
             var maxMbpsRaw: Int32 = 0
             var revision: UInt64 = 0
-            if dm_bridge_link_stream_quality(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
-               revision != channel.lastQualityRevision {
+            if dm_bridge_quality_state_for_link(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
+               (revision != channel.lastQualityRevision || (channel.capture?.hasPendingQualityMismatch ?? false)) {
                 channel.lastQualityRevision = revision
                 channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
                 channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
@@ -161,7 +161,7 @@ extension AppController {
             var colorModeRaw: Int32 = 0
             var dynamicRangeRaw: Int32 = 0
             var colorRev: UInt64 = 0
-            if dm_bridge_link_color_profile_ex(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
+            if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
                 channel.runtimeMain10FallbackLatched = false
@@ -432,10 +432,14 @@ extension AppController {
             let lanTargetBitrateKbps = linkSnap?.lanTargetBitrateKbps ?? 0
             let lanDiagVideoStreamId = linkSnap?.lanDiagVideoStreamId ?? 0
             let lanDiagKeyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
+            let nowUptime = ProcessInfo.processInfo.systemUptime
             let capStats = channel.capture?.statsSnapshot()
             let idlePacingEnabled = (idleFrameRatePolicy != .off)
-            let hasRecentIdleFrame = channel.lastIdleAdvanceUptime > 0 &&
-                (ProcessInfo.processInfo.systemUptime - channel.lastIdleAdvanceUptime) <= 2.5
+            let hasRecentIdleFrame = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+                lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
+                lastIdleSubmittedUptime: capStats?.lastIdleSubmittedUptime ?? 0,
+                nowUptime: nowUptime
+            )
             let hasActiveAnomaly =
                 ((linkSnap?.idrRejectWindow ?? 0) > 0) ||
                 ((linkSnap?.lanUnrecoverableWindow ?? 0) > 0) ||
@@ -965,20 +969,21 @@ extension AppController {
 
     func applyIntent(linkID: UInt64, capture: Int32, input: Int32) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.bridge != nil else { return }
+            guard let self, let bridge = self.bridge else { return }
             self.refreshSnapshotFromBridge()
             let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
             guard let channel = self.channels[linkID] ?? linkSnap.map({ self.getOrCreateChannel(linkID: linkID, hint: $0) }) else {
                 self.syncWindow()
                 return
             }
-            if let gen = linkSnap?.arbiterGeneration {
-                if gen < channel.lastArbiterGeneration {
-                    return
-                }
-                channel.lastArbiterGeneration = gen
+            let liveGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+            let gen = max(liveGen, linkSnap?.arbiterGeneration ?? 0)
+            if gen < channel.lastArbiterGeneration {
+                return
             }
-            let isLanSilenced = (linkSnap?.lanSilenced ?? false)
+            channel.lastArbiterGeneration = gen
+            let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
+                (linkSnap?.lanSilenced ?? false)
             let effectiveInput: Int32 = isLanSilenced ? 0 : input
             let effectiveCapture: Int32 = isLanSilenced ? 0 : capture
             if effectiveInput >= 0 {
@@ -1288,7 +1293,8 @@ extension AppController {
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
-        let isLanSilenced = channel.lastBridgeLinkSnapshot?.lanSilenced ?? false
+        let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, channel.linkID) != 0) ||
+            (channel.lastBridgeLinkSnapshot?.lanSilenced ?? false)
         if isLanSilenced {
             channel.inputWanted = false
             channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
@@ -1299,11 +1305,20 @@ extension AppController {
         var wokeDisplay = false
         var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
         while true {
+            var batchGen: UInt64 = 0
             let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
                 guard let base = pointer.baseAddress else { return 0 }
-                return dm_bridge_take_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+                return dm_bridge_take_input_with_gen_for_link(
+                    bridge, channel.linkID, base, Int32(pointer.count), &batchGen
+                )
             }
             if count <= 0 { break }
+            if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                channel.inputWanted = false
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                syncMomentumTimer()
+                break
+            }
             if canInject {
                 let bounds: CGRect
                 if channel.workMode == 4 || channel.workMode == 3 {
@@ -1317,10 +1332,18 @@ extension AppController {
                           channel.linkID, count, touchInputMode.rawValue,
                           bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
                 }
+                var abortedForTakeover = false
                 for index in 0..<Int(count) {
+                    if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                        channel.inputWanted = false
+                        channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                        abortedForTakeover = true
+                        break
+                    }
                     _ = channel.inputEngine.process(DMInputEventValue(buffer[index]), displayBounds: bounds)
                 }
                 syncMomentumTimer()
+                if abortedForTakeover { break }
             } else {
                 if shouldWakeDisplayOnInput && !wokeDisplay {
                     wokeDisplay = true
@@ -1340,17 +1363,33 @@ extension AppController {
 
         var penBuffer = [DMPenInputEvent](repeating: DMPenInputEvent(), count: 64)
         while true {
+            var batchGen: UInt64 = 0
             let penCount = penBuffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
                 guard let base = pointer.baseAddress else { return 0 }
-                return dm_bridge_take_pen_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+                return dm_bridge_take_pen_input_with_gen_for_link(
+                    bridge, channel.linkID, base, Int32(pointer.count), &batchGen
+                )
             }
             if penCount <= 0 { break }
+            if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                channel.inputWanted = false
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                break
+            }
             if canInject {
+                var abortedForTakeover = false
                 for index in 0..<Int(penCount) {
+                    if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                        channel.inputWanted = false
+                        channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                        abortedForTakeover = true
+                        break
+                    }
                     let event = DMPenInputEventValue(penBuffer[index])
                     let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: event.isDrawingTabletSurface)
                     _ = channel.inputEngine.processPen(event, displayBounds: bounds)
                 }
+                if abortedForTakeover { break }
             } else if shouldWakeDisplayOnInput && !wokeDisplay {
                 wokeDisplay = true
                 powerKeepAlive.declareUserActivityToWakeDisplay()

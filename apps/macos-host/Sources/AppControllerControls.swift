@@ -410,14 +410,6 @@ extension AppController {
         let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
         let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
         let capStats = target.capture?.statsSnapshot()
-        let currentIdlePaced = capStats?.idlePacedFrames ?? 0
-        if currentIdlePaced > target.lastObservedIdlePacedFrames {
-            target.lastObservedIdlePacedFrames = currentIdlePaced
-            target.lastIdleAdvanceUptime = nowUptime
-        } else if currentIdlePaced < target.lastObservedIdlePacedFrames {
-            target.lastObservedIdlePacedFrames = currentIdlePaced
-            target.lastIdleAdvanceUptime = 0
-        }
         let backlogDrops = snap?.framesDroppedBacklog ?? 0
         let backlogIncreased = backlogDrops > target.lastObservedBacklogDrops
         target.lastObservedBacklogDrops = backlogDrops
@@ -426,8 +418,11 @@ extension AppController {
         target.lastObservedBackpressureWaits = backpressureWaits
 
         let idlePacingEnabled = (idleFrameRatePolicy != .off)
-        let hasRecentIdleFrame = target.lastIdleAdvanceUptime > 0 &&
-            (nowUptime - target.lastIdleAdvanceUptime) <= 2.5
+        let hasRecentIdleOutput = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
+            lastIdleSubmittedUptime: capStats?.lastIdleSubmittedUptime ?? 0,
+            nowUptime: nowUptime
+        )
         let hasActiveAnomaly =
             backlogIncreased ||
             backpressureIncreased ||
@@ -440,7 +435,7 @@ extension AppController {
             streaming: streaming,
             hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
             idlePacingEnabled: idlePacingEnabled,
-            hasRecentIdleFrame: hasRecentIdleFrame,
+            hasRecentIdleFrame: hasRecentIdleOutput,
             hasActiveAnomaly: hasActiveAnomaly
         )
         let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
