@@ -288,6 +288,7 @@ struct LanLinkMetrics {
   bool udp_open{false};
   LanUdpState udp_state{LanUdpState::Idle};
   LanUdpFallbackReason first_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpFallbackReason active_fallback_reason{LanUdpFallbackReason::None};
   LanUdpFallbackReason latest_fallback_reason{LanUdpFallbackReason::None};
   LanUdpBindTimeoutPath host_bind_timeout_path{LanUdpBindTimeoutPath::None};
   std::uint64_t udp_open_failed_events{0};
@@ -303,8 +304,12 @@ struct LanLinkMetrics {
   std::uint64_t fallback_host_bind_timeout_frames{0};
   bool has_diag_origin_ns{false};
   std::uint64_t diag_origin_ns{0};
+  bool has_first_config_received_ns{false};
+  std::uint64_t first_config_received_ns{0};
   bool has_config_received_ns{false};
   std::uint64_t last_config_received_ns{0};
+  bool has_first_config_ack_generated_ns{false};
+  std::uint64_t first_config_ack_generated_ns{0};
   bool has_config_ack_ns{false};
   std::uint64_t last_config_ack_ns{0};
   bool has_bind_verified_ns{false};
@@ -325,8 +330,11 @@ struct LanLinkMetrics {
 
 // Formats observation-only UDP lifecycle & fallback diagnostics for Host logs
 // and diagnostic summaries. Never includes keys, nonces, or sensitive data.
+// When `has_external_origin_ns` is true, all relative timestamps use the
+// caller-supplied steady_clock connection origin instead of `diag_origin_ns`.
 [[nodiscard]] std::string format_lan_udp_diagnostics(
-    const LanLinkMetrics& metrics);
+    const LanLinkMetrics& metrics, bool has_external_origin_ns = false,
+    std::uint64_t external_origin_ns = 0);
 
 // Pure accounting state for a single fragmented UDP video frame send loop.
 struct LanUdpFrameSendAccounting {
@@ -490,7 +498,7 @@ class LanUdpVideoSender {
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;
   const std::uint32_t configured_max_bitrate_kbps_;
-  void reset_stream_metrics_locked() noexcept;
+  void reset_stream_metrics_locked(bool stream_changed) noexcept;
   void anchor_diag_origin_locked(std::uint64_t now_ns) noexcept;
   void record_fallback_locked(LanUdpFallbackReason reason,
                               std::uint64_t now_ns) noexcept;
@@ -509,6 +517,7 @@ class LanUdpVideoSender {
   bool local_udp_open_failed_{false};
   bool host_bind_timeout_latched_{false};
   bool late_bind_recorded_{false};
+  LanUdpFallbackReason current_fallback_reason_{LanUdpFallbackReason::None};
   std::string bound_peer_ip_;
   std::uint16_t bound_peer_port_{0};
   std::optional<std::uint64_t> config_ack_ns_;

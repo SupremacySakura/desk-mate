@@ -198,7 +198,7 @@ void HostController::ensure_capture_for_channel(
       unknown_dr_fb);
   const bool peer_supports_hdr10 = sync_in.peer_supports_hdr10;
   const bool usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();
-  const auto cached_vdd_backend = vdd_status_cached(false).backend;
+  const auto eval_vdd_backend = vdd_status_cached(false).backend;
   const auto now_ns = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
@@ -262,7 +262,7 @@ void HostController::ensure_capture_for_channel(
     desired_cfg.monitor_adapter_high = desired_adapter_high;
     desired_cfg.monitor_target_id = desired_target_id;
     desired_cfg.is_virtual_display = desired_is_virtual;
-    desired_cfg.vdd_backend = cached_vdd_backend;
+    desired_cfg.vdd_backend = eval_vdd_backend;
     desired_cfg.requested_color_mode = color_prof.color_mode;
     desired_cfg.requested_dynamic_range_raw =
         color_req.requested_dynamic_range_raw;
@@ -919,7 +919,7 @@ void HostController::ensure_capture_for_channel(
     return last_ns > 0 && (now_ns - last_ns) < 10'000'000'000LL;
   });
   cap_opts.is_virtual_display = active_monitor_is_virtual;
-  cap_opts.vdd_backend = cached_vdd_backend;
+  cap_opts.vdd_backend = vdd_status_cached(false).backend;
   const auto expected_pf = cap_opts.pixel_format;
   const auto expected_work_mode = work_mode;
   const auto expected_w = static_cast<std::uint16_t>(cap_opts.width);

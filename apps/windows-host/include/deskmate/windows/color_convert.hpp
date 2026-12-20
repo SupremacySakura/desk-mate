@@ -308,6 +308,7 @@ struct CaptureLifecycleDiagnostics {
   std::uint64_t last_first_frame_after_start_rel_ns{0};
   bool has_last_frame_gap{false};
   std::uint64_t last_frame_gap_ns{0};
+  bool has_max_frame_gap{false};
   std::uint64_t max_frame_gap_ns{0};
   std::array<CaptureDiagEvent, kMaxCaptureDiagEvents> events{};
   std::size_t event_head{0};

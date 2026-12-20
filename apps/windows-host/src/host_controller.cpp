@@ -1515,7 +1515,9 @@ std::string HostController::build_diagnostic_locked() const {
        << " streamMismatch=" << lan.fallback_stream_mismatch_frames
        << " sendError=" << lan.fallback_send_error_frames << "]";
     if (ch->is_lan) {
-      ss << " " << deskmate::platform::format_lan_udp_diagnostics(lan);
+      ss << " "
+         << deskmate::platform::format_lan_udp_diagnostics(
+                lan, ch->capture_diag.has_origin, ch->capture_diag.origin_ns);
     }
     const std::uint64_t live_last_frame_ns =
         ch->last_encoded_frame_ns.load(std::memory_order_acquire);

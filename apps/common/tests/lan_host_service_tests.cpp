@@ -2131,6 +2131,162 @@ void test_lan_udp_fallback_diagnostics_lifecycle_and_conservation() {
     CHECK(m_reset.rx_bitrate_kbps == 20000U);
     CHECK(m_reset.target_bitrate_kbps == target_before);
   }
+
+  // 6. Common non-zero connection origin alignment (+4500ms cfg, +5100ms host
+  //    timeout, +5700ms client flag) and timestamp zero support.
+  {
+    LanUdpVideoSender sender(udp_key, 0x66778899U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    constexpr std::uint64_t kConnOriginNs = 10'000'000'000ULL;
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 7;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40007;
+    (void)sender.handle_video_config(cfg, kConnOriginNs + 4'500'000'000ULL);
+    (void)sender.pump_bind_packets(kConnOriginNs + 5'100'000'000ULL);
+    LanVideoConfigMessage client_fb = cfg;
+    client_fb.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(client_fb, kConnOriginNs + 5'700'000'000ULL);
+    const auto m = sender.metrics();
+    CHECK(m.has_first_config_received_ns);
+    CHECK(m.first_config_received_ns == kConnOriginNs + 4'500'000'000ULL);
+    CHECK(m.last_config_received_ns == kConnOriginNs + 5'700'000'000ULL);
+    CHECK(m.has_first_config_ack_generated_ns);
+    CHECK(m.first_config_ack_generated_ns == kConnOriginNs + 4'500'000'000ULL);
+    CHECK(m.last_config_ack_ns == kConnOriginNs + 5'700'000'000ULL);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    const std::string aligned =
+        format_lan_udp_diagnostics(m, true, kConnOriginNs);
+    std::cout << "[R1-DIAG] aligned-origin: " << aligned << "\n";
+    CHECK(aligned.find("firstCfgMs=4500.0") != std::string::npos);
+    CHECK(aligned.find("cfgMs=5700.0") != std::string::npos);
+    CHECK(aligned.find("firstAckGenMs=4500.0") != std::string::npos);
+    CHECK(aligned.find("ackGenMs=5700.0") != std::string::npos);
+    CHECK(aligned.find("firstFb=host_bind_timeout") != std::string::npos);
+    CHECK(aligned.find("activeFb=host_bind_timeout") != std::string::npos);
+    CHECK(aligned.find("latestFb=client_fallback_tcp_flag") !=
+          std::string::npos);
+    CHECK(aligned.find("firstFbMs=5100.0") != std::string::npos);
+    CHECK(aligned.find("timeoutMs=5100.0") != std::string::npos);
+    CHECK(aligned.find("latestFbMs=5700.0") != std::string::npos);
+    CHECK(aligned.find(key_hex) == std::string::npos);
+
+    // Stream change preserves connection origin (standalone default mode too).
+    LanVideoConfigMessage s8 = cfg;
+    s8.video_stream_id = 8;
+    s8.key_epoch = 1;
+    s8.flags = 0;
+    (void)sender.handle_video_config(s8, kConnOriginNs + 6'200'000'000ULL);
+    const auto m8 = sender.metrics();
+    CHECK(m8.has_diag_origin_ns);
+    CHECK(m8.diag_origin_ns == kConnOriginNs + 4'500'000'000ULL);
+    const std::string s8_aligned =
+        format_lan_udp_diagnostics(m8, true, kConnOriginNs);
+    CHECK(s8_aligned.find("firstCfgMs=6200.0") != std::string::npos);
+    CHECK(s8_aligned.find("firstAckGenMs=6200.0") != std::string::npos);
+
+    // Timestamp zero validity bit support.
+    LanUdpVideoSender zero_sender(udp_key, 0x77889900U);
+    CHECK(zero_sender.start(0, true, "127.0.0.1"));
+    (void)zero_sender.handle_video_config(cfg, 0ULL);
+    const auto mz = zero_sender.metrics();
+    CHECK(mz.has_diag_origin_ns && mz.diag_origin_ns == 0ULL);
+    CHECK(mz.has_first_config_received_ns && mz.first_config_received_ns == 0ULL);
+    CHECK(mz.has_first_config_ack_generated_ns &&
+          mz.first_config_ack_generated_ns == 0ULL);
+    const std::string ztext = format_lan_udp_diagnostics(mz);
+    CHECK(ztext.find("firstCfgMs=0.0") != std::string::npos);
+    CHECK(ztext.find("firstAckGenMs=0.0") != std::string::npos);
+  }
+
+  // 7. Same-stream client fallback -> re-negotiate UDP -> timeout (round 1) ->
+  //    re-negotiate UDP -> timeout (round 2) without pump/send double-count;
+  //    and host timeout -> reset_stream_metrics() -> continued fallback frames.
+  {
+    LanUdpVideoSender sender(udp_key, 0x8899AABB);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    constexpr std::uint64_t kOrigin = 20'000'000'000ULL;
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 3;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40009;
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, kOrigin + 100'000'000ULL);
+    CHECK(sender.metrics().first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  kOrigin + 110'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(sender.metrics().fallback_client_flag_frames == 1U);
+    CHECK(sender.metrics().fallback_host_bind_timeout_frames == 0U);
+
+    // Same-stream re-negotiate UDP (clears active episode & timeout latch).
+    cfg.flags = 0;
+    (void)sender.handle_video_config(cfg, kOrigin + 200'000'000ULL);
+    CHECK(!sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::None);
+    CHECK(sender.metrics().udp_state == LanUdpState::AwaitingBind);
+    CHECK(sender.metrics().first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    // Timeout round 1 via pump_bind_packets, then send_video_frame must NOT double-count.
+    (void)sender.pump_bind_packets(kOrigin + 800'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 2000, true, false,
+                                  kOrigin + 810'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    auto m1 = sender.metrics();
+    CHECK(m1.host_bind_timeout_events == 1U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m1.latest_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m1.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m1.fallback_config_frames == 2U);
+    CHECK(m1.fallback_client_flag_frames == 1U);
+    CHECK(m1.fallback_host_bind_timeout_frames == 1U);
+
+    // Same-stream re-negotiate UDP again -> timeout round 2 via send_video_frame.
+    cfg.flags = 0;
+    (void)sender.handle_video_config(cfg, kOrigin + 1'000'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 3000, true, false,
+                                  kOrigin + 1'600'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(kOrigin + 1'610'000'000ULL);
+    auto m2 = sender.metrics();
+    CHECK(m2.host_bind_timeout_events == 2U);
+    CHECK(m2.host_bind_timeout_path == LanUdpBindTimeoutPath::SendVideoFrame);
+    CHECK(m2.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m2.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m2.fallback_config_frames == 3U);
+    CHECK(m2.fallback_client_flag_frames == 1U);
+    CHECK(m2.fallback_host_bind_timeout_frames == 2U);
+    std::cout << "[R1-DIAG] same-stream-reneg-timeout-x2: "
+              << format_lan_udp_diagnostics(m2, true, kOrigin) << "\n";
+
+    // reset_stream_metrics() while still fallback_tcp_ (HostBindTimeout):
+    // must keep active_fallback_reason & state & frame breakdown accurate.
+    sender.reset_stream_metrics();
+    CHECK(sender.send_video_frame(small_frame, 4000, true, false,
+                                  kOrigin + 1'700'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(kOrigin + 1'710'000'000ULL);
+    auto mr = sender.metrics();
+    CHECK(mr.fallback_tcp);
+    CHECK(mr.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(mr.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(mr.host_bind_timeout_events == 0U);  // Reset cleared historical counter, latch prevented re-count.
+    CHECK(mr.fallback_config_frames == 1U);
+    CHECK(mr.fallback_host_bind_timeout_frames == 1U);
+    CHECK(mr.fallback_client_flag_frames == 0U);
+    std::cout << "[R1-DIAG] post-reset-still-fallback: "
+              << format_lan_udp_diagnostics(mr, true, kOrigin) << "\n";
+  }
 }
 
 }  // namespace

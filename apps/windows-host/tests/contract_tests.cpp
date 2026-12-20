@@ -7386,14 +7386,60 @@ void test_capture_color_request_and_lan_equiv_reuse_matrix() {
     CHECK(text_after_restart.find("frameGapMs=380.0") != std::string::npos);
     CHECK(text_after_restart.find("maxFrameGapMs=380.0") != std::string::npos);
 
-    // Failed restart records start_failed and clears awaiting_first_frame_after_start.
+    // Next restart begins (waiting): current-round done/dur/firstFrame/gap MUST
+    // clear to none while historical maxFrameGapMs stays 380.0.
     diag.record_start_begin(t0 + 5'300'000'000ULL,
                             CaptureRestartReason::ForceRestart, 3U, true,
                             t0 + 5'200'000'000ULL);
+    CHECK(!diag.has_last_start_done);
+    CHECK(diag.last_start_duration_ns == 0U);
+    CHECK(!diag.has_last_first_frame_after_start);
+    CHECK(!diag.has_last_frame_gap);
+    CHECK(diag.has_max_frame_gap);
+    CHECK(diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_waiting = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    std::printf("[R1-DIAG] capture-waiting: %s\n", text_waiting.c_str());
+    CHECK(text_waiting.find("startDoneMs=none") != std::string::npos);
+    CHECK(text_waiting.find("startDurMs=none") != std::string::npos);
+    CHECK(text_waiting.find("firstFrameAfterMs=none") != std::string::npos);
+    CHECK(text_waiting.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_waiting.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Failed restart records this round's done/dur and start_failed, clears
+    // awaiting_first_frame_after_start, keeps frameGapMs=none and maxFrameGapMs=380.0.
     diag.record_start_finish(t0 + 5'420'000'000ULL, false,
                              CaptureRestartReason::ForceRestart, 3U);
     CHECK(diag.start_failed == 1U);
     CHECK(!diag.awaiting_first_frame_after_start);
+    CHECK(diag.last_start_duration_ns == 120'000'000ULL);
+    CHECK(!diag.has_last_frame_gap);
+    CHECK(diag.has_max_frame_gap && diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_failed = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    std::printf("[R1-DIAG] capture-failed: %s\n", text_failed.c_str());
+    CHECK(text_failed.find("startDurMs=120.0") != std::string::npos);
+    CHECK(text_failed.find("firstFrameAfterMs=none") != std::string::npos);
+    CHECK(text_failed.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_failed.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Recovery restart succeeds with smaller gap (150ms): frameGapMs=150.0,
+    // maxFrameGapMs stays 380.0.
+    diag.record_start_begin(t0 + 5'500'000'000ULL,
+                            CaptureRestartReason::CaptureNotRunning, 3U, true,
+                            t0 + 5'450'000'000ULL);
+    diag.record_start_finish(t0 + 5'560'000'000ULL, true,
+                             CaptureRestartReason::CaptureNotRunning, 3U);
+    diag.record_first_frame_after_start(t0 + 5'600'000'000ULL);
+    CHECK(diag.has_last_frame_gap);
+    CHECK(diag.last_frame_gap_ns == 150'000'000ULL);
+    CHECK(diag.has_max_frame_gap && diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_recovered = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'610'000'000ULL);
+    std::printf("[R1-DIAG] capture-recovered: %s\n", text_recovered.c_str());
+    CHECK(text_recovered.find("startDurMs=60.0") != std::string::npos);
+    CHECK(text_recovered.find("frameGapMs=150.0") != std::string::npos);
+    CHECK(text_recovered.find("maxFrameGapMs=380.0") != std::string::npos);
 
     // Bounded ring buffer: push more than kMaxCaptureDiagEvents events.
     for (std::uint64_t i = 0; i < 20; ++i) {

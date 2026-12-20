@@ -858,6 +858,13 @@ void CaptureLifecycleDiagnostics::record_start_begin(
   last_color_rev = color_rev;
   has_last_start_begin = true;
   last_start_begin_rel_ns = rel;
+  has_last_start_done = false;
+  last_start_done_rel_ns = 0U;
+  last_start_duration_ns = 0U;
+  has_last_first_frame_after_start = false;
+  last_first_frame_after_start_rel_ns = 0U;
+  has_last_frame_gap = false;
+  last_frame_gap_ns = 0U;
   has_last_frame_before_restart = has_last_frame_before;
   last_frame_before_restart_rel_ns =
       has_last_frame_before ? rel_from_origin(last_frame_before_ns) : 0U;
@@ -909,6 +916,7 @@ void CaptureLifecycleDiagnostics::record_first_frame_after_start(
     const std::uint64_t gap = rel - last_frame_before_restart_rel_ns;
     has_last_frame_gap = true;
     last_frame_gap_ns = gap;
+    has_max_frame_gap = true;
     max_frame_gap_ns = std::max(max_frame_gap_ns, gap);
   }
 }
@@ -970,7 +978,7 @@ std::string format_capture_lifecycle_diagnostic(
      << " frameGapMs="
      << fmt_rel_ms(diag.has_last_frame_gap, diag.last_frame_gap_ns)
      << " maxFrameGapMs="
-     << fmt_rel_ms(diag.has_last_frame_gap, diag.max_frame_gap_ns)
+     << fmt_rel_ms(diag.has_max_frame_gap, diag.max_frame_gap_ns)
      << " lastFrameMs=" << fmt_rel_ms(has_live_last_frame && diag.has_origin,
                                       live_rel);
   if (diag.event_count > 0U) {
