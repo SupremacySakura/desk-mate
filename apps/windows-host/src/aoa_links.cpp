@@ -1209,6 +1209,10 @@ void SessionLink::pump() {
     }
   }
   session_->pump();
+  if (local_transport->is_lan_silenced()) {
+    (void)session_->take_ordered_input_and_text();
+    (void)session_->take_pen_input_events();
+  }
   observe_config_first_frame_locked();
   if (lan_udp != nullptr) {
     lan_udp->set_stream_bitrate_limit_mbps(
@@ -1266,8 +1270,13 @@ deskmate::platform::LanLinkMetrics SessionLink::lan_metrics() const {
 }
 
 void SessionLink::set_lan_silenced(bool silenced) {
-  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
-    local_transport->set_lan_silenced(silenced);
+  std::lock_guard lock(session_mutex_);
+  if (transport_ != nullptr) {
+    transport_->set_lan_silenced(silenced);
+  }
+  if (silenced && session_ != nullptr) {
+    (void)session_->take_ordered_input_and_text();
+    (void)session_->take_pen_input_events();
   }
 }
 

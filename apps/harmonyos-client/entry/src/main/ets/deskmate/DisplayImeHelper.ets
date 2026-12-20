@@ -192,3 +192,35 @@ export function mapTextToAsciiHidFallback(text: string): DisplayImeAsciiFallback
     hasNonAscii: hasNonAscii
   };
 }
+
+export interface DisplayImeHidKeyEvent {
+  usage: number;
+  down: boolean;
+  shiftActive: boolean;
+}
+
+export interface DisplayImeAsciiKeySequence {
+  events: Array<DisplayImeHidKeyEvent>;
+  hasNonAscii: boolean;
+}
+
+export function buildAsciiFallbackKeySequence(text: string): DisplayImeAsciiKeySequence {
+  const fallback: DisplayImeAsciiFallback = mapTextToAsciiHidFallback(text);
+  const events: Array<DisplayImeHidKeyEvent> = [];
+  for (let i = 0; i < fallback.strokes.length; i++) {
+    const stroke: DisplayImeHidStroke = fallback.strokes[i];
+    if (stroke.shift) {
+      events.push({ usage: 0xE1, down: true, shiftActive: true });
+      events.push({ usage: stroke.usage, down: true, shiftActive: true });
+      events.push({ usage: stroke.usage, down: false, shiftActive: true });
+      events.push({ usage: 0xE1, down: false, shiftActive: false });
+    } else {
+      events.push({ usage: stroke.usage, down: true, shiftActive: false });
+      events.push({ usage: stroke.usage, down: false, shiftActive: false });
+    }
+  }
+  return {
+    events: events,
+    hasNonAscii: fallback.hasNonAscii
+  };
+}

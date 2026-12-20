@@ -8218,7 +8218,8 @@ void test_windows_text_input_lan_silence_and_ordered_fifo() {
   CHECK(!items[1].is_text && items[1].input.keycode == 0x2AU);
   CHECK(items[2].is_text && items[2].text.text == "文");
 
-  // 2. Silenced LAN link must deny input_requested and drop text/ordered batches.
+  // 2. Silenced LAN link must deny input_requested and drop text/ordered batches
+  // immediately inside pump() so nothing replays after un-silencing.
   link.set_lan_silenced(true);
   CHECK(!link.input_requested());
   CHECK(device.send_text_input("silenced-win").has_value());
@@ -8227,13 +8228,39 @@ void test_windows_text_input_lan_silence_and_ordered_fifo() {
     device.pump();
     link.pump();
   }
+  // Un-silence BEFORE calling take_* — proves pump() itself discarded them!
+  link.set_lan_silenced(false);
+  CHECK(link.input_requested());
   CHECK(link.take_text_input_messages().empty());
   CHECK(link.take_ordered_input_and_text().empty());
 
-  // 3. After un-silencing, previously dropped messages must not replay.
+  // 3. Mid-batch silence transition: injecting item 1 flips lan_silenced=true,
+  // item 2 must be aborted immediately without being injected.
+  std::vector<deskmate::protocol::OrderedHostInputItem> two_texts;
+  {
+    deskmate::protocol::OrderedHostInputItem t1{};
+    t1.seq = 1;
+    t1.is_text = true;
+    t1.text.text = "first";
+    two_texts.push_back(t1);
+    deskmate::protocol::OrderedHostInputItem t2{};
+    t2.seq = 2;
+    t2.is_text = true;
+    t2.text.text = "second";
+    two_texts.push_back(t2);
+  }
+  std::vector<std::string> delivered;
+  (void)dispatch_ordered_input_and_pen_batch(
+      two_texts, {},
+      [&]() { return !link.is_lan_silenced() && link.input_requested(); },
+      [&](const deskmate::protocol::InputEvent&) {},
+      [&](std::string_view text) {
+        delivered.emplace_back(text);
+        link.set_lan_silenced(true);
+      },
+      [&](const deskmate::protocol::PenInputEvent&) {});
+  CHECK(delivered.size() == 1U && delivered[0] == "first");
   link.set_lan_silenced(false);
-  CHECK(link.input_requested());
-  CHECK(link.take_ordered_input_and_text().empty());
 }
 
 int main() {

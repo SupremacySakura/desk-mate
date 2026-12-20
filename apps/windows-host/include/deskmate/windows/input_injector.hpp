@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
 #include "deskmate/windows/multi_finger_gesture.hpp"
 
 #include <array>
@@ -223,6 +224,55 @@ class TouchInputSink {
 [[nodiscard]] std::vector<std::uint16_t> utf8_to_utf16_code_units(
     std::string_view utf8);
 [[nodiscard]] bool inject_text_input(std::string_view utf8);
+
+// Dispatches mixed ordered input/text and pen batches in FIFO order while
+// re-evaluating `can_inject_now()` immediately before every single item.
+template <typename CanInjectFn, typename InjectInputFn, typename InjectTextFn,
+          typename InjectPenFn>
+bool dispatch_ordered_input_and_pen_batch(
+    const std::vector<deskmate::protocol::OrderedHostInputItem>& ordered_batch,
+    const std::vector<deskmate::protocol::PenInputEvent>& pen_batch,
+    CanInjectFn&& can_inject_now, InjectInputFn&& inject_input,
+    InjectTextFn&& inject_text, InjectPenFn&& inject_pen) {
+  bool injected_pointer = false;
+  std::size_t ord_idx = 0;
+  std::size_t pen_idx = 0;
+  while (ord_idx < ordered_batch.size() && pen_idx < pen_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    if (ordered_batch[ord_idx].is_text) {
+      inject_text(ordered_batch[ord_idx++].text.text);
+    } else if (ordered_batch[ord_idx].input.timestamp_us <=
+               pen_batch[pen_idx].timestamp_us) {
+      inject_input(ordered_batch[ord_idx++].input);
+      injected_pointer = true;
+    } else {
+      inject_pen(pen_batch[pen_idx++]);
+      injected_pointer = true;
+    }
+  }
+  while (ord_idx < ordered_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    const auto& item = ordered_batch[ord_idx++];
+    if (item.is_text) {
+      inject_text(item.text.text);
+    } else {
+      inject_input(item.input);
+      injected_pointer = true;
+    }
+  }
+  while (pen_idx < pen_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    inject_pen(pen_batch[pen_idx++]);
+    injected_pointer = true;
+  }
+  return injected_pointer;
+}
 
 // Translates normalized client touch/scroll/key events into Windows input via
 // the 4 selectable interaction modes (Compatible Gestures, Single-Touch Only,

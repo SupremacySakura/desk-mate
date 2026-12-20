@@ -117,7 +117,7 @@ import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
 import { DisplayImeBar, DisplayImeSpecialKey } from '../components/DisplayImeBar';
-import { mapTextToAsciiHidFallback } from '../deskmate/DisplayImeHelper';
+import { buildAsciiFallbackKeySequence } from '../deskmate/DisplayImeHelper';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
 import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
@@ -2839,20 +2839,14 @@ struct Index {
       }
       return;
     }
-    const fallback = mapTextToAsciiHidFallback(text);
-    for (let i = 0; i < fallback.strokes.length; i++) {
-      const stroke = fallback.strokes[i];
-      if (stroke.shift) {
-        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, 0xE1);
-        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
-        native.sendInput(KEY_KIND, 0, HID_MOD_SHIFT, 0, 0, 0, 0, stroke.usage);
-        native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, 0xE1);
-      } else {
-        native.sendInput(KEY_KIND, 0, HID_FLAG_KEY_DOWN, 0, 0, 0, 0, stroke.usage);
-        native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, stroke.usage);
-      }
+    const sequence = buildAsciiFallbackKeySequence(text);
+    for (let i = 0; i < sequence.events.length; i++) {
+      const ev = sequence.events[i];
+      const modMask: number = ev.shiftActive ? HID_MOD_SHIFT : 0;
+      const flags: number = modMask | (ev.down ? HID_FLAG_KEY_DOWN : 0);
+      native.sendInput(KEY_KIND, 0, flags, 0, 0, 0, 0, ev.usage);
     }
-    if (fallback.hasNonAscii && !this.imeLegacyHintShownThisSession) {
+    if (sequence.hasNonAscii && !this.imeLegacyHintShownThisSession) {
       this.imeLegacyHintShownThisSession = true;
       this.showDisplayGestureToast(
         '电脑端版本较旧，仅支持英文按键；升级电脑端可支持中文输入法',

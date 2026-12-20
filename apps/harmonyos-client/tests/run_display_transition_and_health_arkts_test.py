@@ -794,7 +794,7 @@ def transpile_display_ime_helper(ets_source: str) -> str:
     js = re.sub(r"\bexport\s+", "", js)
     js = re.sub(r"\)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined\s*\{", ") {", js)
     js = re.sub(
-        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeSubmitResult|DisplayImeAsciiFallback|string|number|boolean)\s*\{",
+        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeSubmitResult|DisplayImeAsciiFallback|DisplayImeAsciiKeySequence|string|number|boolean)\s*\{",
         ") {",
         js,
     )
@@ -809,7 +809,7 @@ def transpile_display_ime_helper(ets_source: str) -> str:
         js,
     )
     js = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|number|boolean)\b",
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:DisplayImeAsciiFallback|DisplayImeHidStroke|string|number|boolean)\b",
         r"\1",
         js,
     )
@@ -855,8 +855,7 @@ def verify_display_ime_static_wiring() -> None:
         "DisplayImeBar({",
         "native.sendTextInput(",
         "rc !== 0",
-        "0xE1",
-        "mapTextToAsciiHidFallback(",
+        "buildAsciiFallbackKeySequence(",
         "this.displayImeOpen = false",
         "imeActive: this.displayImeOpen",
         "onToggleIme:",
@@ -874,6 +873,9 @@ def verify_display_ime_static_wiring() -> None:
         assert token in eng_hpp, f"device_engine.hpp missing '{token}'"
 
     eng_cpp = DEVICE_ENGINE_CPP.read_text(encoding="utf-8")
+    assert "0xE1" in DISPLAY_IME_HELPER_ETS.read_text(encoding="utf-8"), (
+        "DisplayImeHelper.ets must emit real Left Shift 0xE1 down/up for ASCII fallback"
+    )
     for token in (
         "DeviceEngine::SendTextInput",
         "kMaxTextInputBytes",
@@ -1181,6 +1183,18 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
   check(step2.kind === 'commit' && step2.text === 'b', 'ime_seq_b', JSON.stringify(step2));
   emitted.push(step2.text);
   check(emitted.join(',') === 'a,b', 'ime_seq_no_dup_ab', JSON.stringify(emitted));
+
+  // buildAsciiFallbackKeySequence("A!") must emit real Left Shift 0xE1 down/up around each shifted key.
+  const seq = buildAsciiFallbackKeySequence('A!');
+  check(!seq.hasNonAscii && seq.events.length === 8, 'ime_shift_seq_len', JSON.stringify(seq));
+  const expected = [
+    [0xE1, true], [0x04, true], [0x04, false], [0xE1, false],
+    [0xE1, true], [0x1E, true], [0x1E, false], [0xE1, false]
+  ];
+  for (let i = 0; i < expected.length; i++) {
+    check(seq.events[i].usage === expected[i][0] && seq.events[i].down === expected[i][1],
+      'ime_shift_seq_' + i, JSON.stringify(seq.events[i]));
+  }
 }
 """
     full_js = (

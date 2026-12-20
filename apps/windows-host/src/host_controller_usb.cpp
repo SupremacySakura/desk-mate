@@ -1402,51 +1402,29 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     // Route incoming reverse touch/key/text events in strict FIFO order.
     const auto ordered_batch = ch->session->take_ordered_input_and_text();
     const auto pen_batch = ch->session->take_pen_input();
-    if (!ordered_batch.empty() || !pen_batch.empty()) {
-      const bool allow = allow_input_.load(std::memory_order_acquire) &&
-                         !screen_locked_.load(std::memory_order_acquire) &&
-                         !ch->session->is_lan_silenced() &&
-                         ch->session->input_requested();
-      if (allow && ch->injector != nullptr) {
-        bool injected_pointer = false;
-        std::size_t ord_idx = 0;
-        std::size_t pen_idx = 0;
-        while (ord_idx < ordered_batch.size() && pen_idx < pen_batch.size()) {
-          if (ordered_batch[ord_idx].is_text) {
-            (void)inject_text_input(ordered_batch[ord_idx++].text.text);
-          } else if (ordered_batch[ord_idx].input.timestamp_us <=
-                     pen_batch[pen_idx].timestamp_us) {
+    if ((!ordered_batch.empty() || !pen_batch.empty()) &&
+        ch->injector != nullptr) {
+      auto can_inject_now = [&]() -> bool {
+        return allow_input_.load(std::memory_order_acquire) &&
+               !screen_locked_.load(std::memory_order_acquire) &&
+               !ch->session->is_lan_silenced() &&
+               ch->session->input_requested();
+      };
+      const bool injected_pointer = dispatch_ordered_input_and_pen_batch(
+          ordered_batch, pen_batch, can_inject_now,
+          [&](const deskmate::protocol::InputEvent& ev) {
             std::lock_guard ilock(ch->injector_mutex);
-            (void)ch->injector->inject(ordered_batch[ord_idx++].input);
-            injected_pointer = true;
-          } else {
+            (void)ch->injector->inject(ev);
+          },
+          [&](std::string_view text) { (void)inject_text_input(text); },
+          [&](const deskmate::protocol::PenInputEvent& pen) {
             std::lock_guard ilock(ch->injector_mutex);
-            (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
-            injected_pointer = true;
-          }
-        }
-        while (ord_idx < ordered_batch.size()) {
-          const auto& item = ordered_batch[ord_idx++];
-          if (item.is_text) {
-            (void)inject_text_input(item.text.text);
-          } else {
-            std::lock_guard ilock(ch->injector_mutex);
-            (void)ch->injector->inject(item.input);
-            injected_pointer = true;
-          }
-        }
-        if (pen_idx < pen_batch.size()) {
-          std::lock_guard ilock(ch->injector_mutex);
-          while (pen_idx < pen_batch.size()) {
-            (void)ch->injector->inject_pen(pen_batch[pen_idx++]);
-          }
-          injected_pointer = true;
-        }
-        if (injected_pointer &&
-            touch_mode_atomic_.load(std::memory_order_acquire) !=
-                TouchInputMode::NativeTouch) {
-          ch->last_mouse_ns.store(now_ns, std::memory_order_release);
-        }
+            (void)ch->injector->inject_pen(pen);
+          });
+      if (injected_pointer &&
+          touch_mode_atomic_.load(std::memory_order_acquire) !=
+              TouchInputMode::NativeTouch) {
+        ch->last_mouse_ns.store(now_ns, std::memory_order_release);
       }
     }
 

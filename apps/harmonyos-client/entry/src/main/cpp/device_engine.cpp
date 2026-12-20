@@ -2525,8 +2525,12 @@ void DeviceEngine::WorkerMain()
             clipboard_outbound_queue_.clear();
             clipboard_inbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
+            input_queue_.clear();
+            input_seq_queue_.clear();
+            has_pending_input_.store(false, std::memory_order_release);
             text_input_outbound_queue_.clear();
             text_input_seq_queue_.clear();
+            next_outbound_input_seq_ = 0;
             has_pending_text_input_.store(false, std::memory_order_release);
             ++mic_.session_gen;
             ++mic_.request_gen;
@@ -2538,6 +2542,7 @@ void DeviceEngine::WorkerMain()
             mic_.control_outbound_queue.clear();
             has_pending_mic_uplink_.store(false, std::memory_order_release);
             has_pending_mic_control_.store(false, std::memory_order_release);
+            session_state_ = "starting";
             tablet_target_width_ = 0;
             tablet_target_height_ = 0;
             touchbar_granted_mask_ = 0;
@@ -2578,6 +2583,15 @@ void DeviceEngine::WorkerMain()
                     std::lock_guard lock(mutex_);
                     last_error_ = std::string("poll failed: ") +
                                   std::strerror(errno);
+                    session_state_ = "reconnecting";
+                    host_capabilities_ = protocol::HostCapabilities{};
+                    input_queue_.clear();
+                    input_seq_queue_.clear();
+                    has_pending_input_.store(false, std::memory_order_release);
+                    text_input_outbound_queue_.clear();
+                    text_input_seq_queue_.clear();
+                    next_outbound_input_seq_ = 0;
+                    has_pending_text_input_.store(false, std::memory_order_release);
                 }
                 NoteDisconnectForObservation("io_poll_error");
                 is_io_failure = true;
@@ -2589,6 +2603,15 @@ void DeviceEngine::WorkerMain()
                 {
                     std::lock_guard lock(mutex_);
                     last_error_ = "accessory descriptor hung up";
+                    session_state_ = "disconnected";
+                    host_capabilities_ = protocol::HostCapabilities{};
+                    input_queue_.clear();
+                    input_seq_queue_.clear();
+                    has_pending_input_.store(false, std::memory_order_release);
+                    text_input_outbound_queue_.clear();
+                    text_input_seq_queue_.clear();
+                    next_outbound_input_seq_ = 0;
+                    has_pending_text_input_.store(false, std::memory_order_release);
                 }
                 NoteDisconnectForObservation("usb_hung_up");
                 hung_up = true;
@@ -3101,8 +3124,17 @@ void DeviceEngine::WorkerMain()
             clipboard_sync_negotiated_ = false;
             clipboard_outbound_queue_.clear();
             has_pending_clipboard_.store(false, std::memory_order_release);
+            session_state_ =
+                (rebuild && !hung_up && !stop_requested_.load())
+                    ? "reconnecting"
+                    : "disconnected";
+            host_capabilities_ = protocol::HostCapabilities{};
+            input_queue_.clear();
+            input_seq_queue_.clear();
+            has_pending_input_.store(false, std::memory_order_release);
             text_input_outbound_queue_.clear();
             text_input_seq_queue_.clear();
+            next_outbound_input_seq_ = 0;
             has_pending_text_input_.store(false, std::memory_order_release);
         }
         session_.reset();
@@ -3519,8 +3551,12 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         clipboard_outbound_queue_.clear();
         clipboard_inbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
+        input_queue_.clear();
+        input_seq_queue_.clear();
+        has_pending_input_.store(false, std::memory_order_release);
         text_input_outbound_queue_.clear();
         text_input_seq_queue_.clear();
+        next_outbound_input_seq_ = 0;
         has_pending_text_input_.store(false, std::memory_order_release);
         ++mic_.session_gen;
         ++mic_.request_gen;
@@ -4011,18 +4047,19 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     {
         std::lock_guard lock(mutex_);
         audio_active_ = false;
+        host_capabilities_ = protocol::HostCapabilities{};
         clipboard_sync_negotiated_ = false;
         clipboard_outbound_queue_.clear();
         has_pending_clipboard_.store(false, std::memory_order_release);
         text_input_outbound_queue_.clear();
         text_input_seq_queue_.clear();
+        next_outbound_input_seq_ = 0;
         has_pending_text_input_.store(false, std::memory_order_release);
         input_queue_.clear();
         input_seq_queue_.clear();
         has_pending_input_.store(false, std::memory_order_release);
-        if (reconnect && !stop_requested_.load()) {
-            session_state_ = "starting";
-        }
+        session_state_ =
+            (reconnect && !stop_requested_.load()) ? "starting" : "disconnected";
     }
     session_.reset();
     lan_client.disconnect();
