@@ -3135,6 +3135,7 @@ struct Index {
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
     this.recordLastWorkMode(this.activeWorkModeId);
     this.controlsExpanded = false;
+    this.closeDisplayKeyboard(true);
     this.displayTransition.beginModeSwitch(
       nextMode,
       baselineKeyframesRendered,

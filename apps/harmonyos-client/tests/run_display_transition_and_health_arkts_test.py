@@ -972,11 +972,54 @@ def verify_display_keyboard_static_wiring() -> None:
     ):
         assert required in index_src, f"Index.ets missing '{required}'"
 
-    # Verify closeDisplayKeyboard(true) is called across all exit/disconnect/lifecycle paths
+    # Verify closeDisplayKeyboard(true) is called across all exit/disconnect/lifecycle/mode-switch paths
     close_calls = index_src.count("this.closeDisplayKeyboard(true)")
-    assert close_calls >= 9, (
-        f"Index.ets must call closeDisplayKeyboard(true) on all exit/disconnect/hide/background/toggle paths (found {close_calls})"
+    assert close_calls >= 10, (
+        f"Index.ets must call closeDisplayKeyboard(true) on all exit/disconnect/hide/background/toggle/mirror-switch paths (found {close_calls})"
     )
+    close_fn = re.search(
+        r"private closeDisplayKeyboard\s*\(\s*releaseKeys:\s*boolean\s*=\s*true\s*\)\s*:\s*void\s*\{.*?\n  \}",
+        index_src,
+        re.DOTALL,
+    )
+    assert close_fn is not None, "Index.ets closeDisplayKeyboard() body not found"
+    close_body = close_fn.group(0)
+    for token in (
+        "if (!this.displayKeyboardOpen)",
+        "this.displayKeyboardOpen = false;",
+        "this.keyboardReleaseModifiersToken += 1;",
+        "if (releaseKeys)",
+        "native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);",
+    ):
+        assert token in close_body, f"Index.ets closeDisplayKeyboard() missing '{token}'"
+    assert (
+        close_body.index("if (!this.displayKeyboardOpen)")
+        < close_body.index("this.displayKeyboardOpen = false;")
+        < close_body.index("this.keyboardReleaseModifiersToken += 1;")
+        < close_body.index("if (releaseKeys)")
+        < close_body.index("native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);")
+    ), "Index.ets closeDisplayKeyboard() statement order must guard -> close -> bump token -> release-all"
+
+    mirror_fn = re.search(
+        r"private toggleMirrorModeInSession\s*\(\s*\)\s*:\s*void\s*\{.*?\n  \}",
+        index_src,
+        re.DOTALL,
+    )
+    assert mirror_fn is not None, "Index.ets toggleMirrorModeInSession() body not found"
+    mirror_body = mirror_fn.group(0)
+    assert "this.currentWorkMode === 3 ? 1 : 3" in mirror_body, (
+        "Index.ets toggleMirrorModeInSession() must toggle bidirectionally between extend(1) and mirror(3)"
+    )
+    assert "this.closeDisplayKeyboard(true);" in mirror_body, (
+        "Index.ets toggleMirrorModeInSession() must call this.closeDisplayKeyboard(true)"
+    )
+    assert "native.setWorkMode(nextMode);" in mirror_body, (
+        "Index.ets toggleMirrorModeInSession() must call native.setWorkMode(nextMode)"
+    )
+    assert (
+        mirror_body.index("this.closeDisplayKeyboard(true);")
+        < mirror_body.index("native.setWorkMode(nextMode);")
+    ), "Index.ets toggleMirrorModeInSession() must call closeDisplayKeyboard(true) before native.setWorkMode(nextMode)"
     on_back = re.search(r"onBackPress\s*\(\s*\)\s*:\s*boolean\s*\{.*?\n  \}", index_src, re.DOTALL)
     assert on_back and "this.page === 'display' && this.displayKeyboardOpen" in on_back.group(0) and "this.closeDisplayKeyboard(true);" in on_back.group(0), (
         "Index.ets onBackPress() must closeDisplayKeyboard(true) on display page"
@@ -1035,6 +1078,33 @@ def verify_display_keyboard_static_wiring() -> None:
     dts_src = DEVICE_INDEX_DTS.read_text(encoding="utf-8")
     assert "export const sendTextInput: (text: string) => number;" in dts_src
     print("PASS: static wiring for DisplayKeyboardOverlay + KeyboardPanel + DisplayHudOverlay + intact 0x1D NAPI verified")
+
+
+def extract_index_display_keyboard_methods_js(index_source: str) -> str:
+    close_match = re.search(
+        r"private\s+(closeDisplayKeyboard\s*\(.*?\n  \})",
+        index_source,
+        re.DOTALL,
+    )
+    mirror_match = re.search(
+        r"private\s+(toggleMirrorModeInSession\s*\(.*?\n  \})",
+        index_source,
+        re.DOTALL,
+    )
+    if not close_match or not mirror_match:
+        raise AssertionError("closeDisplayKeyboard / toggleMirrorModeInSession not found in Index.ets")
+    out = []
+    for raw in (close_match.group(1), mirror_match.group(1)):
+        js = "function " + raw
+        js = re.sub(r"\)\s*:\s*void\s*\{", ") {", js)
+        js = re.sub(r"releaseKeys\s*:\s*boolean\s*=\s*true", "releaseKeys = true", js)
+        js = re.sub(
+            r"\b(const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:EngineSnapshot\s*\|\s*undefined|number|boolean|string)\s*=",
+            r"\1 \2 =",
+            js,
+        )
+        out.append(js)
+    return "\n".join(out)
 
 
 def main() -> int:
@@ -1261,8 +1331,96 @@ if (failures > 0) {
 }
 print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT label tests passed");
 """
+    display_keyboard_methods_js = extract_index_display_keyboard_methods_js(index_src)
     display_keyboard_helper_js = transpile_display_keyboard_helper(
         DISPLAY_KEYBOARD_HELPER_ETS.read_text(encoding="utf-8")
+    )
+    display_keyboard_methods_prelude_js = r"""
+  const KEY_KIND = 6;
+  const HID_FLAG_RELEASE_ALL = 0x0008;
+  const events = [];
+  const native = {
+    sendInput: function(kind, a, flags, b, c, d, e, usage) {
+      events.push({ op: 'sendInput', kind: kind, flags: flags, usage: usage });
+    },
+    setWorkMode: function(mode) {
+      events.push({ op: 'setWorkMode', mode: mode });
+    },
+  };
+"""
+    display_keyboard_methods_test_js = r"""
+// Real Index.ets closeDisplayKeyboard() & toggleMirrorModeInSession() execution tests
+{
+  function makeCtx(workMode, open) {
+    return {
+      hostSupportsMirrorDisplay: true,
+      currentWorkMode: workMode,
+      displayKeyboardOpen: open,
+      keyboardReleaseModifiersToken: 0,
+      controlsExpanded: true,
+      bgKeepAliveSuppressedByCancel: true,
+      lastDisplayWorkMode: workMode,
+      activeWorkModeId: workMode === 3 ? 'mirror_display' : 'extend_display',
+      displayTransition: { beginModeSwitch: function() {} },
+      parseEngine: function() { return undefined; },
+      recordLastWorkMode: function() {},
+      syncDisplayTransitionUi: function() {},
+      showToast: function() {},
+      closeDisplayKeyboard: closeDisplayKeyboard,
+      toggleMirrorModeInSession: toggleMirrorModeInSession,
+    };
+  }
+
+  // Extend (1) -> Mirror (3) with keyboard open: closes, bumps token, sends HID_FLAG_RELEASE_ALL before setWorkMode(3)
+  events.length = 0;
+  const ctx1 = makeCtx(1, true);
+  ctx1.toggleMirrorModeInSession();
+  check(ctx1.currentWorkMode === 3, 'mirror_1_to_3_mode', 'expected mode 3');
+  check(ctx1.displayKeyboardOpen === false, 'mirror_1_to_3_closed', 'expected keyboard closed');
+  check(ctx1.controlsExpanded === false, 'mirror_1_to_3_hud', 'expected HUD collapsed');
+  check(ctx1.keyboardReleaseModifiersToken === 1, 'mirror_1_to_3_token', 'expected token 1');
+  check(events.length === 2 &&
+        events[0].op === 'sendInput' && events[0].kind === KEY_KIND && events[0].flags === HID_FLAG_RELEASE_ALL &&
+        events[1].op === 'setWorkMode' && events[1].mode === 3,
+        'mirror_1_to_3_order', 'unexpected events: ' + JSON.stringify(events));
+
+  // Mirror (3) -> Extend (1) with keyboard open: closes, bumps token, sends HID_FLAG_RELEASE_ALL before setWorkMode(1)
+  events.length = 0;
+  ctx1.displayKeyboardOpen = true;
+  ctx1.toggleMirrorModeInSession();
+  check(ctx1.currentWorkMode === 1, 'mirror_3_to_1_mode', 'expected mode 1');
+  check(ctx1.displayKeyboardOpen === false, 'mirror_3_to_1_closed', 'expected keyboard closed');
+  check(ctx1.keyboardReleaseModifiersToken === 2, 'mirror_3_to_1_token', 'expected token 2');
+  check(events.length === 2 &&
+        events[0].op === 'sendInput' && events[0].kind === KEY_KIND && events[0].flags === HID_FLAG_RELEASE_ALL &&
+        events[1].op === 'setWorkMode' && events[1].mode === 1,
+        'mirror_3_to_1_order', 'unexpected events: ' + JSON.stringify(events));
+
+  // Extend (1) -> Mirror (3) with keyboard already closed: no spurious release or token bump
+  events.length = 0;
+  const ctx2 = makeCtx(1, false);
+  ctx2.toggleMirrorModeInSession();
+  check(ctx2.currentWorkMode === 3, 'mirror_closed_mode', 'expected mode 3');
+  check(ctx2.keyboardReleaseModifiersToken === 0, 'mirror_closed_token', 'expected token unchanged at 0');
+  check(events.length === 1 && events[0].op === 'setWorkMode' && events[0].mode === 3,
+        'mirror_closed_events', 'unexpected events: ' + JSON.stringify(events));
+
+  // closeDisplayKeyboard(false): closes and bumps token without sending HID_FLAG_RELEASE_ALL
+  events.length = 0;
+  const ctx3 = makeCtx(1, true);
+  ctx3.closeDisplayKeyboard(false);
+  check(ctx3.displayKeyboardOpen === false && ctx3.keyboardReleaseModifiersToken === 1 && events.length === 0,
+        'close_no_release', 'expected close+token without sendInput, got ' + JSON.stringify(events));
+}
+"""
+    display_keyboard_methods_wrapped_js = (
+        "(function() {\n"
+        + display_keyboard_methods_prelude_js
+        + "\n"
+        + display_keyboard_methods_js
+        + "\n"
+        + display_keyboard_methods_test_js
+        + "\n})();\n"
     )
     display_keyboard_helper_test_js = r"""
 // DisplayKeyboardHelper unit tests
@@ -1353,6 +1511,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + rtt_test_js
         + "\n"
         + display_keyboard_helper_test_js
+        + "\n"
+        + display_keyboard_methods_wrapped_js
         + "\n"
         + epilogue
     )
