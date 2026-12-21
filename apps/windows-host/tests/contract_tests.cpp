@@ -9086,6 +9086,134 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     CHECK(life.drained());
   }
 
+  // A callback that fires synchronously from BeginGetEvent is deferred by the
+  // production lifecycle until the outer BeginGetEvent has returned. This
+  // verifies the re-entry path and that the subscription is not duplicated.
+  {
+    MftEventLifecycle life;
+    int begins = 0;
+    int handled = 0;
+    bool inside_begin = false;
+    const auto result = life.begin([&] {
+      ++begins;
+      if (begins > 1) return true;
+      inside_begin = true;
+      if (!invoke_mft_event_callback<int>(
+              life, [] { return std::optional<int>{1}; },
+              [&](int&) { ++handled; return true; },
+              [&] { ++begins; return true; })) {
+        ++failures;
+      }
+      inside_begin = false;
+      return true;
+    });
+    CHECK(result == MftEventLifecycle::BeginResult::Started);
+    CHECK(!inside_begin);
+    CHECK(handled == 1);
+    CHECK(begins == 2);
+    CHECK(life.pending_count() == 1);
+    life.request_close();
+    CHECK(!invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; },
+        [] { return true; }));
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+  }
+
+  // Exercise the production callback path as the encoder's wake notification:
+  // the waiter is parked until NeedInput/HaveOutput is handled, with no timer
+  // poll required to release it.
+  for (const int event_kind : {1, 2}) {
+    MftEventLifecycle life;
+    std::mutex wake_mutex;
+    std::condition_variable wake_cv;
+    bool woke = false;
+    int handled_kind = 0;
+    CHECK(life.begin([] { return true; }) == MftEventLifecycle::BeginResult::Started);
+    std::thread waiter([&] {
+      std::unique_lock lock(wake_mutex);
+      woke = wake_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return woke; });
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(invoke_mft_event_callback<int>(life,
+        [event_kind] { return std::optional<int>{event_kind}; },
+        [&](int& kind) {
+          handled_kind = kind;
+          { std::lock_guard lock(wake_mutex); woke = true; }
+          wake_cv.notify_one();
+          return true;
+        }, [] { return true; }));
+    waiter.join();
+    CHECK(woke);
+    CHECK(handled_kind == event_kind);
+    life.request_close();
+    (void)invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; }, [] { return true; });
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+  }
+
+  // A timed-out retirement remains tracked; once the late callback exits, the
+  // same lifecycle barrier permits the shutdown/cleanup action and queue erase.
+  {
+    MftEventLifecycle life;
+    CHECK(life.begin([] { return true; }) == MftEventLifecycle::BeginResult::Started);
+    life.request_close();
+    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
+    std::atomic<bool> retained{true};
+    std::atomic<bool> shutdown{false};
+    std::thread reaper([&] {
+      while (!life.wait_drained(std::chrono::milliseconds(2))) {}
+      shutdown.store(true, std::memory_order_release);
+      retained.store(false, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(retained.load(std::memory_order_acquire));
+    CHECK(!shutdown.load(std::memory_order_acquire));
+    CHECK(!invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; }, [] { return true; }));
+    reaper.join();
+    CHECK(shutdown.load(std::memory_order_acquire));
+    CHECK(!retained.load(std::memory_order_acquire));
+  }
+
+  // If close races an in-flight BeginGetEvent, the successful begin must not
+  // re-arm and the close barrier must finish after that callback is delivered.
+  {
+    MftEventLifecycle life;
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool entered = false;
+    bool proceed = false;
+    MftEventLifecycle::BeginResult begin_result{};
+    std::thread begin_thread([&] {
+      begin_result = life.begin([&] {
+        std::unique_lock lock(gate_mutex);
+        entered = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [&] { return proceed; });
+        return true;
+      });
+    });
+    {
+      std::unique_lock lock(gate_mutex);
+      CHECK(gate_cv.wait_for(lock, std::chrono::seconds(1), [&] { return entered; }));
+    }
+    life.request_close();
+    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
+    {
+      std::lock_guard lock(gate_mutex);
+      proceed = true;
+    }
+    gate_cv.notify_all();
+    begin_thread.join();
+    CHECK(begin_result == MftEventLifecycle::BeginResult::Closed);
+    CHECK(life.has_pending_request());
+    CHECK(!invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; },
+        [] { return true; }));
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+    CHECK(life.drained());
+  }
+
   // 1. MFT shutdown sequence strictly follows Microsoft Media Foundation order
   //    with no duplicate ActivateShutdownObject and no per-session MFShutdown.
   {

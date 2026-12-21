@@ -339,10 +339,39 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   static void stash_retired_mft_resources(
       const std::shared_ptr<RetiredMftResources>& resources) {
-    static std::mutex retired_mutex;
-    static std::vector<std::shared_ptr<RetiredMftResources>> retired_resources;
-    std::lock_guard lock(retired_mutex);
-    retired_resources.push_back(resources);
+    struct Reaper {
+      std::mutex mutex;
+      std::condition_variable cv;
+      std::deque<std::shared_ptr<RetiredMftResources>> queue;
+      Reaper() {
+        std::thread([this] {
+          const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+          for (;;) {
+            std::shared_ptr<RetiredMftResources> item;
+            {
+              std::unique_lock lock(mutex);
+              cv.wait(lock, [&] { return !queue.empty(); });
+              item = std::move(queue.front());
+              queue.pop_front();
+            }
+            if (item->event_state != nullptr &&
+                !item->event_state->lifecycle.wait_drained(
+                    std::chrono::milliseconds(250))) {
+              std::lock_guard lock(mutex);
+              queue.push_back(std::move(item));
+              cv.notify_one();
+              std::this_thread::sleep_for(std::chrono::milliseconds(250));
+              continue;
+            }
+            finish_retired_mft_resources(item);
+          }
+          if (SUCCEEDED(com_hr)) CoUninitialize();
+        }).detach();
+      }
+    };
+    static Reaper reaper;
+    { std::lock_guard lock(reaper.mutex); reaper.queue.push_back(resources); }
+    reaper.cv.notify_one();
   }
 
   static void finish_retired_mft_resources(
@@ -355,10 +384,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       // request_close() here also covers the timeout/reaper path.
       resources->event_state->lifecycle.request_close();
       if (!resources->event_state->lifecycle.wait_drained(
-              std::chrono::seconds(30))) {
-        stash_retired_mft_resources(resources);
-        return;
-      }
+              std::chrono::seconds(30))) return;
     }
     if (resources->encoder != nullptr) {
       (void)resources->encoder->ProcessMessage(
@@ -1406,7 +1432,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
     }
     encoder_.Reset();
-    event_state_.reset();
+    { std::lock_guard lock(event_state_mutex_); event_state_.reset(); }
     event_callback_.Reset();
     if (encoder_activate_ != nullptr) {
       (void)encoder_activate_->ShutdownObject();
@@ -2163,7 +2189,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     if (!running_.load(std::memory_order_acquire)) {
       return false;
     }
-    return WaitForSingleObject(work_event_.get(), timeout_ms) == WAIT_OBJECT_0 &&
+    std::shared_ptr<MftEventState> state;
+    { std::lock_guard lock(event_state_mutex_); state = event_state_; }
+    HANDLE handles[2] = {work_event_.get(), state ? state->wake_event : nullptr};
+    const DWORD count = handles[1] != nullptr ? 2U : 1U;
+    const DWORD result = WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
+    return result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + count &&
            running_.load(std::memory_order_acquire);
   }
 
@@ -4767,7 +4798,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       if (state->wake_event == nullptr) {
         return false;
       }
-      event_state_ = std::move(state);
+      { std::lock_guard lock(event_state_mutex_); event_state_ = std::move(state); }
     }
     if (event_callback_ == nullptr) {
       event_callback_.Attach(new MftEventCallback(event_state_));
@@ -4854,21 +4885,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       submitted_timestamps_us_.clear();
       awaiting_forced_idr_ = false;
       forced_idr_submitted_at_ = {};
-      try {
-        std::thread([retired]() {
-          const HRESULT com_hr =
-              CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-          finish_retired_mft_resources(retired);
-          if (SUCCEEDED(com_hr)) {
-            CoUninitialize();
-          }
-        }).detach();
-      } catch (...) {
-        stash_retired_mft_resources(retired);
-      }
+      stash_retired_mft_resources(retired);
       return false;
     }
-    event_state_.reset();
+    { std::lock_guard lock(event_state_mutex_); event_state_.reset(); }
     event_callback_.Reset();
     return true;
   }
@@ -5477,6 +5497,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::unique_ptr<void, EventHandleDeleter> work_event_;
   std::unique_ptr<void, EventHandleDeleter> capture_wait_event_;
   std::unique_ptr<void, EventHandleDeleter> pacing_timer_;
+  std::mutex event_state_mutex_;
   std::shared_ptr<MftEventState> event_state_;
   ComPtr<IMFAsyncCallback> event_callback_;
   std::chrono::steady_clock::time_point last_duplication_retry_{};
