@@ -46,7 +46,9 @@ DISPLAY_KEYBOARD_OVERLAY_ETS = ETS_ROOT / "components" / "DisplayKeyboardOverlay
 DISPLAY_KEYBOARD_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayKeyboardHelper.ets"
 LEGACY_DISPLAY_IME_BAR_ETS = ETS_ROOT / "components" / "DisplayImeBar.ets"
 LEGACY_DISPLAY_IME_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayImeHelper.ets"
+STUDIO_GLYPH_ETS = ETS_ROOT / "components" / "StudioGlyph.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
+STUDIO_GLYPH_LOCAL_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphLocalData.ets"
 DEVICE_ENGINE_HPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.hpp"
 DEVICE_ENGINE_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.cpp"
 NAPI_INIT_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "napi_init.cpp"
@@ -136,6 +138,14 @@ def extract_should_return_home_js(ui_models_source: str) -> str:
     return js
 
 
+def load_valid_glyph_names() -> set[str]:
+    shared_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
+    local_src = STUDIO_GLYPH_LOCAL_DATA_ETS.read_text(encoding="utf-8")
+    return set(re.findall(r"name:\s*'([^']+)'", shared_src)) | set(
+        re.findall(r"name:\s*'([^']+)'", local_src)
+    )
+
+
 def verify_step1_ui_and_wiring() -> None:
     controls_src = SETTINGS_CONTROLS_ETS.read_text(encoding="utf-8")
     settings_src = SETTINGS_VIEW_ETS.read_text(encoding="utf-8")
@@ -207,7 +217,7 @@ def verify_step1_ui_and_wiring() -> None:
     if hud_src.count("this.telemetryPillButton()") < 2:
         raise AssertionError("DisplayHudOverlay.ets telemetryPillButton() must appear on both left and right docks")
 
-    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_data_src))
+    valid_glyphs = load_valid_glyph_names()
     for gname in re.findall(r"StudioGlyph\(\s*\{[^}]*name:\s*'([^']+)'", hud_src, re.DOTALL):
         if gname not in valid_glyphs:
             raise AssertionError(f"DisplayHudOverlay.ets uses unknown StudioGlyph name: {gname}")
@@ -226,7 +236,7 @@ def verify_step1_ui_and_wiring() -> None:
 
 def verify_step2_ui_and_wiring() -> None:
     glyph_data_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
-    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_data_src))
+    valid_glyphs = load_valid_glyph_names()
     mode_grid_src = MODE_GRID_VIEW_ETS.read_text(encoding="utf-8")
     hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
     index_src = INDEX_ETS.read_text(encoding="utf-8")
@@ -813,10 +823,39 @@ def verify_display_keyboard_static_wiring() -> None:
     ):
         assert token in helper_src, f"DisplayKeyboardHelper.ets missing '{token}'"
 
-    # 3. StudioGlyphData.ets defines 'keyboard'
+    # 3. StudioGlyphData.ets has generated 'keyboard'; StudioGlyphLocalData.ets preserves 15 local glyphs
     glyph_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
-    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_src))
-    assert "keyboard" in valid_glyphs, "StudioGlyphData.ets missing 'keyboard' glyph"
+    shared_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_src))
+    assert "keyboard" in shared_glyphs, "StudioGlyphData.ets missing 'keyboard' glyph"
+    local_glyph_src = STUDIO_GLYPH_LOCAL_DATA_ETS.read_text(encoding="utf-8")
+    local_glyphs = set(re.findall(r"name:\s*'([^']+)'", local_glyph_src))
+    expected_local = {
+        "wifi",
+        "pen",
+        "clipboard",
+        "palette",
+        "scan",
+        "plus",
+        "grid",
+        "list",
+        "windows",
+        "macos",
+        "logo",
+        "extend-mode",
+        "mirror-mode",
+        "trackpad-mode",
+        "play-solid",
+    }
+    missing_local = sorted(expected_local - local_glyphs)
+    assert not missing_local, f"StudioGlyphLocalData.ets missing local glyphs: {missing_local}"
+    studio_glyph_src = STUDIO_GLYPH_ETS.read_text(encoding="utf-8")
+    assert "STUDIO_LOCAL_GLYPHS" in studio_glyph_src, (
+        "StudioGlyph.ets must search STUDIO_LOCAL_GLYPHS after STUDIO_GLYPHS"
+    )
+    assert studio_glyph_src.index("STUDIO_GLYPHS.find(") < studio_glyph_src.index("STUDIO_LOCAL_GLYPHS.find("), (
+        "StudioGlyph.ets must search STUDIO_GLYPHS before STUDIO_LOCAL_GLYPHS"
+    )
+    valid_glyphs = shared_glyphs | local_glyphs
 
     # 4. DisplayHudOverlay.ets replaces '输入法' with '键盘' while keeping '键鼠' symmetric
     hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
@@ -890,7 +929,7 @@ def verify_display_keyboard_static_wiring() -> None:
         "'半透明'",
         "'实色'",
         "'收起'",
-        ".hitTestBehavior(HitTestMode.Block)",
+        ".hitTestBehavior(HitTestMode.Default)",
         ".onTouch(() => {",
         ".onClick(() => {",
         ".hitTestBehavior(HitTestMode.None)",
@@ -898,6 +937,9 @@ def verify_display_keyboard_static_wiring() -> None:
         "onAreaChange(",
     ):
         assert required in ov_src, f"DisplayKeyboardOverlay.ets missing '{required}'"
+    assert "HitTestMode.Block" not in ov_src, (
+        "DisplayKeyboardOverlay.ets must not use HitTestMode.Block on containers with child controls"
+    )
     assert not re.search(r":\s*any\b", ov_src), "DisplayKeyboardOverlay.ets must not use 'any'"
 
     # 7. Index.ets wiring, zero outer modifier on DisplayKeyboardOverlay, and all closeDisplayKeyboard(true) paths

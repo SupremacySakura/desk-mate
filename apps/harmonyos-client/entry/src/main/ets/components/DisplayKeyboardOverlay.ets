@@ -284,7 +284,7 @@ export struct DisplayKeyboardOverlay {
         right: this.padRight,
         bottom: this.padBottom
       })
-      .hitTestBehavior(HitTestMode.Block)
+      .hitTestBehavior(HitTestMode.Default)
       .onTouch(() => {
         // Consume touches inside the keyboard deck so they never pass through to the display canvas.
       })

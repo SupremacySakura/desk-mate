@@ -1,5 +1,6 @@
 import { display } from '@kit.ArkUI';
 import { STUDIO_GLYPHS, StudioGlyphDefinition } from './StudioGlyphData';
+import { STUDIO_LOCAL_GLYPHS } from './StudioGlyphLocalData';
 
 const DESIGN_VIEWBOX_SIZE: number = 24;
 const SVG_TOKEN_PATTERN: RegExp =
@@ -85,6 +86,11 @@ export struct StudioGlyph {
       STUDIO_GLYPHS.find((glyph: StudioGlyphDefinition) => glyph.name === this.name);
     if (found !== undefined) {
       return found;
+    }
+    const localFound: StudioGlyphDefinition | undefined =
+      STUDIO_LOCAL_GLYPHS.find((glyph: StudioGlyphDefinition) => glyph.name === this.name);
+    if (localFound !== undefined) {
+      return localFound;
     }
     const fallback: StudioGlyphDefinition | undefined =
       STUDIO_GLYPHS.find((glyph: StudioGlyphDefinition) => glyph.name === 'info');

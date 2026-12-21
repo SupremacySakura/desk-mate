@@ -34,7 +34,7 @@ OUTPUT_PATH = (
 )
 
 VIEWBOX = (0.0, 0.0, 24.0, 24.0)
-EXPECTED_ICON_COUNT = 40
+EXPECTED_ICON_COUNT = 41
 STYLE_KEYS = (
     "fill",
     "stroke",
