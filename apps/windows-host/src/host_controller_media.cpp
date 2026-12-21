@@ -59,22 +59,13 @@ void HostController::ensure_capture_for_channel(
 
   if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
     stop_capture_for_channel_locked(ch);
-    bool had_vdd = false;
     {
       std::lock_guard lock(mutex_);
-      had_vdd = ch->owns_virtual_display;
-      ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
     }
-    if (had_vdd) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      append_log("[link " + std::to_string(ch->link_id) +
-                 "] 切换至数位板模式，已移除独立虚拟扩展屏");
-    }
+    release_virtual_display_for_channel(
+        ch, "切换至数位板模式，已移除独立虚拟扩展屏");
     std::uint32_t target_w = 0;
     std::uint32_t target_h = 0;
     bool has_physical = false;
@@ -589,26 +580,18 @@ void HostController::ensure_capture_for_channel(
   int active_monitor_h = 0;
   int active_monitor_hz = 0;
   bool need_virtual_display = false;
+  std::string virtual_create_error;
 
   if (is_mirror) {
     // MirrorDisplay destroys this device's virtual extended display
     // immediately so open windows return to the physical desktop.
-    bool had_vdd = false;
     {
       std::lock_guard lock(mutex_);
-      had_vdd = ch->owns_virtual_display;
-      ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
     }
-    if (had_vdd) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      append_log("[link " + std::to_string(ch->link_id) +
-                 "] 切换至镜像主屏模式，已移除独立虚拟扩展屏");
-    }
+    release_virtual_display_for_channel(
+        ch, "切换至镜像主屏模式，已移除独立虚拟扩展屏");
 
     int phys_w = 0;
     int phys_h = 0;
@@ -836,6 +819,12 @@ void HostController::ensure_capture_for_channel(
         // HMONITOR from the cold-start topology transition.
         refresh_monitors_locked();
         (void)vdd_.refresh_link_monitor(ch->link_id, monitors_);
+      } else {
+        // A failed create may still be tracked when driver rollback failed;
+        // teardown must get a chance to clean that instance.
+        std::lock_guard lock(mutex_);
+        ch->owns_virtual_display = vdd_.has_managed_display(ch->link_id);
+        virtual_create_error = vdd_log;
       }
       startup_stage_timings.vdd_create_ns +=
           steady_now_ns() - vdd_create_begin_ns;
@@ -894,9 +883,15 @@ void HostController::ensure_capture_for_channel(
         ch->monitor_target_id = 0;
         if (auto_virtual_display_) {
           missing_virtual_display = true;
-          ch->capture_error =
-              "无法创建独立虚拟扩展屏：未检测到 Parsec VDD 或 MttVDD "
-              "虚拟屏驱动。请安装驱动后点击「重试」，或切换到手动选择已有物理显示器。";
+          // Distinguish "driver not installed" from "driver installed but
+          // path activation / new monitor exposure failed"; never blame a
+          // missing driver for the latter.
+          const std::string failure_detail =
+              !virtual_create_error.empty()
+                  ? virtual_create_error
+                  : "未能创建或暴露新的虚拟显示器，请点击「重试」，或切换到"
+                    "手动选择已有物理显示器。";
+          ch->capture_error = "无法创建独立虚拟扩展屏：" + failure_detail;
           ch->retry_after =
               std::chrono::steady_clock::now() + std::chrono::seconds(5);
           ch->retry_after_ns.store(
@@ -917,8 +912,8 @@ void HostController::ensure_capture_for_channel(
       startup_stage_timings.monitor_setup_ns +=
           steady_now_ns() - mon_setup_begin_ns;
       append_log("[link " + std::to_string(ch->link_id) +
-                 "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
-                 "Parsec VDD / MttVDD 或切换模式");
+                 "] 无法创建独立虚拟扩展屏，已拒绝占用真实物理显示器: " +
+                 ch->capture_error);
       return;
     }
 

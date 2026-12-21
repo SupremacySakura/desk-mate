@@ -86,8 +86,15 @@ HANDLE open_parsec_vdd_handle() {
 }
 
 bool parsec_vdd_ioctl(HANDLE handle, DWORD code, const void* data,
-                      DWORD data_size, int* out_value) {
+                      DWORD data_size, int* out_value,
+                      DWORD* out_error = nullptr) {
+  if (out_error != nullptr) {
+    *out_error = ERROR_SUCCESS;
+  }
   if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+    if (out_error != nullptr) {
+      *out_error = ERROR_INVALID_HANDLE;
+    }
     return false;
   }
   BYTE in_buf[32]{};
@@ -98,23 +105,36 @@ bool parsec_vdd_ioctl(HANDLE handle, DWORD code, const void* data,
   OVERLAPPED ov{};
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (ov.hEvent == nullptr) {
+    if (out_error != nullptr) {
+      *out_error = GetLastError();
+    }
     return false;
   }
   int out_buf = 0;
   DWORD bytes_ret = 0;
   BOOL ok = DeviceIoControl(handle, code, in_buf, sizeof(in_buf), &out_buf,
                             sizeof(out_buf), &bytes_ret, &ov);
+  DWORD last_error = ERROR_SUCCESS;
   if (!ok) {
-    const DWORD err = GetLastError();
-    if (err == ERROR_IO_PENDING) {
+    last_error = GetLastError();
+    if (last_error == ERROR_IO_PENDING) {
       const DWORD wait = WaitForSingleObject(ov.hEvent, 1500);
-      ok = (wait == WAIT_OBJECT_0) &&
-           GetOverlappedResult(handle, &ov, &bytes_ret, FALSE);
+      if (wait == WAIT_OBJECT_0) {
+        ok = GetOverlappedResult(handle, &ov, &bytes_ret, FALSE);
+        if (!ok) {
+          last_error = GetLastError();
+        }
+      } else {
+        last_error = (wait == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+      }
     }
   }
   CloseHandle(ov.hEvent);
   if (ok && out_value != nullptr) {
     *out_value = out_buf;
+  }
+  if (!ok && out_error != nullptr) {
+    *out_error = last_error;
   }
   return ok != FALSE;
 }
@@ -272,11 +292,18 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
   return false;
 }
 
-bool send_mtt_vdd_command(const std::string& command, std::string& response) {
+bool send_mtt_vdd_command(const std::string& command, std::string& response,
+                          DWORD* out_error = nullptr) {
+  if (out_error != nullptr) {
+    *out_error = ERROR_SUCCESS;
+  }
   response.clear();
   HANDLE pipe = CreateFileW(kMttVddPipeName, GENERIC_READ | GENERIC_WRITE, 0,
                             nullptr, OPEN_EXISTING, 0, nullptr);
   if (pipe == INVALID_HANDLE_VALUE) {
+    if (out_error != nullptr) {
+      *out_error = GetLastError();
+    }
     return false;
   }
   std::string payload = command;
@@ -287,15 +314,28 @@ bool send_mtt_vdd_command(const std::string& command, std::string& response) {
   const BOOL w_ok = WriteFile(pipe, payload.data(),
                               static_cast<DWORD>(payload.size()), &written,
                               nullptr);
+  if (!w_ok && out_error != nullptr) {
+    *out_error = GetLastError();
+  }
+  bool read_ok = false;
   if (w_ok) {
     char buf[512]{};
     DWORD read = 0;
-    if (ReadFile(pipe, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
+    const BOOL r_ok = ReadFile(pipe, buf, sizeof(buf) - 1, &read, nullptr);
+    read_ok = r_ok != FALSE;
+    if (r_ok && read > 0) {
       response.assign(buf, buf + read);
+    } else if (out_error != nullptr) {
+      *out_error = r_ok ? ERROR_NO_DATA : GetLastError();
     }
   }
   CloseHandle(pipe);
-  return w_ok != FALSE;
+  const auto result = evaluate_mtt_vdd_command_result(
+      w_ok != FALSE, payload.size(), written, read_ok, response);
+  if (out_error != nullptr && *out_error == ERROR_SUCCESS) {
+    *out_error = result.error_code;
+  }
+  return result.succeeded;
 }
 
 bool mtt_vdd_pipe_available() {
@@ -682,7 +722,13 @@ void annotate_monitors_with_display_config(
 #endif
 }
 
-VirtualDisplayManager::~VirtualDisplayManager() { destroy_all(); }
+VirtualDisplayManager::~VirtualDisplayManager() {
+  std::string ignored_log;
+  destroy_all(ignored_log);
+  stop_keepalive();
+  std::lock_guard lock(mutex_);
+  close_parsec_handle_locked();
+}
 
 VirtualDisplayStatus VirtualDisplayManager::probe_status() const {
   VirtualDisplayStatus status;
@@ -831,187 +877,170 @@ bool VirtualDisplayManager::ensure_extended_topology(
 #endif
 }
 
-std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
-                                                     int width, int height,
-                                                     int refresh_hz,
-                                                     std::string& log_out) {
-  log_out.clear();
+std::optional<int> VirtualDisplayManager::add_parsec_display_locked(
+    int width, int height, int refresh_hz, int& mode_slot, std::string& log_out) {
+  if (driver_hooks_ != nullptr) {
+    return driver_hooks_->add_parsec();
+  }
 #ifdef _WIN32
+  HANDLE parsec = parsec_handle_ != nullptr
+                      ? static_cast<HANDLE>(parsec_handle_)
+                      : open_parsec_vdd_handle();
+  if (parsec == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  parsec_handle_ = parsec;
+  // The driver snapshots the global custom-mode table when a display is
+  // added, so the entry has to exist before VDD_IOCTL_ADD. Writing it after
+  // the add only took effect on the next plug, which is why 90/120 Hz used
+  // to fall back to the driver's default 60 Hz on the first attach.
+  std::unordered_set<int> pinned_slots;
+  for (const auto& [other_id, other_md] : managed_) {
+    (void)other_id;
+    if (other_md.backend == VirtualDisplayBackend::ParsecVdd &&
+        other_md.parsec_mode_slot >= 0) {
+      pinned_slots.insert(other_md.parsec_mode_slot);
+    }
+  }
+  // Parsec VDD custom modes are landscape-native; portrait display is
+  // applied via Windows' built-in DMDO_90 display orientation.
+  const int reg_w = std::max(width, height);
+  const int reg_h = std::min(width, height);
+  std::string reg_error;
+  const bool registered = register_parsec_custom_resolution(
+      reg_w, reg_h, refresh_hz, pinned_slots, mode_slot, reg_error);
+  int vdd_index = -1;
+  if (!parsec_vdd_ioctl(parsec, kVddIoctlAdd, nullptr, 0, &vdd_index) ||
+      vdd_index < 0) {
+    if (!has_parsec_displays_locked()) {
+      close_parsec_handle_locked();
+    }
+    return -1;
+  }
+  if (!registered) {
+    log_out += reg_error + "；";
+  }
+  return vdd_index;
+#else
+  (void)width;
+  (void)height;
+  (void)refresh_hz;
+  (void)mode_slot;
+  (void)log_out;
+  return std::nullopt;
+#endif
+}
+
+std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
+                                                    int width, int height,
+                                                    int refresh_hz,
+                                                    std::string& log_out) {
+  log_out.clear();
+#ifndef _WIN32
+  if (driver_hooks_ == nullptr) {
+    log_out = "non-Windows stub";
+    return 0;
+  }
+#endif
   if (keepalive_stop_.load(std::memory_order_acquire)) {
     stop_keepalive();
   }
   std::unique_lock lock(mutex_);
-  auto existing_it = managed_.find(link_id);
-  if (existing_it != managed_.end() &&
-      existing_it->second.monitor_handle != 0) {
-    return existing_it->second.monitor_handle;
-  }
-
-  std::unordered_set<std::string> before_names;
-  for (const auto& m : enumerate_monitors()) {
-    if (!m.name.empty()) {
-      before_names.insert(m.name);
-    }
-  }
-
-  HANDLE parsec =
-      parsec_handle_ != nullptr ? static_cast<HANDLE>(parsec_handle_)
-                                : open_parsec_vdd_handle();
-  if (parsec != INVALID_HANDLE_VALUE) {
-    parsec_handle_ = parsec;
-    // The driver snapshots the global custom-mode table when a display is
-    // added, so the entry has to exist before VDD_IOCTL_ADD. Writing it after
-    // the add only took effect on the next plug, which is why 90/120 Hz used
-    // to fall back to the driver's default 60 Hz on the first attach.
-    std::unordered_set<int> pinned_slots;
-    for (const auto& [other_id, other_md] : managed_) {
-      (void)other_id;
-      if (other_md.backend == VirtualDisplayBackend::ParsecVdd &&
-          other_md.parsec_mode_slot >= 0) {
-        pinned_slots.insert(other_md.parsec_mode_slot);
-      }
-    }
-    // Parsec VDD custom modes are landscape-native; portrait display is
-    // applied via Windows' built-in DMDO_90 display orientation.
-    const int reg_w = std::max(width, height);
-    const int reg_h = std::min(width, height);
-    int mode_slot = -1;
-    std::string reg_error;
-    const bool registered = register_parsec_custom_resolution(
-        reg_w, reg_h, refresh_hz, pinned_slots, mode_slot, reg_error);
-    int vdd_index = -1;
-    if (!parsec_vdd_ioctl(parsec, kVddIoctlAdd, nullptr, 0, &vdd_index) ||
-        vdd_index < 0) {
-      log_out = "Parsec VDD VDD_IOCTL_ADD 失败";
-      if (managed_.empty()) {
-        CloseHandle(parsec);
-        parsec_handle_ = nullptr;
-      }
+  for (const auto& [tracked_id, tracked] : managed_) {
+    if (tracked_id != link_id &&
+        (tracked.cleanup_pending || tracked.monitor_handle == 0)) {
+      log_out = "存在其他连接遗留的未解决虚拟屏实例，阻止重复分配";
       return 0;
     }
-    if (!registered) {
-      log_out += reg_error + "；";
+  }
+  if (const auto existing = managed_.find(link_id); existing != managed_.end()) {
+    if (existing->second.cleanup_pending ||
+        virtual_display_retry_blocked(true, existing->second.monitor_handle)) {
+      log_out = "该连接仍有未解决的虚拟屏托管实例，保留追踪并阻止重复分配；请先清理旧实例";
+      return 0;
     }
-    (void)parsec_vdd_ioctl(parsec, kVddIoctlUpdate, nullptr, 0, nullptr);
-    ManagedDisplay md;
-    md.backend = VirtualDisplayBackend::ParsecVdd;
-    md.parsec_index = vdd_index;
-    md.parsec_mode_slot = mode_slot;
-    managed_[link_id] = md;
-    ensure_keepalive_started_locked();
-
-    // Release mutex during PnP wait so keepalive_loop() pings VDD_IOCTL_UPDATE
-    // every 100ms uninterrupted (otherwise Parsec VDD unplugs after ~1s).
-    lock.unlock();
-
-    std::uintptr_t new_handle = 0;
-    std::string new_name;
-    MonitorInfo created_info;
-    bool tried_extend = false;
-    std::string topology_error;
-    for (int step = 0; step < 20; ++step) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      if (const auto found = find_newly_created_virtual_monitor(
-              enumerate_monitors(), before_names);
-          found.has_value()) {
-        new_handle = found->handle;
-        new_name = found->name;
-        created_info = *found;
-        break;
-      }
-      if (!tried_extend && step >= 3) {
-        tried_extend = true;
-        std::string topo;
-        if (!ensure_extended_topology(topo, true) && !topo.empty()) {
-          topology_error = topo;
-        }
-      }
-    }
-
-    log_out += "已通过 Parsec VDD 创建虚拟显示器 (idx=" +
-               std::to_string(vdd_index) + ")";
-    if (!topology_error.empty()) {
-      log_out += "；" + topology_error;
-    }
-    if (new_handle != 0) {
-      if (enumerate_monitors().size() > 1) {
-        std::string topo_post;
-        if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
-          log_out += "；" + topo_post;
-          if (!new_name.empty()) {
-            for (const auto& m : enumerate_monitors()) {
-              if (m.is_virtual && m.name == new_name) {
-                new_handle = m.handle;
-                break;
-              }
-            }
-          }
-        }
-      }
-      const int applied_hz = apply_best_mode_for_monitor(
-          new_handle, width, height, refresh_hz, log_out);
-      if (applied_hz == 0) {
-        log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
-                   "Hz 模式]";
-      }
-      // ChangeDisplaySettingsExW re-assigns both HMONITOR and \\.\DISPLAYn.
-      // Re-resolve the same physical target through its stable DisplayConfig
-      // identity (falling back to the refreshed GDI name) so the capture is
-      // never pointed at the pre-mode handle.
-      if (const auto refreshed = enumerate_monitors();
-          !refreshed.empty()) {
-        if (const MonitorInfo* resolved = find_monitor_by_identity(
-                refreshed, created_info.adapter_low,
-                created_info.adapter_high, created_info.target_id, new_name,
-                new_handle);
-            resolved != nullptr && resolved->is_virtual) {
-          new_handle = resolved->handle;
-          new_name = resolved->name;
-          created_info = *resolved;
-        }
-      }
-    } else {
-      log_out += "，但系统暂未暴露新的扩展 HMONITOR";
-    }
-
-    lock.lock();
-    auto it = managed_.find(link_id);
-    if (it != managed_.end()) {
-      it->second.monitor_handle = new_handle;
-      it->second.adapter_low = created_info.adapter_low;
-      it->second.adapter_high = created_info.adapter_high;
-      it->second.target_id = created_info.target_id;
-      it->second.device_name = created_info.name;
-    }
-    return new_handle;
+    return existing->second.monitor_handle;
   }
 
-  if (mtt_vdd_pipe_available()) {
-    const int target_count = mtt_managed_count_ + 1;
-    std::string resp;
-    if (!send_mtt_vdd_command(
-            "SETDISPLAYCOUNT " + std::to_string(target_count), resp)) {
+  const auto now_ms = [] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  if (!create_backoff_.allows(now_ms())) {
+    log_out =
+        virtual_display_create_failure_text(create_backoff_.last_driver_installed);
+    log_out += "（退避冷却中，暂不重复创建虚拟屏实例）";
+    return 0;
+  }
+
+#ifdef _WIN32
+  std::unordered_set<std::string> before_names;
+  if (driver_hooks_ == nullptr) {
+    for (const auto& m : enumerate_monitors()) {
+      if (!m.name.empty()) {
+        before_names.insert(m.name);
+      }
+    }
+  }
+#endif
+
+  ManagedDisplay md;
+  const auto parsec_index = add_parsec_display_locked(
+      width, height, refresh_hz, md.parsec_mode_slot, log_out);
+  int target_count = 0;
+  if (parsec_index.has_value()) {
+    if (*parsec_index < 0) {
+      create_backoff_.record_failure(now_ms(), true);
+      log_out = "Parsec VDD VDD_IOCTL_ADD 失败";
+      return 0;
+    }
+    md.backend = VirtualDisplayBackend::ParsecVdd;
+    md.parsec_index = *parsec_index;
+    std::uint32_t ignored_error = 0;
+    (void)update_parsec_locked(ignored_error);
+    ensure_keepalive_started_locked();
+  } else {
+    const bool mtt_available = driver_hooks_ != nullptr
+                                   ? driver_hooks_->mtt_available()
+#ifdef _WIN32
+                                   : mtt_vdd_pipe_available();
+#else
+                                   : false;
+#endif
+    if (!mtt_available) {
+      create_backoff_.record_failure(now_ms(), false);
+      log_out = "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动";
+      return 0;
+    }
+    target_count = mtt_managed_count_ + 1;
+    std::string response;
+    std::uint32_t error = 0;
+    if (!set_mtt_display_count(target_count, response, error)) {
+      create_backoff_.record_failure(now_ms(), true);
       log_out = "MttVDD 管道指令发送失败";
       return 0;
     }
     mtt_managed_count_ = target_count;
-    ManagedDisplay md;
     md.backend = VirtualDisplayBackend::MttVdd;
-    managed_[link_id] = md;
-    lock.unlock();
+  }
+  managed_.emplace(link_id, md);
 
-    std::uintptr_t new_handle = 0;
-    std::string new_name;
-    MonitorInfo created_info;
+  // Parsec needs UPDATE every 100 ms during PnP exposure and mode changes.
+  lock.unlock();
+  MonitorInfo created_info;
+  std::string topology_error;
+  if (driver_hooks_ != nullptr) {
+    created_info = driver_hooks_->expose_monitor();
+  }
+#ifdef _WIN32
+  else {
     bool tried_extend = false;
-    std::string topology_error;
     for (int step = 0; step < 20; ++step) {
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       if (const auto found = find_newly_created_virtual_monitor(
               enumerate_monitors(), before_names);
-          found.has_value()) {
-        new_handle = found->handle;
-        new_name = found->name;
+          found.has_value() && found->handle != 0) {
         created_info = *found;
         break;
       }
@@ -1023,72 +1052,105 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         }
       }
     }
+  }
+#endif
 
-    log_out = "已通过 MttVDD 创建虚拟显示器 (count=" +
-              std::to_string(target_count) + ")";
+  if (created_info.handle == 0) {
+    lock.lock();
+    auto it = managed_.find(link_id);
+    if (md.backend == VirtualDisplayBackend::ParsecVdd) {
+      log_out = "Parsec VDD 已添加实例 (idx=" +
+                std::to_string(md.parsec_index) + ")";
+    } else {
+      log_out = "MttVDD 已请求显示数 (count=" +
+                std::to_string(target_count) + ")";
+    }
+    log_out += "，但显示路径激活/新显示器暴露失败";
     if (!topology_error.empty()) {
       log_out += "；" + topology_error;
     }
-    if (new_handle != 0) {
-      if (enumerate_monitors().size() > 1) {
-        std::string topo_post;
-        if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
-          log_out += "；" + topo_post;
-          if (!new_name.empty()) {
-            for (const auto& m : enumerate_monitors()) {
-              if (m.is_virtual && m.name == new_name) {
-                new_handle = m.handle;
-                break;
-              }
+    log_out += "；" + virtual_display_create_failure_text(true);
+    if (it != managed_.end() && it->second.backend == md.backend &&
+        it->second.parsec_index == md.parsec_index) {
+      std::string cleanup_log;
+      (void)cleanup_display_locked(it, cleanup_log, true);
+      log_out += cleanup_log;
+    } else {
+      log_out += "；回滚失败，未找到对应的托管实例，无法执行回滚";
+    }
+    create_backoff_.record_failure(now_ms(), true);
+    return 0;
+  }
+
+  if (md.backend == VirtualDisplayBackend::ParsecVdd) {
+    log_out += "已通过 Parsec VDD 创建虚拟显示器 (idx=" +
+               std::to_string(md.parsec_index) + ")";
+  } else {
+    log_out = "已通过 MttVDD 创建虚拟显示器 (count=" +
+              std::to_string(target_count) + ")";
+  }
+  if (!topology_error.empty()) {
+    log_out += "；" + topology_error;
+  }
+#ifdef _WIN32
+  if (driver_hooks_ == nullptr) {
+    auto new_handle = created_info.handle;
+    const auto& new_name = created_info.name;
+    if (enumerate_monitors().size() > 1) {
+      std::string topo_post;
+      if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
+        log_out += "；" + topo_post;
+        if (!new_name.empty()) {
+          for (const auto& m : enumerate_monitors()) {
+            if (m.is_virtual && m.name == new_name) {
+              new_handle = m.handle;
+              break;
             }
           }
         }
       }
-      const int applied_hz = apply_best_mode_for_monitor(
-          new_handle, width, height, refresh_hz, log_out);
-      if (applied_hz == 0) {
-        log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
-                   "Hz 模式]";
-      }
-      if (const auto refreshed = enumerate_monitors();
-          !refreshed.empty()) {
-        if (const MonitorInfo* resolved = find_monitor_by_identity(
-                refreshed, created_info.adapter_low,
-                created_info.adapter_high, created_info.target_id, new_name,
-                new_handle);
-            resolved != nullptr && resolved->is_virtual) {
-          new_handle = resolved->handle;
-          new_name = resolved->name;
-          created_info = *resolved;
-        }
+    }
+    const int applied_hz = apply_best_mode_for_monitor(
+        new_handle, width, height, refresh_hz, log_out);
+    if (applied_hz == 0) {
+      log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
+                 "Hz 模式]";
+    }
+    // ChangeDisplaySettingsExW re-assigns both HMONITOR and \\.\DISPLAYn.
+    // Re-resolve the same physical target through its stable DisplayConfig
+    // identity (falling back to the refreshed GDI name) so the capture is
+    // never pointed at the pre-mode handle.
+    if (const auto refreshed = enumerate_monitors(); !refreshed.empty()) {
+      if (const MonitorInfo* resolved = find_monitor_by_identity(
+              refreshed, created_info.adapter_low,
+              created_info.adapter_high, created_info.target_id, new_name,
+              new_handle);
+          resolved != nullptr && resolved->is_virtual) {
+        new_handle = resolved->handle;
+        created_info = *resolved;
       }
     }
-
-    lock.lock();
-    auto it = managed_.find(link_id);
-    if (it != managed_.end()) {
-      it->second.monitor_handle = new_handle;
-      it->second.adapter_low = created_info.adapter_low;
-      it->second.adapter_high = created_info.adapter_high;
-      it->second.target_id = created_info.target_id;
-      it->second.device_name = created_info.name;
-    }
-    return new_handle;
+    created_info.handle = new_handle;
   }
-
-  (void)width;
-  (void)height;
-  (void)refresh_hz;
-  log_out = "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动";
-  return 0;
-#else
-  (void)link_id;
-  (void)width;
-  (void)height;
-  (void)refresh_hz;
-  log_out = "non-Windows stub";
-  return 0;
 #endif
+
+  lock.lock();
+  auto it = managed_.find(link_id);
+  if (it == managed_.end() || it->second.cleanup_pending) {
+    return 0;
+  }
+  it->second.monitor_handle = created_info.handle;
+  it->second.adapter_low = created_info.adapter_low;
+  it->second.adapter_high = created_info.adapter_high;
+  it->second.target_id = created_info.target_id;
+  it->second.device_name = created_info.name;
+  create_backoff_.record_success();
+  return created_info.handle;
+}
+
+void VirtualDisplayManager::reset_create_backoff() {
+  std::lock_guard lock(mutex_);
+  create_backoff_.record_success();
 }
 
 bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
@@ -1408,80 +1470,153 @@ bool VirtualDisplayManager::apply_dpi_scale_preset(
 #endif
 }
 
-void VirtualDisplayManager::destroy_display(std::uint64_t link_id) {
+bool VirtualDisplayManager::set_mtt_display_count(
+    int count, std::string& response, std::uint32_t& error) {
+  if (driver_hooks_ != nullptr) {
+    return driver_hooks_->set_mtt_count(count, response, error);
+  }
 #ifdef _WIN32
-  std::lock_guard lock(mutex_);
-  auto it = managed_.find(link_id);
-  if (it == managed_.end()) {
-    return;
-  }
-  const ManagedDisplay md = it->second;
-  managed_.erase(it);
-
-  if (md.backend == VirtualDisplayBackend::ParsecVdd &&
-      parsec_handle_ != nullptr && md.parsec_index >= 0) {
-    const std::uint16_t idx_val = static_cast<std::uint16_t>(md.parsec_index);
-    const std::uint16_t be = static_cast<std::uint16_t>(
-        ((idx_val & 0x00FFU) << 8U) | ((idx_val >> 8U) & 0x00FFU));
-    (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
-                           kVddIoctlRemove, &be, sizeof(be), nullptr);
-    (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
-                           kVddIoctlUpdate, nullptr, 0, nullptr);
-  } else if (md.backend == VirtualDisplayBackend::MttVdd) {
-    mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
-    std::string resp;
-    (void)send_mtt_vdd_command(
-        "SETDISPLAYCOUNT " + std::to_string(mtt_managed_count_), resp);
-  }
-
-  bool any_parsec = false;
-  for (const auto& [id, item] : managed_) {
-    (void)id;
-    if (item.backend == VirtualDisplayBackend::ParsecVdd) {
-      any_parsec = true;
-      break;
-    }
-  }
-  if (!any_parsec) {
-    keepalive_stop_.store(true, std::memory_order_release);
-  }
+  DWORD win32_error = ERROR_SUCCESS;
+  const bool ok = send_mtt_vdd_command(
+      "SETDISPLAYCOUNT " + std::to_string(count), response, &win32_error);
+  error = win32_error;
+  return ok;
 #else
-  (void)link_id;
+  return false;
 #endif
 }
 
-void VirtualDisplayManager::destroy_all() {
+bool VirtualDisplayManager::update_parsec_locked(std::uint32_t& error) {
+  if (driver_hooks_ != nullptr) {
+    return driver_hooks_->update_parsec(error);
+  }
 #ifdef _WIN32
-  std::vector<std::uint64_t> ids;
-  {
-    std::lock_guard lock(mutex_);
-    ids.reserve(managed_.size());
-    for (const auto& [id, md] : managed_) {
-      (void)md;
-      ids.push_back(id);
-    }
-  }
-  for (std::uint64_t id : ids) {
-    destroy_display(id);
-  }
-  stop_keepalive();
-  std::lock_guard lock(mutex_);
+  DWORD win32_error = ERROR_SUCCESS;
+  const bool ok = parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
+                                   kVddIoctlUpdate, nullptr, 0, nullptr,
+                                   &win32_error);
+  error = win32_error;
+  return ok;
+#else
+  return false;
+#endif
+}
+
+bool VirtualDisplayManager::has_parsec_displays_locked() const {
+  return std::any_of(managed_.begin(), managed_.end(), [](const auto& entry) {
+    return entry.second.backend == VirtualDisplayBackend::ParsecVdd;
+  });
+}
+
+void VirtualDisplayManager::close_parsec_handle_locked() {
+#ifdef _WIN32
   if (parsec_handle_ != nullptr) {
     CloseHandle(static_cast<HANDLE>(parsec_handle_));
     parsec_handle_ = nullptr;
   }
-#else
-  std::lock_guard lock(mutex_);
-  managed_.clear();
-  mtt_managed_count_ = 0;
 #endif
+}
+
+VirtualDisplayDestroyResult VirtualDisplayManager::cleanup_display_locked(
+    ManagedDisplays::iterator it, std::string& log_out, bool rolling_back) {
+  ManagedDisplay& md = it->second;
+  VirtualDisplayRollbackInput input;
+  input.backend = md.backend;
+  input.instance_tracked = true;
+  input.parsec_index = md.parsec_index;
+  input.mtt_count_before = mtt_managed_count_;
+  if (md.backend == VirtualDisplayBackend::ParsecVdd) {
+    input.handle_available = driver_hooks_ != nullptr;
+#ifdef _WIN32
+    input.handle_available = input.handle_available || parsec_handle_ != nullptr;
+#endif
+    if (input.handle_available && md.parsec_index >= 0) {
+      // REMOVE and UPDATE are separate operations. Retry only UPDATE if
+      // REMOVE already succeeded, so a reused index cannot be removed twice.
+      if (!md.parsec_remove_confirmed) {
+        const auto wire = parsec_vdd_index_wire(
+            static_cast<std::uint16_t>(md.parsec_index));
+        if (driver_hooks_ != nullptr) {
+          md.parsec_remove_confirmed =
+              driver_hooks_->remove_parsec(wire, input.remove_error_code);
+        }
+#ifdef _WIN32
+        else {
+          DWORD error = ERROR_SUCCESS;
+          md.parsec_remove_confirmed =
+              parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
+                               kVddIoctlRemove, &wire, sizeof(wire), nullptr,
+                               &error);
+          input.remove_error_code = error;
+        }
+#endif
+      }
+      input.remove_ok = md.parsec_remove_confirmed;
+      if (input.remove_ok) {
+        input.update_ok = update_parsec_locked(input.update_error_code);
+      }
+    }
+  } else if (md.backend == VirtualDisplayBackend::MttVdd) {
+    input.mtt_command_ok = set_mtt_display_count(
+        std::max(0, mtt_managed_count_ - 1), input.mtt_response,
+        input.mtt_error_code);
+  }
+
+  const auto decision = decide_virtual_display_rollback(input, rolling_back);
+  log_out = decision.log_suffix;
+  if (!decision.erase_managed) {
+    md.cleanup_pending = true;
+    return VirtualDisplayDestroyResult::Retained;
+  }
+  if (decision.decrement_mtt_count) {
+    mtt_managed_count_ = decision.mtt_count_after;
+  }
+  managed_.erase(it);
+  if (!has_parsec_displays_locked()) {
+    keepalive_stop_.store(true, std::memory_order_release);
+  }
+  return VirtualDisplayDestroyResult::Removed;
+}
+
+VirtualDisplayDestroyResult VirtualDisplayManager::destroy_display(
+    std::uint64_t link_id, std::string& log_out) {
+  log_out.clear();
+  std::lock_guard lock(mutex_);
+  const auto it = managed_.find(link_id);
+  if (it == managed_.end()) {
+    return VirtualDisplayDestroyResult::NotManaged;
+  }
+  return cleanup_display_locked(it, log_out, false);
+}
+
+void VirtualDisplayManager::destroy_all(std::string& log_out) {
+  log_out.clear();
+  {
+    std::lock_guard lock(mutex_);
+    for (auto it = managed_.begin(); it != managed_.end();) {
+      const auto current = it++;
+      const auto link_id = current->first;
+      std::string cleanup_log;
+      if (cleanup_display_locked(current, cleanup_log, false) ==
+          VirtualDisplayDestroyResult::Retained) {
+        log_out += "[link " + std::to_string(link_id) + "] " + cleanup_log + "\n";
+      }
+    }
+    if (has_parsec_displays_locked()) {
+      return;
+    }
+    close_parsec_handle_locked();
+  }
+  stop_keepalive();
 }
 
 std::uintptr_t VirtualDisplayManager::monitor_for_link(
     std::uint64_t link_id) const {
   std::lock_guard lock(mutex_);
   const auto it = managed_.find(link_id);
-  return it != managed_.end() ? it->second.monitor_handle : 0;
+  return it != managed_.end() && !it->second.cleanup_pending
+             ? it->second.monitor_handle
+             : 0;
 }
 
 std::uintptr_t VirtualDisplayManager::refresh_link_monitor(
@@ -1489,7 +1624,7 @@ std::uintptr_t VirtualDisplayManager::refresh_link_monitor(
     std::string* out_device_name) const {
   std::lock_guard lock(mutex_);
   const auto it = managed_.find(link_id);
-  if (it == managed_.end()) {
+  if (it == managed_.end() || it->second.cleanup_pending) {
     return 0;
   }
   const ManagedDisplay& md = it->second;
@@ -1511,9 +1646,12 @@ std::uintptr_t VirtualDisplayManager::refresh_link_monitor(
 }
 
 bool VirtualDisplayManager::has_created_display(std::uint64_t link_id) const {
+  return monitor_for_link(link_id) != 0;
+}
+
+bool VirtualDisplayManager::has_managed_display(std::uint64_t link_id) const {
   std::lock_guard lock(mutex_);
-  const auto it = managed_.find(link_id);
-  return it != managed_.end() && it->second.monitor_handle != 0;
+  return managed_.find(link_id) != managed_.end();
 }
 
 std::vector<std::uint64_t>
@@ -1521,69 +1659,60 @@ VirtualDisplayManager::verify_and_recover_after_resume(
     const std::vector<MonitorInfo>& monitors, std::string& log_out) {
   std::vector<std::uint64_t> dropped;
   std::lock_guard lock(mutex_);
-#ifdef _WIN32
   bool parsec_handle_reopened = false;
-  if (parsec_handle_ != nullptr) {
+#ifdef _WIN32
+  if (driver_hooks_ == nullptr && has_parsec_displays_locked()) {
     int ver = 0;
     if (!parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_), kVddIoctlVersion,
                           nullptr, 0, &ver)) {
-      CloseHandle(static_cast<HANDLE>(parsec_handle_));
-      parsec_handle_ = open_parsec_vdd_handle();
+      close_parsec_handle_locked();
+      HANDLE reopened = open_parsec_vdd_handle();
+      if (reopened != INVALID_HANDLE_VALUE) {
+        parsec_handle_ = reopened;
+        log_out += "parsec_handle_reopened; ";
+      } else {
+        log_out += "parsec_handle_reopen_failed; ";
+      }
       parsec_handle_reopened = true;
-      log_out += "parsec_handle_reopened; ";
     }
   }
+#endif
   for (auto it = managed_.begin(); it != managed_.end();) {
-    const ManagedDisplay& md = it->second;
+    const auto current = it++;
+    const auto link_id = current->first;
+    const ManagedDisplay& md = current->second;
     const MonitorInfo* matched =
         find_monitor_by_identity(monitors, md.adapter_low, md.adapter_high,
                                  md.target_id, md.device_name,
                                  md.monitor_handle);
     const bool still_valid =
-        matched != nullptr && matched->is_virtual &&
+        !md.cleanup_pending && matched != nullptr && matched->is_virtual &&
         !(md.backend == VirtualDisplayBackend::ParsecVdd &&
           parsec_handle_reopened);
-    if (!still_valid) {
-      if (md.backend == VirtualDisplayBackend::MttVdd) {
-        mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
-      }
-      dropped.push_back(it->first);
-      log_out += "dropped link=" + std::to_string(it->first) + "; ";
-      it = managed_.erase(it);
-    } else {
+    if (still_valid) {
       md.monitor_handle = matched->handle;
       md.adapter_low = matched->adapter_low;
       md.adapter_high = matched->adapter_high;
       md.target_id = matched->target_id;
       md.device_name = matched->name;
-      ++it;
+      continue;
+    }
+    std::string cleanup_log;
+    if (cleanup_display_locked(current, cleanup_log, false) ==
+        VirtualDisplayDestroyResult::Removed) {
+      dropped.push_back(link_id);
+      log_out += "cleaned link=" + std::to_string(link_id) + "; ";
+    } else {
+      log_out += "resume cleanup failed; retained link=" +
+                 std::to_string(link_id) + " " + cleanup_log + "; ";
     }
   }
-  bool any_parsec = false;
-  for (const auto& [id, md] : managed_) {
-    (void)id;
-    if (md.backend == VirtualDisplayBackend::ParsecVdd) {
-      any_parsec = true;
-      break;
-    }
-  }
-  if (!any_parsec) {
-    keepalive_stop_.store(true, std::memory_order_release);
-  } else if (parsec_handle_ != nullptr) {
+  if (has_parsec_displays_locked()) {
     ensure_keepalive_started_locked();
   }
-#else
-  (void)monitors;
-  (void)log_out;
-  for (const auto& [id, md] : managed_) {
-    (void)id;
-    (void)md;
-  }
-#endif
   return dropped;
 }
 
-#ifdef _WIN32
 void VirtualDisplayManager::ensure_keepalive_started_locked() {
   if (keepalive_thread_.joinable()) {
     return;
@@ -1613,14 +1742,12 @@ void VirtualDisplayManager::keepalive_loop() {
       break;
     }
     std::lock_guard lock(mutex_);
-    if (keepalive_stop_.load(std::memory_order_acquire) ||
-        parsec_handle_ == nullptr) {
+    if (keepalive_stop_.load(std::memory_order_acquire)) {
       break;
     }
-    (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
-                           kVddIoctlUpdate, nullptr, 0, nullptr);
+    std::uint32_t ignored_error = 0;
+    (void)update_parsec_locked(ignored_error);
   }
 }
-#endif
 
 }  // namespace deskmate::windows

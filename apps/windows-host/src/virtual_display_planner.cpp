@@ -28,6 +28,173 @@ constexpr int kWindowsDpiScaleCount =
 
 }  // namespace
 
+std::uint16_t parsec_vdd_index_wire(std::uint16_t index) noexcept {
+  return static_cast<std::uint16_t>(((index & 0x00FFU) << 8U) |
+                                    ((index >> 8U) & 0x00FFU));
+}
+
+std::string virtual_display_create_failure_text(bool driver_installed) {
+  if (!driver_installed) {
+    return "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动。请安装驱动后点击"
+           "「重试」，或切换到手动选择已有物理显示器。";
+  }
+  return "虚拟屏驱动已安装，但显示路径激活或新显示器暴露失败（未获得新的"
+         "扩展 HMONITOR）。创建失败的虚拟屏实例将按回滚结果处理，请点击「重试」，"
+         "或切换到手动选择已有物理显示器。";
+}
+
+std::int64_t virtual_display_create_backoff_ms(
+    int consecutive_failures) noexcept {
+  if (consecutive_failures <= 0) {
+    return 0;
+  }
+  // The base delay intentionally exceeds the controller's 5s auto-retry so a
+  // broken attach cannot re-issue VDD_IOCTL_ADD on every automatic retry.
+  const int shift = std::min(consecutive_failures - 1, 4);
+  const std::int64_t delay = std::int64_t{10000} << shift;
+  return std::min<std::int64_t>(delay, 120000);
+}
+
+bool mtt_vdd_response_succeeded(const std::string& response,
+                                std::uint32_t& error_code,
+                                bool read_succeeded) {
+  error_code = 0;
+  if (!read_succeeded) {
+    error_code = 232;  // transport did not return a response
+    return false;
+  }
+  const auto first = response.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    error_code = 232;  // ERROR_NO_DATA
+    return false;
+  }
+  const std::string normalized = to_lower_ascii(response.substr(first));
+  if (normalized.rfind("err", 0) == 0) {
+    error_code = 13;  // ERROR_INVALID_DATA
+    return false;
+  }
+  if (normalized.rfind("ok", 0) != 0) {
+    error_code = 13;  // ERROR_INVALID_DATA
+    return false;
+  }
+  return true;
+}
+
+MttVddCommandResult evaluate_mtt_vdd_command_result(
+    bool write_succeeded, std::size_t expected_bytes, std::size_t written_bytes,
+    bool read_succeeded, const std::string& response) {
+  MttVddCommandResult result;
+  if (!write_succeeded || written_bytes != expected_bytes) {
+    result.error_code = 29; // ERROR_WRITE_FAULT
+    return result;
+  }
+  result.succeeded = mtt_vdd_response_succeeded(response, result.error_code,
+                                                read_succeeded);
+  return result;
+}
+
+bool virtual_display_retry_blocked(bool managed_entry_exists,
+                                   std::uintptr_t monitor_handle) noexcept {
+  return managed_entry_exists && monitor_handle == 0;
+}
+
+bool VirtualDisplayCreateBackoff::allows(std::int64_t now_ms) const noexcept {
+  return retry_after_ms <= 0 || now_ms >= retry_after_ms;
+}
+
+void VirtualDisplayCreateBackoff::record_success() noexcept {
+  consecutive_failures = 0;
+  retry_after_ms = 0;
+  last_driver_installed = false;
+}
+
+void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
+                                                 bool driver_installed) noexcept {
+  ++consecutive_failures;
+  retry_after_ms =
+      now_ms + virtual_display_create_backoff_ms(consecutive_failures);
+  last_driver_installed = driver_installed;
+}
+
+VirtualDisplayRollbackDecision decide_virtual_display_rollback(
+    const VirtualDisplayRollbackInput& input, bool rolling_back) {
+  VirtualDisplayRollbackDecision decision;
+  decision.mtt_count_after = std::max(0, input.mtt_count_before);
+
+  const std::string failure = rolling_back ? "；回滚失败" : "清理失败";
+
+  if (input.backend == VirtualDisplayBackend::ParsecVdd) {
+    if (!input.instance_tracked) {
+      decision.log_suffix =
+          failure + "，未找到对应的托管实例，无法执行回滚";
+      return decision;
+    }
+    if (!input.handle_available) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          failure + "，实例保留在托管列表中待后续清理"
+          "（Parsec VDD 句柄不可用）";
+      return decision;
+    }
+    decision.attempted = true;
+    if (!input.remove_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          failure + "，实例保留在托管列表中待后续清理"
+          "（VDD_IOCTL_REMOVE 失败，Win32=" +
+          std::to_string(input.remove_error_code) + "）";
+      return decision;
+    }
+    if (!input.update_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          failure + "，实例保留在托管列表中待后续清理"
+          "（VDD_IOCTL_UPDATE 失败，Win32=" +
+          std::to_string(input.update_error_code) + "）";
+      return decision;
+    }
+    decision.erase_managed = true;
+    decision.rolled_back = true;
+    if (rolling_back) {
+      decision.log_suffix =
+          "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+    }
+    return decision;
+  }
+
+  if (input.backend == VirtualDisplayBackend::MttVdd) {
+    if (!input.instance_tracked) {
+      decision.log_suffix =
+          failure + "，未找到对应的托管实例，无法执行回滚";
+      return decision;
+    }
+    decision.attempted = true;
+    if (!input.mtt_command_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          failure + "，实例保留在托管列表中待后续清理"
+          "（SETDISPLAYCOUNT 失败，Win32=" +
+          std::to_string(input.mtt_error_code) + "）";
+      if (!input.mtt_response.empty()) {
+        decision.log_suffix += "；响应: " + input.mtt_response;
+      }
+      return decision;
+    }
+    decision.erase_managed = true;
+    decision.decrement_mtt_count = true;
+    decision.mtt_count_after = std::max(0, input.mtt_count_before - 1);
+    decision.rolled_back = true;
+    if (rolling_back) {
+      decision.log_suffix = "；已回滚 (SETDISPLAYCOUNT " +
+                            std::to_string(decision.mtt_count_after) + ")";
+    }
+    return decision;
+  }
+
+  decision.log_suffix = failure + "，未知虚拟屏后端";
+  return decision;
+}
+
 const char* display_scale_preset_id(DisplayScalePreset preset) noexcept {
   switch (preset) {
     case DisplayScalePreset::LargerText:

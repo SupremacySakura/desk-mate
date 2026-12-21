@@ -47,6 +47,23 @@
 #include <windows.h>
 #endif
 
+namespace deskmate::windows {
+
+struct VirtualDisplayManagerTestAccess {
+  using DriverHooks = VirtualDisplayManager::DriverHooks;
+
+  static void use_driver(VirtualDisplayManager& manager, const DriverHooks& hooks) {
+    manager.driver_hooks_ = &hooks;
+  }
+
+  static int mtt_display_count(const VirtualDisplayManager& manager) {
+    std::lock_guard lock(manager.mutex_);
+    return manager.mtt_managed_count_;
+  }
+};
+
+}  // namespace deskmate::windows
+
 namespace {
 
 int failures = 0;
@@ -1139,6 +1156,467 @@ void test_display_path_activation_planner() {
   };
   plan = plan_display_path_activation(extended, true);
   CHECK(!plan.changed);
+
+  // QDC_ALL_PATHS returns the Cartesian product (source x target) for each
+  // adapter. A single inactive virtual target listed on many source rows must
+  // be activated on exactly one row; every other row stays inactive.
+  std::vector<DisplayPathState> cartesian_inactive{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 3, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_inactive, true);
+  CHECK(plan.changed);
+  int active_virtual_rows = 0;
+  for (const auto& p : plan.paths) {
+    if (p.kind == DisplayPathKind::Virtual && p.active) {
+      ++active_virtual_rows;
+    }
+  }
+  CHECK(active_virtual_rows == 1);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(!plan.paths[4].active);
+
+  // An already-active virtual target must not be activated again through its
+  // other (inactive) source rows.
+  std::vector<DisplayPathState> cartesian_already_active{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_already_active, true);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+
+  // Multiple inactive virtual targets plus an inactive physical panel: only
+  // the virtual targets are activated, each exactly once.
+  std::vector<DisplayPathState> multi_virtual{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 11, 0, false, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 1, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(multi_virtual, true);
+  CHECK(plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(plan.paths[4].active);
+  CHECK(!plan.paths[5].active);
+  CHECK(plan.paths[2].source_id != plan.paths[4].source_id);
+
+  // A duplicate inactive virtual target with target_available=false must
+  // never be activated on any row.
+  std::vector<DisplayPathState> unavailable_duplicates{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+  };
+  unavailable_duplicates[1].target_available = false;
+  unavailable_duplicates[2].target_available = false;
+  plan = plan_display_path_activation(unavailable_duplicates, true);
+  CHECK(!plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+}
+
+void test_parsec_failed_display_survives_disconnect_and_reconnects() {
+  using namespace deskmate::windows;
+  constexpr std::uint64_t healthy_link = 100;
+  constexpr std::uint64_t failed_link = 101;
+  int add_calls = 0;
+  bool remove_fails = true;
+  bool update_fails = false;
+  std::vector<std::uint16_t> removed_indices;
+  const auto test_thread = std::this_thread::get_id();
+  std::mutex keepalive_mutex;
+  std::condition_variable keepalive_cv;
+  int keepalive_updates = 0;
+  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
+      .add_parsec = [&] { return ++add_calls; },
+      .remove_parsec = [&](std::uint16_t index, std::uint32_t& error) {
+        removed_indices.push_back(index);
+        error = remove_fails ? 5 : 0;
+        return !remove_fails;
+      },
+      .update_parsec = [&](std::uint32_t& error) {
+        if (std::this_thread::get_id() != test_thread) {
+          {
+            std::lock_guard lock(keepalive_mutex);
+            ++keepalive_updates;
+          }
+          keepalive_cv.notify_one();
+          return true;
+        }
+        error = update_fails ? 31 : 0;
+        return !update_fails;
+      },
+      .mtt_available = [] { return false; },
+      .set_mtt_count = {},
+      .expose_monitor = [&] {
+        MonitorInfo monitor;
+        if (add_calls == 1) {
+          monitor.handle = 42;
+          monitor.is_virtual = true;
+          monitor.name = "Healthy Parsec monitor";
+        }
+        return monitor;
+      },
+  };
+  VirtualDisplayManager manager;
+  VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+  std::string log;
+  CHECK(manager.create_display(healthy_link, 1920, 1080, 60, log) == 42);
+  CHECK(manager.create_display(failed_link, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("回滚失败") != std::string::npos);
+  CHECK(log.find("Win32=5") != std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Retained);
+  CHECK(log.find("VDD_IOCTL_REMOVE 失败，Win32=5") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(removed_indices.size() == 2);
+  CHECK(removed_indices.back() == parsec_vdd_index_wire(2));
+
+  {
+    std::unique_lock lock(keepalive_mutex);
+    const int before = keepalive_updates;
+    CHECK(keepalive_cv.wait_for(lock, std::chrono::seconds(2),
+                               [&] { return keepalive_updates > before; }));
+  }
+  for (const std::uint64_t reconnect_link : {102, 103}) {
+    // Exercise the explicit retry entry point so the blocker must be the
+    // retained instance even after the cooldown is cleared.
+    manager.reset_create_backoff();
+    CHECK(manager.create_display(reconnect_link, 1920, 1080, 60, log) == 0);
+    CHECK(log.find("其他连接遗留") != std::string::npos);
+    CHECK(add_calls == 2);
+    CHECK(manager.has_managed_display(failed_link));
+    CHECK(manager.monitor_for_link(healthy_link) == 42);
+    CHECK(manager.destroy_display(reconnect_link, log) ==
+          VirtualDisplayDestroyResult::NotManaged);
+  }
+
+  log.clear();
+  CHECK(manager.verify_and_recover_after_resume({}, log).empty());
+  CHECK(log.find("resume cleanup failed; retained link=101") != std::string::npos);
+  CHECK(log.find("VDD_IOCTL_REMOVE 失败，Win32=5") != std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(manager.has_managed_display(healthy_link));
+  CHECK(manager.create_display(104, 1920, 1080, 60, log) == 0);
+  CHECK(add_calls == 2);
+
+  remove_fails = false;
+  update_fails = true;
+  const auto removes_before_update_failure = removed_indices.size();
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Retained);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(log.find("VDD_IOCTL_UPDATE 失败，Win32=31") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+  CHECK(removed_indices.size() == removes_before_update_failure + 1);
+  update_fails = false;
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Removed);
+  CHECK(removed_indices.size() == removes_before_update_failure + 1);
+  CHECK(!manager.has_managed_display(failed_link));
+  CHECK(manager.destroy_display(healthy_link, log) ==
+        VirtualDisplayDestroyResult::Removed);
+  CHECK(!manager.has_managed_display(healthy_link));
+  CHECK(manager.create_display(105, 1920, 1080, 60, log) == 0);
+  CHECK(add_calls == 3);
+  CHECK(log.find("已回滚") != std::string::npos);
+  CHECK(!manager.has_managed_display(105));
+}
+
+void test_mtt_failed_cleanup_preserves_count_after_resume() {
+  using namespace deskmate::windows;
+  bool command_fails = false;
+  bool expose_monitor = true;
+  std::vector<int> requests;
+  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
+      .add_parsec = [] { return std::nullopt; },
+      .remove_parsec = {},
+      .update_parsec = {},
+      .mtt_available = [] { return true; },
+      .set_mtt_count = [&](int count, std::string& response, std::uint32_t& error) {
+        requests.push_back(count);
+        response = command_fails ? "ERR busy" : "OK";
+        return mtt_vdd_response_succeeded(response, error);
+      },
+      .expose_monitor = [&] {
+        MonitorInfo monitor;
+        if (expose_monitor) {
+          monitor.handle = 42;
+          monitor.is_virtual = true;
+          monitor.name = "Healthy MttVDD monitor";
+        } else {
+          command_fails = true;
+        }
+        return monitor;
+      },
+  };
+  VirtualDisplayManager manager;
+  VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+  std::string log;
+  CHECK(manager.create_display(1, 1920, 1080, 60, log) == 42);
+  expose_monitor = false;
+  CHECK(manager.create_display(2, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("回滚失败") != std::string::npos);
+  CHECK(manager.has_managed_display(2));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(manager.destroy_display(2, log) == VirtualDisplayDestroyResult::Retained);
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(log.find("SETDISPLAYCOUNT 失败，Win32=13") != std::string::npos);
+  CHECK(log.find("ERR busy") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+
+  log.clear();
+  CHECK(manager.verify_and_recover_after_resume({}, log).empty());
+  CHECK(manager.has_managed_display(2));
+  CHECK(manager.has_managed_display(1));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(log.find("resume cleanup failed; retained link=2") != std::string::npos);
+  CHECK(log.find("ERR busy") != std::string::npos);
+  manager.reset_create_backoff();
+  CHECK(manager.create_display(3, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("其他连接遗留") != std::string::npos);
+  CHECK((requests == std::vector<int>{1, 2, 1, 1, 1, 1}));
+
+  command_fails = false;
+  CHECK(manager.destroy_display(2, log) == VirtualDisplayDestroyResult::Removed);
+  CHECK(!manager.has_managed_display(2));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 1);
+  CHECK(requests.back() == 1);
+  log.clear();
+  CHECK((manager.verify_and_recover_after_resume({}, log) ==
+         std::vector<std::uint64_t>{1}));
+  CHECK(!manager.has_managed_display(1));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 0);
+  CHECK(requests.back() == 0);
+}
+
+void test_virtual_display_rollback_and_backoff_helpers() {
+  CHECK(deskmate::windows::virtual_display_retry_blocked(true, 0));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(true, 42));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(false, 0));
+  std::uint32_t response_error = 99;
+  CHECK(deskmate::windows::mtt_vdd_response_succeeded("OK\n", response_error));
+  CHECK(response_error == 0);
+  using namespace deskmate::windows;
+  auto command = evaluate_mtt_vdd_command_result(false, 4, 0, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 3, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, false, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "ERR busy\n");
+  CHECK(!command.succeeded && command.error_code == 13);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error, false));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("ERR busy\n", response_error));
+  CHECK(response_error == 13);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("err invalid\n", response_error));
+  CHECK(response_error == 13);
+  using namespace deskmate::windows;
+
+  // Parsec VDD expects the 16-bit instance index in big-endian byte order.
+  CHECK(parsec_vdd_index_wire(0x0000) == 0x0000);
+  CHECK(parsec_vdd_index_wire(0x0001) == 0x0100);
+  CHECK(parsec_vdd_index_wire(0x0102) == 0x0201);
+  CHECK(parsec_vdd_index_wire(0x1234) == 0x3412);
+
+  // Failure attribution: missing driver vs installed driver whose path
+  // activation / new monitor exposure failed must be distinct.
+  const std::string missing_driver = virtual_display_create_failure_text(false);
+  const std::string exposure_failed =
+      virtual_display_create_failure_text(true);
+  CHECK(missing_driver.find("未检测到") != std::string::npos);
+  CHECK(exposure_failed.find("未检测到") == std::string::npos);
+  CHECK(exposure_failed.find("已安装") != std::string::npos);
+  CHECK(exposure_failed.find("回滚") != std::string::npos);
+  CHECK(exposure_failed.find("已回滚") == std::string::npos);
+
+  // Rollback decisions are pure and are called by the real Parsec VDD and
+  // MttVDD failure paths. Only a fully successful cleanup may drop the
+  // managed entry and report success; any failure must preserve tracking.
+  VirtualDisplayRollbackInput parsec_ok;
+  parsec_ok.backend = VirtualDisplayBackend::ParsecVdd;
+  parsec_ok.instance_tracked = true;
+  parsec_ok.handle_available = true;
+  parsec_ok.remove_ok = true;
+  parsec_ok.update_ok = true;
+  parsec_ok.parsec_index = 3;
+  const VirtualDisplayRollbackDecision parsec_ok_decision =
+      decide_virtual_display_rollback(parsec_ok);
+  CHECK(parsec_ok_decision.attempted);
+  CHECK(parsec_ok_decision.erase_managed);
+  CHECK(!parsec_ok_decision.keep_managed);
+  CHECK(parsec_ok_decision.rolled_back);
+  CHECK(parsec_ok_decision.log_suffix.find("已回滚该实例") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_REMOVE") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_UPDATE") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_remove_failed = parsec_ok;
+  parsec_remove_failed.remove_ok = false;
+  parsec_remove_failed.remove_error_code = 5;
+  const VirtualDisplayRollbackDecision parsec_remove_failed_decision =
+      decide_virtual_display_rollback(parsec_remove_failed);
+  CHECK(parsec_remove_failed_decision.attempted);
+  CHECK(!parsec_remove_failed_decision.erase_managed);
+  CHECK(parsec_remove_failed_decision.keep_managed);
+  CHECK(!parsec_remove_failed_decision.rolled_back);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("保留在托管列表中") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("Win32=5") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+  CHECK((exposure_failed + parsec_remove_failed_decision.log_suffix)
+            .find("已回滚") == std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_update_failed = parsec_ok;
+  parsec_update_failed.update_ok = false;
+  parsec_update_failed.update_error_code = 31;
+  const VirtualDisplayRollbackDecision parsec_update_failed_decision =
+      decide_virtual_display_rollback(parsec_update_failed);
+  CHECK(!parsec_update_failed_decision.erase_managed);
+  CHECK(parsec_update_failed_decision.keep_managed);
+  CHECK(!parsec_update_failed_decision.rolled_back);
+  CHECK(parsec_update_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("Win32=31") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_no_handle = parsec_ok;
+  parsec_no_handle.handle_available = false;
+  const VirtualDisplayRollbackDecision parsec_no_handle_decision =
+      decide_virtual_display_rollback(parsec_no_handle);
+  CHECK(!parsec_no_handle_decision.attempted);
+  CHECK(!parsec_no_handle_decision.erase_managed);
+  CHECK(parsec_no_handle_decision.keep_managed);
+  CHECK(!parsec_no_handle_decision.rolled_back);
+  CHECK(parsec_no_handle_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("句柄不可用") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_untracked = parsec_ok;
+  parsec_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision parsec_untracked_decision =
+      decide_virtual_display_rollback(parsec_untracked);
+  CHECK(!parsec_untracked_decision.attempted);
+  CHECK(!parsec_untracked_decision.erase_managed);
+  CHECK(!parsec_untracked_decision.keep_managed);
+  CHECK(!parsec_untracked_decision.rolled_back);
+  CHECK(parsec_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_ok;
+  mtt_ok.backend = VirtualDisplayBackend::MttVdd;
+  mtt_ok.instance_tracked = true;
+  mtt_ok.mtt_command_ok = true;
+  mtt_ok.mtt_count_before = 3;
+  const VirtualDisplayRollbackDecision mtt_ok_decision =
+      decide_virtual_display_rollback(mtt_ok);
+  CHECK(mtt_ok_decision.attempted);
+  CHECK(mtt_ok_decision.erase_managed);
+  CHECK(!mtt_ok_decision.keep_managed);
+  CHECK(mtt_ok_decision.decrement_mtt_count);
+  CHECK(mtt_ok_decision.rolled_back);
+  CHECK(mtt_ok_decision.mtt_count_after == 2);
+  CHECK(mtt_ok_decision.log_suffix.find("已回滚") != std::string::npos);
+  CHECK(mtt_ok_decision.log_suffix.find("SETDISPLAYCOUNT 2") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_failed = mtt_ok;
+  mtt_failed.mtt_command_ok = false;
+  mtt_failed.mtt_error_code = 109;
+  mtt_failed.mtt_response = "ERR busy";
+  const VirtualDisplayRollbackDecision mtt_failed_decision =
+      decide_virtual_display_rollback(mtt_failed);
+  CHECK(mtt_failed_decision.attempted);
+  CHECK(!mtt_failed_decision.erase_managed);
+  CHECK(mtt_failed_decision.keep_managed);
+  CHECK(!mtt_failed_decision.decrement_mtt_count);
+  CHECK(!mtt_failed_decision.rolled_back);
+  CHECK(mtt_failed_decision.mtt_count_after == 3);
+  CHECK(mtt_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("Win32=109") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("ERR busy") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_untracked = mtt_ok;
+  mtt_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision mtt_untracked_decision =
+      decide_virtual_display_rollback(mtt_untracked);
+  CHECK(!mtt_untracked_decision.attempted);
+  CHECK(!mtt_untracked_decision.erase_managed);
+  CHECK(!mtt_untracked_decision.decrement_mtt_count);
+  CHECK(!mtt_untracked_decision.rolled_back);
+  CHECK(mtt_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  // Backoff: consecutive failures grow the delay (capped), a fresh failure
+  // blocks immediate retries, and success resets the state.
+  VirtualDisplayCreateBackoff backoff;
+  CHECK(backoff.allows(0));
+  backoff.record_failure(1000, true);
+  CHECK(backoff.consecutive_failures == 1);
+  CHECK(backoff.last_driver_installed);
+  CHECK(!backoff.allows(1000));
+  CHECK(!backoff.allows(10999));
+  CHECK(backoff.allows(11000));
+  const std::int64_t first_delay = backoff.retry_after_ms - 1000;
+  CHECK(first_delay == 10000);
+  backoff.record_failure(11000, true);
+  const std::int64_t second_delay = backoff.retry_after_ms - 11000;
+  CHECK(second_delay > first_delay);
+  for (int i = 0; i < 32; ++i) {
+    backoff.record_failure(100000 + i, true);
+  }
+  CHECK(virtual_display_create_backoff_ms(1) == 10000);
+  CHECK(virtual_display_create_backoff_ms(2) == 20000);
+  CHECK(virtual_display_create_backoff_ms(64) == 120000);
+  backoff.record_success();
+  CHECK(backoff.consecutive_failures == 0);
+  CHECK(backoff.retry_after_ms == 0);
+  CHECK(backoff.allows(0));
+  CHECK(!backoff.last_driver_installed);
 }
 
 void test_monitor_identity_resolution() {
@@ -9538,6 +10016,9 @@ int main() {
   test_session_link_video_congestion_probe();
   test_bt709_limited_bgra_to_nv12();
   test_display_path_activation_planner();
+  test_virtual_display_rollback_and_backoff_helpers();
+  test_parsec_failed_display_survives_disconnect_and_reconnects();
+  test_mtt_failed_cleanup_preserves_count_after_resume();
   test_monitor_identity_resolution();
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();
