@@ -387,7 +387,7 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
     }
     const std::string resolved_dev_name =
         !p.device_name.empty() ? p.device_name
-                               : capture_detail::wide_to_utf8(dev_name_w);
+                               : capture_detail::wide_to_utf8(dev_name_w.c_str());
     if (dev_name_w.empty()) {
       has_failed = true;
       item_results.push_back(MonitorPlacementItemResult{
