@@ -116,8 +116,7 @@ import {
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
-import { DisplayImeBar, DisplayImeSpecialKey } from '../components/DisplayImeBar';
-import { buildAsciiFallbackKeySequence } from '../deskmate/DisplayImeHelper';
+import { DisplayKeyboardOverlay } from '../components/DisplayKeyboardOverlay';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
 import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
@@ -148,9 +147,7 @@ import { PressureCurveModal } from '../components/PressureCurveModal';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
 import {
-  HID_FLAG_KEY_DOWN,
   HID_FLAG_RELEASE_ALL,
-  HID_MOD_SHIFT,
   KEY_KIND,
   TP_FLAG_SURFACE,
   TP_KIND_CANCEL,
@@ -293,8 +290,7 @@ struct Index {
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
   @State private hostSupportsTextInput: boolean = false;
-  @State private displayImeOpen: boolean = false;
-  private imeLegacyHintShownThisSession: boolean = false;
+  @State private displayKeyboardOpen: boolean = false;
   @State private hostSupportsColorProfile: boolean = false;
   @State private hostSupportsHdr10: boolean = false;
   @State private hostSupportsMicUplink: boolean = false;
@@ -463,8 +459,7 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsTextInput = false;
-        this.displayImeOpen = false;
-        this.imeLegacyHintShownThisSession = false;
+        this.closeDisplayKeyboard(true);
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -1437,6 +1432,7 @@ struct Index {
         if (this.frameReady) {
           this.frameReady = false;
         }
+        this.closeDisplayKeyboard(true);
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
@@ -1583,8 +1579,7 @@ struct Index {
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
         this.hostSupportsTextInput = false;
-        this.displayImeOpen = false;
-        this.imeLegacyHintShownThisSession = false;
+        this.closeDisplayKeyboard(true);
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -1916,7 +1911,7 @@ struct Index {
 
   onPageHide(): void {
     this.pressureCurveModalOpen = false;
-    this.displayImeOpen = false;
+    this.closeDisplayKeyboard(true);
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastVisible = false;
@@ -2236,7 +2231,7 @@ struct Index {
       this.micGate.onTrueBackground();
       this.micActive = false;
       this.micMuted = false;
-      this.displayImeOpen = false;
+      this.closeDisplayKeyboard(true);
       if (this.page === 'keyboard') {
         this.sendReleaseAllAndCancel();
       }
@@ -2721,6 +2716,7 @@ struct Index {
   }
 
   private cleanupAndReturnHomeOnDisconnect(): void {
+    this.closeDisplayKeyboard(true);
     this.defaultConnectModeController.resetSession();
     this.clearPendingMirrorAutoEnter();
     this.displayTransition.clear();
@@ -2809,49 +2805,14 @@ struct Index {
     }
   }
 
-  private handleDisplayImeSpecialKey(key: DisplayImeSpecialKey): void {
-    if (this.link.state !== 'connected' || this.isDisconnected()) {
+  private closeDisplayKeyboard(releaseKeys: boolean = true): void {
+    if (!this.displayKeyboardOpen) {
       return;
     }
-    let usage: number = 0x28;
-    if (key === 'backspace') {
-      usage = 0x2A;
-    } else if (key === 'escape') {
-      usage = 0x29;
-    } else if (key === 'tab') {
-      usage = 0x2B;
-    }
-    native.sendInput(KEY_KIND, 0, HID_FLAG_KEY_DOWN, 0, 0, 0, 0, usage);
-    native.sendInput(KEY_KIND, 0, 0, 0, 0, 0, 0, usage);
-  }
-
-  private handleDisplayImeCommitText(text: string): void {
-    if (text.length === 0 || this.link.state !== 'connected' || this.isDisconnected()) {
-      return;
-    }
-    if (this.hostSupportsTextInput) {
-      const rc: number = native.sendTextInput(text);
-      if (rc !== 0) {
-        this.showDisplayGestureToast(
-          rc === -1 ? '文本过长或为空，未发送' : '当前连接暂不支持直写文本',
-          1800
-        );
-      }
-      return;
-    }
-    const sequence = buildAsciiFallbackKeySequence(text);
-    for (let i = 0; i < sequence.events.length; i++) {
-      const ev = sequence.events[i];
-      const modMask: number = ev.shiftActive ? HID_MOD_SHIFT : 0;
-      const flags: number = modMask | (ev.down ? HID_FLAG_KEY_DOWN : 0);
-      native.sendInput(KEY_KIND, 0, flags, 0, 0, 0, 0, ev.usage);
-    }
-    if (sequence.hasNonAscii && !this.imeLegacyHintShownThisSession) {
-      this.imeLegacyHintShownThisSession = true;
-      this.showDisplayGestureToast(
-        '电脑端版本较旧，仅支持英文按键；升级电脑端可支持中文输入法',
-        2400
-      );
+    this.displayKeyboardOpen = false;
+    this.keyboardReleaseModifiersToken += 1;
+    if (releaseKeys) {
+      native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     }
   }
 
@@ -3348,7 +3309,7 @@ struct Index {
       this.drawingTabletHideToken += 1;
     }
     if (page !== 'display') {
-      this.displayImeOpen = false;
+      this.closeDisplayKeyboard(true);
       this.clearAutoRotateTimer();
       this.displayTransition.clear();
       this.syncDisplayTransitionUi();
@@ -3378,8 +3339,8 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.page === 'display' && this.displayImeOpen) {
-      this.displayImeOpen = false;
+    if (this.page === 'display' && this.displayKeyboardOpen) {
+      this.closeDisplayKeyboard(true);
       return true;
     }
     if (this.pressureCurveModalOpen) {
@@ -4551,7 +4512,7 @@ struct Index {
           isMirrorMode: this.currentWorkMode === 3,
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
-          imeActive: this.displayImeOpen,
+          displayKeyboardActive: this.displayKeyboardOpen,
           penOnlyMode: this.penOnlyMode,
           micActive: this.micActive,
           micMuted: this.micMuted,
@@ -4585,8 +4546,15 @@ struct Index {
           },
           onToggleShowFps: () => this.toggleShowFps(!this.showFps),
           onToggleMicMute: () => this.toggleLocalMicMute(),
-          onToggleIme: () => {
-            this.displayImeOpen = !this.displayImeOpen;
+          onToggleDisplayKeyboard: () => {
+            if (this.displayKeyboardOpen) {
+              this.closeDisplayKeyboard(true);
+            } else {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
+                this.controlsExpanded = false;
+              });
+              this.displayKeyboardOpen = true;
+            }
           },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
@@ -4598,21 +4566,21 @@ struct Index {
           }
         })
 
-        if (this.displayImeOpen) {
-          DisplayImeBar({
+        // DisplayKeyboardOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(25)。
+        // 严禁在自定义 @Component 调用点链式附加 .zIndex() 等外层通用属性，避免生成阻断画布触控的 __Common__ 包装节点。
+        if (this.displayKeyboardOpen) {
+          DisplayKeyboardOverlay({
             isPhone: this.isPhone,
-            hostSupportsTextInput: this.hostSupportsTextInput,
+            isPortrait: this.resolveEffectivePortrait(),
+            hostOs: this.activeHostIdentity().os,
+            handshakeHostOs: this.handshakeHostOs,
+            keyboardHaptics: this.keyboardHaptics,
+            resetToken: this.keyboardReleaseModifiersToken,
             padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
             padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
             padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
-            onCommitText: (text: string) => {
-              this.handleDisplayImeCommitText(text);
-            },
-            onSendSpecialKey: (key: DisplayImeSpecialKey) => {
-              this.handleDisplayImeSpecialKey(key);
-            },
             onClose: () => {
-              this.displayImeOpen = false;
+              this.closeDisplayKeyboard(true);
             }
           })
         }

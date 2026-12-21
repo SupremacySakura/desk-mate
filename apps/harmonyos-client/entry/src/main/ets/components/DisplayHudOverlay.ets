@@ -26,7 +26,7 @@ export struct DisplayHudOverlay {
   @Prop isMirrorMode: boolean = false;
   @Prop hostSupportsMirrorDisplay: boolean = true;
   @Prop hostSupportsClipboardSync: boolean = false;
-  @Prop imeActive: boolean = false;
+  @Prop displayKeyboardActive: boolean = false;
   @Prop penOnlyMode: boolean = false;
   @Prop micActive: boolean = false;
   @Prop micMuted: boolean = false;
@@ -64,7 +64,7 @@ export struct DisplayHudOverlay {
   onToggleShowFps: () => void = () => {};
   onToggleMicMute: () => void = () => {};
   onToggleControls: () => void = () => {};
-  onToggleIme: () => void = () => {};
+  onToggleDisplayKeyboard: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
 
   @State private dockSide: 'left' | 'right' = 'left';
@@ -501,37 +501,37 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
-  private imePillButton() {
+  private displayKeyboardPillButton() {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 4 }) {
         StudioGlyph({
-          name: 'edit',
+          name: 'keyboard',
           glyphSize: 15,
-          color: this.imeActive ? this.theme().onPrimary : '#F4F4F6'
+          color: this.displayKeyboardActive ? this.theme().onPrimary : '#F4F4F6'
         })
-        Text('输入法')
+        Text('键盘')
           .fontSize(this.isPhone ? 12 : 12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.imeActive ? this.theme().onPrimary : '#F4F4F6')
+          .fontColor(this.displayKeyboardActive ? this.theme().onPrimary : '#F4F4F6')
       }
       .alignItems(VerticalAlign.Center)
     }
     .height(this.pillSize())
     .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.imeActive ? this.theme().primary : '#B81B1A18')
+    .backgroundColor(this.displayKeyboardActive ? this.theme().primary : '#B81B1A18')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
       adaptiveColor: AdaptiveColor.DEFAULT,
       scale: 0.85
     })
-    .border({ width: 0.8, color: this.imeActive ? this.theme().primary : '#29FFFFFF' })
+    .border({ width: 0.8, color: this.displayKeyboardActive ? this.theme().primary : '#29FFFFFF' })
     .borderRadius(999)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .transition(this.hudControlTransition())
-    .accessibilityText(this.imeActive ? '收起系统输入法' : '调用系统输入法')
+    .accessibilityText(this.displayKeyboardActive ? '收起悬浮键盘' : '展开悬浮键盘')
     .onClick(() => {
       this.wakeFromIdle();
-      this.onToggleIme();
+      this.onToggleDisplayKeyboard();
     })
   }
 
@@ -791,7 +791,7 @@ export struct DisplayHudOverlay {
               this.orientationPillButton()
             }
             this.keyboardPillButton()
-            this.imePillButton()
+            this.displayKeyboardPillButton()
             this.telemetryPillButton()
             this.penOnlyPillButton()
             if (this.micActive) {
@@ -811,7 +811,7 @@ export struct DisplayHudOverlay {
             }
             this.penOnlyPillButton()
             this.telemetryPillButton()
-            this.imePillButton()
+            this.displayKeyboardPillButton()
             this.keyboardPillButton()
             if (!this.isMirrorMode) {
               this.orientationPillButton()

@@ -54,6 +54,7 @@ struct StaticKeyboardGrid {
   @Prop osLayout: KeyboardOsLayout = 'macos';
   @Prop isPhone: boolean = false;
   @Prop includeFunctionRow: boolean = false;
+  @Prop translucentSurface: boolean = false;
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
   @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
@@ -97,7 +98,11 @@ struct StaticKeyboardGrid {
                 }
                 .width('100%')
                 .layoutWeight(1)
-                .backgroundColor(this.theme().well)
+                .backgroundColor(
+                  this.translucentSurface
+                    ? hexWithAlpha(this.theme().well, 0xB8)
+                    : this.theme().well
+                )
                 .border({ width: 0.8, color: this.theme().border })
                 .borderRadius(this.isPhone ? 5 : 6)
 
@@ -106,7 +111,11 @@ struct StaticKeyboardGrid {
                 }
                 .width('100%')
                 .layoutWeight(1)
-                .backgroundColor(this.theme().well)
+                .backgroundColor(
+                  this.translucentSurface
+                    ? hexWithAlpha(this.theme().well, 0xB8)
+                    : this.theme().well
+                )
                 .border({ width: 0.8, color: this.theme().border })
                 .borderRadius(this.isPhone ? 5 : 6)
               }
@@ -138,8 +147,8 @@ struct StaticKeyboardGrid {
               .layoutWeight(key.weight)
               .backgroundColor(
                 key.isAction || key.isModifier || key.isFn
-                  ? this.theme().well
-                  : this.theme().card
+                  ? (this.translucentSurface ? hexWithAlpha(this.theme().well, 0xB8) : this.theme().well)
+                  : (this.translucentSurface ? hexWithAlpha(this.theme().card, 0xCC) : this.theme().card)
               )
               .border({ width: 0.8, color: this.theme().border })
               .borderRadius(this.isPhone ? 7 : 9)
@@ -149,11 +158,11 @@ struct StaticKeyboardGrid {
                   : { radius: 2, color: '#14000000', offsetX: 0, offsetY: 1 }
               )
             }
-          }, (key: KeyboardKeyDef) => `${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.theme().isDark ? 'd' : 'l'}-${key.id}`)
+          }, (key: KeyboardKeyDef) => `${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.translucentSurface ? 't' : 's'}-${this.theme().isDark ? 'd' : 'l'}-${key.id}`)
         }
         .width('100%')
         .layoutWeight(1)
-      }, (_row: Array<KeyboardKeyDef>, index: number) => `row-${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.theme().isDark ? 'd' : 'l'}-${index}`)
+      }, (_row: Array<KeyboardKeyDef>, index: number) => `row-${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.translucentSurface ? 't' : 's'}-${this.theme().isDark ? 'd' : 'l'}-${index}`)
     }
     .width('100%')
     .height('100%')
@@ -172,9 +181,10 @@ export struct KeyboardPanel {
   @Prop @Watch('onLayoutChanged') includeFunctionRow: boolean = false;
   @Prop isPhone: boolean = false;
   @Prop keyboardHaptics: boolean = true;
+  @Prop translucentSurface: boolean = false;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
-  resetToken: number = 0;
+  @Prop @Watch('onResetTokenChanged') resetToken: number = 0;
   onFnActiveChange: (active: boolean) => void = () => {};
 
   @State private highlights: Array<KeyHighlightRect> = [];
@@ -206,6 +216,10 @@ export struct KeyboardPanel {
   }
 
   onLayoutChanged(): void {
+    this.clearAllState();
+  }
+
+  onResetTokenChanged(): void {
     this.clearAllState();
   }
 
@@ -526,7 +540,8 @@ export struct KeyboardPanel {
       StaticKeyboardGrid({
         osLayout: this.osLayout,
         isPhone: this.isPhone,
-        includeFunctionRow: this.includeFunctionRow
+        includeFunctionRow: this.includeFunctionRow,
+        translucentSurface: this.translucentSurface
       })
 
       ForEach(this.highlights, (hl: KeyHighlightRect) => {
@@ -559,7 +574,19 @@ export struct KeyboardPanel {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.theme().bg)
+    .backgroundColor(
+      this.translucentSurface
+        ? hexWithAlpha(this.theme().bg, 0xB8)
+        : this.theme().bg
+    )
+    .backgroundBlurStyle(
+      this.translucentSurface ? BlurStyle.BACKGROUND_THIN : BlurStyle.NONE,
+      {
+        colorMode: this.theme().isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 0.85
+      }
+    )
     .border({ width: 0.8, color: this.theme().border })
     .borderRadius(14)
     .hitTestBehavior(HitTestMode.Block)

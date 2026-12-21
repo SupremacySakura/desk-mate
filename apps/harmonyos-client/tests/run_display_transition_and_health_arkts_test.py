@@ -42,8 +42,10 @@ DRAWING_TABLET_ETS = ETS_ROOT / "components" / "DrawingTabletView.ets"
 EXPRESS_KEYS_MODAL_ETS = ETS_ROOT / "components" / "ExpressKeysEditorModal.ets"
 PRESSURE_CURVE_MODAL_ETS = ETS_ROOT / "components" / "PressureCurveModal.ets"
 DISPLAY_HUD_ETS = ETS_ROOT / "components" / "DisplayHudOverlay.ets"
-DISPLAY_IME_BAR_ETS = ETS_ROOT / "components" / "DisplayImeBar.ets"
-DISPLAY_IME_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayImeHelper.ets"
+DISPLAY_KEYBOARD_OVERLAY_ETS = ETS_ROOT / "components" / "DisplayKeyboardOverlay.ets"
+DISPLAY_KEYBOARD_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayKeyboardHelper.ets"
+LEGACY_DISPLAY_IME_BAR_ETS = ETS_ROOT / "components" / "DisplayImeBar.ets"
+LEGACY_DISPLAY_IME_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayImeHelper.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
 DEVICE_ENGINE_HPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.hpp"
 DEVICE_ENGINE_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.cpp"
@@ -267,6 +269,7 @@ def verify_step2_ui_and_wiring() -> None:
         EXPRESS_KEYS_MODAL_ETS,
         PRESSURE_CURVE_MODAL_ETS,
         DISPLAY_HUD_ETS,
+        DISPLAY_KEYBOARD_OVERLAY_ETS,
     ]
     for path in step2_paths:
         src = path.read_text(encoding="utf-8")
@@ -784,87 +787,183 @@ function makeHealth(overrides) {
 """
 
 
-def transpile_display_ime_helper(ets_source: str) -> str:
-    js = re.sub(
-        r"export\s+interface\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*\}",
-        "",
-        ets_source,
-        flags=re.DOTALL,
-    )
+def transpile_display_keyboard_helper(ets_source: str) -> str:
+    js = re.sub(r"^\s*import\s+.*?;\s*$", "", ets_source, flags=re.MULTILINE | re.DOTALL)
     js = re.sub(r"\bexport\s+", "", js)
-    js = re.sub(r"\)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined\s*\{", ") {", js)
+    js = re.sub(r"\)\s*:\s*(?:KeyboardOsLayout|HostOsType|number|boolean|string)\s*\{", ") {", js)
     js = re.sub(
-        r"\)\s*:\s*(?:DisplayImeChangeResult|DisplayImeSubmitResult|DisplayImeAsciiFallback|DisplayImeAsciiKeySequence|string|number|boolean)\s*\{",
-        ") {",
-        js,
-    )
-    js = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Array<[^>]+>",
-        r"\1",
-        js,
-    )
-    js = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*DisplayImeHidStroke\s*\|\s*undefined",
-        r"\1",
-        js,
-    )
-    js = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:DisplayImeAsciiFallback|DisplayImeHidStroke|string|number|boolean)\b",
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:KeyboardOsLayout|HostOsType|number|boolean|string)\b",
         r"\1",
         js,
     )
     return js
 
 
-def verify_display_ime_static_wiring() -> None:
+def verify_display_keyboard_static_wiring() -> None:
+    # 1. Legacy DisplayImeBar UI & helper must be removed
+    assert not LEGACY_DISPLAY_IME_BAR_ETS.exists(), "DisplayImeBar.ets must be removed"
+    assert not LEGACY_DISPLAY_IME_HELPER_ETS.exists(), "DisplayImeHelper.ets must be removed"
+
+    # 2. Strict ArkTS check on DisplayKeyboardHelper.ets
+    helper_src = DISPLAY_KEYBOARD_HELPER_ETS.read_text(encoding="utf-8")
+    assert not re.search(r":\s*any\b", helper_src), "DisplayKeyboardHelper.ets must not use 'any'"
+    for token in (
+        "export function resolveDefaultDisplayKeyboardOsLayout(",
+        "export function computeDisplayKeyboardHeightVp(",
+    ):
+        assert token in helper_src, f"DisplayKeyboardHelper.ets missing '{token}'"
+
+    # 3. StudioGlyphData.ets defines 'keyboard'
     glyph_src = STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")
     valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", glyph_src))
-    assert valid_glyphs, "No glyphs parsed from StudioGlyphData.ets"
+    assert "keyboard" in valid_glyphs, "StudioGlyphData.ets missing 'keyboard' glyph"
 
+    # 4. DisplayHudOverlay.ets replaces '输入法' with '键盘' while keeping '键鼠' symmetric
     hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
-    assert "imePillButton(" in hud_src, "DisplayHudOverlay missing imePillButton"
-    assert "onToggleIme" in hud_src, "DisplayHudOverlay missing onToggleIme"
-    assert "Text('输入法')" in hud_src, "DisplayHudOverlay missing '输入法' label"
-    ime_builder = hud_src.split("private imePillButton()", 1)[1].split("@Builder", 1)[0]
-    for gname in re.findall(r"name:\s*'([^']+)'", ime_builder):
-        assert gname in valid_glyphs, f"imePillButton uses unknown glyph '{gname}'"
-
-    bar_src = DISPLAY_IME_BAR_ETS.read_text(encoding="utf-8")
-    for token in (
-        "APPEARANCE_MODE_STORAGE_KEY",
-        "SYSTEM_DARK_MODE_STORAGE_KEY",
-        "ACCENT_PRESET_STORAGE_KEY",
-        "CUSTOM_ACCENT_HEX_STORAGE_KEY",
-        "resolveOinkPalette",
-        "$$this.draft",
-        "keepEditableState()",
-        "processDisplayImeChange(",
-        "processDisplayImeSubmit(",
-        "deskmate_display_ime_input",
-        "stopEditing()",
-        "focusControl.requestFocus",
+    for forbidden in ("imeActive", "onToggleIme", "imePillButton", "Text('输入法')"):
+        assert forbidden not in hud_src, f"DisplayHudOverlay.ets still contains legacy '{forbidden}'"
+    for required in (
+        "displayKeyboardActive",
+        "onToggleDisplayKeyboard",
+        "displayKeyboardPillButton",
+        "Text('键盘')",
+        "name: 'keyboard'",
+        "收起悬浮键盘",
+        "展开悬浮键盘",
+        "this.keyboardPillButton()",
     ):
-        assert token in bar_src, f"DisplayImeBar.ets missing '{token}'"
-    for banned in ("#3D82FF", "#60A5FA"):
-        assert banned.lower() not in bar_src.lower(), f"DisplayImeBar.ets contains legacy blue {banned}"
+        assert required in hud_src, f"DisplayHudOverlay.ets missing '{required}'"
+    assert hud_src.count("this.displayKeyboardPillButton()") == 2, (
+        "DisplayHudOverlay.ets must dock displayKeyboardPillButton() on both left and right sides"
+    )
+    assert hud_src.count("this.keyboardPillButton()") == 2, (
+        "DisplayHudOverlay.ets must keep keyboardPillButton() on both left and right sides"
+    )
+    dk_builder = hud_src.split("private displayKeyboardPillButton()", 1)[1].split("@Builder", 1)[0]
+    for gname in re.findall(r"name:\s*'([^']+)'", dk_builder):
+        assert gname in valid_glyphs, f"displayKeyboardPillButton uses unknown glyph '{gname}'"
 
-    index_src = INDEX_ETS.read_text(encoding="utf-8")
-    for token in (
-        "displayImeOpen",
-        "hostSupportsTextInput",
-        "DisplayImeBar({",
-        "native.sendTextInput(",
-        "rc !== 0",
-        "buildAsciiFallbackKeySequence(",
-        "this.displayImeOpen = false",
-        "imeActive: this.displayImeOpen",
-        "onToggleIme:",
+    # 5. KeyboardPanel.ets supports translucentSurface and reactive resetToken
+    kp_src = KEYBOARD_PANEL_ETS.read_text(encoding="utf-8")
+    for required in (
+        "@Prop translucentSurface: boolean = false;",
+        "@Prop @Watch('onResetTokenChanged') resetToken: number = 0;",
+        "onResetTokenChanged(): void",
+        "this.translucentSurface ? 't' : 's'",
+        "hexWithAlpha(this.theme().bg, 0xB8)",
+        "hexWithAlpha(this.theme().card, 0xCC)",
+        "hexWithAlpha(this.theme().well, 0xB8)",
+        "BlurStyle.BACKGROUND_THIN",
+        "BlurStyle.NONE",
+        "translucentSurface: this.translucentSurface",
     ):
-        assert token in index_src, f"Index.ets missing '{token}'"
-    assert index_src.count("this.displayImeOpen = false") >= 5, (
-        "Index.ets must close displayImeOpen on disconnect/leave/hide/background/close"
+        assert required in kp_src, f"KeyboardPanel.ets missing '{required}'"
+    assert kp_src.count("this.translucentSurface ? 't' : 's'") >= 2, (
+        "KeyboardPanel.ets must include translucentSurface marker in both row and key ForEach keys"
+    )
+    reset_fn = re.search(r"onResetTokenChanged\s*\(\s*\)\s*:\s*void\s*\{[^}]*\}", kp_src)
+    assert reset_fn and "this.clearAllState();" in reset_fn.group(0), (
+        "KeyboardPanel.ets onResetTokenChanged() must call this.clearAllState()"
     )
 
+    # 6. DisplayKeyboardOverlay.ets structure, controls, hitTest isolation, and theme adherence
+    ov_src = DISPLAY_KEYBOARD_OVERLAY_ETS.read_text(encoding="utf-8")
+    for required in (
+        "computeDisplayKeyboardHeightVp(",
+        "resolveDefaultDisplayKeyboardOsLayout(",
+        "KeyboardPanel({",
+        "translucentSurface: this.translucent",
+        "resetToken: this.resetToken + this.localResetToken",
+        "osLayoutPinnedByUser",
+        "includeFunctionRow: boolean = false",
+        "translucent: boolean = true",
+        "HID_USAGE_ESC",
+        "0x29",
+        "triggerSoftKeyHaptic(this.keyboardHaptics)",
+        "TouchType.Down",
+        "TouchType.Up",
+        "TouchType.Cancel",
+        "HID_FLAG_RELEASE_ALL",
+        "'F 键行'",
+        "'Win'",
+        "'Mac'",
+        "'半透明'",
+        "'实色'",
+        "'收起'",
+        ".hitTestBehavior(HitTestMode.Block)",
+        ".onTouch(() => {",
+        ".onClick(() => {",
+        ".hitTestBehavior(HitTestMode.None)",
+        ".zIndex(25)",
+        "onAreaChange(",
+    ):
+        assert required in ov_src, f"DisplayKeyboardOverlay.ets missing '{required}'"
+    assert not re.search(r":\s*any\b", ov_src), "DisplayKeyboardOverlay.ets must not use 'any'"
+
+    # 7. Index.ets wiring, zero outer modifier on DisplayKeyboardOverlay, and all closeDisplayKeyboard(true) paths
+    index_src = INDEX_ETS.read_text(encoding="utf-8")
+    for forbidden in (
+        "DisplayImeBar",
+        "DisplayImeHelper",
+        "handleDisplayImeSpecialKey",
+        "handleDisplayImeCommitText",
+        "imeLegacyHintShownThisSession",
+        "displayImeOpen",
+        "imeActive:",
+        "onToggleIme:",
+    ):
+        assert forbidden not in index_src, f"Index.ets still references legacy '{forbidden}'"
+
+    for required in (
+        "displayKeyboardOpen",
+        "hostSupportsTextInput",
+        "private closeDisplayKeyboard(releaseKeys: boolean = true): void",
+        "this.displayKeyboardOpen = false;",
+        "this.keyboardReleaseModifiersToken += 1;",
+        "native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);",
+        "displayKeyboardActive: this.displayKeyboardOpen",
+        "onToggleDisplayKeyboard:",
+        "DisplayKeyboardOverlay({",
+        "resetToken: this.keyboardReleaseModifiersToken",
+        "hostOs: this.activeHostIdentity().os",
+        "handshakeHostOs: this.handshakeHostOs",
+    ):
+        assert required in index_src, f"Index.ets missing '{required}'"
+
+    # Verify closeDisplayKeyboard(true) is called across all exit/disconnect/lifecycle paths
+    close_calls = index_src.count("this.closeDisplayKeyboard(true)")
+    assert close_calls >= 9, (
+        f"Index.ets must call closeDisplayKeyboard(true) on all exit/disconnect/hide/background/toggle paths (found {close_calls})"
+    )
+    on_back = re.search(r"onBackPress\s*\(\s*\)\s*:\s*boolean\s*\{.*?\n  \}", index_src, re.DOTALL)
+    assert on_back and "this.page === 'display' && this.displayKeyboardOpen" in on_back.group(0) and "this.closeDisplayKeyboard(true);" in on_back.group(0), (
+        "Index.ets onBackPress() must closeDisplayKeyboard(true) on display page"
+    )
+    on_hide = re.search(r"onPageHide\s*\(\s*\)\s*:\s*void\s*\{.*?\n  \}", index_src, re.DOTALL)
+    assert on_hide and "this.closeDisplayKeyboard(true);" in on_hide.group(0) and "if (this.page === 'keyboard' || this.page === 'drawing_tablet')" in on_hide.group(0), (
+        "Index.ets onPageHide() must closeDisplayKeyboard(true) and preserve keyboard/drawing_tablet release"
+    )
+    on_fg = re.search(r"private onAppForegroundChanged\s*\(\s*\)\s*:\s*void\s*\{.*?\n  \}", index_src, re.DOTALL)
+    assert on_fg and "this.closeDisplayKeyboard(true);" in on_fg.group(0) and "if (this.page === 'keyboard')" in on_fg.group(0), (
+        "Index.ets onAppForegroundChanged() must closeDisplayKeyboard(true) and preserve keyboard release"
+    )
+    on_nav = re.search(r"private navigate\s*\(page: Page\)\s*:\s*void\s*\{.*?\n  \}", index_src, re.DOTALL)
+    assert on_nav and re.search(r"if\s*\(page !== 'display'\)\s*\{\s*this\.closeDisplayKeyboard\(true\);", on_nav.group(0)), (
+        "Index.ets navigate() must closeDisplayKeyboard(true) when leaving display"
+    )
+    toggle_block = re.search(r"onToggleDisplayKeyboard:\s*\(\)\s*=>\s*\{.*?\n          \},", index_src, re.DOTALL)
+    assert toggle_block and "this.controlsExpanded = false;" in toggle_block.group(0) and "this.closeDisplayKeyboard(true);" in toggle_block.group(0), (
+        "Index.ets onToggleDisplayKeyboard must collapse HUD when opening and call closeDisplayKeyboard(true) when closing"
+    )
+    # Verify DisplayKeyboardOverlay call site has NO outer chained modifiers (e.g. .zIndex())
+    ov_call = re.search(
+        r"if \(this\.displayKeyboardOpen\) \{\s*DisplayKeyboardOverlay\(\{.*?\}\)\s*\}",
+        index_src,
+        re.DOTALL,
+    )
+    assert ov_call is not None, "Index.ets DisplayKeyboardOverlay call must have no outer chained modifiers"
+
+    # 8. Underlying 0x1D TextInput protocol/NAPI channel must remain completely intact
     ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
     assert "hostSupportsTextInput?: boolean;" in ui_models_src
 
@@ -873,9 +972,6 @@ def verify_display_ime_static_wiring() -> None:
         assert token in eng_hpp, f"device_engine.hpp missing '{token}'"
 
     eng_cpp = DEVICE_ENGINE_CPP.read_text(encoding="utf-8")
-    assert "0xE1" in DISPLAY_IME_HELPER_ETS.read_text(encoding="utf-8"), (
-        "DisplayImeHelper.ets must emit real Left Shift 0xE1 down/up for ASCII fallback"
-    )
     for token in (
         "DeviceEngine::SendTextInput",
         "kMaxTextInputBytes",
@@ -896,11 +992,11 @@ def verify_display_ime_static_wiring() -> None:
 
     dts_src = DEVICE_INDEX_DTS.read_text(encoding="utf-8")
     assert "export const sendTextInput: (text: string) => number;" in dts_src
-    print("PASS: static wiring for HarmonyOS 0x1D TextInput + DisplayImeBar + DisplayHudOverlay verified")
+    print("PASS: static wiring for DisplayKeyboardOverlay + KeyboardPanel + DisplayHudOverlay + intact 0x1D NAPI verified")
 
 
 def main() -> int:
-    verify_display_ime_static_wiring()
+    verify_display_keyboard_static_wiring()
     transition_src = TRANSITION_ETS.read_text(encoding="utf-8")
     ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
     diag_view_src = DIAG_VIEW_ETS.read_text(encoding="utf-8")
@@ -1123,78 +1219,71 @@ if (failures > 0) {
 }
 print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT label tests passed");
 """
-    ime_helper_js = transpile_display_ime_helper(
-        DISPLAY_IME_HELPER_ETS.read_text(encoding="utf-8")
+    display_keyboard_helper_js = transpile_display_keyboard_helper(
+        DISPLAY_KEYBOARD_HELPER_ETS.read_text(encoding="utf-8")
     )
-    ime_helper_test_js = r"""
-// DisplayImeHelper unit tests
+    display_keyboard_helper_test_js = r"""
+// DisplayKeyboardHelper unit tests
 {
-  const rComp = processDisplayImeChange(DISPLAY_IME_SENTINEL + 'nihao', true);
-  check(rComp.kind === 'composing' && rComp.text === '' && rComp.resetValue === DISPLAY_IME_SENTINEL + 'nihao',
-    'ime_composing', JSON.stringify(rComp));
+  // OS layout auto-detection
+  check(resolveDefaultDisplayKeyboardOsLayout('windows', 'unknown') === 'windows', 'dk_os_host_win', 'hostOs=windows should map to windows');
+  check(resolveDefaultDisplayKeyboardOsLayout('desktop', 'windows') === 'windows', 'dk_os_hs_win', 'handshakeHostOs=windows should map to windows');
+  check(resolveDefaultDisplayKeyboardOsLayout('macos', 'windows') === 'windows', 'dk_os_hs_win_override', 'handshakeHostOs=windows should take priority');
+  check(resolveDefaultDisplayKeyboardOsLayout('macos', 'macos') === 'macos', 'dk_os_mac', 'macos should map to macos');
+  check(resolveDefaultDisplayKeyboardOsLayout('desktop', 'unknown') === 'macos', 'dk_os_default', 'default should map to macos');
 
-  const rCommit = processDisplayImeChange(DISPLAY_IME_SENTINEL + '你好🚀', false);
-  check(rCommit.kind === 'commit' && rCommit.text === '你好🚀' && rCommit.resetValue === DISPLAY_IME_SENTINEL,
-    'ime_commit_zh_emoji', JSON.stringify(rCommit));
+  // Tablet landscape: 5 rows ~38% [220, 360], 6 rows ~43% [250, 410]
+  check(computeDisplayKeyboardHeightVp(800, false, false, false) === 304, 'dk_tab_land_5_800', 'expected 304');
+  check(computeDisplayKeyboardHeightVp(800, false, false, true) === 344, 'dk_tab_land_6_800', 'expected 344');
+  check(computeDisplayKeyboardHeightVp(1200, false, false, false) === 360, 'dk_tab_land_5_max', 'expected 360');
+  check(computeDisplayKeyboardHeightVp(1200, false, false, true) === 410, 'dk_tab_land_6_max', 'expected 410');
+  check(computeDisplayKeyboardHeightVp(500, false, false, false) === 220, 'dk_tab_land_5_min', 'expected 220');
+  check(computeDisplayKeyboardHeightVp(500, false, false, true) === 250, 'dk_tab_land_6_min', 'expected 250');
 
-  const rBs = processDisplayImeChange('', false);
-  check(rBs.kind === 'backspace' && rBs.text === '' && rBs.resetValue === DISPLAY_IME_SENTINEL,
-    'ime_backspace', JSON.stringify(rBs));
+  // Phone landscape: 5 rows ~48% [170, 260], 6 rows ~54% [195, 295], capped by floor(h * 0.52)
+  check(computeDisplayKeyboardHeightVp(400, true, false, false) === 192, 'dk_phone_land_5_400', 'expected 192');
+  check(computeDisplayKeyboardHeightVp(400, true, false, true) === 208, 'dk_phone_land_6_400_cap', 'expected cap 208');
+  check(computeDisplayKeyboardHeightVp(600, true, false, false) === 260, 'dk_phone_land_5_max', 'expected 260');
+  check(computeDisplayKeyboardHeightVp(600, true, false, true) === 295, 'dk_phone_land_6_max', 'expected 295');
+  check(computeDisplayKeyboardHeightVp(340, true, false, false) === 170, 'dk_phone_land_5_min', 'expected 170');
+  check(computeDisplayKeyboardHeightVp(340, true, false, true) === 176, 'dk_phone_land_6_cap_340', 'expected cap 176');
 
-  const rNoop = processDisplayImeChange(DISPLAY_IME_SENTINEL, false);
-  check(rNoop.kind === 'noop' && rNoop.text === '' && rNoop.resetValue === DISPLAY_IME_SENTINEL,
-    'ime_noop', JSON.stringify(rNoop));
+  // Tablet portrait: 5 rows [240, 340], 6 rows [275, 380]
+  check(computeDisplayKeyboardHeightVp(1200, false, true, false) === 340, 'dk_tab_port_5_max', 'expected 340');
+  check(computeDisplayKeyboardHeightVp(1200, false, true, true) === 380, 'dk_tab_port_6_max', 'expected 380');
+  check(computeDisplayKeyboardHeightVp(600, false, true, false) === 240, 'dk_tab_port_5_min', 'expected 240');
+  check(computeDisplayKeyboardHeightVp(600, false, true, true) === 275, 'dk_tab_port_6_min', 'expected 275');
 
-  const fbAscii = mapTextToAsciiHidFallback('Ab1 !\n\t');
-  check(!fbAscii.hasNonAscii && fbAscii.strokes.length === 7, 'ime_fb_ascii_len', JSON.stringify(fbAscii));
-  check(fbAscii.strokes[0].usage === 0x04 && fbAscii.strokes[0].shift === true, 'ime_fb_A', JSON.stringify(fbAscii.strokes[0]));
-  check(fbAscii.strokes[1].usage === 0x05 && fbAscii.strokes[1].shift === false, 'ime_fb_b', JSON.stringify(fbAscii.strokes[1]));
-  check(fbAscii.strokes[2].usage === 0x1E && fbAscii.strokes[2].shift === false, 'ime_fb_1', JSON.stringify(fbAscii.strokes[2]));
-  check(fbAscii.strokes[3].usage === 0x2C && fbAscii.strokes[3].shift === false, 'ime_fb_space', JSON.stringify(fbAscii.strokes[3]));
-  check(fbAscii.strokes[4].usage === 0x1E && fbAscii.strokes[4].shift === true, 'ime_fb_bang', JSON.stringify(fbAscii.strokes[4]));
-  check(fbAscii.strokes[5].usage === 0x28 && fbAscii.strokes[5].shift === false, 'ime_fb_enter', JSON.stringify(fbAscii.strokes[5]));
-  check(fbAscii.strokes[6].usage === 0x2B && fbAscii.strokes[6].shift === false, 'ime_fb_tab', JSON.stringify(fbAscii.strokes[6]));
+  // Phone portrait: 5 rows [210, 290], 6 rows [240, 325]
+  check(computeDisplayKeyboardHeightVp(900, true, true, false) === 290, 'dk_phone_port_5_max', 'expected 290');
+  check(computeDisplayKeyboardHeightVp(900, true, true, true) === 325, 'dk_phone_port_6_max', 'expected 325');
+  check(computeDisplayKeyboardHeightVp(500, true, true, false) === 210, 'dk_phone_port_5_min', 'expected 210');
+  check(computeDisplayKeyboardHeightVp(500, true, true, true) === 240, 'dk_phone_port_6_min', 'expected 240');
 
-  const fbMixed = mapTextToAsciiHidFallback('Hi中文!');
-  check(fbMixed.hasNonAscii === true && fbMixed.strokes.length === 3, 'ime_fb_mixed', JSON.stringify(fbMixed));
-
-  // processDisplayImeSubmit: never send raw pinyin preview while composing.
-  const subComp = processDisplayImeSubmit(DISPLAY_IME_SENTINEL + 'nihao', true);
-  check(subComp.kind === 'ignore' && subComp.text === '', 'ime_submit_composing_ignored', JSON.stringify(subComp));
-
-  const subEmpty = processDisplayImeSubmit(DISPLAY_IME_SENTINEL, false);
-  check(subEmpty.kind === 'enter' && subEmpty.text === '', 'ime_submit_enter', JSON.stringify(subEmpty));
-
-  const subResidual = processDisplayImeSubmit(DISPLAY_IME_SENTINEL + '你好', false);
-  check(subResidual.kind === 'commit' && subResidual.text === '你好' && subResidual.resetValue === DISPLAY_IME_SENTINEL,
-    'ime_submit_residual_commit', JSON.stringify(subResidual));
-
-  // Two-way reset sequence: type 'a' -> reset to sentinel -> type 'b' emits only 'a' and 'b'.
-  let draft = DISPLAY_IME_SENTINEL;
-  const emitted = [];
-  const step1 = processDisplayImeChange(draft + 'a', false);
-  check(step1.kind === 'commit' && step1.text === 'a', 'ime_seq_a', JSON.stringify(step1));
-  emitted.push(step1.text);
-  draft = step1.resetValue;
-  check(draft === DISPLAY_IME_SENTINEL, 'ime_seq_reset', JSON.stringify(draft));
-  const echo = processDisplayImeChange(draft, false);
-  check(echo.kind === 'noop', 'ime_seq_echo_noop', JSON.stringify(echo));
-  const step2 = processDisplayImeChange(draft + 'b', false);
-  check(step2.kind === 'commit' && step2.text === 'b', 'ime_seq_b', JSON.stringify(step2));
-  emitted.push(step2.text);
-  check(emitted.join(',') === 'a,b', 'ime_seq_no_dup_ab', JSON.stringify(emitted));
-
-  // buildAsciiFallbackKeySequence("A!") must emit real Left Shift 0xE1 down/up around each shifted key.
-  const seq = buildAsciiFallbackKeySequence('A!');
-  check(!seq.hasNonAscii && seq.events.length === 8, 'ime_shift_seq_len', JSON.stringify(seq));
-  const expected = [
-    [0xE1, true], [0x04, true], [0x04, false], [0xE1, false],
-    [0xE1, true], [0x1E, true], [0x1E, false], [0xE1, false]
-  ];
-  for (let i = 0; i < expected.length; i++) {
-    check(seq.events[i].usage === expected[i][0] && seq.events[i].down === expected[i][1],
-      'ime_shift_seq_' + i, JSON.stringify(seq.events[i]));
+  // Hard cap: never exceeds Math.max(160, Math.floor(containerHeightVp * 0.52))
+  for (const h of [100, 200, 300, 360, 400, 480, 600, 800, 1200]) {
+    const cap = Math.max(160, Math.floor(h * 0.52));
+    for (const isPhone of [false, true]) {
+      for (const isPortrait of [false, true]) {
+        for (const incF of [false, true]) {
+          const val = computeDisplayKeyboardHeightVp(h, isPhone, isPortrait, incF);
+          check(val <= cap, 'dk_cap_' + h + '_' + isPhone + '_' + isPortrait + '_' + incF,
+            'val=' + val + ' exceeded cap=' + cap);
+          check(val > 0, 'dk_pos_' + h, 'expected positive height');
+        }
+      }
+    }
   }
+
+  // Non-positive or invalid containerHeightVp returns safe defaults within each range
+  check(computeDisplayKeyboardHeightVp(0, false, false, false) === 280, 'dk_zero_tab_land_5', 'expected 280');
+  check(computeDisplayKeyboardHeightVp(0, false, false, true) === 320, 'dk_zero_tab_land_6', 'expected 320');
+  check(computeDisplayKeyboardHeightVp(-10, true, false, false) === 210, 'dk_neg_phone_land_5', 'expected 210');
+  check(computeDisplayKeyboardHeightVp(-10, true, false, true) === 240, 'dk_neg_phone_land_6', 'expected 240');
+  check(computeDisplayKeyboardHeightVp(0, false, true, false) === 290, 'dk_zero_tab_port_5', 'expected 290');
+  check(computeDisplayKeyboardHeightVp(0, false, true, true) === 330, 'dk_zero_tab_port_6', 'expected 330');
+  check(computeDisplayKeyboardHeightVp(NaN, true, true, false) === 250, 'dk_nan_phone_port_5', 'expected 250');
+  check(computeDisplayKeyboardHeightVp(NaN, true, true, true) === 285, 'dk_nan_phone_port_6', 'expected 285');
 }
 """
     full_js = (
@@ -1209,7 +1298,7 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + "\n"
         + return_home_js
         + "\n"
-        + ime_helper_js
+        + display_keyboard_helper_js
         + "\n"
         + JS_TEST_BODY
         + "\n"
@@ -1221,7 +1310,7 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + "\n"
         + rtt_test_js
         + "\n"
-        + ime_helper_test_js
+        + display_keyboard_helper_test_js
         + "\n"
         + epilogue
     )
