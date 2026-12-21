@@ -725,7 +725,7 @@ void ClientEngine::reset_lan_state(
     ++tb_art_version_;
     ++tb_spectrum_version_;
     ++touchbar_version_;
-    active_transport_ = "lan_tcp";
+    active_transport_ = "lan_connecting";
     lan_ip_ = req.host_ip;
     lan_host_name_.clear();
     lan_fingerprint_ = req.expected_fingerprint;
@@ -762,7 +762,8 @@ void ClientEngine::stop_lan() {
     clear_queues_and_state_for_teardown("idle", /*clear_codecs=*/true);
     {
       std::lock_guard lock(mutex_);
-      if (active_transport_ == "lan_udp" || active_transport_ == "lan_tcp") {
+      if (active_transport_ == "lan_udp" || active_transport_ == "lan_tcp" ||
+          active_transport_ == "lan_connecting") {
         active_transport_ = "none";
       }
     }
@@ -781,12 +782,10 @@ void ClientEngine::stop_lan() {
   }
 }
 
-std::string ClientEngine::discover_lan_hosts_json(int timeout_ms) {
-  const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
-  deskmate::platform::LanDiscoveryClient client;
-  const auto hosts = client.discover(clamped,
-                                     deskmate::lan::kDefaultLanDiscoveryUdpPort,
-                                     false);
+namespace {
+
+std::string format_discovered_hosts_json(
+    const std::vector<deskmate::platform::DiscoveredLanHost>& hosts) {
   std::ostringstream json;
   json << '[';
   for (std::size_t i = 0; i < hosts.size(); ++i) {
@@ -805,6 +804,31 @@ std::string ClientEngine::discover_lan_hosts_json(int timeout_ms) {
   }
   json << ']';
   return json.str();
+}
+
+}  // namespace
+
+std::string ClientEngine::discover_lan_hosts_json(int timeout_ms) {
+  const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+  deskmate::platform::LanDiscoveryClient client;
+  const auto hosts = client.discover(clamped,
+                                     deskmate::lan::kDefaultLanDiscoveryUdpPort,
+                                     false);
+  return format_discovered_hosts_json(hosts);
+}
+
+std::string ClientEngine::probe_lan_host_json(const std::string& target_ip,
+                                              int timeout_ms) {
+  if (deskmate::lan::validate_lan_address(target_ip, false) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return "[]";
+  }
+  const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+  deskmate::platform::LanDiscoveryClient client;
+  const auto hosts = client.discover(clamped,
+                                     deskmate::lan::kDefaultLanDiscoveryUdpPort,
+                                     false, target_ip);
+  return format_discovered_hosts_json(hosts);
 }
 
 std::string ClientEngine::get_lan_trusted_hosts_json(

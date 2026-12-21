@@ -1486,6 +1486,46 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
   check(computeDisplayKeyboardHeightVp(NaN, true, true, true) === 285, 'dk_nan_phone_port_6', 'expected 285');
 }
 """
+    home_view_src = (ETS_ROOT / "components" / "HomeView.ets").read_text(encoding="utf-8")
+    lan_mgr_src = (ETS_ROOT / "deskmate" / "LanConnectionManager.ets").read_text(encoding="utf-8")
+    if "this.activeTransport === 'lan_connecting'" not in home_view_src or "'正在连接…'" not in home_view_src:
+        raise AssertionError("HomeView.ets must show '正在连接…' during lan_connecting")
+    if "ProbeLanHostJson" not in DEVICE_ENGINE_HPP.read_text(encoding="utf-8"):
+        raise AssertionError("device_engine.hpp missing ProbeLanHostJson")
+    if "ProbeLanHostJson" not in DEVICE_ENGINE_CPP.read_text(encoding="utf-8"):
+        raise AssertionError("device_engine.cpp missing ProbeLanHostJson")
+    if "probeLanHostAsync" not in NAPI_INIT_CPP.read_text(encoding="utf-8"):
+        raise AssertionError("napi_init.cpp missing probeLanHostAsync")
+    if "probeLanHostAsync" not in DEVICE_INDEX_DTS.read_text(encoding="utf-8"):
+        raise AssertionError("Index.d.ts missing probeLanHostAsync")
+    if "probeHostAsync(" not in lan_mgr_src:
+        raise AssertionError("LanConnectionManager.ets missing probeHostAsync")
+
+    cgnat_match = re.search(r"(export\s+function\s+isCgnatTailscaleIpv4\s*\(.*?\n\})", lan_mgr_src, re.DOTALL)
+    err_match = re.search(r"(export\s+function\s+lanErrorDisplayMessage\s*\(.*?\n\})", lan_mgr_src, re.DOTALL)
+    if not cgnat_match or not err_match:
+        raise AssertionError("Missing isCgnatTailscaleIpv4 or lanErrorDisplayMessage in LanConnectionManager.ets")
+    lan_tailscale_js = cgnat_match.group(1) + "\n" + err_match.group(1)
+    lan_tailscale_js = re.sub(r"\bexport\s+", "", lan_tailscale_js)
+    lan_tailscale_js = re.sub(r"\)\s*:\s*(?:boolean|string)\s*\{", ") {", lan_tailscale_js)
+    lan_tailscale_js = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:\s*(?:Array<string>|Array<number>|(?:string|number|boolean)\b)", r"\1", lan_tailscale_js)
+    lan_tailscale_test_js = r"""
+{
+  check(isCgnatTailscaleIpv4('100.64.0.0') === true, 'ts_cgnat_lo', 'expected true');
+  check(isCgnatTailscaleIpv4('100.127.255.255') === true, 'ts_cgnat_hi', 'expected true');
+  check(isCgnatTailscaleIpv4('100.63.255.255') === false, 'ts_cgnat_below', 'expected false');
+  check(isCgnatTailscaleIpv4('100.128.0.0') === false, 'ts_cgnat_above', 'expected false');
+  check(isCgnatTailscaleIpv4('100.064.0.1') === false, 'ts_cgnat_leadzero', 'expected false');
+  check(isCgnatTailscaleIpv4('192.168.1.10') === false, 'ts_cgnat_rfc1918', 'expected false');
+  check(lanErrorDisplayMessage('non_private_address').indexOf('100.64-127.x') >= 0, 'ts_err_non_private', 'expected Tailscale range');
+  check(lanErrorDisplayMessage('connect_failed', 'connect_unreachable', '100.88.1.2').indexOf('Tailscale') >= 0, 'ts_err_unreachable', 'expected Tailscale hint');
+  check(lanErrorDisplayMessage('connect_failed', 'connect_unreachable', '192.168.1.2').indexOf('路由不可达') >= 0, 'lan_err_unreachable', 'expected unreachable hint');
+  check(lanErrorDisplayMessage('connect_failed', 'connect_timeout', '100.88.1.2').indexOf('19820') >= 0, 'ts_err_timeout', 'expected 19820 hint');
+  check(lanErrorDisplayMessage('connect_failed', 'connect_refused', '192.168.1.2').indexOf('拒绝连接') >= 0, 'lan_err_refused', 'expected refused hint');
+  check(lanErrorDisplayMessage('connect_failed', 'connect_permission_denied', '192.168.1.2').indexOf('受限') >= 0, 'lan_err_perm', 'expected permission hint');
+}
+"""
+
     full_js = (
         prelude
         + theme_hex_js
@@ -1500,6 +1540,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + "\n"
         + display_keyboard_helper_js
         + "\n"
+        + lan_tailscale_js
+        + "\n"
         + JS_TEST_BODY
         + "\n"
         + return_home_test_js
@@ -1513,6 +1555,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + display_keyboard_helper_test_js
         + "\n"
         + display_keyboard_methods_wrapped_js
+        + "\n"
+        + lan_tailscale_test_js
         + "\n"
         + epilogue
     )

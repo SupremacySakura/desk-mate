@@ -217,6 +217,16 @@ Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
 }
 
 JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_probeLanHost(JNIEnv* env, jobject,
+                                                   jstring target_ip,
+                                                   jint timeout_ms) {
+  const std::string json =
+      deskmate::android::ClientEngine::probe_lan_host_json(
+          jstring_to_std_string(env, target_ip), timeout_ms);
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_dev_deskmate_client_NativeBridge_getLanTrustedHosts(
     JNIEnv* env, jobject, jstring trust_store_path) {
   const std::string json =

@@ -1736,6 +1736,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (lanSessionActive && engine != null && link.state != AccessoryLink.State.CONNECTED) {
             if (LanClientPolicy.isLanTransport(engine.transport)) {
                 lanActiveTransport = engine.transport;
+                lanConnecting = false;
             }
             if (engine.lanHostName != null && !engine.lanHostName.isEmpty()) {
                 lanTargetHostName = engine.lanHostName;
@@ -1752,7 +1753,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "stopped".equals(engine.session)) {
                 final String rawErr = !engine.lanError.isEmpty() ? engine.lanError : engine.error;
                 final boolean needPair = rawErr != null && rawErr.toLowerCase(Locale.US).contains("pairing_required");
-                final String friendlyErr = LanClientPolicy.formatLanError(rawErr);
+                final String friendlyErr = LanClientPolicy.formatLanError(engine.lanError, engine.error, lanTargetIp);
                 final String failedIp = lanTargetIp;
                 final int failedPort = lanTargetPort;
                 final String failedName = lanTargetHostName;
@@ -3113,9 +3114,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final String addrLine = isLan
                 ? (!lanTargetIp.isEmpty() ? (lanTargetIp + ":" + lanTargetPort) : "局域网直连")
                 : "USB 直连通道";
+            final boolean isLanConnecting = isLan && (lanConnecting || "lan_connecting".equals(lanActiveTransport));
             final String statusLine = frameReady
                 ? ("已就绪" + fpsStr + rttStr)
-                : (isLan ? "局域网已连接 · 协商中" : "USB 已连接 · 准备中");
+                : (isLan ? (isLanConnecting ? "正在连接…" : "局域网已连接 · 协商中") : "USB 已连接 · 准备中");
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, isLan ? "lan" : "usb",
                 isLan ? lanTargetIp : "", isLan ? lanTargetPort : 0,
@@ -4757,7 +4759,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanTargetIp = resolvedIp;
         lanTargetPort = resolvedPort;
         lanTargetHostName = !resolvedName.isEmpty() ? resolvedName : resolvedIp;
-        lanActiveTransport = "lan_udp";
+        lanActiveTransport = "lan_connecting";
         lanStatusNotice = "正在连接 " + lanTargetHostName + " (" + resolvedIp + ")…";
         lastStructureKey = "";
         renderAll();
@@ -4819,6 +4821,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showLanManualDialog(String prefillIp, int prefillPort, String prefillTitle) {
+        final String[] probedFp = new String[] { "" };
+        final String[] probedName = new String[] { prefillTitle != null ? prefillTitle.trim() : "" };
         StudioDialogs.showLanManualDialog(
             this, palette, prefillIp, prefillPort, prefillTitle,
             (ipText, portVal, pinText) -> {
@@ -4827,18 +4831,73 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? portVal : LanClientPolicy.DEFAULT_TCP_PORT;
                 final String pin = pinText != null ? pinText.trim() : "";
                 if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
-                    showToast("仅允许输入局域网私网 IP 地址");
+                    showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
                     return;
                 }
                 if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
                     showToast("配对码须为 6 位数字");
                     return;
                 }
-                final String displayHost = (prefillTitle != null && !prefillTitle.trim().isEmpty())
-                    ? prefillTitle.trim() : ip;
-                startLanConnection(ip, port, pin, "", "", displayHost);
+                final String displayHost = !probedName[0].isEmpty() ? probedName[0] : ip;
+                startLanConnection(ip, port, pin, "", probedFp[0], displayHost);
             },
-            this::requestScanLanQr);
+            this::requestScanLanQr,
+            (targetIp, listener) -> {
+                final String ip = targetIp != null ? targetIp.trim() : "";
+                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
+                    handler.post(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
+                            listener.onResult(null);
+                        }
+                    });
+                    return;
+                }
+                new Thread(() -> {
+                    final String rawJson = NativeBridge.probeLanHost(ip, 1500);
+                    final List<LanClientPolicy.LanHostEntry> parsed = parseLanHostsJson(rawJson, true, false);
+                    final LanClientPolicy.LanHostEntry hit = parsed.isEmpty() ? null : parsed.get(0);
+                    handler.post(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (hit != null) {
+                            boolean trusted = false;
+                            for (int i = 0; i < lanTrustedHosts.size(); i++) {
+                                final LanClientPolicy.LanHostEntry t = lanTrustedHosts.get(i);
+                                if (t != null && !hit.fingerprint.isEmpty()
+                                        && hit.fingerprint.equalsIgnoreCase(t.fingerprint)) {
+                                    trusted = true;
+                                    break;
+                                }
+                            }
+                            final LanClientPolicy.LanHostEntry mergedHit = new LanClientPolicy.LanHostEntry(
+                                hit.ip, hit.port, hit.hostName, hit.osTag, hit.fingerprint,
+                                true, trusted, hit.lastSeenMs);
+                            probedFp[0] = mergedHit.fingerprint;
+                            probedName[0] = mergedHit.hostName;
+                            boolean replaced = false;
+                            for (int i = 0; i < lanUdpHosts.size(); i++) {
+                                final LanClientPolicy.LanHostEntry cur = lanUdpHosts.get(i);
+                                if (cur != null && (mergedHit.ip.equals(cur.ip)
+                                        || (!mergedHit.fingerprint.isEmpty()
+                                            && mergedHit.fingerprint.equalsIgnoreCase(cur.fingerprint)))) {
+                                    lanUdpHosts.set(i, mergedHit);
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                            if (!replaced) {
+                                lanUdpHosts.add(mergedHit);
+                            }
+                            rebuildMergedLanHosts();
+                            listener.onResult(mergedHit);
+                        } else {
+                            listener.onResult(null);
+                        }
+                    });
+                }, "deskmate-lan-probe").start();
+            });
     }
 
     private void requestScanLanQr() {

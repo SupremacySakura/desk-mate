@@ -43,6 +43,14 @@ final class StudioDialogs {
         void onSubmit(String ip, int port, String pin);
     }
 
+    interface ProbeResultListener {
+        void onResult(LanClientPolicy.LanHostEntry host);
+    }
+
+    interface ProbeHostCallback {
+        void onProbe(String ip, ProbeResultListener listener);
+    }
+
     interface ResolutionCallback {
         void onSubmit(int width, int height);
     }
@@ -618,6 +626,17 @@ final class StudioDialogs {
                                     String prefillTitle,
                                     ManualConnectCallback onSubmit,
                                     Runnable onScanQr) {
+        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle, onSubmit, onScanQr, null);
+    }
+
+    static void showLanManualDialog(Activity activity,
+                                    StudioDrawables.Palette palette,
+                                    String prefillIp,
+                                    int prefillPort,
+                                    String prefillTitle,
+                                    ManualConnectCallback onSubmit,
+                                    Runnable onScanQr,
+                                    ProbeHostCallback onProbe) {
         final Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
@@ -659,9 +678,9 @@ final class StudioDialogs {
             UiModels.dp(activity, 32f), UiModels.dp(activity, 32f)));
         sheet.addView(header, UiModels.bottomMarginLp(activity, 14f));
 
-        // Field 1: 局域网私网 IP + port side-by-side
+        // Field 1: 局域网私网或 Tailscale IP + port side-by-side
         final TextView ipLbl = new TextView(activity);
-        ipLbl.setText("局域网私网 IP");
+        ipLbl.setText("私有局域网或 Tailscale IP");
         ipLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         ipLbl.setTextColor(palette.inkSecondary);
         sheet.addView(ipLbl, UiModels.bottomMarginLp(activity, 8f));
@@ -672,7 +691,7 @@ final class StudioDialogs {
 
         final EditText ipEdit = makeOinkInput(
             activity, palette,
-            "例如 192.168.1.10", prefillIp != null ? prefillIp : "",
+            "例如 192.168.1.10 或 100.x.y.z", prefillIp != null ? prefillIp : "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
             EditorInfo.IME_ACTION_NEXT, 44f, true);
         final LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
@@ -690,7 +709,80 @@ final class StudioDialogs {
         portEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(5) });
         addrRow.addView(portEdit, new LinearLayout.LayoutParams(
             UiModels.dp(activity, 96f), UiModels.dp(activity, 44f)));
-        sheet.addView(addrRow, UiModels.bottomMarginLp(activity, 14f));
+        sheet.addView(addrRow, UiModels.bottomMarginLp(activity, onProbe != null ? 8f : 14f));
+
+        if (onProbe != null) {
+            final LinearLayout probeRow = new LinearLayout(activity);
+            probeRow.setOrientation(LinearLayout.HORIZONTAL);
+            probeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            final TextView probeBtn = new TextView(activity);
+            probeBtn.setText("探测");
+            probeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            probeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            probeBtn.setTextColor(palette.accentDeep);
+            probeBtn.setGravity(Gravity.CENTER);
+            probeBtn.setSingleLine(true);
+            probeBtn.setPadding(
+                UiModels.dp(activity, 12f), 0,
+                UiModels.dp(activity, 12f), 0);
+            probeBtn.setBackground(StudioDrawables.card(
+                activity, palette.accentSoft, palette.accentBorder, 8f, 0.8f));
+            UiModels.attachPressScale(probeBtn);
+            final LinearLayout.LayoutParams probeBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 30f));
+            probeBtnLp.rightMargin = UiModels.dp(activity, 8f);
+            probeRow.addView(probeBtn, probeBtnLp);
+
+            final TextView probeStatusTv = new TextView(activity);
+            probeStatusTv.setText("");
+            probeStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            probeStatusTv.setTextColor(palette.inkSecondary);
+            probeStatusTv.setMaxLines(2);
+            probeRow.addView(probeStatusTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final boolean[] probing = new boolean[] { false };
+            probeBtn.setOnClickListener(v -> {
+                if (probing[0]) {
+                    return;
+                }
+                final String targetIp = ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+                if (targetIp.isEmpty()) {
+                    probeStatusTv.setTextColor(palette.inkSecondary);
+                    probeStatusTv.setText("请先输入私有局域网或 Tailscale IP");
+                    return;
+                }
+                probing[0] = true;
+                probeBtn.setEnabled(false);
+                probeBtn.setText("探测中…");
+                probeStatusTv.setTextColor(palette.inkSecondary);
+                probeStatusTv.setText("正在向 " + targetIp + " 发送单播探测 (UDP 19822)…");
+                onProbe.onProbe(targetIp, host -> {
+                    if (!dialog.isShowing()) {
+                        return;
+                    }
+                    probing[0] = false;
+                    probeBtn.setEnabled(true);
+                    probeBtn.setText("探测");
+                    final String currentIp = ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+                    if (!targetIp.equals(currentIp)) {
+                        return;
+                    }
+                    if (host != null) {
+                        portEdit.setText(String.valueOf(host.port));
+                        titleTv.setText("配对 " + host.hostName);
+                        probeStatusTv.setTextColor(palette.positive);
+                        probeStatusTv.setText("已探测到 " + host.hostName + "（" + host.ip + ":" + host.port
+                            + " · " + (host.trusted ? "已配对" : "待配对") + "）");
+                    } else {
+                        probeStatusTv.setTextColor(palette.inkSecondary);
+                        probeStatusTv.setText("未收到该 IP 的探测响应，仍可直接尝试连接");
+                    }
+                });
+            });
+            sheet.addView(probeRow, UiModels.bottomMarginLp(activity, 12f));
+        }
 
         // Field 2: 6 位配对码（已信任电脑可留空）
         final TextView pinLbl = new TextView(activity);

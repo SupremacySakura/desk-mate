@@ -31,6 +31,8 @@ final class NativeBridge {
 
     static native String discoverLanHosts(int timeoutMs);
 
+    static native String probeLanHost(String targetIp, int timeoutMs);
+
     static native String getLanTrustedHosts(String trustStorePath);
 
     static native boolean forgetLanHost(String trustStorePath, String fingerprint);

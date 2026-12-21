@@ -41,6 +41,7 @@ public:
     bool StartLan(const std::string &config_json);
     bool StopLan();
     std::string DiscoverLanHostsJson(int timeout_ms) const;
+    std::string ProbeLanHostJson(const std::string &target_ip, int timeout_ms) const;
     std::string GetLanTrustedHostsJson(const std::string &trust_store_path) const;
     bool ForgetLanHost(const std::string &trust_store_path,
                        const std::string &fingerprint) const;

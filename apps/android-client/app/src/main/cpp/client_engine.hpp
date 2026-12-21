@@ -55,6 +55,8 @@ class ClientEngine {
   }
 
   static std::string discover_lan_hosts_json(int timeout_ms);
+  static std::string probe_lan_host_json(const std::string& target_ip,
+                                         int timeout_ms);
   static std::string get_lan_trusted_hosts_json(
       const std::string& trust_store_path);
   static bool forget_lan_host(const std::string& trust_store_path,

@@ -127,12 +127,25 @@ public final class LanClientPolicyTest {
     private static void testLabelsAndErrors() {
         check(LanClientPolicy.isLanTransport("lan_udp"), "lan_udp is LAN");
         check(LanClientPolicy.isLanTransport("lan_tcp"), "lan_tcp is LAN");
+        check(!LanClientPolicy.isLanTransport("lan_connecting"), "lan_connecting is not connected LAN");
         check(!LanClientPolicy.isLanTransport("usb"), "usb is not LAN");
         check("局域网 UDP+FEC".equals(LanClientPolicy.formatTransportLabel("lan_udp")), "udp label");
         check("局域网 TCP".equals(LanClientPolicy.formatTransportLabel("lan_tcp")), "tcp label");
         check(LanClientPolicy.formatLanError("pairing_required").contains("配对"), "pairing error msg");
         check(LanClientPolicy.formatLanError("invalid_lan_address").contains("私网"), "private IP error msg");
+        check(LanClientPolicy.formatLanError("non_private_address").contains("100.64-127.x"), "non_private Tailscale hint");
         check(LanClientPolicy.formatLanError("fingerprint_mismatch").contains("指纹"), "MITM error msg");
+        check(LanClientPolicy.isCgnatTailscaleIpv4("100.64.0.1"), "100.64.0.1 is CGNAT");
+        check(LanClientPolicy.isCgnatTailscaleIpv4("100.127.255.255"), "100.127.255.255 is CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.63.255.255"), "100.63.255.255 is not CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.128.0.1"), "100.128.0.1 is not CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.064.0.1"), "leading zero rejected");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("192.168.1.10"), "RFC1918 is not CGNAT");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_unreachable", "100.88.1.2").contains("Tailscale"), "ts unreachable hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_unreachable", "192.168.1.2").contains("路由不可达"), "lan unreachable hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_timeout", "100.88.1.2").contains("19820"), "ts timeout hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_refused", "192.168.1.2").contains("拒绝连接"), "refused hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_permission_denied", "192.168.1.2").contains("受限"), "perm denied hint");
     }
 
     private static void testFecModes() {

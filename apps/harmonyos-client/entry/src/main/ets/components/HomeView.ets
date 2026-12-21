@@ -271,6 +271,9 @@ export struct HomeView {
   @State private addPinDraft: string = '';
   @State private addExpectedFingerprint: string = '';
   @State private addHostTitle: string = '';
+  @State private addProbing: boolean = false;
+  @State private addProbeStatus: string = '';
+  @State private addProbeSuccess: boolean = false;
 
   @State private pickerCard: ComputerCardModel | undefined = undefined;
 
@@ -281,6 +284,7 @@ export struct HomeView {
   onOpenComputerModes: (card: ComputerCardModel) => void = () => {};
   onQuickLaunchComputer: (card: ComputerCardModel) => void = () => {};
   onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint: string) => void = () => {};
+  onProbeLanHost: (ip: string) => Promise<Array<DiscoveredLanHost>> = async (_ip: string): Promise<Array<DiscoveredLanHost>> => [];
   onReconnectUsb: () => void = () => {};
   onDisconnectActive: () => void = () => {};
   onForgetLanHost: (fingerprint: string) => void = () => {};
@@ -359,7 +363,9 @@ export struct HomeView {
         : 'USB 直连通道';
       const statusStr: string = this.frameReady
         ? `已就绪${fpsLabel}${rttLabel}`
-        : (isLan ? '局域网已连接 · 协商中' : 'USB 已连接 · 准备中');
+        : (this.activeTransport === 'lan_connecting'
+            ? '正在连接…'
+            : (isLan ? '局域网已连接 · 协商中' : 'USB 已连接 · 准备中'));
 
       cards.push({
         id: isLan ? `active-lan:${this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp}` : 'active-usb',
@@ -492,7 +498,51 @@ export struct HomeView {
     this.addPinDraft = '';
     this.addExpectedFingerprint = fingerprint;
     this.addHostTitle = title;
+    this.addProbing = false;
+    this.addProbeStatus = '';
+    this.addProbeSuccess = false;
     this.addSheetOpen = true;
+  }
+
+  private async runManualProbe(): Promise<void> {
+    if (this.addProbing) {
+      return;
+    }
+    const targetIp: string = this.addIpDraft.trim();
+    if (targetIp.length === 0) {
+      this.addProbeSuccess = false;
+      this.addProbeStatus = '请先输入私有局域网或 Tailscale IP';
+      return;
+    }
+    this.addProbing = true;
+    this.addProbeSuccess = false;
+    this.addProbeStatus = `正在向 ${targetIp} 发送单播探测 (UDP 19822)…`;
+    try {
+      const hosts: Array<DiscoveredLanHost> = await this.onProbeLanHost(targetIp);
+      if (this.addIpDraft.trim() !== targetIp) {
+        return;
+      }
+      if (hosts.length > 0) {
+        const hit: DiscoveredLanHost = hosts[0];
+        this.addPortDraft = `${hit.tcpPort}`;
+        if (hit.fingerprint.length > 0) {
+          this.addExpectedFingerprint = hit.fingerprint;
+        }
+        if (hit.hostName.length > 0) {
+          this.addHostTitle = hit.hostName;
+        }
+        this.addProbeSuccess = true;
+        this.addProbeStatus = `已探测到 ${hit.hostName}（${hit.ip}:${hit.tcpPort} · ${hit.trusted ? '已配对' : '待配对'}）`;
+      } else {
+        this.addProbeSuccess = false;
+        this.addProbeStatus = '未收到该 IP 的探测响应，仍可直接尝试连接';
+      }
+    } catch (_err) {
+      this.addProbeSuccess = false;
+      this.addProbeStatus = '探测失败，请检查网络或直接尝试连接';
+    } finally {
+      this.addProbing = false;
+    }
   }
 
   private submitAddLanHost(): void {
@@ -628,11 +678,11 @@ export struct HomeView {
         .width('100%')
 
         Column({ space: 8 }) {
-          Text('局域网私网 IP')
+          Text('私有局域网或 Tailscale IP')
             .fontSize(12)
             .fontColor(this.theme().text2)
           Row({ space: 8 }) {
-            TextInput({ placeholder: '例如 192.168.1.10', text: this.addIpDraft })
+            TextInput({ placeholder: '例如 192.168.1.10 或 100.x.y.z', text: this.addIpDraft })
               .layoutWeight(1)
               .height(42)
               .fontSize(14)
@@ -646,7 +696,7 @@ export struct HomeView {
               })
 
             TextInput({ placeholder: '端口', text: this.addPortDraft })
-              .width(84)
+              .width(78)
               .height(42)
               .fontSize(14)
               .type(InputType.Number)
@@ -660,6 +710,31 @@ export struct HomeView {
               })
           }
           .width('100%')
+
+          Row({ space: 8 }) {
+            Button(this.addProbing ? '探测中…' : '探测设备', { type: ButtonType.Normal })
+              .height(30)
+              .padding({ left: 12, right: 12 })
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().primaryDeep)
+              .backgroundColor(this.theme().primarySoft)
+              .borderRadius(8)
+              .enabled(!this.addProbing)
+              .onClick(() => {
+                void this.runManualProbe();
+              })
+
+            if (this.addProbeStatus.length > 0) {
+              Text(this.addProbeStatus)
+                .fontSize(11.5)
+                .fontColor(this.addProbeSuccess ? this.theme().onlineText : this.theme().text2)
+                .maxLines(2)
+                .layoutWeight(1)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)

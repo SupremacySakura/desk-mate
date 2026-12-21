@@ -1542,7 +1542,8 @@ struct Index {
       this.updateTelemetry(parsed);
       if (this.lanSessionActive && parsed.lanError !== undefined && parsed.lanError.length > 0 && parsed.lanError !== this.lastLanErrorCode) {
         this.lastLanErrorCode = parsed.lanError;
-        this.lanStatusNotice = lanErrorDisplayMessage(parsed.lanError);
+        const targetIp: string = parsed.lanIp !== undefined && parsed.lanIp.length > 0 ? parsed.lanIp : this.lanHostIp;
+        this.lanStatusNotice = lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp);
         this.showToast(this.lanStatusNotice);
       }
       if (parsed.session === 'disconnected' ||
@@ -2706,6 +2707,29 @@ struct Index {
     this.showToast('扫码成功，正在建立加密局域网连接…');
   }
 
+  private async handleProbeLanHost(ip: string): Promise<Array<DiscoveredLanHost>> {
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    const probed: Array<DiscoveredLanHost> = await this.lanManager.probeHostAsync(ctx, ip, 1500);
+    if (probed.length > 0 && !this.isDisappeared) {
+      const merged: Array<DiscoveredLanHost> = this.lanDiscoveredHosts.slice();
+      for (let i: number = 0; i < probed.length; i++) {
+        const hit: DiscoveredLanHost = probed[i];
+        const hitKey: string = hit.fingerprint.length > 0 ? hit.fingerprint : `${hit.ip}:${hit.tcpPort}`;
+        const existingIdx: number = merged.findIndex((item: DiscoveredLanHost) => {
+          const itemKey: string = item.fingerprint.length > 0 ? item.fingerprint : `${item.ip}:${item.tcpPort}`;
+          return itemKey === hitKey || item.ip === hit.ip;
+        });
+        if (existingIdx >= 0) {
+          merged[existingIdx] = hit;
+        } else {
+          merged.push(hit);
+        }
+      }
+      this.lanDiscoveredHosts = merged;
+    }
+    return probed;
+  }
+
   private handleForgetLanHost(fingerprint: string): void {
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     if (this.lanManager.forgetTrustedHost(ctx, fingerprint)) {
@@ -3728,7 +3752,8 @@ struct Index {
         { label: '局域网链路质量', value: `RTT ${this.lanRttMs >= 0 ? this.lanRttMs.toFixed(1) + ' ms' : '--'} · 丢包 ${this.lanLossPct.toFixed(2)}% · FEC恢复 ${this.lanFecRecovered} 帧` }
       );
       if (parsed.lanError !== undefined && parsed.lanError.length > 0) {
-        rows.push({ label: '局域网错误', value: lanErrorDisplayMessage(parsed.lanError) });
+        const targetIp: string = parsed.lanIp !== undefined && parsed.lanIp.length > 0 ? parsed.lanIp : this.lanHostIp;
+        rows.push({ label: '局域网错误', value: lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp) });
       }
     }
     if (hasHostIdentity) {
@@ -3925,6 +3950,9 @@ struct Index {
           onQuickLaunchComputer: (card: ComputerCardModel) => this.handleQuickLaunchComputer(card),
           onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
             this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
+          },
+          onProbeLanHost: (ip: string): Promise<Array<DiscoveredLanHost>> => {
+            return this.handleProbeLanHost(ip);
           },
           onReconnectUsb: () => this.handleReconnectUsbAction(),
           onDisconnectActive: () => this.handleDisconnectUsb(),

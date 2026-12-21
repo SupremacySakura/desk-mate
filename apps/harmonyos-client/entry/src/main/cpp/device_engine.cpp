@@ -571,11 +571,11 @@ bool DeviceEngine::StopLan()
     return StopSession();
 }
 
-std::string DeviceEngine::DiscoverLanHostsJson(int timeout_ms) const
+namespace {
+
+std::string FormatDiscoveredHostsJson(
+    const std::vector<platform::DiscoveredLanHost> &hosts)
 {
-    const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
-    platform::LanDiscoveryClient discovery;
-    const auto hosts = discovery.discover(clamped, lan::kDefaultLanDiscoveryUdpPort, false);
     std::ostringstream out;
     out << "[";
     for (std::size_t i = 0; i < hosts.size(); ++i) {
@@ -594,6 +594,29 @@ std::string DeviceEngine::DiscoverLanHostsJson(int timeout_ms) const
     }
     out << "]";
     return out.str();
+}
+
+}  // namespace
+
+std::string DeviceEngine::DiscoverLanHostsJson(int timeout_ms) const
+{
+    const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+    platform::LanDiscoveryClient discovery;
+    const auto hosts = discovery.discover(clamped, lan::kDefaultLanDiscoveryUdpPort, false);
+    return FormatDiscoveredHostsJson(hosts);
+}
+
+std::string DeviceEngine::ProbeLanHostJson(const std::string &target_ip,
+                                           int timeout_ms) const
+{
+    if (lan::validate_lan_address(target_ip, false) != lan::LanPolicyError::Ok) {
+        return "[]";
+    }
+    const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 150, 3000));
+    platform::LanDiscoveryClient discovery;
+    const auto hosts = discovery.discover(
+        clamped, lan::kDefaultLanDiscoveryUdpPort, false, target_ip);
+    return FormatDiscoveredHostsJson(hosts);
 }
 
 std::string DeviceEngine::GetLanTrustedHostsJson(const std::string &trust_store_path) const
