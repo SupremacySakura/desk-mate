@@ -509,7 +509,7 @@ final class HomeSection {
 
         final LinearLayout btnRow = new LinearLayout(activity);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+        btnRow.setGravity(Gravity.CENTER);
 
         final TextView scanBtn = new TextView(activity);
         scanBtn.setText("扫码直连");
@@ -540,7 +540,10 @@ final class HomeSection {
         btnRow.addView(manualBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 36f)));
 
-        card.addView(btnRow);
+        final LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(btnRow, btnRowLp);
         return card;
     }
 

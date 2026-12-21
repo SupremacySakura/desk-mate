@@ -312,8 +312,10 @@ final class StudioDialogs {
             edit.setText(initialValue);
             edit.setSelection(initialValue.length());
         }
+        final int minHeightPx = UiModels.dp(context, heightDp);
+        edit.setMinHeight(minHeightPx);
         edit.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(context, heightDp)));
+            ViewGroup.LayoutParams.MATCH_PARENT, minHeightPx));
         return edit;
     }
 
@@ -539,7 +541,10 @@ final class StudioDialogs {
             "deskmate://pair?v=2&ip=...&port=19820&fp=...&tok=...", "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
             EditorInfo.IME_ACTION_DONE);
-        shell.card.addView(input, UiModels.bottomMarginLp(activity, 12f));
+        final LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 46f));
+        inputLp.bottomMargin = UiModels.dp(activity, 12f);
+        shell.card.addView(input, inputLp);
 
         // Quick clipboard paste pill button
         final LinearLayout pasteRow = new LinearLayout(activity);
@@ -701,7 +706,10 @@ final class StudioDialogs {
             EditorInfo.IME_ACTION_DONE, 44f, true);
         pinEdit.setFontFeatureSettings("tnum");
         pinEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(6) });
-        sheet.addView(pinEdit, UiModels.bottomMarginLp(activity, 18f));
+        final LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 44f));
+        pinLp.bottomMargin = UiModels.dp(activity, 18f);
+        sheet.addView(pinEdit, pinLp);
 
         // Bottom actions: [Scan Icon + 扫码配对] + [flex=1 连接并配对]
         final LinearLayout actionRow = new LinearLayout(activity);

@@ -255,6 +255,35 @@ public final class Step3bUiAndKeyboardTest {
         check(preNoSurfGraceIdx > dispPollIdx && preNoSurfGraceIdx < noSurfIdx
                 && preNoSurfCloseIdx > preNoSurfGraceIdx && preNoSurfCloseIdx < noSurfIdx,
             "display polling branch enforces reconnect grace expiry and closes keyboard before !surfaceAttached guard");
+
+        final String dialogs = readSource(base + "StudioDialogs.java");
+        final int makeInputIdx = dialogs.indexOf("private static EditText makeOinkInput(");
+        check(makeInputIdx >= 0, "makeOinkInput overload exists");
+        final int makeInputImplIdx = dialogs.indexOf("boolean borderlessRest)", makeInputIdx);
+        final int setMinHeightIdx = dialogs.indexOf("edit.setMinHeight(minHeightPx);", makeInputImplIdx);
+        final int makeInputEndIdx = dialogs.indexOf("return edit;", makeInputImplIdx);
+        check(makeInputImplIdx > makeInputIdx && setMinHeightIdx > makeInputImplIdx && setMinHeightIdx < makeInputEndIdx,
+            "makeOinkInput sets minHeight to guard against WRAP_CONTENT collapse");
+        final int pinEditIdx = dialogs.indexOf("final EditText pinEdit = makeOinkInput(");
+        check(pinEditIdx >= 0, "pinEdit exists in showLanManualDialog");
+        final int pinLpIdx = dialogs.indexOf("UiModels.dp(activity, 44f)", pinEditIdx);
+        final int pinAddIdx = dialogs.indexOf("sheet.addView(pinEdit, pinLp);", pinEditIdx);
+        check(pinLpIdx > pinEditIdx && pinAddIdx > pinLpIdx,
+            "pinEdit uses explicit 44dp height LayoutParams matching ipEdit/portEdit");
+        check(!dialogs.contains("sheet.addView(pinEdit, UiModels.bottomMarginLp"),
+            "pinEdit must not use WRAP_CONTENT bottomMarginLp");
+        final int qrUriAddIdx = dialogs.indexOf("shell.card.addView(input, inputLp);");
+        check(qrUriAddIdx >= 0 && !dialogs.contains("shell.card.addView(input, UiModels.bottomMarginLp"),
+            "showLanQrUriDialog input uses explicit 46dp height LayoutParams");
+
+        final int emptyBtnRowIdx = home.indexOf("final LinearLayout btnRow = new LinearLayout(activity);");
+        check(emptyBtnRowIdx >= 0, "HomeSection empty state btnRow exists");
+        final int emptyBtnGravityIdx = home.indexOf("btnRow.setGravity(Gravity.CENTER);", emptyBtnRowIdx);
+        final int emptyBtnLpGravityIdx = home.indexOf("btnRowLp.gravity = Gravity.CENTER_HORIZONTAL;", emptyBtnRowIdx);
+        final int emptyBtnAddIdx = home.indexOf("card.addView(btnRow, btnRowLp);", emptyBtnRowIdx);
+        check(emptyBtnGravityIdx > emptyBtnRowIdx && emptyBtnLpGravityIdx > emptyBtnGravityIdx
+                && emptyBtnAddIdx > emptyBtnLpGravityIdx,
+            "HomeSection empty state btnRow centers buttons horizontally");
     }
 
     public static void main(String[] args) throws IOException {
