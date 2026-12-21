@@ -26,6 +26,22 @@ inline constexpr std::uint64_t kLanUdpBindRetryDelayUs = 300'000ULL;
 inline constexpr std::uint8_t kLanUdpBindMaxRetries = 3U;
 inline constexpr std::uint8_t kLanUdpRenegotiateMaxAttempts = 2U;
 inline constexpr std::uint64_t kLanUdpRenegotiateBaseDelayUs = 600'000ULL;
+inline constexpr std::uint8_t kLanVideoConfigMaxRetries = 6U;
+inline constexpr std::uint64_t kLanVideoConfigRetryBaseDelayUs = 250'000ULL;
+inline constexpr std::uint64_t kLanVideoConfigRetryMaxDelayUs = 1'000'000ULL;
+
+// Computes bounded exponential backoff for 0x1B LanVideoConfig ACK retries:
+// retry 1 -> 250 ms, retry 2 -> 500 ms, retry >= 3 -> 1000 ms (capped).
+[[nodiscard]] constexpr std::uint64_t lan_video_config_retry_delay_us(
+    std::uint8_t retry_index) noexcept {
+  if (retry_index <= 1U) {
+    return kLanVideoConfigRetryBaseDelayUs;
+  }
+  if (retry_index == 2U) {
+    return kLanVideoConfigRetryBaseDelayUs * 2ULL;
+  }
+  return kLanVideoConfigRetryMaxDelayUs;
+}
 inline constexpr int kDefaultLanConnectTimeoutMs = 3000;
 inline constexpr int kTailscaleConnectTimeoutMs = 6000;
 
@@ -143,6 +159,10 @@ struct LanClientStats {
   std::uint32_t udp_renegotiate_attempts{0};
   std::uint32_t udp_renegotiate_successes{0};
   bool udp_fallback_recoverable{false};
+  std::uint32_t desired_video_stream_id{0};
+  std::uint32_t acked_video_stream_id{0};
+  std::uint8_t video_config_retries{0};
+  bool video_config_acked{false};
   LanClientError last_error{LanClientError::None};
   std::string last_error_detail;
 };
@@ -190,6 +210,16 @@ class LanClientSession {
       deskmate::protocol::DeviceSession& session,
       std::uint32_t video_stream_id, std::uint8_t key_epoch = 0);
 
+  // Ensures the host has acknowledged 0x1B LanVideoConfig for
+  // (video_stream_id, key_epoch) using bounded exponential backoff
+  // (250 ms -> 500 ms -> 1000 ms cap, up to kLanVideoConfigMaxRetries retries).
+  // Does not consume retry budget when session is not Streaming or stream_id==0.
+  // Returns true when a 0x1B request was successfully queued on this call.
+  [[nodiscard]] bool ensure_video_config(
+      deskmate::protocol::DeviceSession& session,
+      std::uint32_t video_stream_id, std::uint8_t key_epoch,
+      std::uint64_t now_us);
+
   // Handles an incoming 0x1B LanVideoConfig Ack from the host.
   void handle_video_config_ack(
       const deskmate::protocol::LanVideoConfigMessage& ack,
@@ -210,6 +240,8 @@ class LanClientSession {
   void send_udp_bind_burst();
   void reset_stream_stats_locked() noexcept;
   void reset_udp_renegotiation_state() noexcept;
+  void reset_video_config_tracking() noexcept;
+  void sync_video_config_stats_locked() noexcept;
   void sync_renegotiation_stats_locked() noexcept;
   void set_error(LanClientError err, std::string detail);
 
@@ -250,6 +282,14 @@ class LanClientSession {
   std::uint8_t bind_retry_count_{0};
   std::uint32_t video_stream_id_{0};
   std::uint8_t key_epoch_{0};
+  std::uint32_t desired_config_stream_id_{0};
+  std::uint8_t desired_config_key_epoch_{0};
+  std::uint32_t acked_config_stream_id_{0};
+  std::uint8_t acked_config_key_epoch_{0};
+  bool config_in_flight_{false};
+  bool config_ack_received_{false};
+  std::uint8_t config_retries_sent_{0};
+  std::uint64_t last_config_sent_us_{0};
   std::uint64_t last_bind_sent_us_{0};
   std::uint64_t last_feedback_us_{0};
   std::uint64_t win_rx_bytes_{0};

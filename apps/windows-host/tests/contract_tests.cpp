@@ -5385,13 +5385,25 @@ void test_windows_extended_native_reconfigure_and_capture_frame_gate() {
   CHECK(restored->height == 1600);
   CHECK(restored->refresh_hz == 120);
 
-  // 2. Device that first connected in mirror mode falls back to peer_max_resolution.
-  const auto fallback = deskmate::windows::resolve_extended_native_reconfigure_target(
-      0, 0, 0, 2800, 1840, 1920, 1080, 60, false);
-  CHECK(fallback.has_value());
-  CHECK(fallback->width == 2800);
-  CHECK(fallback->height == 1840);
-  CHECK(fallback->refresh_hz == 60);
+  // 2a. First extended entry (extended_native == 0) must NOT override initial
+  //     negotiated resolution with peer_max_resolution.
+  const auto first_custom = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 2152, 1080, 60, false);
+  CHECK(!first_custom.has_value());
+
+  // 2b. First extended entry negotiated at 2800x1840 stays 2800x1840.
+  const auto first_native = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 2800, 1840, 60, false);
+  CHECK(!first_native.has_value());
+
+  // 2c. Extended 2152x1080 -> Mirror 2560x1600 -> returning to Extended
+  //     restores the recorded 2152x1080 baseline.
+  const auto restored_custom = deskmate::windows::resolve_extended_native_reconfigure_target(
+      2152, 1080, 60, 2800, 1840, 2560, 1600, 60, false);
+  CHECK(restored_custom.has_value());
+  CHECK(restored_custom->width == 2152);
+  CHECK(restored_custom->height == 1080);
+  CHECK(restored_custom->refresh_hz == 60);
 
   // 3. No reconfigure when already at target or already reconfiguring.
   CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(

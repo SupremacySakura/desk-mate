@@ -241,6 +241,22 @@ enum class LanUdpState : std::uint8_t {
     LanUdpBindTimeoutPath path) noexcept;
 [[nodiscard]] const char* lan_udp_state_name(LanUdpState state) noexcept;
 
+struct PrevStreamLanSummary {
+  bool valid{false};
+  std::uint32_t stream_id{0};
+  std::uint64_t udp_sent_frames{0};
+  std::uint64_t udp_bytes{0};
+  std::uint64_t fallback_tcp_queued{0};
+  std::uint64_t fallback_frame_too_large{0};
+  std::uint64_t fallback_no_bind{0};
+  std::uint64_t fallback_session_gate{0};
+  std::uint64_t fallback_session_pending_tcp_bytes{0};
+  std::uint64_t cfg_rx{0};
+  std::uint64_t bind_ok{0};
+  std::int64_t first_cfg_ms{-1};
+  std::int64_t bind_ms{-1};
+};
+
 struct LanLinkMetrics {
   std::uint32_t rtt_us{0};
   std::uint32_t jitter_us{0};
@@ -268,6 +284,9 @@ struct LanLinkMetrics {
   std::uint64_t fallback_config_frames{0};
   std::uint64_t fallback_frame_too_large_frames{0};
   std::uint64_t fallback_session_gate_frames{0};
+  std::uint64_t fallback_session_not_streaming{0};
+  std::uint64_t fallback_session_pending_idr{0};
+  std::uint64_t fallback_session_pending_tcp_bytes{0};
   std::uint64_t fallback_stream_mismatch_frames{0};
   std::uint64_t fallback_send_error_frames{0};
   std::uint64_t fallback_attempts{0};
@@ -298,6 +317,7 @@ struct LanLinkMetrics {
   std::uint64_t late_bind_events{0};
   std::uint64_t config_received_events{0};
   std::uint64_t config_ack_events{0};
+  std::uint64_t config_ack_send_failed_events{0};
   std::uint64_t bind_verified_events{0};
   std::uint64_t fallback_udp_open_failed_frames{0};
   std::uint64_t fallback_client_flag_frames{0};
@@ -326,6 +346,7 @@ struct LanLinkMetrics {
   std::uint64_t host_bind_timeout_ns{0};
   std::uint32_t diag_video_stream_id{1};
   std::uint8_t diag_key_epoch{0};
+  PrevStreamLanSummary prev_stream{};
 };
 
 // Formats observation-only UDP lifecycle & fallback diagnostics for Host logs
@@ -482,6 +503,9 @@ class LanUdpVideoSender {
   [[nodiscard]] bool is_fallback_tcp() const noexcept;
   [[nodiscard]] LanLinkMetrics metrics() const noexcept;
   void reset_stream_metrics() noexcept;
+  // Records when enqueueing a 0x1B LanVideoConfig ACK failed (e.g. session
+  // transitioned out of Streaming in the same pump batch).
+  void record_config_ack_send_failed() noexcept;
   // Records the outcome of attempting to enqueue a TCP fallback frame into
   // HostSession::send_video_frame (VideoSendStatus::Sent means Queued only).
   void record_tcp_fallback_queued(bool queued) noexcept;

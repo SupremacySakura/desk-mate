@@ -880,11 +880,13 @@ void LanClientSession::disconnect() noexcept {
   deskmate::lan::secure_zero(udp_key_.data(), udp_key_.size());
   session_nonce_ = 0;
   host_udp_port_ = 0;
+  reset_video_config_tracking();
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.connected = false;
     stats_.udp_active = false;
     stats_.udp_fallback_recoverable = false;
+    sync_video_config_stats_locked();
   }
 }
 
@@ -953,6 +955,77 @@ bool LanClientSession::send_video_config(
          deskmate::protocol::SessionCommandStatus::Ok;
 }
 
+void LanClientSession::reset_video_config_tracking() noexcept {
+  desired_config_stream_id_ = 0;
+  desired_config_key_epoch_ = 0;
+  acked_config_stream_id_ = 0;
+  acked_config_key_epoch_ = 0;
+  config_in_flight_ = false;
+  config_ack_received_ = false;
+  config_retries_sent_ = 0;
+  last_config_sent_us_ = 0;
+}
+
+void LanClientSession::sync_video_config_stats_locked() noexcept {
+  stats_.desired_video_stream_id = desired_config_stream_id_;
+  stats_.acked_video_stream_id = acked_config_stream_id_;
+  stats_.video_config_retries = config_retries_sent_;
+  stats_.video_config_acked = config_ack_received_;
+}
+
+bool LanClientSession::ensure_video_config(
+    deskmate::protocol::DeviceSession& session, std::uint32_t video_stream_id,
+    std::uint8_t key_epoch, std::uint64_t now_us) {
+  if (!is_connected() ||
+      session.state() != deskmate::protocol::SessionState::Streaming ||
+      video_stream_id == 0) {
+    return false;
+  }
+  if (desired_config_stream_id_ != video_stream_id ||
+      desired_config_key_epoch_ != key_epoch) {
+    desired_config_stream_id_ = video_stream_id;
+    desired_config_key_epoch_ = key_epoch;
+    acked_config_stream_id_ = 0;
+    acked_config_key_epoch_ = 0;
+    config_in_flight_ = false;
+    config_ack_received_ = false;
+    config_retries_sent_ = 0;
+    last_config_sent_us_ = 0;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    sync_video_config_stats_locked();
+  }
+  if (config_ack_received_ && acked_config_stream_id_ == video_stream_id &&
+      acked_config_key_epoch_ == key_epoch) {
+    return false;
+  }
+  if (!config_in_flight_) {
+    const bool sent = send_video_config(session, video_stream_id, key_epoch);
+    if (sent) {
+      config_in_flight_ = true;
+      last_config_sent_us_ = now_us;
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      sync_video_config_stats_locked();
+    }
+    return sent;
+  }
+  if (config_retries_sent_ >= kLanVideoConfigMaxRetries) {
+    return false;
+  }
+  const std::uint64_t delay_us = lan_video_config_retry_delay_us(
+      static_cast<std::uint8_t>(config_retries_sent_ + 1U));
+  if (now_us < last_config_sent_us_ + delay_us) {
+    return false;
+  }
+  const bool sent = send_video_config(session, video_stream_id, key_epoch);
+  if (sent) {
+    last_config_sent_us_ = now_us;
+    ++config_retries_sent_;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    sync_video_config_stats_locked();
+  }
+  return sent;
+}
+
 void LanClientSession::send_udp_bind_burst() {
   if (!udp_.is_open() || host_udp_port_ == 0) {
     return;
@@ -1011,6 +1084,20 @@ void LanClientSession::handle_video_config_ack(
     return;
   }
 
+  // When ensure_video_config() is tracking a desired (stream_id, key_epoch),
+  // strictly drop late ACKs from older streams so they can neither falsely
+  // mark the new stream acknowledged nor clobber active UDP transport state.
+  if (desired_config_stream_id_ != 0) {
+    if (ack.video_stream_id != desired_config_stream_id_ ||
+        ack.key_epoch != desired_config_key_epoch_) {
+      return;
+    }
+    config_ack_received_ = true;
+    config_in_flight_ = false;
+    acked_config_stream_id_ = ack.video_stream_id;
+    acked_config_key_epoch_ = ack.key_epoch;
+  }
+
   const bool stream_started = video_stream_id_ == 0;
   const bool stream_changed =
       !stream_started && (video_stream_id_ != ack.video_stream_id ||
@@ -1062,6 +1149,7 @@ void LanClientSession::handle_video_config_ack(
     stats_.transport_label =
         is_self_fallback_echo ? "LAN TCP (Fallback)" : "LAN TCP";
     stats_.host_udp_port = 0;
+    sync_video_config_stats_locked();
     sync_renegotiation_stats_locked();
     return;
   }
@@ -1091,6 +1179,7 @@ void LanClientSession::handle_video_config_ack(
   stats_.fallback_tcp = false;
   stats_.transport_label = "LAN UDP+FEC";
   stats_.host_udp_port = host_udp_port_;
+  sync_video_config_stats_locked();
   sync_renegotiation_stats_locked();
 }
 

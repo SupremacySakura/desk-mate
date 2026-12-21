@@ -1961,6 +1961,431 @@ void test_tailscale_adaptive_params_and_connect_errors() {
   }
 }
 
+void test_video_config_bounded_ack_retry_and_stale_ack_guard() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  const std::string host_store_path = make_temp_store_path("host_cfg_retry");
+  const std::string client_store_path = make_temp_store_path("client_cfg_retry");
+  SteadyClock clock;
+  LanIdentityStore host_store;
+  LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+  LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  LanHostServer server(host_store, pairing, clock);
+  LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-CfgRetry";
+  srv_cfg.host_platform = ClientPlatform::Windows;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  LanClientSession lan_client(client_store);
+  LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "MatePad-CfgRetry";
+  req.client_platform = ClientPlatform::HarmonyOS;
+  CHECK(lan_client.connect(req) == LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+
+  auto& host_peer = peers[0];
+  CapabilitySet caps;
+  caps.encoders = {VideoEncoder::H264};
+  caps.pixel_formats = {PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+  HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 31;
+  host_cfg.host_capabilities.host_os = HostOs::Windows;
+  host_cfg.host_capabilities.input_capabilities = kInputCapLanUdpFec;
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = ClientPlatform::HarmonyOS;
+  TestDeviceBoundary dev_boundary;
+  SurfaceOwner surface;
+  (void)surface.attach();
+  HostSession host_session(*host_peer.encrypted_io, clock, host_cfg);
+  DeviceSession dev_session(*lan_client.byte_io(), clock, dev_cfg,
+                            &dev_boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_init_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_init_idr && host_session.state() == SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x01};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            VideoSendStatus::Sent);
+      sent_init_idr = true;
+    }
+    if (host_session.state() == SessionState::Streaming &&
+        dev_session.state() == SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  auto pump_to_host = [&]() {
+    std::vector<LanVideoConfigMessage> out;
+    for (int i = 0; i < 20; ++i) {
+      dev_session.pump();
+      (void)lan_client.flush_tx();
+      host_session.pump();
+      (void)host_peer.encrypted_io->flush_tx();
+      for (const auto& m : host_session.take_lan_video_config_messages()) {
+        out.push_back(m);
+      }
+      if (!out.empty() && i >= 2) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return out;
+  };
+  auto pump_to_client = [&](std::uint64_t now_us) {
+    for (int i = 0; i < 20; ++i) {
+      host_session.pump();
+      (void)host_peer.encrypted_io->flush_tx();
+      dev_session.pump();
+      (void)lan_client.pump_media(dev_session, now_us, 16'667ULL, 1'000U);
+      if (lan_client.stats().video_config_acked) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  };
+
+  // Scenario 1: First request dropped while host non-Streaming -> retry at
+  // +250 ms succeeds and switches client to UDP+FEC.
+  std::uint64_t sim_us = 10'000'000ULL;
+  std::uint64_t host_ns = 10'000'000'000ULL;
+  CHECK(lan_client.ensure_video_config(dev_session, 31, 0, sim_us));
+  CHECK(!lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().desired_video_stream_id == 31U);
+  const auto dropped_req = pump_to_host();
+  CHECK(dropped_req.size() == 1U && dropped_req[0].video_stream_id == 31U);
+  // Intentionally drop dropped_req (do not send ACK).
+
+  // Before 250 ms backoff expires, ensure_video_config must not resend.
+  CHECK(!lan_client.ensure_video_config(dev_session, 31, 0, sim_us + 200'000ULL));
+  // At +250 ms, retry #1 is sent.
+  CHECK(lan_client.ensure_video_config(dev_session, 31, 0, sim_us + 250'000ULL));
+  CHECK(lan_client.stats().video_config_retries == 1U);
+  const auto retry_req = pump_to_host();
+  CHECK(retry_req.size() == 1U && retry_req[0].video_stream_id == 31U);
+
+  // Scenario 2: Host generates first ACK (which we drop), records traffic on
+  // stream 31, and then handles retry #2 idempotently WITHOUT clearing metrics.
+  const auto dropped_ack =
+      host_peer.udp_video->handle_video_config(retry_req[0], host_ns);
+  CHECK((dropped_ack.flags & kLanVideoConfigFlagAck) != 0);
+  // Seed a fallback event on stream 31 to verify idempotent retry preserves metrics.
+  std::vector<std::uint8_t> huge_frame(200'000U, 0x5AU);
+  (void)host_peer.udp_video->send_video_frame(huge_frame, 10'000ULL, true, false,
+                                              host_ns + 1'000'000ULL);
+  const auto pre_retry_metrics = host_peer.udp_video->metrics();
+  CHECK(pre_retry_metrics.config_received_events == 1U);
+
+  // At +500 ms after retry #1, retry #2 is sent.
+  CHECK(!lan_client.ensure_video_config(dev_session, 31, 0, sim_us + 700'000ULL));
+  CHECK(lan_client.ensure_video_config(dev_session, 31, 0, sim_us + 750'000ULL));
+  CHECK(lan_client.stats().video_config_retries == 2U);
+  const auto retry2_req = pump_to_host();
+  CHECK(retry2_req.size() == 1U && retry2_req[0].video_stream_id == 31U);
+  const auto ack2 =
+      host_peer.udp_video->handle_video_config(retry2_req[0], host_ns + 500'000'000ULL);
+  const auto post_retry_metrics = host_peer.udp_video->metrics();
+  CHECK(post_retry_metrics.config_received_events == 2U);
+  CHECK(post_retry_metrics.fallback_attempts == pre_retry_metrics.fallback_attempts);
+  CHECK(post_retry_metrics.fallback_no_bind_frames ==
+        pre_retry_metrics.fallback_no_bind_frames);
+  CHECK(host_session.send_lan_video_config(ack2) == SessionCommandStatus::Ok);
+  pump_to_client(sim_us + 760'000ULL);
+  CHECK(lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().acked_video_stream_id == 31U);
+  CHECK(lan_client.stats().udp_active);
+  // Already acked -> no further sends.
+  CHECK(!lan_client.ensure_video_config(dev_session, 31, 0, sim_us + 10'000'000ULL));
+
+  // Scenario 3: Fast switch S31 -> S32; stale late S31 ACK must be ignored and
+  // must NOT mark S32 acknowledged or overwrite UDP state.
+  sim_us += 2'000'000ULL;
+  CHECK(lan_client.ensure_video_config(dev_session, 32, 0, sim_us));
+  CHECK(lan_client.stats().desired_video_stream_id == 32U);
+  CHECK(!lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().acked_video_stream_id == 0U);
+  CHECK(lan_client.stats().video_config_retries == 0U);
+  const auto s32_req = pump_to_host();
+  CHECK(s32_req.size() == 1U && s32_req[0].video_stream_id == 32U);
+
+  // Inject late ACK for S31 (or wrong epoch for S32).
+  LanVideoConfigMessage stale_s31_ack = ack2;
+  stale_s31_ack.video_stream_id = 31U;
+  lan_client.handle_video_config_ack(stale_s31_ack, sim_us + 10'000ULL);
+  CHECK(!lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().acked_video_stream_id == 0U);
+  LanVideoConfigMessage wrong_epoch_ack = ack2;
+  wrong_epoch_ack.video_stream_id = 32U;
+  wrong_epoch_ack.key_epoch = 1U;
+  lan_client.handle_video_config_ack(wrong_epoch_ack, sim_us + 10'000ULL);
+  CHECK(!lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().acked_video_stream_id == 0U);
+
+  // Matching S32 ACK succeeds cleanly.
+  const auto s32_ack =
+      host_peer.udp_video->handle_video_config(s32_req[0], host_ns + 2'000'000'000ULL);
+  CHECK(host_session.send_lan_video_config(s32_ack) == SessionCommandStatus::Ok);
+  pump_to_client(sim_us + 20'000ULL);
+  CHECK(lan_client.stats().video_config_acked);
+  CHECK(lan_client.stats().acked_video_stream_id == 32U);
+
+  // Scenario 4: Retry cap strictly stops at kLanVideoConfigMaxRetries (6 retries,
+  // backoff 250ms, 500ms, 1000ms, 1000ms, 1000ms, 1000ms).
+  sim_us += 10'000'000ULL;
+  CHECK(lan_client.ensure_video_config(dev_session, 33, 0, sim_us));
+  CHECK(lan_client.stats().video_config_retries == 0U);
+  const std::uint64_t expected_delays[6] = {
+      250'000ULL, 500'000ULL, 1'000'000ULL,
+      1'000'000ULL, 1'000'000ULL, 1'000'000ULL};
+  std::uint64_t t = sim_us;
+  for (std::uint8_t r = 1; r <= kLanVideoConfigMaxRetries; ++r) {
+    CHECK(!lan_client.ensure_video_config(dev_session, 33, 0,
+                                          t + expected_delays[r - 1] - 1ULL));
+    t += expected_delays[r - 1];
+    CHECK(lan_client.ensure_video_config(dev_session, 33, 0, t));
+    CHECK(lan_client.stats().video_config_retries == r);
+  }
+  // Exhausted: never retries again even far in the future.
+  CHECK(!lan_client.ensure_video_config(dev_session, 33, 0, t + 60'000'000ULL));
+  CHECK(lan_client.stats().video_config_retries == kLanVideoConfigMaxRetries);
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
+void test_prev_stream_lan_summary_and_session_gate_subreasons() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> key{};
+  key.fill(0x42U);
+  LanUdpVideoSender sender(key, 0x12345678U);
+  CHECK(sender.start(0, true, "127.0.0.1"));
+
+  const std::uint64_t t0_ns = 1'000'000'000ULL;
+  LanVideoConfigMessage s1_cfg{};
+  s1_cfg.version = kLanVideoConfigEncodingVersion;
+  s1_cfg.udp_port = 50000;
+  s1_cfg.max_shard_payload = 1200;
+  s1_cfg.fec_mode = LanFecMode::Auto;
+  s1_cfg.key_epoch = 0;
+  s1_cfg.video_stream_id = 101;
+  (void)sender.handle_video_config(s1_cfg, t0_ns);
+
+  // Record a config ACK send failure and confirm diagnostics expose it.
+  sender.record_config_ack_send_failed();
+  const auto diag_after_fail = format_lan_udp_diagnostics(sender.metrics());
+  CHECK(diag_after_fail.find("cfgAckFail=1") != std::string::npos);
+
+  // Trigger sessionGate with not_streaming using a fresh Idle HostSession.
+  struct NullByteIo final : public ByteIo {
+    IoResult read(std::span<std::uint8_t>) override {
+      return {IoStatus::WouldBlock, 0};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      return {IoStatus::Ok, src.size()};
+    }
+  };
+  NullByteIo null_io;
+  SteadyClock clock;
+  HostSessionConfig hcfg;
+  hcfg.video_stream_id = 101;
+  HostSession idle_session(null_io, clock, hcfg);
+  std::vector<std::uint8_t> frame(1024U, 0x65U);
+  CHECK(sender.try_send_session_frame(idle_session, frame, 1000, true,
+                                      t0_ns + 5'000'000ULL) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  sender.record_tcp_fallback_queued(true);
+
+  const auto m1 = sender.metrics();
+  CHECK(m1.fallback_session_gate_frames == 1U);
+  CHECK(m1.fallback_session_not_streaming == 1U);
+  CHECK(m1.fallback_session_pending_idr == 0U);
+  CHECK(m1.fallback_session_pending_tcp_bytes == 0U);
+  CHECK(m1.config_received_events == 1U);
+  CHECK(m1.config_ack_send_failed_events == 1U);
+
+  // Exercise pending_tcp_bytes and pending_idr sub-reasons on a real Streaming
+  // HostSession backed by in-memory pipes where writes block.
+  {
+    struct BlockingPipe {
+      std::mutex mu;
+      std::vector<std::uint8_t> buf;
+      std::size_t off{0};
+      bool block_write{false};
+      IoResult read(std::span<std::uint8_t> dst) {
+        std::lock_guard lk(mu);
+        if (off >= buf.size()) {
+          return {IoStatus::WouldBlock, 0};
+        }
+        const std::size_t n = std::min(dst.size(), buf.size() - off);
+        std::copy_n(buf.begin() + static_cast<std::ptrdiff_t>(off), n,
+                    dst.begin());
+        off += n;
+        return {IoStatus::Ok, n};
+      }
+      IoResult write(std::span<const std::uint8_t> src) {
+        std::lock_guard lk(mu);
+        if (block_write) {
+          return {IoStatus::WouldBlock, 0};
+        }
+        buf.insert(buf.end(), src.begin(), src.end());
+        return {IoStatus::Ok, src.size()};
+      }
+    };
+    struct PipeIo final : public ByteIo {
+      std::shared_ptr<BlockingPipe> rx, tx;
+      PipeIo(std::shared_ptr<BlockingPipe> r, std::shared_ptr<BlockingPipe> t)
+          : rx(std::move(r)), tx(std::move(t)) {}
+      IoResult read(std::span<std::uint8_t> d) override { return rx->read(d); }
+      IoResult write(std::span<const std::uint8_t> s) override {
+        return tx->write(s);
+      }
+    };
+    auto h2d = std::make_shared<BlockingPipe>();
+    auto d2h = std::make_shared<BlockingPipe>();
+    PipeIo host_io(d2h, h2d);
+    PipeIo dev_io(h2d, d2h);
+    CapabilitySet caps;
+    caps.encoders = {VideoEncoder::H264};
+    caps.pixel_formats = {PixelFormat::Nv12};
+    caps.resolutions = {{1920, 1080, 60}};
+    HostSessionConfig live_hcfg;
+    live_hcfg.capabilities = caps;
+    live_hcfg.video_stream_id = 101;
+    DeviceSessionConfig live_dcfg;
+    live_dcfg.session_nonce = 0x12345678U;
+    live_dcfg.capabilities = caps;
+    live_dcfg.client_platform = ClientPlatform::HarmonyOS;
+    TestDeviceBoundary b;
+    SurfaceOwner s;
+    (void)s.attach();
+    HostSession live_host(host_io, clock, live_hcfg);
+    DeviceSession live_dev(dev_io, clock, live_dcfg, &b, &s);
+    (void)live_dev.attach_surface();
+    live_host.start();
+    live_dev.start();
+    bool sent_idr = false;
+    for (int i = 0; i < 64; ++i) {
+      live_host.pump();
+      live_dev.pump();
+      if (!sent_idr && live_host.state() == SessionState::Streaming) {
+        std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x01};
+        CHECK(live_host.send_video_frame(idr, 1000, true) ==
+              VideoSendStatus::Sent);
+        sent_idr = true;
+      }
+      if (live_host.state() == SessionState::Streaming &&
+          live_dev.state() == SessionState::Streaming) {
+        break;
+      }
+    }
+    CHECK(live_host.state() == SessionState::Streaming);
+    // Block host writes and queue a frame so pending_video_bytes() > 0.
+    {
+      std::lock_guard lk(h2d->mu);
+      h2d->block_write = true;
+    }
+    std::vector<std::uint8_t> pframe(2048U, 0x41U);
+    pframe[0] = 0;
+    pframe[1] = 0;
+    pframe[2] = 0;
+    pframe[3] = 1;
+    CHECK(live_host.send_video_frame(pframe, 2000, false) ==
+          VideoSendStatus::Sent);
+    CHECK(live_host.pending_video_bytes() > 0U);
+    CHECK(sender.try_send_session_frame(live_host, frame, 3000, false,
+                                        t0_ns + 6'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    // Request IDR from device so pending_idr_request() is set too.
+    CHECK(live_dev.request_idr() == SessionCommandStatus::Ok);
+    live_dev.pump();
+    live_host.pump();
+    CHECK(live_host.pending_idr_request().has_value());
+    CHECK(sender.try_send_session_frame(live_host, frame, 4000, false,
+                                        t0_ns + 7'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+  }
+
+  const auto m1_sub = sender.metrics();
+  CHECK(m1_sub.fallback_session_gate_frames == 3U);
+  CHECK(m1_sub.fallback_session_not_streaming == 1U);
+  CHECK(m1_sub.fallback_session_pending_tcp_bytes == 1U);
+  CHECK(m1_sub.fallback_session_pending_idr == 1U);
+
+  // Switch stream 101 -> 102: prev_stream must retain stream 101's summary,
+  // while stream 102 starts fresh with cfgRx=1 and relative firstCfgMs.
+  const std::uint64_t t1_ns = t0_ns + 2'500'000'000ULL;
+  LanVideoConfigMessage s2_cfg = s1_cfg;
+  s2_cfg.video_stream_id = 102;
+  (void)sender.handle_video_config(s2_cfg, t1_ns);
+
+  const auto m2 = sender.metrics();
+  CHECK(m2.diag_video_stream_id == 102U);
+  CHECK(m2.config_received_events == 1U);
+  CHECK(m2.fallback_session_gate_frames == 0U);
+  CHECK(m2.fallback_session_not_streaming == 0U);
+  CHECK(m2.fallback_session_pending_idr == 0U);
+  CHECK(m2.fallback_session_pending_tcp_bytes == 0U);
+  CHECK(m2.prev_stream.valid);
+  CHECK(m2.prev_stream.stream_id == 101U);
+  CHECK(m2.prev_stream.fallback_session_gate == 3U);
+  CHECK(m2.prev_stream.fallback_session_pending_tcp_bytes == 1U);
+  CHECK(m2.prev_stream.fallback_tcp_queued == 1U);
+  CHECK(m2.prev_stream.cfg_rx == 1U);
+  CHECK(m2.prev_stream.first_cfg_ms == 0);
+  CHECK(m2.prev_stream.bind_ms == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -1972,6 +2397,8 @@ int main() {
   test_client_1200ms_fallback_vs_udp_received_diagnostics();
   test_udp_drain_first_renegotiation_and_budget_reset();
   test_tailscale_adaptive_params_and_connect_errors();
+  test_video_config_bounded_ack_retry_and_stale_ack_guard();
+  test_prev_stream_lan_summary_and_session_gate_subreasons();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

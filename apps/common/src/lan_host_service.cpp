@@ -1163,6 +1163,7 @@ std::string format_lan_udp_diagnostics(const LanLinkMetrics& metrics,
      << " lateBind=" << metrics.late_bind_events
      << " cfgRx=" << metrics.config_received_events
      << " cfgAck=" << metrics.config_ack_events
+     << " cfgAckFail=" << metrics.config_ack_send_failed_events
      << " bindOk=" << metrics.bind_verified_events
      << " fbFrames[openFail=" << metrics.fallback_udp_open_failed_frames
      << " clientFlag=" << metrics.fallback_client_flag_frames
@@ -1510,11 +1511,24 @@ LanVideoSendOutcome LanUdpVideoSender::try_send_session_frame(
     std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
     bool is_keyframe, std::uint64_t now_ns) {
   const auto& stream = session.active_video_stream();
-  if (session.state() != deskmate::protocol::SessionState::Streaming ||
-      !stream || session.pending_idr_request() || session.pending_video_bytes() != 0) {
+  const bool not_streaming =
+      (session.state() != deskmate::protocol::SessionState::Streaming) ||
+      !stream;
+  const bool pending_idr = session.pending_idr_request().has_value();
+  const bool pending_tcp_bytes = (session.pending_video_bytes() != 0);
+  if (not_streaming || pending_idr || pending_tcp_bytes) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ++metrics_.fallback_session_gate_frames;
+      if (not_streaming) {
+        ++metrics_.fallback_session_not_streaming;
+      }
+      if (pending_idr) {
+        ++metrics_.fallback_session_pending_idr;
+      }
+      if (pending_tcp_bytes) {
+        ++metrics_.fallback_session_pending_tcp_bytes;
+      }
       ++metrics_.fallback_attempts;
     }
     return LanVideoSendOutcome::FallbackToTcp;
@@ -1621,6 +1635,11 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
   return outcome;
 }
 
+void LanUdpVideoSender::record_config_ack_send_failed() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++metrics_.config_ack_send_failed_events;
+}
+
 void LanUdpVideoSender::record_tcp_fallback_queued(bool queued) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   if (queued) {
@@ -1652,6 +1671,45 @@ void LanUdpVideoSender::reset_stream_metrics_locked(
   const std::uint32_t rx_bitrate_kbps = metrics_.rx_bitrate_kbps;
   const bool has_origin = metrics_.has_diag_origin_ns;
   const std::uint64_t origin_ns = metrics_.diag_origin_ns;
+  PrevStreamLanSummary next_prev = metrics_.prev_stream;
+  if (stream_changed) {
+    const bool has_activity =
+        video_stream_id_ != 0 || metrics_.udp_frames_sent > 0 ||
+        metrics_.udp_bytes_sent > 0 || metrics_.fallback_attempts > 0 ||
+        metrics_.config_received_events > 0 ||
+        metrics_.bind_verified_events > 0;
+    if (has_activity) {
+      next_prev.valid = true;
+      next_prev.stream_id = video_stream_id_;
+      next_prev.udp_sent_frames = metrics_.udp_frames_sent;
+      next_prev.udp_bytes = metrics_.udp_bytes_sent;
+      next_prev.fallback_tcp_queued = metrics_.fallback_tcp_queued_frames;
+      next_prev.fallback_frame_too_large =
+          metrics_.fallback_frame_too_large_frames;
+      next_prev.fallback_no_bind = metrics_.fallback_no_bind_frames;
+      next_prev.fallback_session_gate = metrics_.fallback_session_gate_frames;
+      next_prev.fallback_session_pending_tcp_bytes =
+          metrics_.fallback_session_pending_tcp_bytes;
+      next_prev.cfg_rx = metrics_.config_received_events;
+      next_prev.bind_ok = metrics_.bind_verified_events;
+      next_prev.first_cfg_ms =
+          (has_origin && metrics_.has_first_config_received_ns)
+              ? static_cast<std::int64_t>(
+                    (metrics_.first_config_received_ns >= origin_ns
+                         ? metrics_.first_config_received_ns - origin_ns
+                         : 0U) /
+                    1'000'000U)
+              : -1;
+      next_prev.bind_ms =
+          (has_origin && metrics_.has_bind_verified_ns)
+              ? static_cast<std::int64_t>(
+                    (metrics_.bind_verified_ns >= origin_ns
+                         ? metrics_.bind_verified_ns - origin_ns
+                         : 0U) /
+                    1'000'000U)
+              : -1;
+    }
+  }
   const bool keep_active_fallback =
       !stream_changed &&
       (fallback_tcp_ || (local_udp_open_failed_ && !udp_.is_open()));
@@ -1670,6 +1728,7 @@ void LanUdpVideoSender::reset_stream_metrics_locked(
   metrics_.fallback_tcp = fallback_tcp_;
   metrics_.has_diag_origin_ns = has_origin;
   metrics_.diag_origin_ns = origin_ns;
+  metrics_.prev_stream = next_prev;
   refresh_udp_state_locked();
 }
 

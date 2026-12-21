@@ -975,7 +975,10 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             for (const auto &cfg : lan_cfgs) {
               const auto ack =
                   link->lan_udp_video->handle_video_config(cfg, now_ns);
-              (void)link->session->send_lan_video_config(ack);
+              if (link->session->send_lan_video_config(ack) !=
+                  deskmate::protocol::SessionCommandStatus::Ok) {
+                link->lan_udp_video->record_config_ack_send_failed();
+              }
               const auto step_m = link->lan_udp_video->metrics();
               const bool next_fallback_tcp = step_m.fallback_tcp;
               const bool next_udp_requested =

@@ -1220,7 +1220,10 @@ void SessionLink::pump() {
     const auto lan_cfgs = session_->take_lan_video_config_messages();
     for (const auto& cfg : lan_cfgs) {
       const auto ack = lan_udp->handle_video_config(cfg, now_ns);
-      (void)session_->send_lan_video_config(ack);
+      if (session_->send_lan_video_config(ack) !=
+          deskmate::protocol::SessionCommandStatus::Ok) {
+        lan_udp->record_config_ack_send_failed();
+      }
     }
     const auto feedbacks = session_->take_lan_transport_feedback_messages();
     for (const auto& fb : feedbacks) {

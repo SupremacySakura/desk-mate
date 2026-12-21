@@ -3644,7 +3644,6 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     config_dirty_.store(true, std::memory_order_release);
 
     SessionState last_published_state = SessionState::Idle;
-    std::uint32_t configured_lan_video_stream_id = 0;
     const auto lan_start_now = std::chrono::steady_clock::now();
     const auto lan_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         lan_start_now.time_since_epoch()).count();
@@ -3918,10 +3917,12 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                     current_stream_id = active_stream_->video_stream_id;
                 }
             }
-            if (current_stream_id != 0 && current_stream_id != configured_lan_video_stream_id) {
-                if (lan_client.send_video_config(*session_, current_stream_id, 0)) {
-                    configured_lan_video_stream_id = current_stream_id;
-                }
+            if (current_stream_id != 0) {
+                const auto now_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                (void)lan_client.ensure_video_config(*session_, current_stream_id, 0, now_us);
             }
         }
 

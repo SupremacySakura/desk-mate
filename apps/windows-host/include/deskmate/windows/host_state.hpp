@@ -278,19 +278,19 @@ resolve_extended_native_reconfigure_target(
   if (is_reconfiguring) {
     return std::nullopt;
   }
-  std::uint16_t target_w = extended_native_w;
-  std::uint16_t target_h = extended_native_h;
-  std::uint16_t target_hz = extended_native_refresh_hz;
-  if (target_w == 0 || target_h == 0) {
-    target_w = peer_max_w;
-    target_h = peer_max_h;
-    target_hz = current_refresh_hz;
-  } else if (target_hz == 0) {
-    target_hz = current_refresh_hz;
-  }
-  if (target_w == 0 || target_h == 0) {
+  // Never override the initial negotiated resolution with peer_max_resolution
+  // on first extended entry; only restore a previously recorded extended
+  // baseline (e.g., returning from MirrorDisplay).
+  if (extended_native_w == 0 || extended_native_h == 0) {
     return std::nullopt;
   }
+  (void)peer_max_w;
+  (void)peer_max_h;
+  const std::uint16_t target_w = extended_native_w;
+  const std::uint16_t target_h = extended_native_h;
+  const std::uint16_t target_hz =
+      extended_native_refresh_hz != 0 ? extended_native_refresh_hz
+                                      : current_refresh_hz;
   if (target_w == current_w && target_h == current_h) {
     return std::nullopt;
   }

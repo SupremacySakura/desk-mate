@@ -1574,11 +1574,35 @@ std::string HostController::build_diagnostic_locked() const {
        << " frameTooLarge=" << lan.fallback_frame_too_large_frames
        << " sessionGate=" << lan.fallback_session_gate_frames
        << " streamMismatch=" << lan.fallback_stream_mismatch_frames
-       << " sendError=" << lan.fallback_send_error_frames << "]";
+       << " sendError=" << lan.fallback_send_error_frames << "]"
+       << " sessionGateSub[notStreaming="
+       << lan.fallback_session_not_streaming
+       << " pendingIdr=" << lan.fallback_session_pending_idr
+       << " pendingTcpB=" << lan.fallback_session_pending_tcp_bytes << "]";
     if (ch->is_lan) {
       ss << " "
          << deskmate::platform::format_lan_udp_diagnostics(
                 lan, ch->capture_diag.has_origin, ch->capture_diag.origin_ns);
+      if (lan.prev_stream.valid) {
+        const auto& ps = lan.prev_stream;
+        ss << " prevLanStream[streamId=" << ps.stream_id
+           << " udpFrames=" << ps.udp_sent_frames
+           << " udpBytes=" << ps.udp_bytes
+           << " fallbackTcpQueued=" << ps.fallback_tcp_queued
+           << " frameTooLarge=" << ps.fallback_frame_too_large
+           << " noBind=" << ps.fallback_no_bind
+           << " sessionGate=" << ps.fallback_session_gate
+           << " pendingTcpB=" << ps.fallback_session_pending_tcp_bytes
+           << " cfgRx=" << ps.cfg_rx
+           << " bindOk=" << ps.bind_ok
+           << " firstCfgMs="
+           << (ps.first_cfg_ms >= 0 ? std::to_string(ps.first_cfg_ms)
+                                    : std::string("none"))
+           << " bindMs="
+           << (ps.bind_ms >= 0 ? std::to_string(ps.bind_ms)
+                               : std::string("none"))
+           << "]";
+      }
     }
     const std::uint64_t live_last_frame_ns =
         ch->last_encoded_frame_ns.load(std::memory_order_acquire);

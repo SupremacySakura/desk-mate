@@ -3109,7 +3109,6 @@ bool ClientEngine::run_lan_connection(
   }
   (void)ensure_decoder();
 
-  std::uint32_t configured_video_stream_id = 0;
   std::chrono::steady_clock::time_point last_clock_sync{};
   bool reconnect = false;
   render_stall_policy_.Reset(
@@ -3155,10 +3154,8 @@ bool ClientEngine::run_lan_connection(
       }
     }
     if (session_->state() == deskmate::protocol::SessionState::Streaming &&
-        active_sid != 0 && active_sid != configured_video_stream_id) {
-      if (lan_session.send_video_config(*session_, active_sid, 0)) {
-        configured_video_stream_id = active_sid;
-      }
+        active_sid != 0) {
+      (void)lan_session.ensure_video_config(*session_, active_sid, 0, now_us);
     }
 
     const std::int64_t rtt_i64 = link_rtt_us_.load(std::memory_order_relaxed);
