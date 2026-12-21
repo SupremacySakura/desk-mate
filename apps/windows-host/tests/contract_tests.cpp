@@ -1205,6 +1205,20 @@ void test_display_path_activation_planner() {
 }
 
 void test_virtual_display_rollback_and_backoff_helpers() {
+  CHECK(deskmate::windows::virtual_display_retry_blocked(true, 0));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(true, 42));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(false, 0));
+  std::uint32_t response_error = 99;
+  CHECK(deskmate::windows::mtt_vdd_response_succeeded("OK\n", response_error));
+  CHECK(response_error == 0);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error, false));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("ERR busy\n", response_error));
+  CHECK(response_error == 13);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("err invalid\n", response_error));
+  CHECK(response_error == 13);
   using namespace deskmate::windows;
 
   // Parsec VDD expects the 16-bit instance index in big-endian byte order.

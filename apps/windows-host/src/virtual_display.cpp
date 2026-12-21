@@ -317,15 +317,33 @@ bool send_mtt_vdd_command(const std::string& command, std::string& response,
   if (!w_ok && out_error != nullptr) {
     *out_error = GetLastError();
   }
+  bool read_ok = false;
   if (w_ok) {
     char buf[512]{};
     DWORD read = 0;
-    if (ReadFile(pipe, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
+    const BOOL r_ok = ReadFile(pipe, buf, sizeof(buf) - 1, &read, nullptr);
+    read_ok = r_ok != FALSE;
+    if (r_ok && read > 0) {
       response.assign(buf, buf + read);
+    } else if (out_error != nullptr) {
+      *out_error = r_ok ? ERROR_NO_DATA : GetLastError();
     }
   }
   CloseHandle(pipe);
-  return w_ok != FALSE;
+  if (!w_ok || written != payload.size()) {
+    return false;
+  }
+  if (!read_ok) {
+    return false;
+  }
+  std::uint32_t response_error = ERROR_SUCCESS;
+  if (!mtt_vdd_response_succeeded(response, response_error)) {
+    if (out_error != nullptr) {
+      *out_error = response_error;
+    }
+    return false;
+  }
+  return true;
 }
 
 bool mtt_vdd_pipe_available() {
@@ -872,9 +890,15 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
   }
   std::unique_lock lock(mutex_);
   auto existing_it = managed_.find(link_id);
-  if (existing_it != managed_.end() &&
-      existing_it->second.monitor_handle != 0) {
-    return existing_it->second.monitor_handle;
+  if (existing_it != managed_.end()) {
+    if (existing_it->second.monitor_handle != 0) {
+      return existing_it->second.monitor_handle;
+    }
+    if (virtual_display_retry_blocked(true,
+                                      existing_it->second.monitor_handle)) {
+      log_out = "该连接仍有未解决的虚拟屏托管实例，保留追踪并阻止重复分配；请先清理旧实例";
+      return 0;
+    }
   }
 
   const auto now_ms = [] {

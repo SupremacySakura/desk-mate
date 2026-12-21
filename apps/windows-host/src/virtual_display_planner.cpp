@@ -55,6 +55,36 @@ std::int64_t virtual_display_create_backoff_ms(
   return std::min<std::int64_t>(delay, 120000);
 }
 
+bool mtt_vdd_response_succeeded(const std::string& response,
+                                std::uint32_t& error_code,
+                                bool read_succeeded) {
+  error_code = 0;
+  if (!read_succeeded) {
+    error_code = 232;  // transport did not return a response
+    return false;
+  }
+  const auto first = response.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    error_code = 232;  // ERROR_NO_DATA
+    return false;
+  }
+  const std::string normalized = to_lower_ascii(response.substr(first));
+  if (normalized.rfind("err", 0) == 0) {
+    error_code = 13;  // ERROR_INVALID_DATA
+    return false;
+  }
+  if (normalized.rfind("ok", 0) != 0) {
+    error_code = 13;  // ERROR_INVALID_DATA
+    return false;
+  }
+  return true;
+}
+
+bool virtual_display_retry_blocked(bool managed_entry_exists,
+                                   std::uintptr_t monitor_handle) noexcept {
+  return managed_entry_exists && monitor_handle == 0;
+}
+
 bool VirtualDisplayCreateBackoff::allows(std::int64_t now_ms) const noexcept {
   return retry_after_ms <= 0 || now_ms >= retry_after_ms;
 }

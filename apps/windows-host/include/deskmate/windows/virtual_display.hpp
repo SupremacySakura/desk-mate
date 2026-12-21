@@ -55,6 +55,14 @@ struct VirtualDisplayCreateBackoff {
 [[nodiscard]] std::int64_t virtual_display_create_backoff_ms(
     int consecutive_failures) noexcept;
 
+// Validates the reply received after a successful MttVDD pipe write.
+// Empty replies and ERR-prefixed replies are rejected by production and tests.
+[[nodiscard]] bool mtt_vdd_response_succeeded(const std::string& response,
+                                               std::uint32_t& error_code,
+                                               bool read_succeeded = true);
+[[nodiscard]] bool virtual_display_retry_blocked(bool managed_entry_exists,
+                                                 std::uintptr_t monitor_handle) noexcept;
+
 // Pure decision result for rolling back a virtual-display instance that was
 // created but never exposed a usable monitor. The Windows backend feeds the
 // actual IOCTL/pipe results into this helper; tests exercise the same
