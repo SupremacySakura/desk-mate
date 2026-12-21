@@ -168,9 +168,47 @@ struct MonitorPlacement {
   bool primary{false};
 };
 
+enum class MonitorPlacementStageStatus {
+  Unchanged = 0,
+  Staged = 1,
+  ResolveFailed = 2,
+  QuerySettingsFailed = 3,
+  StageFailed = 4,
+};
+
+struct MonitorPlacementItemResult {
+  std::string device_name;
+  std::uintptr_t handle{};
+  int left{};
+  int top{};
+  MonitorPlacementStageStatus status{MonitorPlacementStageStatus::Unchanged};
+  std::int32_t win32_code{0};
+};
+
+struct MonitorLayoutApplyResult {
+  bool ok{false};
+  std::size_t unchanged_count{0};
+  std::size_t staged_count{0};
+  std::size_t failed_count{0};
+  bool global_apply_attempted{false};
+  std::int32_t global_apply_code{0};
+  std::vector<std::string> errors;
+  std::string summary;
+};
+
+// Pure result aggregator for apply_monitor_layout().
+// Succeeds only when failed_count == 0 and either no display required staging
+// (no-op / all unchanged) or the final global apply succeeded
+// (global_apply_code == 0, i.e., DISP_CHANGE_SUCCESSFUL).
+[[nodiscard]] MonitorLayoutApplyResult summarize_monitor_layout_apply(
+    const std::vector<MonitorPlacementItemResult>& item_results,
+    bool global_apply_attempted, std::int32_t global_apply_code);
+
 // Atomically applies custom multi-monitor desktop positions normalized to the
-// primary display at (0, 0).
-bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
+// primary display at (0, 0). When `out_result` is non-null, populates counts
+// and a human-readable error summary (device name, coordinates, Win32 code).
+bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
+                          MonitorLayoutApplyResult* out_result = nullptr);
 
 // Resolves the active capture refresh rate directly from the client's
 // negotiated refresh rate (with fractional Hz support), falling back to

@@ -792,14 +792,7 @@ void StudioWindowController::cancel_rename() {
 }
 
 void StudioWindowController::reset_topology_interaction() {
-  topo_dragging_ = false;
-  topo_dragging_group_ = false;
-  topo_swap_preview_ = false;
-  topo_drag_candidate_id_ = 0;
-  topo_drag_group_ids_.clear();
-  topo_drag_start_.clear();
-  topo_preview_.clear();
-  topo_guides_.clear();
+  cancel_topology_interaction(topo_interaction_);
 }
 
 void StudioWindowController::copy_diagnostic() {
@@ -1405,40 +1398,43 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       TrackMouseEvent(&tme);
 
       if (root_mode_ == RootMode::Home &&
-          (topo_drag_candidate_id_ != 0 || topo_dragging_group_)) {
+          (topo_interaction_.drag_candidate_id != 0 ||
+           topo_interaction_.dragging_group)) {
         const float dx_px = main_mouse_x_ - topo_drag_press_x_;
         const float dy_px = main_mouse_y_ - topo_drag_press_y_;
-        if (!topo_dragging_ &&
+        if (!topo_interaction_.dragging &&
             (std::fabs(dx_px) > 4.0F || std::fabs(dy_px) > 4.0F)) {
-          topo_dragging_ = true;
+          topo_interaction_.dragging = true;
         }
-        if (topo_dragging_ && topo_viewport_.scale > 0.0001) {
+        if (topo_interaction_.dragging && topo_viewport_.scale > 0.0001) {
           const double dx_world =
               static_cast<double>(dx_px) / topo_viewport_.scale;
           const double dy_world =
               static_cast<double>(dy_px) / topo_viewport_.scale;
-          if (topo_dragging_group_) {
+          if (topo_interaction_.dragging_group) {
             const auto res = snap_dragged_group(
-                topo_drag_start_, topo_drag_group_ids_, dx_world, dy_world);
-            topo_preview_ = res.items;
-            topo_guides_ = res.guides;
-            topo_swap_preview_ = res.is_swap;
+                topo_interaction_.drag_start, topo_interaction_.drag_group_ids,
+                dx_world, dy_world);
+            topo_interaction_.preview = res.items;
+            topo_interaction_.guides = res.guides;
+            topo_interaction_.swap_preview = res.is_swap;
           } else {
             double start_x = 0.0;
             double start_y = 0.0;
-            for (const auto& item : topo_drag_start_) {
-              if (item.id == topo_drag_candidate_id_) {
+            for (const auto& item : topo_interaction_.drag_start) {
+              if (item.id == topo_interaction_.drag_candidate_id) {
                 start_x = item.x;
                 start_y = item.y;
                 break;
               }
             }
             const auto res = snap_dragged_display(
-                topo_drag_start_, topo_drag_candidate_id_,
-                start_x + dx_world, start_y + dy_world);
-            topo_preview_ = res.items;
-            topo_guides_ = res.guides;
-            topo_swap_preview_ = res.is_swap;
+                topo_interaction_.drag_start,
+                topo_interaction_.drag_candidate_id, start_x + dx_world,
+                start_y + dy_world);
+            topo_interaction_.preview = res.items;
+            topo_interaction_.guides = res.guides;
+            topo_interaction_.swap_preview = res.is_swap;
           }
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
@@ -1471,7 +1467,7 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
           SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
           return TRUE;
         }
-        if (topo_dragging_) {
+        if (topo_interaction_.dragging) {
           SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
           return TRUE;
         }
@@ -1540,10 +1536,12 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
             point_in_rect(main_mouse_x_, main_mouse_y_, topo_group_box_rect_)) {
           const auto group_ids = selected_group_display_ids(topo_base_items_);
           if (group_ids.size() >= 2) {
-            topo_dragging_group_ = true;
-            topo_drag_group_ids_ = group_ids;
-            topo_drag_start_ = topo_base_items_;
-            topo_preview_ = topo_base_items_;
+            topo_interaction_.dragging = false;
+            topo_interaction_.dragging_group = true;
+            topo_interaction_.drag_candidate_id = 0;
+            topo_interaction_.drag_group_ids = group_ids;
+            topo_interaction_.drag_start = topo_base_items_;
+            topo_interaction_.preview = topo_base_items_;
             topo_drag_press_x_ = main_mouse_x_;
             topo_drag_press_y_ = main_mouse_y_;
             SetCapture(hwnd);
@@ -1553,10 +1551,12 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
              ++it) {
           if (point_in_rect(main_mouse_x_, main_mouse_y_, it->second)) {
             topo_selected_display_id_ = it->first;
-            topo_drag_candidate_id_ = it->first;
-            topo_dragging_group_ = false;
-            topo_drag_start_ = topo_base_items_;
-            topo_preview_ = topo_base_items_;
+            topo_interaction_.dragging = false;
+            topo_interaction_.drag_candidate_id = it->first;
+            topo_interaction_.dragging_group = false;
+            topo_interaction_.drag_group_ids.clear();
+            topo_interaction_.drag_start = topo_base_items_;
+            topo_interaction_.preview = topo_base_items_;
             topo_drag_press_x_ = main_mouse_x_;
             topo_drag_press_y_ = main_mouse_y_;
             SetCapture(hwnd);
@@ -1579,47 +1579,44 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       main_mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
       main_mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;
       main_mouse_down_ = false;
-      if (GetCapture() == hwnd) {
-        ReleaseCapture();
-      }
-      if (topo_dragging_) {
-        if (topo_drag_candidate_id_ == kGhostPreviewDisplayId &&
-            !topo_preview_.empty()) {
-          const TopologyDisplayItem* primary = nullptr;
-          const TopologyDisplayItem* ghost = nullptr;
-          for (const auto& item : topo_preview_) {
-            if (item.is_primary) primary = &item;
-            if (item.id == kGhostPreviewDisplayId) ghost = &item;
-          }
-          if (primary != nullptr && ghost != nullptr) {
-            const int code = infer_cardinal_position_code(*primary, *ghost);
-            if (code >= 0 && code <= 3) {
-              controller_.set_default_position(
-                  static_cast<DisplayPosition>(code));
+      const bool was_dragging = topo_interaction_.dragging;
+      // Extract commit snapshot BEFORE ReleaseCapture(), because Win32
+      // synchronously delivers WM_CAPTURECHANGED which resets interaction state.
+      finish_topology_pointer_up(
+          topo_interaction_,
+          [hwnd]() {
+            if (GetCapture() == hwnd) {
+              ReleaseCapture();
             }
-          }
-        } else if (!topo_preview_.empty()) {
-          std::vector<MonitorPlacement> placements;
-          placements.reserve(topo_preview_.size());
-          for (const auto& item : topo_preview_) {
-            if (item.is_ghost_preview) continue;
-            MonitorPlacement mp;
-            mp.handle = item.handle;
-            mp.device_name = item.device_name;
-            mp.left = static_cast<int>(std::lround(item.x));
-            mp.top = static_cast<int>(std::lround(item.y));
-            mp.primary = item.is_primary;
-            placements.push_back(std::move(mp));
-          }
-          if (!placements.empty()) {
-            controller_.apply_display_layout(placements);
-          }
-        }
-        reset_topology_interaction();
+          },
+          [this](const TopologyDragCommitSnapshot& snapshot) {
+            if (snapshot.kind == TopologyCommitKind::SetDefaultPosition &&
+                snapshot.default_position_code >= 0 &&
+                snapshot.default_position_code <= 3) {
+              controller_.set_default_position(
+                  static_cast<DisplayPosition>(snapshot.default_position_code));
+            } else if (snapshot.kind == TopologyCommitKind::ApplyLayout &&
+                       !snapshot.layout_items.empty()) {
+              std::vector<MonitorPlacement> placements;
+              placements.reserve(snapshot.layout_items.size());
+              for (const auto& item : snapshot.layout_items) {
+                MonitorPlacement mp;
+                mp.handle = item.handle;
+                mp.device_name = item.device_name;
+                mp.left = static_cast<int>(std::lround(item.x));
+                mp.top = static_cast<int>(std::lround(item.y));
+                mp.primary = item.is_primary;
+                placements.push_back(std::move(mp));
+              }
+              if (!placements.empty()) {
+                controller_.apply_display_layout(placements);
+              }
+            }
+          });
+      if (was_dragging) {
         refresh_now();
         return 0;
       }
-      reset_topology_interaction();
 
       for (auto it = main_hits_.rbegin(); it != main_hits_.rend(); ++it) {
         if (point_in_rect(main_mouse_x_, main_mouse_y_, it->rect) &&

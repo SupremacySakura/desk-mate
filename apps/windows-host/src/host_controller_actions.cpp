@@ -839,8 +839,11 @@ void HostController::apply_display_layout(
     suppress_layout_capture_until_ =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   }
-  if (!apply_monitor_layout(placements)) {
-    append_log("[topology] 应用多屏拓扑布局失败");
+  MonitorLayoutApplyResult apply_result;
+  if (!apply_monitor_layout(placements, &apply_result)) {
+    append_log("[topology] 应用多屏拓扑布局失败: " +
+               (apply_result.summary.empty() ? std::string("unknown error")
+                                             : apply_result.summary));
     return;
   }
 
@@ -939,7 +942,9 @@ void HostController::apply_display_layout(
     }
   }
   append_log("[topology] 已更新系统多屏拓扑排列 (" +
-             std::to_string(placements.size()) + " 块屏幕)");
+             std::to_string(placements.size()) + " 块屏幕, staged=" +
+             std::to_string(apply_result.staged_count) + ", unchanged=" +
+             std::to_string(apply_result.unchanged_count) + ")");
 }
 
 void HostController::refresh_displays() {

@@ -1685,11 +1685,26 @@ void HostController::rearrange_monitors() {
       }
     }
   }
+  bool apply_ok = true;
   if (!full_layout.empty() && needs_apply) {
-    (void)apply_monitor_layout(full_layout);
+    MonitorLayoutApplyResult apply_result;
+    if (!apply_monitor_layout(full_layout, &apply_result)) {
+      apply_ok = false;
+      append_log("[topology] 自动排布多屏拓扑失败: " +
+                 (apply_result.summary.empty() ? std::string("unknown error")
+                                               : apply_result.summary));
+    } else if (apply_result.staged_count > 0) {
+      append_log("[topology] 已自动排布多屏拓扑 (" +
+                 std::to_string(full_layout.size()) + " 块屏幕, staged=" +
+                 std::to_string(apply_result.staged_count) + ", unchanged=" +
+                 std::to_string(apply_result.unchanged_count) + ")");
+    }
   }
   {
     std::lock_guard lock(mutex_);
+    if (!apply_ok) {
+      layout_verify_until_ = {};
+    }
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
       const bool mirror_or_tablet =
@@ -1711,9 +1726,13 @@ void HostController::rearrange_monitors() {
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
         if (!mirror_or_tablet) {
-          if (auto it = expected_origins.find(id);
-              it != expected_origins.end()) {
-            ch->last_applied_origin = it->second;
+          if (apply_ok) {
+            if (auto it = expected_origins.find(id);
+                it != expected_origins.end()) {
+              ch->last_applied_origin = it->second;
+            } else {
+              ch->last_applied_origin = {matched->left, matched->top};
+            }
           } else {
             ch->last_applied_origin = {matched->left, matched->top};
           }

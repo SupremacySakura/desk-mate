@@ -630,16 +630,9 @@ class StudioWindowController {
   bool topo_group_box_valid_{false};
   TopologyViewport topo_viewport_{};
   std::vector<TopologyDisplayItem> topo_base_items_;
-  std::vector<TopologyDisplayItem> topo_drag_start_;
-  std::vector<TopologyDisplayItem> topo_preview_;
-  std::vector<TopologyGuideLine> topo_guides_;
   std::vector<std::pair<std::uint32_t, D2D1_RECT_F>> topo_tile_rects_;
   std::uint32_t topo_selected_display_id_{0};
-  std::uint32_t topo_drag_candidate_id_{0};
-  std::vector<std::uint32_t> topo_drag_group_ids_;
-  bool topo_dragging_{false};
-  bool topo_dragging_group_{false};
-  bool topo_swap_preview_{false};
+  TopologyInteractionState topo_interaction_{};
   float topo_drag_press_x_{0.0F};
   float topo_drag_press_y_{0.0F};
 };

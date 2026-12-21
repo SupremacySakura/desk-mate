@@ -161,11 +161,16 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
   }
 
   topo_base_items_ = base_items;
-  const bool is_dragging_any = topo_dragging_ || topo_dragging_group_;
+  const bool is_dragging_any =
+      topo_interaction_.dragging || topo_interaction_.dragging_group;
   const std::vector<TopologyDisplayItem>& items =
-      (is_dragging_any && !topo_preview_.empty()) ? topo_preview_ : base_items;
+      (is_dragging_any && !topo_interaction_.preview.empty())
+          ? topo_interaction_.preview
+          : base_items;
   const std::vector<TopologyDisplayItem>& vp_src =
-      (is_dragging_any && !topo_drag_start_.empty()) ? topo_drag_start_ : items;
+      (is_dragging_any && !topo_interaction_.drag_start.empty())
+          ? topo_interaction_.drag_start
+          : items;
 
   const auto group_ids = selected_group_display_ids(items);
   auto in_group = [&](std::uint32_t id) {
@@ -229,8 +234,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
 
   // Magnetic snap guide lines
   if (is_dragging_any) {
-    const D2D1_COLOR_F gcol = topo_swap_preview_ ? p.warning : p.accent;
-    for (const auto& g : topo_guides_) {
+    const D2D1_COLOR_F gcol =
+        topo_interaction_.swap_preview ? p.warning : p.accent;
+    for (const auto& g : topo_interaction_.guides) {
       if (g.is_horizontal) {
         const float gy = y + static_cast<float>(vp.to_canvas_y(g.pos));
         t.line(x + static_cast<float>(vp.to_canvas_x(g.start)), gy,
@@ -273,9 +279,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       t.fill_round(grect, 18.0F,
                    D2D1::ColorF(p.accent_soft.r, p.accent_soft.g,
                                 p.accent_soft.b,
-                                topo_dragging_group_ ? 0.42F : 0.24F));
+                                topo_interaction_.dragging_group ? 0.42F : 0.24F));
       t.stroke_round(grect, 18.0F, p.accent,
-                     topo_dragging_group_ ? 1.8F : 1.4F, true);
+                     topo_interaction_.dragging_group ? 1.8F : 1.4F, true);
 
       const std::string pill_txt =
           "拖动整组 · " + std::to_string(count_found) + " 屏";
@@ -297,7 +303,8 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
   draw_order.reserve(items.size());
   const TopologyDisplayItem* dragged_ptr = nullptr;
   for (const auto& it : items) {
-    if (topo_dragging_ && it.id == topo_drag_candidate_id_) {
+    if (topo_interaction_.dragging &&
+        it.id == topo_interaction_.drag_candidate_id) {
       dragged_ptr = &it;
     } else {
       draw_order.push_back(&it);
@@ -319,8 +326,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     }
 
     const bool is_dragged =
-        (topo_dragging_ && it->id == topo_drag_candidate_id_) ||
-        (topo_dragging_group_ && in_group(it->id));
+        (topo_interaction_.dragging &&
+         it->id == topo_interaction_.drag_candidate_id) ||
+        (topo_interaction_.dragging_group && in_group(it->id));
     const bool is_focused = (active_sel != nullptr && active_sel->id == it->id);
     const bool is_secondary = it->is_deskmate_virtual && !it->is_ghost_preview;
 
@@ -543,10 +551,11 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
       }
     }
     std::string spec_txt;
-    if (topo_dragging_group_) {
-      spec_txt = "正在整体移动 " + std::to_string(topo_drag_group_ids_.size()) +
+    if (topo_interaction_.dragging_group) {
+      spec_txt = "正在整体移动 " +
+                 std::to_string(topo_interaction_.drag_group_ids.size()) +
                  " 块屏幕";
-    } else if (topo_swap_preview_) {
+    } else if (topo_interaction_.swap_preview) {
       spec_txt = "松手交换两块屏幕顺序";
     } else if (active_sel->is_ghost_preview) {
       spec_txt = !state_.stream_summary.empty()
@@ -593,7 +602,7 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
     t.fill_round(sp_r, sp_h * 0.5F, p.card);
     t.stroke_round(sp_r, sp_h * 0.5F, p.line, 1.0F);
     const D2D1_COLOR_F dot_c =
-        (topo_dragging_group_ || topo_swap_preview_ ||
+        (topo_interaction_.dragging_group || topo_interaction_.swap_preview ||
          active_sel->is_deskmate_virtual)
             ? p.accent
             : p.text_3;
@@ -604,7 +613,9 @@ float StudioWindowController::draw_topology_card(const RenderTarget& t, float x,
         D2D1::RectF(sp_r.left + 22.0F, sp_r.top, sp_r.right - 10.0F,
                     sp_r.bottom),
         f_ui_11_.Get(),
-        (topo_dragging_group_ || topo_swap_preview_) ? p.accent_deep : p.text,
+        (topo_interaction_.dragging_group || topo_interaction_.swap_preview)
+            ? p.accent_deep
+            : p.text,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     if (show_scale_pill) {

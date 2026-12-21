@@ -8572,6 +8572,367 @@ void test_windows_text_input_lan_silence_and_ordered_fifo() {
   CHECK(link.lan_silence_generation() == batch_gen + 2U);
 }
 
+void test_topology_pointer_up_commit_and_capture_changed() {
+  using namespace deskmate::windows;
+
+  TopologyDisplayItem primary;
+  primary.id = 1;
+  primary.handle = 0x101;
+  primary.device_name = R"(\\.\DISPLAY1)";
+  primary.name = "Primary";
+  primary.x = 0.0;
+  primary.y = 0.0;
+  primary.width = 1920.0;
+  primary.height = 1080.0;
+  primary.is_primary = true;
+
+  TopologyDisplayItem ext;
+  ext.id = 2;
+  ext.handle = 0x202;
+  ext.device_name = R"(\\.\DISPLAY2)";
+  ext.name = "Tablet";
+  ext.x = 1920.0;
+  ext.y = 0.0;
+  ext.width = 1600.0;
+  ext.height = 1000.0;
+  ext.is_virtual = true;
+  ext.is_deskmate_virtual = true;
+
+  TopologyDisplayItem ghost;
+  ghost.id = kGhostPreviewDisplayId;
+  ghost.name = "Ghost";
+  ghost.x = -1400.0;
+  ghost.y = 40.0;
+  ghost.width = 1400.0;
+  ghost.height = 900.0;
+  ghost.is_virtual = true;
+  ghost.is_deskmate_virtual = true;
+  ghost.is_ghost_preview = true;
+
+  // 1. Normal drag pointer-up where ReleaseCapture() synchronously fires
+  //    WM_CAPTURECHANGED: layout snapshot must still commit once AFTER release,
+  //    ghost entries must be omitted, and state must be fully reset.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = ext.id;
+    state.drag_start = {primary, ext};
+    TopologyDisplayItem moved_ext = ext;
+    moved_ext.x = -1600.0;
+    moved_ext.y = 80.0;
+    state.preview = {primary, moved_ext, ghost};
+    state.guides = {{true, 0.0, -1600.0, 1920.0}};
+
+    bool capture_held = true;
+    int release_calls = 0;
+    int capture_changed_calls = 0;
+    int commit_calls = 0;
+    bool commit_saw_capture_released = false;
+    TopologyDragCommitSnapshot committed;
+
+    const auto snap = finish_topology_pointer_up(
+        state,
+        [&]() {
+          ++release_calls;
+          capture_held = false;
+          // Simulate synchronous Win32 WM_CAPTURECHANGED callback.
+          ++capture_changed_calls;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          commit_saw_capture_released = !capture_held;
+          committed = s;
+        });
+
+    CHECK(release_calls == 1);
+    CHECK(capture_changed_calls == 1);
+    CHECK(commit_calls == 1);
+    CHECK(commit_saw_capture_released);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.layout_items.size() == 2U);
+    CHECK(committed.layout_items[0].device_name == R"(\\.\DISPLAY1)");
+    CHECK(committed.layout_items[1].device_name == R"(\\.\DISPLAY2)");
+    CHECK(std::abs(committed.layout_items[1].x - (-1600.0)) < 0.5);
+    CHECK(std::abs(committed.layout_items[1].y - 80.0) < 0.5);
+    CHECK(!state.dragging && !state.dragging_group && !state.swap_preview);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.drag_group_ids.empty());
+    CHECK(state.drag_start.empty());
+    CHECK(state.preview.empty());
+    CHECK(state.guides.empty());
+  }
+
+  // 1b. Group drag pointer-up with synchronous WM_CAPTURECHANGED commits all
+  //     non-ghost screens in the preview.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = true;
+    state.drag_candidate_id = 0;
+    state.drag_group_ids = {primary.id, ext.id};
+    TopologyDisplayItem shifted_ext = ext;
+    shifted_ext.x = 0.0;
+    shifted_ext.y = 1080.0;
+    state.preview = {primary, shifted_ext};
+
+    int commit_calls = 0;
+    TopologyDragCommitSnapshot committed;
+    finish_topology_pointer_up(
+        state, [&]() { cancel_topology_interaction(state); },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          committed = s;
+        });
+    CHECK(commit_calls == 1);
+    CHECK(committed.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.layout_items.size() == 2U);
+    CHECK(std::abs(committed.layout_items[1].y - 1080.0) < 0.5);
+    CHECK(!state.dragging && !state.dragging_group && state.preview.empty());
+  }
+
+  // 2. Ghost preview drag pointer-up with synchronous WM_CAPTURECHANGED still
+  //    commits default position (Left = 1).
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = kGhostPreviewDisplayId;
+    state.drag_start = {primary, ghost};
+    state.preview = {primary, ghost};
+
+    bool capture_held = true;
+    int commit_calls = 0;
+    bool commit_after_release = false;
+    TopologyDragCommitSnapshot committed;
+    finish_topology_pointer_up(
+        state,
+        [&]() {
+          capture_held = false;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          commit_after_release = !capture_held;
+          committed = s;
+        });
+
+    CHECK(commit_calls == 1);
+    CHECK(commit_after_release);
+    CHECK(committed.kind == TopologyCommitKind::SetDefaultPosition);
+    CHECK(committed.default_position_code == 1);  // Left
+    CHECK(!state.dragging && state.drag_candidate_id == 0U &&
+          state.preview.empty());
+  }
+
+  // 3. External WM_CAPTURECHANGED (e.g., Alt-Tab / popup stealing capture)
+  //    cancels drag completely and never commits.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = false;
+    state.swap_preview = true;
+    state.drag_candidate_id = ext.id;
+    state.drag_group_ids = {ext.id};
+    state.drag_start = {primary, ext};
+    state.preview = {primary, ext};
+    state.guides = {{false, 0.0, 0.0, 1080.0}};
+
+    cancel_topology_interaction(state);
+
+    CHECK(!state.dragging);
+    CHECK(!state.dragging_group);
+    CHECK(!state.swap_preview);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.drag_group_ids.empty());
+    CHECK(state.drag_start.empty());
+    CHECK(state.preview.empty());
+    CHECK(state.guides.empty());
+
+    int commit_calls = 0;
+    const auto snap = finish_topology_pointer_up(
+        state, [&]() {},
+        [&](const TopologyDragCommitSnapshot&) { ++commit_calls; });
+    CHECK(commit_calls == 0);
+    CHECK(snap.kind == TopologyCommitKind::None);
+  }
+
+  // 4. Click without exceeding drag threshold releases capture and never commits.
+  {
+    TopologyInteractionState state;
+    state.dragging = false;
+    state.drag_candidate_id = ext.id;
+    state.drag_start = {primary, ext};
+    state.preview = {primary, ext};
+
+    int release_calls = 0;
+    int commit_calls = 0;
+    const auto snap = finish_topology_pointer_up(
+        state,
+        [&]() {
+          ++release_calls;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot&) { ++commit_calls; });
+    CHECK(release_calls == 1);
+    CHECK(commit_calls == 0);
+    CHECK(snap.kind == TopologyCommitKind::None);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.preview.empty());
+  }
+}
+
+void test_monitor_layout_apply_result_semantics() {
+  using namespace deskmate::windows;
+
+  // Empty placements is a successful no-op.
+  {
+    MonitorLayoutApplyResult out;
+    CHECK(apply_monitor_layout({}, &out));
+    CHECK(out.ok);
+    CHECK(out.unchanged_count == 0U);
+    CHECK(out.staged_count == 0U);
+    CHECK(out.failed_count == 0U);
+    CHECK(!out.global_apply_attempted);
+  }
+
+  // Non-empty placements on non-Windows host cannot resolve and must fail.
+  {
+    MonitorLayoutApplyResult out;
+    MonitorPlacement mp{};
+    mp.handle = 0x202;
+    mp.device_name = R"(\\.\DISPLAY2)";
+    mp.left = -1600;
+    mp.top = 0;
+    CHECK(!apply_monitor_layout({mp}, &out));
+    CHECK(!out.ok);
+    CHECK(out.failed_count == 1U);
+    CHECK(out.summary.find(R"(\\.\DISPLAY2)") != std::string::npos);
+    CHECK(out.summary.find("(-1600,0)") != std::string::npos);
+  }
+
+  // 1a. All resolve failures must return false (never misreport success).
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {"", 0xBEEF, 1920, 0, MonitorPlacementStageStatus::ResolveFailed, 0},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.staged_count == 0U);
+    CHECK(res.summary.find("handle=0xbeef") != std::string::npos);
+    CHECK(res.summary.find("(1920,0)") != std::string::npos);
+    CHECK(res.summary.find("resolve_failed") != std::string::npos);
+  }
+
+  // 1b. All EnumDisplaySettings failures must return false with error code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1200, 0,
+             MonitorPlacementStageStatus::QuerySettingsFailed, 5},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find("enum_settings_failed code=5") != std::string::npos);
+  }
+
+  // 1c. All staging failures must return false with Win32 LONG code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, 1920, 120,
+             MonitorPlacementStageStatus::StageFailed, -2},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find(R"(\\.\DISPLAY2)") != std::string::npos);
+    CHECK(res.summary.find("(1920,120)") != std::string::npos);
+    CHECK(res.summary.find("stage_failed code=-2") != std::string::npos);
+  }
+
+  // 2. Partial staged + partial failed must return false even if global apply
+  //    reported DISP_CHANGE_SUCCESSFUL (0).
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::StageFailed, -1},
+        },
+        true, 0);
+    CHECK(!res.ok);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find("failed=1") != std::string::npos);
+    CHECK(res.summary.find("stage_failed code=-1") != std::string::npos);
+  }
+
+  // 3. All unchanged (no-op with zero failures) returns true.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, 1920, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+        },
+        false, 0);
+    CHECK(res.ok);
+    CHECK(res.unchanged_count == 2U);
+    CHECK(res.staged_count == 0U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.empty());
+  }
+
+  // 4a. All staged (plus optional unchanged) and global apply == 0 succeeds.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        true, 0);
+    CHECK(res.ok);
+    CHECK(res.unchanged_count == 1U);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.empty());
+  }
+
+  // 4b. Global apply failure must return false with Win32 code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        true, -1);
+    CHECK(!res.ok);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.find("global_apply_failed code=-1") != std::string::npos);
+  }
+
+  // 4c. Staged changes without global apply must return false.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.summary.find("global_apply_skipped") != std::string::npos);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -8653,6 +9014,8 @@ int main() {
   test_quality_hot_update_and_startup_timing_diagnostics();
   test_windows_text_input_utf16_conversion();
   test_windows_text_input_lan_silence_and_ordered_fifo();
+  test_topology_pointer_up_commit_and_capture_changed();
+  test_monitor_layout_apply_result_semantics();
 
   if (failures != 0) {
     return 1;
