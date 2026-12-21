@@ -111,6 +111,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final DisplayTransitionState displayTransition = new DisplayTransitionState();
 
     private DisplayHudController displayHudController;
+    private DisplayKeyboardOverlay displayKeyboardOverlay;
+    private boolean displayKeyboardActive;
     private final DisplayInputController displayInput = new DisplayInputController(
         new DisplayInputController.Host() {
             @Override public long nativeHandle() { return nativeHandle; }
@@ -454,6 +456,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudController.init(
             () -> navigate(UiModels.Page.HOME),
             this::enterKeyboardTrackpadMode,
+            this::toggleDisplayKeyboard,
+            this::toggleShowFpsFromHud,
             this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
             () -> setPenOnlyMode(!penOnlyMode),
@@ -499,6 +503,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             started && touchCaptureActive && displayInput.handleSurfaceHover(surfaceView, event));
 
         nativeHandle = NativeBridge.create();
+        displayKeyboardOverlay = new DisplayKeyboardOverlay(
+            this, nativeHandle, isPhone, palette,
+            new DisplayKeyboardOverlay.Host() {
+                @Override public boolean isPortrait() { return resolveEffectivePortrait(); }
+                @Override public boolean hapticsEnabled() { return keyboardHaptics; }
+                @Override public void onClose() { closeDisplayKeyboard(true); }
+            });
+        if (rootView instanceof ViewGroup) {
+            final ViewGroup vg = (ViewGroup) rootView;
+            final int hudIdx = vg.indexOfChild(displayHudContainer);
+            final FrameLayout.LayoutParams kbdLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            if (hudIdx >= 0) {
+                vg.addView(displayKeyboardOverlay, hudIdx, kbdLp);
+            } else {
+                vg.addView(displayKeyboardOverlay, kbdLp);
+            }
+        }
         NativeBridge.setClipboardListener(nativeHandle, utf8Bytes -> {
             if (utf8Bytes == null || utf8Bytes.length == 0) {
                 return;
@@ -758,6 +780,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activityResumed = false;
         displayStallSince = 0L;
         micGate.onTransientPause();
+        closeDisplayKeyboard(true);
         displayInput.cancelPen();
         displayInput.resetGestures();
         hideDisplayGestureToastImmediate();
@@ -782,6 +805,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         if (!isChangingConfigurations()) {
+            closeDisplayKeyboard(true);
             if (keyboardTrackpadView != null) {
                 keyboardTrackpadView.releaseAllTouchBarModifiers();
             }
@@ -862,6 +886,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             navigate(UiModels.Page.HOME);
             return;
         }
+        if (page == UiModels.Page.DISPLAY && displayKeyboardActive) {
+            closeDisplayKeyboard(true);
+            return;
+        }
         if (page == UiModels.Page.KEYBOARD) {
             if (keyboardTrackpadView != null && keyboardTrackpadView.handleBackPressed()) {
                 return;
@@ -903,6 +931,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (displayGestureToastDot != null) {
             displayGestureToastDot.setBackground(StudioDrawables.circleDot(palette.accent));
+        }
+        if (displayHudController != null) {
+            displayHudController.updatePalette(palette);
+        }
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.updatePalette(palette);
+        }
+        if (keyboardTrackpadView != null) {
+            keyboardTrackpadView.applyThemeAndSafeInsets(
+                palette, safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom);
         }
         lastStructureKey = "";
         renderAll();
@@ -1040,6 +1078,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 beginKeyboardAutoReconnect(false);
             }
         } else {
+            if (page == UiModels.Page.DISPLAY) {
+                closeDisplayKeyboard(true);
+            }
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
                 sendReleaseAllAndCancel();
@@ -1465,11 +1506,49 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    private void toggleDisplayKeyboard() {
+        if (displayKeyboardActive) {
+            closeDisplayKeyboard(true);
+            return;
+        }
+        controlsExpanded = false;
+        displayKeyboardActive = true;
+        if (displayKeyboardOverlay != null) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+            displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
+            displayKeyboardOverlay.applyKeyboardHeight();
+            displayKeyboardOverlay.setVisibility(View.VISIBLE);
+        }
+        updateDisplayHudState();
+    }
+
+    private void closeDisplayKeyboard(boolean releaseKeys) {
+        final boolean wasActive = displayKeyboardActive
+            || (displayKeyboardOverlay != null && displayKeyboardOverlay.getVisibility() == View.VISIBLE);
+        displayKeyboardActive = false;
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.setVisibility(View.GONE);
+            displayKeyboardOverlay.resetKeys();
+        }
+        if (wasActive && releaseKeys && nativeHandle != 0L) {
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                KeyboardLayout.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
+        }
+        updateDisplayHudState();
+    }
+
+    private void toggleShowFpsFromHud() {
+        showFps = !showFps;
+        prefs.edit().putBoolean(KEY_SHOW_FPS, showFps).apply();
+        updateDisplayHudState();
+    }
+
     private void toggleMirrorModeInSession() {
         if (!hostSupportsMirrorDisplay) {
             showToast("请将电脑端升级至最新版本以启用镜像主屏");
             return;
         }
+        closeDisplayKeyboard(true);
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
         final long baselineKeyframesRendered = (engine != null) ? engine.decoderKeyframesRendered : 0L;
         final long baselineDecoderOpens = (engine != null) ? engine.decoderOpens : 0L;
@@ -1631,12 +1710,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanStreamingTrustRefreshed = false;
         handler.removeCallbacks(autoRotateReconnect);
         defaultConnectModeController.resetSession();
+        closeDisplayKeyboard(true);
         displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
-        if (page == UiModels.Page.DISPLAY
-                || page == UiModels.Page.DRAWING_TABLET
-                || page == UiModels.Page.PC_MODES) {
+        if (UiModels.shouldReturnHomeOnDisconnect(
+                keepAlivePageKey(), false, true, false, false)) {
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
             }
@@ -1775,17 +1854,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 decodeAvgMs = -1.0;
                 linkRttMs = -1.0;
                 applyWindowPreferredRefreshRate(0.0f);
-                if (page == UiModels.Page.DISPLAY) {
-                    resetDisplayStallWatchdog();
-                    syncTouchCapture();
-                    navigate(UiModels.Page.HOME);
-                    return;
-                }
-                if (page == UiModels.Page.DRAWING_TABLET) {
-                    if (drawingTabletView != null) {
-                        drawingTabletView.onDeactivated();
+                final boolean reconnectGrace =
+                    displayAutoReconnectAttempted || displayOrientationReconnectPending;
+                if (UiModels.shouldReturnHomeOnDisconnect(
+                        keepAlivePageKey(), false, true, false, reconnectGrace)) {
+                    if (page == UiModels.Page.DISPLAY) {
+                        closeDisplayKeyboard(true);
+                        resetDisplayStallWatchdog();
                     }
-                    sendReleaseAllAndCancel();
+                    if (page == UiModels.Page.DRAWING_TABLET) {
+                        if (drawingTabletView != null) {
+                            drawingTabletView.onDeactivated();
+                        }
+                        sendReleaseAllAndCancel();
+                    }
                     syncTouchCapture();
                     navigate(UiModels.Page.HOME);
                     return;
@@ -1945,16 +2027,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             syncTouchCapture();
         } else {
             syncBackgroundAudioKeepAlive(false);
-            if (page == UiModels.Page.DISPLAY) {
-                resetDisplayStallWatchdog();
-                navigate(UiModels.Page.HOME);
-                return;
-            }
-            if (page == UiModels.Page.DRAWING_TABLET) {
-                if (drawingTabletView != null) {
-                    drawingTabletView.onDeactivated();
+            final boolean reconnectGrace =
+                displayAutoReconnectAttempted || displayOrientationReconnectPending;
+            if (UiModels.shouldReturnHomeOnDisconnect(
+                    keepAlivePageKey(), false, false, false, reconnectGrace)) {
+                if (page == UiModels.Page.DISPLAY) {
+                    closeDisplayKeyboard(true);
+                    resetDisplayStallWatchdog();
                 }
-                sendReleaseAllAndCancel();
+                if (page == UiModels.Page.DRAWING_TABLET) {
+                    if (drawingTabletView != null) {
+                        drawingTabletView.onDeactivated();
+                    }
+                    sendReleaseAllAndCancel();
+                }
                 navigate(UiModels.Page.HOME);
                 return;
             }
@@ -2208,6 +2294,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsPressureCurveModal.closeModal();
         }
         if (leavingDisplay) {
+            closeDisplayKeyboard(true);
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;
             displayTransition.clear();
@@ -2679,6 +2766,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.max(dp(14f), vp.safeRightPx + dp(6f)),
                 Math.max(dp(10f), vp.safeBottomPx + dp(8f)));
         }
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.setSafePadding(
+                Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
+                Math.max(dp(14f), vp.safeRightPx + dp(6f)),
+                Math.max(dp(10f), vp.safeBottomPx + dp(6f)));
+            displayKeyboardOverlay.applyKeyboardHeight();
+        }
     }
 
     private void reportDisplayMetrics() {
@@ -2811,15 +2905,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void updateDisplayHudState() {
         if (displayHudController != null) {
+            final String transportTag = activeTransportTag();
+            final boolean isLan = LanClientPolicy.isLanTransport(transportTag);
+            final double effRtt = (isLan && engine != null && engine.lanRttMs >= 0.0)
+                ? engine.lanRttMs : linkRttMs;
+            final double effLoss = (isLan && engine != null)
+                ? Math.max(engine.lanLossPct, dropRatePct) : dropRatePct;
             displayHudController.update(
                 controlsExpanded, resolveEffectivePortrait(),
-                currentWorkMode == 3, hostSupportsMirrorDisplay,
+                currentWorkMode == 3, displayKeyboardActive,
+                hostSupportsMirrorDisplay,
                 hostSupportsClipboardSync, penOnlyMode,
                 micActive, micMuted,
-                showFps, fps, rxFps, bitrateMbps,
+                showFps, transportTag, fps, rxFps, bitrateMbps,
                 HdrDisplayPolicy.formatCodecWithBitDepth(activeCodec, activePixelFormat, activeDynamicRange),
-                activeResolution, dropRatePct,
-                linkRttMs, decodeAvgMs, batteryLevel);
+                activeResolution, effLoss,
+                effRtt, decodeAvgMs, batteryLevel);
+        }
+        if (displayKeyboardOverlay != null && page == UiModels.Page.DISPLAY) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+            displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
         }
     }
 
@@ -3085,6 +3190,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.gridLayout = modesGridLayout;
         s.hostSupportsMirror = hostSupportsMirrorDisplay;
         s.hostSupportsStylus = hostSupportsStylusPen;
+        s.hostSupportsClipboardSync = hostSupportsClipboardSync;
+        s.fps = fps;
         s.isPhone = isPhone;
         return s;
     }
@@ -3419,6 +3526,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
 
             @Override
+            public void onSendClipboardFromModes() {
+                sendLocalClipboardToHost();
+            }
+
+            @Override
             public void onDisconnectActive() {
                 handleDisconnectUsb();
                 navigate(UiModels.Page.HOME);
@@ -3661,7 +3773,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onSelectAccentPreset(String presetKey) {
                 StudioDrawables.saveAccentPreset(
-                    MainActivity.this, presetKey, StudioDrawables.loadAccentCustomHex(MainActivity.this));
+                    MainActivity.this, presetKey, ThemeTokens.presetAccentHex(presetKey));
                 refreshThemePalette();
             }
 
@@ -4410,6 +4522,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
+        closeDisplayKeyboard(true);
         defaultConnectModeController.resetSession();
         clearPendingMirrorAutoEnter();
         syncBackgroundAudioKeepAlive(false);

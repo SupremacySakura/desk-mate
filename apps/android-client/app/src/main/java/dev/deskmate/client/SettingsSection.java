@@ -997,17 +997,20 @@ final class SettingsSection {
         customRow.setGravity(Gravity.CENTER_VERTICAL);
 
         final int initColor = ThemeTokens.parseHexRgb(s.accentCustomHex);
+        final int effectiveHexColor = initColor != 0 ? initColor : p.accent;
         final View previewDot = new View(activity);
         previewDot.setBackground(StudioDrawables.circleButton(
             activity,
-            initColor != 0 ? initColor : p.accent,
+            effectiveHexColor,
             p.hairline, 1f));
         final LinearLayout.LayoutParams pDotLp = new LinearLayout.LayoutParams(
             UiModels.dp(activity, 20f), UiModels.dp(activity, 20f));
         pDotLp.rightMargin = UiModels.dp(activity, 8f);
         customRow.addView(previewDot, pDotLp);
 
-        final String hexText = !TextUtils.isEmpty(s.accentCustomHex) ? s.accentCustomHex : "#F5B82E";
+        final String hexText = !TextUtils.isEmpty(s.accentCustomHex)
+            ? s.accentCustomHex
+            : ThemeTokens.formatHexRgb(p.accent);
         final EditText hexEdit = SettingsRows.makeCompactInput(
             activity, p, "自定义色值 #RRGGBB", hexText,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
@@ -1039,10 +1042,10 @@ final class SettingsSection {
         applyBtn.setText("应用");
         applyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         applyBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        applyBtn.setTextColor(p.onInv);
+        applyBtn.setTextColor(p.accentFg);
         applyBtn.setGravity(Gravity.CENTER);
         applyBtn.setPadding(UiModels.dp(activity, 12f), 0, UiModels.dp(activity, 12f), 0);
-        applyBtn.setBackground(StudioDrawables.primaryButton(activity, p));
+        applyBtn.setBackground(StudioDrawables.accentButton(activity, p));
         UiModels.attachPressScale(applyBtn);
         applyBtn.setOnClickListener(v -> {
             final String raw = hexEdit.getText() != null ? hexEdit.getText().toString().trim() : "";
@@ -1121,10 +1124,10 @@ final class SettingsSection {
         copyBtn.setText(s.copiedDiagnostics ? "已复制" : "复制完整日志");
         copyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         copyBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        copyBtn.setTextColor(p.onInv);
+        copyBtn.setTextColor(p.accentFg);
         copyBtn.setGravity(Gravity.CENTER);
         copyBtn.setPadding(UiModels.dp(activity, 12f), 0, UiModels.dp(activity, 12f), 0);
-        copyBtn.setBackground(StudioDrawables.primaryButton(activity, p));
+        copyBtn.setBackground(StudioDrawables.accentButton(activity, p));
         UiModels.attachPressScale(copyBtn);
         copyBtn.setOnClickListener(v -> cb.onCopyDiagnostics());
         topRow.addView(copyBtn, new LinearLayout.LayoutParams(

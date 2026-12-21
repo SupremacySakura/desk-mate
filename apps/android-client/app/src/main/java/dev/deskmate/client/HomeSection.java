@@ -38,6 +38,7 @@ final class HomeSection {
         void onBackFromModes();
         void onToggleModesViewStyle();
         void onSelectWorkMode(String modeId);
+        void onSendClipboardFromModes();
         void onDisconnectActive();
     }
 
@@ -95,7 +96,9 @@ final class HomeSection {
         boolean connected;
         boolean hostSupportsMirror = true;
         boolean hostSupportsStylus = true;
+        boolean hostSupportsClipboardSync;
         boolean isPhone;
+        int fps;
     }
 
     private static final int WINDOWS_BRAND_BLUE = 0xFF0078D4;
@@ -427,8 +430,8 @@ final class HomeSection {
         if (pc.online && pc.paired) {
             final View playBtn = makeCircleIconButton(
                 activity, palette, 44f, 16f,
-                palette.inv, Color.TRANSPARENT, 0f,
-                VectorGlyphDrawable.Glyph.PLAY, palette.onInv, "快速连接 " + pc.name,
+                palette.accent, Color.TRANSPARENT, 0f,
+                VectorGlyphDrawable.Glyph.PLAY, palette.accentFg, "快速连接 " + pc.name,
                 () -> cb.onQuickLaunchPc(pc));
             card.addView(playBtn);
         } else {
@@ -602,14 +605,24 @@ final class HomeSection {
                                    Callbacks cb) {
         final LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setBackgroundColor(palette.canvas);
         final int padH = UiModels.dp(activity, 18f);
         root.setPadding(padH, UiModels.dp(activity, 14f), padH, UiModels.dp(activity, 18f));
+        final int maxContentW = UiModels.dp(activity, 960f);
+        final boolean compact = state.isPhone || !wide;
 
         // 1. Topbar
-        root.addView(buildModesTopBar(activity, palette, state, cb),
-            UiModels.bottomMarginLp(activity, 14f));
+        final LinearLayout topWrap = new LinearLayout(activity);
+        topWrap.setOrientation(LinearLayout.VERTICAL);
+        topWrap.addView(buildModesTopBar(activity, palette, state, cb));
+        final LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+            wide ? maxContentW : ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
+        topLp.bottomMargin = UiModels.dp(activity, 14f);
+        root.addView(topWrap, topLp);
 
-        // 2. Mode cards
+        // 2. Centered 2x2 large mode cards (or list mode)
         final List<ModeSpec> modes = new ArrayList<>(4);
         modes.add(new ModeSpec(
             UiModels.WORK_MODE_EXTEND_DISPLAY, "扩展副屏",
@@ -630,16 +643,21 @@ final class HomeSection {
             "上键盘下触控 · 多指手势", VectorGlyphDrawable.Glyph.MODE_TRACKPAD,
             0xFFB45309, 0xFFF59E0B, true));
 
+        final LinearLayout centerWrap = new LinearLayout(activity);
+        centerWrap.setOrientation(LinearLayout.VERTICAL);
+        centerWrap.setGravity(state.gridLayout && !compact ? Gravity.CENTER_VERTICAL : Gravity.TOP);
+
         if (!state.gridLayout) {
             for (int i = 0; i < modes.size(); i++) {
                 final ModeSpec mode = modes.get(i);
-                root.addView(
+                centerWrap.addView(
                     buildModeListRow(activity, palette, mode,
                         TextUtils.equals(state.activeModeId, mode.id), cb),
                     UiModels.bottomMarginLp(activity, 10f));
             }
         } else {
-            final int cols = wide ? 4 : 2;
+            final int cols = 2;
+            final int gapDp = compact ? 12 : 16;
             for (int i = 0; i < modes.size(); i += cols) {
                 final LinearLayout row = new LinearLayout(activity);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -649,23 +667,37 @@ final class HomeSection {
                     final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                     if (c + 1 < cols) {
-                        lp.rightMargin = UiModels.dp(activity, 12f);
+                        lp.rightMargin = UiModels.dp(activity, gapDp);
                     }
                     if (idx < modes.size()) {
                         final ModeSpec mode = modes.get(idx);
                         row.addView(buildModeCoverCard(
-                            activity, palette, mode,
+                            activity, palette, mode, compact,
                             TextUtils.equals(state.activeModeId, mode.id), cb), lp);
                     } else {
                         row.addView(new View(activity), lp);
                     }
                 }
-                root.addView(row, UiModels.bottomMarginLp(activity, 12f));
+                final LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i + cols < modes.size()) {
+                    rowLp.bottomMargin = UiModels.dp(activity, gapDp);
+                }
+                centerWrap.addView(row, rowLp);
             }
         }
 
-        // 3. Bottom transport & gesture status bar
-        root.addView(buildTransportGestureBar(activity, palette, state, cb));
+        final LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
+            wide ? maxContentW : ViewGroup.LayoutParams.MATCH_PARENT,
+            0, 1f);
+        centerLp.bottomMargin = UiModels.dp(activity, 14f);
+        root.addView(centerWrap, centerLp);
+
+        // 3. Bottom unified device status & quick actions card
+        final LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+            wide ? maxContentW : ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT);
+        root.addView(buildTransportGestureBar(activity, palette, compact, state, cb), barLp);
         return root;
     }
 
@@ -740,6 +772,7 @@ final class HomeSection {
     private static View buildModeCoverCard(Activity activity,
                                            StudioDrawables.Palette palette,
                                            ModeSpec mode,
+                                           boolean compact,
                                            boolean running,
                                            Callbacks cb) {
         final LinearLayout card = new LinearLayout(activity);
@@ -747,42 +780,47 @@ final class HomeSection {
         card.setClickable(true);
         card.setFocusable(true);
         card.setAlpha(mode.available ? 1f : 0.56f);
-        final int borderPx = UiModels.dp(activity, running ? 2f : 0.8f);
+        final int borderPx = UiModels.dp(activity, running ? 2f : 1.0f);
         card.setPadding(borderPx, borderPx, borderPx, borderPx);
         card.setBackground(StudioDrawables.card(
             activity,
             palette.surface,
             running ? palette.accent : palette.hairline,
             16f,
-            running ? 2.0f : 0.8f));
+            running ? 2.0f : 1.0f));
 
-        // Gradient cover visual block (112dp tall)
+        // Gradient cover visual block (168dp wide / 112dp compact)
         final FrameLayout cover = new FrameLayout(activity);
         cover.setBackground(makeModeCoverGradient(activity, mode.colorStart, mode.colorEnd, 14f, 0f));
-        final ImageView glyph = UiIcons.glyphImage(activity, mode.glyph, Color.WHITE, 32f);
-        final int gPx = UiModels.dp(activity, 32f);
-        cover.addView(glyph, new FrameLayout.LayoutParams(gPx, gPx, Gravity.CENTER));
+        final int ringPx = UiModels.dp(activity, compact ? 54f : 74f);
+        final FrameLayout iconRing = new FrameLayout(activity);
+        iconRing.setBackground(StudioDrawables.circleButton(activity, 0x22FFFFFF, 0x33FFFFFF, 1f));
+        final float glyphDp = compact ? 30f : 42f;
+        final ImageView glyph = UiIcons.glyphImage(activity, mode.glyph, Color.WHITE, glyphDp);
+        final int gPx = UiModels.dp(activity, glyphDp);
+        iconRing.addView(glyph, new FrameLayout.LayoutParams(gPx, gPx, Gravity.CENTER));
+        cover.addView(iconRing, new FrameLayout.LayoutParams(ringPx, ringPx, Gravity.CENTER));
 
         if (running) {
             final LinearLayout badge = new LinearLayout(activity);
             badge.setOrientation(LinearLayout.HORIZONTAL);
             badge.setGravity(Gravity.CENTER_VERTICAL);
             badge.setPadding(
-                UiModels.dp(activity, 8f), UiModels.dp(activity, 3f),
-                UiModels.dp(activity, 8f), UiModels.dp(activity, 3f));
+                UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f),
+                UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f));
             badge.setBackground(StudioDrawables.pill(
-                activity, 0xC71B1C22, Color.TRANSPARENT, 0f));
+                activity, 0xD91B1A18, 0x26FFFFFF, 0.8f));
 
             final View dot = new View(activity);
             dot.setBackground(StudioDrawables.circleDot(palette.online));
             final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-                UiModels.dp(activity, 6f), UiModels.dp(activity, 6f));
-            dLp.rightMargin = UiModels.dp(activity, 4f);
+                UiModels.dp(activity, 6.5f), UiModels.dp(activity, 6.5f));
+            dLp.rightMargin = UiModels.dp(activity, 5f);
             badge.addView(dot, dLp);
 
             final TextView pill = new TextView(activity);
             pill.setText("运行中");
-            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 10f : 11f);
             pill.setTypeface(Typeface.DEFAULT_BOLD);
             pill.setTextColor(palette.online);
             badge.addView(pill);
@@ -790,43 +828,57 @@ final class HomeSection {
             final FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-            pillLp.topMargin = UiModels.dp(activity, 8f);
-            pillLp.leftMargin = UiModels.dp(activity, 8f);
+            pillLp.topMargin = UiModels.dp(activity, compact ? 8f : 12f);
+            pillLp.leftMargin = UiModels.dp(activity, compact ? 8f : 12f);
             cover.addView(badge, pillLp);
         } else if (!mode.available) {
             final TextView pill = new TextView(activity);
             pill.setText("需更新主机");
-            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 10f : 11f);
             pill.setTypeface(Typeface.DEFAULT_BOLD);
             pill.setTextColor(0xFFFDE68A);
             pill.setPadding(
-                UiModels.dp(activity, 8f), UiModels.dp(activity, 3f),
-                UiModels.dp(activity, 8f), UiModels.dp(activity, 3f));
+                UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f),
+                UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f));
             pill.setBackground(StudioDrawables.pill(
-                activity, 0xC71B1C22, Color.TRANSPARENT, 0f));
+                activity, 0xD91B1A18, 0x33FDE68A, 0.8f));
             final FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-            pillLp.topMargin = UiModels.dp(activity, 8f);
-            pillLp.leftMargin = UiModels.dp(activity, 8f);
+            pillLp.topMargin = UiModels.dp(activity, compact ? 8f : 12f);
+            pillLp.leftMargin = UiModels.dp(activity, compact ? 8f : 12f);
             cover.addView(pill, pillLp);
         }
 
         card.addView(cover, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 112f)));
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, compact ? 112f : 168f)));
+
+        final LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setPadding(
+            UiModels.dp(activity, compact ? 12f : 16f),
+            UiModels.dp(activity, compact ? 10f : 14f),
+            UiModels.dp(activity, compact ? 12f : 16f),
+            UiModels.dp(activity, compact ? 12f : 15f));
 
         final TextView title = new TextView(activity);
         title.setText(mode.title);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 14f : 16f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(mode.available ? palette.ink : palette.inkSecondary);
-        title.setGravity(Gravity.CENTER);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        title.setPadding(
-            UiModels.dp(activity, 8f), UiModels.dp(activity, 10f),
-            UiModels.dp(activity, 8f), UiModels.dp(activity, 10f));
-        card.addView(title, new LinearLayout.LayoutParams(
+        textCol.addView(title, UiModels.bottomMarginLp(activity, compact ? 3f : 4f));
+
+        final TextView sub = new TextView(activity);
+        sub.setText(mode.available ? mode.subtitle : "请升级电脑端桌伴至最新版本以启用该模式");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 11.5f : 12.5f);
+        sub.setTextColor(palette.inkSecondary);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(sub);
+
+        card.addView(textCol, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         UiModels.attachPressScale(card);
@@ -925,40 +977,52 @@ final class HomeSection {
 
     private static View buildTransportGestureBar(Activity activity,
                                                  StudioDrawables.Palette palette,
+                                                 boolean compact,
                                                  ModesState state,
                                                  Callbacks cb) {
         final LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setOrientation(compact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        bar.setGravity(compact ? Gravity.START : Gravity.CENTER_VERTICAL);
         bar.setPadding(
-            UiModels.dp(activity, 14f), UiModels.dp(activity, 11f),
-            UiModels.dp(activity, 14f), UiModels.dp(activity, 11f));
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 12f),
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 12f));
         bar.setBackground(StudioDrawables.card(
-            activity, palette.surface, palette.hairline, 14f, 0.8f));
+            activity, palette.surface, palette.hairline, 16f, 1.0f));
+
+        final LinearLayout statusCol = new LinearLayout(activity);
+        statusCol.setOrientation(LinearLayout.VERTICAL);
+
+        final LinearLayout chRow = new LinearLayout(activity);
+        chRow.setOrientation(LinearLayout.HORIZONTAL);
+        chRow.setGravity(Gravity.CENTER_VERTICAL);
 
         final TextView tag = new TextView(activity);
         tag.setText("通道");
-        tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tag.setTypeface(Typeface.DEFAULT_BOLD);
         tag.setTextColor(palette.accentDeep);
         final LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tagLp.rightMargin = UiModels.dp(activity, 6f);
-        bar.addView(tag, tagLp);
+        chRow.addView(tag, tagLp);
 
         final String channelText = "usb".equals(state.activeTransport)
             ? "USB 直连"
-            : ("lan".equals(state.activeTransport) ? "局域网 UDP+FEC" : "待连接");
+            : ("lan".equals(state.activeTransport) ? "局域网 Wi-Fi" : "待连接");
+        final String fpsStr = state.fps > 0 ? (" · " + state.fps + "Hz") : "";
+        final String resStr = !TextUtils.isEmpty(state.refreshSummary)
+            ? (" · " + state.refreshSummary) : "";
 
         final TextView info = new TextView(activity);
-        info.setText("· " + channelText + " · " + state.refreshSummary);
-        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        info.setText("· " + channelText + fpsStr + resStr);
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         info.setTextColor(palette.ink);
         info.setFontFeatureSettings("tnum");
         info.setSingleLine(true);
         info.setEllipsize(TextUtils.TruncateAt.END);
-        bar.addView(info, new LinearLayout.LayoutParams(
+        chRow.addView(info, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusCol.addView(chRow, UiModels.bottomMarginLp(activity, 3f));
 
         final String gestureText = state.threeFingerEnabled && state.macFourFingerEnabled
             ? "三指 / macOS 四指已开"
@@ -970,28 +1034,72 @@ final class HomeSection {
         gestureTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         gestureTv.setTypeface(Typeface.DEFAULT_BOLD);
         gestureTv.setTextColor(palette.onlineText);
-        final LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        gLp.leftMargin = UiModels.dp(activity, 8f);
-        bar.addView(gestureTv, gLp);
+        statusCol.addView(gestureTv);
+
+        if (compact) {
+            bar.addView(statusCol, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else {
+            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            sLp.rightMargin = UiModels.dp(activity, 14f);
+            bar.addView(statusCol, sLp);
+        }
 
         if (state.connected) {
+            if (compact) {
+                final View div = UiModels.makeHairlineDivider(activity, palette.softHairline, 0.8f);
+                final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 0.8f));
+                dLp.topMargin = UiModels.dp(activity, 10f);
+                dLp.bottomMargin = UiModels.dp(activity, 10f);
+                bar.addView(div, dLp);
+            }
+            final LinearLayout actions = new LinearLayout(activity);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+
+            if (state.hostSupportsClipboardSync) {
+                final TextView pasteBtn = new TextView(activity);
+                pasteBtn.setText("粘贴");
+                pasteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                pasteBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                pasteBtn.setTextColor(palette.accentFg);
+                pasteBtn.setGravity(Gravity.CENTER);
+                pasteBtn.setPadding(
+                    UiModels.dp(activity, 13f), 0,
+                    UiModels.dp(activity, 13f), 0);
+                pasteBtn.setBackground(StudioDrawables.accentButton(activity, palette));
+                UiIcons.setLeadingCompoundIcon(
+                    pasteBtn, R.drawable.ic_quiet_copy, palette.accentFg, 13f, 5f);
+                UiModels.attachPressScale(pasteBtn);
+                pasteBtn.setOnClickListener(v -> cb.onSendClipboardFromModes());
+                final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 34f));
+                pLp.rightMargin = UiModels.dp(activity, 8f);
+                actions.addView(pasteBtn, pLp);
+            }
+
             final TextView disc = new TextView(activity);
-            disc.setText("断开");
-            disc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            disc.setText("断开连接");
+            disc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             disc.setTypeface(Typeface.DEFAULT_BOLD);
             disc.setTextColor(palette.danger);
+            disc.setGravity(Gravity.CENTER);
             disc.setPadding(
-                UiModels.dp(activity, 10f), UiModels.dp(activity, 4f),
-                UiModels.dp(activity, 10f), UiModels.dp(activity, 4f));
+                UiModels.dp(activity, 14f), 0,
+                UiModels.dp(activity, 14f), 0);
             disc.setBackground(StudioDrawables.pill(
-                activity, palette.dangerSoft, Color.TRANSPARENT, 0f));
+                activity, palette.dangerSoft,
+                StudioDrawables.withAlpha(palette.danger, 0x40), 1f));
             UiModels.attachPressScale(disc);
             disc.setOnClickListener(v -> cb.onDisconnectActive());
-            final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            dLp.leftMargin = UiModels.dp(activity, 8f);
-            bar.addView(disc, dLp);
+            actions.addView(disc, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 34f)));
+
+            bar.addView(actions, new LinearLayout.LayoutParams(
+                compact ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
         return bar;

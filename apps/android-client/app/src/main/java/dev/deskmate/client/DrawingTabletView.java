@@ -55,6 +55,10 @@ final class DrawingTabletView extends FrameLayout {
     private static final float EXPRESS_KEY_SCROLL_SLOP_DP = 10f;
     private static final int COLOR_BG_OLED = 0xFF07090D;
 
+    private StudioDrawables.Palette themePalette() {
+        return StudioDrawables.palette(getContext());
+    }
+
     private volatile long nativeHandle;
     private final Callbacks callbacks;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -262,7 +266,7 @@ final class DrawingTabletView extends FrameLayout {
         gestureToastPill.setClickable(false);
         gestureToastPill.setFocusable(false);
         final View toastDot = new View(context);
-        toastDot.setBackground(StudioDrawables.circleDot(0xFF60A5FA));
+        toastDot.setBackground(StudioDrawables.circleDot(themePalette().accent));
         final LinearLayout.LayoutParams tDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
         tDotLp.rightMargin = dp(7f);
         gestureToastPill.addView(toastDot, tDotLp);
@@ -1281,13 +1285,13 @@ final class DrawingTabletView extends FrameLayout {
         custBtn.setGravity(Gravity.CENTER_VERTICAL);
         custBtn.setPadding(dp(10f), 0, dp(10f), 0);
         custBtn.setBackground(StudioDrawables.card(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
-        custBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_settings, 0xFF9DC0FF, 12.5f),
+        custBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_settings, themePalette().accent, 12.5f),
             new LinearLayout.LayoutParams(dp(12.5f), dp(12.5f)));
         final TextView custTv = new TextView(ctx);
         custTv.setText("自定义");
         custTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         custTv.setTypeface(Typeface.DEFAULT_BOLD);
-        custTv.setTextColor(0xFF9DC0FF);
+        custTv.setTextColor(themePalette().accent);
         custTv.setMaxLines(1);
         final LinearLayout.LayoutParams custTvLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1349,7 +1353,7 @@ final class DrawingTabletView extends FrameLayout {
     private void syncToolbarVisuals() {
         final Context ctx = getContext();
         statusDotView.setBackground(StudioDrawables.circleDot(
-            softwareEraser ? 0xFFF59E0B : 0xFF3D82FF));
+            softwareEraser ? 0xFFF59E0B : themePalette().accent));
         UiModels.setTextIfChanged(hostNameView, hostName);
         UiModels.setTextIfChanged(targetResView, targetResolutionLabel());
 
@@ -1366,27 +1370,28 @@ final class DrawingTabletView extends FrameLayout {
             !forceProportions ? 0x30FFFFFF : Color.TRANSPARENT, 14f, !forceProportions ? 0.6f : 0f));
 
         final boolean isLinearCurve = PressureCurve.MODE_LINEAR.equals(pressureCurveConfig.mode);
+        final StudioDrawables.Palette tp = themePalette();
         pressureDotView.setBackground(StudioDrawables.circleDot(
-            isLinearCurve ? 0xFF6F798E : 0xFF3D82FF));
+            isLinearCurve ? 0xFF6F798E : tp.accent));
         UiModels.setTextIfChanged(
             pressureLabelView, "压感 · " + PressureCurve.modeLabel(pressureCurveConfig.mode));
-        pressureLabelView.setTextColor(isLinearCurve ? 0xFFD6DCE7 : 0xFF9DC0FF);
+        pressureLabelView.setTextColor(isLinearCurve ? 0xFFD6DCE7 : tp.accent);
         pressureBtnView.setBackground(StudioDrawables.card(
             ctx,
-            isLinearCurve ? 0xB3141821 : 0xB31B2942,
-            isLinearCurve ? 0x16FFFFFF : 0x4D60A5FA,
+            isLinearCurve ? 0xB3141821 : StudioDrawables.withAlpha(tp.accent, 0x2E),
+            isLinearCurve ? 0x16FFFFFF : StudioDrawables.withAlpha(tp.accent, 0x66),
             18f,
             0.6f));
 
         gestureDotView.setBackground(StudioDrawables.circleDot(
-            canvasGesturesEnabled ? 0xFF3D82FF : 0xFF6F798E));
+            canvasGesturesEnabled ? tp.accent : 0xFF6F798E));
         UiModels.setTextIfChanged(
             gestureLabelView, canvasGesturesEnabled ? "手势 · 开" : "手势 · 关");
-        gestureLabelView.setTextColor(canvasGesturesEnabled ? 0xFF9DC0FF : 0xFF8E97AA);
+        gestureLabelView.setTextColor(canvasGesturesEnabled ? tp.accent : 0xFF8E97AA);
         gestureBtnView.setBackground(StudioDrawables.card(
             ctx,
-            canvasGesturesEnabled ? 0xB31B2942 : 0xB3141821,
-            canvasGesturesEnabled ? 0x4D60A5FA : 0x16FFFFFF,
+            canvasGesturesEnabled ? StudioDrawables.withAlpha(tp.accent, 0x2E) : 0xB3141821,
+            canvasGesturesEnabled ? StudioDrawables.withAlpha(tp.accent, 0x66) : 0x16FFFFFF,
             18f,
             0.6f));
 
@@ -1394,7 +1399,7 @@ final class DrawingTabletView extends FrameLayout {
         sideToggleBtn.setTextColor(0xFFD6DCE7);
 
         collapseToggleBtn.setText(expressKeysCollapsed ? "展开按键" : "收起");
-        collapseToggleBtn.setTextColor(expressKeysCollapsed ? 0xFF9DC0FF : 0xFFD6DCE7);
+        collapseToggleBtn.setTextColor(expressKeysCollapsed ? tp.accent : 0xFFD6DCE7);
         collapseToggleBtn.setBackground(StudioDrawables.card(
             ctx, expressKeysCollapsed ? 0xFF243554 : Color.TRANSPARENT, Color.TRANSPARENT, 14f, 0f));
     }
@@ -1530,13 +1535,13 @@ final class DrawingTabletView extends FrameLayout {
         profileBtnView.setBackground(StudioDrawables.card(
             ctx, profilePopoverOpen ? 0xFF243659 : 0xFF1E2430,
             profilePopoverOpen ? 0x665C92FF : 0x16FFFFFF, 10f, 0.6f));
-        UiIcons.tint(profileBtnChevron, profilePopoverOpen ? 0xFF93C5FD : 0xFF8C95A8);
+        UiIcons.tint(profileBtnChevron, profilePopoverOpen ? themePalette().accent : 0xFF8C95A8);
         UiModels.animateChevron(profileBtnChevron, profilePopoverOpen, 180f);
 
         editModeBtn.setText(editMode ? "完成" : "编辑");
         editModeBtn.setTextColor(editMode ? Color.WHITE : 0xFFC4CCD9);
         editModeBtn.setBackground(StudioDrawables.card(
-            ctx, editMode ? 0xFF2E7BFF : 0xFF1E2430,
+            ctx, editMode ? themePalette().accent : 0xFF1E2430,
             editMode ? 0x66669CFF : 0x14FFFFFF, 10f, 0.6f));
     }
 
@@ -1602,7 +1607,7 @@ final class DrawingTabletView extends FrameLayout {
         titleRow.addView(lbl);
 
         final ImageView editGlyph = UiIcons.decorativeImage(
-            ctx, R.drawable.ic_quiet_edit, 0xFF60A5FA, 10f);
+            ctx, R.drawable.ic_quiet_edit, themePalette().accent, 10f);
         final LinearLayout.LayoutParams egLp = new LinearLayout.LayoutParams(dp(10f), dp(10f));
         egLp.leftMargin = dp(3f);
         titleRow.addView(editGlyph, egLp);
@@ -1669,13 +1674,14 @@ final class DrawingTabletView extends FrameLayout {
         final boolean isRepeating = session != null && session.repeatActive;
         final boolean repeatPulse = isRepeating && session.repeatPulseOn;
 
+        final StudioDrawables.Palette tp = themePalette();
         final int bg;
         if (isEraser && active) {
             bg = pressed ? 0xFFA86214 : 0xFFB96D16;
         } else if (active) {
-            bg = pressed ? 0xFF2567DB : 0xFF2E7BFF;
+            bg = pressed ? StudioDrawables.withAlpha(tp.accent, 0xDC) : tp.accent;
         } else if (editMode) {
-            bg = pressed ? 0xFF23314C : 0xFF1A2438;
+            bg = pressed ? StudioDrawables.withAlpha(tp.accent, 0x44) : StudioDrawables.withAlpha(tp.accent, 0x2A);
         } else {
             bg = pressed ? 0xFF252C3B : 0xFF1A1F2B;
         }
@@ -1684,9 +1690,9 @@ final class DrawingTabletView extends FrameLayout {
         if (isEraser && active) {
             border = 0x99FBBF24;
         } else if (active) {
-            border = 0x758AB4FF;
+            border = StudioDrawables.withAlpha(tp.accent, 0x99);
         } else if (editMode) {
-            border = 0x523D82FF;
+            border = StudioDrawables.withAlpha(tp.accent, 0x70);
         } else if (pressed) {
             border = 0x26FFFFFF;
         } else {
@@ -1708,7 +1714,7 @@ final class DrawingTabletView extends FrameLayout {
         refs.container.setScaleY(targetScale);
 
         refs.labelView.setText(slot.label);
-        refs.labelView.setTextColor(active ? Color.WHITE : (pressed ? 0xFFF4F7FC : 0xFFE3E7F0));
+        refs.labelView.setTextColor(active ? (isEraser ? Color.WHITE : tp.accentFg) : (pressed ? 0xFFF4F7FC : 0xFFE3E7F0));
         refs.editGlyph.setVisibility(editMode ? View.VISIBLE : View.GONE);
 
         final String subText = editMode
@@ -1717,13 +1723,13 @@ final class DrawingTabletView extends FrameLayout {
                 slot, isMacHost(), softwareEraser, activeSecondaryPenIds.contains(slot.id));
         refs.subLabelView.setText(subText);
         refs.subLabelView.setTextColor(editMode
-            ? 0xFF8AB4FF
-            : (active ? (isEraser ? 0xFFFEF3C7 : 0xFFDBEAFE) : 0xFF7F889B));
+            ? tp.accent
+            : (active ? (isEraser ? 0xFFFEF3C7 : StudioDrawables.withAlpha(tp.accentFg, 0xD9)) : 0xFF7F889B));
 
         if (isRepeating) {
             refs.repeatDotView.setVisibility(View.VISIBLE);
             refs.repeatDotView.setBackground(StudioDrawables.circleDot(
-                repeatPulse ? Color.WHITE : 0xFF93C5FD));
+                repeatPulse ? Color.WHITE : tp.accent));
             refs.repeatDotView.setAlpha(repeatPulse ? 1f : 0.45f);
         } else {
             refs.repeatDotView.setVisibility(View.GONE);
@@ -1797,9 +1803,10 @@ final class DrawingTabletView extends FrameLayout {
             item.setOrientation(LinearLayout.HORIZONTAL);
             item.setGravity(Gravity.CENTER_VERTICAL);
             item.setPadding(dp(8f), 0, dp(8f), 0);
+            final StudioDrawables.Palette tp = themePalette();
             item.setBackground(StudioDrawables.card(
-                ctx, isActive ? 0xFF26395E : Color.TRANSPARENT,
-                isActive ? 0x4060A5FA : Color.TRANSPARENT, 9f, isActive ? 0.6f : 0f));
+                ctx, isActive ? StudioDrawables.withAlpha(tp.accent, 0x30) : Color.TRANSPARENT,
+                isActive ? StudioDrawables.withAlpha(tp.accent, 0x66) : Color.TRANSPARENT, 9f, isActive ? 0.6f : 0f));
 
             final TextView nameTv = new TextView(ctx);
             nameTv.setText(profile.name);
@@ -1817,12 +1824,12 @@ final class DrawingTabletView extends FrameLayout {
             cntTv.setText(profile.keys.size() + "键");
             cntTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
             cntTv.setFontFeatureSettings("\"tnum\" 1");
-            cntTv.setTextColor(isActive ? 0xFF9DC0FF : 0xFF7A8396);
+            cntTv.setTextColor(isActive ? themePalette().accent : 0xFF7A8396);
             item.addView(cntTv);
 
             if (isActive) {
                 final ImageView chk = UiIcons.decorativeImage(
-                    ctx, R.drawable.ic_quiet_check, 0xFF60A5FA, 13f);
+                    ctx, R.drawable.ic_quiet_check, themePalette().accent, 13f);
                 final LinearLayout.LayoutParams chkLp = new LinearLayout.LayoutParams(dp(13f), dp(13f));
                 chkLp.leftMargin = dp(8f);
                 item.addView(chk, chkLp);
@@ -1880,13 +1887,13 @@ final class DrawingTabletView extends FrameLayout {
         mgrBtn.setGravity(Gravity.CENTER_VERTICAL);
         mgrBtn.setPadding(dp(8f), 0, dp(8f), 0);
         mgrBtn.setBackground(StudioDrawables.card(ctx, Color.TRANSPARENT, Color.TRANSPARENT, 9f, 0f));
-        mgrBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_edit, 0xFF9DC0FF, 13f),
+        mgrBtn.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_edit, themePalette().accent, 13f),
             new LinearLayout.LayoutParams(dp(13f), dp(13f)));
         final TextView mgrTv = new TextView(ctx);
         mgrTv.setText("管理与编辑按键…");
         mgrTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         mgrTv.setTypeface(Typeface.DEFAULT_BOLD);
-        mgrTv.setTextColor(0xFF9DC0FF);
+        mgrTv.setTextColor(themePalette().accent);
         final LinearLayout.LayoutParams mtLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         mtLp.leftMargin = dp(7f);

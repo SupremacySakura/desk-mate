@@ -228,6 +228,7 @@ final class TabletCanvasView extends View {
             textPaint);
 
         // Zero-latency stylus hover/contact reticle
+        final int accentColor = StudioDrawables.palette(getContext()).accent;
         if (penFeedback.active) {
             final float outerDiaDp = penFeedback.inContact
                 ? (26f + penFeedback.pressure * 20f) : 24f;
@@ -235,14 +236,16 @@ final class TabletCanvasView extends View {
                 ? (7f + penFeedback.pressure * 7f) : 7f;
 
             reticleOuterFill.setColor(penFeedback.inContact
-                ? (penFeedback.eraser ? 0x26F59E0B : 0x243B82F6)
-                : (penFeedback.eraser ? 0x12F59E0B : 0x128AB4FF));
-            reticleOuterStroke.setColor(penFeedback.eraser ? 0x55FBBF24 : 0x4060A5FA);
+                ? (penFeedback.eraser ? 0x26F59E0B : StudioDrawables.withAlpha(accentColor, 0x24))
+                : (penFeedback.eraser ? 0x12F59E0B : StudioDrawables.withAlpha(accentColor, 0x14)));
+            reticleOuterStroke.setColor(penFeedback.eraser
+                ? 0x55FBBF24 : StudioDrawables.withAlpha(accentColor, 0x55));
 
             reticleInnerFill.setColor(penFeedback.inContact
-                ? (penFeedback.eraser ? 0xFFFBBF24 : 0xFF60A5FA)
-                : 0x448AB4FF);
-            reticleInnerStroke.setColor(penFeedback.eraser ? 0xFFFCD34D : 0xFF93C5FD);
+                ? (penFeedback.eraser ? 0xFFFBBF24 : accentColor)
+                : StudioDrawables.withAlpha(accentColor, 0x55));
+            reticleInnerStroke.setColor(penFeedback.eraser
+                ? 0xFFFCD34D : StudioDrawables.withAlpha(accentColor, 0xD0));
 
             final float outerR = dpF(outerDiaDp) * 0.5f;
             final float innerR = dpF(innerDiaDp) * 0.5f;
@@ -257,10 +260,15 @@ final class TabletCanvasView extends View {
         final float inset = dpF(8f);
         final float arm = dpF(14f);
         final float cornerR = dpF(4f);
+        final int accentColor = StudioDrawables.palette(getContext()).accent;
         bracketPaint.setStrokeWidth(Math.max(2f, dpF(1.5f)));
         bracketPaint.setColor(host.erasing()
             ? 0x99F59E0B
-            : (host.editing() ? 0x8060A5FA : (host.proportional() ? 0x668AB4FF : 0x2EFFFFFF)));
+            : (host.editing()
+                ? StudioDrawables.withAlpha(accentColor, 0x80)
+                : (host.proportional()
+                    ? StudioDrawables.withAlpha(accentColor, 0x66)
+                    : 0x2EFFFFFF)));
 
         final float left = rect.left + inset;
         final float top = rect.top + inset;

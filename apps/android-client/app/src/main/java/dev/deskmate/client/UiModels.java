@@ -385,6 +385,15 @@ final class UiModels {
 
     private UiModels() {}
 
+    static boolean shouldReturnHomeOnDisconnect(String page,
+                                                boolean linkConnected,
+                                                boolean disconnected,
+                                                boolean lanSessionActive,
+                                                boolean displayReconnectPending) {
+        return ThemeTokens.shouldReturnHomeOnDisconnect(
+            page, linkConnected, disconnected, lanSessionActive, displayReconnectPending);
+    }
+
     static EngineSnapshot parseEngine(String json) {
         if (json == null || json.isEmpty() || "{}".equals(json)) {
             return null;

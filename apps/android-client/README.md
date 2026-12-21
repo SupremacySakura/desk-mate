@@ -57,7 +57,7 @@ bash apps/common/tests/run_android_io_test.sh
 bash apps/common/tests/run_android_logic_test.sh
 ```
 
-- `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）。
+- `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）和 `Step3bUiAndKeyboardTest`（`shouldReturnHomeOnDisconnect`、`DisplayKeyboardHelper` 高度钳位与 OS 布局识别、全局主题色同步与悬浮键盘防卡键契约）。
 - `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
 
 ## 结构
@@ -78,7 +78,9 @@ app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键�
 app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
 app/src/main/java/.../DesktopDownloadCard.java  电脑端下载信息卡（未连接首页与设置/关于常驻展示官网与 Releases 地址，支持免权限 ClipboardManager 复制且不跳转外链）
 app/src/main/java/.../ClipboardSyncHelper.java  纯 Java UTF-8 字节计数、64 KB 上限校验、FNV-1a 32-bit 哈希与 1500 ms 防回环守卫
-app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗与双行性能遥测胶囊
+app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗（含「性能显示/隐藏性能」快捷开关、「键盘」按钮与无线 Wi-Fi UDP/TCP/丢包/RTT 双行性能遥测胶囊）
+app/src/main/java/.../DisplayKeyboardHelper.java 纯 Java 副屏悬浮电脑键盘 OS 布局识别与横竖屏高度钳位辅助
+app/src/main/java/.../DisplayKeyboardOverlay.java 副屏底部贴边悬浮电脑键盘浮层（复用 KeyboardPanelView、动态 5/6 行与轻半透明/实色、Esc/Mac/Win/收起顶栏、触控隔离与仅笔兼容）
 app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射、压感曲线集成与单指/多指防误触状态机
 app/src/main/java/.../PenInputRouter.java       Android MotionEvent（STYLUS/ERASER）历史批点展开、压感曲线重映射/倾角/旋转路由与数位屏防误触分发
 app/src/main/java/.../CanvasGestureRecognizer.java 纯 Java 笔手并行画布手势识别器（双指缩放/平移、双/三指撤销重做、掌压滤波与 10 秒激活门控）

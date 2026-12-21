@@ -926,7 +926,7 @@ final class StudioDialogs {
         inputRow.addView(swatchDot, dotLp);
 
         final EditText hexEdit = makeOinkInput(
-            activity, palette, "#2E7BFF", currentHex,
+            activity, palette, ThemeTokens.formatHexRgb(palette.accent), currentHex,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS,
             EditorInfo.IME_ACTION_DONE);
         hexEdit.setTypeface(Typeface.MONOSPACE);
@@ -959,7 +959,7 @@ final class StudioDialogs {
             final int parsed = ThemeTokens.parseHexRgb(
                 hexEdit.getText() != null ? hexEdit.getText().toString() : "");
             if (parsed == 0) {
-                Toast.makeText(activity, "请输入有效的 6 位十六进制颜色，例如 #2E7BFF",
+                Toast.makeText(activity, "请输入有效的 6 位十六进制颜色，例如 " + ThemeTokens.formatHexRgb(palette.accent),
                     Toast.LENGTH_SHORT).show();
                 return;
             }

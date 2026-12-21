@@ -56,7 +56,9 @@ final class ExpressKeysEditorModal extends FrameLayout {
     private static final int COLOR_INK_PRIMARY = 0xFFF4F4F6;
     private static final int COLOR_INK_SECONDARY = 0xFFD6DBE5;
     private static final int COLOR_INK_MUTED = 0xFF858D9D;
-    private static final int COLOR_ACCENT = 0xFF2E7BFF;
+    private int accentColor() {
+        return StudioDrawables.palette(getContext()).accent;
+    }
 
     private final Callbacks callbacks;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -159,10 +161,11 @@ final class ExpressKeysEditorModal extends FrameLayout {
         hostBadgeView = new TextView(context);
         hostBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         hostBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
-        hostBadgeView.setTextColor(0xFF9DC0FF);
+        hostBadgeView.setTextColor(accentColor());
         hostBadgeView.setPadding(dp(9f), dp(3f), dp(9f), dp(3f));
         hostBadgeView.setBackground(StudioDrawables.pill(
-            context, 0xFF1F2D49, 0x4060A5FA, 0.6f));
+            context, StudioDrawables.withAlpha(accentColor(), 0x26),
+            StudioDrawables.withAlpha(accentColor(), 0x66), 0.6f));
         header.addView(hostBadgeView);
 
         header.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1f));
@@ -174,7 +177,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
         doneBtn.setTextColor(Color.WHITE);
         doneBtn.setGravity(Gravity.CENTER);
         doneBtn.setPadding(dp(16f), 0, dp(16f), 0);
-        doneBtn.setBackground(StudioDrawables.pill(context, COLOR_ACCENT, 0xFF78ADFF, 0.6f));
+        doneBtn.setBackground(StudioDrawables.pill(
+            context, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 0.6f));
         UiModels.attachPressScale(doneBtn);
         doneBtn.setOnClickListener(v -> closeModal());
         header.addView(doneBtn, new LinearLayout.LayoutParams(
@@ -710,8 +714,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
             pill.setGravity(Gravity.CENTER_VERTICAL);
             pill.setPadding(dp(11f), 0, dp(11f), 0);
             pill.setBackground(StudioDrawables.pill(
-                ctx, isActive ? COLOR_ACCENT : 0xFF1B202C,
-                isActive ? 0xFF70A8FF : 0x14FFFFFF, 0.6f));
+                ctx, isActive ? accentColor() : 0xFF1B202C,
+                isActive ? StudioDrawables.withAlpha(accentColor(), 0x99) : 0x14FFFFFF, 0.6f));
 
             final TextView nameTv = new TextView(ctx);
             nameTv.setText(profile.name);
@@ -765,8 +769,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
         addBtn.setPadding(dp(10f), 0, dp(10f), 0);
         addBtn.setBackground(StudioDrawables.card(
             ctx,
-            canAdd ? (creatingProfile ? COLOR_ACCENT : 0xFF244A94) : 0xFF191D26,
-            canAdd ? (creatingProfile ? 0xFF78ADFF : 0x4D60A5FA) : 0x12FFFFFF,
+            canAdd ? (creatingProfile ? accentColor() : StudioDrawables.withAlpha(accentColor(), 0x48)) : 0xFF191D26,
+            canAdd ? (creatingProfile ? StudioDrawables.withAlpha(accentColor(), 0x99) : StudioDrawables.withAlpha(accentColor(), 0x66)) : 0x12FFFFFF,
             9f, 0.6f));
         addBtn.setAlpha(canAdd ? 1f : 0.6f);
         addBtn.setEnabled(canAdd);
@@ -886,12 +890,12 @@ final class ExpressKeysEditorModal extends FrameLayout {
 
         // Expandable Inline Action Bars
         if (creatingProfile) {
-            final LinearLayout bar = makeInlineActionBar(ctx, 0xFF161D2C, 0x4560A5FA);
+            final LinearLayout bar = makeInlineActionBar(ctx, 0xFF161D2C, StudioDrawables.withAlpha(accentColor(), 0x66));
             final TextView lbl = new TextView(ctx);
             lbl.setText("新增场景 (" + config.profiles.size() + "/" + TabletExpressKeys.MAX_PROFILES + ")");
             lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             lbl.setTypeface(Typeface.DEFAULT_BOLD);
-            lbl.setTextColor(0xFF9DC0FF);
+            lbl.setTextColor(accentColor());
             lbl.setFontFeatureSettings("\"tnum\" 1");
             bar.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -899,7 +903,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
             blankBtn.setOrientation(LinearLayout.HORIZONTAL);
             blankBtn.setGravity(Gravity.CENTER_VERTICAL);
             blankBtn.setPadding(dp(12f), 0, dp(12f), 0);
-            blankBtn.setBackground(StudioDrawables.card(ctx, COLOR_ACCENT, 0xFF78ADFF, 8f, 0.6f));
+            blankBtn.setBackground(StudioDrawables.card(
+                ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 8f, 0.6f));
             blankBtn.addView(makePlusIcon(Color.WHITE, 12f, 9.5f), UiModels.rightMarginLp(ctx, 5f));
             final TextView blankTv = new TextView(ctx);
             blankTv.setText("空白场景");
@@ -947,7 +952,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             profileBarHost.addView(bar, topMargin8Lp());
             UiModels.animatePanelEnter(bar, -6f, false);
         } else if (renamingProfile) {
-            final LinearLayout bar = makeInlineActionBar(ctx, 0xFF161D2C, 0x4560A5FA);
+            final LinearLayout bar = makeInlineActionBar(ctx, 0xFF161D2C, StudioDrawables.withAlpha(accentColor(), 0x66));
             final TextView lbl = new TextView(ctx);
             lbl.setText("场景名称");
             lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
@@ -991,7 +996,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             editLp.rightMargin = dp(8f);
             bar.addView(profileRenameEditText, editLp);
 
-            final View saveBtn = makeBarButton(ctx, "保存", true, Color.WHITE, COLOR_ACCENT, Color.TRANSPARENT, 30f, this::saveProfileRename);
+            final View saveBtn = makeBarButton(ctx, "保存", true, Color.WHITE, accentColor(), Color.TRANSPARENT, 30f, this::saveProfileRename);
             final LinearLayout.LayoutParams svLp = (LinearLayout.LayoutParams) saveBtn.getLayoutParams();
             svLp.rightMargin = dp(8f);
             bar.addView(saveBtn, svLp);
@@ -1039,7 +1044,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             final WrapFlowLayout resetFlow = new WrapFlowLayout(ctx, dp(8f), dp(6f));
             if (active.isBuiltIn) {
                 resetFlow.addView(makeBarButton(
-                    ctx, "恢复「" + active.name + "」", true, Color.WHITE, COLOR_ACCENT,
+                    ctx, "恢复「" + active.name + "」", true, Color.WHITE, accentColor(),
                     Color.TRANSPARENT, 32f, this::restoreCurrentProfileDefault));
             }
             resetFlow.addView(makeBarButton(
@@ -1121,7 +1126,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
         addBtn.setTextColor(Color.WHITE);
         addBtn.setGravity(Gravity.CENTER);
         addBtn.setPadding(dp(10f), 0, dp(10f), 0);
-        addBtn.setBackground(StudioDrawables.card(ctx, COLOR_ACCENT, Color.TRANSPARENT, 7f, 0f));
+        addBtn.setBackground(StudioDrawables.card(ctx, accentColor(), Color.TRANSPARENT, 7f, 0f));
         addBtn.setEnabled(canAdd);
         addBtn.setAlpha(canAdd ? 1f : 0.45f);
         if (canAdd) {
@@ -1185,7 +1190,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             idxBadge.setTextColor(selected ? Color.WHITE : 0xFF858E9F);
             idxBadge.setGravity(Gravity.CENTER);
             idxBadge.setBackground(StudioDrawables.card(
-                ctx, selected ? COLOR_ACCENT : 0x16FFFFFF, Color.TRANSPARENT, 5f, 0f));
+                ctx, selected ? accentColor() : 0x16FFFFFF, Color.TRANSPARENT, 5f, 0f));
             final LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(dp(19f), dp(19f));
             ibLp.rightMargin = dp(6f);
             selectArea.addView(idxBadge, ibLp);
@@ -1338,7 +1343,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
         previewInlineView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         previewInlineView.setTypeface(Typeface.DEFAULT_BOLD);
         previewInlineView.setFontFeatureSettings("\"tnum\" 1");
-        previewInlineView.setTextColor(0xFF8AB4FF);
+        previewInlineView.setTextColor(accentColor());
         previewInlineView.setMaxLines(1);
         previewInlineView.setEllipsize(TextUtils.TruncateAt.END);
         labelHdr.addView(previewInlineView);
@@ -1416,8 +1421,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
             opt.setGravity(Gravity.CENTER);
             opt.setMaxLines(1);
             opt.setBackground(StudioDrawables.card(
-                ctx, active ? COLOR_ACCENT : Color.TRANSPARENT,
-                active ? 0xFF669CFF : Color.TRANSPARENT, 8f, active ? 0.6f : 0f));
+                ctx, active ? accentColor() : Color.TRANSPARENT,
+                active ? StudioDrawables.withAlpha(accentColor(), 0x99) : Color.TRANSPARENT, 8f, active ? 0.6f : 0f));
             UiModels.attachPressScale(opt);
             opt.setOnClickListener(v -> setSlotActionType(actionId));
             final LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, dp(30f), 1f);
@@ -1493,7 +1498,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
                 new int[] { Color.WHITE, 0xFFE2E6EE }));
             sw.setTrackTintList(new ColorStateList(
                 new int[][] { { android.R.attr.state_checked }, {} },
-                new int[] { COLOR_ACCENT, 0xFF343B4B }));
+                new int[] { accentColor(), 0xFF343B4B }));
             sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
                 if (isChecked != activeSlot().repeatOnHold) {
                     mutateSelectedSlot(s -> s.repeatOnHold = isChecked);
@@ -1503,7 +1508,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
             body.addView(repeatCard, UiModels.bottomMarginLp(ctx, 14f));
         } else if (TabletExpressKeys.ACTION_KEY_HOLD.equals(slot.actionType)) {
             body.addView(makeInfoBanner(
-                ctx, 0xFF60A5FA, 0xFF161F31, 0x4060A5FA, null,
+                ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x1C), StudioDrawables.withAlpha(accentColor(), 0x55), null,
                 "按住期间保持按键按下，松手或离开数位板页面立即自动释放；支持多键同时按住。"),
                 UiModels.bottomMarginLp(ctx, 14f));
         } else if (TabletExpressKeys.ACTION_ERASER_TOGGLE.equals(slot.actionType)) {
@@ -1513,7 +1518,7 @@ final class ExpressKeysEditorModal extends FrameLayout {
                 UiModels.bottomMarginLp(ctx, 14f));
         } else {
             body.addView(makeInfoBanner(
-                ctx, 0xFF60A5FA, 0xFF161F31, 0x4060A5FA, "笔侧键 / 右键按住",
+                ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x1C), StudioDrawables.withAlpha(accentColor(), 0x55), "笔侧键 / 右键按住",
                 "按住该快捷键时，手写笔事件将携带 PEN_FLAG_BARREL_SECONDARY 标志，松手或离页立即复位；适合替代鼠标右键调色盘或上下文菜单。"),
                 UiModels.bottomMarginLp(ctx, 14f));
         }
@@ -1555,8 +1560,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
                     chip.setMinWidth(dp(40f));
                     chip.setPadding(dp(10f), 0, dp(10f), 0);
                     chip.setBackground(StudioDrawables.card(
-                        ctx, chosen ? COLOR_ACCENT : 0xFF1B202C,
-                        chosen ? 0xFF70A8FF : 0x14FFFFFF, 8f, 0.6f));
+                        ctx, chosen ? accentColor() : 0xFF1B202C,
+                        chosen ? StudioDrawables.withAlpha(accentColor(), 0x99) : 0x14FFFFFF, 8f, 0.6f));
                     chip.setLayoutParams(new ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)));
                     UiModels.attachPressScale(chip);
@@ -1591,8 +1596,8 @@ final class ExpressKeysEditorModal extends FrameLayout {
         chip.setMaxLines(1);
         chip.setPadding(dp(11f), 0, dp(11f), 0);
         chip.setBackground(StudioDrawables.pill(
-            ctx, active ? COLOR_ACCENT : 0xFF1B202C,
-            active ? 0xFF70A8FF : 0x14FFFFFF, 0.6f));
+            ctx, active ? accentColor() : 0xFF1B202C,
+            active ? StudioDrawables.withAlpha(accentColor(), 0x99) : 0x14FFFFFF, 0.6f));
         chip.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)));
         UiModels.attachPressScale(chip);

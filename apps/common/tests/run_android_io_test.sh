@@ -182,8 +182,12 @@ if [[ -n "$JDK_HOME" && -x "$JDK_HOME/bin/javac" ]]; then
     "$JAVA_SRC/BackgroundKeepAlivePolicy.java" \
     "$JAVA_SRC/DefaultConnectModePolicy.java" \
     "$JAVA_SRC/ConnectionDiagnostics.java" \
-    "$TEST_SRC/Step3aParityTest.java"
+    "$JAVA_SRC/ThemeTokens.java" \
+    "$JAVA_SRC/DisplayKeyboardHelper.java" \
+    "$TEST_SRC/Step3aParityTest.java" \
+    "$TEST_SRC/Step3bUiAndKeyboardTest.java"
   "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3aParityTest
+  (cd "$ROOT" && "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3bUiAndKeyboardTest)
 else
   echo "missing JDK for Step3aParityTest" >&2
   exit 1
