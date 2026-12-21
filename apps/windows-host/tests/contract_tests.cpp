@@ -6256,6 +6256,73 @@ void test_windows_perf_ring_buffer_and_stability_grading() {
     CHECK((r_detached.right - r_detached.left) == 632 &&
           (r_detached.bottom - r_detached.top) == 632);
     CHECK(r_detached.left == 1920 - 632 && r_detached.top == 1040 - 632);
+
+    // Bidirectional initial-create / restore DPI correction (never trust owner_hwnd DPI)
+    const PerfRect mon100{0, 0, 1920, 1040};
+    const PerfRect mon150{1920, 0, 4480, 1400};
+    const PerfRect mon200{4480, 0, 8320, 2120};
+
+    // 1) owner 100% (316x236 initial) -> placed on 200% (192 DPI)
+    const auto c_std_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{4600, 100, 4916, 336}, mon200, 192U);
+    CHECK((c_std_200.right - c_std_200.left) == 632 &&
+          (c_std_200.bottom - c_std_200.top) == 472);
+    CHECK(c_std_200.left >= mon200.left && c_std_200.right <= mon200.right &&
+          c_std_200.top >= mon200.top && c_std_200.bottom <= mon200.bottom);
+    const auto c_det_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{4600, 100, 4916, 416}, mon200, 192U);
+    CHECK((c_det_200.right - c_det_200.left) == 632 &&
+          (c_det_200.bottom - c_det_200.top) == 632);
+    const auto c_mini_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{4600, 100, 4848, 140}, mon200, 192U);
+    CHECK((c_mini_200.right - c_mini_200.left) == 496 &&
+          (c_mini_200.bottom - c_mini_200.top) == 80);
+
+    // 2) Reverse: owner 200% (632x472 initial) -> placed on 100% (96 DPI)
+    const auto c_std_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{100, 100, 732, 572}, mon100, 96U);
+    CHECK((c_std_100.right - c_std_100.left) == 316 &&
+          (c_std_100.bottom - c_std_100.top) == 236);
+    const auto c_det_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{100, 100, 732, 732}, mon100, 96U);
+    CHECK((c_det_100.right - c_det_100.left) == 316 &&
+          (c_det_100.bottom - c_det_100.top) == 316);
+    const auto c_mini_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{100, 100, 596, 180}, mon100, 96U);
+    CHECK((c_mini_100.right - c_mini_100.left) == 248 &&
+          (c_mini_100.bottom - c_mini_100.top) == 40);
+
+    // 3) 150% (144 DPI) combinations: 100% <-> 150% and 200% <-> 150%
+    const auto c_std_100_to_150 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{2000, 80, 2316, 316}, mon150, 144U);
+    CHECK((c_std_100_to_150.right - c_std_100_to_150.left) == 474 &&
+          (c_std_100_to_150.bottom - c_std_100_to_150.top) == 354);
+    const auto c_det_200_to_150 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{2000, 80, 2632, 712}, mon150, 144U);
+    CHECK((c_det_200_to_150.right - c_det_200_to_150.left) == 474 &&
+          (c_det_200_to_150.bottom - c_det_200_to_150.top) == 474);
+    const auto c_mini_150_to_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{200, 80, 572, 140}, mon100, 96U);
+    CHECK((c_mini_150_to_100.right - c_mini_150_to_100.left) == 248 &&
+          (c_mini_150_to_100.bottom - c_mini_150_to_100.top) == 40);
+    const auto c_std_150_to_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{4600, 80, 5074, 434}, mon200, 192U);
+    CHECK((c_std_150_to_200.right - c_std_150_to_200.left) == 632 &&
+          (c_std_150_to_200.bottom - c_std_150_to_200.top) == 472);
+
+    // 4) Near right/bottom edge expands at 200% and clamps inside mon200
+    const auto c_edge_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{7950, 1850, 8266, 2166}, mon200, 192U);
+    CHECK((c_edge_200.right - c_edge_200.left) == 632 &&
+          (c_edge_200.bottom - c_edge_200.top) == 632);
+    CHECK(c_edge_200.left == mon200.right - 632 &&
+          c_edge_200.top == mon200.bottom - 632);
+
+    // 5) Zero actual_window_dpi safely falls back to 96 DPI
+    const auto c_zero_dpi = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{100, 100, 732, 572}, mon100, 0U);
+    CHECK((c_zero_dpi.right - c_zero_dpi.left) == 316 &&
+          (c_zero_dpi.bottom - c_zero_dpi.top) == 236);
   }
 
   // Honest RTT formatting (USB never shows fake 2.0 ms)

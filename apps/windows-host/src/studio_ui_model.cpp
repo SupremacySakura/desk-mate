@@ -396,6 +396,22 @@ PerfRect resolve_perf_window_rect_on_dpi_change(
                   origin.y + px.height};
 }
 
+PerfRect resolve_perf_window_created_rect(
+    PerfWindowMode mode,
+    const PerfRect& created_rect,
+    const PerfRect& monitor_work_area,
+    unsigned int actual_window_dpi) {
+  const float safe_dpi =
+      actual_window_dpi > 0U ? static_cast<float>(actual_window_dpi) : 96.0F;
+  const std::vector<PerfRect> work_areas =
+      (monitor_work_area.right > monitor_work_area.left &&
+       monitor_work_area.bottom > monitor_work_area.top)
+          ? std::vector<PerfRect>{monitor_work_area}
+          : std::vector<PerfRect>{};
+  return resolve_perf_window_rect_on_dpi_change(mode, safe_dpi, created_rect,
+                                                work_areas);
+}
+
 PerfPoint clamp_perf_window_origin(
     int x,
     int y,

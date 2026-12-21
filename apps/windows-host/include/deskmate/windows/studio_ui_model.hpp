@@ -153,6 +153,12 @@ PerfRect resolve_perf_window_rect_on_dpi_change(
     const PerfRect& suggested_rect,
     const std::vector<PerfRect>& work_areas);
 
+PerfRect resolve_perf_window_created_rect(
+    PerfWindowMode mode,
+    const PerfRect& created_rect,
+    const PerfRect& monitor_work_area,
+    unsigned int actual_window_dpi);
+
 PerfPoint clamp_perf_window_origin(
     int x,
     int y,

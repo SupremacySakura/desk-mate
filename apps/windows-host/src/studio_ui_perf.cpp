@@ -270,11 +270,11 @@ void StudioPerfWindow::show(HWND owner_hwnd, const ThemePalette& theme) {
   details_expanded_ = state_.perf_window_details_expanded;
 
   const auto areas = enumerate_monitor_work_areas();
+  const PerfWindowMode mode =
+      compact_ ? PerfWindowMode::Mini
+               : (details_expanded_ ? PerfWindowMode::Details
+                                    : PerfWindowMode::Standard);
   if (hwnd_ == nullptr) {
-    const PerfWindowMode mode =
-        compact_ ? PerfWindowMode::Mini
-                 : (details_expanded_ ? PerfWindowMode::Details
-                                      : PerfWindowMode::Standard);
     const float dpi = perf_dpi_scale(owner_hwnd) * 96.0F;
     const PerfSize px = perf_window_pixel_size_for_dpi(mode, dpi);
     const int w_px = px.width;
@@ -305,8 +305,41 @@ void StudioPerfWindow::show(HWND owner_hwnd, const ThemePalette& theme) {
     const DWORD corner = kDwmCornerRound;
     DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPreference, &corner,
                           sizeof(corner));
-  } else {
-    clamp_to_work_area();
+  }
+
+  // Always re-sync pixel size and work-area clamp using the window's actual
+  // monitor DPI (never trust owner_hwnd DPI across mixed-DPI monitors).
+  {
+    const UINT queried_dpi = GetDpiForWindow(hwnd_);
+    const UINT actual_dpi = queried_dpi > 0U ? queried_dpi : 96U;
+    if (rt_ != nullptr) {
+      const float f_dpi = static_cast<float>(actual_dpi);
+      rt_->SetDpi(f_dpi, f_dpi);
+    }
+    RECT wr{};
+    GetWindowRect(hwnd_, &wr);
+    PerfRect work_area = areas.empty() ? PerfRect{} : areas.front();
+    if (HMONITOR mon =
+            MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        mon != nullptr) {
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (GetMonitorInfoW(mon, &mi) != FALSE) {
+        work_area = PerfRect{mi.rcWork.left, mi.rcWork.top, mi.rcWork.right,
+                             mi.rcWork.bottom};
+      }
+    }
+    const PerfRect created_rect{wr.left, wr.top, wr.right, wr.bottom};
+    const PerfRect corrected = resolve_perf_window_created_rect(
+        mode, created_rect, work_area, actual_dpi);
+    const int corr_w = corrected.right - corrected.left;
+    const int corr_h = corrected.bottom - corrected.top;
+    SetWindowPos(hwnd_, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 corrected.left, corrected.top, corr_w, corr_h,
+                 SWP_NOACTIVATE);
+    if (corrected.left != wr.left || corrected.top != wr.top) {
+      controller_.set_perf_window_position(corrected.left, corrected.top);
+    }
   }
 
   const BOOL dark = theme_.dark ? TRUE : FALSE;
