@@ -7,12 +7,7 @@ namespace deskmate::windows::studio_ui {
 namespace {
 
 constexpr wchar_t kPerfWindowClassName[] = L"DeskMateOinkPerfWindow";
-constexpr float kPerfMiniW = 248.0F;
-constexpr float kPerfMiniH = 40.0F;
-constexpr float kPerfStandardW = 316.0F;
 constexpr float kPerfStandardH = 236.0F;
-constexpr float kPerfDetailsW = 316.0F;
-constexpr float kPerfDetailsH = 316.0F;
 constexpr float kPerfHeaderH = 35.0F;
 
 float perf_dpi_scale(HWND hwnd) {
@@ -149,6 +144,13 @@ bool StudioPerfWindow::ensure_rt() {
     }
     rt_->CreateSolidColorBrush(theme_.text, brush_.GetAddressOf());
   } else {
+    const float dpi = perf_dpi_scale(hwnd_) * 96.0F;
+    float cur_dx = 0.0F;
+    float cur_dy = 0.0F;
+    rt_->GetDpi(&cur_dx, &cur_dy);
+    if (std::fabs(cur_dx - dpi) > 0.5F || std::fabs(cur_dy - dpi) > 0.5F) {
+      rt_->SetDpi(dpi, dpi);
+    }
     rt_->Resize(D2D1::SizeU(w, h));
   }
   return rt_ != nullptr && brush_ != nullptr;
@@ -185,25 +187,26 @@ void StudioPerfWindow::resize_for_mode() {
   if (hwnd_ == nullptr) {
     return;
   }
-  const float scale = perf_dpi_scale(hwnd_);
-  const float w_dip = compact_ ? kPerfMiniW
-                               : (details_expanded_ ? kPerfDetailsW
-                                                    : kPerfStandardW);
-  const float h_dip = compact_ ? kPerfMiniH
-                               : (details_expanded_ ? kPerfDetailsH
-                                                    : kPerfStandardH);
-  const int w_px = static_cast<int>(std::lround(w_dip * scale));
-  const int h_px = static_cast<int>(std::lround(h_dip * scale));
+  const PerfWindowMode mode =
+      compact_ ? PerfWindowMode::Mini
+               : (details_expanded_ ? PerfWindowMode::Details
+                                    : PerfWindowMode::Standard);
+  const float dpi = perf_dpi_scale(hwnd_) * 96.0F;
+  if (rt_ != nullptr) {
+    rt_->SetDpi(dpi, dpi);
+  }
+  const PerfSize px = perf_window_pixel_size_for_dpi(mode, dpi);
   RECT wr{};
   GetWindowRect(hwnd_, &wr);
   // Anchor top-right corner when switching between mini / standard / details.
-  const int raw_x = wr.right - w_px;
-  const int raw_y = wr.top;
-  const PerfPoint clamped = clamp_perf_window_origin(
-      raw_x, raw_y, w_px, h_px, enumerate_monitor_work_areas());
-  SetWindowPos(hwnd_, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST, clamped.x,
-               clamped.y, w_px, h_px, SWP_NOACTIVATE);
-  controller_.set_perf_window_position(clamped.x, clamped.y);
+  const PerfRect suggested{wr.right - px.width, wr.top, wr.right,
+                           wr.top + px.height};
+  const PerfRect resolved = resolve_perf_window_rect_on_dpi_change(
+      mode, dpi, suggested, enumerate_monitor_work_areas());
+  SetWindowPos(hwnd_, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST, resolved.left,
+               resolved.top, resolved.right - resolved.left,
+               resolved.bottom - resolved.top, SWP_NOACTIVATE);
+  controller_.set_perf_window_position(resolved.left, resolved.top);
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -268,15 +271,14 @@ void StudioPerfWindow::show(HWND owner_hwnd, const ThemePalette& theme) {
 
   const auto areas = enumerate_monitor_work_areas();
   if (hwnd_ == nullptr) {
-    const float scale = perf_dpi_scale(owner_hwnd);
-    const float w_dip = compact_ ? kPerfMiniW
-                                 : (details_expanded_ ? kPerfDetailsW
-                                                      : kPerfStandardW);
-    const float h_dip = compact_ ? kPerfMiniH
-                                 : (details_expanded_ ? kPerfDetailsH
-                                                      : kPerfStandardH);
-    const int w_px = static_cast<int>(std::lround(w_dip * scale));
-    const int h_px = static_cast<int>(std::lround(h_dip * scale));
+    const PerfWindowMode mode =
+        compact_ ? PerfWindowMode::Mini
+                 : (details_expanded_ ? PerfWindowMode::Details
+                                      : PerfWindowMode::Standard);
+    const float dpi = perf_dpi_scale(owner_hwnd) * 96.0F;
+    const PerfSize px = perf_window_pixel_size_for_dpi(mode, dpi);
+    const int w_px = px.width;
+    const int h_px = px.height;
 
     int raw_x = 0;
     int raw_y = 0;
@@ -389,7 +391,7 @@ void StudioPerfWindow::sample_once() {
     s.has_active_anomaly = target->has_active_anomaly;
     s.anomaly_summary = format_perf_anomaly_summary(
         s.mft_congestion_win, s.idr_reject_win, s.unrecoverable_win,
-        s.backlog_drop_win, s.fallback_reason);
+        s.backlog_drop_win, s.fallback_reason, s.rtt_ms, s.loss_pct);
     s.stream_key = std::to_string(target->link_id) + ":" +
                    std::to_string(target->session_generation) + ":" +
                    std::to_string(target->lan_video_stream_id) + ":" +
@@ -889,10 +891,54 @@ LRESULT StudioPerfWindow::handle_msg(HWND hwnd, UINT msg, WPARAM wp,
         return 0;
       }
       break;
-    case WM_DISPLAYCHANGE:
-      clamp_to_work_area();
+    case WM_DPICHANGED: {
+      const float new_dpi = static_cast<float>(HIWORD(wp));
+      if (rt_ != nullptr && new_dpi > 0.0F) {
+        rt_->SetDpi(new_dpi, new_dpi);
+      }
+      const PerfWindowMode mode =
+          compact_ ? PerfWindowMode::Mini
+                   : (details_expanded_ ? PerfWindowMode::Details
+                                        : PerfWindowMode::Standard);
+      RECT wr{};
+      GetWindowRect(hwnd, &wr);
+      const RECT* sr = reinterpret_cast<const RECT*>(lp);
+      const PerfRect suggested =
+          sr != nullptr
+              ? PerfRect{sr->left, sr->top, sr->right, sr->bottom}
+              : PerfRect{wr.left, wr.top, wr.right, wr.bottom};
+      const PerfRect resolved = resolve_perf_window_rect_on_dpi_change(
+          mode, new_dpi, suggested, enumerate_monitor_work_areas());
+      SetWindowPos(hwnd, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                   resolved.left, resolved.top,
+                   resolved.right - resolved.left,
+                   resolved.bottom - resolved.top, SWP_NOACTIVATE);
+      controller_.set_perf_window_position(resolved.left, resolved.top);
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
+    }
+    case WM_DISPLAYCHANGE: {
+      const float dpi = perf_dpi_scale(hwnd) * 96.0F;
+      if (rt_ != nullptr) {
+        rt_->SetDpi(dpi, dpi);
+      }
+      const PerfWindowMode mode =
+          compact_ ? PerfWindowMode::Mini
+                   : (details_expanded_ ? PerfWindowMode::Details
+                                        : PerfWindowMode::Standard);
+      RECT wr{};
+      GetWindowRect(hwnd, &wr);
+      const PerfRect suggested{wr.left, wr.top, wr.right, wr.bottom};
+      const PerfRect resolved = resolve_perf_window_rect_on_dpi_change(
+          mode, dpi, suggested, enumerate_monitor_work_areas());
+      SetWindowPos(hwnd, pinned_ ? HWND_TOPMOST : HWND_NOTOPMOST,
+                   resolved.left, resolved.top,
+                   resolved.right - resolved.left,
+                   resolved.bottom - resolved.top, SWP_NOACTIVATE);
+      controller_.set_perf_window_position(resolved.left, resolved.top);
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
     case WM_MOUSEMOVE: {
       mouse_x_ = static_cast<float>(GET_X_LPARAM(lp)) / scale;
       mouse_y_ = static_cast<float>(GET_Y_LPARAM(lp)) / scale;

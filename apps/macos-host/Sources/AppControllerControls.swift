@@ -553,7 +553,9 @@ extension AppController {
             backpressureDelta: backpressureDelta,
             idrRejectWindow: idrRejectWindow,
             unrecoverableWindow: unrecoverableWindow,
-            fallbackReason: fallbackReason
+            fallbackReason: fallbackReason,
+            rttMs: rttMs,
+            lossPercent: lossPct
         )
         let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
         let sample = PerformanceSample(

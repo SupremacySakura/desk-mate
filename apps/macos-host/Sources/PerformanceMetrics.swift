@@ -229,7 +229,9 @@ enum PerformanceMonitorMetrics {
         backpressureDelta: UInt64,
         idrRejectWindow: UInt64,
         unrecoverableWindow: UInt64,
-        fallbackReason: String
+        fallbackReason: String,
+        rttMs: Double = 0,
+        lossPercent: Double = 0
     ) -> String {
         var parts: [String] = []
         if backlogDropDelta > 0 {
@@ -243,6 +245,12 @@ enum PerformanceMonitorMetrics {
         }
         if unrecoverableWindow > 0 {
             parts.append("不可恢复 \(unrecoverableWindow)")
+        }
+        if lossPercent > 2.5 {
+            parts.append(String(format: "高丢包 %.1f%%", lossPercent))
+        }
+        if rttMs > 30.0 {
+            parts.append(String(format: "高延迟 %.1fms", rttMs))
         }
         if !fallbackReason.isEmpty && fallbackReason != "none" {
             parts.append("回退:\(fallbackReason)")

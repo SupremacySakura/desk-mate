@@ -102,6 +102,17 @@ struct PerfSample {
   uint64_t backlog_drop_win = 0;
 };
 
+enum class PerfWindowMode {
+  Mini = 0,
+  Standard = 1,
+  Details = 2,
+};
+
+struct PerfSize {
+  int width = 0;
+  int height = 0;
+};
+
 struct PerfRect {
   int left = 0;
   int top = 0;
@@ -130,7 +141,17 @@ PerfStabilitySummary evaluate_perf_stability(
 PerfStabilitySummary evaluate_perf_stability(
     const std::vector<PerfSample>& samples);
 
+double decode_perf_refresh_hz(int raw_refresh_hz);
+
 double compute_perf_fps_scale_max(double peak_fps, int target_refresh_hz);
+
+PerfSize perf_window_pixel_size_for_dpi(PerfWindowMode mode, float dpi);
+
+PerfRect resolve_perf_window_rect_on_dpi_change(
+    PerfWindowMode mode,
+    float new_dpi,
+    const PerfRect& suggested_rect,
+    const std::vector<PerfRect>& work_areas);
 
 PerfPoint clamp_perf_window_origin(
     int x,
@@ -146,7 +167,9 @@ std::string format_perf_anomaly_summary(
     uint64_t idr_reject_win,
     uint64_t unrecoverable_win,
     uint64_t backlog_drop_win,
-    const std::string& fallback_reason);
+    const std::string& fallback_reason,
+    double rtt_ms = 0.0,
+    double loss_pct = 0.0);
 
 uint64_t cycle_perf_link_id(
     const std::vector<uint64_t>& link_ids,

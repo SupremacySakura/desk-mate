@@ -6218,11 +6218,45 @@ void test_windows_perf_ring_buffer_and_stability_grading() {
           PerfStabilityGrade::Fluctuating);
   }
 
-  // Adaptive 60/120 Hz scale cap
+  // Adaptive 60/120 Hz scale cap (including centi-Hz wire encodings 5994 / 11988)
+  CHECK(std::abs(decode_perf_refresh_hz(60) - 60.0) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(5994) - 59.94) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(120) - 120.0) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(11988) - 119.88) < 1e-6);
   CHECK(std::abs(compute_perf_fps_scale_max(59.0, 60) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(59.0, 5994) - 60.0) < 1e-6);
   CHECK(std::abs(compute_perf_fps_scale_max(65.0, 60) - 60.0) < 1e-6);
   CHECK(std::abs(compute_perf_fps_scale_max(66.0, 60) - 120.0) < 1e-6);
   CHECK(std::abs(compute_perf_fps_scale_max(30.0, 120) - 120.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(30.0, 11988) - 120.0) < 1e-6);
+
+  // Mixed-DPI pixel sizing & WM_DPICHANGED / detach clamping (100% <-> 150% <-> 200%)
+  {
+    const auto mini100 = perf_window_pixel_size_for_dpi(PerfWindowMode::Mini, 96.0F);
+    const auto std100 = perf_window_pixel_size_for_dpi(PerfWindowMode::Standard, 96.0F);
+    const auto det150 = perf_window_pixel_size_for_dpi(PerfWindowMode::Details, 144.0F);
+    const auto std200 = perf_window_pixel_size_for_dpi(PerfWindowMode::Standard, 192.0F);
+    CHECK(mini100.width == 248 && mini100.height == 40);
+    CHECK(std100.width == 316 && std100.height == 236);
+    CHECK(det150.width == 474 && det150.height == 474);
+    CHECK(std200.width == 632 && std200.height == 472);
+    // Logical DIP hit coordinates round-trip back to exact mode dimensions
+    CHECK(std::abs(static_cast<double>(det150.width) / (144.0 / 96.0) - 316.0) < 1e-3);
+    CHECK(std::abs(static_cast<double>(std200.height) / (192.0 / 96.0) - 236.0) < 1e-3);
+
+    const std::vector<PerfRect> areas = {PerfRect{0, 0, 1920, 1040}};
+    const auto r150 = resolve_perf_window_rect_on_dpi_change(
+        PerfWindowMode::Standard, 144.0F, PerfRect{1700, 900, 2174, 1254}, areas);
+    CHECK((r150.right - r150.left) == 474 && (r150.bottom - r150.top) == 354);
+    CHECK(r150.right <= 1920 && r150.bottom <= 1040);
+
+    // Detached secondary monitor clamped back into primary work area at 200%
+    const auto r_detached = resolve_perf_window_rect_on_dpi_change(
+        PerfWindowMode::Details, 192.0F, PerfRect{3200, 1200, 3832, 1832}, areas);
+    CHECK((r_detached.right - r_detached.left) == 632 &&
+          (r_detached.bottom - r_detached.top) == 632);
+    CHECK(r_detached.left == 1920 - 632 && r_detached.top == 1040 - 632);
+  }
 
   // Honest RTT formatting (USB never shows fake 2.0 ms)
   CHECK(format_perf_rtt_tile(false, false, 0.0) == "--");
@@ -6230,8 +6264,17 @@ void test_windows_perf_ring_buffer_and_stability_grading() {
   CHECK(format_perf_rtt_tile(true, true, 0.0) == "--");
   CHECK(format_perf_rtt_tile(true, true, 4.24) == "4.2 ms");
 
-  // Anomaly formatting
+  // Anomaly formatting (including pure high RTT & pure high loss)
   CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none") == "链路无异常");
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none", 40.0, 0.0) ==
+        "高延迟 40.0ms");
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none", 0.0, 3.0) ==
+        "高丢包 3.0%");
+  const auto anom_both =
+      format_perf_anomaly_summary(0, 0, 0, 0, "none", 40.0, 3.0);
+  CHECK(anom_both.find("高丢包 3.0%") != std::string::npos &&
+        anom_both.find("高延迟 40.0ms") != std::string::npos &&
+        anom_both != "链路无异常");
   const auto anom =
       format_perf_anomaly_summary(2, 1, 3, 4, "client_fallback_tcp_flag");
   CHECK(anom.find("MFT拥塞 2") != std::string::npos);

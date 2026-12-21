@@ -902,7 +902,10 @@ HostUiState HostController::snapshot_ui_state() {
                                     : ch->session->session_generation();
     if (const auto neg_prof = ch->session->negotiated_profile();
         neg_prof.has_value()) {
-      sv.target_refresh_hz = neg_prof->resolution.refresh_hz;
+      const double decoded_hz =
+          deskmate::protocol::decode_refresh_hz(neg_prof->resolution.refresh_hz);
+      sv.target_refresh_hz =
+          decoded_hz > 0.5 ? static_cast<int>(std::lround(decoded_hz)) : 0;
       sv.codec_label =
           (neg_prof->encoder == deskmate::protocol::VideoEncoder::Hevc)
               ? "HEVC"

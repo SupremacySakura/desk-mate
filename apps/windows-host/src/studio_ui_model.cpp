@@ -343,8 +343,57 @@ PerfStabilitySummary evaluate_perf_stability(
   };
 }
 
+double decode_perf_refresh_hz(int raw_refresh_hz) {
+  if (raw_refresh_hz <= 0) {
+    return 0.0;
+  }
+  // Matches wire encoding in deskmate::protocol::decode_refresh_hz:
+  // values >= 1000 represent centi-Hz (e.g. 5994 -> 59.94, 11988 -> 119.88).
+  return raw_refresh_hz >= 1000
+             ? static_cast<double>(raw_refresh_hz) / 100.0
+             : static_cast<double>(raw_refresh_hz);
+}
+
 double compute_perf_fps_scale_max(double peak_fps, int target_refresh_hz) {
-  return (peak_fps > 65.0 || target_refresh_hz > 60) ? 120.0 : 60.0;
+  const double decoded_hz = decode_perf_refresh_hz(target_refresh_hz);
+  return (peak_fps > 65.0 || decoded_hz > 60.5) ? 120.0 : 60.0;
+}
+
+PerfSize perf_window_pixel_size_for_dpi(PerfWindowMode mode, float dpi) {
+  const float safe_dpi = (dpi > 0.0F && std::isfinite(dpi)) ? dpi : 96.0F;
+  const float scale = safe_dpi / 96.0F;
+  float w_dip = 316.0F;
+  float h_dip = 236.0F;
+  switch (mode) {
+    case PerfWindowMode::Mini:
+      w_dip = 248.0F;
+      h_dip = 40.0F;
+      break;
+    case PerfWindowMode::Standard:
+      w_dip = 316.0F;
+      h_dip = 236.0F;
+      break;
+    case PerfWindowMode::Details:
+      w_dip = 316.0F;
+      h_dip = 316.0F;
+      break;
+  }
+  return PerfSize{
+      std::max(1, static_cast<int>(std::lround(w_dip * scale))),
+      std::max(1, static_cast<int>(std::lround(h_dip * scale))),
+  };
+}
+
+PerfRect resolve_perf_window_rect_on_dpi_change(
+    PerfWindowMode mode,
+    float new_dpi,
+    const PerfRect& suggested_rect,
+    const std::vector<PerfRect>& work_areas) {
+  const PerfSize px = perf_window_pixel_size_for_dpi(mode, new_dpi);
+  const PerfPoint origin = clamp_perf_window_origin(
+      suggested_rect.left, suggested_rect.top, px.width, px.height, work_areas);
+  return PerfRect{origin.x, origin.y, origin.x + px.width,
+                  origin.y + px.height};
 }
 
 PerfPoint clamp_perf_window_origin(
@@ -415,7 +464,9 @@ std::string format_perf_anomaly_summary(
     uint64_t idr_reject_win,
     uint64_t unrecoverable_win,
     uint64_t backlog_drop_win,
-    const std::string& fallback_reason) {
+    const std::string& fallback_reason,
+    double rtt_ms,
+    double loss_pct) {
   std::vector<std::string> parts;
   if (mft_congestion_win > 0) {
     parts.push_back("MFT拥塞 " + std::to_string(mft_congestion_win));
@@ -426,6 +477,16 @@ std::string format_perf_anomaly_summary(
   const uint64_t drop_total = unrecoverable_win + backlog_drop_win;
   if (drop_total > 0) {
     parts.push_back("积压/不可恢复 " + std::to_string(drop_total));
+  }
+  if (loss_pct > 2.5) {
+    char buf[40]{};
+    std::snprintf(buf, sizeof(buf), "高丢包 %.1f%%", loss_pct);
+    parts.push_back(buf);
+  }
+  if (rtt_ms > 30.0) {
+    char buf[40]{};
+    std::snprintf(buf, sizeof(buf), "高延迟 %.1fms", rtt_ms);
+    parts.push_back(buf);
   }
   if (!fallback_reason.empty() && fallback_reason != "none") {
     parts.push_back("回退:" + fallback_reason);

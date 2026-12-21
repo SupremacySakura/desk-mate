@@ -455,8 +455,12 @@ struct OinkUITestRunner {
         expect(PerformanceMonitorMetrics.formatRttTile(connected: true, isLan: true, rttMs: 4.34) == "4.3 ms", "LAN RTT shows real ms")
         expect(PerformanceMonitorMetrics.formatRttTile(connected: true, isLan: true, rttMs: 0) == "--", "LAN zero RTT shows --")
 
-        // Anomaly summary & stability with backlog/backpressure/IDR/unrecoverable
+        // Anomaly summary & stability with backlog/backpressure/IDR/unrecoverable/RTT/loss
         expect(PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 0, backpressureDelta: 0, idrRejectWindow: 0, unrecoverableWindow: 0, fallbackReason: "none") == "链路无异常", "clean anomaly text")
+        expect(PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 0, backpressureDelta: 0, idrRejectWindow: 0, unrecoverableWindow: 0, fallbackReason: "none", rttMs: 40.0, lossPercent: 0.0) == "高延迟 40.0ms", "pure high RTT anomaly text")
+        expect(PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 0, backpressureDelta: 0, idrRejectWindow: 0, unrecoverableWindow: 0, fallbackReason: "none", rttMs: 0.0, lossPercent: 3.0) == "高丢包 3.0%", "pure high loss anomaly text")
+        let highBoth = PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 0, backpressureDelta: 0, idrRejectWindow: 0, unrecoverableWindow: 0, fallbackReason: "none", rttMs: 40.0, lossPercent: 3.0)
+        expect(highBoth.contains("高丢包 3.0%") && highBoth.contains("高延迟 40.0ms") && highBoth != "链路无异常", "combined RTT and loss anomaly text")
         let anomText = PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 2, backpressureDelta: 1, idrRejectWindow: 3, unrecoverableWindow: 4, fallbackReason: "loss")
         expect(anomText.contains("积压丢帧 2") && anomText.contains("写背压 1") && anomText.contains("IDR拒绝 3") && anomText.contains("不可恢复 4") && anomText.contains("回退:loss"), "anomaly text includes all active counters")
 
