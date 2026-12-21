@@ -245,6 +245,15 @@ final class UiModels {
         double decoderOutAvgGapMs;
         double decoderOutMaxGapMs;
         long decoderFrames5s;
+        long decoderPushJitter2x;
+        long decoderPushJitter3x;
+        long decoderOutJitter2x;
+        long decoderOutJitter3x;
+        long decoderWinPushJitter2x;
+        long decoderWinPushJitter3x;
+        long decoderWinOutJitter2x;
+        long decoderWinOutJitter3x;
+        long decoderRecoveries;
         double decodeAvgMs = -1.0;
         double linkRttMs = -1.0;
         long decoderOpens;
@@ -270,6 +279,7 @@ final class UiModels {
         boolean hostSupportsHdr10;
         boolean hdrFallback8Bit;
         boolean hostSupportsClipboardSync;
+        boolean hostSupportsTextInput;
         boolean hostSupportsMicUplink;
         boolean micRequested;
         boolean micRemoteMuted;
@@ -407,6 +417,15 @@ final class UiModels {
             snap.decoderOutAvgGapMs = obj.optDouble("decoderOutAvgGapMs", 0.0);
             snap.decoderOutMaxGapMs = obj.optDouble("decoderOutMaxGapMs", 0.0);
             snap.decoderFrames5s = obj.optLong("decoderFrames5s", 0L);
+            snap.decoderPushJitter2x = obj.optLong("decoderPushJitter2x", 0L);
+            snap.decoderPushJitter3x = obj.optLong("decoderPushJitter3x", 0L);
+            snap.decoderOutJitter2x = obj.optLong("decoderOutJitter2x", 0L);
+            snap.decoderOutJitter3x = obj.optLong("decoderOutJitter3x", 0L);
+            snap.decoderWinPushJitter2x = obj.optLong("decoderWinPushJitter2x", 0L);
+            snap.decoderWinPushJitter3x = obj.optLong("decoderWinPushJitter3x", 0L);
+            snap.decoderWinOutJitter2x = obj.optLong("decoderWinOutJitter2x", 0L);
+            snap.decoderWinOutJitter3x = obj.optLong("decoderWinOutJitter3x", 0L);
+            snap.decoderRecoveries = obj.optLong("decoderRecoveries", 0L);
             snap.decodeAvgMs = obj.optDouble("decodeAvgMs", -1.0);
             snap.linkRttMs = obj.optDouble("linkRttMs", -1.0);
             snap.decoderOpens = obj.optLong("decoderOpens", 0L);
@@ -432,6 +451,7 @@ final class UiModels {
             snap.hostSupportsHdr10 = obj.optBoolean("hostSupportsHdr10", false);
             snap.hdrFallback8Bit = obj.optBoolean("hdrFallback8Bit", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
+            snap.hostSupportsTextInput = obj.optBoolean("hostSupportsTextInput", false);
             snap.hostSupportsMicUplink = obj.optBoolean("hostSupportsMicUplink", false);
             snap.micRequested = obj.optBoolean("micRequested", false);
             snap.micRemoteMuted = obj.optBoolean("micRemoteMuted", false);

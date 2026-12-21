@@ -2,6 +2,7 @@
 
 #include "accessory_io.hpp"
 #include "audio_player.hpp"
+#include "session_reconnect_policy.hpp"
 #include "video_decoder.hpp"
 
 #include "deskmate/platform/input_frames.hpp"
@@ -79,6 +80,7 @@ class ClientEngine {
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
+  bool send_text_input(const std::string& utf8);
   bool send_pen_input(std::uint8_t phase, std::uint16_t flags, float x, float y,
                       float pressure, float tilt_x, float tilt_y, float twist);
   bool send_touchbar_subscribe(std::uint16_t feature_mask, std::uint8_t flags,
@@ -144,6 +146,15 @@ class ClientEngine {
     double decoder_out_avg_gap_ms{};
     double decoder_out_max_gap_ms{};
     std::uint64_t decoder_frames_5s{};
+    std::uint64_t decoder_push_jitter_2x{};
+    std::uint64_t decoder_push_jitter_3x{};
+    std::uint64_t decoder_out_jitter_2x{};
+    std::uint64_t decoder_out_jitter_3x{};
+    std::uint64_t decoder_win_push_jitter_2x{};
+    std::uint64_t decoder_win_push_jitter_3x{};
+    std::uint64_t decoder_win_out_jitter_2x{};
+    std::uint64_t decoder_win_out_jitter_3x{};
+    std::uint64_t decoder_recoveries{};
     double decode_avg_ms{-1.0};
     double link_rtt_ms{-1.0};
     std::uint64_t decoder_opens{};
@@ -171,6 +182,7 @@ class ClientEngine {
     bool host_supports_color_profile{false};
     bool host_supports_hdr10{false};
     bool host_supports_clipboard_sync{false};
+    bool host_supports_text_input{false};
     bool host_supports_mic_uplink{false};
     bool mic_requested{false};
     bool mic_remote_muted{false};
@@ -293,12 +305,15 @@ class ClientEngine {
   void drain_touchbar();
   void drain_clipboard();
   void drain_mic_control();
-  void flush_input();
+  void drain_ordered_input_and_text();
   void flush_pen_input();
   void flush_touchbar();
   void flush_clipboard();
   void flush_mic_control();
   void flush_mic_uplink();
+  void clear_queues_and_state_for_teardown(const char* next_state,
+                                           bool clear_codecs);
+  void recover_decoder(const char* reason);
   bool ensure_decoder();
   bool can_use_hardware_main10() const;
   void trigger_runtime_main10_fallback(const char* reason);
@@ -367,6 +382,7 @@ class ClientEngine {
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<bool> touch_enabled_{false};
   std::atomic<bool> has_pending_input_{false};
+  std::atomic<bool> has_pending_text_input_{false};
   std::atomic<bool> has_pending_pen_input_{false};
   std::atomic<bool> decoder_dirty_{false};
   std::atomic<bool> decoder_release_{false};
@@ -406,6 +422,7 @@ class ClientEngine {
   std::atomic<std::uint64_t> frames_received_{0};
   std::atomic<std::uint64_t> frames_dropped_{0};
   std::atomic<std::uint64_t> decoder_opens_{0};
+  std::atomic<std::uint64_t> decoder_recoveries_{0};
   std::atomic<std::uint64_t> input_events_{0};
   std::atomic<std::uint64_t> input_rejected_{0};
   std::atomic<std::uint64_t> rx_bytes_{0};
@@ -494,7 +511,12 @@ class ClientEngine {
   std::uint64_t mic_active_session_gen_{0};
   std::uint64_t mic_active_request_gen_{0};
 
+  RenderStallRecoveryPolicy render_stall_policy_{};
   std::deque<deskmate::protocol::InputEvent> input_queue_;
+  std::deque<std::uint64_t> input_seq_queue_;
+  std::deque<std::string> text_input_outbound_queue_;
+  std::deque<std::uint64_t> text_input_seq_queue_;
+  std::uint64_t next_outbound_input_seq_{0};
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;
   std::mutex input_mutex_;
   deskmate::platform::TouchTracker touches_;

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -16,6 +18,190 @@
 #include "deskmate/protocol.hpp"
 
 namespace deskmate::android {
+
+inline constexpr std::int64_t kDefaultDecoderJitterWindowNs = 5'000'000'000LL;
+
+struct DecoderJitterSnapshot {
+  double target_frame_rate = 60.0;
+  double fps_5s = 0.0;
+  double push_max_gap_ms = 0.0;
+  double push_avg_gap_ms = 0.0;
+  double out_min_gap_ms = 0.0;
+  double out_avg_gap_ms = 0.0;
+  double out_max_gap_ms = 0.0;
+  std::uint64_t frames_5s = 0;
+  std::uint64_t push_jitter_2x_frames = 0;
+  std::uint64_t push_jitter_3x_frames = 0;
+  std::uint64_t out_jitter_2x_frames = 0;
+  std::uint64_t out_jitter_3x_frames = 0;
+  double win_push_max_gap_ms = 0.0;
+  double win_out_min_gap_ms = 0.0;
+  double win_out_avg_gap_ms = 0.0;
+  double win_out_max_gap_ms = 0.0;
+  std::uint64_t win_frames = 0;
+  std::uint64_t win_push_jitter_2x_frames = 0;
+  std::uint64_t win_push_jitter_3x_frames = 0;
+  std::uint64_t win_out_jitter_2x_frames = 0;
+  std::uint64_t win_out_jitter_3x_frames = 0;
+};
+
+// Pure observation tracker for decoder push/output frame-interval jitter
+// (5s completed window + current active window), aligned 1:1 with HarmonyOS
+// `DecoderJitterTracker`.
+class DecoderJitterTracker {
+ public:
+  explicit DecoderJitterTracker(
+      std::int64_t window_ns = kDefaultDecoderJitterWindowNs) noexcept
+      : window_ns_(window_ns > 0 ? window_ns : kDefaultDecoderJitterWindowNs) {}
+
+  void Reset(double target_frame_rate = 60.0) noexcept {
+    target_frame_rate_ = target_frame_rate > 1.0 ? target_frame_rate : 60.0;
+    target_interval_ns_ = static_cast<std::int64_t>(
+        std::llround(1'000'000'000.0 / target_frame_rate_));
+    last_push_ns_ = 0;
+    last_out_ns_ = 0;
+    win_start_ns_ = 0;
+    ResetWindowAccumulators();
+    completed_ = DecoderJitterSnapshot{};
+    completed_.target_frame_rate = target_frame_rate_;
+  }
+
+  void OnPush(std::int64_t now_ns) noexcept {
+    if (last_push_ns_ > 0 && now_ns > last_push_ns_) {
+      const std::int64_t gap = now_ns - last_push_ns_;
+      win_push_sum_ns_ += gap;
+      ++win_push_gap_count_;
+      if (gap > win_push_max_ns_) {
+        win_push_max_ns_ = gap;
+      }
+      if (target_interval_ns_ > 0) {
+        if (gap >= target_interval_ns_ * 3) {
+          ++win_push_jitter_3x_;
+          ++win_push_jitter_2x_;
+        } else if (gap >= target_interval_ns_ * 2) {
+          ++win_push_jitter_2x_;
+        }
+      }
+    }
+    last_push_ns_ = now_ns;
+  }
+
+  [[nodiscard]] bool OnOutput(std::int64_t now_ns) noexcept {
+    if (win_start_ns_ == 0) {
+      win_start_ns_ = now_ns;
+    }
+    if (last_out_ns_ > 0 && now_ns > last_out_ns_) {
+      const std::int64_t gap = now_ns - last_out_ns_;
+      win_out_sum_ns_ += gap;
+      ++win_out_gap_count_;
+      if (win_out_min_ns_ == 0 || gap < win_out_min_ns_) {
+        win_out_min_ns_ = gap;
+      }
+      if (gap > win_out_max_ns_) {
+        win_out_max_ns_ = gap;
+      }
+      if (target_interval_ns_ > 0) {
+        if (gap >= target_interval_ns_ * 3) {
+          ++win_out_jitter_3x_;
+          ++win_out_jitter_2x_;
+        } else if (gap >= target_interval_ns_ * 2) {
+          ++win_out_jitter_2x_;
+        }
+      }
+    }
+    last_out_ns_ = now_ns;
+    ++win_frames_;
+    const std::int64_t elapsed_ns = now_ns - win_start_ns_;
+    if (elapsed_ns < window_ns_) {
+      return false;
+    }
+    completed_.target_frame_rate = target_frame_rate_;
+    completed_.fps_5s =
+        elapsed_ns > 0
+            ? (static_cast<double>(win_frames_) * 1'000'000'000.0 /
+               static_cast<double>(elapsed_ns))
+            : 0.0;
+    completed_.push_max_gap_ms = NsToMs(win_push_max_ns_);
+    completed_.push_avg_gap_ms =
+        win_push_gap_count_ > 0
+            ? (NsToMs(win_push_sum_ns_) /
+               static_cast<double>(win_push_gap_count_))
+            : 0.0;
+    completed_.out_min_gap_ms = NsToMs(win_out_min_ns_);
+    completed_.out_avg_gap_ms =
+        win_out_gap_count_ > 0
+            ? (NsToMs(win_out_sum_ns_) /
+               static_cast<double>(win_out_gap_count_))
+            : 0.0;
+    completed_.out_max_gap_ms = NsToMs(win_out_max_ns_);
+    completed_.frames_5s = win_frames_;
+    completed_.push_jitter_2x_frames = win_push_jitter_2x_;
+    completed_.push_jitter_3x_frames = win_push_jitter_3x_;
+    completed_.out_jitter_2x_frames = win_out_jitter_2x_;
+    completed_.out_jitter_3x_frames = win_out_jitter_3x_;
+    win_start_ns_ = now_ns;
+    ResetWindowAccumulators();
+    return true;
+  }
+
+  [[nodiscard]] DecoderJitterSnapshot snapshot() const noexcept {
+    DecoderJitterSnapshot out = completed_;
+    out.win_push_max_gap_ms = NsToMs(win_push_max_ns_);
+    out.win_out_min_gap_ms = NsToMs(win_out_min_ns_);
+    out.win_out_avg_gap_ms =
+        win_out_gap_count_ > 0
+            ? (NsToMs(win_out_sum_ns_) /
+               static_cast<double>(win_out_gap_count_))
+            : 0.0;
+    out.win_out_max_gap_ms = NsToMs(win_out_max_ns_);
+    out.win_frames = win_frames_;
+    out.win_push_jitter_2x_frames = win_push_jitter_2x_;
+    out.win_push_jitter_3x_frames = win_push_jitter_3x_;
+    out.win_out_jitter_2x_frames = win_out_jitter_2x_;
+    out.win_out_jitter_3x_frames = win_out_jitter_3x_;
+    return out;
+  }
+
+ private:
+  static double NsToMs(std::int64_t ns) noexcept {
+    return static_cast<double>(ns) / 1'000'000.0;
+  }
+
+  void ResetWindowAccumulators() noexcept {
+    win_frames_ = 0;
+    win_push_sum_ns_ = 0;
+    win_push_gap_count_ = 0;
+    win_push_max_ns_ = 0;
+    win_push_jitter_2x_ = 0;
+    win_push_jitter_3x_ = 0;
+    win_out_min_ns_ = 0;
+    win_out_max_ns_ = 0;
+    win_out_sum_ns_ = 0;
+    win_out_gap_count_ = 0;
+    win_out_jitter_2x_ = 0;
+    win_out_jitter_3x_ = 0;
+  }
+
+  std::int64_t window_ns_ = kDefaultDecoderJitterWindowNs;
+  double target_frame_rate_ = 60.0;
+  std::int64_t target_interval_ns_ = 16'666'667LL;
+  std::int64_t last_push_ns_ = 0;
+  std::int64_t last_out_ns_ = 0;
+  std::int64_t win_start_ns_ = 0;
+  std::uint64_t win_frames_ = 0;
+  std::int64_t win_push_sum_ns_ = 0;
+  std::uint64_t win_push_gap_count_ = 0;
+  std::int64_t win_push_max_ns_ = 0;
+  std::uint64_t win_push_jitter_2x_ = 0;
+  std::uint64_t win_push_jitter_3x_ = 0;
+  std::int64_t win_out_min_ns_ = 0;
+  std::int64_t win_out_max_ns_ = 0;
+  std::int64_t win_out_sum_ns_ = 0;
+  std::uint64_t win_out_gap_count_ = 0;
+  std::uint64_t win_out_jitter_2x_ = 0;
+  std::uint64_t win_out_jitter_3x_ = 0;
+  DecoderJitterSnapshot completed_{};
+};
 
 struct DecoderConfig {
   std::string mime{"video/avc"};
@@ -52,6 +238,14 @@ class VideoDecoder {
     std::atomic<std::uint64_t> out_avg_gap_us{0};
     std::atomic<std::uint64_t> out_max_gap_us{0};
     std::atomic<std::uint64_t> frames_5s{0};
+    std::atomic<std::uint64_t> push_jitter_2x{0};
+    std::atomic<std::uint64_t> push_jitter_3x{0};
+    std::atomic<std::uint64_t> out_jitter_2x{0};
+    std::atomic<std::uint64_t> out_jitter_3x{0};
+    std::atomic<std::uint64_t> win_push_jitter_2x{0};
+    std::atomic<std::uint64_t> win_push_jitter_3x{0};
+    std::atomic<std::uint64_t> win_out_jitter_2x{0};
+    std::atomic<std::uint64_t> win_out_jitter_3x{0};
     std::atomic<std::int64_t> decode_avg_us{-1};
   };
 
@@ -95,6 +289,14 @@ class VideoDecoder {
     double out_avg_gap_ms{};
     double out_max_gap_ms{};
     std::uint64_t frames_5s{};
+    std::uint64_t push_jitter_2x{};
+    std::uint64_t push_jitter_3x{};
+    std::uint64_t out_jitter_2x{};
+    std::uint64_t out_jitter_3x{};
+    std::uint64_t win_push_jitter_2x{};
+    std::uint64_t win_push_jitter_3x{};
+    std::uint64_t win_out_jitter_2x{};
+    std::uint64_t win_out_jitter_3x{};
     double decode_avg_ms{-1.0};
   };
   [[nodiscard]] Stats stats() const;
@@ -132,6 +334,8 @@ class VideoDecoder {
   std::int64_t last_render_target_ns_{0};
   std::atomic<std::int64_t> last_push_ns_{0};
   std::atomic<std::int64_t> win_push_max_ns_{0};
+  std::mutex jitter_mutex_;
+  DecoderJitterTracker jitter_tracker_{};
   std::mutex timing_mutex_;
   std::deque<std::pair<std::int64_t, std::int64_t>> inflight_pts_ns_;
   std::deque<std::int64_t> pending_keyframe_pts_us_;

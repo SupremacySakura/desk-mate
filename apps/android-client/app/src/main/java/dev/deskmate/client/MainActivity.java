@@ -88,7 +88,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final int REQ_RECORD_AUDIO = 1002;
     private static final int REQ_CAMERA_QR = 1003;
 
-    private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
     private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
     private static final long AUTO_ROTATE_DEBOUNCE_MS = 600L;
@@ -243,6 +242,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsHdr10;
     private boolean hdrFallback8Bit;
     private boolean hostSupportsClipboardSync;
+    private boolean hostSupportsTextInput;
     private boolean clipboardSyncReceive = true;
     private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
     private boolean transitionMaskEnabled = true;
@@ -306,12 +306,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long lastSampleAt;
     private long lastBatterySampleAt;
     private boolean activityResumed = true;
+    private final DisplayRecoveryWatchdog displayRecoveryWatchdog = new DisplayRecoveryWatchdog();
+    private final DisplayAutoReconnectPolicy displayAutoReconnectPolicy = new DisplayAutoReconnectPolicy();
     private long displayStallSince;
-    private long displayStallLastRendered;
-    private long displayStallLastReceived;
     private long displayReconnectBaselineRendered;
     private boolean displayReconnectSawTransition;
     private boolean displayAutoReconnectAttempted;
+    private boolean displayOrientationReconnectPending;
     private long displayAutoReconnectAt;
 
     private static final long WORK_MODE_SWITCH_GRACE_MS = 1200L;
@@ -749,13 +750,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         activityResumed = true;
         displayStallSince = 0L;
-        if (isTransportConnected()
-                && engine != null
-                && "streaming".equals(engine.session)
-                && engine.audioActive
-                && audioPlayback) {
-            syncBackgroundAudioKeepAlive(true);
-        }
+        syncBackgroundKeepAlive();
     }
 
     @Override
@@ -1081,6 +1076,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activePixelFormat = "nv12";
         hdrFallback8Bit = false;
         hostSupportsClipboardSync = false;
+        hostSupportsTextInput = false;
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
         stopLocalMicCapture(false);
@@ -1578,12 +1574,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void resetDisplayStallWatchdog() {
+        displayRecoveryWatchdog.reset(System.currentTimeMillis());
         displayStallSince = 0L;
-        displayStallLastRendered = 0L;
-        displayStallLastReceived = 0L;
         displayReconnectBaselineRendered = 0L;
         displayReconnectSawTransition = false;
         displayAutoReconnectAttempted = false;
+        displayOrientationReconnectPending = false;
         displayAutoReconnectAt = 0L;
     }
 
@@ -1635,6 +1631,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanStreamingTrustRefreshed = false;
         handler.removeCallbacks(autoRotateReconnect);
         defaultConnectModeController.resetSession();
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
         if (page == UiModels.Page.DISPLAY
@@ -1697,9 +1694,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         if (isTransportConnected() && engine != null) {
-            final boolean audioKeepAliveWanted =
-                audioPlayback && "streaming".equals(engine.session) && engine.audioActive;
-            syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
+            syncBackgroundKeepAlive();
             syncMicStateFromEngine(engine);
             if (onKeyboardPage) {
                 if ("disconnected".equals(engine.session)
@@ -1770,6 +1765,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 activePixelFormat = "nv12";
                 hdrFallback8Bit = false;
                 hostSupportsClipboardSync = false;
+                hostSupportsTextInput = false;
                 applyWindowColorMode();
                 displayInput.clearCanvasTouch();
                 fps = 0;
@@ -1855,21 +1851,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 syncDisplayTransitionUi();
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
                     displayStallSince = 0L;
-                    displayStallLastRendered = renderedNow;
-                    displayStallLastReceived = receivedNow;
-                } else if (displayAutoReconnectAttempted) {
+                    displayRecoveryWatchdog.reset(nowMs);
+                    displayAutoReconnectPolicy.clearHealthyWindow();
+                } else if (displayAutoReconnectAttempted || displayOrientationReconnectPending) {
                     if (!sessionStreaming || renderedNow < displayReconnectBaselineRendered) {
                         displayReconnectSawTransition = true;
                     }
                     final boolean recovered = sessionStreaming && renderedNow > 0L &&
                         (displayReconnectSawTransition ||
                          renderedNow > displayReconnectBaselineRendered) &&
-                        (fps > 0 || renderedNow != displayStallLastRendered);
+                        (fps > 0 || renderedNow != displayRecoveryWatchdog.getLastRenderedObserved());
                     if (recovered) {
-                        displayStallLastRendered = renderedNow;
-                        displayStallLastReceived = receivedNow;
+                        displayRecoveryWatchdog.reset(nowMs);
                         displayStallSince = 0L;
                         displayAutoReconnectAttempted = false;
+                        displayOrientationReconnectPending = false;
                         displayAutoReconnectAt = 0L;
                         displayReconnectSawTransition = false;
                     } else if (nowMs - displayAutoReconnectAt >= DISPLAY_RECONNECT_FALLBACK_MS) {
@@ -1879,22 +1875,63 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         navigate(UiModels.Page.HOME);
                         return;
                     }
-                } else if (sessionStreaming && (fps > 0 || renderedNow > displayStallLastRendered ||
-                           receivedNow <= displayStallLastReceived)) {
-                    displayStallLastRendered = renderedNow;
-                    displayStallLastReceived = receivedNow;
-                    displayStallSince = 0L;
                 } else {
-                    if (displayStallSince == 0L) {
-                        displayStallSince = nowMs;
-                        displayStallLastRendered = renderedNow;
-                        displayStallLastReceived = receivedNow;
-                    }
-                    final long stallLimit = sessionStreaming
-                        ? DISPLAY_STALL_TIMEOUT_MS
-                        : (sessionReconfiguring ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS);
-                    if (nowMs - displayStallSince >= stallLimit) {
-                        if (!sessionStreaming || !autoReconnect) {
+                    final DisplayRecoveryWatchdog.Sample wdSample =
+                        new DisplayRecoveryWatchdog.Sample();
+                    wdSample.nowMs = nowMs;
+                    wdSample.isLanTransport = LanClientPolicy.isLanTransport(activeTransportTag());
+                    wdSample.isStreaming = sessionStreaming;
+                    wdSample.inForegroundWithSurface = true;
+                    wdSample.workMode = engine.workMode > 0 ? engine.workMode : currentWorkMode;
+                    wdSample.fps = fps;
+                    wdSample.framesReceived = receivedNow;
+                    wdSample.framesDroppedWaitingKeyframe = engine.framesDropped + engine.decoderDropped;
+                    wdSample.framesSubmitted = engine.decoderSubmitted;
+                    wdSample.framesRendered = renderedNow;
+                    wdSample.lanUnrecoverable = engine.lanUnrecoverable;
+                    wdSample.decoderRecoveries = engine.decoderRecoveries;
+                    wdSample.waitingForKeyframe = "awaiting_first_idr".equals(engine.session);
+
+                    final boolean renderDead =
+                        displayRecoveryWatchdog.evaluateRenderDead(wdSample);
+
+                    final DisplayAutoReconnectPolicy.Sample arSample =
+                        new DisplayAutoReconnectPolicy.Sample();
+                    arSample.nowMs = nowMs;
+                    arSample.isStreaming = sessionStreaming;
+                    arSample.inForegroundWithSurface = true;
+                    arSample.reconnectPending = false;
+                    arSample.renderDead = renderDead;
+                    arSample.renderActive = (fps > 0);
+                    arSample.framesRendered = renderedNow;
+                    arSample.decoderRecoveries = engine.decoderRecoveries;
+                    displayAutoReconnectPolicy.observeRenderSample(arSample);
+
+                    if (sessionStreaming) {
+                        displayStallSince = 0L;
+                        if (renderDead) {
+                            if (!displayAutoReconnectPolicy.consumeAutoReconnectAttempt(autoReconnect)) {
+                                resetDisplayStallWatchdog();
+                                frameReady = false;
+                                applyWindowPreferredRefreshRate(0.0f);
+                                syncTouchCapture();
+                                navigate(UiModels.Page.HOME);
+                                return;
+                            }
+                            displayAutoReconnectAttempted = true;
+                            displayAutoReconnectAt = nowMs;
+                            displayReconnectBaselineRendered = renderedNow;
+                            displayReconnectSawTransition = false;
+                            triggerReconnect();
+                            return;
+                        }
+                    } else {
+                        if (displayStallSince == 0L) {
+                            displayStallSince = nowMs;
+                        }
+                        final long stallLimit = sessionReconfiguring
+                            ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS;
+                        if (nowMs - displayStallSince >= stallLimit) {
                             resetDisplayStallWatchdog();
                             frameReady = false;
                             applyWindowPreferredRefreshRate(0.0f);
@@ -1902,12 +1939,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             navigate(UiModels.Page.HOME);
                             return;
                         }
-                        displayAutoReconnectAttempted = true;
-                        displayAutoReconnectAt = nowMs;
-                        displayReconnectBaselineRendered = renderedNow;
-                        displayReconnectSawTransition = false;
-                        triggerReconnect();
-                        return;
                     }
                 }
             }
@@ -1931,8 +1962,35 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
-    private void syncBackgroundAudioKeepAlive(boolean active) {
-        if (active && activityResumed && Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission) {
+    private String keepAlivePageKey() {
+        if (page == UiModels.Page.DISPLAY) {
+            return "display";
+        }
+        if (page == UiModels.Page.KEYBOARD) {
+            return "keyboard";
+        }
+        if (page == UiModels.Page.DRAWING_TABLET) {
+            return "drawing_tablet";
+        }
+        if (page == UiModels.Page.PC_MODES) {
+            return "modes";
+        }
+        return "home";
+    }
+
+    private void syncBackgroundKeepAlive() {
+        final BackgroundKeepAlivePolicy.Input input = new BackgroundKeepAlivePolicy.Input();
+        input.linkConnected = isTransportConnected() && !isDisconnected();
+        input.sessionStage = engine != null ? engine.session : "";
+        input.page = keepAlivePageKey();
+        input.workMode = (engine != null && engine.workMode > 0) ? engine.workMode : currentWorkMode;
+        input.audioActive = engine != null && engine.audioActive;
+        input.audioPlaybackEnabled = audioPlayback;
+        input.transport = activeTransportTag();
+        input.hostName = input.linkConnected ? activeHostIdentity().name : "";
+        final BackgroundKeepAlivePolicy.Plan plan = BackgroundKeepAlivePolicy.evaluate(input);
+        if (plan.mediaSessionWanted && activityResumed
+                && Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 askedNotificationPermission = true;
@@ -1949,8 +2007,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 askedNotificationPermission = true;
             }
         }
-        final String hostName = active ? activeHostIdentity().name : "";
-        backgroundAudioKeeper.sync(this, active, hostName, activityResumed);
+        backgroundAudioKeeper.syncKeepAlive(this, plan, activityResumed);
+    }
+
+    private void syncBackgroundAudioKeepAlive(boolean active) {
+        if (!active) {
+            backgroundAudioKeeper.syncKeepAlive(
+                this,
+                BackgroundKeepAlivePolicy.evaluate(new BackgroundKeepAlivePolicy.Input()),
+                activityResumed);
+            return;
+        }
+        syncBackgroundKeepAlive();
     }
 
     private void refreshBatteryLevel(boolean force) {
@@ -2026,6 +2094,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsHdr10 = parsed.hostSupportsHdr10;
             hdrFallback8Bit = parsed.hdrFallback8Bit;
             hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+            hostSupportsTextInput = parsed.hostSupportsTextInput;
             final int nextActiveColor = UiModels.normalizeColorProfileMode(parsed.activeColorProfile);
             final int nextActiveDr = HdrDisplayPolicy.normalizeDynamicRangeMode(parsed.activeDynamicRange);
             final String nextPixelFormat = (parsed.activePixelFormat != null && !parsed.activePixelFormat.isEmpty())
@@ -2157,6 +2226,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         resetDisplayStallWatchdog();
         page = target;
+        syncBackgroundKeepAlive();
         if (target == UiModels.Page.DISPLAY) {
             refreshBatteryLevel(true);
         }
@@ -2531,7 +2601,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (isTransportConnected() && started && nativeHandle != 0L) {
-            displayAutoReconnectAttempted = true;
+            displayOrientationReconnectPending = true;
             displayAutoReconnectAt = System.currentTimeMillis();
             displayReconnectBaselineRendered = engine != null ? engine.decoderRendered : lastRendered;
             displayReconnectSawTransition = false;
@@ -3267,6 +3337,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onReconnectUsb() {
+                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
             }
 
@@ -3566,12 +3637,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (nativeHandle != 0L) {
                     NativeBridge.setAudioPlaybackEnabled(nativeHandle, enabled);
                 }
-                if (!enabled) {
-                    syncBackgroundAudioKeepAlive(false);
-                } else if (isTransportConnected() && engine != null
-                        && "streaming".equals(engine.session) && engine.audioActive) {
-                    syncBackgroundAudioKeepAlive(true);
-                }
+                syncBackgroundKeepAlive();
             }
 
             @Override
@@ -3645,6 +3711,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onReconnectSession() {
+                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
             }
         };
@@ -4040,6 +4107,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             s.reconnectLastDurationMs = engine.reconnectLastDurationMs;
             s.reconnectMaxDurationMs = engine.reconnectMaxDurationMs;
             s.reconnectLastSource = engine.reconnectLastSource;
+            s.decoderPushJitter3x = engine.decoderPushJitter3x;
+            s.decoderOutJitter3x = engine.decoderOutJitter3x;
+            s.decoderWinPushJitter3x = engine.decoderWinPushJitter3x;
+            s.decoderWinOutJitter3x = engine.decoderWinOutJitter3x;
         }
         return s;
     }
@@ -4091,6 +4162,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncDisplayTrackpadTuning();
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        resetDisplayStallWatchdog();
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),
             surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         NativeBridge.setViewport(nativeHandle, surfaceWidth, surfaceHeight);
@@ -4454,6 +4527,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        resetDisplayStallWatchdog();
         lanStreamingTrustRefreshed = false;
         String resolvedIp = hostIp != null ? hostIp.trim() : "";
         int resolvedPort = port > 0 && port <= 65535 ? port : LanClientPolicy.DEFAULT_TCP_PORT;

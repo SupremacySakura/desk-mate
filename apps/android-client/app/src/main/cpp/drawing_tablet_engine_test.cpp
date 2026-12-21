@@ -229,7 +229,8 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
           deskmate::protocol::kInputCapMirrorDisplay |
           deskmate::protocol::kInputCapStylusPen |
           deskmate::protocol::kInputCapCanvasNativeTouch |
-          deskmate::protocol::kInputCapClipboardSync)};
+          deskmate::protocol::kInputCapClipboardSync |
+          deskmate::protocol::kInputCapTextInput)};
 
   deskmate::protocol::HostSession host(host_io, clock, host_cfg);
   host.set_mirror_available(true);
@@ -267,6 +268,7 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
   CHECK(initial_snap.host_supports_canvas_native_touch);
   CHECK(initial_snap.host_supports_mirror_display);
   CHECK(initial_snap.host_supports_clipboard_sync);
+  CHECK(initial_snap.host_supports_text_input);
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0U);
   CHECK((initial_snap.input_capabilities &
@@ -640,6 +642,90 @@ void test_live_engine_mic_uplink_generation_gate() {
                                     1, deskmate::protocol::kAudioFlagUplinkMic));
 }
 
+void test_live_engine_text_input_fifo_and_teardown() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::NativeVirtualHid,
+      static_cast<std::uint16_t>(deskmate::protocol::kInputCapHidKeyboard |
+                                 deskmate::protocol::kInputCapTextInput)};
+
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.start();
+
+  ANativeWindow fake_window;
+  deskmate::android::ClientEngine engine;
+  std::string start_err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
+
+  bool sent_idr = false;
+  const bool streaming = pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  });
+  CHECK(streaming);
+  CHECK(engine.snapshot().host_supports_text_input);
+
+  // Validation rejects empty, invalid UTF-8, and oversized payloads.
+  CHECK(!engine.send_text_input(""));
+  CHECK(!engine.send_text_input("bad\xED\xA0\x80"));
+  CHECK(!engine.send_text_input(
+      std::string(deskmate::protocol::kMaxTextInputBytes + 1U, 'x')));
+
+  // Interleave HID key input with TextInput (0x1D) and verify delivery.
+  CHECK(engine.send_input(
+      static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 1,
+      0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
+  CHECK(engine.send_text_input("你好🚀"));
+  CHECK(engine.send_input(
+      static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 0,
+      0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
+
+  std::vector<deskmate::protocol::InputEvent> host_keys;
+  std::vector<deskmate::protocol::TextInputMessage> host_texts;
+  CHECK(pump_until(host, [&]() {
+    auto kb = host.take_input_events();
+    host_keys.insert(host_keys.end(), kb.begin(), kb.end());
+    auto tb = host.take_text_input_messages();
+    host_texts.insert(host_texts.end(), tb.begin(), tb.end());
+    return host_keys.size() >= 2 && host_texts.size() >= 1;
+  }));
+  CHECK(host_texts[0].text == "你好🚀");
+
+  // Teardown must clear host capabilities and reject subsequent text input.
+  engine.request_stop();
+  host_io.cancel();
+  ::shutdown(sv[0], SHUT_RDWR);
+  ::shutdown(sv[1], SHUT_RDWR);
+  engine.stop();
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+
+  CHECK(!engine.snapshot().host_supports_text_input);
+  CHECK(!engine.send_text_input("after_stop"));
+}
+
 }  // namespace
 
 int main() {
@@ -648,6 +734,7 @@ int main() {
   test_diagnostic_bitrate_separation_and_reset();
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();
+  test_live_engine_text_input_fifo_and_teardown();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android drawing tablet engine test(s) failed\n",
                  failures);

@@ -1,6 +1,7 @@
 package dev.deskmate.client;
 
 import android.view.Surface;
+import java.nio.charset.StandardCharsets;
 
 final class NativeBridge {
     static {
@@ -85,6 +86,15 @@ final class NativeBridge {
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);
+
+    static native boolean sendTextInputUtf8(long handle, byte[] utf8Bytes);
+
+    static boolean sendTextInput(long handle, String text) {
+        if (handle == 0L || text == null || text.isEmpty()) {
+            return false;
+        }
+        return sendTextInputUtf8(handle, text.getBytes(StandardCharsets.UTF_8));
+    }
 
     static native boolean sendPenInput(long handle, int phase, int flags,
                                        float x, float y, float pressure,

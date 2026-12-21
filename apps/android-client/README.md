@@ -57,7 +57,7 @@ bash apps/common/tests/run_android_io_test.sh
 bash apps/common/tests/run_android_logic_test.sh
 ```
 
-- `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约，以及 `ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程（NDK 编包仍需在装有 NDK 的机器上执行）。
+- `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）。
 - `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
 
 ## 结构
@@ -67,8 +67,11 @@ app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 单次许可�
 app/src/main/cpp/client_engine.cpp              单线程顺序 DeviceSession 驱动、工作模式热切换（含 DrawingTablet）、原始 HID/触控板/手写笔直通、Touch Bar 协议与音频空闲回收
 app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java        USB 授权、授权后读取主机序列号、主动断开与 handle 所有权
-app/src/main/java/.../BackgroundAudioKeeper.java 后台音频保活状态协调器（仅音频串流期间激活，对齐鸿蒙端）
-app/src/main/java/.../BackgroundAudioService.java mediaPlayback 前台服务、MediaSession 媒体通知与 PARTIAL_WAKE_LOCK
+app/src/main/java/.../BackgroundAudioKeeper.java 后台保活状态协调器（全 4 模式维持 connectedDevice，音频活跃且开关开启时叠加 mediaPlayback + MediaSession，对齐鸿蒙端）
+app/src/main/java/.../BackgroundAudioService.java connectedDevice|mediaPlayback 前台服务、按需 MediaSession 媒体通知与 PARTIAL_WAKE_LOCK（零后台录音）
+app/src/main/java/.../BackgroundKeepAlivePolicy.java 纯 Java 全 4 模式后台保活策略（区分 USB / Wi-Fi 通知文案与精确 FGS 类型掩码）
+app/src/main/java/.../DisplayRecoveryWatchdog.java 纯 Java USB/LAN 显示卡死看门狗（2500ms 单次本地恢复宽限 + 1500ms 近期活动窗）
+app/src/main/java/.../DisplayAutoReconnectPolicy.java 纯 Java 自动软重连额度策略（单周期封顶 1 次，需 ≥30 帧且 ≥5000ms 健康渲染重置）
 app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖屏/自动横屏、键鼠与数位板模式沉浸横屏与安全区视口计算
 app/src/main/java/.../UiModels.java             UI 状态、工作模式与主机历史模型、指针/滚动倍率编码与橡皮筋阻尼工具
 app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键鼠/数位板热切换、主机历史持久化与 5 级退避自动重连
@@ -139,7 +142,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   - **笔手并行双指画布手势（含 10 秒笔激活门控）**：纯数位板支持双指缩放/平移（复用 `TrackpadSurface` 通道）、双指轻点撤销（`⌘Z` / `Ctrl+Z`）与三指轻点重做（`⇧⌘Z` / `Ctrl+Y`），并屏蔽单指误触、大面积掌压与落笔期间的多指干扰；触发撤销/重做时在顶部展示克制的 Quiet Squircle 轻提示胶囊（遵循系统减弱动态效果）；数位屏直画默认仅在用笔后 10 秒内激活撤销/重做拦截（可在设置切换为「始终启用」或在纯数位板顶栏快捷开关），确保日常纯手指浏览绝不误触。
 - 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率 + 自定义 Touch Bar 场景入口）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
 - Mac 停止串流服务时，扩展屏、镜像、键盘与触控板和数位板模式都会返回首页。
-- 后台音频保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `mediaPlayback` 类型 `BackgroundAudioService`，并由 `BackgroundAudioKeeper` 绑定 `engine.audioActive` 状态；仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与 `PARTIAL_WAKE_LOCK` 以维持后台及熄屏播放，音频空闲 3 秒关闭 `AAudio` 或断开 USB 时自动停止服务并释放唤醒锁（Android 13+ 首次开启音频路由时按需申请通知权限，Android 12+ 后台限制触发时于返回前台自动补启）。
+- 后台保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `connectedDevice|mediaPlayback` 类型 `BackgroundAudioService`（零新增权限、零 `microphone` 后台类型、零后台录音）。已连接且处于全部 4 个工作模式（扩展副屏、镜像主屏、键盘与触控板、数位板）期间自动维持 `connectedDevice` 前台服务保活；仅在 `audioActive && audioOutputEnabled` 时动态叠加 `mediaPlayback` 与 `MediaSession`，停播或关闭音频开关立即回落并释放 `MediaSession`；通知按当前传输通道（USB / Wi-Fi）如实展示；断连、返回首页、`onDestroy` 或 `onTaskRemoved` 立即停服撤通知；Android 12+ 后台启动受限时于返回前台自动补启。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。
 - 纯 USB 零权限跨端文本剪贴板同步（对齐鸿蒙版，不新增 `AndroidManifest.xml` 权限）：
   - **电脑 → 平板/手机（自动）**：`ClientEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `jni_bridge.cpp` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。

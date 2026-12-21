@@ -479,6 +479,29 @@ Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendTextInputUtf8(JNIEnv* env, jobject,
+                                                        jlong handle,
+                                                        jbyteArray utf8_bytes) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr || utf8_bytes == nullptr) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(utf8_bytes);
+  if (len <= 0 ||
+      static_cast<std::size_t>(len) > deskmate::protocol::kMaxTextInputBytes) {
+    return JNI_FALSE;
+  }
+  std::string utf8(static_cast<std::size_t>(len), '\0');
+  env->GetByteArrayRegion(utf8_bytes, 0, len,
+                          reinterpret_cast<jbyte*>(utf8.data()));
+  if (env->ExceptionCheck() == JNI_TRUE) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+  return engine->send_text_input(utf8) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendPenInput(JNIEnv*, jobject, jlong handle,
                                                    jint phase, jint flags,
                                                    jfloat x, jfloat y,
@@ -888,6 +911,23 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
   append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
   append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
+  append_json_u64_field(json, "decoderPushJitter2x",
+                        snapshot.decoder_push_jitter_2x);
+  append_json_u64_field(json, "decoderPushJitter3x",
+                        snapshot.decoder_push_jitter_3x);
+  append_json_u64_field(json, "decoderOutJitter2x",
+                        snapshot.decoder_out_jitter_2x);
+  append_json_u64_field(json, "decoderOutJitter3x",
+                        snapshot.decoder_out_jitter_3x);
+  append_json_u64_field(json, "decoderWinPushJitter2x",
+                        snapshot.decoder_win_push_jitter_2x);
+  append_json_u64_field(json, "decoderWinPushJitter3x",
+                        snapshot.decoder_win_push_jitter_3x);
+  append_json_u64_field(json, "decoderWinOutJitter2x",
+                        snapshot.decoder_win_out_jitter_2x);
+  append_json_u64_field(json, "decoderWinOutJitter3x",
+                        snapshot.decoder_win_out_jitter_3x);
+  append_json_u64_field(json, "decoderRecoveries", snapshot.decoder_recoveries);
   append_json_double_field(json, "decodeAvgMs", snapshot.decode_avg_ms);
   append_json_double_field(json, "linkRttMs", snapshot.link_rtt_ms);
   append_json_u64_field(json, "decoderOpens", snapshot.decoder_opens);
@@ -936,6 +976,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_hdr10);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
+  append_json_bool_field(json, "hostSupportsTextInput",
+                         snapshot.host_supports_text_input);
   append_json_bool_field(json, "hostSupportsMicUplink",
                          snapshot.host_supports_mic_uplink);
   append_json_bool_field(json, "micRequested", snapshot.mic_requested);

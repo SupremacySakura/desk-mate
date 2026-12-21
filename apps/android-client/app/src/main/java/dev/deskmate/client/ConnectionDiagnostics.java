@@ -92,6 +92,155 @@ final class ConnectionDiagnostics {
         long reconnectLastDurationMs;
         long reconnectMaxDurationMs;
         String reconnectLastSource = "";
+        long decoderPushJitter3x;
+        long decoderOutJitter3x;
+        long decoderWinPushJitter3x;
+        long decoderWinOutJitter3x;
+    }
+
+    static final class HealthInput {
+        boolean connected;
+        boolean frameReady;
+        String channelLabel = "USB";
+        double rttMs = -1.0;
+        double lossPct;
+        int fps;
+        double targetRefreshHz = 60.0;
+        double decoderOutMaxGapMs;
+        double decoderPushMaxGapMs;
+        long decoderOutJitter3x;
+        long decoderPushJitter3x;
+        boolean waitingForKeyframe;
+        boolean recovering;
+    }
+
+    static final class HealthResult {
+        final int stabilityPct;
+        final String title;
+        final String subtitle;
+        final boolean isUnstable;
+        final boolean hasSevereJitter;
+        final boolean hasModerateJitter;
+        final double worstGapMs;
+
+        HealthResult(int stabilityPct, String title, String subtitle,
+                     boolean isUnstable, boolean hasSevereJitter,
+                     boolean hasModerateJitter, double worstGapMs) {
+            this.stabilityPct = stabilityPct;
+            this.title = title;
+            this.subtitle = subtitle;
+            this.isUnstable = isUnstable;
+            this.hasSevereJitter = hasSevereJitter;
+            this.hasModerateJitter = hasModerateJitter;
+            this.worstGapMs = worstGapMs;
+        }
+    }
+
+    static HealthResult evaluateConnectionHealth(HealthInput input) {
+        if (input == null || !input.connected) {
+            return new HealthResult(
+                -1,
+                "● 等待连接",
+                "请使用 USB 数据线直连，或在首页通过局域网配对电脑",
+                false, false, false, 0.0);
+        }
+
+        final double rawHz = input.targetRefreshHz > 0.0 ? input.targetRefreshHz : 60.0;
+        final double effectiveHz = Math.max(24.0, Math.min(240.0,
+            rawHz >= 1000.0 ? rawHz / 100.0 : rawHz));
+        final double idealIntervalMs = 1000.0 / effectiveHz;
+        final double outMax = Math.max(0.0, input.decoderOutMaxGapMs);
+        final double pushMax = Math.max(0.0, input.decoderPushMaxGapMs);
+        final double worstGapMs = Math.max(outMax, pushMax);
+        final long outJitter3x = Math.max(0L, input.decoderOutJitter3x);
+        final long pushJitter3x = Math.max(0L, input.decoderPushJitter3x);
+        final long maxJitter3x = Math.max(outJitter3x, pushJitter3x);
+        final double loss = Math.max(0.0, input.lossPct);
+        final boolean activeDynamicStream = input.frameReady && input.fps >= 15;
+        final boolean singleIdleWakeSpike =
+            worstGapMs >= 500.0 && loss < 0.5 && maxJitter3x <= 1L;
+        final boolean severeJitter =
+            activeDynamicStream
+                && worstGapMs >= Math.max(35.0, idealIntervalMs * 3.0)
+                && !singleIdleWakeSpike;
+        final boolean moderateJitter =
+            activeDynamicStream
+                && !severeJitter
+                && !singleIdleWakeSpike
+                && worstGapMs >= Math.max(26.0, idealIntervalMs * 2.2);
+
+        int stabilityPct = Math.max(0, Math.min(100, (int) Math.round(100.0 - loss)));
+        if (input.recovering || input.waitingForKeyframe) {
+            stabilityPct = Math.min(stabilityPct, 70);
+        } else if (severeJitter) {
+            final int excessPenalty = Math.min(25,
+                (int) Math.round((worstGapMs / idealIntervalMs - 2.0) * 5.0));
+            stabilityPct = Math.min(stabilityPct, Math.max(40, 85 - excessPenalty));
+        } else if (moderateJitter) {
+            stabilityPct = Math.min(stabilityPct, 91);
+        }
+
+        final String ch = (input.channelLabel != null && !input.channelLabel.isEmpty())
+            ? input.channelLabel : "USB";
+        if (input.waitingForKeyframe || input.recovering) {
+            return new HealthResult(
+                stabilityPct,
+                "● 存在波动",
+                input.waitingForKeyframe
+                    ? (ch + " · 正在等待关键帧恢复画面")
+                    : (ch + " · 正在恢复画面连接"),
+                true, severeJitter, moderateJitter, worstGapMs);
+        }
+
+        if (severeJitter) {
+            return new HealthResult(
+                stabilityPct,
+                "● 存在波动",
+                String.format(Locale.US, "%s · 帧间隔波动较大（峰值 %.1f ms）", ch, worstGapMs),
+                true, true, false, worstGapMs);
+        }
+
+        if (input.frameReady && !moderateJitter
+                && (input.rttMs < 0.0 || input.rttMs <= 15.0)
+                && stabilityPct >= 98) {
+            return new HealthResult(
+                stabilityPct,
+                "● 连接非常稳定",
+                input.fps > 0
+                    ? (ch + " · " + input.fps + " FPS 流畅运行")
+                    : (ch + " · 正在同步画面参数"),
+                false, false, false, worstGapMs);
+        }
+
+        if (input.frameReady
+                && (input.rttMs < 0.0 || input.rttMs <= 35.0)
+                && stabilityPct >= 91) {
+            final String subtitle;
+            if (moderateJitter) {
+                subtitle = String.format(Locale.US,
+                    "%s · %s帧间隔偶有波动（峰值 %.1f ms）",
+                    ch,
+                    input.fps > 0 ? (input.fps + " FPS · ") : "",
+                    worstGapMs);
+            } else {
+                subtitle = input.fps > 0
+                    ? (ch + " · " + input.fps + " FPS 稳定运行")
+                    : (ch + " · 正在同步画面参数");
+            }
+            return new HealthResult(
+                stabilityPct,
+                "● 连接良好",
+                subtitle,
+                false, false, moderateJitter, worstGapMs);
+        }
+
+        return new HealthResult(
+            stabilityPct,
+            "● 存在波动",
+            input.frameReady && input.fps > 0
+                ? (ch + " · " + input.fps + " FPS · 链路存在波动")
+                : (ch + " · 正在同步画面参数"),
+            true, false, moderateJitter, worstGapMs);
     }
 
     static final class Attribution {
@@ -318,7 +467,12 @@ final class ConnectionDiagnostics {
           .append(" completed=").append(s.reconnectCompleted)
           .append(" lastMs=").append(s.reconnectLastDurationMs)
           .append(" maxMs=").append(s.reconnectMaxDurationMs)
-          .append(" lastSource=").append(s.reconnectLastSource.isEmpty() ? "none" : s.reconnectLastSource);
+          .append(" lastSource=").append(s.reconnectLastSource.isEmpty() ? "none" : s.reconnectLastSource)
+          .append("\n");
+        sb.append("Jitter3x: out=").append(s.decoderOutJitter3x)
+          .append("(win=").append(s.decoderWinOutJitter3x).append(")")
+          .append(" push=").append(s.decoderPushJitter3x)
+          .append("(win=").append(s.decoderWinPushJitter3x).append(")");
         return sb.toString();
     }
 }

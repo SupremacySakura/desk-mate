@@ -202,6 +202,10 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   last_render_target_ns_ = 0;
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard lock(jitter_mutex_);
+    jitter_tracker_.Reset(config.frame_rate);
+  }
   needs_keyframe_request_.store(false, std::memory_order_release);
   pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
@@ -212,6 +216,10 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   }
   if (counters_ != nullptr) {
     counters_->decode_avg_us.store(-1, std::memory_order_relaxed);
+    counters_->win_push_jitter_2x.store(0, std::memory_order_relaxed);
+    counters_->win_push_jitter_3x.store(0, std::memory_order_relaxed);
+    counters_->win_out_jitter_2x.store(0, std::memory_order_relaxed);
+    counters_->win_out_jitter_3x.store(0, std::memory_order_relaxed);
   }
   width_.store(config.width, std::memory_order_relaxed);
   height_.store(config.height, std::memory_order_relaxed);
@@ -267,6 +275,13 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
              !win_push_max_ns_.compare_exchange_weak(cur_max, gap, std::memory_order_relaxed)) {
       }
     }
+    std::lock_guard lock(jitter_mutex_);
+    jitter_tracker_.OnPush(now_ns);
+    const auto jsnap = jitter_tracker_.snapshot();
+    counters_->win_push_jitter_2x.store(jsnap.win_push_jitter_2x_frames,
+                                        std::memory_order_relaxed);
+    counters_->win_push_jitter_3x.store(jsnap.win_push_jitter_3x_frames,
+                                        std::memory_order_relaxed);
   }
   if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
     // Feeding a P-frame before the first IDR produces no output and can
@@ -460,6 +475,31 @@ void VideoDecoder::output_loop() {
             }
           }
         }
+        bool jitter_window_rolled = false;
+        DecoderJitterSnapshot jsnap{};
+        {
+          std::lock_guard lock(jitter_mutex_);
+          jitter_window_rolled = jitter_tracker_.OnOutput(now_ns);
+          jsnap = jitter_tracker_.snapshot();
+        }
+        counters_->win_push_jitter_2x.store(jsnap.win_push_jitter_2x_frames,
+                                            std::memory_order_relaxed);
+        counters_->win_push_jitter_3x.store(jsnap.win_push_jitter_3x_frames,
+                                            std::memory_order_relaxed);
+        counters_->win_out_jitter_2x.store(jsnap.win_out_jitter_2x_frames,
+                                           std::memory_order_relaxed);
+        counters_->win_out_jitter_3x.store(jsnap.win_out_jitter_3x_frames,
+                                           std::memory_order_relaxed);
+        if (jitter_window_rolled) {
+          counters_->push_jitter_2x.store(jsnap.push_jitter_2x_frames,
+                                          std::memory_order_relaxed);
+          counters_->push_jitter_3x.store(jsnap.push_jitter_3x_frames,
+                                          std::memory_order_relaxed);
+          counters_->out_jitter_2x.store(jsnap.out_jitter_2x_frames,
+                                         std::memory_order_relaxed);
+          counters_->out_jitter_3x.store(jsnap.out_jitter_3x_frames,
+                                         std::memory_order_relaxed);
+        }
         if (win_start_ns == 0) {
           win_start_ns = now_ns;
         }
@@ -560,6 +600,14 @@ VideoDecoder::Stats VideoDecoder::stats() const {
   copy.out_avg_gap_ms = static_cast<double>(counters_->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.out_max_gap_ms = static_cast<double>(counters_->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.frames_5s = counters_->frames_5s.load(std::memory_order_relaxed);
+  copy.push_jitter_2x = counters_->push_jitter_2x.load(std::memory_order_relaxed);
+  copy.push_jitter_3x = counters_->push_jitter_3x.load(std::memory_order_relaxed);
+  copy.out_jitter_2x = counters_->out_jitter_2x.load(std::memory_order_relaxed);
+  copy.out_jitter_3x = counters_->out_jitter_3x.load(std::memory_order_relaxed);
+  copy.win_push_jitter_2x = counters_->win_push_jitter_2x.load(std::memory_order_relaxed);
+  copy.win_push_jitter_3x = counters_->win_push_jitter_3x.load(std::memory_order_relaxed);
+  copy.win_out_jitter_2x = counters_->win_out_jitter_2x.load(std::memory_order_relaxed);
+  copy.win_out_jitter_3x = counters_->win_out_jitter_3x.load(std::memory_order_relaxed);
   const std::int64_t decode_us = counters_->decode_avg_us.load(std::memory_order_relaxed);
   copy.decode_avg_ms = decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
   return copy;
