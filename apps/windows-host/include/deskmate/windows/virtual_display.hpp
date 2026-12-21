@@ -55,6 +55,38 @@ struct VirtualDisplayCreateBackoff {
 [[nodiscard]] std::int64_t virtual_display_create_backoff_ms(
     int consecutive_failures) noexcept;
 
+// Pure decision result for rolling back a virtual-display instance that was
+// created but never exposed a usable monitor. The Windows backend feeds the
+// actual IOCTL/pipe results into this helper; tests exercise the same
+// production helper without requiring Win32 or a display driver.
+struct VirtualDisplayRollbackInput {
+  VirtualDisplayBackend backend{VirtualDisplayBackend::None};
+  bool instance_tracked{false};
+  bool handle_available{false};
+  bool remove_ok{false};
+  bool update_ok{false};
+  bool mtt_command_ok{false};
+  int parsec_index{-1};
+  int mtt_count_before{0};
+  std::uint32_t remove_error_code{0};
+  std::uint32_t update_error_code{0};
+  std::uint32_t mtt_error_code{0};
+  std::string mtt_response;
+};
+
+struct VirtualDisplayRollbackDecision {
+  bool attempted{false};
+  bool erase_managed{false};
+  bool keep_managed{false};
+  bool decrement_mtt_count{false};
+  bool rolled_back{false};
+  int mtt_count_after{0};
+  std::string log_suffix;
+};
+
+[[nodiscard]] VirtualDisplayRollbackDecision decide_virtual_display_rollback(
+    const VirtualDisplayRollbackInput& input);
+
 struct DisplayModeCandidate {
   int width{};
   int height{};

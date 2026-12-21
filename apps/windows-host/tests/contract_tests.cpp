@@ -1222,6 +1222,144 @@ void test_virtual_display_rollback_and_backoff_helpers() {
   CHECK(exposure_failed.find("未检测到") == std::string::npos);
   CHECK(exposure_failed.find("已安装") != std::string::npos);
   CHECK(exposure_failed.find("回滚") != std::string::npos);
+  CHECK(exposure_failed.find("已回滚") == std::string::npos);
+
+  // Rollback decisions are pure and are called by the real Parsec VDD and
+  // MttVDD failure paths. Only a fully successful cleanup may drop the
+  // managed entry and report success; any failure must preserve tracking.
+  VirtualDisplayRollbackInput parsec_ok;
+  parsec_ok.backend = VirtualDisplayBackend::ParsecVdd;
+  parsec_ok.instance_tracked = true;
+  parsec_ok.handle_available = true;
+  parsec_ok.remove_ok = true;
+  parsec_ok.update_ok = true;
+  parsec_ok.parsec_index = 3;
+  const VirtualDisplayRollbackDecision parsec_ok_decision =
+      decide_virtual_display_rollback(parsec_ok);
+  CHECK(parsec_ok_decision.attempted);
+  CHECK(parsec_ok_decision.erase_managed);
+  CHECK(!parsec_ok_decision.keep_managed);
+  CHECK(parsec_ok_decision.rolled_back);
+  CHECK(parsec_ok_decision.log_suffix.find("已回滚该实例") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_REMOVE") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_UPDATE") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_remove_failed = parsec_ok;
+  parsec_remove_failed.remove_ok = false;
+  parsec_remove_failed.remove_error_code = 5;
+  const VirtualDisplayRollbackDecision parsec_remove_failed_decision =
+      decide_virtual_display_rollback(parsec_remove_failed);
+  CHECK(parsec_remove_failed_decision.attempted);
+  CHECK(!parsec_remove_failed_decision.erase_managed);
+  CHECK(parsec_remove_failed_decision.keep_managed);
+  CHECK(!parsec_remove_failed_decision.rolled_back);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("保留在托管列表中") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("Win32=5") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+  CHECK((exposure_failed + parsec_remove_failed_decision.log_suffix)
+            .find("已回滚") == std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_update_failed = parsec_ok;
+  parsec_update_failed.update_ok = false;
+  parsec_update_failed.update_error_code = 31;
+  const VirtualDisplayRollbackDecision parsec_update_failed_decision =
+      decide_virtual_display_rollback(parsec_update_failed);
+  CHECK(!parsec_update_failed_decision.erase_managed);
+  CHECK(parsec_update_failed_decision.keep_managed);
+  CHECK(!parsec_update_failed_decision.rolled_back);
+  CHECK(parsec_update_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("Win32=31") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_no_handle = parsec_ok;
+  parsec_no_handle.handle_available = false;
+  const VirtualDisplayRollbackDecision parsec_no_handle_decision =
+      decide_virtual_display_rollback(parsec_no_handle);
+  CHECK(!parsec_no_handle_decision.attempted);
+  CHECK(!parsec_no_handle_decision.erase_managed);
+  CHECK(parsec_no_handle_decision.keep_managed);
+  CHECK(!parsec_no_handle_decision.rolled_back);
+  CHECK(parsec_no_handle_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("句柄不可用") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_untracked = parsec_ok;
+  parsec_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision parsec_untracked_decision =
+      decide_virtual_display_rollback(parsec_untracked);
+  CHECK(!parsec_untracked_decision.attempted);
+  CHECK(!parsec_untracked_decision.erase_managed);
+  CHECK(!parsec_untracked_decision.keep_managed);
+  CHECK(!parsec_untracked_decision.rolled_back);
+  CHECK(parsec_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_ok;
+  mtt_ok.backend = VirtualDisplayBackend::MttVdd;
+  mtt_ok.instance_tracked = true;
+  mtt_ok.mtt_command_ok = true;
+  mtt_ok.mtt_count_before = 3;
+  const VirtualDisplayRollbackDecision mtt_ok_decision =
+      decide_virtual_display_rollback(mtt_ok);
+  CHECK(mtt_ok_decision.attempted);
+  CHECK(mtt_ok_decision.erase_managed);
+  CHECK(!mtt_ok_decision.keep_managed);
+  CHECK(mtt_ok_decision.decrement_mtt_count);
+  CHECK(mtt_ok_decision.rolled_back);
+  CHECK(mtt_ok_decision.mtt_count_after == 2);
+  CHECK(mtt_ok_decision.log_suffix.find("已回滚") != std::string::npos);
+  CHECK(mtt_ok_decision.log_suffix.find("SETDISPLAYCOUNT 2") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_failed = mtt_ok;
+  mtt_failed.mtt_command_ok = false;
+  mtt_failed.mtt_error_code = 109;
+  mtt_failed.mtt_response = "ERR busy";
+  const VirtualDisplayRollbackDecision mtt_failed_decision =
+      decide_virtual_display_rollback(mtt_failed);
+  CHECK(mtt_failed_decision.attempted);
+  CHECK(!mtt_failed_decision.erase_managed);
+  CHECK(mtt_failed_decision.keep_managed);
+  CHECK(!mtt_failed_decision.decrement_mtt_count);
+  CHECK(!mtt_failed_decision.rolled_back);
+  CHECK(mtt_failed_decision.mtt_count_after == 3);
+  CHECK(mtt_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("Win32=109") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("ERR busy") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_untracked = mtt_ok;
+  mtt_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision mtt_untracked_decision =
+      decide_virtual_display_rollback(mtt_untracked);
+  CHECK(!mtt_untracked_decision.attempted);
+  CHECK(!mtt_untracked_decision.erase_managed);
+  CHECK(!mtt_untracked_decision.decrement_mtt_count);
+  CHECK(!mtt_untracked_decision.rolled_back);
+  CHECK(mtt_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
 
   // Backoff: consecutive failures grow the delay (capped), a fresh failure
   // blocks immediate retries, and success resets the state.

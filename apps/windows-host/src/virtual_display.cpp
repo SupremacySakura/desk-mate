@@ -86,8 +86,15 @@ HANDLE open_parsec_vdd_handle() {
 }
 
 bool parsec_vdd_ioctl(HANDLE handle, DWORD code, const void* data,
-                      DWORD data_size, int* out_value) {
+                      DWORD data_size, int* out_value,
+                      DWORD* out_error = nullptr) {
+  if (out_error != nullptr) {
+    *out_error = ERROR_SUCCESS;
+  }
   if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
+    if (out_error != nullptr) {
+      *out_error = ERROR_INVALID_HANDLE;
+    }
     return false;
   }
   BYTE in_buf[32]{};
@@ -98,23 +105,36 @@ bool parsec_vdd_ioctl(HANDLE handle, DWORD code, const void* data,
   OVERLAPPED ov{};
   ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (ov.hEvent == nullptr) {
+    if (out_error != nullptr) {
+      *out_error = GetLastError();
+    }
     return false;
   }
   int out_buf = 0;
   DWORD bytes_ret = 0;
   BOOL ok = DeviceIoControl(handle, code, in_buf, sizeof(in_buf), &out_buf,
                             sizeof(out_buf), &bytes_ret, &ov);
+  DWORD last_error = ERROR_SUCCESS;
   if (!ok) {
-    const DWORD err = GetLastError();
-    if (err == ERROR_IO_PENDING) {
+    last_error = GetLastError();
+    if (last_error == ERROR_IO_PENDING) {
       const DWORD wait = WaitForSingleObject(ov.hEvent, 1500);
-      ok = (wait == WAIT_OBJECT_0) &&
-           GetOverlappedResult(handle, &ov, &bytes_ret, FALSE);
+      if (wait == WAIT_OBJECT_0) {
+        ok = GetOverlappedResult(handle, &ov, &bytes_ret, FALSE);
+        if (!ok) {
+          last_error = GetLastError();
+        }
+      } else {
+        last_error = (wait == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+      }
     }
   }
   CloseHandle(ov.hEvent);
   if (ok && out_value != nullptr) {
     *out_value = out_buf;
+  }
+  if (!ok && out_error != nullptr) {
+    *out_error = last_error;
   }
   return ok != FALSE;
 }
@@ -272,11 +292,18 @@ bool register_parsec_custom_resolution(int width, int height, int refresh_hz,
   return false;
 }
 
-bool send_mtt_vdd_command(const std::string& command, std::string& response) {
+bool send_mtt_vdd_command(const std::string& command, std::string& response,
+                          DWORD* out_error = nullptr) {
+  if (out_error != nullptr) {
+    *out_error = ERROR_SUCCESS;
+  }
   response.clear();
   HANDLE pipe = CreateFileW(kMttVddPipeName, GENERIC_READ | GENERIC_WRITE, 0,
                             nullptr, OPEN_EXISTING, 0, nullptr);
   if (pipe == INVALID_HANDLE_VALUE) {
+    if (out_error != nullptr) {
+      *out_error = GetLastError();
+    }
     return false;
   }
   std::string payload = command;
@@ -287,6 +314,9 @@ bool send_mtt_vdd_command(const std::string& command, std::string& response) {
   const BOOL w_ok = WriteFile(pipe, payload.data(),
                               static_cast<DWORD>(payload.size()), &written,
                               nullptr);
+  if (!w_ok && out_error != nullptr) {
+    *out_error = GetLastError();
+  }
   if (w_ok) {
     char buf[512]{};
     DWORD read = 0;
@@ -948,17 +978,34 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
           it != managed_.end() &&
           it->second.backend == VirtualDisplayBackend::ParsecVdd &&
           it->second.parsec_index == vdd_index;
-      if (still_managed) {
-        managed_.erase(it);
-        HANDLE live_parsec = static_cast<HANDLE>(parsec_handle_);
-        if (live_parsec != nullptr && live_parsec != INVALID_HANDLE_VALUE) {
-          const std::uint16_t wire = parsec_vdd_index_wire(
-              static_cast<std::uint16_t>(vdd_index));
-          (void)parsec_vdd_ioctl(live_parsec, kVddIoctlRemove, &wire,
-                                 sizeof(wire), nullptr);
-          (void)parsec_vdd_ioctl(live_parsec, kVddIoctlUpdate, nullptr, 0,
-                                 nullptr);
+      VirtualDisplayRollbackInput rollback_input;
+      rollback_input.backend = VirtualDisplayBackend::ParsecVdd;
+      rollback_input.instance_tracked = still_managed;
+      rollback_input.parsec_index = vdd_index;
+      HANDLE live_parsec = static_cast<HANDLE>(parsec_handle_);
+      rollback_input.handle_available =
+          live_parsec != nullptr && live_parsec != INVALID_HANDLE_VALUE;
+      if (rollback_input.instance_tracked &&
+          rollback_input.handle_available) {
+        const std::uint16_t wire = parsec_vdd_index_wire(
+            static_cast<std::uint16_t>(vdd_index));
+        DWORD remove_error = ERROR_SUCCESS;
+        rollback_input.remove_ok =
+            parsec_vdd_ioctl(live_parsec, kVddIoctlRemove, &wire, sizeof(wire),
+                             nullptr, &remove_error);
+        rollback_input.remove_error_code = remove_error;
+        if (rollback_input.remove_ok) {
+          DWORD update_error = ERROR_SUCCESS;
+          rollback_input.update_ok =
+              parsec_vdd_ioctl(live_parsec, kVddIoctlUpdate, nullptr, 0,
+                               nullptr, &update_error);
+          rollback_input.update_error_code = update_error;
         }
+      }
+      const VirtualDisplayRollbackDecision rollback =
+          decide_virtual_display_rollback(rollback_input);
+      if (rollback.erase_managed && still_managed) {
+        managed_.erase(it);
       }
       bool any_parsec = false;
       for (const auto& [id, item] : managed_) {
@@ -979,7 +1026,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         log_out += "；" + topology_error;
       }
       log_out += "；" + virtual_display_create_failure_text(true) +
-                 "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+                 rollback.log_suffix;
       return 0;
     }
 
@@ -1085,13 +1132,27 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       const bool still_managed =
           it != managed_.end() &&
           it->second.backend == VirtualDisplayBackend::MttVdd;
-      if (still_managed) {
+      VirtualDisplayRollbackInput rollback_input;
+      rollback_input.backend = VirtualDisplayBackend::MttVdd;
+      rollback_input.instance_tracked = still_managed;
+      rollback_input.mtt_count_before = mtt_managed_count_;
+      std::string rollback_resp;
+      DWORD rollback_error = ERROR_SUCCESS;
+      if (rollback_input.instance_tracked) {
+        rollback_input.mtt_command_ok = send_mtt_vdd_command(
+            "SETDISPLAYCOUNT " +
+                std::to_string(std::max(0, mtt_managed_count_ - 1)),
+            rollback_resp, &rollback_error);
+        rollback_input.mtt_response = rollback_resp;
+        rollback_input.mtt_error_code = rollback_error;
+      }
+      const VirtualDisplayRollbackDecision rollback =
+          decide_virtual_display_rollback(rollback_input);
+      if (rollback.erase_managed && still_managed) {
         managed_.erase(it);
-        mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
-        std::string rollback_resp;
-        (void)send_mtt_vdd_command(
-            "SETDISPLAYCOUNT " + std::to_string(mtt_managed_count_),
-            rollback_resp);
+      }
+      if (rollback.decrement_mtt_count) {
+        mtt_managed_count_ = rollback.mtt_count_after;
       }
       create_backoff_.record_failure(now_ms(), true);
 
@@ -1102,8 +1163,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
         log_out += "；" + topology_error;
       }
       log_out += "；" + virtual_display_create_failure_text(true) +
-                 "；已回滚 (SETDISPLAYCOUNT " +
-                 std::to_string(mtt_managed_count_) + ")";
+                 rollback.log_suffix;
       return 0;
     }
 

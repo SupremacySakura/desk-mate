@@ -39,7 +39,7 @@ std::string virtual_display_create_failure_text(bool driver_installed) {
            "「重试」，或切换到手动选择已有物理显示器。";
   }
   return "虚拟屏驱动已安装，但显示路径激活或新显示器暴露失败（未获得新的"
-         "扩展 HMONITOR）。已回滚创建失败的虚拟屏实例，请点击「重试」，"
+         "扩展 HMONITOR）。创建失败的虚拟屏实例将按回滚结果处理，请点击「重试」，"
          "或切换到手动选择已有物理显示器。";
 }
 
@@ -71,6 +71,79 @@ void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
   retry_after_ms =
       now_ms + virtual_display_create_backoff_ms(consecutive_failures);
   last_driver_installed = driver_installed;
+}
+
+VirtualDisplayRollbackDecision decide_virtual_display_rollback(
+    const VirtualDisplayRollbackInput& input) {
+  VirtualDisplayRollbackDecision decision;
+  decision.mtt_count_after = std::max(0, input.mtt_count_before);
+
+  if (input.backend == VirtualDisplayBackend::ParsecVdd) {
+    if (!input.instance_tracked) {
+      decision.log_suffix =
+          "；回滚失败，未找到对应的托管实例，无法执行回滚";
+      return decision;
+    }
+    if (!input.handle_available) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          "；回滚失败，实例保留在托管列表中待后续清理"
+          "（Parsec VDD 句柄不可用）";
+      return decision;
+    }
+    decision.attempted = true;
+    if (!input.remove_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          "；回滚失败，实例保留在托管列表中待后续清理"
+          "（VDD_IOCTL_REMOVE 失败，Win32=" +
+          std::to_string(input.remove_error_code) + "）";
+      return decision;
+    }
+    if (!input.update_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          "；回滚失败，实例保留在托管列表中待后续清理"
+          "（VDD_IOCTL_UPDATE 失败，Win32=" +
+          std::to_string(input.update_error_code) + "）";
+      return decision;
+    }
+    decision.erase_managed = true;
+    decision.rolled_back = true;
+    decision.log_suffix =
+        "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+    return decision;
+  }
+
+  if (input.backend == VirtualDisplayBackend::MttVdd) {
+    if (!input.instance_tracked) {
+      decision.log_suffix =
+          "；回滚失败，未找到对应的托管实例，无法执行回滚";
+      return decision;
+    }
+    decision.attempted = true;
+    if (!input.mtt_command_ok) {
+      decision.keep_managed = true;
+      decision.log_suffix =
+          "；回滚失败，实例保留在托管列表中待后续清理"
+          "（SETDISPLAYCOUNT 失败，Win32=" +
+          std::to_string(input.mtt_error_code) + "）";
+      if (!input.mtt_response.empty()) {
+        decision.log_suffix += "；响应: " + input.mtt_response;
+      }
+      return decision;
+    }
+    decision.erase_managed = true;
+    decision.decrement_mtt_count = true;
+    decision.mtt_count_after = std::max(0, input.mtt_count_before - 1);
+    decision.rolled_back = true;
+    decision.log_suffix = "；已回滚 (SETDISPLAYCOUNT " +
+                          std::to_string(decision.mtt_count_after) + ")";
+    return decision;
+  }
+
+  decision.log_suffix = "；回滚失败，未知虚拟屏后端";
+  return decision;
 }
 
 const char* display_scale_preset_id(DisplayScalePreset preset) noexcept {
