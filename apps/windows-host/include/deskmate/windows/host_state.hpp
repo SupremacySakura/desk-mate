@@ -89,6 +89,10 @@ struct HostPreferences {
   bool ui_sidebar_collapsed{false};
   bool perf_window_pinned{true};
   bool perf_window_compact{false};
+  bool perf_window_details_expanded{false};
+  bool perf_window_has_pos{false};
+  int perf_window_x{0};
+  int perf_window_y{0};
   std::vector<PairedDevice> paired_devices;
 };
 
@@ -214,7 +218,21 @@ struct ActiveSessionView {
   bool fallback_8bit{false};
   bool parsec_vdd_hdr_limited{false};
   int live_fps{};
+  int live_capture_fps{};
+  int live_encode_fps{};
+  int target_refresh_hz{};
   double live_bitrate_mbps{};
+  std::uint64_t session_generation{0};
+  std::uint32_t lan_video_stream_id{0};
+  std::uint8_t lan_key_epoch{0};
+  std::string lan_active_fallback_reason{"none"};
+  std::uint64_t mft_congestion_window_delta{0};
+  std::uint64_t idr_reject_window_delta{0};
+  std::uint64_t lan_unrecoverable_window_delta{0};
+  std::uint64_t frames_dropped_backlog_delta{0};
+  bool is_idle_static{false};
+  bool has_active_anomaly{false};
+  std::string codec_label;
   std::uint64_t input_event_count{};
   std::uint32_t display_id{};
   bool mic_enabled{false};
@@ -496,6 +514,10 @@ struct HostUiState {
   bool ui_sidebar_collapsed{false};
   bool perf_window_pinned{true};
   bool perf_window_compact{false};
+  bool perf_window_details_expanded{false};
+  bool perf_window_has_pos{false};
+  int perf_window_x{0};
+  int perf_window_y{0};
   std::string diagnostic;
   std::vector<std::string> recent_logs;
 };

@@ -2,18 +2,31 @@ import AppKit
 import Foundation
 import SwiftUI
 
+struct PerformanceMonitorSamplePayload {
+    let sample: PerformanceSample
+    let deviceName: String
+    let activeLinkID: UInt64?
+    let availableDevices: [(linkID: UInt64, name: String)]
+}
+
 final class PerformanceMonitorModel: ObservableObject {
     static let miniModeKey = "oink.perfMonitor.miniMode"
     static let pinnedKey = "oink.perfMonitor.pinned"
+    static let detailsExpandedKey = "oink.perfMonitor.detailsExpanded"
 
     @Published var ringBuffer = PerformanceSampleRingBuffer(capacity: 60)
     @Published var deviceName: String = "未连接设备"
+    @Published var availableDevices: [(linkID: UInt64, name: String)] = []
+    @Published var activeLinkID: UInt64? = nil
     @Published var isVisible: Bool = false
     @Published var isMiniMode: Bool {
         didSet { UserDefaults.standard.set(isMiniMode, forKey: Self.miniModeKey) }
     }
     @Published var isPinned: Bool {
         didSet { UserDefaults.standard.set(isPinned, forKey: Self.pinnedKey) }
+    }
+    @Published var isDetailsExpanded: Bool {
+        didSet { UserDefaults.standard.set(isDetailsExpanded, forKey: Self.detailsExpandedKey) }
     }
 
     init() {
@@ -23,11 +36,14 @@ final class PerformanceMonitorModel: ObservableObject {
         } else {
             self.isPinned = true
         }
+        self.isDetailsExpanded = UserDefaults.standard.bool(forKey: Self.detailsExpandedKey)
     }
 
-    func record(_ sample: PerformanceSample, deviceName: String) {
-        self.deviceName = deviceName
-        self.ringBuffer.append(sample)
+    func record(_ payload: PerformanceMonitorSamplePayload) {
+        self.deviceName = payload.deviceName
+        self.availableDevices = payload.availableDevices
+        self.activeLinkID = payload.activeLinkID
+        self.ringBuffer.append(payload.sample)
     }
 
     var stability: PerformanceStabilityLevel {
@@ -37,6 +53,15 @@ final class PerformanceMonitorModel: ObservableObject {
     var latest: PerformanceSample? {
         ringBuffer.latest
     }
+
+    var multiDeviceIndexLabel: String? {
+        guard availableDevices.count > 1 else { return nil }
+        if let activeLinkID,
+           let idx = availableDevices.firstIndex(where: { $0.linkID == activeLinkID }) {
+            return "\(idx + 1)/\(availableDevices.count)"
+        }
+        return "1/\(availableDevices.count)"
+    }
 }
 
 private final class BorderlessMonitorPanel: NSPanel {
@@ -45,18 +70,47 @@ private final class BorderlessMonitorPanel: NSPanel {
 }
 
 final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
-    static let expandedSize = NSSize(width: 300, height: 218)
-    static let miniSize = NSSize(width: 220, height: 40)
+    static let hasOriginKey = "oink.perfMonitor.hasOrigin"
+    static let originXKey = "oink.perfMonitor.originX"
+    static let originYKey = "oink.perfMonitor.originY"
 
     let model = PerformanceMonitorModel()
     private var panel: NSPanel?
     private var sampleTimer: Timer?
-    private let sampleProvider: () -> (PerformanceSample, String)
+    private var screenObserver: NSObjectProtocol?
+    private var preferredLinkID: UInt64?
+    private var suppressingMoveSave = false
+    private let sampleProvider: (UInt64?) -> PerformanceMonitorSamplePayload
     var onVisibilityChange: ((Bool) -> Void)?
 
-    init(sampleProvider: @escaping () -> (PerformanceSample, String)) {
+    convenience init(sampleProvider: @escaping () -> (PerformanceSample, String)) {
+        self.init { _ in
+            let (sample, name) = sampleProvider()
+            return PerformanceMonitorSamplePayload(
+                sample: sample,
+                deviceName: name,
+                activeLinkID: nil,
+                availableDevices: []
+            )
+        }
+    }
+
+    init(sampleProvider: @escaping (UInt64?) -> PerformanceMonitorSamplePayload) {
         self.sampleProvider = sampleProvider
         super.init()
+        self.screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.clampPanelToVisibleScreens()
+        }
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
     }
 
     var isVisible: Bool {
@@ -75,6 +129,7 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
         ensurePanel()
         guard let panel else { return }
         applyPanelLevelAndSize(animated: false)
+        clampPanelToVisibleScreens()
         sampleNow()
         startSampling()
         panel.orderFrontRegardless()
@@ -84,6 +139,7 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
 
     func hide() {
         stopSampling()
+        saveCurrentOrigin()
         panel?.orderOut(nil)
         model.isVisible = false
         onVisibilityChange?(false)
@@ -91,6 +147,11 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
 
     func shutdown() {
         stopSampling()
+        saveCurrentOrigin()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         panel?.close()
         panel = nil
         model.isVisible = false
@@ -102,15 +163,47 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
         applyPanelLevelAndSize(animated: !OinkThemeStore.shared.reduceMotion)
     }
 
+    func setDetailsExpanded(_ expanded: Bool) {
+        guard model.isDetailsExpanded != expanded else { return }
+        model.isDetailsExpanded = expanded
+        if !model.isMiniMode {
+            applyPanelLevelAndSize(animated: !OinkThemeStore.shared.reduceMotion)
+        }
+    }
+
     func setPinned(_ pinned: Bool) {
         model.isPinned = pinned
         panel?.level = pinned ? .floating : .normal
     }
 
+    func cycleTargetDevice() {
+        let ids = model.availableDevices.map(\.linkID)
+        guard ids.count > 1,
+              let nextID = PerformanceMonitorMetrics.nextTargetLinkID(
+                  availableLinkIDs: ids,
+                  currentLinkID: preferredLinkID ?? model.activeLinkID
+              ) else {
+            return
+        }
+        preferredLinkID = nextID
+        sampleNow()
+    }
+
+    private var currentTargetSize: NSSize {
+        PerformanceMonitorMetrics.panelSize(
+            isMini: model.isMiniMode,
+            detailsExpanded: model.isDetailsExpanded
+        )
+    }
+
+    private var visibleScreenFrames: [NSRect] {
+        NSScreen.screens.map(\.visibleFrame)
+    }
+
     private func ensurePanel() {
         guard panel == nil else { return }
-        let size = model.isMiniMode ? Self.miniSize : Self.expandedSize
-        let origin = defaultOrigin(for: size)
+        let size = currentTargetSize
+        let origin = initialOrigin(for: size)
         let panel = BorderlessMonitorPanel(
             contentRect: NSRect(origin: origin, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -134,9 +227,16 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.setMiniMode(!self.model.isMiniMode)
             },
+            onToggleDetails: { [weak self] in
+                guard let self else { return }
+                self.setDetailsExpanded(!self.model.isDetailsExpanded)
+            },
             onTogglePin: { [weak self] in
                 guard let self else { return }
                 self.setPinned(!self.model.isPinned)
+            },
+            onCycleDevice: { [weak self] in
+                self?.cycleTargetDevice()
             },
             onClose: { [weak self] in
                 self?.hide()
@@ -149,28 +249,64 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
         self.panel = panel
     }
 
-    private func defaultOrigin(for size: NSSize) -> NSPoint {
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let visible = screen.visibleFrame
-            return NSPoint(
-                x: visible.maxX - size.width - 20,
-                y: visible.minY + 24
+    private func initialOrigin(for size: NSSize) -> NSPoint {
+        let frames = visibleScreenFrames
+        let rawOrigin: NSPoint
+        if UserDefaults.standard.bool(forKey: Self.hasOriginKey) {
+            rawOrigin = NSPoint(
+                x: UserDefaults.standard.double(forKey: Self.originXKey),
+                y: UserDefaults.standard.double(forKey: Self.originYKey)
             )
+        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let visible = screen.visibleFrame
+            rawOrigin = NSPoint(
+                x: visible.maxX - size.width - 20,
+                y: visible.maxY - size.height - 24
+            )
+        } else {
+            rawOrigin = NSPoint(x: 800, y: 120)
         }
-        return NSPoint(x: 800, y: 120)
+        return PerformanceMonitorMetrics.clampedOrigin(
+            origin: rawOrigin,
+            size: size,
+            visibleFrames: frames
+        )
+    }
+
+    private func saveCurrentOrigin() {
+        guard let panel else { return }
+        UserDefaults.standard.set(true, forKey: Self.hasOriginKey)
+        UserDefaults.standard.set(Double(panel.frame.origin.x), forKey: Self.originXKey)
+        UserDefaults.standard.set(Double(panel.frame.origin.y), forKey: Self.originYKey)
+    }
+
+    private func clampPanelToVisibleScreens() {
+        guard let panel else { return }
+        let clamped = PerformanceMonitorMetrics.clampedOrigin(
+            origin: panel.frame.origin,
+            size: panel.frame.size,
+            visibleFrames: visibleScreenFrames
+        )
+        if clamped != panel.frame.origin {
+            suppressingMoveSave = true
+            panel.setFrameOrigin(clamped)
+            suppressingMoveSave = false
+            saveCurrentOrigin()
+        }
     }
 
     private func applyPanelLevelAndSize(animated: Bool) {
         guard let panel else { return }
         panel.level = model.isPinned ? .floating : .normal
-        let targetSize = model.isMiniMode ? Self.miniSize : Self.expandedSize
-        var frame = panel.frame
-        let topY = frame.maxY
-        let rightX = frame.maxX
-        frame.size = targetSize
-        frame.origin.x = rightX - targetSize.width
-        frame.origin.y = topY - targetSize.height
-        panel.setFrame(frame, display: true, animate: animated)
+        let targetFrame = PerformanceMonitorMetrics.resizedFrameAnchoringTopRight(
+            currentFrame: panel.frame,
+            targetSize: currentTargetSize,
+            visibleFrames: visibleScreenFrames
+        )
+        suppressingMoveSave = true
+        panel.setFrame(targetFrame, display: true, animate: animated)
+        suppressingMoveSave = false
+        saveCurrentOrigin()
     }
 
     private func startSampling() {
@@ -188,12 +324,19 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
     }
 
     func sampleNow() {
-        let (sample, deviceName) = sampleProvider()
-        model.record(sample, deviceName: deviceName)
+        let payload = sampleProvider(preferredLinkID)
+        preferredLinkID = payload.activeLinkID
+        model.record(payload)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard !suppressingMoveSave, panel?.isVisible == true else { return }
+        saveCurrentOrigin()
     }
 
     func windowWillClose(_ notification: Notification) {
         stopSampling()
+        saveCurrentOrigin()
         model.isVisible = false
         onVisibilityChange?(false)
     }
@@ -203,7 +346,9 @@ private struct PerformanceMonitorPanelView: View {
     @ObservedObject var model: PerformanceMonitorModel
     @ObservedObject var theme: OinkThemeStore
     let onToggleMini: () -> Void
+    let onToggleDetails: () -> Void
     let onTogglePin: () -> Void
+    let onCycleDevice: () -> Void
     let onClose: () -> Void
 
     private var stabilityColor: Color {
@@ -237,25 +382,38 @@ private struct PerformanceMonitorPanelView: View {
 
     private var miniContent: some View {
         let sample = model.latest
+        let connected = sample?.connected ?? false
+        let isLan = connected && (sample?.transportLabel.uppercased().contains("LAN") == true)
+        let hasFallback = connected && !(sample?.fallbackReason.isEmpty ?? true) && sample?.fallbackReason != "none"
+        let hasWarning = connected && (
+            hasFallback ||
+            (sample?.hasActiveAnomaly == true) ||
+            ((sample?.backlogDropDelta ?? 0) > 0) ||
+            ((sample?.backpressureDelta ?? 0) > 0) ||
+            ((sample?.idrRejectWindow ?? 0) > 0) ||
+            ((sample?.unrecoverableWindow ?? 0) > 0)
+        )
         let fpsText = "\(Int((sample?.fps ?? 0).rounded())) FPS"
         let rttText: String = {
-            guard let sample, sample.connected else { return "--" }
-            if sample.transportLabel.uppercased().contains("USB") && sample.rttMs <= 0.05 {
-                return "USB"
+            guard connected, let sample else { return "--" }
+            if isLan && sample.rttMs > 0.05 {
+                return String(format: "%.1fms", sample.rttMs)
             }
-            return String(format: "%.1f ms", sample.rttMs)
+            return "--"
         }()
-        let channelText = (sample?.connected == true) ? (sample?.transportLabel ?? "USB") : "离线"
+        let channelText = connected ? (isLan ? "LAN" : "USB") : "离线"
+        let flagText = hasFallback ? " · 回退" : (hasWarning ? " · !" : "")
+        let displayText = connected ? "\(fpsText) · \(rttText) · \(channelText)\(flagText)" : "离线 · 待连接"
 
         return HStack(spacing: 6) {
             Circle()
-                .fill(stabilityColor)
+                .fill(hasWarning ? StudioPalette.warning : stabilityColor)
                 .frame(width: 7, height: 7)
 
-            Text("\(fpsText) · \(rttText) · \(channelText)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            Text(displayText)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
-                .foregroundStyle(StudioPalette.text)
+                .foregroundStyle(hasWarning ? StudioPalette.warning : StudioPalette.text)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -282,7 +440,10 @@ private struct PerformanceMonitorPanelView: View {
             .help("关闭监测窗")
         }
         .padding(.horizontal, 11)
-        .frame(width: 220, height: 40)
+        .frame(
+            width: PerformanceMonitorMetrics.miniSize.width,
+            height: PerformanceMonitorMetrics.miniSize.height
+        )
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(StudioPalette.pop)
@@ -297,55 +458,102 @@ private struct PerformanceMonitorPanelView: View {
         let sample = model.latest
         let connected = sample?.connected ?? false
         let fpsVal = Int((sample?.fps ?? 0).rounded())
-        let rttLabel: String = {
-            guard connected, let sample else { return "--" }
-            if sample.transportLabel.uppercased().contains("USB") && sample.rttMs <= 0.05 {
-                return "USB"
-            }
-            return String(format: "%.1fms", sample.rttMs)
-        }()
-        let bitrateLabel = connected ? String(format: "%.1fM", sample?.bitrateMbps ?? 0) : "--"
-        let channelLabel = connected ? (sample?.transportLabel ?? "USB") : "未连接"
         let isLanSample = connected && (sample?.transportLabel.uppercased().contains("LAN") == true)
-        let fecText: String = {
-            guard connected, let sample else { return "60s 采样" }
+        let rttLabel = PerformanceMonitorMetrics.formatRttTile(
+            connected: connected,
+            isLan: isLanSample,
+            rttMs: sample?.rttMs ?? 0
+        )
+        let bitrateLabel = connected ? String(format: "%.1f M", sample?.bitrateMbps ?? 0) : "--"
+        let bitrateSub: String = {
+            if isLanSample, let target = sample?.targetBitrateKbps, target > 0 {
+                return String(format: "ABR %.1fM", Double(target) / 1000.0)
+            }
+            return "实时码率"
+        }()
+        let channelLabel: String = {
+            guard connected, let sample else { return "未连接" }
+            if !isLanSample { return "USB 有线" }
+            return sample.transportLabel.uppercased().contains("UDP") ? "Wi-Fi UDP+FEC" : "Wi-Fi TCP"
+        }()
+        let hasFallback = connected && !(sample?.fallbackReason.isEmpty ?? true) && sample?.fallbackReason != "none"
+        let hasWarning = connected && (
+            hasFallback ||
+            (sample?.hasActiveAnomaly == true) ||
+            ((sample?.backlogDropDelta ?? 0) > 0) ||
+            ((sample?.backpressureDelta ?? 0) > 0) ||
+            ((sample?.idrRejectWindow ?? 0) > 0) ||
+            ((sample?.unrecoverableWindow ?? 0) > 0)
+        )
+        let summaryText: String = {
+            guard connected, let sample else { return "等待接入" }
+            if hasFallback {
+                return "回退: \(sample.fallbackReason)"
+            }
+            if hasWarning && !sample.anomalySummary.isEmpty && sample.anomalySummary != "链路无异常" {
+                return sample.anomalySummary
+            }
             if isLanSample {
                 return String(format: "丢包 %.1f%% · FEC %llu", sample.lossPercent, sample.fecRecovered)
             }
             return "有线直连"
         }()
-        let lanStatusLine: String? = {
-            guard isLanSample, let sample else { return nil }
-            var parts: [String] = []
-            if sample.targetBitrateKbps > 0 {
-                parts.append(String(format: "ABR %.1fM", Double(sample.targetBitrateKbps) / 1000.0))
-            }
-            if !sample.fallbackReason.isEmpty && sample.fallbackReason != "none" {
-                parts.append("回退: \(sample.fallbackReason)")
-            }
-            return parts.isEmpty ? nil : parts.joined(separator: " · ")
-        }()
+        let panelSize = PerformanceMonitorMetrics.panelSize(
+            isMini: false,
+            detailsExpanded: model.isDetailsExpanded
+        )
 
         return VStack(spacing: 0) {
             // Header
             HStack(spacing: 6) {
-                Circle()
-                    .fill(stabilityColor)
-                    .frame(width: 7, height: 7)
-
-                Text(model.stability.rawValue)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(stabilityTextColor)
-
-                Text("·")
-                    .font(.system(size: 11))
-                    .foregroundStyle(StudioPalette.text3)
-
-                Text(model.deviceName)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(StudioPalette.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if let indexLabel = model.multiDeviceIndexLabel {
+                    Button(action: onCycleDevice) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(stabilityColor)
+                                .frame(width: 7, height: 7)
+                            Text(model.stability.rawValue)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(stabilityTextColor)
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(StudioPalette.text3)
+                            Text(model.deviceName)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(StudioPalette.text)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text(indexLabel)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(StudioPalette.text3)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(StudioPalette.text3)
+                        }
+                        .padding(.vertical, 3)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击切换监测设备")
+                } else {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(stabilityColor)
+                            .frame(width: 7, height: 7)
+                        Text(model.stability.rawValue)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(stabilityTextColor)
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(StudioPalette.text3)
+                        Text(model.deviceName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(StudioPalette.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
 
                 Spacer(minLength: 4)
 
@@ -384,14 +592,14 @@ private struct PerformanceMonitorPanelView: View {
                 .help("关闭监测窗")
             }
             .padding(.horizontal, 11)
-            .frame(height: 34)
+            .frame(height: 35)
 
             Rectangle()
                 .fill(StudioPalette.line)
                 .frame(height: 1.0)
 
             // Metric tiles
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 metricTile(
                     value: connected ? "\(fpsVal)" : "--",
                     label: "FPS",
@@ -400,48 +608,56 @@ private struct PerformanceMonitorPanelView: View {
                 metricTile(
                     value: rttLabel,
                     label: "RTT 延迟",
-                    valueColor: StudioPalette.text
+                    valueColor: connected ? StudioPalette.text : StudioPalette.text3
                 )
                 metricTile(
                     value: bitrateLabel,
-                    label: "实时码率",
-                    valueColor: StudioPalette.successText
+                    label: bitrateSub,
+                    valueColor: connected ? StudioPalette.successText : StudioPalette.text3
                 )
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 9)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
 
-            // 60s rolling FPS sparkline
-            VStack(spacing: 4) {
+            // 60s rolling FPS sparkline + summary footer
+            VStack(spacing: 5) {
                 FpsSparklineView(
                     values: model.ringBuffer.fpsHistory,
+                    targetRefreshHz: sample?.targetRefreshHz ?? 0,
                     accentColor: theme.accentColor
                 )
-                .frame(height: 52)
+                .frame(height: 92)
 
-                HStack {
+                HStack(spacing: 4) {
                     Text(channelLabel)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(StudioPalette.text2)
                         .lineLimit(1)
+
                     Spacer(minLength: 4)
-                    Text(fecText)
-                        .font(.system(size: 10, design: .monospaced))
+
+                    Text(summaryText)
+                        .font(.system(size: 9.5, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(StudioPalette.text3)
+                        .foregroundStyle(hasWarning ? StudioPalette.warning : StudioPalette.text3)
                         .lineLimit(1)
-                }
-                if let lanStatusLine {
-                    HStack {
-                        Text(lanStatusLine)
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(StudioPalette.text3)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 0)
+                        .truncationMode(.tail)
+
+                    Button(action: onToggleDetails) {
+                        HStack(spacing: 2) {
+                            Text(model.isDetailsExpanded ? "收起" : "详情")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Image(systemName: model.isDetailsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(StudioPalette.text2)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(model.isDetailsExpanded ? "收起全链路详情" : "展开全链路详情")
                 }
             }
             .padding(.horizontal, 9)
@@ -450,10 +666,16 @@ private struct PerformanceMonitorPanelView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(StudioPalette.well)
             )
-            .padding(.horizontal, 10)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 12)
+            .padding(.bottom, model.isDetailsExpanded ? 8 : 12)
+
+            if model.isDetailsExpanded {
+                detailsSection(sample: sample, connected: connected)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+            }
         }
-        .frame(width: 300, height: 218)
+        .frame(width: panelSize.width, height: panelSize.height, alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(StudioPalette.pop)
@@ -464,6 +686,57 @@ private struct PerformanceMonitorPanelView: View {
         )
     }
 
+    private func detailsSection(sample: PerformanceSample?, connected: Bool) -> some View {
+        let pipeText: String = {
+            guard connected, let sample else { return "--" }
+            let cap = Int(sample.captureFps.rounded())
+            let enc = Int(sample.encodeFps.rounded())
+            let snd = Int(sample.fps.rounded())
+            let idle = Int(sample.idleFps.rounded())
+            if idle > 0 {
+                return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) (补\(idle))"
+            }
+            return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) FPS"
+        }()
+        let specText = (connected && !(sample?.specSummary.isEmpty ?? true)) ? (sample?.specSummary ?? "--") : "--"
+        let anomalyText: String = {
+            guard connected, let sample else { return "等待设备接入" }
+            return sample.anomalySummary.isEmpty ? "链路无异常" : sample.anomalySummary
+        }()
+        let anomalyWarn = connected && anomalyText != "链路无异常"
+
+        return VStack(spacing: 0) {
+            detailRow(label: "全链路", value: pipeText, valueColor: StudioPalette.text)
+            Rectangle().fill(StudioPalette.line).frame(height: 1).padding(.horizontal, 8)
+            detailRow(label: "规格", value: specText, valueColor: StudioPalette.text2)
+            Rectangle().fill(StudioPalette.line).frame(height: 1).padding(.horizontal, 8)
+            detailRow(label: "异常", value: anomalyText, valueColor: anomalyWarn ? StudioPalette.warning : StudioPalette.successText)
+        }
+        .padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(StudioPalette.well)
+        )
+    }
+
+    private func detailRow(label: String, value: String, valueColor: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(StudioPalette.text3)
+                .frame(width: 36, alignment: .leading)
+            Text(value)
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 22)
+    }
+
     private func metricTile(value: String, label: String, valueColor: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value)
@@ -471,7 +744,7 @@ private struct PerformanceMonitorPanelView: View {
                 .monospacedDigit()
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
             Text(label)
                 .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(StudioPalette.text3)
@@ -489,27 +762,55 @@ private struct PerformanceMonitorPanelView: View {
 
 private struct FpsSparklineView: View {
     let values: [Double]
+    let targetRefreshHz: Int
     let accentColor: Color
 
     var body: some View {
         Canvas { context, size in
             let w = size.width
             let h = size.height
-            guard w > 4, h > 4 else { return }
+            let axisWidth: CGFloat = 24
+            let plotW = max(10, w - axisWidth)
+            let topPad: CGFloat = 6
+            let botPad: CGFloat = 6
+            let plotH = max(10, h - topPad - botPad)
+            guard plotW > 4, plotH > 4 else { return }
 
-            // Subtle baseline grid
-            for frac in [0.25, 0.5, 0.75] {
+            let peak = values.max() ?? 0
+            let maxVal = PerformanceMonitorMetrics.fpsScaleMax(
+                peakFps: peak,
+                targetRefreshHz: targetRefreshHz
+            )
+            let topTick = Int(maxVal.rounded())
+            let midTick = topTick / 2
+            let levels: [(frac: CGFloat, label: String, dashed: Bool)] = [
+                (0.0, "\(topTick)", true),
+                (0.5, "\(midTick)", true),
+                (1.0, "0", false),
+            ]
+            for level in levels {
+                let y = topPad + plotH * level.frac
                 var grid = Path()
-                let y = h * frac
                 grid.move(to: CGPoint(x: 0, y: y))
-                grid.addLine(to: CGPoint(x: w, y: y))
-                context.stroke(grid, with: .color(StudioPalette.line), lineWidth: 0.75)
+                grid.addLine(to: CGPoint(x: plotW, y: y))
+                let style = level.dashed
+                    ? StrokeStyle(lineWidth: 0.75, dash: [3, 3])
+                    : StrokeStyle(lineWidth: 0.75)
+                context.stroke(grid, with: .color(StudioPalette.line), style: style)
+
+                let text = Text(level.label)
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundColor(StudioPalette.text3)
+                context.draw(
+                    text,
+                    at: CGPoint(x: w - 1, y: y),
+                    anchor: .trailing
+                )
             }
 
             guard !values.isEmpty else { return }
-            let maxVal = max(60.0, values.max() ?? 60.0)
             let capacity = 60
-            let stepX = w / CGFloat(max(1, capacity - 1))
+            let stepX = plotW / CGFloat(max(1, capacity - 1))
             let startIdx = max(0, capacity - values.count)
 
             var line = Path()
@@ -520,12 +821,12 @@ private struct FpsSparklineView: View {
             for (offset, val) in values.enumerated() {
                 let x = CGFloat(startIdx + offset) * stepX
                 let clamped = max(0, min(maxVal, val))
-                let y = h - CGFloat(clamped / maxVal) * (h - 6) - 3
+                let y = topPad + plotH - CGFloat(clamped / maxVal) * plotH
                 let pt = CGPoint(x: x, y: y)
                 if offset == 0 {
                     firstPoint = pt
                     line.move(to: pt)
-                    area.move(to: CGPoint(x: pt.x, y: h))
+                    area.move(to: CGPoint(x: pt.x, y: topPad + plotH))
                     area.addLine(to: pt)
                 } else {
                     line.addLine(to: pt)
@@ -540,7 +841,7 @@ private struct FpsSparklineView: View {
                 return
             }
 
-            area.addLine(to: CGPoint(x: lastPoint.x, y: h))
+            area.addLine(to: CGPoint(x: lastPoint.x, y: topPad + plotH))
             area.closeSubpath()
             context.fill(area, with: .color(accentColor.opacity(0.16)))
             context.stroke(

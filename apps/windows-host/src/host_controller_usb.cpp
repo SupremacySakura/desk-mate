@@ -931,6 +931,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->usb_congestion_window.rebase(resumed_usb, resume_now_ns);
         ch->send_backpressure_window.rebase(ch->write_blocked_events,
                                             resume_now_ns);
+        ch->dropped_window.rebase(resumed_stats.frames_dropped, resume_now_ns);
         ch->reconnect_window.rebase(ch->session->reconnect_count(),
                                     resume_now_ns);
         ch->previous_sent_frames = resumed_stats.frames_sent;
@@ -1149,6 +1150,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ch->usb_congestion_window.rebase(restart_usb, restart_now_ns);
           ch->send_backpressure_window.rebase(ch->write_blocked_events,
                                               restart_now_ns);
+          ch->dropped_window.rebase(restart_stats.frames_dropped,
+                                    restart_now_ns);
           ch->reconnect_window.rebase(ch->session->reconnect_count(),
                                       restart_now_ns);
           ch->previous_sent_frames = restart_stats.frames_sent;
@@ -1692,6 +1695,7 @@ void HostController::update_channel_metrics(
     ch->usb_congestion_window.rebase(usb_congestion, now_ns);
     ch->last_write_blocked_count = ch->write_blocked_events;
     ch->send_backpressure_window.rebase(ch->write_blocked_events, now_ns);
+    ch->dropped_window.rebase(st.frames_dropped, now_ns);
     ch->reconnect_window.rebase(ch->session->reconnect_count(), now_ns);
     ch->previous_udp_bytes = lan.udp_bytes_sent;
     ch->previous_tcp_bytes = ch->is_lan ? st.tx_bytes : 0U;
@@ -1724,6 +1728,7 @@ void HostController::update_channel_metrics(
     ch->last_write_blocked_count = ch->write_blocked_events;
   }
   (void)ch->send_backpressure_window.observe(ch->write_blocked_events, now_ns);
+  (void)ch->dropped_window.observe(st.frames_dropped, now_ns);
   ch->last_write_blocked_count = ch->write_blocked_events;
   (void)ch->reconnect_window.observe(ch->session->reconnect_count(), now_ns);
   ch->last_mft_congestion = mft_congestion;

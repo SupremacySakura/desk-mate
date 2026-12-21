@@ -13,6 +13,7 @@ struct OinkUITestRunner {
         testAccentPresetsAndHexParsing()
         testThemeStorePersistence()
         testPerformanceRingBufferAndStability()
+        testPerformanceMonitorMetricsAndClamping()
         testSettingsSectionsAndSearch()
         print("oink_ui_test: all assertions passed")
     }
@@ -385,6 +386,111 @@ struct OinkUITestRunner {
             ),
             "active idle pacing with recent VT output and no anomaly must be normal static"
         )
+    }
+
+    // MARK: - 3b. Three-State Sizing, Scale, Multi-Screen Clamping, Cycling & Differentials
+
+    static func testPerformanceMonitorMetricsAndClamping() {
+        // Three-state panel sizing
+        expect(PerformanceMonitorMetrics.panelSize(isMini: true, detailsExpanded: false) == NSSize(width: 248, height: 40), "mini size mismatch")
+        expect(PerformanceMonitorMetrics.panelSize(isMini: true, detailsExpanded: true) == NSSize(width: 248, height: 40), "mini overrides detailsExpanded")
+        expect(PerformanceMonitorMetrics.panelSize(isMini: false, detailsExpanded: false) == NSSize(width: 316, height: 236), "standard size mismatch")
+        expect(PerformanceMonitorMetrics.panelSize(isMini: false, detailsExpanded: true) == NSSize(width: 316, height: 316), "details size mismatch")
+
+        // Adaptive 60/120 Hz scale cap
+        expect(PerformanceMonitorMetrics.fpsScaleMax(peakFps: 59, targetRefreshHz: 60) == 60, "60Hz peak<=65 uses 60 scale")
+        expect(PerformanceMonitorMetrics.fpsScaleMax(peakFps: 65, targetRefreshHz: 60) == 60, "65Hz boundary stays on 60 scale")
+        expect(PerformanceMonitorMetrics.fpsScaleMax(peakFps: 66, targetRefreshHz: 60) == 120, "peak>65 switches to 120 scale")
+        expect(PerformanceMonitorMetrics.fpsScaleMax(peakFps: 30, targetRefreshHz: 120) == 120, "target>60Hz switches to 120 scale")
+
+        // Multi-screen visible-frame clamping (including negative coords & top-right resize anchoring)
+        let primary = NSRect(x: 0, y: 0, width: 1728, height: 1080)
+        let secondaryLeft = NSRect(x: -1440, y: 0, width: 1440, height: 900)
+        let screens = [primary, secondaryLeft]
+        let ok = PerformanceMonitorMetrics.clampedOrigin(
+            origin: NSPoint(x: 1200, y: 700),
+            size: NSSize(width: 316, height: 236),
+            visibleFrames: screens
+        )
+        expect(ok == NSPoint(x: 1200, y: 700), "in-bounds origin should stay unchanged")
+
+        let offRight = PerformanceMonitorMetrics.clampedOrigin(
+            origin: NSPoint(x: 5000, y: 2000),
+            size: NSSize(width: 316, height: 236),
+            visibleFrames: screens
+        )
+        expect(offRight == NSPoint(x: 1728 - 316, y: 1080 - 236), "far top-right must clamp to primary visibleFrame")
+
+        let offNeg = PerformanceMonitorMetrics.clampedOrigin(
+            origin: NSPoint(x: -2000, y: -200),
+            size: NSSize(width: 316, height: 236),
+            visibleFrames: screens
+        )
+        expect(offNeg == NSPoint(x: -1440, y: 0), "far negative origin must clamp to secondary screen")
+
+        let resized = PerformanceMonitorMetrics.resizedFrameAnchoringTopRight(
+            currentFrame: NSRect(x: 1400, y: 800, width: 316, height: 236),
+            targetSize: NSSize(width: 316, height: 316),
+            visibleFrames: screens
+        )
+        expect(resized.maxX == 1716 && resized.maxY == 1036 && resized.height == 316, "resize must anchor top-right")
+
+        // Multi-device cycling & fallback
+        expect(PerformanceMonitorMetrics.resolveTargetLinkID(availableLinkIDs: [], preferredLinkID: 1, fallbackLinkID: 2) == nil, "empty returns nil")
+        expect(PerformanceMonitorMetrics.resolveTargetLinkID(availableLinkIDs: [10, 20], preferredLinkID: 20, fallbackLinkID: 10) == 20, "preferred kept when alive")
+        expect(PerformanceMonitorMetrics.resolveTargetLinkID(availableLinkIDs: [10, 20], preferredLinkID: 99, fallbackLinkID: 20) == 20, "falls back when preferred removed")
+        expect(PerformanceMonitorMetrics.resolveTargetLinkID(availableLinkIDs: [10, 20], preferredLinkID: 99, fallbackLinkID: 88) == 10, "falls back to first available")
+        expect(PerformanceMonitorMetrics.nextTargetLinkID(availableLinkIDs: [10, 20, 30], currentLinkID: 10) == 20, "cycle 10->20")
+        expect(PerformanceMonitorMetrics.nextTargetLinkID(availableLinkIDs: [10, 20, 30], currentLinkID: 30) == 10, "cycle wraps 30->10")
+        expect(PerformanceMonitorMetrics.nextTargetLinkID(availableLinkIDs: [10, 20], currentLinkID: 99) == 10, "cycle missing->first")
+
+        // Monotonic differential FPS calculation (resets & tiny dt safely return 0)
+        expect(abs(PerformanceMonitorMetrics.rateDelta(current: 160, previous: 100, elapsedSeconds: 1.0) - 60.0) < 0.001, "60 delta/1s == 60fps")
+        expect(PerformanceMonitorMetrics.rateDelta(current: 50, previous: 100, elapsedSeconds: 1.0) == 0, "counter reset must not underflow")
+        expect(PerformanceMonitorMetrics.rateDelta(current: 120, previous: 100, elapsedSeconds: 0.0) == 0, "zero dt must not divide by zero")
+
+        // Honest RTT formatting
+        expect(PerformanceMonitorMetrics.formatRttTile(connected: false, isLan: false, rttMs: 0) == "--", "offline RTT is --")
+        expect(PerformanceMonitorMetrics.formatRttTile(connected: true, isLan: false, rttMs: 0) == "USB", "USB unmeasured RTT shows USB")
+        expect(PerformanceMonitorMetrics.formatRttTile(connected: true, isLan: true, rttMs: 4.34) == "4.3 ms", "LAN RTT shows real ms")
+        expect(PerformanceMonitorMetrics.formatRttTile(connected: true, isLan: true, rttMs: 0) == "--", "LAN zero RTT shows --")
+
+        // Anomaly summary & stability with backlog/backpressure/IDR/unrecoverable
+        expect(PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 0, backpressureDelta: 0, idrRejectWindow: 0, unrecoverableWindow: 0, fallbackReason: "none") == "链路无异常", "clean anomaly text")
+        let anomText = PerformanceMonitorMetrics.formatAnomalySummary(backlogDropDelta: 2, backpressureDelta: 1, idrRejectWindow: 3, unrecoverableWindow: 4, fallbackReason: "loss")
+        expect(anomText.contains("积压丢帧 2") && anomText.contains("写背压 1") && anomText.contains("IDR拒绝 3") && anomText.contains("不可恢复 4") && anomText.contains("回退:loss"), "anomaly text includes all active counters")
+
+        var dropBuf = PerformanceSampleRingBuffer(capacity: 60)
+        dropBuf.append(PerformanceSample(
+            timestamp: 300,
+            fps: 60,
+            rttMs: 2.0,
+            bitrateMbps: 20.0,
+            lossPercent: 0.0,
+            fecRecovered: 0,
+            transportLabel: "USB",
+            connected: true,
+            backlogDropDelta: 1
+        ))
+        expect(dropBuf.stabilityLevel == .fluctuating, "backlogDropDelta > 0 must evaluate fluctuating")
+
+        var idleOkBuf = PerformanceSampleRingBuffer(capacity: 60)
+        idleOkBuf.append(PerformanceSample(
+            timestamp: 301,
+            fps: 0,
+            rttMs: 0,
+            bitrateMbps: 0,
+            lossPercent: 0,
+            fecRecovered: 0,
+            transportLabel: "USB",
+            connected: true,
+            isIdleStatic: true,
+            streaming: true,
+            captureFps: 0,
+            encodeFps: 0,
+            idleFps: 30
+        ))
+        expect(idleOkBuf.stabilityLevel == .good, "idle static with idleFps>0 stays good")
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

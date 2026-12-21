@@ -381,12 +381,27 @@ extension AppController {
     }
 
     func currentPerformanceSample() -> (PerformanceSample, String) {
+        let payload = currentPerformanceSamplePayload(preferredLinkID: nil)
+        return (payload.sample, payload.deviceName)
+    }
+
+    func currentPerformanceSamplePayload(preferredLinkID: UInt64?) -> PerformanceMonitorSamplePayload {
         let sorted = channels.values.sorted { $0.linkID < $1.linkID }
-        let target = (selectedLinkID.flatMap { channels[$0] }) ?? sorted.first ?? dryRunChannel
+        let availableDevices: [(linkID: UInt64, name: String)] = sorted.map { channel in
+            (linkID: channel.linkID, name: channel.deviceName.isEmpty ? "桌伴副屏设备 #\(channel.linkID)" : channel.deviceName)
+        }
+        let availableIDs = sorted.map(\.linkID)
+        let resolvedID = PerformanceMonitorMetrics.resolveTargetLinkID(
+            availableLinkIDs: availableIDs,
+            preferredLinkID: preferredLinkID,
+            fallbackLinkID: selectedLinkID
+        )
+        let target = resolvedID.flatMap { channels[$0] } ?? sorted.first ?? dryRunChannel
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         guard let target else {
-            return (
-                PerformanceSample(
-                    timestamp: ProcessInfo.processInfo.systemUptime,
+            return PerformanceMonitorSamplePayload(
+                sample: PerformanceSample(
+                    timestamp: nowUptime,
                     fps: 0,
                     rttMs: 0,
                     bitrateMbps: 0,
@@ -395,10 +410,11 @@ extension AppController {
                     transportLabel: "离线",
                     connected: false
                 ),
-                "未连接设备"
+                deviceName: "未连接设备",
+                activeLinkID: nil,
+                availableDevices: []
             )
         }
-        let nowUptime = ProcessInfo.processInfo.systemUptime
         let snap = target.lastBridgeLinkSnapshot
         let isLan = snap?.isLan ?? false
         let transport = isLan ? (snap?.transport ?? "LAN TCP") : "USB"
@@ -410,12 +426,106 @@ extension AppController {
         let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
         let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
         let capStats = target.capture?.statsSnapshot()
+        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
+
+        // Monotonic differential calculation for capture / encode / idle FPS
+        let receivedFrames = capStats?.receivedFrames ?? 0
+        let encodedFrames = capStats?.encodedFrames ?? 0
+        let idleFrames = capStats?.idlePacedFrames ?? 0
+        let resetDelta = target.lastPerfStreamKey != streamKey ||
+            target.lastPerfSampleUptime <= 0 ||
+            receivedFrames < target.lastPerfReceivedFrames ||
+            encodedFrames < target.lastPerfEncodedFrames ||
+            idleFrames < target.lastPerfIdleFrames
+        if resetDelta {
+            target.lastPerfStreamKey = streamKey
+            target.lastPerfSampleUptime = nowUptime
+            target.lastPerfReceivedFrames = receivedFrames
+            target.lastPerfEncodedFrames = encodedFrames
+            target.lastPerfIdleFrames = idleFrames
+            target.lastPerfCaptureFps = 0
+            target.lastPerfEncodeFps = 0
+            target.lastPerfIdleFps = 0
+        } else {
+            let dt = nowUptime - target.lastPerfSampleUptime
+            if dt >= 0.45 {
+                target.lastPerfCaptureFps = PerformanceMonitorMetrics.rateDelta(
+                    current: receivedFrames,
+                    previous: target.lastPerfReceivedFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfEncodeFps = PerformanceMonitorMetrics.rateDelta(
+                    current: encodedFrames,
+                    previous: target.lastPerfEncodedFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfIdleFps = PerformanceMonitorMetrics.rateDelta(
+                    current: idleFrames,
+                    previous: target.lastPerfIdleFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfSampleUptime = nowUptime
+                target.lastPerfReceivedFrames = receivedFrames
+                target.lastPerfEncodedFrames = encodedFrames
+                target.lastPerfIdleFrames = idleFrames
+            }
+        }
+
         let backlogDrops = snap?.framesDroppedBacklog ?? 0
-        let backlogIncreased = backlogDrops > target.lastObservedBacklogDrops
+        let backlogDropDelta: UInt64 = backlogDrops >= target.lastObservedBacklogDrops
+            ? (backlogDrops - target.lastObservedBacklogDrops)
+            : 0
         target.lastObservedBacklogDrops = backlogDrops
         let backpressureWaits = snap?.lanWriteBackpressureWaits ?? 0
-        let backpressureIncreased = backpressureWaits > target.lastObservedBackpressureWaits
+        let backpressureDelta: UInt64 = backpressureWaits >= target.lastObservedBackpressureWaits
+            ? (backpressureWaits - target.lastObservedBackpressureWaits)
+            : 0
         target.lastObservedBackpressureWaits = backpressureWaits
+        let idrRejectWindow = UInt64(snap?.idrRejectWindow ?? 0)
+        let unrecoverableWindow = UInt64(snap?.lanUnrecoverableWindow ?? 0)
+
+        let rawNegHz: Double = {
+            if target.linkID > 0, let bridge {
+                let raw = dm_bridge_negotiated_refresh_hz_for_link(bridge, target.linkID)
+                let decoded = Self.decodeRefreshHz(raw)
+                if decoded > 0.5 { return decoded }
+            }
+            if let capTarget = capStats?.targetFrameRate, capTarget > 0.5 {
+                return capTarget
+            }
+            return target.activeCaptureFrameRate
+        }()
+        let targetRefreshHz = rawNegHz > 0.5 ? Int(rawNegHz.rounded()) : 0
+
+        let specSummary: String = {
+            let colorCfg = target.capture?.activeColorConfig ?? target.resolvedColorConfig
+            let is10Bit = (target.activeCapturePixelFormat == .p010)
+            let codecLabel: String
+            let negUpper = target.negotiated.uppercased()
+            if negUpper.contains("H264") || negUpper.contains("H.264") {
+                codecLabel = "H.264"
+            } else {
+                codecLabel = is10Bit ? "HEVC 10-bit" : "HEVC"
+            }
+            let detailPart: String
+            if target.negotiated != "none" && !target.negotiated.isEmpty {
+                let parts = target.negotiated.split(separator: " ", maxSplits: 1)
+                detailPart = parts.count > 1 ? String(parts[1]).uppercased() : target.negotiated.uppercased()
+            } else if targetRefreshHz > 0 {
+                detailPart = "\(targetRefreshHz)Hz"
+            } else {
+                detailPart = ""
+            }
+            let pixTag = colorCfg.effectiveDynamicRange == .hdr10Pq ? "HDR10" : (is10Bit ? "P010" : "NV12")
+            var items = [codecLabel]
+            if !codecLabel.contains("10-bit") || pixTag == "HDR10" {
+                items.append(pixTag)
+            }
+            if !detailPart.isEmpty {
+                items.append(detailPart)
+            }
+            return items.joined(separator: " · ")
+        }()
 
         let idlePacingEnabled = (idleFrameRatePolicy != .off)
         let hasRecentIdleOutput = PerformanceSampleRingBuffer.hasRecentIdleOutput(
@@ -424,40 +534,59 @@ extension AppController {
             nowUptime: nowUptime
         )
         let hasActiveAnomaly =
-            backlogIncreased ||
-            backpressureIncreased ||
-            ((snap?.idrRejectWindow ?? 0) > 0) ||
-            ((snap?.lanUnrecoverableWindow ?? 0) > 0) ||
+            (backlogDropDelta > 0) ||
+            (backpressureDelta > 0) ||
+            (idrRejectWindow > 0) ||
+            (unrecoverableWindow > 0) ||
             ((snap?.pendingVideoBytes ?? 0) > 0) ||
             (lossPct > 2.5) ||
             (rttMs > 30.0)
         let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
             streaming: streaming,
-            hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
+            hasEncodedAnyFrame: encodedFrames > 0,
             idlePacingEnabled: idlePacingEnabled,
             hasRecentIdleFrame: hasRecentIdleOutput,
             hasActiveAnomaly: hasActiveAnomaly
         )
-        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
+        let anomalySummary = PerformanceMonitorMetrics.formatAnomalySummary(
+            backlogDropDelta: backlogDropDelta,
+            backpressureDelta: backpressureDelta,
+            idrRejectWindow: idrRejectWindow,
+            unrecoverableWindow: unrecoverableWindow,
+            fallbackReason: fallbackReason
+        )
         let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
-        return (
-            PerformanceSample(
-                timestamp: nowUptime,
-                fps: Double(target.liveFps),
-                rttMs: rttMs,
-                bitrateMbps: target.liveBitrateMbps,
-                lossPercent: lossPct,
-                fecRecovered: fecRec,
-                transportLabel: transport,
-                connected: connected,
-                streamKey: streamKey,
-                targetBitrateKbps: targetBitrateKbps,
-                fallbackReason: fallbackReason,
-                isIdleStatic: isIdleStatic,
-                streaming: streaming,
-                hasActiveAnomaly: hasActiveAnomaly
-            ),
-            name
+        let sample = PerformanceSample(
+            timestamp: nowUptime,
+            fps: Double(target.liveFps),
+            rttMs: rttMs,
+            bitrateMbps: target.liveBitrateMbps,
+            lossPercent: lossPct,
+            fecRecovered: fecRec,
+            transportLabel: transport,
+            connected: connected,
+            streamKey: streamKey,
+            targetBitrateKbps: targetBitrateKbps,
+            fallbackReason: fallbackReason,
+            isIdleStatic: isIdleStatic,
+            streaming: streaming,
+            hasActiveAnomaly: hasActiveAnomaly,
+            captureFps: target.lastPerfCaptureFps,
+            encodeFps: target.lastPerfEncodeFps,
+            idleFps: target.lastPerfIdleFps,
+            targetRefreshHz: targetRefreshHz,
+            specSummary: specSummary,
+            backlogDropDelta: backlogDropDelta,
+            backpressureDelta: backpressureDelta,
+            idrRejectWindow: idrRejectWindow,
+            unrecoverableWindow: unrecoverableWindow,
+            anomalySummary: anomalySummary
+        )
+        return PerformanceMonitorSamplePayload(
+            sample: sample,
+            deviceName: name,
+            activeLinkID: target.linkID > 0 ? target.linkID : nil,
+            availableDevices: availableDevices
         )
     }
 

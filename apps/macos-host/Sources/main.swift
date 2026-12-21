@@ -288,10 +288,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         OinkThemeStore.shared.applyAppAppearance()
         MainMenu.install()
         startupStatus = startupManager.currentStatus()
-        let perfController = PerformanceMonitorPanelController { [weak self] in
+        let perfController = PerformanceMonitorPanelController { [weak self] preferredLinkID in
             guard let self else {
-                return (
-                    PerformanceSample(
+                return PerformanceMonitorSamplePayload(
+                    sample: PerformanceSample(
                         timestamp: ProcessInfo.processInfo.systemUptime,
                         fps: 0,
                         rttMs: 0,
@@ -301,10 +301,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         transportLabel: "离线",
                         connected: false
                     ),
-                    "未连接设备"
+                    deviceName: "未连接设备",
+                    activeLinkID: nil,
+                    availableDevices: []
                 )
             }
-            return self.currentPerformanceSample()
+            return self.currentPerformanceSamplePayload(preferredLinkID: preferredLinkID)
         }
         perfController.onVisibilityChange = { [weak self] _ in
             self?.syncWindow()

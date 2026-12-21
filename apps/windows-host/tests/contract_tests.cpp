@@ -6033,6 +6033,8 @@ void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
     CHECK(!store.prefs().ui_sidebar_collapsed);
     CHECK(store.prefs().perf_window_pinned);
     CHECK(!store.prefs().perf_window_compact);
+    CHECK(!store.prefs().perf_window_details_expanded);
+    CHECK(!store.prefs().perf_window_has_pos);
 
     store.prefs().ui_theme_mode = "dark";
     store.prefs().ui_accent_preset = "custom";
@@ -6041,6 +6043,10 @@ void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
     store.prefs().ui_sidebar_collapsed = true;
     store.prefs().perf_window_pinned = false;
     store.prefs().perf_window_compact = true;
+    store.prefs().perf_window_details_expanded = true;
+    store.prefs().perf_window_has_pos = true;
+    store.prefs().perf_window_x = 1200;
+    store.prefs().perf_window_y = 64;
     CHECK(store.save());
   }
   {
@@ -6052,6 +6058,10 @@ void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
     CHECK(reloaded.prefs().ui_sidebar_collapsed);
     CHECK(!reloaded.prefs().perf_window_pinned);
     CHECK(reloaded.prefs().perf_window_compact);
+    CHECK(reloaded.prefs().perf_window_details_expanded);
+    CHECK(reloaded.prefs().perf_window_has_pos);
+    CHECK(reloaded.prefs().perf_window_x == 1200);
+    CHECK(reloaded.prefs().perf_window_y == 64);
   }
   // Legacy JSON without new keys still loads defaults safely.
   {
@@ -6064,6 +6074,8 @@ void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
     CHECK(legacy.prefs().ui_accent_preset == "amber");
     CHECK(legacy.prefs().ui_accent_custom_hex == "#F5B82E");
     CHECK(legacy.prefs().perf_window_pinned);
+    CHECK(!legacy.prefs().perf_window_details_expanded);
+    CHECK(!legacy.prefs().perf_window_has_pos);
   }
   std::filesystem::remove(tmp, ec);
 }
@@ -6111,6 +6123,148 @@ void test_windows_perf_ring_buffer_and_stability_grading() {
   const auto fluct = evaluate_perf_stability(true, 28.0, 65.0, 60.0, 8);
   CHECK(fluct.grade == PerfStabilityGrade::Fluctuating);
   CHECK(fluct.label_zh == "波动");
+
+  // Stream-key reset & disconnect isolation
+  {
+    PerfRingBuffer iso;
+    PerfSample a;
+    a.connected = true;
+    a.streaming = true;
+    a.stream_key = "1:1:1:0:lan";
+    a.fps = 58.0;
+    a.rtt_ms = 5.0;
+    a.loss_pct = 4.2;
+    iso.push(a);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Fluctuating);
+
+    PerfSample b = a;
+    b.stream_key = "1:2:2:1:lan";
+    b.fps = 60.0;
+    b.rtt_ms = 3.0;
+    b.loss_pct = 0.0;
+    iso.push(b);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.latest().stream_key == "1:2:2:1:lan");
+    CHECK(iso.stability().grade == PerfStabilityGrade::Excellent);
+
+    PerfSample off;
+    off.connected = false;
+    iso.push(off);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Offline);
+
+    PerfSample c;
+    c.connected = true;
+    c.streaming = true;
+    c.stream_key = "2:1:1:0:usb";
+    c.fps = 60.0;
+    c.rtt_ms = 0.0;
+    c.loss_pct = 0.0;
+    iso.push(c);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Excellent);
+  }
+
+  // Sample-vector stability: idle static vs stall vs MFT congestion / high loss / high RTT
+  {
+    PerfSample idle_ok;
+    idle_ok.connected = true;
+    idle_ok.streaming = true;
+    idle_ok.fps = 0.0;
+    idle_ok.rtt_ms = 0.0;
+    idle_ok.is_idle_static = true;
+    CHECK(evaluate_perf_stability({idle_ok}).grade == PerfStabilityGrade::Good);
+
+    PerfSample stalled;
+    stalled.connected = true;
+    stalled.streaming = true;
+    stalled.fps = 0.0;
+    stalled.is_idle_static = false;
+    CHECK(evaluate_perf_stability({stalled}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample mft;
+    mft.connected = true;
+    mft.streaming = true;
+    mft.fps = 60.0;
+    mft.rtt_ms = 3.0;
+    mft.mft_congestion_win = 2;
+    CHECK(evaluate_perf_stability({mft}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample idr;
+    idr.connected = true;
+    idr.streaming = true;
+    idr.fps = 60.0;
+    idr.idr_reject_win = 1;
+    CHECK(evaluate_perf_stability({idr}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample high_loss;
+    high_loss.connected = true;
+    high_loss.streaming = true;
+    high_loss.fps = 60.0;
+    high_loss.loss_pct = 3.5;
+    CHECK(evaluate_perf_stability({high_loss}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample high_rtt;
+    high_rtt.connected = true;
+    high_rtt.streaming = true;
+    high_rtt.fps = 60.0;
+    high_rtt.rtt_ms = 35.0;
+    CHECK(evaluate_perf_stability({high_rtt}).grade ==
+          PerfStabilityGrade::Fluctuating);
+  }
+
+  // Adaptive 60/120 Hz scale cap
+  CHECK(std::abs(compute_perf_fps_scale_max(59.0, 60) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(65.0, 60) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(66.0, 60) - 120.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(30.0, 120) - 120.0) < 1e-6);
+
+  // Honest RTT formatting (USB never shows fake 2.0 ms)
+  CHECK(format_perf_rtt_tile(false, false, 0.0) == "--");
+  CHECK(format_perf_rtt_tile(true, false, 0.0) == "USB");
+  CHECK(format_perf_rtt_tile(true, true, 0.0) == "--");
+  CHECK(format_perf_rtt_tile(true, true, 4.24) == "4.2 ms");
+
+  // Anomaly formatting
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none") == "链路无异常");
+  const auto anom =
+      format_perf_anomaly_summary(2, 1, 3, 4, "client_fallback_tcp_flag");
+  CHECK(anom.find("MFT拥塞 2") != std::string::npos);
+  CHECK(anom.find("IDR拒绝 1") != std::string::npos);
+  CHECK(anom.find("积压/不可恢复 7") != std::string::npos);
+  CHECK(anom.find("回退:client_fallback_tcp_flag") != std::string::npos);
+
+  // Multi-screen work-area clamping (including negative coordinates & detached screen)
+  {
+    const std::vector<PerfRect> screens = {
+        PerfRect{0, 0, 1920, 1040},
+        PerfRect{-1440, 0, 0, 900},
+    };
+    const auto p_ok = clamp_perf_window_origin(1500, 40, 316, 236, screens);
+    CHECK(p_ok.x == 1500 && p_ok.y == 40);
+
+    const auto p_far_right =
+        clamp_perf_window_origin(5000, -100, 316, 236, screens);
+    CHECK(p_far_right.x == 1920 - 316 && p_far_right.y == 0);
+
+    const auto p_neg = clamp_perf_window_origin(-1600, 800, 316, 236, screens);
+    CHECK(p_neg.x == -1440 && p_neg.y == 900 - 236);
+
+    const auto p_small =
+        clamp_perf_window_origin(100, 100, 400, 300, {PerfRect{0, 0, 300, 200}});
+    CHECK(p_small.x == 0 && p_small.y == 0);
+  }
+
+  // Multi-device cycling & fallback
+  CHECK(cycle_perf_link_id({}, 1) == 0U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 10) == 20U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 30) == 10U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 99) == 10U);
 }
 
 void test_windows_settings_10_groups_and_live_search() {

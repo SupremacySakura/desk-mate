@@ -102,6 +102,10 @@ HostController::HostController(HostOptions options, std::string settings_path)
   ui_sidebar_collapsed_ = prefs.ui_sidebar_collapsed;
   perf_window_pinned_ = prefs.perf_window_pinned;
   perf_window_compact_ = prefs.perf_window_compact;
+  perf_window_details_expanded_ = prefs.perf_window_details_expanded;
+  perf_window_has_pos_ = prefs.perf_window_has_pos;
+  perf_window_x_ = prefs.perf_window_x;
+  perf_window_y_ = prefs.perf_window_y;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
   window_snapback_enabled_ = prefs.window_snapback_enabled;
   window_snapback_.set_storage_path(
@@ -592,6 +596,10 @@ HostUiState HostController::snapshot_ui_state() {
   view.ui_sidebar_collapsed = ui_sidebar_collapsed_;
   view.perf_window_pinned = perf_window_pinned_;
   view.perf_window_compact = perf_window_compact_;
+  view.perf_window_details_expanded = perf_window_details_expanded_;
+  view.perf_window_has_pos = perf_window_has_pos_;
+  view.perf_window_x = perf_window_x_;
+  view.perf_window_y = perf_window_y_;
   view.launch_at_login = startup_status_.launch_at_login_enabled;
   view.startup_summary = startup_status_.status_description;
   view.startup_error = startup_status_.error_message;
@@ -876,8 +884,37 @@ HostUiState HostController::snapshot_ui_state() {
          deskmate::protocol::DynamicRangeMode::Hdr10Pq);
     sv.fallback_8bit = ch->capture_fallback_8bit;
     sv.parsec_vdd_hdr_limited = ch->capture_parsec_vdd_hdr_limited;
+    const auto diag_now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            diag_now.time_since_epoch())
+            .count());
+    const auto mft_win = ch->mft_congestion_window.sample(diag_now_ns);
+    const auto idr_win = ch->idr_reject_window.sample(diag_now_ns);
+    const auto unrec_win = ch->unrecoverable_window.sample(diag_now_ns);
+    const auto drop_win = ch->dropped_window.sample(diag_now_ns);
+
     sv.live_fps = ch->live_fps;
+    sv.live_capture_fps = ch->live_capture_fps;
+    sv.live_encode_fps = ch->live_encode_fps;
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
+    sv.session_generation =
+        ch->session_generation != 0 ? ch->session_generation
+                                    : ch->session->session_generation();
+    if (const auto neg_prof = ch->session->negotiated_profile();
+        neg_prof.has_value()) {
+      sv.target_refresh_hz = neg_prof->resolution.refresh_hz;
+      sv.codec_label =
+          (neg_prof->encoder == deskmate::protocol::VideoEncoder::Hevc)
+              ? "HEVC"
+              : "H.264";
+    } else if (ch->capture_refresh_hz > 0.5) {
+      sv.target_refresh_hz =
+          static_cast<int>(std::lround(ch->capture_refresh_hz));
+    }
+    sv.mft_congestion_window_delta = mft_win.window_delta;
+    sv.idr_reject_window_delta = idr_win.window_delta;
+    sv.lan_unrecoverable_window_delta = unrec_win.window_delta;
+    sv.frames_dropped_backlog_delta = drop_win.window_delta;
     sv.input_event_count = stats.input_events;
     sv.display_id = ch->monitor_display_id;
     sv.mic_enabled = ch->mic_enabled.load(std::memory_order_acquire);
@@ -893,9 +930,30 @@ HostUiState HostController::snapshot_ui_state() {
       sv.lan_loss_ppm = lm.loss_ppm;
       sv.lan_fec_recovered = lm.fec_recovered_frames;
       sv.lan_target_bitrate_kbps = lm.target_bitrate_kbps;
+      sv.lan_video_stream_id = lm.diag_video_stream_id;
+      sv.lan_key_epoch = lm.diag_key_epoch;
+      sv.lan_active_fallback_reason =
+          deskmate::platform::lan_udp_fallback_reason_name(
+              lm.active_fallback_reason);
     } else {
       sv.transport_label = "USB";
+      sv.lan_active_fallback_reason = "none";
     }
+    const double rtt_ms =
+        sv.is_lan ? (static_cast<double>(sv.lan_rtt_us) / 1000.0) : 0.0;
+    const double loss_pct =
+        sv.is_lan ? (static_cast<double>(sv.lan_loss_ppm) / 10000.0) : 0.0;
+    sv.has_active_anomaly =
+        (sv.mft_congestion_window_delta > 0) ||
+        (sv.idr_reject_window_delta > 0) ||
+        (sv.lan_unrecoverable_window_delta > 0) ||
+        (sv.frames_dropped_backlog_delta > 0) ||
+        (loss_pct > 2.5) || (rtt_ms > 30.0);
+    const bool has_encoded_any =
+        ch->capture != nullptr && ch->capture->encoded_frame_count() > 0;
+    sv.is_idle_static =
+        is_streaming && sv.live_fps == 0 && has_encoded_any &&
+        !sv.has_active_anomaly;
     sv.error = err;
 
     total_fps += sv.live_fps;

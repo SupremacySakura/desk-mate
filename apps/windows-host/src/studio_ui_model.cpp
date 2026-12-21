@@ -255,7 +255,238 @@ PerfStabilitySummary evaluate_perf_stability(
   };
 }
 
+PerfStabilitySummary evaluate_perf_stability(
+    const std::vector<PerfSample>& samples) {
+  if (samples.empty() || !samples.back().connected) {
+    return PerfStabilitySummary{
+        PerfStabilityGrade::Offline,
+        "离线",
+        "当前暂无活跃副屏连接",
+    };
+  }
+  const PerfSample& latest = samples.back();
+  const std::string& matching_key = latest.stream_key;
+
+  double loss_sum = 0.0;
+  std::size_t recent_count = 0;
+  double max_rtt = latest.rtt_ms;
+  const std::size_t start = samples.size() > 5 ? samples.size() - 5 : 0;
+  for (std::size_t i = start; i < samples.size(); ++i) {
+    const auto& s = samples[i];
+    if (!s.connected) {
+      continue;
+    }
+    if (!matching_key.empty() && !s.stream_key.empty() &&
+        s.stream_key != matching_key) {
+      continue;
+    }
+    loss_sum += s.loss_pct;
+    max_rtt = std::max(max_rtt, s.rtt_ms);
+    ++recent_count;
+  }
+  const double avg_loss =
+      recent_count > 0 ? (loss_sum / static_cast<double>(recent_count))
+                       : latest.loss_pct;
+  const double current_fps = latest.fps;
+
+  const bool has_anomaly =
+      latest.has_active_anomaly || latest.mft_congestion_win > 0 ||
+      latest.idr_reject_win > 0 || latest.unrecoverable_win > 0 ||
+      latest.backlog_drop_win > 0 || avg_loss > 2.5 || latest.loss_pct > 2.5 ||
+      max_rtt > 30.0;
+  if (has_anomaly) {
+    return PerfStabilitySummary{
+        PerfStabilityGrade::Fluctuating,
+        "波动",
+        "链路出现丢包、延迟或编码异常",
+    };
+  }
+  if (current_fps > 0.0 && current_fps < 30.0) {
+    return PerfStabilitySummary{
+        PerfStabilityGrade::Fluctuating,
+        "波动",
+        "画面帧率偏低，存在波动",
+    };
+  }
+  if (current_fps <= 0.0) {
+    if (latest.is_idle_static) {
+      return PerfStabilitySummary{
+          PerfStabilityGrade::Good,
+          "良好",
+          "静止画面保持连接正常",
+      };
+    }
+    if (latest.streaming) {
+      return PerfStabilitySummary{
+          PerfStabilityGrade::Fluctuating,
+          "波动",
+          "推流中未检测到新帧输出",
+      };
+    }
+    return PerfStabilitySummary{
+        PerfStabilityGrade::Good,
+        "良好",
+        "已连接，等待画面推流",
+    };
+  }
+  if (current_fps >= 55.0 && max_rtt <= 12.0 && avg_loss <= 0.5) {
+    return PerfStabilitySummary{
+        PerfStabilityGrade::Excellent,
+        "极佳",
+        "连接稳定，画面流畅",
+    };
+  }
+  return PerfStabilitySummary{
+      PerfStabilityGrade::Good,
+      "良好",
+      "画面整体平稳，轻微波动",
+  };
+}
+
+double compute_perf_fps_scale_max(double peak_fps, int target_refresh_hz) {
+  return (peak_fps > 65.0 || target_refresh_hz > 60) ? 120.0 : 60.0;
+}
+
+PerfPoint clamp_perf_window_origin(
+    int x,
+    int y,
+    int width,
+    int height,
+    const std::vector<PerfRect>& work_areas) {
+  if (work_areas.empty()) {
+    return PerfPoint{x, y};
+  }
+  const int safe_w = std::max(1, width);
+  const int safe_h = std::max(1, height);
+  const long long cx = static_cast<long long>(x) + safe_w / 2;
+  const long long cy = static_cast<long long>(y) + safe_h / 2;
+
+  const PerfRect* best = &work_areas.front();
+  long long best_dist2 = -1;
+  for (const auto& area : work_areas) {
+    if (area.right <= area.left || area.bottom <= area.top) {
+      continue;
+    }
+    const bool inside = (cx >= area.left && cx <= area.right &&
+                         cy >= area.top && cy <= area.bottom);
+    if (inside) {
+      best = &area;
+      break;
+    }
+    const long long clamped_cx =
+        std::clamp<long long>(cx, area.left, area.right);
+    const long long clamped_cy =
+        std::clamp<long long>(cy, area.top, area.bottom);
+    const long long dx = cx - clamped_cx;
+    const long long dy = cy - clamped_cy;
+    const long long dist2 = dx * dx + dy * dy;
+    if (best_dist2 < 0 || dist2 < best_dist2) {
+      best_dist2 = dist2;
+      best = &area;
+    }
+  }
+  const int min_x = best->left;
+  const int max_x = std::max(best->left, best->right - safe_w);
+  const int min_y = best->top;
+  const int max_y = std::max(best->top, best->bottom - safe_h);
+  return PerfPoint{
+      std::clamp(x, min_x, max_x),
+      std::clamp(y, min_y, max_y),
+  };
+}
+
+std::string format_perf_rtt_tile(bool connected, bool is_lan, double rtt_ms) {
+  if (!connected) {
+    return "--";
+  }
+  if (!is_lan && rtt_ms <= 0.05) {
+    return "USB";
+  }
+  if (rtt_ms <= 0.05) {
+    return "--";
+  }
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%.1f ms", rtt_ms);
+  return std::string(buf);
+}
+
+std::string format_perf_anomaly_summary(
+    uint64_t mft_congestion_win,
+    uint64_t idr_reject_win,
+    uint64_t unrecoverable_win,
+    uint64_t backlog_drop_win,
+    const std::string& fallback_reason) {
+  std::vector<std::string> parts;
+  if (mft_congestion_win > 0) {
+    parts.push_back("MFT拥塞 " + std::to_string(mft_congestion_win));
+  }
+  if (idr_reject_win > 0) {
+    parts.push_back("IDR拒绝 " + std::to_string(idr_reject_win));
+  }
+  const uint64_t drop_total = unrecoverable_win + backlog_drop_win;
+  if (drop_total > 0) {
+    parts.push_back("积压/不可恢复 " + std::to_string(drop_total));
+  }
+  if (!fallback_reason.empty() && fallback_reason != "none") {
+    parts.push_back("回退:" + fallback_reason);
+  }
+  if (parts.empty()) {
+    return "链路无异常";
+  }
+  std::string out;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) {
+      out += " · ";
+    }
+    out += parts[i];
+  }
+  return out;
+}
+
+uint64_t cycle_perf_link_id(
+    const std::vector<uint64_t>& link_ids,
+    uint64_t current_link_id) {
+  if (link_ids.empty()) {
+    return 0;
+  }
+  for (std::size_t i = 0; i < link_ids.size(); ++i) {
+    if (link_ids[i] == current_link_id) {
+      return link_ids[(i + 1) % link_ids.size()];
+    }
+  }
+  return link_ids.front();
+}
+
 void PerfRingBuffer::push(const PerfSample& sample) {
+  if (!sample.connected) {
+    clear();
+    ring_[0] = sample;
+    head_ = 1 % kCapacity;
+    count_ = 1;
+    return;
+  }
+  if (count_ > 0 && !latest().connected) {
+    clear();
+  }
+  if (!sample.stream_key.empty()) {
+    bool mismatch = (!active_stream_key_.empty() &&
+                     active_stream_key_ != sample.stream_key);
+    if (!mismatch && count_ > 0) {
+      const std::size_t oldest = (head_ + kCapacity - count_) % kCapacity;
+      for (std::size_t i = 0; i < count_; ++i) {
+        const auto& existing = ring_[(oldest + i) % kCapacity];
+        if (!existing.stream_key.empty() &&
+            existing.stream_key != sample.stream_key) {
+          mismatch = true;
+          break;
+        }
+      }
+    }
+    if (mismatch) {
+      clear();
+    }
+    active_stream_key_ = sample.stream_key;
+  }
   ring_[head_] = sample;
   head_ = (head_ + 1) % kCapacity;
   if (count_ < kCapacity) {
@@ -266,6 +497,11 @@ void PerfRingBuffer::push(const PerfSample& sample) {
 void PerfRingBuffer::clear() {
   head_ = 0;
   count_ = 0;
+  active_stream_key_.clear();
+}
+
+PerfStabilitySummary PerfRingBuffer::stability() const {
+  return evaluate_perf_stability(samples());
 }
 
 std::vector<PerfSample> PerfRingBuffer::samples() const {

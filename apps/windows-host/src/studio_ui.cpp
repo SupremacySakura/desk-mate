@@ -869,7 +869,8 @@ void StudioWindowController::refresh_now() {
   sync_clipboard_toast_state();
   if (perf_window_ != nullptr) {
     perf_window_->sync_preferences(state_.perf_window_pinned,
-                                   state_.perf_window_compact);
+                                   state_.perf_window_compact,
+                                   state_.perf_window_details_expanded);
   }
   if (!custom_hex_input_.active) {
     custom_hex_input_.set_text_silent(state_.ui_accent_custom_hex);

@@ -368,7 +368,7 @@ class StudioPerfWindow {
   void show(HWND owner_hwnd, const ThemePalette& theme);
   void hide();
   void update_theme(const ThemePalette& theme);
-  void sync_preferences(bool pinned, bool compact);
+  void sync_preferences(bool pinned, bool compact, bool details_expanded);
   bool is_visible() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_) != FALSE; }
   void destroy();
 
@@ -376,6 +376,7 @@ class StudioPerfWindow {
   void init_fonts();
   bool ensure_rt();
   void resize_for_mode();
+  void clamp_to_work_area();
   void apply_topmost();
   void sample_once();
   void paint();
@@ -387,13 +388,15 @@ class StudioPerfWindow {
   HWND hwnd_{nullptr};
   ComPtr<ID2D1HwndRenderTarget> rt_;
   ComPtr<ID2D1SolidColorBrush> brush_;
-  ComPtr<IDWriteTextFormat> f_ui_10_, f_ui_11_, f_ui_11_b_, f_mono_10_, f_mono_11_b_, f_mono_16_b_;
+  ComPtr<IDWriteTextFormat> f_ui_9_, f_ui_10_, f_ui_11_, f_ui_11_b_, f_mono_9_, f_mono_10_, f_mono_11_b_, f_mono_16_b_;
   ThemePalette theme_{};
   PerfRingBuffer ring_;
   HostUiState state_;
   std::vector<HitRegion> hits_;
   bool pinned_{true};
   bool compact_{false};
+  bool details_expanded_{false};
+  std::uint64_t target_link_id_{0};
   float mouse_x_{-1.0F};
   float mouse_y_{-1.0F};
   bool mouse_down_{false};

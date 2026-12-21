@@ -134,6 +134,8 @@ class HostController {
   void set_ui_sidebar_collapsed(bool collapsed);
   void set_perf_window_pinned(bool pinned);
   void set_perf_window_compact(bool compact);
+  void set_perf_window_details_expanded(bool expanded);
+  void set_perf_window_position(int x, int y);
   void cleanup_legacy_update_files();
 
   void dismiss_uipi_prompt();
@@ -251,6 +253,7 @@ class HostController {
     deskmate::platform::CounterWindow mft_congestion_window;
     deskmate::platform::CounterWindow usb_congestion_window;
     deskmate::platform::CounterWindow send_backpressure_window;
+    deskmate::platform::CounterWindow dropped_window;
     deskmate::platform::CounterWindow reconnect_window;
     deskmate::platform::RecentDisconnect last_disconnect{};
     deskmate::platform::ReconnectTiming reconnect_timing{};
@@ -411,6 +414,10 @@ class HostController {
   bool ui_sidebar_collapsed_{false};
   bool perf_window_pinned_{true};
   bool perf_window_compact_{false};
+  bool perf_window_details_expanded_{false};
+  bool perf_window_has_pos_{false};
+  int perf_window_x_{0};
+  int perf_window_y_{0};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};

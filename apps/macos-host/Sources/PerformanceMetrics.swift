@@ -31,6 +31,16 @@ struct PerformanceSample: Equatable {
     let isIdleStatic: Bool
     let streaming: Bool
     let hasActiveAnomaly: Bool
+    let captureFps: Double
+    let encodeFps: Double
+    let idleFps: Double
+    let targetRefreshHz: Int
+    let specSummary: String
+    let backlogDropDelta: UInt64
+    let backpressureDelta: UInt64
+    let idrRejectWindow: UInt64
+    let unrecoverableWindow: UInt64
+    let anomalySummary: String
 
     init(
         timestamp: TimeInterval,
@@ -46,7 +56,17 @@ struct PerformanceSample: Equatable {
         fallbackReason: String = "none",
         isIdleStatic: Bool = false,
         streaming: Bool = true,
-        hasActiveAnomaly: Bool = false
+        hasActiveAnomaly: Bool = false,
+        captureFps: Double = 0,
+        encodeFps: Double = 0,
+        idleFps: Double = 0,
+        targetRefreshHz: Int = 0,
+        specSummary: String = "",
+        backlogDropDelta: UInt64 = 0,
+        backpressureDelta: UInt64 = 0,
+        idrRejectWindow: UInt64 = 0,
+        unrecoverableWindow: UInt64 = 0,
+        anomalySummary: String = ""
     ) {
         self.timestamp = timestamp
         self.fps = fps
@@ -62,6 +82,172 @@ struct PerformanceSample: Equatable {
         self.isIdleStatic = isIdleStatic
         self.streaming = streaming
         self.hasActiveAnomaly = hasActiveAnomaly
+        self.captureFps = captureFps
+        self.encodeFps = encodeFps
+        self.idleFps = idleFps
+        self.targetRefreshHz = targetRefreshHz
+        self.specSummary = specSummary
+        self.backlogDropDelta = backlogDropDelta
+        self.backpressureDelta = backpressureDelta
+        self.idrRejectWindow = idrRejectWindow
+        self.unrecoverableWindow = unrecoverableWindow
+        self.anomalySummary = anomalySummary
+    }
+}
+
+enum PerformanceMonitorMetrics {
+    static let miniSize = NSSize(width: 248, height: 40)
+    static let standardSize = NSSize(width: 316, height: 236)
+    static let detailsSize = NSSize(width: 316, height: 316)
+
+    static func panelSize(isMini: Bool, detailsExpanded: Bool) -> NSSize {
+        if isMini {
+            return miniSize
+        }
+        return detailsExpanded ? detailsSize : standardSize
+    }
+
+    static func fpsScaleMax(peakFps: Double, targetRefreshHz: Int) -> Double {
+        (peakFps > 65.0 || targetRefreshHz > 60) ? 120.0 : 60.0
+    }
+
+    static func clampedOrigin(
+        origin: NSPoint,
+        size: NSSize,
+        visibleFrames: [NSRect]
+    ) -> NSPoint {
+        let validFrames = visibleFrames.filter { $0.width > 0 && $0.height > 0 }
+        guard let first = validFrames.first else {
+            return origin
+        }
+        let safeW = max(1, size.width)
+        let safeH = max(1, size.height)
+        let center = NSPoint(x: origin.x + safeW * 0.5, y: origin.y + safeH * 0.5)
+
+        var best = first
+        var foundContaining = false
+        var bestDist2 = CGFloat.greatestFiniteMagnitude
+        for frame in validFrames {
+            if frame.contains(center) {
+                best = frame
+                foundContaining = true
+                break
+            }
+            let clampedX = min(max(center.x, frame.minX), frame.maxX)
+            let clampedY = min(max(center.y, frame.minY), frame.maxY)
+            let dx = center.x - clampedX
+            let dy = center.y - clampedY
+            let dist2 = dx * dx + dy * dy
+            if dist2 < bestDist2 {
+                bestDist2 = dist2
+                best = frame
+            }
+        }
+        _ = foundContaining
+        let minX = best.minX
+        let maxX = max(best.minX, best.maxX - safeW)
+        let minY = best.minY
+        let maxY = max(best.minY, best.maxY - safeH)
+        return NSPoint(
+            x: min(max(origin.x, minX), maxX),
+            y: min(max(origin.y, minY), maxY)
+        )
+    }
+
+    static func resizedFrameAnchoringTopRight(
+        currentFrame: NSRect,
+        targetSize: NSSize,
+        visibleFrames: [NSRect]
+    ) -> NSRect {
+        let rawOrigin = NSPoint(
+            x: currentFrame.maxX - targetSize.width,
+            y: currentFrame.maxY - targetSize.height
+        )
+        let clamped = clampedOrigin(
+            origin: rawOrigin,
+            size: targetSize,
+            visibleFrames: visibleFrames
+        )
+        return NSRect(origin: clamped, size: targetSize)
+    }
+
+    static func resolveTargetLinkID(
+        availableLinkIDs: [UInt64],
+        preferredLinkID: UInt64?,
+        fallbackLinkID: UInt64?
+    ) -> UInt64? {
+        guard !availableLinkIDs.isEmpty else { return nil }
+        if let preferredLinkID, availableLinkIDs.contains(preferredLinkID) {
+            return preferredLinkID
+        }
+        if let fallbackLinkID, availableLinkIDs.contains(fallbackLinkID) {
+            return fallbackLinkID
+        }
+        return availableLinkIDs.first
+    }
+
+    static func nextTargetLinkID(
+        availableLinkIDs: [UInt64],
+        currentLinkID: UInt64?
+    ) -> UInt64? {
+        guard !availableLinkIDs.isEmpty else { return nil }
+        guard let currentLinkID,
+              let idx = availableLinkIDs.firstIndex(of: currentLinkID) else {
+            return availableLinkIDs.first
+        }
+        return availableLinkIDs[(idx + 1) % availableLinkIDs.count]
+    }
+
+    static func rateDelta(
+        current: Int,
+        previous: Int,
+        elapsedSeconds: TimeInterval
+    ) -> Double {
+        guard elapsedSeconds > 0.05, current >= previous else {
+            return 0
+        }
+        return Double(current - previous) / elapsedSeconds
+    }
+
+    static func formatRttTile(
+        connected: Bool,
+        isLan: Bool,
+        rttMs: Double
+    ) -> String {
+        guard connected else { return "--" }
+        if !isLan && rttMs <= 0.05 {
+            return "USB"
+        }
+        if rttMs <= 0.05 {
+            return "--"
+        }
+        return String(format: "%.1f ms", rttMs)
+    }
+
+    static func formatAnomalySummary(
+        backlogDropDelta: UInt64,
+        backpressureDelta: UInt64,
+        idrRejectWindow: UInt64,
+        unrecoverableWindow: UInt64,
+        fallbackReason: String
+    ) -> String {
+        var parts: [String] = []
+        if backlogDropDelta > 0 {
+            parts.append("积压丢帧 \(backlogDropDelta)")
+        }
+        if backpressureDelta > 0 {
+            parts.append("写背压 \(backpressureDelta)")
+        }
+        if idrRejectWindow > 0 {
+            parts.append("IDR拒绝 \(idrRejectWindow)")
+        }
+        if unrecoverableWindow > 0 {
+            parts.append("不可恢复 \(unrecoverableWindow)")
+        }
+        if !fallbackReason.isEmpty && fallbackReason != "none" {
+            parts.append("回退:\(fallbackReason)")
+        }
+        return parts.isEmpty ? "链路无异常" : parts.joined(separator: " · ")
     }
 }
 
@@ -162,7 +348,14 @@ struct PerformanceSampleRingBuffer: Equatable {
         let maxRtt = recent.map(\.rttMs).max() ?? latest.rttMs
         let currentFps = latest.fps
 
-        if latest.hasActiveAnomaly || avgLoss > 2.5 || latest.lossPercent > 2.5 || maxRtt > 30.0 {
+        if latest.hasActiveAnomaly ||
+            latest.backlogDropDelta > 0 ||
+            latest.backpressureDelta > 0 ||
+            latest.idrRejectWindow > 0 ||
+            latest.unrecoverableWindow > 0 ||
+            avgLoss > 2.5 ||
+            latest.lossPercent > 2.5 ||
+            maxRtt > 30.0 {
             return .fluctuating
         }
         if currentFps > 0 && currentFps < 30.0 {

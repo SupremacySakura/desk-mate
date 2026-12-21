@@ -464,6 +464,14 @@ bool SettingsStore::load() {
       root.get_bool("perf_window_pinned", prefs_.perf_window_pinned);
   prefs_.perf_window_compact =
       root.get_bool("perf_window_compact", prefs_.perf_window_compact);
+  prefs_.perf_window_details_expanded = root.get_bool(
+      "perf_window_details_expanded", prefs_.perf_window_details_expanded);
+  prefs_.perf_window_has_pos =
+      root.get_bool("perf_window_has_pos", prefs_.perf_window_has_pos);
+  prefs_.perf_window_x =
+      static_cast<int>(root.get_i64("perf_window_x", prefs_.perf_window_x));
+  prefs_.perf_window_y =
+      static_cast<int>(root.get_i64("perf_window_y", prefs_.perf_window_y));
   prefs_.audio_mute_host = root.get_bool("audio_mute_host", false);
   prefs_.audio_target_device_ids.clear();
   if (const auto* audio_arr = root.find("audio_target_device_ids");
@@ -591,6 +599,12 @@ bool SettingsStore::save() const {
       << (prefs_.perf_window_pinned ? "true" : "false") << ",\n";
   out << "  \"perf_window_compact\": "
       << (prefs_.perf_window_compact ? "true" : "false") << ",\n";
+  out << "  \"perf_window_details_expanded\": "
+      << (prefs_.perf_window_details_expanded ? "true" : "false") << ",\n";
+  out << "  \"perf_window_has_pos\": "
+      << (prefs_.perf_window_has_pos ? "true" : "false") << ",\n";
+  out << "  \"perf_window_x\": " << prefs_.perf_window_x << ",\n";
+  out << "  \"perf_window_y\": " << prefs_.perf_window_y << ",\n";
   out << "  \"audio_mute_host\": "
       << (prefs_.audio_mute_host ? "true" : "false") << ",\n";
   out << "  \"audio_target_device_ids\": [";

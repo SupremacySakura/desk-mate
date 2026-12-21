@@ -274,6 +274,14 @@ final class DeviceChannel {
     var lastArbiterGeneration: UInt64 = 0
     var lastObservedBacklogDrops: UInt64 = 0
     var lastObservedBackpressureWaits: UInt64 = 0
+    var lastPerfSampleUptime: TimeInterval = 0
+    var lastPerfReceivedFrames: Int = 0
+    var lastPerfEncodedFrames: Int = 0
+    var lastPerfIdleFrames: Int = 0
+    var lastPerfStreamKey: String = ""
+    var lastPerfCaptureFps: Double = 0
+    var lastPerfEncodeFps: Double = 0
+    var lastPerfIdleFps: Double = 0
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
     var nextKeyframeRetry: Double = 0.0

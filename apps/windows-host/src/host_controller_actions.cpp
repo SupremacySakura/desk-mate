@@ -1438,6 +1438,24 @@ void HostController::set_perf_window_compact(bool compact) {
   store_.save();
 }
 
+void HostController::set_perf_window_details_expanded(bool expanded) {
+  std::lock_guard lock(mutex_);
+  perf_window_details_expanded_ = expanded;
+  store_.prefs().perf_window_details_expanded = expanded;
+  store_.save();
+}
+
+void HostController::set_perf_window_position(int x, int y) {
+  std::lock_guard lock(mutex_);
+  perf_window_has_pos_ = true;
+  perf_window_x_ = x;
+  perf_window_y_ = y;
+  store_.prefs().perf_window_has_pos = true;
+  store_.prefs().perf_window_x = x;
+  store_.prefs().perf_window_y = y;
+  store_.save();
+}
+
 bool is_current_process_elevated() noexcept {
 #ifdef _WIN32
   HANDLE token = nullptr;

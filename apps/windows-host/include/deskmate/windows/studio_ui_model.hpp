@@ -80,9 +80,38 @@ struct PerfSample {
   double fps = 0.0;
   double rtt_ms = 0.0;
   double mbps = 0.0;
+  double loss_pct = 0.0;
   uint64_t fec_recovered = 0;
   uint64_t dropped_frames = 0;
   bool connected = false;
+  bool streaming = false;
+  std::string stream_key;
+  uint32_t target_bitrate_kbps = 0;
+  std::string fallback_reason{"none"};
+  std::string transport_label{"未连接"};
+  double capture_fps = 0.0;
+  double encode_fps = 0.0;
+  int target_refresh_hz = 0;
+  std::string spec_summary;
+  bool is_idle_static = false;
+  bool has_active_anomaly = false;
+  std::string anomaly_summary;
+  uint64_t mft_congestion_win = 0;
+  uint64_t idr_reject_win = 0;
+  uint64_t unrecoverable_win = 0;
+  uint64_t backlog_drop_win = 0;
+};
+
+struct PerfRect {
+  int left = 0;
+  int top = 0;
+  int right = 0;
+  int bottom = 0;
+};
+
+struct PerfPoint {
+  int x = 0;
+  int y = 0;
 };
 
 struct PerfStabilitySummary {
@@ -98,6 +127,31 @@ PerfStabilitySummary evaluate_perf_stability(
     double target_fps = 60.0,
     uint64_t dropped_delta = 0);
 
+PerfStabilitySummary evaluate_perf_stability(
+    const std::vector<PerfSample>& samples);
+
+double compute_perf_fps_scale_max(double peak_fps, int target_refresh_hz);
+
+PerfPoint clamp_perf_window_origin(
+    int x,
+    int y,
+    int width,
+    int height,
+    const std::vector<PerfRect>& work_areas);
+
+std::string format_perf_rtt_tile(bool connected, bool is_lan, double rtt_ms);
+
+std::string format_perf_anomaly_summary(
+    uint64_t mft_congestion_win,
+    uint64_t idr_reject_win,
+    uint64_t unrecoverable_win,
+    uint64_t backlog_drop_win,
+    const std::string& fallback_reason);
+
+uint64_t cycle_perf_link_id(
+    const std::vector<uint64_t>& link_ids,
+    uint64_t current_link_id);
+
 class PerfRingBuffer {
  public:
   static constexpr std::size_t kCapacity = 60;
@@ -109,6 +163,7 @@ class PerfRingBuffer {
   bool empty() const { return count_ == 0; }
   std::vector<PerfSample> samples() const;
   PerfSample latest() const;
+  PerfStabilitySummary stability() const;
   double average_fps() const;
   double average_rtt_ms() const;
   double average_mbps() const;
@@ -119,6 +174,7 @@ class PerfRingBuffer {
   PerfSample ring_[kCapacity]{};
   std::size_t head_ = 0;
   std::size_t count_ = 0;
+  std::string active_stream_key_;
 };
 
 enum class SettingsSectionId : int {
