@@ -107,6 +107,71 @@ struct TopologyViewport {
 
 inline constexpr std::uint32_t kGhostPreviewDisplayId = 0xFFFFFFFEu;
 
+enum class TopologyCommitKind {
+  None = 0,
+  SetDefaultPosition = 1,
+  ApplyLayout = 2,
+};
+
+struct TopologyDragCommitSnapshot {
+  TopologyCommitKind kind{TopologyCommitKind::None};
+  // 0=Right, 1=Left, 2=Top, 3=Bottom when kind == SetDefaultPosition.
+  int default_position_code{-1};
+  std::vector<TopologyDisplayItem> layout_items;
+};
+
+struct TopologyInteractionState {
+  bool dragging{false};
+  bool dragging_group{false};
+  bool swap_preview{false};
+  std::uint32_t drag_candidate_id{0};
+  std::vector<std::uint32_t> drag_group_ids;
+  std::vector<TopologyDisplayItem> drag_start;
+  std::vector<TopologyDisplayItem> preview;
+  std::vector<TopologyGuideLine> guides;
+
+  void reset() {
+    dragging = false;
+    dragging_group = false;
+    swap_preview = false;
+    drag_candidate_id = 0;
+    drag_group_ids.clear();
+    drag_start.clear();
+    preview.clear();
+    guides.clear();
+  }
+};
+
+// Translates all items so the first primary display sits at (0, 0) while
+// preserving relative geometry. No-op when no item has is_primary == true.
+void normalize_topology_primary_origin(std::vector<TopologyDisplayItem>& items);
+
+// Extracts the commit snapshot for a normal pointer-up release.
+[[nodiscard]] TopologyDragCommitSnapshot extract_topology_drag_commit(
+    const TopologyInteractionState& state);
+
+// Cancels an active topology drag (e.g., external WM_CAPTURECHANGED).
+void cancel_topology_interaction(TopologyInteractionState& state);
+
+// Completes a pointer-up interaction safely across synchronous
+// ReleaseCapture() -> WM_CAPTURECHANGED re-entrancy:
+// 1. Snapshots the pending commit BEFORE releasing capture.
+// 2. Resets interaction state so re-entrant cancellation is a clean no-op.
+// 3. Calls `release_capture` (must release capture before OS layout changes).
+// 4. Calls `on_commit` with the local snapshot only after capture is released.
+template <typename ReleaseCaptureFn, typename CommitFn>
+TopologyDragCommitSnapshot finish_topology_pointer_up(
+    TopologyInteractionState& state, ReleaseCaptureFn&& release_capture,
+    CommitFn&& on_commit) {
+  TopologyDragCommitSnapshot snapshot = extract_topology_drag_commit(state);
+  state.reset();
+  release_capture();
+  if (snapshot.kind != TopologyCommitKind::None) {
+    on_commit(snapshot);
+  }
+  return snapshot;
+}
+
 [[nodiscard]] TopologyViewport compute_topology_viewport(
     const std::vector<TopologyDisplayItem>& displays, double canvas_width,
     double canvas_height, double padding = 22.0);

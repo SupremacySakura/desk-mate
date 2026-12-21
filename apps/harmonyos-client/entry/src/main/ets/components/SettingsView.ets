@@ -53,6 +53,7 @@ import {
   DEFAULT_TRACKPAD_SPEED,
   DISPLAY_ORIENTATION_OPTIONS,
   DYNAMIC_RANGE_OPTIONS,
+  evaluateConnectionHealth,
   formatTrackpadScrollSpeed,
   formatTrackpadSpeed,
   LAN_FEC_OPTIONS,
@@ -182,6 +183,14 @@ export struct SettingsView {
   @Prop linkRttMs: number = -1;
   @Prop lanRttMs: number = -1;
   @Prop dropRatePct: number = 0;
+  @Prop lanLossPct: number = 0;
+  @Prop targetRefreshHz: number = 60;
+  @Prop decoderOutMaxGapMs: number = 0;
+  @Prop decoderPushMaxGapMs: number = 0;
+  @Prop decoderOutJitter3x: number = 0;
+  @Prop decoderPushJitter3x: number = 0;
+  @Prop waitingForKeyframe: boolean = false;
+  @Prop recovering: boolean = false;
   @Prop copiedSummary: boolean = false;
 
   @Prop activeCodec: string = '';
@@ -194,8 +203,8 @@ export struct SettingsView {
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
-  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
-  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) @Watch('syncCustomColorDraft') private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) @Watch('syncCustomColorDraft') private customAccentHex: string = '#F5B82E';
 
   @State private settingsCategory: SettingsCategory = 'video';
   @State private mobileExpandedCategory: string = 'video';
@@ -248,7 +257,12 @@ export struct SettingsView {
   onToggleUserReduceMotion: (enabled: boolean) => void = () => {};
 
   aboutToAppear(): void {
-    this.customColorDraft = this.customAccentHex;
+    this.syncCustomColorDraft();
+  }
+
+  syncCustomColorDraft(): void {
+    this.customColorDraft = this.theme().primary;
+    this.customColorError = '';
   }
 
   private theme(): OinkPalette {
@@ -296,19 +310,24 @@ export struct SettingsView {
   }
 
   private diagHeadline(): string {
-    if (!this.isConnected) {
-      return '● 等待连接';
-    }
-    const rtt: number = this.activeTransport.startsWith('lan') && this.lanRttMs >= 0
-      ? this.lanRttMs
-      : this.linkRttMs;
-    if (this.frameReady && (rtt < 0 || rtt <= 15) && this.dropRatePct < 2) {
-      return '● 连接非常稳定';
-    }
-    if (this.frameReady && (rtt < 0 || rtt <= 35)) {
-      return '● 连接良好';
-    }
-    return '● 存在波动';
+    const isLan: boolean = this.activeTransport.startsWith('lan');
+    const rtt: number = isLan && this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs;
+    const loss: number = isLan ? Math.max(this.lanLossPct, this.dropRatePct) : this.dropRatePct;
+    return evaluateConnectionHealth({
+      connected: this.isConnected,
+      frameReady: this.frameReady,
+      channelLabel: lanTransportDisplayName(this.activeTransport),
+      rttMs: rtt,
+      lossPct: loss,
+      fps: this.fps,
+      targetRefreshHz: this.targetRefreshHz,
+      decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+      decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+      decoderOutJitter3x: this.decoderOutJitter3x,
+      decoderPushJitter3x: this.decoderPushJitter3x,
+      waitingForKeyframe: this.waitingForKeyframe,
+      recovering: this.recovering
+    }).title;
   }
 
   private diagSummaryLine(): string {
@@ -410,7 +429,11 @@ export struct SettingsView {
         color: this.accentPreset === preset.id ? this.theme().text : this.theme().border
       })
       .accessibilityText(preset.name)
-      .onClick(() => this.onSelectAccentPreset(preset.id))
+      .onClick(() => {
+        this.customColorDraft = preset.hex;
+        this.customColorError = '';
+        this.onSelectAccentPreset(preset.id);
+      })
   }
 
   @Builder
@@ -689,6 +712,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => {
             const rounded: number = val < 5 ? 0 : Math.round(val / 5) * 5;
@@ -905,6 +929,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadSpeed(val))
 
@@ -937,6 +962,7 @@ export struct SettingsView {
         })
           .width(this.compact ? 92 : 180)
           .selectedColor(this.theme().primary)
+          .blockColor(this.theme().primary)
           .trackColor(this.theme().well)
           .onChange((val: number) => this.onSelectTrackpadScrollSpeed(val))
 
@@ -1144,8 +1170,8 @@ export struct SettingsView {
             .padding({ left: 12, right: 12 })
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor(this.theme().onInv)
-            .backgroundColor(this.theme().inv)
+            .fontColor(this.theme().onPrimary)
+            .backgroundColor(this.theme().primary)
             .onClick(() => this.applyCustomColor())
         }
         .width('100%')
@@ -1229,8 +1255,8 @@ export struct SettingsView {
           .padding({ left: 12, right: 12 })
           .fontSize(11.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().onInv)
-          .backgroundColor(this.theme().inv)
+          .fontColor(this.theme().onPrimary)
+          .backgroundColor(this.theme().primary)
           .onClick(() => this.onCopyDiagnostics())
       }
       .width('100%')

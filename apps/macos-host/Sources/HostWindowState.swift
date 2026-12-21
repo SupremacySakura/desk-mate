@@ -36,6 +36,13 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let lanRttMs: Double
     let lanLossPercent: Double
     let lanFecRecovered: UInt64
+    let lanSilenced: Bool
+    let lanActiveFallbackReason: String
+    let lanTargetBitrateKbps: UInt32
+    let lanDiagVideoStreamId: UInt32
+    let lanDiagKeyEpoch: UInt8
+    let isIdleStatic: Bool
+    let hasActiveAnomaly: Bool
     let error: String?
 
     var id: UInt64 { linkID }
@@ -73,6 +80,7 @@ struct LanServiceState: Equatable {
     var running = false
     var tcpPort: Int = 19820
     var localIp = ""
+    var localIps: [String] = []
     var hostFingerprint = ""
     var pin = ""
     var pinLocked = false

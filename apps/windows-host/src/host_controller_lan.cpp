@@ -4,6 +4,7 @@
 
 #include "deskmate/platform/lan_socket.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <random>
@@ -47,6 +48,18 @@ std::string default_lan_trust_path(const std::string& settings_path) {
   }
 #endif
   return "lan_trust.json";
+}
+
+std::string resolve_effective_lan_ip(const std::vector<std::string>& ips,
+                                     const std::string& selected_ip) {
+  if (!selected_ip.empty()) {
+    for (const auto& ip : ips) {
+      if (ip == selected_ip) {
+        return selected_ip;
+      }
+    }
+  }
+  return ips.empty() ? std::string{} : ips.front();
 }
 
 std::string local_windows_host_name() {
@@ -119,6 +132,49 @@ void HostController::set_lan_service_enabled(bool enabled) {
   } else if (should_start) {
     start_lan_services();
   }
+}
+
+void HostController::refresh_lan_local_ips_locked() {
+  const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
+  lan_local_ips_.clear();
+  lan_local_ips_.reserve(ifaces.candidates.size());
+  for (const auto& cand : ifaces.candidates) {
+    if (!cand.ipv4.empty()) {
+      lan_local_ips_.push_back(cand.ipv4);
+    }
+  }
+  if (!lan_selected_ip_.empty()) {
+    const bool still_present =
+        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
+                  lan_selected_ip_) != lan_local_ips_.end();
+    if (!still_present) {
+      lan_selected_ip_.clear();
+    }
+  }
+  lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+}
+
+void HostController::set_lan_preferred_ip(const std::string& ip) {
+  std::lock_guard llock(lan_mutex_);
+  if (ip.empty()) {
+    lan_selected_ip_.clear();
+    lan_local_ip_ =
+        resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+    return;
+  }
+  if (deskmate::lan::validate_lan_address(ip, false) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return;
+  }
+  if (lan_local_ips_.empty()) {
+    refresh_lan_local_ips_locked();
+  }
+  if (std::find(lan_local_ips_.begin(), lan_local_ips_.end(), ip) ==
+      lan_local_ips_.end()) {
+    return;
+  }
+  lan_selected_ip_ = ip;
+  lan_local_ip_ = ip;
 }
 
 void HostController::refresh_lan_pairing() {
@@ -307,8 +363,8 @@ void HostController::start_lan_services() {
     std::lock_guard llock(lan_mutex_);
     lan_error_.clear();
     lan_firewall_hint_ =
-        "如平板无法发现或连接本机，请确保 Windows 防火墙在专用网络放行 TCP "
-        "19820 与 UDP 19821/19822。";
+        "如平板无法发现或连接本机，请确保 Windows 防火墙在专用及公用/Tailscale "
+        "虚拟网卡放行桌伴副屏的 TCP 19820 与 UDP 19821/19822。";
 
     lan_trust_store_ = std::make_unique<deskmate::platform::LanIdentityStore>();
     if (!lan_trust_store_->load_or_create(trust_path)) {
@@ -339,8 +395,7 @@ void HostController::start_lan_services() {
 
     const std::uint16_t bound_port = lan_server_->local_tcp_port();
     const std::string host_fp = lan_trust_store_->host_fingerprint();
-    const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
-    lan_local_ip_ = ifaces.preferred_ipv4;
+    refresh_lan_local_ips_locked();
 
     lan_discovery_ =
         std::make_unique<deskmate::platform::LanDiscoveryResponder>();
@@ -386,6 +441,7 @@ void HostController::stop_lan_services() {
       lan_server_.reset();
     }
     lan_local_ip_.clear();
+    lan_local_ips_.clear();
   }
 
   std::vector<std::shared_ptr<LinkChannel>> active_lan;
@@ -472,8 +528,7 @@ void HostController::lan_worker_loop() {
       const auto now = std::chrono::steady_clock::now();
       if (now - last_iface_refresh >= std::chrono::seconds(5)) {
         last_iface_refresh = now;
-        const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
-        lan_local_ip_ = ifaces.preferred_ipv4;
+        refresh_lan_local_ips_locked();
       }
     }
     for (auto& peer : accepted) {
@@ -520,6 +575,10 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
     ch->mirror_source_device_name =
         store_.mirror_source_for(ch->device_id, ch->lan_fingerprint);
     ch->last_metric_time = std::chrono::steady_clock::now();
+    ch->capture_diag.reset(static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ch->last_metric_time.time_since_epoch())
+            .count()));
     ch->injector =
         std::make_unique<InputInjector>(InjectorTarget{}, nullptr, touch_mode_);
     ch->injector->set_multi_finger_gesture_mode(multi_finger_gesture_mode_);
@@ -545,6 +604,7 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
         signal_channel(locked);
       }
     });
+    ch->session_generation = ch->session->session_generation();
     channels_.emplace(ch->link_id, ch);
     if (selected_link_id_ == 0) {
       selected_link_id_ = ch->link_id;
@@ -647,7 +707,12 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   std::lock_guard llock(lan_mutex_);
   view.lan_enabled = lan_service_enabled_;
   view.lan_running = (lan_server_ != nullptr && lan_server_->is_running());
-  view.lan_local_ip = lan_local_ip_;
+  view.lan_local_ips = lan_local_ips_;
+  view.lan_local_ip =
+      resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+  if (view.lan_local_ip.empty() && !lan_local_ip_.empty()) {
+    view.lan_local_ip = lan_local_ip_;
+  }
   view.lan_tcp_port = view.lan_running ? lan_server_->local_tcp_port()
                                        : lan_tcp_port_;
   view.lan_mdns_status = lan_mdns_status_;
@@ -662,9 +727,9 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   }
   if (lan_pairing_ != nullptr && lan_trust_store_ != nullptr && view.lan_running) {
     view.lan_pin = lan_pairing_->current_pin();
-    if (!lan_local_ip_.empty()) {
+    if (!view.lan_local_ip.empty()) {
       view.lan_qr_uri = lan_pairing_->build_pairing_qr_uri(
-          lan_local_ip_, view.lan_tcp_port, local_windows_host_name(),
+          view.lan_local_ip, view.lan_tcp_port, local_windows_host_name(),
           lan_trust_store_->host_fingerprint(), false);
     } else {
       view.lan_qr_uri.clear();

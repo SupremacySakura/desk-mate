@@ -60,12 +60,46 @@ interface RawTrustedHost {
   lastSeenMs?: number;
 }
 
-export function lanErrorDisplayMessage(code: string): string {
+export function isCgnatTailscaleIpv4(rawIp: string): boolean {
+  const ip: string = rawIp.trim();
+  if (ip.length === 0 || ip.length > 15) {
+    return false;
+  }
+  const parts: Array<string> = ip.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const octets: Array<number> = [];
+  for (let i: number = 0; i < 4; i++) {
+    const seg: string = parts[i];
+    if (seg.length === 0 || seg.length > 3) {
+      return false;
+    }
+    if (seg.length > 1 && seg.charAt(0) === '0') {
+      return false;
+    }
+    let val: number = 0;
+    for (let j: number = 0; j < seg.length; j++) {
+      const code: number = seg.charCodeAt(j);
+      if (code < 48 || code > 57) {
+        return false;
+      }
+      val = val * 10 + (code - 48);
+    }
+    if (val > 255) {
+      return false;
+    }
+    octets.push(val);
+  }
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+}
+
+export function lanErrorDisplayMessage(code: string, detail?: string, targetIp?: string): string {
   if (code === 'pairing_required') {
     return '该电脑尚未配对，请输入 6 位配对码或扫描二维码';
   }
   if (code === 'non_private_address') {
-    return '仅支持局域网私有 IPv4 地址（10.x / 172.16-31.x / 192.168.x）';
+    return '仅支持私有局域网与 Tailscale 地址（10.x / 172.16-31.x / 192.168.x / 100.64-127.x）';
   }
   if (code === 'invalid_qr_uri') {
     return '二维码格式无效或包含非局域网地址';
@@ -80,7 +114,27 @@ export function lanErrorDisplayMessage(code: string): string {
     return '当前已通过 USB 有线连接，有线通道优先';
   }
   if (code === 'connect_failed') {
-    return '无法连接该电脑，请确认与电脑处于同一局域网并开启局域网服务';
+    const d: string = detail !== undefined ? detail.trim().toLowerCase() : '';
+    const isTailscale: boolean = targetIp !== undefined && isCgnatTailscaleIpv4(targetIp);
+    if (d === 'connect_unreachable') {
+      return isTailscale
+        ? '目标 Tailscale 地址路由不可达，请确认系统 VPN / Tailscale 已对本应用生效且目标设备在线'
+        : '目标地址路由不可达，请确认与电脑处于同一私有网络且目标设备在线';
+    }
+    if (d === 'connect_timeout') {
+      return isTailscale
+        ? '连接 Tailscale 节点超时，请检查节点延迟或确认电脑防火墙已放行 TCP 19820'
+        : '连接超时，请检查网络连通性或确认电脑防火墙已放行 TCP 19820';
+    }
+    if (d === 'connect_refused') {
+      return '目标电脑拒绝连接，请确认电脑端已开启桌伴副屏局域网服务';
+    }
+    if (d === 'connect_permission_denied') {
+      return '系统网络访问受限，请检查应用网络权限或 VPN 配置';
+    }
+    return isTailscale
+      ? '无法连接该 Tailscale 节点，请确认 VPN / Tailscale 已生效且电脑端已开启局域网服务'
+      : '无法连接该电脑，请确认与电脑处于同一局域网并开启局域网服务';
   }
   if (code === 'handshake_failed') {
     return '局域网安全握手失败，请重试';
@@ -236,6 +290,28 @@ export class LanConnectionManager {
     }
     try {
       const raw: string = await native.discoverLanHostsAsync(timeoutMs);
+      return this.parseDiscoveredHosts(raw, trustedFps);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  async probeHostAsync(
+    context: common.UIAbilityContext | undefined,
+    ip: string,
+    timeoutMs: number = 1500
+  ): Promise<Array<DiscoveredLanHost>> {
+    const trimmedIp: string = ip.trim();
+    if (trimmedIp.length === 0) {
+      return [];
+    }
+    const trustedList: Array<TrustedLanHost> = this.getTrustedHosts(context);
+    const trustedFps: Set<string> = new Set<string>();
+    for (let i: number = 0; i < trustedList.length; i++) {
+      trustedFps.add(trustedList[i].fingerprint);
+    }
+    try {
+      const raw: string = await native.probeLanHostAsync(trimmedIp, timeoutMs);
       return this.parseDiscoveredHosts(raw, trustedFps);
     } catch (_err) {
       return [];

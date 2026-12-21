@@ -45,11 +45,16 @@ final class DisplayHudController {
     private TextView hudMirrorBtn;
     private TextView hudRotateBtn;
     private TextView hudKeyboardBtn;
+    private TextView hudDisplayKeyboardBtn;
+    private TextView hudTelemetryBtn;
     private TextView hudPenOnlyBtn;
     private TextView hudMicBtn;
     private TextView hudClipboardBtn;
 
     private LinearLayout hudMetricsPill;
+    private View hudPillDot;
+    private TextView hudTransportValue;
+    private View hudTransportDivider;
     private TextView hudFpsValue;
     private TextView hudBitrateValue;
     private TextView hudCodecValue;
@@ -84,12 +89,15 @@ final class DisplayHudController {
     private boolean lastHudExpanded;
     private boolean lastHudPortrait;
     private boolean lastHudMirrorMode;
+    private boolean lastHudDisplayKeyboardActive;
     private boolean lastHudPenOnlyMode;
     private boolean lastHudMicActive;
     private boolean lastHudMicMuted;
     private boolean lastHudSupportsMirror = true;
     private boolean lastHudSupportsClipboard;
     private boolean lastHudShowFps;
+    private int lastHudAccent;
+    private String lastHudTransport = "";
     private int lastHudFps = -1;
     private int lastHudRxFps = -1;
     private String lastHudBitrateText = "";
@@ -121,6 +129,8 @@ final class DisplayHudController {
     @SuppressLint("ClickableViewAccessibility")
     void init(Runnable onReturnHome,
               Runnable onSwitchToKeyboard,
+              Runnable onToggleDisplayKeyboard,
+              Runnable onToggleShowFps,
               Runnable onToggleMirrorMode,
               Runnable onToggleOrientation,
               Runnable onTogglePenOnlyMode,
@@ -167,8 +177,9 @@ final class DisplayHudController {
         hudToggleSlot.addView(hudToggleBtn);
 
         final int badgePx = dp(9f);
+        final int accentNow = StudioDrawables.palette(context).accent;
         hudPenBadgeView = UiIcons.decorativeImage(
-            context, R.drawable.ic_quiet_edit, 0xC793C5FD, 9f);
+            context, R.drawable.ic_quiet_edit, StudioDrawables.withAlpha(accentNow, 0xD9), 9f);
         final FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(
             badgePx, badgePx, Gravity.BOTTOM | Gravity.END);
         badgeLp.rightMargin = dp(4f);
@@ -201,6 +212,18 @@ final class DisplayHudController {
         hudKeyboardBtn = makeActionPill("键鼠", R.drawable.ic_quiet_touch, 16f, () -> {
             wakeFromIdle();
             onSwitchToKeyboard.run();
+        });
+        hudDisplayKeyboardBtn = makeActionPill("键盘", R.drawable.ic_quiet_keyboard, 15f, () -> {
+            wakeFromIdle();
+            if (onToggleDisplayKeyboard != null) {
+                onToggleDisplayKeyboard.run();
+            }
+        });
+        hudTelemetryBtn = makeActionPill("性能显示", R.drawable.ic_quiet_performance, 15f, () -> {
+            wakeFromIdle();
+            if (onToggleShowFps != null) {
+                onToggleShowFps.run();
+            }
         });
         hudPenOnlyBtn = makeActionPill("仅笔防误触", R.drawable.ic_quiet_edit, 15f, () -> {
             wakeFromIdle();
@@ -261,15 +284,53 @@ final class DisplayHudController {
         }
     }
 
+    void updatePalette(StudioDrawables.Palette palette) {
+        if (palette == null) {
+            return;
+        }
+        lastHudAccent = palette.accent;
+        if (hudPillDot != null) {
+            hudPillDot.setBackground(StudioDrawables.circleDot(palette.accent));
+        }
+        if (hudTransportValue != null) {
+            hudTransportValue.setTextColor(palette.accent);
+        }
+        if (hudPenBadgeView != null) {
+            UiIcons.tint(hudPenBadgeView, StudioDrawables.withAlpha(palette.accent, 0xD9));
+        }
+        styleDisplayKeyboardPill(lastHudDisplayKeyboardActive);
+        styleTelemetryPill(lastHudShowFps);
+        stylePenOnlyPill(lastHudPenOnlyMode);
+        styleMirrorPill(lastHudMirrorMode);
+    }
+
+    private static String transportShortLabel(String transport) {
+        if (transport == null) {
+            return "";
+        }
+        if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
+            return "Wi-Fi UDP";
+        }
+        if ("lan_tcp".equals(transport)) {
+            return "Wi-Fi TCP";
+        }
+        if ("lan_connecting".equals(transport)) {
+            return "Wi-Fi 连接中";
+        }
+        return "";
+    }
+
     void update(boolean controlsExpanded,
                 boolean isPortrait,
                 boolean isMirrorMode,
+                boolean displayKeyboardActive,
                 boolean hostSupportsMirrorDisplay,
                 boolean hostSupportsClipboardSync,
                 boolean penOnlyMode,
                 boolean micActive,
                 boolean micMuted,
                 boolean showFps,
+                String activeTransport,
                 int fps,
                 int rxFps,
                 double bitrateMbps,
@@ -279,13 +340,20 @@ final class DisplayHudController {
                 double linkRttMs,
                 double decodeAvgMs,
                 int batteryLevel) {
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        final String transport = activeTransport != null ? activeTransport : "usb";
+        final boolean isLan = LanClientPolicy.isLanTransport(transport)
+            || "lan_connecting".equals(transport);
+        final String transportText = isLan ? transportShortLabel(transport) : "";
         final String bitrateText = String.format(Locale.US, "%.1f", bitrateMbps);
         final String codecText = !activeCodec.isEmpty() ? activeCodec : "--";
-        final String dropText = String.format(Locale.US, "丢帧 %.2f%%", dropRatePct);
+        final String dropText = isLan
+            ? String.format(Locale.US, "丢包 %.2f%%", dropRatePct)
+            : String.format(Locale.US, "丢帧 %.2f%%", dropRatePct);
         final boolean dropPositive = dropRatePct > 0.0;
-        final String rttText = linkRttMs >= 0.0
-            ? String.format(Locale.US, "链路 %.1f ms", linkRttMs)
-            : "链路 --";
+        final String rttText = isLan
+            ? (linkRttMs >= 0.0 ? String.format(Locale.US, "RTT %.1f ms", linkRttMs) : "RTT --")
+            : (linkRttMs >= 0.0 ? String.format(Locale.US, "链路 %.1f ms", linkRttMs) : "链路 --");
         final String decodeText = decodeAvgMs >= 0.0
             ? String.format(Locale.US, "解码 %.2f ms", decodeAvgMs)
             : "解码 --";
@@ -294,12 +362,15 @@ final class DisplayHudController {
             controlsExpanded == lastHudExpanded &&
             isPortrait == lastHudPortrait &&
             isMirrorMode == lastHudMirrorMode &&
+            displayKeyboardActive == lastHudDisplayKeyboardActive &&
             hostSupportsMirrorDisplay == lastHudSupportsMirror &&
             hostSupportsClipboardSync == lastHudSupportsClipboard &&
             penOnlyMode == lastHudPenOnlyMode &&
             micActive == lastHudMicActive &&
             micMuted == lastHudMicMuted &&
             showFps == lastHudShowFps &&
+            tp.accent == lastHudAccent &&
+            transportText.equals(lastHudTransport) &&
             fps == lastHudFps &&
             rxFps == lastHudRxFps &&
             bitrateText.equals(lastHudBitrateText) &&
@@ -312,15 +383,34 @@ final class DisplayHudController {
             batteryText.equals(lastHudBatteryText)) {
             return;
         }
+        if (!hudStateInitialized || tp.accent != lastHudAccent) {
+            if (hudPillDot != null) {
+                hudPillDot.setBackground(StudioDrawables.circleDot(tp.accent));
+            }
+            if (hudTransportValue != null) {
+                hudTransportValue.setTextColor(tp.accent);
+            }
+            if (hudPenBadgeView != null) {
+                UiIcons.tint(hudPenBadgeView, StudioDrawables.withAlpha(tp.accent, 0xD9));
+            }
+        }
         if (!hudStateInitialized || isPortrait != lastHudPortrait) {
             hudRotateBtn.setText(isPortrait ? "横屏" : "竖屏");
             hudRotateBtn.setContentDescription(isPortrait ? "切换为横屏副屏" : "切换为竖屏副屏");
         }
-        if (!hudStateInitialized || isMirrorMode != lastHudMirrorMode) {
+        if (!hudStateInitialized || isMirrorMode != lastHudMirrorMode || tp.accent != lastHudAccent) {
             hudMirrorBtn.setText(isMirrorMode ? "扩展" : "镜像");
             hudMirrorBtn.setContentDescription(isMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏");
+            styleMirrorPill(isMirrorMode);
         }
-        if (!hudStateInitialized || penOnlyMode != lastHudPenOnlyMode) {
+        if (!hudStateInitialized || displayKeyboardActive != lastHudDisplayKeyboardActive
+            || tp.accent != lastHudAccent) {
+            styleDisplayKeyboardPill(displayKeyboardActive);
+        }
+        if (!hudStateInitialized || showFps != lastHudShowFps || tp.accent != lastHudAccent) {
+            styleTelemetryPill(showFps);
+        }
+        if (!hudStateInitialized || penOnlyMode != lastHudPenOnlyMode || tp.accent != lastHudAccent) {
             stylePenOnlyPill(penOnlyMode);
         }
         if (!hudStateInitialized || micActive != lastHudMicActive ||
@@ -360,10 +450,12 @@ final class DisplayHudController {
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
             final View[] expandableBtns = new View[] {
-                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn, hudPenOnlyBtn, hudMicBtn, hudClipboardBtn
+                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn,
+                hudDisplayKeyboardBtn, hudTelemetryBtn, hudPenOnlyBtn, hudMicBtn, hudClipboardBtn
             };
             final boolean[] btnAllowed = new boolean[] {
-                true, hostSupportsMirrorDisplay, !isMirrorMode, true, true, micActive, hostSupportsClipboardSync
+                true, hostSupportsMirrorDisplay, !isMirrorMode, true,
+                true, true, true, micActive, hostSupportsClipboardSync
             };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
@@ -415,6 +507,16 @@ final class DisplayHudController {
             reclampDockedPosition();
         }
         if (showFps) {
+            if (!hudStateInitialized || !lastHudShowFps || !transportText.equals(lastHudTransport)) {
+                if (!transportText.isEmpty()) {
+                    hudTransportValue.setVisibility(View.VISIBLE);
+                    hudTransportDivider.setVisibility(View.VISIBLE);
+                    hudTransportValue.setText(transportText);
+                } else {
+                    hudTransportValue.setVisibility(View.GONE);
+                    hudTransportDivider.setVisibility(View.GONE);
+                }
+            }
             if (!hudStateInitialized || !lastHudShowFps || fps != lastHudFps || rxFps != lastHudRxFps) {
                 hudFpsValue.setText("Rx " + rxFps + " / Rd " + fps);
             }
@@ -462,12 +564,15 @@ final class DisplayHudController {
         lastHudExpanded = controlsExpanded;
         lastHudPortrait = isPortrait;
         lastHudMirrorMode = isMirrorMode;
+        lastHudDisplayKeyboardActive = displayKeyboardActive;
         lastHudSupportsMirror = hostSupportsMirrorDisplay;
         lastHudSupportsClipboard = hostSupportsClipboardSync;
         lastHudPenOnlyMode = penOnlyMode;
         lastHudMicActive = micActive;
         lastHudMicMuted = micMuted;
         lastHudShowFps = showFps;
+        lastHudAccent = tp.accent;
+        lastHudTransport = transportText;
         lastHudFps = fps;
         lastHudRxFps = rxFps;
         lastHudBitrateText = bitrateText;
@@ -616,6 +721,8 @@ final class DisplayHudController {
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudDisplayKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudTelemetryBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
@@ -623,6 +730,8 @@ final class DisplayHudController {
             controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudTelemetryBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            controlCluster.addView(hudDisplayKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
             controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
@@ -644,18 +753,60 @@ final class DisplayHudController {
         hudMicBtn.setContentDescription(muted ? "取消麦克风静音" : "静音麦克风");
     }
 
+    private void styleMirrorPill(boolean active) {
+        if (hudMirrorBtn == null) {
+            return;
+        }
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        final int bg = active ? StudioDrawables.withAlpha(tp.accent, 0x33) : StudioDrawables.COLOR_HUD_BG;
+        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
+        final int iconColor = active ? tp.accent : StudioDrawables.COLOR_HUD_INK;
+        hudMirrorBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudMirrorBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
+        UiIcons.setLeadingCompoundIcon(hudMirrorBtn, R.drawable.ic_quiet_display, iconColor, 15f, 5f);
+    }
+
+    private void styleDisplayKeyboardPill(boolean active) {
+        if (hudDisplayKeyboardBtn == null) {
+            return;
+        }
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        final int bg = active ? tp.accent : StudioDrawables.COLOR_HUD_BG;
+        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
+        final int fg = active ? tp.accentFg : StudioDrawables.COLOR_HUD_INK;
+        hudDisplayKeyboardBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudDisplayKeyboardBtn.setTextColor(fg);
+        hudDisplayKeyboardBtn.setContentDescription(active ? "收起悬浮键盘" : "展开悬浮键盘");
+        UiIcons.setLeadingCompoundIcon(hudDisplayKeyboardBtn, R.drawable.ic_quiet_keyboard, fg, 15f, 5f);
+    }
+
+    private void styleTelemetryPill(boolean active) {
+        if (hudTelemetryBtn == null) {
+            return;
+        }
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        final int bg = active ? StudioDrawables.withAlpha(tp.accent, 0x33) : StudioDrawables.COLOR_HUD_BG;
+        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
+        final int iconColor = active ? tp.accent : StudioDrawables.COLOR_HUD_INK;
+        hudTelemetryBtn.setText(active ? "隐藏性能" : "性能显示");
+        hudTelemetryBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudTelemetryBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
+        hudTelemetryBtn.setContentDescription(active ? "隐藏性能显示" : "开启性能显示");
+        UiIcons.setLeadingCompoundIcon(hudTelemetryBtn, R.drawable.ic_quiet_performance, iconColor, 15f, 5f);
+    }
+
     private void stylePenOnlyPill(boolean active) {
         if (hudPenOnlyBtn == null) {
             return;
         }
-        final int bg = active ? 0xBF16243A : StudioDrawables.COLOR_HUD_BG;
-        final int border = active ? 0x7060A5FA : StudioDrawables.COLOR_HUD_BORDER;
-        final int textColor = active ? 0xFFDBEAFE : StudioDrawables.COLOR_HUD_INK;
-        final int iconColor = active ? 0xFF60A5FA : StudioDrawables.COLOR_HUD_INK;
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        final int bg = active ? tp.accent : StudioDrawables.COLOR_HUD_BG;
+        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
+        final int fg = active ? tp.accentFg : StudioDrawables.COLOR_HUD_INK;
         hudPenOnlyBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
-        hudPenOnlyBtn.setTextColor(textColor);
+        hudPenOnlyBtn.setTextColor(fg);
         hudPenOnlyBtn.setContentDescription(active ? "关闭仅笔防误触" : "开启仅笔防误触");
-        UiIcons.setLeadingCompoundIcon(hudPenOnlyBtn, R.drawable.ic_quiet_edit, iconColor, 15f, 5f);
+        UiIcons.setLeadingCompoundIcon(hudPenOnlyBtn, R.drawable.ic_quiet_edit, fg, 15f, 5f);
     }
 
     private LinearLayout.LayoutParams withRightMargin(int w, int h, int marginPx) {
@@ -780,11 +931,19 @@ final class DisplayHudController {
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
 
-        final View pillDot = new View(context);
-        pillDot.setBackground(StudioDrawables.circleDot(StudioDrawables.COLOR_HUD_ACCENT));
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+        hudPillDot = new View(context);
+        hudPillDot.setBackground(StudioDrawables.circleDot(tp.accent));
         final LinearLayout.LayoutParams pillDotLp = new LinearLayout.LayoutParams(dp(6f), dp(6f));
         pillDotLp.rightMargin = dp(isPhone ? 6f : 8f);
-        row1.addView(pillDot, pillDotLp);
+        row1.addView(hudPillDot, pillDotLp);
+
+        hudTransportValue = makeHudText("", tp.accent, isPhone ? 10f : 11f, true);
+        hudTransportValue.setVisibility(View.GONE);
+        row1.addView(hudTransportValue);
+        hudTransportDivider = makeHudDivider();
+        hudTransportDivider.setVisibility(View.GONE);
+        row1.addView(hudTransportDivider);
 
         hudFpsValue = makeHudText("Rx 0 / Rd 0", StudioDrawables.COLOR_HUD_INK, isPhone ? 11f : 12.5f, true);
         final TextView fpsUnit = makeHudText("FPS", StudioDrawables.COLOR_HUD_MUTED, isPhone ? 9.5f : 10.5f, false);

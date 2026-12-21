@@ -46,7 +46,13 @@ final class PressureCurveModal extends FrameLayout {
     private static final int COLOR_INK_PRIMARY = 0xFFF4F4F6;
     private static final int COLOR_INK_SECONDARY = 0xFFD6DBE5;
     private static final int COLOR_INK_MUTED = 0xFF858D9D;
-    private static final int COLOR_ACCENT = 0xFF2E7BFF;
+    private int accentColor() {
+        return StudioDrawables.palette(getContext()).accent;
+    }
+
+    private int accentFgColor() {
+        return StudioDrawables.palette(getContext()).accentFg;
+    }
 
     private static final int MAX_SKETCH_POINTS = 4000;
     private static final float HANDLE_HIT_RADIUS_DP = 34f;
@@ -168,11 +174,12 @@ final class PressureCurveModal extends FrameLayout {
         modeBadgeView = new TextView(context);
         modeBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         modeBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
-        modeBadgeView.setTextColor(0xFF9DC0FF);
+        modeBadgeView.setTextColor(accentColor());
         modeBadgeView.setMaxLines(1);
         modeBadgeView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
         modeBadgeView.setBackground(StudioDrawables.pill(
-            context, 0xFF1F2D49, 0x4060A5FA, 0.6f));
+            context, StudioDrawables.withAlpha(accentColor(), 0x26),
+            StudioDrawables.withAlpha(accentColor(), 0x66), 0.6f));
         headerLeft.addView(modeBadgeView);
 
         final LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
@@ -211,7 +218,9 @@ final class PressureCurveModal extends FrameLayout {
         doneBtnView.setGravity(Gravity.CENTER);
         doneBtnView.setMaxLines(1);
         doneBtnView.setPadding(dp(16f), 0, dp(16f), 0);
-        doneBtnView.setBackground(StudioDrawables.pill(context, COLOR_ACCENT, 0xFF78ADFF, 0.6f));
+        doneBtnView.setTextColor(accentFgColor());
+        doneBtnView.setBackground(StudioDrawables.pill(
+            context, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 0.6f));
         UiModels.attachPressScale(doneBtnView);
         doneBtnView.setOnClickListener(v -> closeModal());
         header.addView(doneBtnView, new LinearLayout.LayoutParams(
@@ -350,7 +359,7 @@ final class PressureCurveModal extends FrameLayout {
         telemetryBarTrack = new FrameLayout(context);
         telemetryBarTrack.setBackground(StudioDrawables.pill(context, 0xFF1A202C, Color.TRANSPARENT, 0f));
         telemetryBarFill = new View(context);
-        telemetryBarFill.setBackground(StudioDrawables.pill(context, 0xFF3D82FF, Color.TRANSPARENT, 0f));
+        telemetryBarFill.setBackground(StudioDrawables.pill(context, accentColor(), Color.TRANSPARENT, 0f));
         telemetryBarFill.setPivotX(0f);
         telemetryBarFill.setScaleX(0f);
         telemetryBarTrack.addView(telemetryBarFill, new FrameLayout.LayoutParams(
@@ -586,7 +595,7 @@ final class PressureCurveModal extends FrameLayout {
                 final boolean selected = PressureCurve.PRESET_OPTIONS[i].mode.equals(mode);
                 final TextView seg = presetSegButtons[i];
                 seg.setBackground(selected
-                    ? StudioDrawables.pill(ctx, COLOR_ACCENT, 0xFF669CFF, 0.6f)
+                    ? StudioDrawables.pill(ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 0.6f)
                     : null);
                 seg.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 seg.setTextColor(selected ? Color.WHITE : 0xFF9AA3B5);
@@ -631,7 +640,7 @@ final class PressureCurveModal extends FrameLayout {
                 telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x26F59E0B, Color.TRANSPARENT, 0f));
             } else if (sourceState == 1) {
                 telemetrySourceBadge.setText("手写笔实测");
-                telemetrySourceBadge.setTextColor(0xFF60A5FA);
+                telemetrySourceBadge.setTextColor(accentColor());
                 telemetrySourceBadge.setBackground(StudioDrawables.pill(ctx, 0x16FFFFFF, Color.TRANSPARENT, 0f));
             } else {
                 telemetrySourceBadge.setText("就绪");
@@ -675,11 +684,11 @@ final class PressureCurveModal extends FrameLayout {
             diagPaint.setPathEffect(new DashPathEffect(new float[] { dpF(4f), dpF(4f) }, 0f));
 
             tangentPaint.setStyle(Paint.Style.STROKE);
-            tangentPaint.setColor(0x738AB4FF);
+            tangentPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x73));
             tangentPaint.setStrokeWidth(Math.max(1f, dpF(1.2f)));
 
             glowPaint.setStyle(Paint.Style.STROKE);
-            glowPaint.setColor(0x423D82FF);
+            glowPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x42));
             glowPaint.setStrokeWidth(dpF(6f));
             glowPaint.setStrokeCap(Paint.Cap.ROUND);
             glowPaint.setStrokeJoin(Paint.Join.ROUND);
@@ -691,7 +700,7 @@ final class PressureCurveModal extends FrameLayout {
             curvePaint.setStrokeJoin(Paint.Join.ROUND);
 
             guidePaint.setStyle(Paint.Style.STROKE);
-            guidePaint.setColor(0x7360A5FA);
+            guidePaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x73));
             guidePaint.setStrokeWidth(Math.max(1f, dpF(1f)));
             guidePaint.setPathEffect(new DashPathEffect(new float[] { dpF(3f), dpF(3f) }, 0f));
 
@@ -860,7 +869,7 @@ final class PressureCurveModal extends FrameLayout {
             }
             areaPath.lineTo(right, bottom);
             areaPath.close();
-            fillPaint.setColor(0x1C3D82FF);
+            fillPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x1C));
             canvas.drawPath(areaPath, fillPaint);
 
             // Tangent handle lines
@@ -882,12 +891,12 @@ final class PressureCurveModal extends FrameLayout {
                 canvas.drawLine(opX, bottom, opX, opY, guidePaint);
                 canvas.drawLine(opX, opY, left, opY, guidePaint);
 
-                fillPaint.setColor(0x473D82FF);
+                fillPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x47));
                 canvas.drawCircle(opX, opY, dpF(10f), fillPaint);
 
                 fillPaint.setColor(Color.WHITE);
                 canvas.drawCircle(opX, opY, dpF(4.5f), fillPaint);
-                handleStrokePaint.setColor(0xFF3D82FF);
+                handleStrokePaint.setColor(accentColor());
                 canvas.drawCircle(opX, opY, dpF(4.5f), handleStrokePaint);
             }
 
@@ -913,16 +922,16 @@ final class PressureCurveModal extends FrameLayout {
 
         private void drawHandle(Canvas canvas, float hx, float hy, String tag, boolean active) {
             if (active) {
-                fillPaint.setColor(0x423D82FF);
+                fillPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x42));
                 canvas.drawCircle(hx, hy, dpF(17f), fillPaint);
             }
             final float r = dpF(active ? 9f : 7.5f);
             handleFillPaint.setColor(0xFF151922);
             canvas.drawCircle(hx, hy, r, handleFillPaint);
-            handleStrokePaint.setColor(active ? Color.WHITE : 0xFF60A5FA);
+            handleStrokePaint.setColor(active ? Color.WHITE : accentColor());
             canvas.drawCircle(hx, hy, r, handleStrokePaint);
 
-            fillPaint.setColor(active ? Color.WHITE : 0xFF93C5FD);
+            fillPaint.setColor(active ? Color.WHITE : StudioDrawables.withAlpha(accentColor(), 0xCC));
             canvas.drawCircle(hx, hy, dpF(2.4f), fillPaint);
 
             final float labelY = (hy - plotRect.top) < dpF(22f) ? hy + dpF(18f) : hy - dpF(12f);
@@ -952,7 +961,7 @@ final class PressureCurveModal extends FrameLayout {
             strokePaint.setStrokeJoin(Paint.Join.ROUND);
 
             hoverPaint.setStyle(Paint.Style.STROKE);
-            hoverPaint.setColor(0x8C8AB4FF);
+            hoverPaint.setColor(StudioDrawables.withAlpha(accentColor(), 0x8C));
             hoverPaint.setStrokeWidth(Math.max(1f, dpF(1.2f)));
         }
 

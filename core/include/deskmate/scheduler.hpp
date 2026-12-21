@@ -4,10 +4,14 @@
 #include "deskmate/clock.hpp"
 #include "deskmate/protocol.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace deskmate::protocol {
@@ -39,12 +43,75 @@ enum class SchedulerQueueStatus {
 enum class IdrRequestReason {
   Congestion,
   PeerRequest,
+  LocalModeRecovery,
 };
 
 struct SchedulerIdrRequest {
   std::uint32_t recovery_id{};
   IdrRequestReason reason{IdrRequestReason::Congestion};
   std::uint64_t requested_at_ns{};
+};
+
+struct SchedulerRecoveryCompletion {
+  std::uint32_t recovery_id{};
+  IdrRequestReason reason{IdrRequestReason::Congestion};
+  std::uint64_t requested_at_ns{};
+  std::uint64_t first_write_at_ns{};
+  std::uint64_t completed_at_ns{};
+  std::uint64_t generation{1};
+  std::uint64_t sequence_id{};
+  bool has_first_write{false};
+  bool has_completed{false};
+};
+
+struct SchedulerRecoveryRecord {
+  std::uint32_t recovery_id{};
+  IdrRequestReason reason{IdrRequestReason::Congestion};
+  std::uint64_t requested_at_ns{};
+  std::uint64_t first_write_at_ns{};
+  bool in_flight{false};
+  std::uint64_t generation{1};
+  std::uint64_t sequence_id{};
+  bool has_first_write{false};
+};
+
+struct SchedulerRecoveryStats {
+  std::uint64_t generation{1};
+  std::uint64_t requests{};
+  std::uint64_t peer_requests{};
+  std::uint64_t congestion_requests{};
+  std::uint64_t local_mode_requests{};
+  std::uint64_t first_writes{};
+  std::uint64_t completed{};
+  std::uint64_t active_records{};
+  bool has_last_wait{false};
+  std::uint64_t last_wait_ns{};
+  std::uint64_t max_wait_ns{};
+  IdrRequestReason last_wait_source{IdrRequestReason::Congestion};
+  std::uint32_t last_wait_recovery_id{};
+  std::uint64_t last_wait_sequence_id{};
+  bool has_last_completion{false};
+  std::uint64_t last_completed_wait_ns{};
+  std::uint64_t last_completed_at_ns{};
+  IdrRequestReason last_completed_source{IdrRequestReason::Congestion};
+  std::uint32_t last_completed_recovery_id{};
+  std::uint64_t last_completed_sequence_id{};
+  bool has_last_request{false};
+  IdrRequestReason last_request_source{IdrRequestReason::Congestion};
+  std::uint32_t last_request_recovery_id{};
+  std::uint64_t last_request_sequence_id{};
+};
+
+struct SchedulerOutputStats {
+  std::uint64_t video_frames_enqueued{};
+  std::uint64_t video_frames_submitted{};
+  std::uint64_t video_frames_completed{};
+  std::uint64_t video_frames_failed{};
+  std::uint64_t video_frames_dropped{};
+  std::uint64_t video_bytes_enqueued{};
+  std::uint64_t video_bytes_submitted{};
+  std::uint64_t video_bytes_completed{};
+  std::uint64_t video_bytes_partial{};
 };
 
 struct ScheduledVideoFrame {
@@ -64,7 +131,7 @@ class HostSendScheduler {
 
   HostSendScheduler(const HostSendScheduler&) = delete;
   HostSendScheduler& operator=(const HostSendScheduler&) = delete;
-  ~HostSendScheduler() = default;
+  ~HostSendScheduler();
 
   void enqueue_priority(std::vector<std::uint8_t> packet);
   void enqueue_audio_packet(std::vector<std::uint8_t> packet);
@@ -76,6 +143,7 @@ class HostSendScheduler {
   [[nodiscard]] SchedulerQueueStatus enqueue_video_frame(
       VideoFrameToSend frame, std::size_t fragment_payload);
   void request_idr_from_peer(std::uint32_t recovery_id);
+  void request_idr_local_mode_recovery(std::uint32_t recovery_id);
 
   void pump();
   void pump_priority();
@@ -100,8 +168,19 @@ class HostSendScheduler {
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& idr_request() const {
     return idr_request_;
   }
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const;
+  [[nodiscard]] SchedulerRecoveryStats recovery_stats() const;
+  [[nodiscard]] SchedulerOutputStats output_stats() const noexcept;
+  [[nodiscard]] std::size_t pending_recovery_count() const;
+  [[nodiscard]] std::vector<SchedulerRecoveryRecord> recovery_records() const;
 
  private:
+  struct ObservationState;
+  struct RecoveryRecord;
+  struct RecoveryDiagState;
+  struct FrameWriteState;
+
   struct VideoFrame {
     std::vector<std::vector<std::uint8_t>> fragments;
     std::size_t next_fragment{};
@@ -109,18 +188,32 @@ class HostSendScheduler {
     bool keyframe{};
     std::optional<std::uint32_t> recovery_id;
     std::uint32_t video_stream_id{};
+    std::shared_ptr<FrameWriteState> observation;
   };
 
   [[nodiscard]] bool has_pending_output() const noexcept;
   [[nodiscard]] SchedulerQueueStatus admit_video_frame(
       bool keyframe, std::size_t incoming_bytes);
   void queue_video_frame(ScheduledVideoFrame frame);
-  [[nodiscard]] std::optional<std::vector<std::uint8_t>> next_video_fragment();
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> next_video_fragment(
+      std::shared_ptr<FrameWriteState>& observation);
   void drop_unstarted_video_frames();
   void mark_queued_recovery_keyframe();
   void check_oldest_unsent_frame_age();
+  void request_idr_with_id(std::uint32_t recovery_id, IdrRequestReason reason);
   void request_recovery(IdrRequestReason reason);
   void write_active();
+  [[nodiscard]] std::shared_ptr<RecoveryRecord> create_recovery_record(
+      IdrRequestReason reason, std::uint64_t requested_at_ns);
+  void invalidate_recovery_records(bool advance_generation,
+                                   bool clear_last_completion) noexcept;
+  void sync_pending_request_state() noexcept;
+  void attach_recovery_record(const std::shared_ptr<FrameWriteState>& frame,
+                              std::optional<std::uint32_t> recovery_id);
+  void rebind_recovery_record(const std::shared_ptr<FrameWriteState>& frame,
+                              std::optional<std::uint32_t> recovery_id);
+  void settle_queued_frame(const std::shared_ptr<FrameWriteState>& frame,
+                           bool started) noexcept;
 
   ByteIo& io_;
   MonotonicClock& clock_;
@@ -132,8 +225,13 @@ class HostSendScheduler {
   std::optional<std::vector<std::uint8_t>> active_;
   bool active_is_video_{false};
   std::optional<std::uint32_t> active_recovery_id_;
+  std::shared_ptr<FrameWriteState> active_observation_;
   std::size_t active_offset_{};
   std::optional<SchedulerIdrRequest> idr_request_;
+  std::shared_ptr<ObservationState> observation_state_;
+  std::shared_ptr<RecoveryDiagState> recovery_diag_;
+  mutable std::optional<SchedulerRecoveryCompletion>
+      last_recovery_completion_cache_;
   std::uint32_t last_recovery_id_{};
   std::vector<std::uint32_t> started_video_streams_;
   bool stopping_{};

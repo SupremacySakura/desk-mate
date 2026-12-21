@@ -10,6 +10,7 @@
 #include "deskmate/session.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -210,6 +211,52 @@ enum class LanVideoSendOutcome : std::uint8_t {
   Error = 2,
 };
 
+enum class LanUdpFallbackReason : std::uint8_t {
+  None = 0,
+  LocalUdpOpenFailed = 1,
+  ClientFallbackTcpFlag = 2,
+  HostBindTimeout = 3,
+};
+
+enum class LanUdpBindTimeoutPath : std::uint8_t {
+  None = 0,
+  PumpBindPackets = 1,
+  SendVideoFrame = 2,
+};
+
+enum class LanUdpState : std::uint8_t {
+  Idle = 0,
+  UdpOpenFailed = 1,
+  AwaitingBind = 2,
+  UdpBound = 3,
+  UdpActive = 4,
+  FallbackClientFlag = 5,
+  FallbackHostBindTimeout = 6,
+  LateBindAfterFallback = 7,
+};
+
+[[nodiscard]] const char* lan_udp_fallback_reason_name(
+    LanUdpFallbackReason reason) noexcept;
+[[nodiscard]] const char* lan_udp_bind_timeout_path_name(
+    LanUdpBindTimeoutPath path) noexcept;
+[[nodiscard]] const char* lan_udp_state_name(LanUdpState state) noexcept;
+
+struct PrevStreamLanSummary {
+  bool valid{false};
+  std::uint32_t stream_id{0};
+  std::uint64_t udp_sent_frames{0};
+  std::uint64_t udp_bytes{0};
+  std::uint64_t fallback_tcp_queued{0};
+  std::uint64_t fallback_frame_too_large{0};
+  std::uint64_t fallback_no_bind{0};
+  std::uint64_t fallback_session_gate{0};
+  std::uint64_t fallback_session_pending_tcp_bytes{0};
+  std::uint64_t cfg_rx{0};
+  std::uint64_t bind_ok{0};
+  std::int64_t first_cfg_ms{-1};
+  std::int64_t bind_ms{-1};
+};
+
 struct LanLinkMetrics {
   std::uint32_t rtt_us{0};
   std::uint32_t jitter_us{0};
@@ -222,7 +269,177 @@ struct LanLinkMetrics {
   bool fallback_tcp{false};
   std::uint64_t udp_frames_sent{0};
   std::uint64_t tcp_fallback_frames{0};
+  // Bytes returned by successful UDP sends. udp_bytes_sent always equals
+  // udp_data_bytes_sent + udp_fec_bytes_sent, including completed shards from
+  // a frame that later failed and fell back to TCP.
+  std::uint64_t udp_bytes_sent{0};
+  std::uint64_t udp_data_bytes_sent{0};
+  std::uint64_t udp_fec_bytes_sent{0};
+  std::uint64_t udp_datagrams_sent{0};
+  std::uint64_t udp_frames_failed{0};
+  // Bytes from the final datagram when send returned Ok with a short write.
+  // Those bytes are already included in udp_bytes_sent and the data/FEC split.
+  std::uint64_t udp_partial_bytes_sent{0};
+  std::uint64_t fallback_no_bind_frames{0};
+  std::uint64_t fallback_config_frames{0};
+  std::uint64_t fallback_frame_too_large_frames{0};
+  std::uint64_t fallback_session_gate_frames{0};
+  std::uint64_t fallback_session_not_streaming{0};
+  std::uint64_t fallback_session_pending_idr{0};
+  std::uint64_t fallback_session_pending_tcp_bytes{0};
+  std::uint64_t fallback_stream_mismatch_frames{0};
+  std::uint64_t fallback_send_error_frames{0};
+  std::uint64_t fallback_attempts{0};
+  // TCP fallback frames accepted into the HostSession scheduler queue
+  // (VideoSendStatus::Sent == SchedulerQueueStatus::Queued; does not imply
+  // wire completion on the TCP socket).
+  std::uint64_t fallback_tcp_queued_frames{0};
+  // TCP fallback frames rejected by HostSession::send_video_frame
+  // (e.g. IdrRequired, NotStreaming, Paused, QueueFull/Invalid).
+  std::uint64_t fallback_tcp_rejected_frames{0};
+  // Compatibility alias for fallback_tcp_queued_frames (scheduler-enqueued,
+  // not wire-completed).
+  std::uint64_t fallback_tcp_sent_frames{0};
+  std::uint64_t fallback_resolved_attempts{0};
+
+  // Observation-only UDP lifecycle & fallback diagnostics (no key/secret data).
+  // `fallback_config_frames` retains its exact legacy semantics.
+  bool udp_open{false};
+  LanUdpState udp_state{LanUdpState::Idle};
+  LanUdpFallbackReason first_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpFallbackReason active_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpFallbackReason latest_fallback_reason{LanUdpFallbackReason::None};
+  LanUdpBindTimeoutPath host_bind_timeout_path{LanUdpBindTimeoutPath::None};
+  std::uint64_t udp_open_failed_events{0};
+  std::uint64_t client_fallback_flag_events{0};
+  std::uint64_t client_fallback_flag_after_fallback_events{0};
+  std::uint64_t host_bind_timeout_events{0};
+  std::uint64_t late_bind_events{0};
+  std::uint64_t config_received_events{0};
+  std::uint64_t config_ack_events{0};
+  std::uint64_t config_ack_send_failed_events{0};
+  std::uint64_t bind_verified_events{0};
+  std::uint64_t fallback_udp_open_failed_frames{0};
+  std::uint64_t fallback_client_flag_frames{0};
+  std::uint64_t fallback_host_bind_timeout_frames{0};
+  bool has_diag_origin_ns{false};
+  std::uint64_t diag_origin_ns{0};
+  bool has_first_config_received_ns{false};
+  std::uint64_t first_config_received_ns{0};
+  bool has_config_received_ns{false};
+  std::uint64_t last_config_received_ns{0};
+  bool has_first_config_ack_generated_ns{false};
+  std::uint64_t first_config_ack_generated_ns{0};
+  bool has_config_ack_ns{false};
+  std::uint64_t last_config_ack_ns{0};
+  bool has_bind_verified_ns{false};
+  std::uint64_t bind_verified_ns{0};
+  bool has_late_bind_ns{false};
+  std::uint64_t late_bind_ns{0};
+  bool has_first_udp_sent_ns{false};
+  std::uint64_t first_udp_sent_ns{0};
+  bool has_first_fallback_ns{false};
+  std::uint64_t first_fallback_ns{0};
+  bool has_latest_fallback_ns{false};
+  std::uint64_t latest_fallback_ns{0};
+  bool has_host_bind_timeout_ns{false};
+  std::uint64_t host_bind_timeout_ns{0};
+  std::uint32_t diag_video_stream_id{1};
+  std::uint8_t diag_key_epoch{0};
+  PrevStreamLanSummary prev_stream{};
 };
+
+// Formats observation-only UDP lifecycle & fallback diagnostics for Host logs
+// and diagnostic summaries. Never includes keys, nonces, or sensitive data.
+// When `has_external_origin_ns` is true, all relative timestamps use the
+// caller-supplied steady_clock connection origin instead of `diag_origin_ns`.
+[[nodiscard]] std::string format_lan_udp_diagnostics(
+    const LanLinkMetrics& metrics, bool has_external_origin_ns = false,
+    std::uint64_t external_origin_ns = 0);
+
+// Pure accounting state for a single fragmented UDP video frame send loop.
+struct LanUdpFrameSendAccounting {
+  std::uint64_t sent_bytes{0};
+  std::uint64_t sent_data_bytes{0};
+  std::uint64_t sent_fec_bytes{0};
+  std::uint64_t sent_datagrams{0};
+  std::uint64_t partial_bytes{0};
+  std::size_t failed_shard_index{0};
+  bool failed{false};
+};
+
+// Records one shard send result into `acc`. Returns true when the full shard
+// succeeded so the caller can continue, or false on send error / short write.
+[[nodiscard]] bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::size_t datagram_size,
+    deskmate::protocol::IoResult result) noexcept;
+
+// Commits `acc` into `metrics` and returns UdpSent on full-frame success or
+// FallbackToTcp when a shard failed/short-wrote.
+[[nodiscard]] LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
+    LanLinkMetrics& metrics, const LanUdpFrameSendAccounting& acc,
+    std::size_t data_shards) noexcept;
+
+inline constexpr std::uint32_t kLanPacingMaxIntervalUs = 250U;
+
+using LanPacingTimePoint = std::chrono::steady_clock::time_point;
+
+struct LanUdpPacingPlan {
+  bool enabled{false};
+  std::uint32_t interval_us{0};
+};
+
+[[nodiscard]] LanUdpPacingPlan compute_lan_udp_pacing_plan(
+    std::size_t total_shards, std::uint32_t pacing_interval_us) noexcept;
+
+[[nodiscard]] LanPacingTimePoint compute_lan_udp_shard_deadline(
+    LanPacingTimePoint anchor, std::size_t shard_index,
+    const LanUdpPacingPlan& plan) noexcept;
+
+// Sends a frame's prepared UDP datagrams using absolute per-frame steady-clock
+// deadlines when pacing is enabled, or a direct fast path otherwise.
+template <typename SendFn, typename NowFn, typename SleepUntilFn>
+[[nodiscard]] LanUdpFrameSendAccounting send_lan_udp_paced_shards(
+    std::span<const std::vector<std::uint8_t>> datagrams,
+    std::size_t data_shards, std::uint32_t pacing_interval_us,
+    SendFn&& send_shard, NowFn&& now, SleepUntilFn&& sleep_until) {
+  LanUdpFrameSendAccounting acc{};
+  if (datagrams.empty()) {
+    return acc;
+  }
+  const LanUdpPacingPlan plan =
+      compute_lan_udp_pacing_plan(datagrams.size(), pacing_interval_us);
+  if (!plan.enabled) {
+    for (std::size_t i = 0; i < datagrams.size(); ++i) {
+      const auto res =
+          send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
+      if (!record_lan_udp_shard_result(acc, i, data_shards,
+                                       datagrams[i].size(), res)) {
+        break;
+      }
+    }
+    return acc;
+  }
+
+  const LanPacingTimePoint anchor = now();
+  for (std::size_t i = 0; i < datagrams.size(); ++i) {
+    if (i > 0U) {
+      const LanPacingTimePoint deadline =
+          compute_lan_udp_shard_deadline(anchor, i, plan);
+      if (now() < deadline) {
+        sleep_until(deadline);
+      }
+    }
+    const auto res =
+        send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
+    if (!record_lan_udp_shard_result(acc, i, data_shards,
+                                     datagrams[i].size(), res)) {
+      break;
+    }
+  }
+  return acc;
+}
 
 // Per-session UDP/RS-FEC video sender with DMBD bind authentication, >240KB
 // automatic TCP fallback, and 0x1C LanTransportFeedback AIMD bitrate control.
@@ -285,6 +502,15 @@ class LanUdpVideoSender {
   [[nodiscard]] bool is_udp_bound() const noexcept;
   [[nodiscard]] bool is_fallback_tcp() const noexcept;
   [[nodiscard]] LanLinkMetrics metrics() const noexcept;
+  void reset_stream_metrics() noexcept;
+  // Records when enqueueing a 0x1B LanVideoConfig ACK failed (e.g. session
+  // transitioned out of Streaming in the same pump batch).
+  void record_config_ack_send_failed() noexcept;
+  // Records the outcome of attempting to enqueue a TCP fallback frame into
+  // HostSession::send_video_frame (VideoSendStatus::Sent means Queued only).
+  void record_tcp_fallback_queued(bool queued) noexcept;
+  // Compatibility wrapper forwarding to record_tcp_fallback_queued().
+  void record_tcp_fallback_sent(bool sent) noexcept;
 
  private:
   mutable std::mutex mutex_;
@@ -296,6 +522,13 @@ class LanUdpVideoSender {
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;
   const std::uint32_t configured_max_bitrate_kbps_;
+  void reset_stream_metrics_locked(bool stream_changed) noexcept;
+  void anchor_diag_origin_locked(std::uint64_t now_ns) noexcept;
+  void record_fallback_locked(LanUdpFallbackReason reason,
+                              std::uint64_t now_ns) noexcept;
+  void refresh_udp_state_locked() noexcept;
+  void check_bind_timeout_locked(std::uint64_t now_ns,
+                                 LanUdpBindTimeoutPath path) noexcept;
 
   deskmate::protocol::LanFecMode fec_mode_{
       deskmate::protocol::LanFecMode::Auto};
@@ -305,6 +538,10 @@ class LanUdpVideoSender {
 
   bool fallback_tcp_{false};
   bool udp_bound_{false};
+  bool local_udp_open_failed_{false};
+  bool host_bind_timeout_latched_{false};
+  bool late_bind_recorded_{false};
+  LanUdpFallbackReason current_fallback_reason_{LanUdpFallbackReason::None};
   std::string bound_peer_ip_;
   std::uint16_t bound_peer_port_{0};
   std::optional<std::uint64_t> config_ack_ns_;

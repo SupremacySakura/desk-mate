@@ -19,6 +19,15 @@ import {
 } from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
 import { KeyboardPalmClock, triggerSoftKeyHaptic } from '../deskmate/KeyboardFeedback';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 
 interface PendingPalmTouch {
   id: number;
@@ -56,6 +65,19 @@ export struct TrackpadPanel {
   @State private activeCount: number = 0;
   @State private leftBtnPressed: boolean = false;
   @State private rightBtnPressed: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
 
   private widthVp: number = 500;
   private heightVp: number = 280;
@@ -387,33 +409,33 @@ export struct TrackpadPanel {
             name: 'touch',
             glyphSize: 18,
             color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
-              ? $r('app.color.dm_accent')
-              : $r('app.color.dm_ink_muted')
+              ? this.theme().primaryDeep
+              : this.theme().text3
           })
           if (this.leftBtnPressed) {
             Text('左键按压中 · 滑动可拖拽')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_accent'))
+              .fontColor(this.theme().primaryDeep)
               .padding({ left: 10, right: 10, top: 3, bottom: 3 })
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+              .backgroundColor(this.theme().primarySoft)
+              .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x66) })
               .borderRadius(99)
           } else if (this.activeCount > 0) {
             Text(`${this.activeCount} 指触控中`)
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_accent'))
+              .fontColor(this.theme().primaryDeep)
               .fontFeature('"tnum" 1')
               .padding({ left: 10, right: 10, top: 3, bottom: 3 })
-              .backgroundColor($r('app.color.dm_accent_soft'))
-              .border({ width: 0.7, color: $r('app.color.dm_accent_border') })
+              .backgroundColor(this.theme().primarySoft)
+              .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x66) })
               .borderRadius(99)
           } else {
             Text(this.isPhone ? '单指移动 · 双指滚轮 · 底部按压拖拽' : '单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.dm_ink_muted'))
+              .fontColor(this.theme().text3)
           }
         }
         .alignItems(HorizontalAlign.Center)
@@ -434,36 +456,36 @@ export struct TrackpadPanel {
       })
       .onTouch((event: TouchEvent) => this.handleTouch(event))
 
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
+      Divider().color(this.theme().divider).strokeWidth(0.8)
 
       Row() {
         Row() {
           Text(this.leftBtnPressed ? '左键已按下' : '左键按压 / 拖拽')
             .fontSize(this.isPhone ? 10.5 : 11.5)
             .fontWeight(this.leftBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.leftBtnPressed ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+            .fontColor(this.leftBtnPressed ? this.theme().primaryDeep : this.theme().text2)
         }
         .layoutWeight(68)
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .backgroundColor(this.leftBtnPressed ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+        .backgroundColor(this.leftBtnPressed ? this.theme().primarySoft : this.theme().well)
         .hitTestBehavior(HitTestMode.Block)
         .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(false, event))
 
-        Divider().vertical(true).height('60%').color($r('app.color.dm_hairline'))
+        Divider().vertical(true).height('60%').color(this.theme().border)
 
         Row() {
           Text('右键')
             .fontSize(this.isPhone ? 10.5 : 11.5)
             .fontWeight(this.rightBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.rightBtnPressed ? $r('app.color.dm_accent') : $r('app.color.dm_ink_secondary'))
+            .fontColor(this.rightBtnPressed ? this.theme().primaryDeep : this.theme().text2)
         }
         .layoutWeight(32)
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
-        .backgroundColor(this.rightBtnPressed ? $r('app.color.dm_accent_soft') : $r('app.color.dm_subtle'))
+        .backgroundColor(this.rightBtnPressed ? this.theme().primarySoft : this.theme().well)
         .hitTestBehavior(HitTestMode.Block)
         .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(true, event))
       }
@@ -473,16 +495,16 @@ export struct TrackpadPanel {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.dm_surface'))
+    .backgroundColor(this.theme().card)
     .border({
-      width: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed) ? 1.3 : 0.85,
+      width: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed) ? 1.4 : 0.9,
       color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
-        ? $r('app.color.dm_accent_border')
-        : $r('app.color.dm_hairline')
+        ? hexWithAlpha(this.theme().primary, 0x99)
+        : this.theme().border
     })
     .borderRadius(14)
     .shadow((this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
-      ? { radius: 14, color: '#263D82FF', offsetX: 0, offsetY: 2 }
+      ? { radius: 14, color: hexWithAlpha(this.theme().primary, 0x26), offsetX: 0, offsetY: 2 }
       : { radius: 8, color: '#0D000000', offsetX: 0, offsetY: 2 })
     .clip(true)
   }

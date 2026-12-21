@@ -515,8 +515,36 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_dgrams.size() >= 8);
+  const auto udp_metrics = host_peer.udp_video->metrics();
+  CHECK(udp_metrics.udp_frames_sent == 1U);
+  CHECK(udp_metrics.udp_datagrams_sent == received_dgrams.size());
+  CHECK(udp_metrics.udp_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_data_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_fec_bytes_sent > 0U);
+  CHECK(udp_metrics.udp_bytes_sent ==
+        udp_metrics.udp_data_bytes_sent + udp_metrics.udp_fec_bytes_sent);
+  CHECK(udp_metrics.udp_data_bytes_sent ==
+        [&] {
+          std::uint64_t bytes = 0;
+          const auto header = deskmate::lan::decode_shard_header(
+              received_dgrams.front());
+          CHECK(header.has_value());
+          for (std::size_t i = 0;
+               header.has_value() && i < header->data_shards &&
+               i < received_dgrams.size();
+               ++i) {
+            bytes += received_dgrams[i].size();
+          }
+          return bytes;
+        }());
+  CHECK(udp_metrics.udp_partial_bytes_sent == 0U);
+  CHECK(udp_metrics.udp_frames_failed == 0U);
 
   bool recovered_ok = false;
+  std::uint64_t accepted_datagrams = 0;
+  std::uint64_t accepted_bytes = 0;
+  std::uint64_t accepted_data_bytes = 0;
+  std::uint64_t accepted_fec_bytes = 0;
   for (std::size_t idx = 0; idx < received_dgrams.size(); ++idx) {
     if (idx == 1) {
       // Drop shard #1 intentionally to force RS-FEC reconstruction.
@@ -530,8 +558,16 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
       recovered_ok = true;
       break;
     }
+    accepted_datagrams = reassembler.stats().accepted_datagrams;
+    accepted_bytes = reassembler.stats().accepted_bytes;
+    accepted_data_bytes = reassembler.stats().accepted_data_bytes;
+    accepted_fec_bytes = reassembler.stats().accepted_fec_bytes;
   }
   CHECK(recovered_ok);
+  CHECK(accepted_datagrams > 0U);
+  CHECK(accepted_bytes == accepted_data_bytes + accepted_fec_bytes);
+  CHECK(reassembler.stats().rejected_shards == 0U);
+  CHECK(accepted_bytes <= udp_metrics.udp_bytes_sent);
 
   // Frame > 240KB must return FallbackToTcp and succeed over encrypted TCP!
   std::vector<std::uint8_t> huge_frame(250 * 1024, 0x5Au);
@@ -543,8 +579,20 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
   CHECK(host_peer.udp_video->send_video_frame(huge_frame, 30000, true, false,
                                               clock.now_ns()) ==
         deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
-  CHECK(host_session.send_video_frame(huge_frame, 30000, true) ==
-        deskmate::protocol::VideoSendStatus::Sent);
+  auto mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.fallback_frame_too_large_frames == 1U);
+  CHECK(mixed_metrics.fallback_attempts == 1U);
+  CHECK(mixed_metrics.tcp_fallback_frames == 0U);
+  CHECK(mixed_metrics.udp_bytes_sent == udp_metrics.udp_bytes_sent);
+  CHECK(mixed_metrics.udp_frames_sent == udp_metrics.udp_frames_sent);
+  const bool tcp_sent =
+      host_session.send_video_frame(huge_frame, 30000, true) ==
+      deskmate::protocol::VideoSendStatus::Sent;
+  host_peer.udp_video->record_tcp_fallback_sent(tcp_sent);
+  CHECK(tcp_sent);
+  mixed_metrics = host_peer.udp_video->metrics();
+  CHECK(mixed_metrics.tcp_fallback_frames == 1U);
+  CHECK(mixed_metrics.fallback_resolved_attempts == 1U);
 
   bool received_tcp_fallback = false;
   for (int i = 0; i < 200; ++i) {
@@ -562,6 +610,7 @@ void test_end_to_end_encrypted_session_udp_fec_fallback_and_abr() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   CHECK(received_tcp_fallback);
+  CHECK(host_peer.udp_video->metrics().fallback_session_gate_frames == 0U);
 
   // 0x1C LanTransportFeedback drives LanAbrController down on loss and up on clean windows.
   const std::uint32_t initial_br =
@@ -805,15 +854,1581 @@ void test_lan_stream_bitrate_limit() {
   CHECK(sender.metrics().target_bitrate_kbps == 30000);
 }
 
+void test_stream_change_resets_only_diagnostics() {
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5A);
+  deskmate::platform::LanUdpVideoSender sender(udp_key, 0x12345678U);
+  CHECK(sender.start(0, true, "127.0.0.1"));
+
+  deskmate::platform::UdpSocket client;
+  CHECK(client.bind(0, false, "127.0.0.1"));
+  const auto bind = deskmate::platform::build_udp_bind_packet(
+      udp_key, 0x12345678U);
+  CHECK(client.send_to(bind, "127.0.0.1", sender.local_port(), true).status ==
+        deskmate::protocol::IoStatus::Ok);
+  for (int i = 0; i < 50 && !sender.is_udp_bound(); ++i) {
+    (void)sender.pump_bind_packets(1000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(sender.is_udp_bound());
+
+  deskmate::protocol::LanVideoConfigMessage config;
+  config.udp_port = client.local_port();
+  config.max_shard_payload = 1200;
+  config.fec_mode = deskmate::protocol::LanFecMode::High;
+  config.video_stream_id = 1;
+  config.key_epoch = 0;
+  (void)sender.handle_video_config(config, 1000);
+  // Drain the config-negotiation bind before sending video so only video
+  // datagrams remain on the client socket.
+  {
+    std::array<std::uint8_t, 256> drain{};
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    (void)client.recv_from(drain, peer_ip, peer_port, true);
+  }
+
+  deskmate::protocol::LanTransportFeedbackMessage feedback;
+  feedback.loss_ppm = 100000;
+  feedback.rtt_us = 21000;
+  feedback.jitter_us = 3000;
+  feedback.rx_bitrate_kbps = 17000;
+  feedback.fec_recovered_frames = 4;
+  feedback.unrecoverable_frames = 2;
+  (void)sender.on_transport_feedback(feedback);
+
+  std::vector<std::uint8_t> frame(8192, 0x33);
+  frame[0] = 0;
+  frame[1] = 0;
+  frame[2] = 0;
+  frame[3] = 1;
+  frame[4] = 0x65;
+  CHECK(sender.send_video_frame(frame, 10000, true, false, 2000) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+  const auto before = sender.metrics();
+  {
+    std::array<std::uint8_t, 2048> drain{};
+    for (;;) {
+      std::string peer_ip;
+      std::uint16_t peer_port = 0;
+      const auto res = client.recv_from(drain, peer_ip, peer_port, true);
+      if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
+        break;
+      }
+    }
+  }
+
+  config.video_stream_id = 2;
+  config.key_epoch = 1;
+  (void)sender.handle_video_config(config, 3000);
+  const auto after = sender.metrics();
+  CHECK(after.udp_frames_sent == 0);
+  CHECK(after.udp_bytes_sent == 0);
+  CHECK(after.fec_recovered_frames == 0);
+  CHECK(after.unrecoverable_frames == 0);
+  CHECK(after.loss_ppm == 100000);
+  CHECK(after.rtt_us == 21000);
+  CHECK(after.jitter_us == 3000);
+  CHECK(after.rx_bitrate_kbps == 17000);
+  CHECK(after.target_bitrate_kbps == before.target_bitrate_kbps);
+  CHECK(after.udp_bound);
+  CHECK(!after.fallback_tcp);
+
+  CHECK(sender.send_video_frame(frame, 11000, true, false, 4000) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+  std::array<std::uint8_t, 2048> buffer{};
+  std::optional<deskmate::lan::LanVideoShardHeader> first;
+  for (int i = 0; i < 100 && !first.has_value(); ++i) {
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    const auto res =
+        client.recv_from(buffer, peer_ip, peer_port, true);
+    if (res.status == deskmate::protocol::IoStatus::Ok && res.bytes > 0) {
+      first = deskmate::lan::decode_shard_header(
+          std::span<const std::uint8_t>(buffer.data(), res.bytes));
+    }
+  }
+  CHECK(first.has_value());
+  if (first.has_value()) {
+    CHECK(first->video_stream_id == 2U);
+    CHECK(first->key_epoch == 1U);
+    CHECK(first->frame_seq == 2U);
+  }
+  // The same frame and loss feedback after the stream switch must select the
+  // same FEC layout as the first frame.
+  deskmate::lan::LanVideoFragmenter reference(
+      udp_key, 0x12345678U, 2, 1, 1200);
+  const auto expected = reference.fragment_and_encrypt(
+      frame, 2, 11000, true, false, 100000,
+      deskmate::protocol::LanFecMode::High);
+  CHECK(expected.status == deskmate::lan::LanFragmentStatus::Ok);
+  if (first.has_value()) {
+    CHECK(first->data_shards == expected.data_shards);
+    CHECK(first->parity_shards == expected.parity_shards);
+  }
+}
+
+void test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // 1. TCP fallback attempt / rejection / enqueue accounting without double-count.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  LanUdpVideoSender sender(udp_key, 0x11112222U);
+  CHECK(sender.start(0, true, "127.0.0.1"));
+
+  // Without UDP peer bind, send_video_frame falls back to TCP (attempt #1 -> rejected).
+  const std::vector<std::uint8_t> small_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x11, 0x22, 0x33};
+  CHECK(sender.send_video_frame(small_frame, 1000U, true, false, 100U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  auto m = sender.metrics();
+  CHECK(m.udp_frames_sent == 0U);
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_no_bind_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 0U);
+  CHECK(m.fallback_tcp_queued_frames == 0U);
+  CHECK(m.fallback_tcp_rejected_frames == 0U);
+
+  sender.record_tcp_fallback_queued(false);
+  m = sender.metrics();
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_tcp_queued_frames == 0U);
+  CHECK(m.fallback_tcp_rejected_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 1U);
+  CHECK(m.fallback_tcp_sent_frames == 0U);
+  CHECK(m.tcp_fallback_frames == 0U);
+  CHECK(m.udp_frames_sent == 0U);
+
+  // Attempt #2 -> enqueued into TCP scheduler.
+  CHECK(sender.send_video_frame(small_frame, 2000U, true, false, 200U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  sender.record_tcp_fallback_queued(true);
+  m = sender.metrics();
+  CHECK(m.fallback_attempts == 2U);
+  CHECK(m.fallback_tcp_queued_frames == 1U);
+  CHECK(m.fallback_tcp_rejected_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 2U);
+  CHECK(m.fallback_tcp_sent_frames == 1U);
+  CHECK(m.tcp_fallback_frames == 1U);
+  CHECK(m.udp_frames_sent == 0U);
+
+  // 2. Bind UDP peer and verify full-frame UDP send increments udp_frames_sent
+  //    without incrementing fallback counters; then send oversized frame to
+  //    verify fallback does not double-count UDP completed frames.
+  UdpSocket client;
+  CHECK(client.bind(0, false, "127.0.0.1"));
+  const auto bind_pkt = build_udp_bind_packet(udp_key, 0x11112222U);
+  CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true).status ==
+        IoStatus::Ok);
+  for (int i = 0; i < 50 && !sender.is_udp_bound(); ++i) {
+    (void)sender.pump_bind_packets(300U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(sender.is_udp_bound());
+  LanVideoConfigMessage cfg{};
+  cfg.udp_port = client.local_port();
+  cfg.max_shard_payload = 1200U;
+  cfg.fec_mode = LanFecMode::High;
+  cfg.video_stream_id = 7U;
+  cfg.key_epoch = 0U;
+  (void)sender.handle_video_config(cfg, 350U);
+
+  CHECK(sender.send_video_frame(small_frame, 3000U, true, false, 400U) ==
+        LanVideoSendOutcome::UdpSent);
+  m = sender.metrics();
+  CHECK(m.udp_frames_sent == 1U);
+  CHECK(m.udp_bytes_sent > 0U);
+  CHECK(m.udp_frames_failed == 0U);
+  CHECK(m.fallback_attempts == 0U);  // reset on handle_video_config stream init
+
+  // Oversized frame falls back without counting as a completed UDP frame.
+  const std::vector<std::uint8_t> huge_frame(2U * 1024U * 1024U, 0xAB);
+  CHECK(sender.send_video_frame(huge_frame, 4000U, true, false, 500U) ==
+        LanVideoSendOutcome::FallbackToTcp);
+  sender.record_tcp_fallback_queued(true);
+  m = sender.metrics();
+  CHECK(m.udp_frames_sent == 1U);
+  CHECK(m.fallback_frame_too_large_frames == 1U);
+  CHECK(m.fallback_attempts == 1U);
+  CHECK(m.fallback_tcp_queued_frames == 1U);
+  CHECK(m.fallback_resolved_attempts == 1U);
+
+  // 3. Post-enqueue WouldBlock, partial write, and interrupt (Closed):
+  //    VideoSendStatus::Sent only means Queued, never wire-completed.
+  struct SharedPipe {
+    std::vector<std::uint8_t> h2c;
+    std::vector<std::uint8_t> c2h;
+    bool block_host_writes{false};
+    bool partial_then_close{false};
+    std::size_t partial_limit{16U};
+  };
+  auto pipe = std::make_shared<SharedPipe>();
+
+  class TestHostIo final : public ByteIo {
+   public:
+    explicit TestHostIo(std::shared_ptr<SharedPipe> p) : p_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (p_->c2h.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), p_->c2h.size());
+      std::memcpy(dst.data(), p_->c2h.data(), n);
+      p_->c2h.erase(p_->c2h.begin(),
+                    p_->c2h.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      if (p_->partial_then_close) {
+        const std::size_t n = std::min(src.size(), p_->partial_limit);
+        if (n > 0) {
+          p_->h2c.insert(p_->h2c.end(), src.begin(),
+                         src.begin() + static_cast<std::ptrdiff_t>(n));
+        }
+        p_->partial_limit = 0;
+        return {IoStatus::Closed, n};
+      }
+      if (p_->block_host_writes) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      p_->h2c.insert(p_->h2c.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<SharedPipe> p_;
+  };
+
+  class TestClientIo final : public ByteIo {
+   public:
+    explicit TestClientIo(std::shared_ptr<SharedPipe> p) : p_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (p_->h2c.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), p_->h2c.size());
+      std::memcpy(dst.data(), p_->h2c.data(), n);
+      p_->h2c.erase(p_->h2c.begin(),
+                    p_->h2c.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      p_->c2h.insert(p_->c2h.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<SharedPipe> p_;
+  };
+
+  ManualClock clock;
+  TestHostIo host_io(pipe);
+  TestClientIo client_io(pipe);
+  HostSessionConfig host_cfg{};
+  host_cfg.video_stream_id = 42U;
+  host_cfg.initial_config_id = 1U;
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.capabilities.encoders = {VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 77U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  HostSession host(host_io, clock, host_cfg, nullptr);
+  DeviceSession device(client_io, clock, dev_cfg, nullptr);
+  host.start();
+  device.start();
+  for (int i = 0; i < 16 && host.state() != SessionState::Streaming; ++i) {
+    host.pump();
+    device.pump();
+  }
+  CHECK(host.state() == SessionState::Streaming);
+
+  // Enqueue while blocked -> VideoSendStatus::Sent (Queued), but completed == 0.
+  pipe->block_host_writes = true;
+  CHECK(host.send_video_frame(small_frame, 5000U, true) ==
+        VideoSendStatus::Sent);
+  host.pump();
+  auto out = host.output_stats();
+  CHECK(out.video_frames_enqueued == 1U);
+  CHECK(out.video_frames_completed == 0U);
+  CHECK(out.video_frames_failed == 0U);
+
+  // Partial write followed by interrupt (Closed) -> failed == 1, completed == 0,
+  // partial bytes > 0.
+  pipe->block_host_writes = false;
+  pipe->partial_then_close = true;
+  pipe->partial_limit = 12U;
+  host.pump();
+  out = host.output_stats();
+  CHECK(out.video_frames_enqueued == 1U);
+  CHECK(out.video_frames_completed == 0U);
+  CHECK(out.video_frames_failed == 1U);
+  CHECK(out.video_bytes_partial == 12U);
+}
+
+void test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // Fragment a multi-shard IDR frame with both data and FEC shards.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x7BU);
+  deskmate::lan::LanVideoFragmenter fragmenter(
+      udp_key, /*session_nonce=*/0x33445566U, /*video_stream_id=*/42U,
+      /*key_epoch=*/0U, /*max_shard_payload=*/1200U);
+
+  std::vector<std::uint8_t> idr_frame(5000U, 0x2AU);
+  idr_frame[0] = 0x00;
+  idr_frame[1] = 0x00;
+  idr_frame[2] = 0x00;
+  idr_frame[3] = 0x01;
+  idr_frame[4] = 0x65;
+
+  const auto frag = fragmenter.fragment_and_encrypt(
+      idr_frame, /*frame_seq=*/1U, /*timestamp_us=*/10000U,
+      /*is_keyframe=*/true, /*is_recovery_idr=*/false, /*loss_ppm=*/50000U,
+      LanFecMode::High);
+  CHECK(frag.status == deskmate::lan::LanFragmentStatus::Ok);
+  CHECK(frag.data_shards >= 4U);
+  CHECK(frag.datagrams.size() > frag.data_shards);
+
+  // Set up an in-memory HostSession <-> DeviceSession pair to verify single TCP
+  // fallback enqueue without double-counting.
+  struct Pipe {
+    std::vector<std::uint8_t> h2c;
+    std::vector<std::uint8_t> c2h;
+  };
+  auto pipe = std::make_shared<Pipe>();
+  class MemIo final : public ByteIo {
+   public:
+    MemIo(std::vector<std::uint8_t>* rx, std::vector<std::uint8_t>* tx)
+        : rx_(rx), tx_(tx) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      if (rx_->empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), rx_->size());
+      std::memcpy(dst.data(), rx_->data(), n);
+      rx_->erase(rx_->begin(), rx_->begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      tx_->insert(tx_->end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::vector<std::uint8_t>* rx_;
+    std::vector<std::uint8_t>* tx_;
+  };
+
+  ManualClock clock;
+  MemIo host_io(&pipe->c2h, &pipe->h2c);
+  MemIo client_io(&pipe->h2c, &pipe->c2h);
+  HostSessionConfig host_cfg{};
+  host_cfg.video_stream_id = 42U;
+  host_cfg.initial_config_id = 1U;
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.capabilities.encoders = {VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 88U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+
+  HostSession host(host_io, clock, host_cfg, nullptr);
+  DeviceSession device(client_io, clock, dev_cfg, nullptr);
+  host.start();
+  device.start();
+  for (int i = 0; i < 16 && host.state() != SessionState::Streaming; ++i) {
+    host.pump();
+    device.pump();
+  }
+  CHECK(host.state() == SessionState::Streaming);
+
+  LanLinkMetrics metrics{};
+  metrics.udp_frames_sent = 3U;  // Pre-existing completed frames must stay unchanged.
+
+  // Case A: Shard 0 succeeds, shard 1 fails with IoStatus::Error -> fallback once.
+  {
+    LanUdpFrameSendAccounting acc{};
+    CHECK(record_lan_udp_shard_result(
+        acc, 0U, frag.data_shards, frag.datagrams[0].size(),
+        IoResult{IoStatus::Ok, frag.datagrams[0].size()}));
+    CHECK(!record_lan_udp_shard_result(
+        acc, 1U, frag.data_shards, frag.datagrams[1].size(),
+        IoResult{IoStatus::Error, 0U}));
+    const auto outcome =
+        finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards);
+    CHECK(outcome == LanVideoSendOutcome::FallbackToTcp);
+
+    const std::uint64_t enq_before = host.output_stats().video_frames_enqueued;
+    CHECK(host.send_video_frame(idr_frame, 10000U, true) ==
+          VideoSendStatus::Sent);
+    CHECK(host.output_stats().video_frames_enqueued == enq_before + 1U);
+
+    CHECK(metrics.udp_bytes_sent == frag.datagrams[0].size());
+    CHECK(metrics.udp_data_bytes_sent == frag.datagrams[0].size());
+    CHECK(metrics.udp_fec_bytes_sent == 0U);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+    CHECK(metrics.udp_datagrams_sent == 1U);
+    CHECK(metrics.udp_frames_sent == 3U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+  }
+
+  // Case B: All data shards succeed, first FEC shard short-writes 37 bytes ->
+  // data/FEC split and partial bytes stay exact, whole-frame completed unchanged,
+  // failure & fallback each +1, TCP enqueued once without double count.
+  {
+    const std::uint64_t prev_bytes = metrics.udp_bytes_sent;
+    const std::uint64_t prev_data = metrics.udp_data_bytes_sent;
+    const std::uint64_t prev_datagrams = metrics.udp_datagrams_sent;
+    std::uint64_t expected_data_bytes = 0;
+
+    LanUdpFrameSendAccounting acc{};
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      CHECK(record_lan_udp_shard_result(
+          acc, i, frag.data_shards, frag.datagrams[i].size(),
+          IoResult{IoStatus::Ok, frag.datagrams[i].size()}));
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    constexpr std::size_t kPartialFecBytes = 37U;
+    CHECK(frag.datagrams[frag.data_shards].size() > kPartialFecBytes);
+    CHECK(!record_lan_udp_shard_result(
+        acc, frag.data_shards, frag.data_shards,
+        frag.datagrams[frag.data_shards].size(),
+        IoResult{IoStatus::Ok, kPartialFecBytes}));
+
+    const auto outcome =
+        finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards);
+    CHECK(outcome == LanVideoSendOutcome::FallbackToTcp);
+
+    const std::uint64_t enq_before = host.output_stats().video_frames_enqueued;
+    CHECK(host.send_video_frame(idr_frame, 20000U, true) ==
+          VideoSendStatus::Sent);
+    CHECK(host.output_stats().video_frames_enqueued == enq_before + 1U);
+
+    CHECK(metrics.udp_data_bytes_sent == prev_data + expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_partial_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent ==
+          prev_bytes + expected_data_bytes + kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent ==
+          metrics.udp_data_bytes_sent + metrics.udp_fec_bytes_sent);
+    CHECK(metrics.udp_datagrams_sent == prev_datagrams + frag.data_shards);
+    CHECK(metrics.udp_frames_sent == 3U);
+    CHECK(metrics.udp_frames_failed == 2U);
+    CHECK(metrics.fallback_attempts == 2U);
+    CHECK(metrics.fallback_send_error_frames == 2U);
+  }
+}
+
+struct VirtualPacingHarness {
+  std::int64_t now_us{1'000'000};
+  std::size_t now_calls{0};
+  std::size_t wait_calls{0};
+  std::int64_t cumulative_wait_us{0};
+  std::vector<std::int64_t> wait_deadlines_us;
+  std::vector<std::int64_t> wait_durations_us;
+  std::vector<std::size_t> sent_indices;
+  std::vector<std::int64_t> sent_times_us;
+  std::vector<std::vector<std::uint8_t>> sent_payloads;
+  // Event log: true = wait, false = send. Used to prove no wait occurs after
+  // the last shard or after a failed shard.
+  std::vector<bool> event_is_wait;
+
+  deskmate::platform::LanPacingTimePoint now() noexcept {
+    ++now_calls;
+    return deskmate::platform::LanPacingTimePoint(
+        std::chrono::microseconds(now_us));
+  }
+
+  void sleep_until(deskmate::platform::LanPacingTimePoint deadline,
+                   std::int64_t oversleep_us) {
+    const std::int64_t target_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            deadline.time_since_epoch())
+            .count();
+    CHECK(now_us < target_us);
+    const std::int64_t actual_wake_us = target_us + oversleep_us;
+    const std::int64_t waited = actual_wake_us - now_us;
+    ++wait_calls;
+    cumulative_wait_us += waited;
+    wait_deadlines_us.push_back(target_us);
+    wait_durations_us.push_back(waited);
+    event_is_wait.push_back(true);
+    now_us = actual_wake_us;
+  }
+
+  deskmate::protocol::IoResult send_ok(
+      std::size_t idx, std::span<const std::uint8_t> dgram,
+      std::int64_t send_cost_us = 0) {
+    sent_indices.push_back(idx);
+    sent_times_us.push_back(now_us);
+    sent_payloads.emplace_back(dgram.begin(), dgram.end());
+    event_is_wait.push_back(false);
+    now_us += send_cost_us;
+    return {deskmate::protocol::IoStatus::Ok, dgram.size()};
+  }
+};
+
+std::vector<std::vector<std::uint8_t>> make_synthetic_shards(
+    std::size_t count, std::size_t shard_bytes = 64U) {
+  std::vector<std::vector<std::uint8_t>> out;
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    std::vector<std::uint8_t> d(shard_bytes,
+                                static_cast<std::uint8_t>((i * 7u + 3u) & 0xFFu));
+    d[0] = static_cast<std::uint8_t>(i & 0xFFu);
+    d[1] = static_cast<std::uint8_t>((i >> 8u) & 0xFFu);
+    out.push_back(std::move(d));
+  }
+  return out;
+}
+
+std::uint32_t fragmenter_pacing_interval(std::size_t total_shards) noexcept {
+  if (total_shards > deskmate::lan::kLanPacingShardThreshold) {
+    return static_cast<std::uint32_t>(
+        deskmate::lan::kLanPacingMaxSpreadUs / (total_shards - 1U));
+  }
+  return 0U;
+}
+
+void test_udp_pacing_virtual_clock_shard_counts_and_fast_path() {
+  using namespace deskmate::platform;
+
+  const std::array<std::size_t, 6> shard_counts = {1U, 12U, 13U, 64U, 200U, 255U};
+  for (const std::size_t total : shard_counts) {
+    const auto shards = make_synthetic_shards(total, 1248U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(total);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(total, pacing_us);
+
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, total, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, total) ==
+          LanVideoSendOutcome::UdpSent);
+    CHECK(metrics.udp_frames_sent == 1U);
+    CHECK(metrics.udp_frames_failed == 0U);
+    CHECK(metrics.fallback_attempts == 0U);
+    CHECK(metrics.udp_datagrams_sent == total);
+    CHECK(metrics.udp_bytes_sent == total * 1248U);
+    CHECK(h.sent_indices.size() == total);
+    CHECK(h.sent_payloads == shards);
+    for (std::size_t i = 0; i < total; ++i) {
+      CHECK(h.sent_indices[i] == i);
+    }
+    CHECK(!h.event_is_wait.empty() && !h.event_is_wait.back());
+
+    if (total <= deskmate::lan::kLanPacingShardThreshold) {
+      CHECK(!plan.enabled);
+      CHECK(plan.interval_us == 0U);
+      CHECK(h.now_calls == 0U);
+      CHECK(h.wait_calls == 0U);
+      CHECK(h.cumulative_wait_us == 0);
+      for (std::size_t i = 0; i < total; ++i) {
+        CHECK(h.sent_times_us[i] == start_us);
+      }
+    } else {
+      CHECK(plan.enabled);
+      CHECK(plan.interval_us == std::min<std::uint32_t>(pacing_us, 250U));
+      CHECK(h.wait_calls == total - 1U);
+      CHECK(h.sent_times_us[0] == start_us);
+      const std::int64_t expected_total =
+          static_cast<std::int64_t>(total - 1U) * plan.interval_us;
+      CHECK(expected_total <=
+            static_cast<std::int64_t>(deskmate::lan::kLanPacingMaxSpreadUs));
+      CHECK(h.cumulative_wait_us == expected_total);
+      CHECK(h.now_us == start_us + expected_total);
+      for (std::size_t i = 0; i < total; ++i) {
+        const auto planned = compute_lan_udp_shard_deadline(
+            LanPacingTimePoint(std::chrono::microseconds(start_us)), i, plan);
+        const std::int64_t planned_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                planned.time_since_epoch())
+                .count();
+        CHECK(planned_us - start_us <=
+              static_cast<std::int64_t>(deskmate::lan::kLanPacingMaxSpreadUs));
+        CHECK(h.sent_times_us[i] == planned_us);
+      }
+    }
+  }
+
+  // Fast path also applies when pacing_interval_us == 0 even above threshold.
+  {
+    const auto shards = make_synthetic_shards(20U);
+    VirtualPacingHarness h;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 20U, /*pacing_interval_us=*/0U,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.now_calls == 0U);
+    CHECK(h.wait_calls == 0U);
+    CHECK(h.sent_indices.size() == 20U);
+  }
+
+  // Interval cap (250us) and cumulative spread cap (2500us) when caller passes
+  // an oversized pacing interval.
+  {
+    const auto shards = make_synthetic_shards(20U);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(20U, 500U);
+    CHECK(plan.enabled);
+    CHECK(plan.interval_us == 250U);
+
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 20U, /*pacing_interval_us=*/500U,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    // Deadlines 1..10 are 250..2500us; shards 11..19 are capped at 2500us so
+    // now == 2500us already meets their deadline (zero extra waits).
+    CHECK(h.wait_calls == 10U);
+    CHECK(h.cumulative_wait_us == 2500);
+    CHECK(h.now_us == start_us + 2500);
+    CHECK(!h.event_is_wait.back());
+  }
+}
+
+void test_udp_pacing_virtual_clock_oversleep_and_send_cost() {
+  using namespace deskmate::platform;
+
+  // Oversleep +100us and +1000us (1ms) per wake across 13, 64, 200, 255 shards.
+  const std::array<std::size_t, 4> counts = {13U, 64U, 200U, 255U};
+  const std::array<std::int64_t, 2> oversleeps = {100, 1000};
+
+  for (const std::size_t total : counts) {
+    const auto shards = make_synthetic_shards(total);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(total);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(total, pacing_us);
+
+    for (const std::int64_t oversleep_us : oversleeps) {
+      VirtualPacingHarness h;
+      const std::int64_t start_us = h.now_us;
+      const auto acc = send_lan_udp_paced_shards(
+          shards, total, pacing_us,
+          [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+            return h.send_ok(idx, dgram);
+          },
+          [&]() noexcept { return h.now(); },
+          [&](LanPacingTimePoint deadline) {
+            h.sleep_until(deadline, oversleep_us);
+          });
+
+      CHECK(!acc.failed);
+      CHECK(h.sent_indices.size() == total);
+      CHECK(h.sent_payloads == shards);
+      CHECK(!h.event_is_wait.back());
+
+      // Simulate exact expected non-accumulating deadline trajectory and verify
+      // every shard's send time, wait count, and cumulative wait match.
+      std::int64_t sim_now = start_us;
+      std::size_t expected_waits = 0;
+      std::int64_t expected_cum_wait = 0;
+      const std::int64_t max_deadline =
+          start_us +
+          static_cast<std::int64_t>(std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(total - 1U) * plan.interval_us,
+              deskmate::lan::kLanPacingMaxSpreadUs));
+
+      for (std::size_t i = 0; i < total; ++i) {
+        CHECK(h.sent_indices[i] == i);
+        if (i > 0U) {
+          const std::int64_t dl =
+              start_us +
+              static_cast<std::int64_t>(std::min<std::uint64_t>(
+                  static_cast<std::uint64_t>(i) * plan.interval_us,
+                  deskmate::lan::kLanPacingMaxSpreadUs));
+          if (sim_now < dl) {
+            const std::int64_t wake = dl + oversleep_us;
+            expected_cum_wait += (wake - sim_now);
+            sim_now = wake;
+            ++expected_waits;
+          }
+        }
+        CHECK(h.sent_times_us[i] == sim_now);
+      }
+      CHECK(h.wait_calls == expected_waits);
+      CHECK(h.cumulative_wait_us == expected_cum_wait);
+      // Total frame time stays bounded by max_deadline + a single wake's
+      // oversleep (never N * oversleep).
+      CHECK(h.now_us <= max_deadline + oversleep_us);
+    }
+  }
+
+  // Send cost < pacing interval (64 shards, interval 39us, send cost 20us):
+  // Each wait only sleeps the remaining 19us so total frame time stays 2457us +
+  // last shard's 20us send cost (send cost does not accumulate onto waits).
+  {
+    const auto shards = make_synthetic_shards(64U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 64U, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram, /*send_cost_us=*/20);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.wait_calls == 63U);
+    CHECK(h.cumulative_wait_us == 63 * 19);
+    CHECK(h.sent_times_us[0] == start_us);
+    CHECK(h.sent_times_us[63] == start_us + 63 * 39);
+    CHECK(h.now_us == start_us + 63 * 39 + 20);
+    CHECK(!h.event_is_wait.back());
+  }
+
+  // Send cost > pacing interval (64 shards, interval 39us, send cost 60us):
+  // Already behind every deadline -> zero waits appended.
+  {
+    const auto shards = make_synthetic_shards(64U);
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    VirtualPacingHarness h;
+    const std::int64_t start_us = h.now_us;
+    const auto acc = send_lan_udp_paced_shards(
+        shards, 64U, pacing_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+          return h.send_ok(idx, dgram, /*send_cost_us=*/60);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+    CHECK(!acc.failed);
+    CHECK(h.wait_calls == 0U);
+    CHECK(h.cumulative_wait_us == 0);
+    CHECK(h.sent_indices.size() == 64U);
+    CHECK(h.now_us == start_us + 64 * 60);
+  }
+}
+
+void test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames() {
+  using namespace deskmate::platform;
+
+  const auto shards_64 = make_synthetic_shards(64U);
+  const auto shards_12 = make_synthetic_shards(12U);
+  const std::uint32_t pacing_64 = fragmenter_pacing_interval(64U);  // 39us
+
+  VirtualPacingHarness h;
+  const std::int64_t f1_start = h.now_us;
+
+  // Frame 1: single scheduler stall of +3000us (> 2500us) on wait #1 (shard 1).
+  // All remaining shards 2..63 must be sent immediately with zero further waits.
+  const auto acc1 = send_lan_udp_paced_shards(
+      shards_64, 64U, pacing_64,
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) {
+        h.sleep_until(deadline, /*oversleep_us=*/3000);
+      });
+  CHECK(!acc1.failed);
+  CHECK(h.wait_calls == 1U);
+  CHECK(h.cumulative_wait_us == 3039);
+  CHECK(h.sent_indices.size() == 64U);
+  CHECK(h.sent_times_us[0] == f1_start);
+  for (std::size_t i = 1; i < 64U; ++i) {
+    CHECK(h.sent_times_us[i] == f1_start + 3039);
+  }
+  CHECK(!h.event_is_wait.back());
+
+  // Frame 2: starts immediately on the same clock right after Frame 1's stall.
+  // Must take a fresh independent anchor and pace cleanly without inheriting
+  // Frame 1's lateness.
+  const std::int64_t f2_start = h.now_us;
+  const std::size_t f1_waits = h.wait_calls;
+  const std::int64_t f1_cum_wait = h.cumulative_wait_us;
+  const std::size_t f1_sent_count = h.sent_indices.size();
+
+  const auto acc2 = send_lan_udp_paced_shards(
+      shards_64, 64U, pacing_64,
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+  CHECK(!acc2.failed);
+  CHECK(h.wait_calls - f1_waits == 63U);
+  CHECK(h.cumulative_wait_us - f1_cum_wait == 63 * 39);
+  CHECK(h.sent_indices.size() - f1_sent_count == 64U);
+  CHECK(h.sent_times_us[f1_sent_count] == f2_start);
+  CHECK(h.sent_times_us.back() == f2_start + 63 * 39);
+  CHECK(h.now_us == f2_start + 63 * 39);
+  CHECK(!h.event_is_wait.back());
+
+  // Frame 3: small frame (12 shards) uses fast path with zero clock/wait calls.
+  const std::size_t f2_now_calls = h.now_calls;
+  const std::size_t f2_waits = h.wait_calls;
+  const auto acc3 = send_lan_udp_paced_shards(
+      shards_12, 12U, fragmenter_pacing_interval(12U),
+      [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
+        return h.send_ok(idx, dgram);
+      },
+      [&]() noexcept { return h.now(); },
+      [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+  CHECK(!acc3.failed);
+  CHECK(h.now_calls == f2_now_calls);
+  CHECK(h.wait_calls == f2_waits);
+}
+
+void test_udp_pacing_virtual_clock_failure_and_short_write_with_fec() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  // Use real LanVideoFragmenter to produce a paced frame (>12 shards) with FEC.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x91U);
+  deskmate::lan::LanVideoFragmenter fragmenter(
+      udp_key, /*session_nonce=*/0x55667788U, /*video_stream_id=*/9U,
+      /*key_epoch=*/0U, /*max_shard_payload=*/1200U);
+
+  std::vector<std::uint8_t> idr_frame(20000U, 0x44U);
+  idr_frame[0] = 0x00;
+  idr_frame[1] = 0x00;
+  idr_frame[2] = 0x00;
+  idr_frame[3] = 0x01;
+  idr_frame[4] = 0x65;
+
+  const auto frag = fragmenter.fragment_and_encrypt(
+      idr_frame, /*frame_seq=*/1U, /*timestamp_us=*/10000U,
+      /*is_keyframe=*/true, /*is_recovery_idr=*/false, /*loss_ppm=*/0U,
+      LanFecMode::High);
+  CHECK(frag.status == deskmate::lan::LanFragmentStatus::Ok);
+  CHECK(frag.data_shards == 17U);
+  CHECK(frag.parity_shards >= 4U);
+  CHECK(frag.datagrams.size() > deskmate::lan::kLanPacingShardThreshold);
+  CHECK(frag.pacing_interval_us > 0U);
+
+  // Case A: WouldBlock on data shard #5 -> stops immediately, no wait after
+  // shard #5, fallback & accounting exact.
+  {
+    VirtualPacingHarness h;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == 5U) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::WouldBlock, 0U};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    metrics.udp_frames_sent = 4U;
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == 6U);  // 0..4 ok, 5 WouldBlock
+    CHECK(h.wait_calls == 5U);           // waits before shards 1..5 only
+    CHECK(!h.event_is_wait.back());      // no wait after failure
+    std::uint64_t expected_bytes = 0;
+    for (std::size_t i = 0; i < 5U; ++i) {
+      expected_bytes += frag.datagrams[i].size();
+    }
+    CHECK(metrics.udp_frames_sent == 4U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == 5U);
+    CHECK(metrics.udp_bytes_sent == expected_bytes);
+    CHECK(metrics.udp_data_bytes_sent == expected_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == 0U);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+  }
+
+  // Case B: Short write on first FEC shard (index == data_shards) -> stops
+  // immediately, no wait after short write, exact data/FEC/partial accounting.
+  {
+    VirtualPacingHarness h;
+    constexpr std::size_t kPartialFecBytes = 41U;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == frag.data_shards) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::Ok, kPartialFecBytes};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    metrics.udp_frames_sent = 7U;
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == frag.data_shards + 1U);
+    CHECK(h.wait_calls == frag.data_shards);
+    CHECK(!h.event_is_wait.back());
+
+    std::uint64_t expected_data_bytes = 0;
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    CHECK(metrics.udp_frames_sent == 7U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == frag.data_shards);
+    CHECK(metrics.udp_data_bytes_sent == expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_partial_bytes_sent == kPartialFecBytes);
+    CHECK(metrics.udp_bytes_sent == expected_data_bytes + kPartialFecBytes);
+  }
+
+  // Case C: IoStatus::Error on second FEC shard -> data + first FEC shard
+  // accounted, stops immediately with no further sends or waits.
+  {
+    VirtualPacingHarness h;
+    const std::size_t fail_idx = frag.data_shards + 1U;
+    const auto acc = send_lan_udp_paced_shards(
+        frag.datagrams, frag.data_shards, frag.pacing_interval_us,
+        [&](std::size_t idx, std::span<const std::uint8_t> dgram) -> IoResult {
+          if (idx == fail_idx) {
+            h.sent_indices.push_back(idx);
+            h.sent_times_us.push_back(h.now_us);
+            h.event_is_wait.push_back(false);
+            return {IoStatus::Error, 0U};
+          }
+          return h.send_ok(idx, dgram);
+        },
+        [&]() noexcept { return h.now(); },
+        [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
+
+    LanLinkMetrics metrics{};
+    CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc, frag.data_shards) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(h.sent_indices.size() == fail_idx + 1U);
+    CHECK(h.wait_calls == fail_idx);
+    CHECK(!h.event_is_wait.back());
+
+    std::uint64_t expected_data_bytes = 0;
+    for (std::size_t i = 0; i < frag.data_shards; ++i) {
+      expected_data_bytes += frag.datagrams[i].size();
+    }
+    const std::uint64_t expected_fec_bytes = frag.datagrams[frag.data_shards].size();
+    CHECK(metrics.udp_frames_sent == 0U);
+    CHECK(metrics.udp_frames_failed == 1U);
+    CHECK(metrics.fallback_attempts == 1U);
+    CHECK(metrics.fallback_send_error_frames == 1U);
+    CHECK(metrics.udp_datagrams_sent == frag.data_shards + 1U);
+    CHECK(metrics.udp_data_bytes_sent == expected_data_bytes);
+    CHECK(metrics.udp_fec_bytes_sent == expected_fec_bytes);
+    CHECK(metrics.udp_bytes_sent == expected_data_bytes + expected_fec_bytes);
+    CHECK(metrics.udp_partial_bytes_sent == 0U);
+  }
+}
+
+void test_lan_udp_fallback_diagnostics_lifecycle_and_conservation() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  const std::string key_hex = deskmate::lan::hex_encode(udp_key);
+  std::vector<std::uint8_t> small_frame(64U, 0x11U);
+  small_frame[0] = 0x00;
+  small_frame[1] = 0x00;
+  small_frame[2] = 0x00;
+  small_frame[3] = 0x01;
+  small_frame[4] = 0x65;
+  constexpr std::uint64_t t0 = 1'000'000'000ULL;
+
+  // 1. Host 600ms timeout triggered by pump_bind_packets(), then send_video_frame(),
+  //    then client explicit fallback flag notification, then late bind, then stream switch.
+  {
+    LanUdpVideoSender sender(udp_key, 0x11223344U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40000;
+    cfg.max_shard_payload = 1200;
+    const auto ack = sender.handle_video_config(cfg, t0);
+    CHECK((ack.flags & kLanVideoConfigFlagAck) != 0);
+    CHECK((ack.flags & kLanVideoConfigFlagFallbackTcp) == 0);
+    auto m = sender.metrics();
+    CHECK(m.udp_open);
+    CHECK(m.udp_state == LanUdpState::AwaitingBind);
+    CHECK(m.config_received_events == 1U);
+    CHECK(m.config_ack_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::None);
+
+    // 599ms: strictly before timeout.
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs - 1ULL);
+    m = sender.metrics();
+    CHECK(!m.fallback_tcp);
+    CHECK(m.host_bind_timeout_events == 0U);
+    CHECK(m.udp_state == LanUdpState::AwaitingBind);
+
+    // 600ms: timeout fires via pump_bind_packets exactly once.
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs);
+    m = sender.metrics();
+    CHECK(m.fallback_tcp);
+    CHECK(m.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.host_bind_timeout_path == LanUdpBindTimeoutPath::PumpBindPackets);
+    CHECK(m.has_host_bind_timeout_ns);
+    CHECK(m.host_bind_timeout_ns == t0 + kLanUdpBindTimeoutNs);
+
+    // send_video_frame at 610ms must NOT double-count host timeout.
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs + 10'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    m = sender.metrics();
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 1U);
+    CHECK(m.fallback_client_flag_frames == 0U);
+    CHECK(m.fallback_udp_open_failed_frames == 0U);
+
+    // Subsequent client explicit FallbackTcp notification at 1200ms on same stream.
+    LanVideoConfigMessage client_fb = cfg;
+    client_fb.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(client_fb, t0 + 1'200'000'000ULL);
+    m = sender.metrics();
+    CHECK(m.client_fallback_flag_events == 1U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason == LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m.first_fallback_ns == t0 + kLanUdpBindTimeoutNs);
+    CHECK(m.latest_fallback_ns == t0 + 1'200'000'000ULL);
+    CHECK(m.udp_state == LanUdpState::FallbackHostBindTimeout);
+
+    // Late bind packet arrives at 1500ms after fallback.
+    UdpSocket client;
+    CHECK(client.bind(0, false, "127.0.0.1"));
+    const auto bind_pkt = build_udp_bind_packet(udp_key, 0x11223344U);
+    CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true)
+              .status == IoStatus::Ok);
+    bool bound = false;
+    for (int i = 0; i < 50 && !bound; ++i) {
+      bound = sender.pump_bind_packets(t0 + 1'500'000'000ULL);
+      if (!bound) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    CHECK(bound);
+    m = sender.metrics();
+    CHECK(m.udp_bound);
+    CHECK(m.fallback_tcp);  // Behavior unchanged.
+    CHECK(m.bind_verified_events == 1U);
+    CHECK(m.late_bind_events == 1U);
+    CHECK(m.has_late_bind_ns);
+    CHECK(m.late_bind_ns == t0 + 1'500'000'000ULL);
+    CHECK(m.udp_state == LanUdpState::LateBindAfterFallback);
+
+    const std::string diag_text = format_lan_udp_diagnostics(m);
+    CHECK(diag_text.find("state=late_bind_after_fallback") != std::string::npos);
+    CHECK(diag_text.find("firstFb=host_bind_timeout") != std::string::npos);
+    CHECK(diag_text.find("latestFb=client_fallback_tcp_flag") != std::string::npos);
+    CHECK(diag_text.find("timeoutPath=pump_bind_packets") != std::string::npos);
+    CHECK(diag_text.find("clientFlag=1") != std::string::npos);
+    CHECK(diag_text.find("clientFlagAfterFb=1") != std::string::npos);
+    CHECK(diag_text.find("hostTimeout=1") != std::string::npos);
+    CHECK(diag_text.find("lateBind=1") != std::string::npos);
+    CHECK(diag_text.find(key_hex) == std::string::npos);  // No key leakage.
+
+    // Stream change (1 -> 2) clears per-stream diagnostics cleanly.
+    LanVideoConfigMessage stream2 = cfg;
+    stream2.video_stream_id = 2;
+    stream2.key_epoch = 1;
+    stream2.flags = 0;
+    (void)sender.handle_video_config(stream2, t0 + 2'000'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.host_bind_timeout_events == 0U);
+    CHECK(m2.client_fallback_flag_events == 0U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m2.late_bind_events == 0U);
+    CHECK(m2.first_fallback_reason == LanUdpFallbackReason::None);
+    CHECK(m2.fallback_config_frames == 0U);
+    CHECK(m2.fallback_host_bind_timeout_frames == 0U);
+    CHECK(m2.diag_video_stream_id == 2U);
+    CHECK(m2.diag_key_epoch == 1U);
+    CHECK(m2.udp_state == LanUdpState::UdpBound);
+  }
+
+  // 2. Host 600ms timeout triggered by send_video_frame() FIRST, then pump_bind_packets().
+  {
+    LanUdpVideoSender sender(udp_key, 0x22334455U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40001;
+    (void)sender.handle_video_config(cfg, t0);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs - 1ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(sender.metrics().fallback_no_bind_frames == 1U);
+    CHECK(sender.metrics().fallback_config_frames == 0U);
+    CHECK(sender.metrics().host_bind_timeout_events == 0U);
+
+    CHECK(sender.send_video_frame(small_frame, 2000, true, false,
+                                  t0 + kLanUdpBindTimeoutNs) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(t0 + kLanUdpBindTimeoutNs + 50'000'000ULL);
+    const auto m = sender.metrics();
+    CHECK(m.host_bind_timeout_events == 1U);
+    CHECK(m.host_bind_timeout_path == LanUdpBindTimeoutPath::SendVideoFrame);
+    CHECK(m.fallback_no_bind_frames == 1U);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 1U);
+    CHECK(m.fallback_attempts == 2U);
+  }
+
+  // 3. Client explicit FallbackTcp flag FIRST, repeated, then pump past 600ms.
+  {
+    LanUdpVideoSender sender(udp_key, 0x33445566U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40002;
+    (void)sender.handle_video_config(cfg, t0);
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, t0 + 100'000'000ULL);
+    (void)sender.handle_video_config(cfg, t0 + 200'000'000ULL);
+    (void)sender.pump_bind_packets(t0 + 700'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + 800'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    const auto m = sender.metrics();
+    CHECK(m.udp_state == LanUdpState::FallbackClientFlag);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m.client_fallback_flag_events == 2U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.host_bind_timeout_events == 0U);
+    CHECK(m.first_fallback_ns == t0 + 100'000'000ULL);
+    CHECK(m.latest_fallback_ns == t0 + 200'000'000ULL);
+    CHECK(m.fallback_config_frames == 1U);
+    CHECK(m.fallback_client_flag_frames == 1U);
+    CHECK(m.fallback_host_bind_timeout_frames == 0U);
+  }
+
+  // 4. Local UDP open failure (invalid bind IP) vs pre-config and post-config sends.
+  {
+    LanUdpVideoSender sender(udp_key, 0x44556677U);
+    CHECK(!sender.start(0, true, "256.256.256.256"));
+    auto m = sender.metrics();
+    CHECK(!m.udp_open);
+    CHECK(m.udp_open_failed_events == 1U);
+    CHECK(m.udp_state == LanUdpState::UdpOpenFailed);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::LocalUdpOpenFailed);
+
+    // Pre-config frame keeps fallback_no_bind_frames legacy semantics.
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false, t0) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    m = sender.metrics();
+    CHECK(m.fallback_no_bind_frames == 1U);
+    CHECK(m.fallback_config_frames == 0U);
+    CHECK(m.fallback_udp_open_failed_frames == 1U);
+
+    // Config without FallbackTcp still returns ACK with FallbackTcp flag.
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 1;
+    cfg.udp_port = 40003;
+    const auto ack = sender.handle_video_config(cfg, t0 + 10'000'000ULL);
+    CHECK((ack.flags & kLanVideoConfigFlagFallbackTcp) != 0);
+    m = sender.metrics();
+    CHECK(m.udp_state == LanUdpState::UdpOpenFailed);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::LocalUdpOpenFailed);
+    CHECK(m.client_fallback_flag_events == 0U);
+  }
+
+  // 5. Normal bind + duplicate same-stream config + first UDP sent + reset_stream_metrics().
+  {
+    LanUdpVideoSender sender(udp_key, 0x55667788U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    UdpSocket client;
+    CHECK(client.bind(0, false, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 5;
+    cfg.udp_port = client.local_port();
+    (void)sender.handle_video_config(cfg, t0);
+    (void)sender.handle_video_config(cfg, t0 + 10'000'000ULL);
+    const auto bind_pkt = build_udp_bind_packet(udp_key, 0x55667788U);
+    CHECK(client.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true)
+              .status == IoStatus::Ok);
+    bool bound = false;
+    for (int i = 0; i < 50 && !bound; ++i) {
+      bound = sender.pump_bind_packets(t0 + 20'000'000ULL);
+      if (!bound) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    CHECK(bound);
+    CHECK(sender.metrics().udp_state == LanUdpState::UdpBound);
+    CHECK(sender.metrics().config_received_events == 2U);
+    CHECK(sender.metrics().config_ack_events == 2U);
+    CHECK(sender.metrics().bind_verified_events == 1U);
+    CHECK(sender.metrics().late_bind_events == 0U);
+    CHECK(sender.metrics().first_fallback_reason == LanUdpFallbackReason::None);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  t0 + 30'000'000ULL) ==
+          LanVideoSendOutcome::UdpSent);
+    auto m_active = sender.metrics();
+    CHECK(m_active.udp_state == LanUdpState::UdpActive);
+    CHECK(m_active.has_first_udp_sent_ns);
+    CHECK(m_active.first_udp_sent_ns == t0 + 30'000'000ULL);
+    CHECK(m_active.udp_frames_sent == 1U);
+    const std::string active_text = format_lan_udp_diagnostics(m_active);
+    CHECK(active_text.find("state=udp_active") != std::string::npos);
+    CHECK(active_text.find("firstUdpMs=30.0") != std::string::npos);
+    CHECK(active_text.find("cfgRx=2") != std::string::npos);
+    CHECK(active_text.find("cfgAck=2") != std::string::npos);
+    CHECK(active_text.find(key_hex) == std::string::npos);
+
+    // Direct reset_stream_metrics() clears diagnostic counters and preserves ABR/link state.
+    LanTransportFeedbackMessage fb{};
+    fb.rtt_us = 12345;
+    fb.jitter_us = 678;
+    fb.loss_ppm = 1000;
+    fb.rx_bitrate_kbps = 20000;
+    (void)sender.on_transport_feedback(fb);
+    const auto target_before = sender.metrics().target_bitrate_kbps;
+    sender.reset_stream_metrics();
+    const auto m_reset = sender.metrics();
+    CHECK(m_reset.udp_frames_sent == 0U);
+    CHECK(m_reset.config_received_events == 0U);
+    CHECK(m_reset.config_ack_events == 0U);
+    CHECK(m_reset.bind_verified_events == 0U);
+    CHECK(!m_reset.has_first_udp_sent_ns);
+    CHECK(m_reset.udp_bound);
+    CHECK(!m_reset.fallback_tcp);
+    CHECK(m_reset.rtt_us == 12345U);
+    CHECK(m_reset.jitter_us == 678U);
+    CHECK(m_reset.loss_ppm == 1000U);
+    CHECK(m_reset.rx_bitrate_kbps == 20000U);
+    CHECK(m_reset.target_bitrate_kbps == target_before);
+  }
+
+  // 6. Common non-zero connection origin alignment (+4500ms cfg, +5100ms host
+  //    timeout, +5700ms client flag) and timestamp zero support.
+  {
+    LanUdpVideoSender sender(udp_key, 0x66778899U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    constexpr std::uint64_t kConnOriginNs = 10'000'000'000ULL;
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 7;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40007;
+    (void)sender.handle_video_config(cfg, kConnOriginNs + 4'500'000'000ULL);
+    (void)sender.pump_bind_packets(kConnOriginNs + 5'100'000'000ULL);
+    LanVideoConfigMessage client_fb = cfg;
+    client_fb.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(client_fb, kConnOriginNs + 5'700'000'000ULL);
+    const auto m = sender.metrics();
+    CHECK(m.has_first_config_received_ns);
+    CHECK(m.first_config_received_ns == kConnOriginNs + 4'500'000'000ULL);
+    CHECK(m.last_config_received_ns == kConnOriginNs + 5'700'000'000ULL);
+    CHECK(m.has_first_config_ack_generated_ns);
+    CHECK(m.first_config_ack_generated_ns == kConnOriginNs + 4'500'000'000ULL);
+    CHECK(m.last_config_ack_ns == kConnOriginNs + 5'700'000'000ULL);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    const std::string aligned =
+        format_lan_udp_diagnostics(m, true, kConnOriginNs);
+    std::cout << "[R1-DIAG] aligned-origin: " << aligned << "\n";
+    CHECK(aligned.find("firstCfgMs=4500.0") != std::string::npos);
+    CHECK(aligned.find("cfgMs=5700.0") != std::string::npos);
+    CHECK(aligned.find("firstAckGenMs=4500.0") != std::string::npos);
+    CHECK(aligned.find("ackGenMs=5700.0") != std::string::npos);
+    CHECK(aligned.find("firstFb=host_bind_timeout") != std::string::npos);
+    CHECK(aligned.find("activeFb=host_bind_timeout") != std::string::npos);
+    CHECK(aligned.find("latestFb=client_fallback_tcp_flag") !=
+          std::string::npos);
+    CHECK(aligned.find("firstFbMs=5100.0") != std::string::npos);
+    CHECK(aligned.find("timeoutMs=5100.0") != std::string::npos);
+    CHECK(aligned.find("latestFbMs=5700.0") != std::string::npos);
+    CHECK(aligned.find(key_hex) == std::string::npos);
+
+    // Stream change preserves connection origin (standalone default mode too).
+    LanVideoConfigMessage s8 = cfg;
+    s8.video_stream_id = 8;
+    s8.key_epoch = 1;
+    s8.flags = 0;
+    (void)sender.handle_video_config(s8, kConnOriginNs + 6'200'000'000ULL);
+    const auto m8 = sender.metrics();
+    CHECK(m8.has_diag_origin_ns);
+    CHECK(m8.diag_origin_ns == kConnOriginNs + 4'500'000'000ULL);
+    const std::string s8_aligned =
+        format_lan_udp_diagnostics(m8, true, kConnOriginNs);
+    CHECK(s8_aligned.find("firstCfgMs=6200.0") != std::string::npos);
+    CHECK(s8_aligned.find("firstAckGenMs=6200.0") != std::string::npos);
+
+    // Timestamp zero validity bit support.
+    LanUdpVideoSender zero_sender(udp_key, 0x77889900U);
+    CHECK(zero_sender.start(0, true, "127.0.0.1"));
+    (void)zero_sender.handle_video_config(cfg, 0ULL);
+    const auto mz = zero_sender.metrics();
+    CHECK(mz.has_diag_origin_ns && mz.diag_origin_ns == 0ULL);
+    CHECK(mz.has_first_config_received_ns && mz.first_config_received_ns == 0ULL);
+    CHECK(mz.has_first_config_ack_generated_ns &&
+          mz.first_config_ack_generated_ns == 0ULL);
+    const std::string ztext = format_lan_udp_diagnostics(mz);
+    CHECK(ztext.find("firstCfgMs=0.0") != std::string::npos);
+    CHECK(ztext.find("firstAckGenMs=0.0") != std::string::npos);
+  }
+
+  // 7. Same-stream client fallback -> re-negotiate UDP -> timeout (round 1) ->
+  //    re-negotiate UDP -> timeout (round 2) without pump/send double-count;
+  //    and host timeout -> reset_stream_metrics() -> continued fallback frames.
+  {
+    LanUdpVideoSender sender(udp_key, 0x8899AABB);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    constexpr std::uint64_t kOrigin = 20'000'000'000ULL;
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 3;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40009;
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, kOrigin + 100'000'000ULL);
+    CHECK(sender.metrics().first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(sender.send_video_frame(small_frame, 1000, true, false,
+                                  kOrigin + 110'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    CHECK(sender.metrics().fallback_client_flag_frames == 1U);
+    CHECK(sender.metrics().fallback_host_bind_timeout_frames == 0U);
+
+    // Same-stream re-negotiate UDP (clears active episode & timeout latch).
+    cfg.flags = 0;
+    (void)sender.handle_video_config(cfg, kOrigin + 200'000'000ULL);
+    CHECK(!sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::None);
+    CHECK(sender.metrics().udp_state == LanUdpState::AwaitingBind);
+    CHECK(sender.metrics().first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    // Timeout round 1 via pump_bind_packets, then send_video_frame must NOT double-count.
+    (void)sender.pump_bind_packets(kOrigin + 800'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 2000, true, false,
+                                  kOrigin + 810'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    auto m1 = sender.metrics();
+    CHECK(m1.host_bind_timeout_events == 1U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m1.latest_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m1.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m1.fallback_config_frames == 2U);
+    CHECK(m1.fallback_client_flag_frames == 1U);
+    CHECK(m1.fallback_host_bind_timeout_frames == 1U);
+
+    // Same-stream re-negotiate UDP again -> timeout round 2 via send_video_frame.
+    cfg.flags = 0;
+    (void)sender.handle_video_config(cfg, kOrigin + 1'000'000'000ULL);
+    CHECK(sender.send_video_frame(small_frame, 3000, true, false,
+                                  kOrigin + 1'600'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(kOrigin + 1'610'000'000ULL);
+    auto m2 = sender.metrics();
+    CHECK(m2.host_bind_timeout_events == 2U);
+    CHECK(m2.host_bind_timeout_path == LanUdpBindTimeoutPath::SendVideoFrame);
+    CHECK(m2.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m2.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(m2.fallback_config_frames == 3U);
+    CHECK(m2.fallback_client_flag_frames == 1U);
+    CHECK(m2.fallback_host_bind_timeout_frames == 2U);
+    std::cout << "[R1-DIAG] same-stream-reneg-timeout-x2: "
+              << format_lan_udp_diagnostics(m2, true, kOrigin) << "\n";
+
+    // reset_stream_metrics() while still fallback_tcp_ (HostBindTimeout):
+    // must keep active_fallback_reason & state & frame breakdown accurate.
+    sender.reset_stream_metrics();
+    CHECK(sender.send_video_frame(small_frame, 4000, true, false,
+                                  kOrigin + 1'700'000'000ULL) ==
+          LanVideoSendOutcome::FallbackToTcp);
+    (void)sender.pump_bind_packets(kOrigin + 1'710'000'000ULL);
+    auto mr = sender.metrics();
+    CHECK(mr.fallback_tcp);
+    CHECK(mr.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(mr.udp_state == LanUdpState::FallbackHostBindTimeout);
+    CHECK(mr.host_bind_timeout_events == 0U);  // Reset cleared historical counter, latch prevented re-count.
+    CHECK(mr.fallback_config_frames == 1U);
+    CHECK(mr.fallback_host_bind_timeout_frames == 1U);
+    CHECK(mr.fallback_client_flag_frames == 0U);
+    std::cout << "[R1-DIAG] post-reset-still-fallback: "
+              << format_lan_udp_diagnostics(mr, true, kOrigin) << "\n";
+  }
+}
+
+void test_stream_change_first_client_fallback_flag_isolated() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x4DU);
+  constexpr std::uint64_t kOrigin = 30'000'000'000ULL;
+
+  // Case A: Old stream hit host 600ms timeout -> switch video_stream_id with
+  // first config carrying FallbackTcp flag -> second flag on new stream.
+  {
+    LanUdpVideoSender sender(udp_key, 0x13579BDFU);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage s1{};
+    s1.video_stream_id = 1;
+    s1.key_epoch = 0;
+    s1.udp_port = 40011;
+    (void)sender.handle_video_config(s1, kOrigin);
+    (void)sender.pump_bind_packets(kOrigin + kLanUdpBindTimeoutNs);
+    CHECK(sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::HostBindTimeout);
+
+    LanVideoConfigMessage s2{};
+    s2.video_stream_id = 2;
+    s2.key_epoch = 0;
+    s2.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(s2, kOrigin + 700'000'000ULL);
+    const auto m1 = sender.metrics();
+    std::cout << "[R2-DIAG] switch-stream-id-first-flag: clientFlag="
+              << m1.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m1.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m1.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m1.active_fallback_reason)
+              << "\n";
+    CHECK(m1.client_fallback_flag_events == 1U);
+    CHECK(m1.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.udp_state == LanUdpState::FallbackClientFlag);
+
+    (void)sender.handle_video_config(s2, kOrigin + 800'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.client_fallback_flag_events == 2U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m2.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m2.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+  }
+
+  // Case B: Old stream in client TCP fallback -> switch key_epoch only with
+  // first config carrying FallbackTcp flag -> second flag on new epoch.
+  {
+    LanUdpVideoSender sender(udp_key, 0x2468ACE0U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage e0{};
+    e0.video_stream_id = 5;
+    e0.key_epoch = 0;
+    e0.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(e0, kOrigin);
+    CHECK(sender.is_fallback_tcp());
+    CHECK(sender.metrics().active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    LanVideoConfigMessage e1 = e0;
+    e1.key_epoch = 1;
+    (void)sender.handle_video_config(e1, kOrigin + 200'000'000ULL);
+    const auto m1 = sender.metrics();
+    std::cout << "[R2-DIAG] switch-key-epoch-first-flag: clientFlag="
+              << m1.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m1.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m1.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m1.active_fallback_reason)
+              << "\n";
+    CHECK(m1.client_fallback_flag_events == 1U);
+    CHECK(m1.client_fallback_flag_after_fallback_events == 0U);
+    CHECK(m1.first_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+    CHECK(m1.active_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+
+    (void)sender.handle_video_config(e1, kOrigin + 300'000'000ULL);
+    const auto m2 = sender.metrics();
+    CHECK(m2.client_fallback_flag_events == 2U);
+    CHECK(m2.client_fallback_flag_after_fallback_events == 1U);
+  }
+
+  // Case C: Same-stream host timeout followed by client flag still counts as follow-up.
+  {
+    LanUdpVideoSender sender(udp_key, 0x11112222U);
+    CHECK(sender.start(0, true, "127.0.0.1"));
+    LanVideoConfigMessage cfg{};
+    cfg.video_stream_id = 9;
+    cfg.key_epoch = 0;
+    cfg.udp_port = 40012;
+    (void)sender.handle_video_config(cfg, kOrigin);
+    (void)sender.pump_bind_packets(kOrigin + kLanUdpBindTimeoutNs);
+    cfg.flags = kLanVideoConfigFlagFallbackTcp;
+    (void)sender.handle_video_config(cfg, kOrigin + 1'200'000'000ULL);
+    const auto m = sender.metrics();
+    std::cout << "[R2-DIAG] same-stream-timeout-then-flag: clientFlag="
+              << m.client_fallback_flag_events
+              << " clientFlagAfterFb="
+              << m.client_fallback_flag_after_fallback_events
+              << " firstFb=" << lan_udp_fallback_reason_name(m.first_fallback_reason)
+              << " activeFb=" << lan_udp_fallback_reason_name(m.active_fallback_reason)
+              << " latestFb=" << lan_udp_fallback_reason_name(m.latest_fallback_reason)
+              << "\n";
+    CHECK(m.client_fallback_flag_events == 1U);
+    CHECK(m.client_fallback_flag_after_fallback_events == 1U);
+    CHECK(m.first_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.active_fallback_reason == LanUdpFallbackReason::HostBindTimeout);
+    CHECK(m.latest_fallback_reason ==
+          LanUdpFallbackReason::ClientFallbackTcpFlag);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_udp_pacing_virtual_clock_shard_counts_and_fast_path();
+  test_udp_pacing_virtual_clock_oversleep_and_send_cost();
+  test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames();
+  test_udp_pacing_virtual_clock_failure_and_short_write_with_fec();
   test_lan_stream_bitrate_limit();
+  test_stream_change_resets_only_diagnostics();
   test_private_lan_policy_rejection();
   test_discovery_responder_loopback();
   test_pairing_lockout_trust_reconnect_and_qr_replay();
   test_end_to_end_encrypted_session_udp_fec_fallback_and_abr();
   test_pending_handshake_cap_and_concurrent_qr_token_single_use();
+  test_send_stats_tcp_fallback_udp_partial_and_post_enqueue_outcomes();
+  test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback();
+  test_lan_udp_fallback_diagnostics_lifecycle_and_conservation();
+  test_stream_change_first_client_fallback_flag_isolated();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

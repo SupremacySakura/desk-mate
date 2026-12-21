@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -35,10 +36,26 @@ void HostController::ensure_capture_for_channel(
       ch->session->capture_requested();
   const auto profile = ch->session->negotiated_profile();
   const auto work_mode = ch->session->work_mode();
-  const auto quality = ch->session->stream_quality();
-  const std::uint64_t quality_rev = ch->session->stream_quality_revision();
-  const auto color_prof = ch->session->color_profile();
-  const std::uint64_t color_rev = ch->session->color_profile_revision();
+  auto quality_rev = ch->session->stream_quality_revision();
+  auto quality = ch->session->stream_quality();
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const auto rev_after = ch->session->stream_quality_revision();
+    if (rev_after == quality_rev) {
+      break;
+    }
+    quality_rev = rev_after;
+    quality = ch->session->stream_quality();
+  }
+  auto color_rev = ch->session->color_profile_revision();
+  auto color_prof = ch->session->color_profile();
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const auto rev_after = ch->session->color_profile_revision();
+    if (rev_after == color_rev) {
+      break;
+    }
+    color_rev = rev_after;
+    color_prof = ch->session->color_profile();
+  }
 
   if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
     stop_capture_for_channel_locked(ch);
@@ -176,61 +193,381 @@ void HostController::ensure_capture_for_channel(
   const int target_hz_int =
       std::max(1, static_cast<int>(std::lround(target_hz)));
 
+  const auto color_req = resolve_capture_color_request(
+      color_rev, sync_plan.target_pixel_format, req_dr, req_dr_raw,
+      unknown_dr_fb);
+  const bool peer_supports_hdr10 = sync_in.peer_supports_hdr10;
+  const bool usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();
+  const auto eval_vdd_backend = vdd_status_cached(false).backend;
+  const auto now_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+
   double prev_hz = 0.0;
+  std::uint64_t prev_color_rev = 0;
+  std::uint64_t prev_quality_rev = 0;
+  deskmate::protocol::StreamQualityPreset desired_quality_preset =
+      quality.preset;
+  std::uint16_t desired_max_bitrate_mbps = quality.max_bitrate_mbps;
+  CaptureReuseDecision reuse_decision{};
+  EffectiveCaptureConfig active_cfg_snapshot{};
+  bool cap_is_running = false;
+  bool should_abort_for_stop = false;
   {
     std::lock_guard lock(mutex_);
     if (force_restart) {
       ch->capture_profile.reset();
+      ch->capture_effective_config.valid = false;
       ch->retry_after = {};
       ch->retry_after_ns.store(0, std::memory_order_release);
     }
     bool mirror_source_changed = false;
+    std::uintptr_t desired_mon_handle = ch->monitor_handle;
+    std::string desired_mon_name = ch->monitor_device_name;
+    std::uint32_t desired_adapter_low = ch->monitor_adapter_low;
+    std::int32_t desired_adapter_high = ch->monitor_adapter_high;
+    std::uint32_t desired_target_id = ch->monitor_target_id;
+    bool desired_is_virtual =
+        ch->capture_effective_config.valid
+            ? ch->capture_effective_config.is_virtual_display
+            : (!is_mirror && auto_virtual_display_);
     if (is_mirror && ch->capture != nullptr) {
       const auto* desired_phys = pick_physical_mirror_monitor_locked(ch);
-      if (desired_phys != nullptr &&
-          desired_phys->name != ch->monitor_device_name) {
-        mirror_source_changed = true;
+      if (desired_phys != nullptr) {
+        desired_mon_handle = desired_phys->handle;
+        desired_mon_name = desired_phys->name;
+        desired_adapter_low = desired_phys->adapter_low;
+        desired_adapter_high = desired_phys->adapter_high;
+        desired_target_id = desired_phys->target_id;
+        desired_is_virtual = false;
+        if (desired_phys->name != ch->monitor_device_name) {
+          mirror_source_changed = true;
+        }
       }
     }
-    const bool same_config =
-        !force_restart && !mirror_source_changed &&
-        ch->capture_work_mode == work_mode &&
-        ch->capture_quality_revision == quality_rev &&
-        ch->capture_color_profile_revision == color_rev &&
-        ch->capture_profile == *profile &&
-        ch->active_capture_pixel_format == sync_plan.target_pixel_format &&
-        std::abs(ch->capture_refresh_hz - target_hz) < 0.02;
-    if (ch->capture != nullptr && same_config) {
-      if (awaiting_first_idr) {
-        ch->capture->request_keyframe();
-      }
-      return;
+
+    cap_is_running = (ch->capture != nullptr);
+    active_cfg_snapshot = ch->capture_effective_config;
+    prev_color_rev = ch->capture_color_profile_revision;
+    prev_quality_rev = ch->capture_quality_revision;
+    desired_quality_preset = ch->quality_override.value_or(quality.preset);
+    desired_max_bitrate_mbps = quality.max_bitrate_mbps;
+
+    EffectiveCaptureConfig desired_cfg{};
+    desired_cfg.valid = true;
+    desired_cfg.is_lan = ch->is_lan;
+    desired_cfg.work_mode = work_mode;
+    desired_cfg.profile = *profile;
+    desired_cfg.refresh_hz = target_hz;
+    desired_cfg.quality_preset = desired_quality_preset;
+    desired_cfg.max_bitrate_mbps = desired_max_bitrate_mbps;
+    desired_cfg.usb_high_speed_cap = usb_high_speed_cap;
+    desired_cfg.monitor_handle = desired_mon_handle;
+    desired_cfg.monitor_device_name = desired_mon_name;
+    desired_cfg.monitor_adapter_low = desired_adapter_low;
+    desired_cfg.monitor_adapter_high = desired_adapter_high;
+    desired_cfg.monitor_target_id = desired_target_id;
+    desired_cfg.is_virtual_display = desired_is_virtual;
+    desired_cfg.vdd_backend = eval_vdd_backend;
+    desired_cfg.requested_color_mode = color_prof.color_mode;
+    desired_cfg.requested_dynamic_range_raw =
+        color_req.requested_dynamic_range_raw;
+    desired_cfg.requested_dynamic_range = color_req.dynamic_range_mode;
+    desired_cfg.pixel_format = sync_plan.target_pixel_format;
+    desired_cfg.fallback_8bit = sync_plan.fallback_8bit;
+    desired_cfg.unknown_dynamic_range = color_req.unknown_dynamic_range;
+    desired_cfg.peer_supports_hdr10 = peer_supports_hdr10;
+    desired_cfg.hardware_main10_available = hevc_main10_available_;
+
+    const bool same_monitor_identity =
+        active_cfg_snapshot.valid &&
+        active_cfg_snapshot.monitor_handle == desired_cfg.monitor_handle &&
+        active_cfg_snapshot.monitor_device_name ==
+            desired_cfg.monitor_device_name &&
+        active_cfg_snapshot.monitor_adapter_low ==
+            desired_cfg.monitor_adapter_low &&
+        active_cfg_snapshot.monitor_adapter_high ==
+            desired_cfg.monitor_adapter_high &&
+        active_cfg_snapshot.monitor_target_id ==
+            desired_cfg.monitor_target_id &&
+        active_cfg_snapshot.is_virtual_display ==
+            desired_cfg.is_virtual_display;
+
+    if (desired_cfg.fallback_8bit ||
+        desired_cfg.pixel_format == deskmate::protocol::PixelFormat::Nv12 ||
+        desired_cfg.requested_dynamic_range ==
+            deskmate::protocol::DynamicRangeMode::Sdr8Bit) {
+      desired_cfg.effective_dynamic_range =
+          deskmate::protocol::DynamicRangeMode::Sdr8Bit;
+    } else if (desired_cfg.requested_dynamic_range ==
+               deskmate::protocol::DynamicRangeMode::Sdr10Bit) {
+      desired_cfg.effective_dynamic_range =
+          deskmate::protocol::DynamicRangeMode::Sdr10Bit;
+    } else if (same_monitor_identity &&
+               active_cfg_snapshot.requested_dynamic_range ==
+                   desired_cfg.requested_dynamic_range &&
+               active_cfg_snapshot.vdd_backend == desired_cfg.vdd_backend) {
+      desired_cfg.effective_dynamic_range =
+          active_cfg_snapshot.effective_dynamic_range;
+    } else {
+      desired_cfg.effective_dynamic_range = desired_cfg.requested_dynamic_range;
     }
-    if (same_config && std::chrono::steady_clock::now() < ch->retry_after) {
-      return;
+
+    if (same_monitor_identity &&
+        active_cfg_snapshot.requested_color_mode ==
+            desired_cfg.requested_color_mode &&
+        active_cfg_snapshot.effective_dynamic_range ==
+            desired_cfg.effective_dynamic_range) {
+      desired_cfg.effective_color_mode =
+          active_cfg_snapshot.effective_color_mode;
+    } else {
+      desired_cfg.effective_color_mode = color_profile_mode_for_effective(
+          resolve_effective_color_space(desired_cfg.requested_color_mode,
+                                        false));
+    }
+
+    CaptureReuseEvalInput eval_in{};
+    eval_in.is_lan = ch->is_lan;
+    eval_in.capture_running = cap_is_running;
+    eval_in.has_effective_config = active_cfg_snapshot.valid;
+    eval_in.force_restart = force_restart;
+    eval_in.stopping_or_failed =
+        ch->stop_requested.load(std::memory_order_acquire) ||
+        ch->finished.load(std::memory_order_acquire) ||
+        discovery_stop_.load(std::memory_order_acquire);
+    eval_in.mirror_source_changed = mirror_source_changed;
+    eval_in.within_retry_backoff =
+        (std::chrono::steady_clock::now() < ch->retry_after);
+    eval_in.prev_quality_revision = ch->capture_quality_revision;
+    eval_in.cur_quality_revision = quality_rev;
+    eval_in.prev_color_profile_revision = ch->capture_color_profile_revision;
+    eval_in.cur_color_profile_revision = color_rev;
+    eval_in.has_prev_profile = ch->capture_profile.has_value();
+    eval_in.prev_work_mode = ch->capture_work_mode;
+    if (ch->capture_profile.has_value()) {
+      eval_in.prev_profile = *ch->capture_profile;
+    }
+    eval_in.prev_refresh_hz = ch->capture_refresh_hz;
+    eval_in.prev_active_pixel_format = ch->active_capture_pixel_format;
+    eval_in.active_config = active_cfg_snapshot;
+    eval_in.desired_config = desired_cfg;
+
+    should_abort_for_stop = eval_in.stopping_or_failed;
+    reuse_decision = evaluate_capture_reuse(eval_in);
+    if (reuse_decision.decision == CaptureRestartDecision::ReuseSameConfig ||
+        reuse_decision.decision == CaptureRestartDecision::WaitRetry ||
+        (reuse_decision.decision ==
+             CaptureRestartDecision::ReuseEquivalentLanColorProfile &&
+         !ch->capture_force_restart.load(std::memory_order_acquire))) {
+      if (reuse_decision.update_color_profile_revision) {
+        ch->capture_color_profile_revision = color_rev;
+      }
+      if (reuse_decision.update_quality_revision) {
+        ch->capture_quality_revision = quality_rev;
+      }
+      ch->capture_diag.record_decision(now_ns, reuse_decision.decision,
+                                       reuse_decision.reason, color_rev,
+                                       quality_rev);
+    } else if (reuse_decision.decision !=
+                   CaptureRestartDecision::HotUpdateQuality &&
+               !should_abort_for_stop) {
+      ch->capture_diag.record_decision(now_ns, reuse_decision.decision,
+                                       reuse_decision.reason, color_rev,
+                                       quality_rev);
     }
     prev_hz = ch->capture_refresh_hz;
   }
 
+  if (should_abort_for_stop) {
+    return;
+  }
+  if (reuse_decision.decision == CaptureRestartDecision::ReuseSameConfig) {
+    if (awaiting_first_idr && ch->capture != nullptr) {
+      ch->capture->request_keyframe();
+    }
+    if (reuse_decision.update_quality_revision) {
+      if (ch->session->stream_quality_revision() != quality_rev ||
+          ch->session->color_profile_revision() != color_rev ||
+          ch->capture_force_restart.load(std::memory_order_acquire)) {
+        request_capture_sync(ch, true);
+      }
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 复用现有采集（有效画质未变 quality_rev=" +
+                 std::to_string(prev_quality_rev) + "->" +
+                 std::to_string(quality_rev) + "）");
+    }
+    return;
+  }
+  if (reuse_decision.decision == CaptureRestartDecision::WaitRetry) {
+    return;
+  }
+  if (reuse_decision.decision ==
+          CaptureRestartDecision::ReuseEquivalentLanColorProfile &&
+      !ch->capture_force_restart.load(std::memory_order_acquire)) {
+    if (awaiting_first_idr && ch->capture != nullptr) {
+      ch->capture->request_keyframe();
+    }
+    const auto ack_mode = active_cfg_snapshot.effective_color_mode;
+    const auto ack_dr = active_cfg_snapshot.effective_dynamic_range;
+    const bool ack_fb8 = active_cfg_snapshot.fallback_8bit;
+    const bool ack_sent =
+        ch->session->send_color_profile_ack(ack_mode, ack_dr, ack_fb8);
+    {
+      std::lock_guard lock(mutex_);
+      ch->pending_color_profile_ack = !ack_sent;
+      if (!ack_sent) {
+        ch->pending_color_profile_mode = ack_mode;
+        ch->pending_color_profile_dynamic_range = ack_dr;
+        ch->pending_color_profile_fallback_8bit = ack_fb8;
+      }
+    }
+    if (ack_sent) {
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      signal_channel(ch);
+    }
+    if (ch->session->color_profile_revision() != color_rev ||
+        ch->session->stream_quality_revision() != quality_rev ||
+        ch->capture_force_restart.load(std::memory_order_acquire)) {
+      request_capture_sync(ch, true);
+    }
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 复用现有采集（LAN 等效颜色配置 color_rev=" +
+               std::to_string(prev_color_rev) + "->" +
+               std::to_string(color_rev) +
+               (reuse_decision.update_quality_revision
+                    ? (" quality_rev=" + std::to_string(prev_quality_rev) +
+                       "->" + std::to_string(quality_rev))
+                    : std::string{}) +
+               " dr=" + std::to_string(static_cast<int>(ack_dr)) + " pixFmt=" +
+               (active_cfg_snapshot.pixel_format ==
+                        deskmate::protocol::PixelFormat::P010
+                    ? "P010"
+                    : "NV12") +
+               " ack=" + (ack_sent ? "sent" : "pending") + ")");
+    return;
+  }
+
+  bool fallback_from_hot_update = false;
+  if (reuse_decision.decision == CaptureRestartDecision::HotUpdateQuality &&
+      !ch->capture_force_restart.load(std::memory_order_acquire)) {
+    CaptureEncoder* cap_ptr = nullptr;
+    {
+      std::lock_guard lock(mutex_);
+      cap_ptr = ch->capture.get();
+    }
+    const bool hot_ok =
+        cap_ptr != nullptr &&
+        cap_ptr->apply_quality_live(desired_quality_preset,
+                                    desired_max_bitrate_mbps);
+    if (hot_ok) {
+      const std::uint32_t target_bps = compute_target_bitrate_bps(
+          profile->resolution.width, profile->resolution.height, target_hz_int,
+          negotiated_hevc, desired_quality_preset, desired_max_bitrate_mbps,
+          usb_high_speed_cap);
+      {
+        std::lock_guard lock(mutex_);
+        if (reuse_decision.update_quality_revision) {
+          ch->capture_quality_revision = quality_rev;
+        }
+        if (reuse_decision.update_color_profile_revision) {
+          ch->capture_color_profile_revision = color_rev;
+        }
+        ch->capture_effective_config.quality_preset = desired_quality_preset;
+        ch->capture_effective_config.max_bitrate_mbps =
+            desired_max_bitrate_mbps;
+        ch->last_applied_abr_bitrate_kbps = target_bps / 1000U;
+        ch->capture_diag.record_quality_hot_update(now_ns, true, color_rev,
+                                                   quality_rev);
+      }
+      if (awaiting_first_idr) {
+        std::lock_guard lock(mutex_);
+        if (ch->capture != nullptr) {
+          ch->capture->request_keyframe();
+        }
+      }
+      std::string ack_tag;
+      if (reuse_decision.send_color_profile_ack) {
+        const auto ack_mode = active_cfg_snapshot.effective_color_mode;
+        const auto ack_dr = active_cfg_snapshot.effective_dynamic_range;
+        const bool ack_fb8 = active_cfg_snapshot.fallback_8bit;
+        const bool ack_sent =
+            ch->session->send_color_profile_ack(ack_mode, ack_dr, ack_fb8);
+        {
+          std::lock_guard lock(mutex_);
+          ch->pending_color_profile_ack = !ack_sent;
+          if (!ack_sent) {
+            ch->pending_color_profile_mode = ack_mode;
+            ch->pending_color_profile_dynamic_range = ack_dr;
+            ch->pending_color_profile_fallback_8bit = ack_fb8;
+          }
+        }
+        if (ack_sent) {
+          {
+            std::lock_guard wlock(ch->wake_mutex);
+            ch->wakeup = true;
+          }
+          signal_channel(ch);
+        }
+        ack_tag = ack_sent ? " ack=sent" : " ack=pending";
+      }
+      if (ch->session->color_profile_revision() != color_rev ||
+          ch->session->stream_quality_revision() != quality_rev ||
+          ch->capture_force_restart.load(std::memory_order_acquire)) {
+        request_capture_sync(ch, true);
+      }
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 画质热更新生效（免重启 quality_rev=" +
+                 std::to_string(prev_quality_rev) + "->" +
+                 std::to_string(quality_rev) + " preset=" +
+                 std::to_string(static_cast<int>(desired_quality_preset)) +
+                 " maxMbps=" + std::to_string(desired_max_bitrate_mbps) +
+                 " targetMbps=" + std::to_string(target_bps / 1'000'000U) +
+                 (reuse_decision.update_color_profile_revision
+                      ? (" color_rev=" + std::to_string(prev_color_rev) + "->" +
+                         std::to_string(color_rev))
+                      : std::string{}) +
+                 ack_tag + ")");
+      return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      ch->capture_diag.record_quality_hot_update(now_ns, false, color_rev,
+                                                 quality_rev);
+    }
+    fallback_from_hot_update = true;
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 画质热更新失败，回退完整采集编码重建（quality_rev=" +
+               std::to_string(prev_quality_rev) + "->" +
+               std::to_string(quality_rev) + " preset=" +
+               std::to_string(static_cast<int>(desired_quality_preset)) +
+               " maxMbps=" + std::to_string(desired_max_bitrate_mbps) + ")");
+  }
+
+  const auto start_reason =
+      fallback_from_hot_update ? CaptureRestartReason::QualityHotUpdateFallback
+                               : reuse_decision.reason;
+
+  auto steady_now_ns = []() -> std::uint64_t {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+  CaptureStartupTimings startup_stage_timings{};
+  const std::uint64_t stop_prev_begin_ns = steady_now_ns();
   stop_capture_for_channel_locked(ch);
+  startup_stage_timings.stop_prev_ns = steady_now_ns() - stop_prev_begin_ns;
 
   CaptureOptions cap_opts;
   cap_opts.hevc = negotiated_hevc;
   cap_opts.pixel_format = sync_plan.target_pixel_format;
-  // Before the client sends its first SetColorProfile, honor negotiated P010
-  // with Sdr10Bit so CaptureEncoder does not treat default Sdr8Bit + P010 as a mismatch.
-  const bool initial_p010_default =
-      (color_rev == 0 && sync_plan.target_pixel_format ==
-                             deskmate::protocol::PixelFormat::P010);
-  cap_opts.dynamic_range_mode =
-      initial_p010_default ? deskmate::protocol::DynamicRangeMode::Sdr10Bit
-                           : req_dr;
-  cap_opts.requested_dynamic_range_raw =
-      initial_p010_default
-          ? static_cast<std::uint8_t>(
-                deskmate::protocol::DynamicRangeMode::Sdr10Bit)
-          : req_dr_raw;
-  cap_opts.peer_supports_hdr10 = ch->session->peer_supports_hdr10();
+  cap_opts.dynamic_range_mode = color_req.dynamic_range_mode;
+  cap_opts.requested_dynamic_range_raw = color_req.requested_dynamic_range_raw;
+  cap_opts.peer_supports_hdr10 = peer_supports_hdr10;
   cap_opts.hardware_main10_available = hevc_main10_available_;
   cap_opts.force_fallback_8bit = sync_plan.fallback_8bit;
   cap_opts.width = profile->resolution.width;
@@ -242,7 +579,7 @@ void HostController::ensure_capture_for_channel(
   }
   cap_opts.max_bitrate_mbps = quality.max_bitrate_mbps;
   cap_opts.color_profile_mode = color_prof.color_mode;
-  cap_opts.usb_high_speed_cap = ch->session->is_usb_high_speed_or_slower();
+  cap_opts.usb_high_speed_cap = usb_high_speed_cap;
 
   std::string monitor_label = "none";
   bool missing_virtual_display = false;
@@ -276,6 +613,7 @@ void HostController::ensure_capture_for_channel(
     int phys_w = 0;
     int phys_h = 0;
     bool has_physical = false;
+    const std::uint64_t mirror_mon_begin_ns = steady_now_ns();
     {
       std::lock_guard lock(mutex_);
       refresh_monitors_locked();
@@ -325,6 +663,8 @@ void HostController::ensure_capture_for_channel(
       ch->capture_refresh_hz = target_hz;
     }
     ch->session->set_mirror_available(has_physical);
+    startup_stage_timings.monitor_setup_ns +=
+        steady_now_ns() - mirror_mon_begin_ns;
     if (!has_physical || phys_w < 2 || phys_h < 2) {
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 无可用物理显示器，镜像采集暂挂");
@@ -472,7 +812,9 @@ void HostController::ensure_capture_for_channel(
       // virtual target explicitly. Log both success and the explicit-path
       // failure diagnostic: a rejected DisplayConfig apply leaves the
       // topology untouched and must not be silent.
+      const std::uint64_t topo_begin_ns = steady_now_ns();
       (void)vdd_.ensure_extended_topology(topo_log);
+      startup_stage_timings.vdd_topology_ns += steady_now_ns() - topo_begin_ns;
       if (!topo_log.empty()) {
         append_log("[link " + std::to_string(ch->link_id) + "] " + topo_log);
       }
@@ -480,12 +822,10 @@ void HostController::ensure_capture_for_channel(
 
     if (need_virtual_display) {
       std::string vdd_log;
+      const std::uint64_t vdd_create_begin_ns = steady_now_ns();
       const std::uintptr_t created = vdd_.create_display(
           ch->link_id, cap_opts.width, cap_opts.height, target_hz_int, vdd_log);
       invalidate_vdd_status();
-      if (!vdd_log.empty()) {
-        append_log("[link " + std::to_string(ch->link_id) + "] " + vdd_log);
-      }
       if (created != 0) {
         std::lock_guard lock(mutex_);
         ch->owns_virtual_display = true;
@@ -497,8 +837,14 @@ void HostController::ensure_capture_for_channel(
         refresh_monitors_locked();
         (void)vdd_.refresh_link_monitor(ch->link_id, monitors_);
       }
+      startup_stage_timings.vdd_create_ns +=
+          steady_now_ns() - vdd_create_begin_ns;
+      if (!vdd_log.empty()) {
+        append_log("[link " + std::to_string(ch->link_id) + "] " + vdd_log);
+      }
     }
 
+    const std::uint64_t mon_setup_begin_ns = steady_now_ns();
     DisplayScalePreset desired_scale = DisplayScalePreset::Standard;
     int desired_scale_percent = 0;
     bool need_dpi_scale = false;
@@ -568,6 +914,8 @@ void HostController::ensure_capture_for_channel(
     }
     ch->session->set_mirror_available(has_physical);
     if (missing_virtual_display) {
+      startup_stage_timings.monitor_setup_ns +=
+          steady_now_ns() - mon_setup_begin_ns;
       append_log("[link " + std::to_string(ch->link_id) +
                  "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
                  "Parsec VDD / MttVDD 或切换模式");
@@ -654,6 +1002,8 @@ void HostController::ensure_capture_for_channel(
           active_monitor_is_virtual && !mode_applied && !dpi_applied)) {
       rearrange_monitors();
     }
+    startup_stage_timings.monitor_setup_ns +=
+        steady_now_ns() - mon_setup_begin_ns;
     std::string snapback_dev;
     std::uintptr_t snapback_mon = 0;
     SnapbackRect snapback_rect{};
@@ -721,10 +1071,25 @@ void HostController::ensure_capture_for_channel(
   const auto expected_work_mode = work_mode;
   const auto expected_w = static_cast<std::uint16_t>(cap_opts.width);
   const auto expected_h = static_cast<std::uint16_t>(cap_opts.height);
+  const std::uint64_t start_gen =
+      ch->capture_start_gen.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+  ch->pending_first_frame_gen.store(start_gen, std::memory_order_release);
+  const std::uint64_t last_frame_before_ns =
+      ch->last_encoded_frame_ns.load(std::memory_order_acquire);
+  const auto start_begin_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  {
+    std::lock_guard lock(mutex_);
+    ch->capture_diag.record_start_begin(start_begin_ns, start_reason, color_rev,
+                                        last_frame_before_ns != 0U,
+                                        last_frame_before_ns);
+  }
   const bool ok = capture->start(
       cap_opts,
-      [weak_ch, expected_pf, expected_work_mode, expected_w,
-       expected_h](EncodedAccessUnit unit) {
+      [this, weak_ch, expected_pf, expected_work_mode, expected_w, expected_h,
+       start_gen](EncodedAccessUnit unit) {
         if (auto locked = weak_ch.lock()) {
           if (!should_accept_capture_frame(
                   locked->session->work_mode(), expected_work_mode,
@@ -733,6 +1098,47 @@ void HostController::ensure_capture_for_channel(
                   locked->session->negotiated_profile(), expected_pf,
                   expected_w, expected_h)) {
             return;
+          }
+          const auto frame_now_ns = static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          locked->last_encoded_frame_ns.store(frame_now_ns,
+                                              std::memory_order_release);
+          std::uint64_t expected_gen = start_gen;
+          if (locked->pending_first_frame_gen.compare_exchange_strong(
+                  expected_gen, 0U, std::memory_order_acq_rel)) {
+            std::string first_frame_log;
+            {
+              std::lock_guard lock(mutex_);
+              const bool timings_ready_for_gen =
+                  (locked->capture_startup_timings_gen == start_gen);
+              if (timings_ready_for_gen && locked->capture != nullptr) {
+                const auto enc_timings = locked->capture->startup_timings();
+                if (enc_timings.has_first_capture_frame) {
+                  locked->capture_diag.record_first_capture_frame_delay(
+                      enc_timings.first_capture_frame_ns);
+                }
+              }
+              locked->capture_diag.record_first_frame_after_start(frame_now_ns);
+              if (timings_ready_for_gen &&
+                  locked->capture_diag.has_last_startup_timings) {
+                first_frame_log =
+                    "[link " + std::to_string(locked->link_id) +
+                    "] 首帧编码产出 (startGen=" + std::to_string(start_gen) +
+                    ", startup={" +
+                    format_capture_startup_timings(
+                        locked->capture_diag.last_startup_timings) +
+                    "})";
+              } else {
+                // Defer emitting until record_startup_timings commits this
+                // start_gen so we never drop the log or print stale timings.
+                locked->early_first_frame_log_gen = start_gen;
+              }
+            }
+            if (!first_frame_log.empty()) {
+              append_log(first_frame_log);
+            }
           }
           locked->session->submit_video(std::move(unit.annex_b),
                                         unit.timestamp_us, unit.keyframe);
@@ -794,10 +1200,33 @@ void HostController::ensure_capture_for_channel(
       },
       error);
 
+  const auto start_done_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  CaptureStartupTimings merged_timings = capture->startup_timings();
+  merged_timings.valid = true;
+  merged_timings.stop_prev_ns = startup_stage_timings.stop_prev_ns;
+  merged_timings.vdd_topology_ns = startup_stage_timings.vdd_topology_ns;
+  merged_timings.vdd_create_ns = startup_stage_timings.vdd_create_ns;
+  merged_timings.monitor_setup_ns = startup_stage_timings.monitor_setup_ns;
+  if (merged_timings.capture_start_total_ns == 0U &&
+      start_done_ns >= start_begin_ns) {
+    merged_timings.capture_start_total_ns = start_done_ns - start_begin_ns;
+  }
+  const std::string startup_timings_text =
+      format_capture_startup_timings(merged_timings);
   if (!ok) {
+    std::uint64_t expected_gen = start_gen;
+    (void)ch->pending_first_frame_gen.compare_exchange_strong(
+        expected_gen, 0U, std::memory_order_acq_rel);
     const bool main10_start_fallback = capture->runtime_main10_fallback();
     {
       std::lock_guard lock(mutex_);
+      ch->capture_effective_config.valid = false;
+      ch->capture_diag.record_start_finish(start_done_ns, false, start_reason,
+                                           color_rev);
+      ch->capture_diag.record_startup_timings(merged_timings);
       ch->capture_error = error;
       if (main10_start_fallback) {
         if (ch->requested_dynamic_range_mode !=
@@ -816,7 +1245,8 @@ void HostController::ensure_capture_for_channel(
       }
     }
     append_log("[link " + std::to_string(ch->link_id) +
-               "] 采集启动失败: " + error);
+               "] 采集启动失败: " + error + " (startup={" +
+               startup_timings_text + "})");
     if (main10_start_fallback) {
       if (ch->session->request_pixel_format_reconfigure(
               deskmate::protocol::PixelFormat::Nv12)) {
@@ -852,6 +1282,36 @@ void HostController::ensure_capture_for_channel(
   const bool active_parsec_limited = capture->parsec_vdd_hdr_limited();
   const std::string active_color_label = capture->color_diagnostic_label();
   const std::string res_text = ch->session->negotiated_summary();
+  const auto ack_mode = color_profile_mode_for_effective(active_color);
+  EffectiveCaptureConfig effective_cfg{};
+  effective_cfg.valid = true;
+  effective_cfg.is_lan = ch->is_lan;
+  effective_cfg.work_mode = work_mode;
+  effective_cfg.profile = *profile;
+  effective_cfg.refresh_hz = target_hz;
+  effective_cfg.quality_preset = cap_opts.quality_preset;
+  effective_cfg.max_bitrate_mbps = cap_opts.max_bitrate_mbps;
+  effective_cfg.usb_high_speed_cap = cap_opts.usb_high_speed_cap;
+  effective_cfg.monitor_handle = cap_opts.monitor_handle;
+  effective_cfg.monitor_device_name = cap_opts.monitor_device_name;
+  effective_cfg.monitor_adapter_low = cap_opts.monitor_adapter_low;
+  effective_cfg.monitor_adapter_high = cap_opts.monitor_adapter_high;
+  effective_cfg.monitor_target_id = cap_opts.monitor_target_id;
+  effective_cfg.is_virtual_display = cap_opts.is_virtual_display;
+  effective_cfg.vdd_backend = cap_opts.vdd_backend;
+  effective_cfg.requested_color_mode = cap_opts.color_profile_mode;
+  effective_cfg.effective_color_mode = ack_mode;
+  effective_cfg.requested_dynamic_range_raw =
+      cap_opts.requested_dynamic_range_raw;
+  effective_cfg.requested_dynamic_range = cap_opts.dynamic_range_mode;
+  effective_cfg.effective_dynamic_range = active_dr;
+  effective_cfg.pixel_format = active_pix_fmt;
+  effective_cfg.fallback_8bit = active_fb8;
+  effective_cfg.unknown_dynamic_range = color_req.unknown_dynamic_range;
+  effective_cfg.peer_supports_hdr10 = cap_opts.peer_supports_hdr10;
+  effective_cfg.hardware_main10_available = cap_opts.hardware_main10_available;
+  std::uint64_t start_dur_ns = 0;
+  std::string deferred_first_frame_log;
   {
     std::lock_guard lock(mutex_);
     ch->capture = std::move(capture);
@@ -861,6 +1321,24 @@ void HostController::ensure_capture_for_channel(
     ch->capture_fallback_8bit = active_fb8;
     ch->capture_parsec_vdd_hdr_limited = active_parsec_limited;
     ch->effective_color_space_label = active_color_label;
+    ch->capture_effective_config = std::move(effective_cfg);
+    ch->capture_diag.record_start_finish(start_done_ns, true, start_reason,
+                                         color_rev);
+    ch->capture_diag.record_startup_timings(merged_timings);
+    ch->capture_startup_timings_gen = start_gen;
+    if (ch->early_first_frame_log_gen == start_gen) {
+      ch->early_first_frame_log_gen = 0U;
+      if (ch->capture_diag.has_last_startup_timings) {
+        deferred_first_frame_log =
+            "[link " + std::to_string(ch->link_id) +
+            "] 首帧编码产出 (startGen=" + std::to_string(start_gen) +
+            ", startup={" +
+            format_capture_startup_timings(
+                ch->capture_diag.last_startup_timings) +
+            "})";
+      }
+    }
+    start_dur_ns = ch->capture_diag.last_start_duration_ns;
     ch->capture_active.store(true, std::memory_order_release);
     ch->capture_error.clear();
     ch->retry_after = {};
@@ -869,7 +1347,9 @@ void HostController::ensure_capture_for_channel(
                               ch->identity.manufacturer, ch->identity.serial,
                               res_text, true);
   }
-  const auto ack_mode = color_profile_mode_for_effective(active_color);
+  if (!deferred_first_frame_log.empty()) {
+    append_log(deferred_first_frame_log);
+  }
   const bool ack_sent =
       ch->session->send_color_profile_ack(ack_mode, active_dr, active_fb8);
   {
@@ -883,6 +1363,11 @@ void HostController::ensure_capture_for_channel(
   }
   { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
   signal_channel(ch);
+  if (ch->session->color_profile_revision() != color_rev ||
+      ch->session->stream_quality_revision() != quality_rev ||
+      ch->capture_force_restart.load(std::memory_order_acquire)) {
+    request_capture_sync(ch, true);
+  }
   // try_configure_mft_types silently steps the encoder down (120 -> 90 -> 60
   // -> 30) when the hardware MFT rejects a mode. Surface the effective rate so
   // a "90/120 Hz feels slow" report is not misdiagnosed as a transport bug.
@@ -902,13 +1387,21 @@ void HostController::ensure_capture_for_channel(
   // async URB timeout itself stays fixed: scaling it by frame rate made every
   // queued URB race the timer, and one expiry aborts the whole WinUSB pipe.
   ch->session->set_stream_fps(target_hz_int);
+  char start_dur_buf[32]{};
+  std::snprintf(start_dur_buf, sizeof(start_dur_buf), "%.1f",
+                static_cast<double>(start_dur_ns) / 1'000'000.0);
   append_log("[link " + std::to_string(ch->link_id) + "] 开始采集与编码 " +
              std::to_string(cap_opts.width) + "x" +
              std::to_string(cap_opts.height) + "@" +
              std::to_string(target_hz_int) + "Hz (" + monitor_label +
              (encoder_summary.empty() ? std::string{}
                                       : (", " + encoder_summary)) +
-             ")");
+             ", reason=" + capture_restart_reason_name(start_reason) +
+             ", colorRev=" + std::to_string(prev_color_rev) + "->" +
+             std::to_string(color_rev) +
+             ", qualityRev=" + std::to_string(prev_quality_rev) + "->" +
+             std::to_string(quality_rev) + ", startDurMs=" + start_dur_buf +
+             ", startup={" + startup_timings_text + "})");
 }
 
 void HostController::stop_capture_for_channel_locked(
@@ -917,6 +1410,8 @@ void HostController::stop_capture_for_channel_locked(
   {
     std::lock_guard lock(mutex_);
     cap = std::move(ch->capture);
+    ch->capture_effective_config.valid = false;
+    ch->pending_first_frame_gen.store(0U, std::memory_order_release);
     ch->capture_active.store(false, std::memory_order_release);
     ch->live_fps = 0;
     ch->live_bitrate_mbps = 0.0;
@@ -950,6 +1445,7 @@ void HostController::restart_all_captures() {
     {
       std::lock_guard lock(mutex_);
       ch->capture_profile.reset();
+      ch->capture_effective_config.valid = false;
       ch->retry_after = {};
       ch->retry_after_ns.store(0, std::memory_order_release);
     }
@@ -1189,11 +1685,26 @@ void HostController::rearrange_monitors() {
       }
     }
   }
+  bool apply_ok = true;
   if (!full_layout.empty() && needs_apply) {
-    (void)apply_monitor_layout(full_layout);
+    MonitorLayoutApplyResult apply_result;
+    if (!apply_monitor_layout(full_layout, &apply_result)) {
+      apply_ok = false;
+      append_log("[topology] 自动排布多屏拓扑失败: " +
+                 (apply_result.summary.empty() ? std::string("unknown error")
+                                               : apply_result.summary));
+    } else if (apply_result.staged_count > 0) {
+      append_log("[topology] 已自动排布多屏拓扑 (" +
+                 std::to_string(full_layout.size()) + " 块屏幕, staged=" +
+                 std::to_string(apply_result.staged_count) + ", unchanged=" +
+                 std::to_string(apply_result.unchanged_count) + ")");
+    }
   }
   {
     std::lock_guard lock(mutex_);
+    if (!apply_ok) {
+      layout_verify_until_ = {};
+    }
     refresh_monitors_locked();
     for (auto& [id, ch] : channels_) {
       const bool mirror_or_tablet =
@@ -1215,9 +1726,13 @@ void HostController::rearrange_monitors() {
         ch->monitor_adapter_high = matched->adapter_high;
         ch->monitor_target_id = matched->target_id;
         if (!mirror_or_tablet) {
-          if (auto it = expected_origins.find(id);
-              it != expected_origins.end()) {
-            ch->last_applied_origin = it->second;
+          if (apply_ok) {
+            if (auto it = expected_origins.find(id);
+                it != expected_origins.end()) {
+              ch->last_applied_origin = it->second;
+            } else {
+              ch->last_applied_origin = {matched->left, matched->top};
+            }
           } else {
             ch->last_applied_origin = {matched->left, matched->top};
           }

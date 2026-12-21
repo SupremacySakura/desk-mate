@@ -944,6 +944,31 @@ struct DeviceSession::Impl final : EndpointCore {
     return std::exchange(received_touch_bar_messages_, {});
   }
 
+  [[nodiscard]] bool peer_supports_text_input() const {
+    return (host_capabilities_.input_capabilities & kInputCapTextInput) != 0;
+  }
+
+  [[nodiscard]] Result<bool> send_text_input(std::string_view utf8) {
+    if (is_terminal() || state() != SessionState::Streaming ||
+        !negotiated_stream().has_value()) {
+      return Result<bool>::failure(ProtocolError{
+          ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+          "TEXT_INPUT requires an active Streaming session"});
+    }
+    if (!peer_supports_text_input()) {
+      return Result<bool>::failure(ProtocolError{
+          ErrorCode::UnsupportedControlOpcode, ErrorAction::RejectLocalArgument,
+          "peer does not advertise kInputCapTextInput"});
+    }
+    auto encoded = encode_text_input(TextInputMessage{std::string(utf8)});
+    if (!encoded) {
+      return Result<bool>::failure(encoded.error());
+    }
+    queue_control(ControlOpcode::TextInput, 0, negotiated_stream()->config_id,
+                  std::move(encoded.value()), 0);
+    return Result<bool>::success(true);
+  }
+
   [[nodiscard]] bool peer_supports_clipboard_sync() const {
     return (host_capabilities_.input_capabilities & kInputCapClipboardSync) !=
            0;
@@ -1440,6 +1465,12 @@ SessionCommandStatus DeviceSession::send_touch_bar_message(
 }
 std::vector<ReceivedTouchBarMessage> DeviceSession::take_touch_bar_messages() {
   return impl_->take_touch_bar_messages();
+}
+bool DeviceSession::peer_supports_text_input() const {
+  return impl_->peer_supports_text_input();
+}
+Result<bool> DeviceSession::send_text_input(std::string_view utf8) {
+  return impl_->send_text_input(utf8);
 }
 bool DeviceSession::peer_supports_clipboard_sync() const {
   return impl_->peer_supports_clipboard_sync();

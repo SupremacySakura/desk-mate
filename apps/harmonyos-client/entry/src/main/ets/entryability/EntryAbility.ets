@@ -1,5 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { accessibility } from '@kit.AccessibilityKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { isPhoneDevice, preferredOrientationForPage } from '../deskmate/DeviceLayout';
@@ -79,6 +80,11 @@ export default class EntryAbility extends UIAbility {
       accessibility.offAnimationReduceStateChange(this.handleReduceMotionChange);
     } catch (error) {
       // Ignore if listener was not registered.
+    }
+    try {
+      backgroundTaskManager.stopBackgroundRunning(this.context).catch(() => {});
+    } catch (error) {
+      // Ignore if no continuous task is running.
     }
     native.noteLifecycle('destroy');
     native.stopSession();

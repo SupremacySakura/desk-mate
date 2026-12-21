@@ -3,6 +3,7 @@
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
@@ -112,6 +113,7 @@ class HostController {
   void handle_system_resume();
 
   void set_lan_service_enabled(bool enabled);
+  void set_lan_preferred_ip(const std::string& ip);
   void refresh_lan_pairing();
   void revoke_lan_device(const std::string& fingerprint);
   void clear_lan_trusted_devices();
@@ -133,6 +135,8 @@ class HostController {
   void set_ui_sidebar_collapsed(bool collapsed);
   void set_perf_window_pinned(bool pinned);
   void set_perf_window_compact(bool compact);
+  void set_perf_window_details_expanded(bool expanded);
+  void set_perf_window_position(int x, int y);
   void cleanup_legacy_update_files();
 
   void dismiss_uipi_prompt();
@@ -143,6 +147,7 @@ class HostController {
   [[nodiscard]] std::string diagnostic_text();
 
  private:
+  friend struct HostControllerTestAccess;
   struct LinkChannel {
     std::uint64_t link_id{};
     std::string key;
@@ -210,6 +215,13 @@ class HostController {
     bool pending_color_profile_fallback_8bit{false};
     std::string effective_color_space_label{"sRGB (BT.709)"};
     std::optional<deskmate::protocol::StreamProfile> capture_profile;
+    EffectiveCaptureConfig capture_effective_config{};
+    CaptureLifecycleDiagnostics capture_diag{};
+    std::atomic<std::uint64_t> last_encoded_frame_ns{0};
+    std::atomic<std::uint64_t> capture_start_gen{0};
+    std::atomic<std::uint64_t> pending_first_frame_gen{0};
+    std::uint64_t capture_startup_timings_gen{0};
+    std::uint64_t early_first_frame_log_gen{0};
     std::uint16_t extended_native_width{0};
     std::uint16_t extended_native_height{0};
     std::uint16_t extended_native_refresh_hz{0};
@@ -224,7 +236,45 @@ class HostController {
     std::chrono::steady_clock::time_point last_metric_time{};
     std::uint64_t last_metric_frames{0};
     std::uint64_t last_metric_tx_bytes{0};
+    std::uint64_t last_metric_captured{0};
+    std::uint64_t last_metric_encoded{0};
+    deskmate::platform::CounterWindow capture_window;
+    deskmate::platform::CounterWindow encode_window;
+    deskmate::platform::CounterWindow send_window;
+    deskmate::platform::CounterWindow udp_frames_window;
+    deskmate::platform::CounterWindow tcp_frames_written_window;
+    deskmate::platform::CounterWindow usb_submit_accepted_window;
+    deskmate::platform::CounterWindow scheduler_enqueued_window;
+    deskmate::platform::CounterWindow udp_bytes_window;
+    deskmate::platform::CounterWindow tcp_bytes_window;
+    deskmate::platform::CounterWindow fec_window;
+    deskmate::platform::CounterWindow unrecoverable_window;
+    deskmate::platform::CounterWindow keyframe_window;
+    deskmate::platform::CounterWindow idr_reject_window;
+    deskmate::platform::CounterWindow mft_congestion_window;
+    deskmate::platform::CounterWindow usb_congestion_window;
+    deskmate::platform::CounterWindow send_backpressure_window;
+    deskmate::platform::CounterWindow dropped_window;
+    deskmate::platform::CounterWindow reconnect_window;
+    deskmate::platform::RecentDisconnect last_disconnect{};
+    deskmate::platform::ReconnectTiming reconnect_timing{};
+    std::uint64_t session_generation{0};
+    std::uint64_t previous_sent_frames{0};
+    std::uint64_t previous_udp_bytes{0};
+    std::uint64_t previous_tcp_bytes{0};
+    std::uint64_t previous_keyframes{0};
+    std::uint64_t previous_mft_congestion{0};
+    std::uint64_t previous_send_backpressure{0};
+    std::uint64_t previous_reconnects{0};
+    bool send_backpressure_active{false};
+    bool mft_congestion_active{false};
+    std::uint64_t write_blocked_events{0};
+    std::uint64_t last_write_blocked_count{0};
+    std::chrono::steady_clock::time_point reconnect_started_at{};
+    std::uint64_t last_mft_congestion{0};
     int live_fps{0};
+    int live_capture_fps{0};
+    int live_encode_fps{0};
     double live_bitrate_mbps{0.0};
     std::uint32_t last_applied_abr_bitrate_kbps{0};
     std::chrono::steady_clock::time_point last_device_touch{};
@@ -263,6 +313,7 @@ class HostController {
   void notify_arbiter_usb_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void notify_arbiter_lan_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void sync_lan_silence_states();
+  void refresh_lan_local_ips_locked();
   void populate_lan_ui_state(HostUiState& view) const;
   void discovery_loop();
   void link_worker_loop(const std::shared_ptr<LinkChannel>& ch);
@@ -365,6 +416,10 @@ class HostController {
   bool ui_sidebar_collapsed_{false};
   bool perf_window_pinned_{true};
   bool perf_window_compact_{false};
+  bool perf_window_details_expanded_{false};
+  bool perf_window_has_pos_{false};
+  int perf_window_x_{0};
+  int perf_window_y_{0};
   std::uintptr_t selected_monitor_{0};
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};
@@ -395,6 +450,9 @@ class HostController {
   std::set<std::string> manually_disconnected_ids_;
   std::unordered_map<std::string, std::string> manually_disconnected_names_;
   std::unordered_map<std::string, std::string> passively_disconnected_reasons_;
+  deskmate::platform::RecentDisconnect last_disconnect_{};
+  deskmate::platform::ReconnectTiming reconnect_timing_{};
+  std::uint64_t last_reconnect_attempts_{0};
   std::string discovery_error_;
   std::string last_usb_scan_summary_;
   std::string last_pnp_aoa_summary_;
@@ -449,6 +507,8 @@ class HostController {
   std::thread lan_worker_;
   std::atomic<bool> lan_stop_{false};
   std::string lan_local_ip_;
+  std::vector<std::string> lan_local_ips_;
+  std::string lan_selected_ip_;
   std::string lan_mdns_status_{"未启动"};
   std::string lan_error_;
   std::string lan_firewall_hint_;

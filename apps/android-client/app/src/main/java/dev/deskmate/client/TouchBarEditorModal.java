@@ -46,7 +46,9 @@ final class TouchBarEditorModal extends FrameLayout {
     private static final int COLOR_INK_PRIMARY = 0xFFF4F6FA;
     private static final int COLOR_INK_SECONDARY = 0xFFD2D8E4;
     private static final int COLOR_INK_MUTED = 0xFF848D9E;
-    private static final int COLOR_ACCENT = 0xFF3D82FF;
+    private int accentColor() {
+        return StudioDrawables.palette(getContext()).accent;
+    }
 
     private static final String[] ACTION_IDS = {
         TouchBarCustomScenes.ACTION_SHORTCUT,
@@ -168,9 +170,11 @@ final class TouchBarEditorModal extends FrameLayout {
         hostBadgeView = new TextView(context);
         hostBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         hostBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
-        hostBadgeView.setTextColor(0xFF9DC0FF);
+        hostBadgeView.setTextColor(accentColor());
         hostBadgeView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
-        hostBadgeView.setBackground(StudioDrawables.pill(context, 0xFF1C2942, 0x4560A5FA, 0.6f));
+        hostBadgeView.setBackground(StudioDrawables.pill(
+            context, StudioDrawables.withAlpha(accentColor(), 0x26),
+            StudioDrawables.withAlpha(accentColor(), 0x66), 0.6f));
         header.addView(hostBadgeView, UiModels.rightMarginLp(context, 8f));
 
         header.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1f));
@@ -199,7 +203,8 @@ final class TouchBarEditorModal extends FrameLayout {
         doneBtn.setTextColor(Color.WHITE);
         doneBtn.setGravity(Gravity.CENTER);
         doneBtn.setPadding(dp(15f), 0, dp(15f), 0);
-        doneBtn.setBackground(StudioDrawables.pill(context, COLOR_ACCENT, 0xFF78ADFF, 0.6f));
+        doneBtn.setBackground(StudioDrawables.pill(
+            context, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 0.6f));
         UiModels.attachPressScale(doneBtn);
         doneBtn.setOnClickListener(v -> closeModal());
         header.addView(doneBtn, new LinearLayout.LayoutParams(
@@ -498,8 +503,8 @@ final class TouchBarEditorModal extends FrameLayout {
         preferLyricsChip.setTextColor(on ? 0xFFB8D4FF : COLOR_INK_MUTED);
         preferLyricsChip.setBackground(StudioDrawables.pill(
             getContext(),
-            on ? 0x263D82FF : 0xFF1A1F2B,
-            on ? 0x553D82FF : 0x18FFFFFF, 0.6f));
+            on ? StudioDrawables.withAlpha(accentColor(), 0x26) : 0xFF1A1F2B,
+            on ? StudioDrawables.withAlpha(accentColor(), 0x55) : 0x18FFFFFF, 0.6f));
     }
 
     private void updatePhoneTabVisibility() {
@@ -518,7 +523,7 @@ final class TouchBarEditorModal extends FrameLayout {
         tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         tv.setTextColor(active ? Color.WHITE : COLOR_INK_MUTED);
         tv.setBackground(active
-            ? StudioDrawables.card(getContext(), COLOR_ACCENT, 0xFF6EA8FF, 7f, 0.6f)
+            ? StudioDrawables.card(getContext(), accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 7f, 0.6f)
             : null);
     }
 
@@ -555,7 +560,7 @@ final class TouchBarEditorModal extends FrameLayout {
         addBtn.setTextColor(Color.WHITE);
         addBtn.setGravity(Gravity.CENTER);
         addBtn.setPadding(dp(10f), 0, dp(10f), 0);
-        addBtn.setBackground(StudioDrawables.card(ctx, COLOR_ACCENT, Color.TRANSPARENT, 7f, 0f));
+        addBtn.setBackground(StudioDrawables.card(ctx, accentColor(), Color.TRANSPARENT, 7f, 0f));
         addBtn.setEnabled(canAdd);
         addBtn.setAlpha(canAdd ? 1f : 0.45f);
         if (canAdd) {
@@ -695,7 +700,9 @@ final class TouchBarEditorModal extends FrameLayout {
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
             bar.setPadding(dp(8f), dp(6f), dp(8f), dp(6f));
-            bar.setBackground(StudioDrawables.card(ctx, 0xFF162033, 0x553D82FF, 9f, 0.6f));
+            bar.setBackground(StudioDrawables.card(
+                ctx, StudioDrawables.withAlpha(accentColor(), 0x1E),
+                StudioDrawables.withAlpha(accentColor(), 0x55), 9f, 0.6f));
 
             sceneRenameEdit = new EditText(ctx);
             sceneRenameEdit.setSingleLine(true);
@@ -1138,8 +1145,8 @@ final class TouchBarEditorModal extends FrameLayout {
             final boolean sel = iconName.equals(slot.icon);
             final FrameLayout box = new FrameLayout(ctx);
             box.setBackground(StudioDrawables.card(
-                ctx, sel ? 0x383D82FF : 0xFF171B25,
-                sel ? COLOR_ACCENT : 0x16FFFFFF, 8f, sel ? 1.1f : 0.6f));
+                ctx, sel ? StudioDrawables.withAlpha(accentColor(), 0x38) : 0xFF171B25,
+                sel ? accentColor() : 0x16FFFFFF, 8f, sel ? 1.1f : 0.6f));
             if (iconName.isEmpty()) {
                 final TextView noneTv = new TextView(ctx);
                 noneTv.setText("无");
@@ -1188,7 +1195,7 @@ final class TouchBarEditorModal extends FrameLayout {
             opt.setTextColor(active ? Color.WHITE : COLOR_INK_MUTED);
             opt.setGravity(Gravity.CENTER);
             opt.setBackground(active
-                ? StudioDrawables.card(ctx, COLOR_ACCENT, 0xFF70A8FF, 7f, 0.6f) : null);
+                ? StudioDrawables.card(ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 7f, 0.6f) : null);
             UiModels.attachPressScale(opt);
             opt.setOnClickListener(v -> {
                 if (!aid.equals(slot.actionType)) {
@@ -1399,7 +1406,7 @@ final class TouchBarEditorModal extends FrameLayout {
             new int[] { Color.WHITE, 0xFFE2E6EE }));
         sw.setTrackTintList(new ColorStateList(
             new int[][] { { android.R.attr.state_checked }, {} },
-            new int[] { COLOR_ACCENT, 0xFF343B4B }));
+            new int[] { accentColor(), 0xFF343B4B }));
         sw.setOnCheckedChangeListener((b, checked) -> {
             flushPendingDrafts();
             mutateSelectedSlot(s -> s.autoPaste = checked, true);
@@ -1446,7 +1453,9 @@ final class TouchBarEditorModal extends FrameLayout {
         tip.setLineSpacing(dp(2f), 1f);
         tip.setTextColor(COLOR_INK_MUTED);
         tip.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
-        tip.setBackground(StudioDrawables.card(ctx, 0xFF151C2B, 0x383D82FF, 9f, 0.6f));
+        tip.setBackground(StudioDrawables.card(
+            ctx, StudioDrawables.withAlpha(accentColor(), 0x1C),
+            StudioDrawables.withAlpha(accentColor(), 0x38), 9f, 0.6f));
         parent.addView(tip);
     }
 
@@ -1528,8 +1537,8 @@ final class TouchBarEditorModal extends FrameLayout {
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(9f), dp(5f), dp(9f), dp(5f));
         tv.setBackground(StudioDrawables.card(
-            ctx, active ? COLOR_ACCENT : 0xFF1A1F2B,
-            active ? 0xFF70A8FF : 0x16FFFFFF, 8f, 0.6f));
+            ctx, active ? accentColor() : 0xFF1A1F2B,
+            active ? StudioDrawables.withAlpha(accentColor(), 0x99) : 0x16FFFFFF, 8f, 0.6f));
         tv.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         UiModels.attachPressScale(tv);

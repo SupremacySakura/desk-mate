@@ -13,6 +13,21 @@
 #include <utility>
 
 namespace deskmate::windows {
+namespace {
+
+const char* idr_reason_name(deskmate::protocol::IdrRequestReason reason) {
+  switch (reason) {
+    case deskmate::protocol::IdrRequestReason::PeerRequest:
+      return "peer_request";
+    case deskmate::protocol::IdrRequestReason::Congestion:
+      return "congestion";
+    case deskmate::protocol::IdrRequestReason::LocalModeRecovery:
+      return "local_mode_recovery";
+  }
+  return "none";
+}
+
+}  // namespace
 
 std::uint32_t random_nonzero_u32() {
   std::random_device device;
@@ -89,7 +104,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapCanvasNativeTouch |
       deskmate::protocol::kInputCapColorProfile |
       deskmate::protocol::kInputCapMicUplink |
-      deskmate::protocol::kInputCapLanUdpFec;
+      deskmate::protocol::kInputCapLanUdpFec |
+      deskmate::protocol::kInputCapTextInput;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -132,10 +148,35 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
   last_idr_request_ns_.store(0, std::memory_order_release);
   drop_until_keyframe_.store(false, std::memory_order_release);
   local_keyframe_pending_.store(false, std::memory_order_release);
+  local_keyframe_source_.store(
+      deskmate::platform::RecoveryRequestSource::Unknown,
+      std::memory_order_release);
   last_local_idr_request_ns_.store(0, std::memory_order_release);
   next_config_id_ = config_id;
   idr_wait_rejects_.store(0, std::memory_order_relaxed);
+  session_generation_.fetch_add(1, std::memory_order_relaxed);
+  local_forced_keyframe_requests_.store(0, std::memory_order_relaxed);
+  config_first_frame_requests_.store(0, std::memory_order_relaxed);
+  last_config_first_frame_id_ = 0U;
   session_ = std::move(next);
+}
+
+void SessionLink::observe_config_first_frame_locked() {
+  if (session_ != nullptr &&
+      session_->state() == deskmate::protocol::SessionState::Reconfiguring) {
+    if (const auto& reconf = session_->reconfiguration();
+        reconf.has_value() &&
+        reconf->phase ==
+            deskmate::protocol::ReconfigurationPhase::AwaitingFirstIdr &&
+        reconf->config_id != 0U) {
+      if (last_config_first_frame_id_ != reconf->config_id) {
+        last_config_first_frame_id_ = reconf->config_id;
+        config_first_frame_requests_.fetch_add(1, std::memory_order_relaxed);
+      }
+      return;
+    }
+  }
+  last_config_first_frame_id_ = 0U;
 }
 
 deskmate::protocol::SessionState SessionLink::state() const {
@@ -384,6 +425,9 @@ bool SessionLink::request_pixel_format_reconfigure(
     pending_video_bytes_.store(0, std::memory_order_release);
     drop_until_keyframe_.store(false, std::memory_order_release);
     local_keyframe_pending_.store(false, std::memory_order_release);
+    local_keyframe_source_.store(
+        deskmate::platform::RecoveryRequestSource::Unknown,
+        std::memory_order_release);
     last_local_idr_request_ns_.store(0, std::memory_order_release);
   }
   return started;
@@ -495,7 +539,58 @@ LinkStats SessionLink::stats() const {
   stats.frames_dropped = dropped_.load(std::memory_order_relaxed);
   stats.idr_wait_rejects = idr_wait_rejects_.load(std::memory_order_relaxed);
   stats.input_events = input_events_.load(std::memory_order_relaxed);
-  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
+  std::shared_ptr<LinkTransport> local_transport;
+  deskmate::protocol::SchedulerOutputStats sched_stats{};
+  deskmate::protocol::SchedulerRecoveryStats recovery_stats{};
+  {
+    std::lock_guard lock(session_mutex_);
+    local_transport = transport_;
+    if (session_ != nullptr) {
+      sched_stats = session_->output_stats();
+      recovery_stats = session_->recovery_stats();
+    }
+  }
+  stats.idr_recovery_generation = recovery_stats.generation;
+  stats.idr_recovery_requests = recovery_stats.requests;
+  stats.idr_recovery_peer_requests = recovery_stats.peer_requests;
+  stats.idr_recovery_congestion_requests = recovery_stats.congestion_requests;
+  stats.idr_recovery_local_mode_requests = recovery_stats.local_mode_requests;
+  stats.idr_recovery_first_writes = recovery_stats.first_writes;
+  stats.idr_recovery_completed = recovery_stats.completed;
+  stats.idr_recovery_active_records = recovery_stats.active_records;
+  stats.idr_recovery_has_last_wait = recovery_stats.has_last_wait;
+  stats.idr_recovery_last_wait_ns = recovery_stats.last_wait_ns;
+  stats.idr_recovery_max_wait_ns = recovery_stats.max_wait_ns;
+  stats.idr_recovery_last_wait_source =
+      recovery_stats.has_last_wait
+          ? idr_reason_name(recovery_stats.last_wait_source)
+          : "none";
+  stats.idr_recovery_last_completed_source =
+      recovery_stats.has_last_completion
+          ? idr_reason_name(recovery_stats.last_completed_source)
+          : "none";
+  stats.idr_recovery_last_request_source =
+      recovery_stats.has_last_request
+          ? idr_reason_name(recovery_stats.last_request_source)
+          : "none";
+  stats.idr_recovery_last_source = recovery_stats.has_last_wait
+                                       ? stats.idr_recovery_last_wait_source
+                                       : stats.idr_recovery_last_request_source;
+  stats.local_forced_keyframe_requests =
+      local_forced_keyframe_requests_.load(std::memory_order_relaxed);
+  stats.config_first_frame_requests =
+      config_first_frame_requests_.load(std::memory_order_relaxed);
+  stats.scheduler_video_frames_enqueued = sched_stats.video_frames_enqueued;
+  stats.scheduler_video_frames_submitted = sched_stats.video_frames_submitted;
+  stats.scheduler_video_frames_completed = sched_stats.video_frames_completed;
+  stats.scheduler_video_frames_failed = sched_stats.video_frames_failed;
+  stats.scheduler_video_frames_dropped = sched_stats.video_frames_dropped;
+  stats.scheduler_video_bytes_enqueued = sched_stats.video_bytes_enqueued;
+  stats.scheduler_video_bytes_submitted = sched_stats.video_bytes_submitted;
+  stats.scheduler_video_bytes_partial = sched_stats.video_bytes_partial;
+  stats.usb_completion_available = false;
+  if (local_transport != nullptr) {
+    stats.is_lan = local_transport->is_lan_transport();
     stats.rx_bytes = local_transport->rx_bytes();
     stats.tx_bytes = local_transport->tx_bytes();
     stats.bulk_errors = local_transport->bulk_errors();
@@ -503,7 +598,20 @@ LinkStats SessionLink::stats() const {
     stats.usb_urb_max_us = local_transport->usb_urb_max_us();
     stats.usb_gap_max_us = local_transport->usb_gap_max_us();
     stats.usb_blocked_count = local_transport->usb_blocked_count();
+    if (stats.is_lan) {
+      const auto lm = local_transport->lan_metrics();
+      stats.udp_frames_sent = lm.udp_frames_sent;
+      stats.fallback_attempts = lm.fallback_attempts;
+      stats.fallback_tcp_queued_frames = lm.fallback_tcp_queued_frames;
+      stats.fallback_tcp_rejected_frames = lm.fallback_tcp_rejected_frames;
+      stats.fallback_resolved_attempts = lm.fallback_resolved_attempts;
+    }
   }
+  stats.tcp_video_bytes_written =
+      stats.is_lan ? sched_stats.video_bytes_completed : 0U;
+  stats.usb_video_bytes_submit_accepted =
+      stats.is_lan ? 0U : sched_stats.video_bytes_completed;
+  stats.scheduler_video_bytes_completed = stats.tcp_video_bytes_written;
   return stats;
 }
 
@@ -783,7 +891,12 @@ void SessionLink::submit_video(std::vector<std::uint8_t> annex_b,
       // reference a picture the device never received; gate them until the
       // next IDR instead of streaming a broken GOP.
       dropped_.fetch_add(1, std::memory_order_relaxed);
-      drop_until_keyframe_.store(true, std::memory_order_release);
+      if (!drop_until_keyframe_.exchange(true, std::memory_order_acq_rel)) {
+        local_forced_keyframe_requests_.fetch_add(1, std::memory_order_relaxed);
+      }
+      local_keyframe_source_.store(
+          deskmate::platform::RecoveryRequestSource::QueueOverflow,
+          std::memory_order_release);
       local_keyframe_pending_.store(true, std::memory_order_release);
       return;
     }
@@ -843,6 +956,11 @@ bool SessionLink::consume_local_keyframe_request() {
     }
   }
   return false;
+}
+
+deskmate::platform::RecoveryRequestSource
+SessionLink::local_keyframe_request_source() const {
+  return local_keyframe_source_.load(std::memory_order_acquire);
 }
 
 std::vector<deskmate::protocol::InputEvent> SessionLink::take_input() {
@@ -909,6 +1027,41 @@ SessionLink::take_clipboard_texts() {
   return session_->take_clipboard_texts();
 }
 
+std::vector<deskmate::protocol::TextInputMessage>
+SessionLink::take_text_input_messages() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  auto msgs = session_->take_text_input_messages();
+  if (transport_ != nullptr && transport_->is_lan_silenced()) {
+    return {};
+  }
+  return msgs;
+}
+
+std::vector<deskmate::protocol::OrderedHostInputItem>
+SessionLink::take_ordered_input_and_text() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  auto items = session_->take_ordered_input_and_text();
+  if (transport_ != nullptr && transport_->is_lan_silenced()) {
+    return {};
+  }
+  std::uint64_t input_count = 0;
+  for (const auto& item : items) {
+    if (!item.is_text) {
+      ++input_count;
+    }
+  }
+  if (input_count > 0) {
+    input_events_.fetch_add(input_count, std::memory_order_relaxed);
+  }
+  return items;
+}
+
 std::uint32_t SessionLink::take_keyframe_request() {
   std::uint32_t active_id = 0;
   {
@@ -916,8 +1069,10 @@ std::uint32_t SessionLink::take_keyframe_request() {
     if (session_ == nullptr) {
       requested_idr_.store(0, std::memory_order_release);
       last_idr_request_ns_.store(0, std::memory_order_release);
+      last_config_first_frame_id_ = 0U;
       return 0U;
     }
+    observe_config_first_frame_locked();
     if (const auto& request = session_->pending_idr_request();
         request.has_value()) {
       active_id = request->recovery_id;
@@ -1009,6 +1164,7 @@ void SessionLink::pump() {
       continue;
     }
     bool sent_via_lan_udp = false;
+    bool lan_fallback_attempted = false;
     if (lan_udp != nullptr) {
       const auto outcome = lan_udp->try_send_session_frame(
           *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
@@ -1019,11 +1175,17 @@ void SessionLink::pump() {
           drop_until_keyframe_.store(false, std::memory_order_release);
           last_local_idr_request_ns_.store(0, std::memory_order_release);
         }
+      } else {
+        lan_fallback_attempted = true;
       }
     }
     if (!sent_via_lan_udp) {
       const auto status =
           session_->send_video_frame(frame.bytes, frame.pts_us, frame.keyframe);
+      if (lan_fallback_attempted && lan_udp != nullptr) {
+        lan_udp->record_tcp_fallback_queued(
+            status == deskmate::protocol::VideoSendStatus::Sent);
+      }
       if (status == deskmate::protocol::VideoSendStatus::Sent) {
         sent_.fetch_add(1, std::memory_order_relaxed);
         if (frame.keyframe) {
@@ -1035,19 +1197,33 @@ void SessionLink::pump() {
       } else if (status != deskmate::protocol::VideoSendStatus::NotStreaming &&
                  status != deskmate::protocol::VideoSendStatus::Paused) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
-        drop_until_keyframe_.store(true, std::memory_order_release);
+        if (!drop_until_keyframe_.exchange(true, std::memory_order_acq_rel)) {
+          local_forced_keyframe_requests_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+        }
+        local_keyframe_source_.store(
+            deskmate::platform::RecoveryRequestSource::QueueOverflow,
+            std::memory_order_release);
         local_keyframe_pending_.store(true, std::memory_order_release);
       }
     }
   }
   session_->pump();
+  if (local_transport->is_lan_silenced()) {
+    (void)session_->take_ordered_input_and_text();
+    (void)session_->take_pen_input_events();
+  }
+  observe_config_first_frame_locked();
   if (lan_udp != nullptr) {
     lan_udp->set_stream_bitrate_limit_mbps(
         session_->stream_quality().max_bitrate_mbps);
     const auto lan_cfgs = session_->take_lan_video_config_messages();
     for (const auto& cfg : lan_cfgs) {
       const auto ack = lan_udp->handle_video_config(cfg, now_ns);
-      (void)session_->send_lan_video_config(ack);
+      if (session_->send_lan_video_config(ack) !=
+          deskmate::protocol::SessionCommandStatus::Ok) {
+        lan_udp->record_config_ack_send_failed();
+      }
     }
     const auto feedbacks = session_->take_lan_transport_feedback_messages();
     for (const auto& fb : feedbacks) {
@@ -1097,9 +1273,22 @@ deskmate::platform::LanLinkMetrics SessionLink::lan_metrics() const {
 }
 
 void SessionLink::set_lan_silenced(bool silenced) {
-  if (auto local_transport = snapshot_transport(); local_transport != nullptr) {
-    local_transport->set_lan_silenced(silenced);
+  std::lock_guard lock(session_mutex_);
+  if (transport_ != nullptr) {
+    const bool changed = (transport_->is_lan_silenced() != silenced);
+    transport_->set_lan_silenced(silenced);
+    if (changed) {
+      lan_silence_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
   }
+  if (silenced && session_ != nullptr) {
+    (void)session_->take_ordered_input_and_text();
+    (void)session_->take_pen_input_events();
+  }
+}
+
+std::uint64_t SessionLink::lan_silence_generation() const {
+  return lan_silence_generation_.load(std::memory_order_acquire);
 }
 
 bool SessionLink::is_lan_silenced() const {

@@ -64,7 +64,8 @@ bool is_known_control_opcode(std::uint8_t value) {
       value == static_cast<std::uint8_t>(ControlOpcode::SetColorProfile);
   const bool v200_lan_opcode =
       value == static_cast<std::uint8_t>(ControlOpcode::LanVideoConfig) ||
-      value == static_cast<std::uint8_t>(ControlOpcode::LanTransportFeedback);
+      value == static_cast<std::uint8_t>(ControlOpcode::LanTransportFeedback) ||
+      value == static_cast<std::uint8_t>(ControlOpcode::TextInput);
   return core_opcode || touch_bar_opcode || clipboard_opcode || v120_opcode ||
          v200_lan_opcode;
 }
@@ -880,6 +881,67 @@ Result<LanTransportFeedbackMessage> decode_lan_transport_feedback(
   msg.unrecoverable_frames = read_u32(body, 20);
   msg.rx_bitrate_kbps = read_u32(body, 24);
   return Result<LanTransportFeedbackMessage>::success(msg);
+}
+
+Result<std::vector<std::uint8_t>> encode_text_input(
+    const TextInputMessage& message) {
+  if (message.text.empty()) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text must not be empty"));
+  }
+  if (message.text.size() > kMaxTextInputBytes) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::PayloadTooLarge, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text exceeds 4000 bytes"));
+  }
+  if (!is_valid_utf8(message.text)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text is not valid UTF-8"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(kTextInputHeaderSize + message.text.size());
+  out.push_back(kTextInputEncodingVersion);
+  out.push_back(0);
+  append_u16(out, static_cast<std::uint16_t>(message.text.size()));
+  out.insert(out.end(), message.text.begin(), message.text.end());
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<TextInputMessage> decode_text_input(
+    std::span<const std::uint8_t> body) {
+  if (body.size() < kTextInputHeaderSize) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT body shorter than header"));
+  }
+  if (body[0] != kTextInputEncodingVersion || body[1] != 0) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT unsupported version or reserved flags"));
+  }
+  const std::uint16_t text_len = read_u16(body, 2);
+  if (text_len == 0 || text_len > kMaxTextInputBytes) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT text length out of bounds"));
+  }
+  if (body.size() != kTextInputHeaderSize + static_cast<std::size_t>(text_len)) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT body length mismatch"));
+  }
+  const std::string_view text_view(
+      reinterpret_cast<const char*>(body.data() + kTextInputHeaderSize),
+      static_cast<std::size_t>(text_len));
+  if (!is_valid_utf8(text_view)) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT text is not valid UTF-8"));
+  }
+  return Result<TextInputMessage>::success(
+      TextInputMessage{std::string(text_view)});
 }
 
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(

@@ -525,12 +525,87 @@ void TcpByteIo::configure_socket() noexcept {
 #endif
 }
 
+std::string format_tcp_connect_error(int os_error) noexcept {
+  try {
+    if (os_error == 0) {
+      return "tcp_connect_failed";
+    }
+#if defined(_WIN32)
+    switch (os_error) {
+      case WSAECONNREFUSED:
+        return "connect_refused";
+      case WSAENETUNREACH:
+      case WSAEHOSTUNREACH:
+        return "connect_unreachable";
+      case WSAEACCES:
+        return "connect_permission_denied";
+      case WSAETIMEDOUT:
+        return "connect_timeout";
+      default:
+        break;
+    }
+#else
+    switch (os_error) {
+      case ECONNREFUSED:
+        return "connect_refused";
+      case ENETUNREACH:
+      case EHOSTUNREACH:
+        return "connect_unreachable";
+      case EACCES:
+      case EPERM:
+        return "connect_permission_denied";
+      case ETIMEDOUT:
+        return "connect_timeout";
+      default:
+        break;
+    }
+#endif
+    return "connect_error_" + std::to_string(os_error);
+  } catch (...) {
+    return "tcp_connect_failed";
+  }
+}
+
+namespace {
+
+void set_connect_error_detail(std::string* out, std::string_view detail) noexcept {
+  if (out == nullptr) {
+    return;
+  }
+  try {
+    out->assign(detail.data(), detail.size());
+  } catch (...) {
+  }
+}
+
+void set_connect_error_code(std::string* out, int os_error) noexcept {
+  if (out == nullptr) {
+    return;
+  }
+  try {
+    *out = format_tcp_connect_error(os_error);
+  } catch (...) {
+  }
+}
+
+int last_socket_error() noexcept {
+#if defined(_WIN32)
+  return ::WSAGetLastError();
+#else
+  return errno;
+#endif
+}
+
+}  // namespace
+
 bool TcpByteIo::connect(
     std::string_view peer_ip, std::uint16_t peer_port, TcpByteIo& out,
     bool allow_loopback, int timeout_ms,
     const std::atomic<bool>* cancel_flag,
-    const std::atomic<bool>* secondary_cancel_flag) noexcept {
+    const std::atomic<bool>* secondary_cancel_flag,
+    std::string* out_error_detail) noexcept {
   out.close();
+  set_connect_error_detail(out_error_detail, "");
   const auto is_cancelled = [&]() noexcept {
     return (cancel_flag != nullptr &&
             cancel_flag->load(std::memory_order_acquire)) ||
@@ -538,30 +613,36 @@ bool TcpByteIo::connect(
             secondary_cancel_flag->load(std::memory_order_acquire));
   };
   if (is_cancelled()) {
+    set_connect_error_detail(out_error_detail, "cancelled");
     return false;
   }
   if (peer_port == 0 ||
       deskmate::lan::validate_lan_address(peer_ip, allow_loopback) !=
           deskmate::lan::LanPolicyError::Ok) {
+    set_connect_error_detail(out_error_detail, "tcp_connect_failed");
     return false;
   }
   if (!ensure_winsock_initialized()) {
+    set_connect_error_detail(out_error_detail, "tcp_connect_failed");
     return false;
   }
   sockaddr_in addr{};
   if (!build_sockaddr_ipv4(peer_ip, peer_port, addr)) {
+    set_connect_error_detail(out_error_detail, "tcp_connect_failed");
     return false;
   }
 
 #if defined(_WIN32)
   const SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) {
+    set_connect_error_code(out_error_detail, last_socket_error());
     return false;
   }
   const NativeSocketHandle fd = static_cast<NativeSocketHandle>(s);
 #else
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
+    set_connect_error_code(out_error_detail, last_socket_error());
     return false;
   }
 #endif
@@ -576,7 +657,9 @@ bool TcpByteIo::connect(
       reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
 
   if (rc != 0) {
+    const int err = last_socket_error();
     if (!is_would_block_error()) {
+      set_connect_error_code(out_error_detail, err);
       close_native_socket(fd);
       return false;
     }
@@ -585,11 +668,13 @@ bool TcpByteIo::connect(
                           std::chrono::milliseconds(effective_timeout_ms);
     while (true) {
       if (is_cancelled()) {
+        set_connect_error_detail(out_error_detail, "cancelled");
         close_native_socket(fd);
         return false;
       }
       const auto now = std::chrono::steady_clock::now();
       if (now >= deadline) {
+        set_connect_error_detail(out_error_detail, "connect_timeout");
         close_native_socket(fd);
         return false;
       }
@@ -607,21 +692,30 @@ bool TcpByteIo::connect(
         if (is_interrupted_error()) {
           continue;
         }
+        set_connect_error_code(out_error_detail, last_socket_error());
         close_native_socket(fd);
         return false;
       }
       if (pr == 0) {
         continue;
       }
-      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      int so_error = 0;
+      int len = sizeof(so_error);
+      const int gso_rc =
+          ::getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ERROR,
+                       reinterpret_cast<char*>(&so_error), &len);
+      if (gso_rc != 0) {
+        set_connect_error_code(out_error_detail, last_socket_error());
         close_native_socket(fd);
         return false;
       }
-      int so_error = 0;
-      int len = sizeof(so_error);
-      if (::getsockopt(static_cast<SOCKET>(fd), SOL_SOCKET, SO_ERROR,
-                       reinterpret_cast<char*>(&so_error), &len) != 0 ||
-          so_error != 0) {
+      if (so_error != 0) {
+        set_connect_error_code(out_error_detail, so_error);
+        close_native_socket(fd);
+        return false;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        set_connect_error_detail(out_error_detail, "tcp_connect_failed");
         close_native_socket(fd);
         return false;
       }
@@ -635,20 +729,28 @@ bool TcpByteIo::connect(
         if (is_interrupted_error()) {
           continue;
         }
+        set_connect_error_code(out_error_detail, last_socket_error());
         close_native_socket(fd);
         return false;
       }
       if (pr == 0) {
         continue;
       }
-      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      int so_error = 0;
+      socklen_t len = sizeof(so_error);
+      const int gso_rc = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len);
+      if (gso_rc != 0) {
+        set_connect_error_code(out_error_detail, last_socket_error());
         close_native_socket(fd);
         return false;
       }
-      int so_error = 0;
-      socklen_t len = sizeof(so_error);
-      if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 ||
-          so_error != 0) {
+      if (so_error != 0) {
+        set_connect_error_code(out_error_detail, so_error);
+        close_native_socket(fd);
+        return false;
+      }
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        set_connect_error_detail(out_error_detail, "tcp_connect_failed");
         close_native_socket(fd);
         return false;
       }

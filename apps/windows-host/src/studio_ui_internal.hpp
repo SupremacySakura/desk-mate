@@ -368,7 +368,7 @@ class StudioPerfWindow {
   void show(HWND owner_hwnd, const ThemePalette& theme);
   void hide();
   void update_theme(const ThemePalette& theme);
-  void sync_preferences(bool pinned, bool compact);
+  void sync_preferences(bool pinned, bool compact, bool details_expanded);
   bool is_visible() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_) != FALSE; }
   void destroy();
 
@@ -376,6 +376,7 @@ class StudioPerfWindow {
   void init_fonts();
   bool ensure_rt();
   void resize_for_mode();
+  void clamp_to_work_area();
   void apply_topmost();
   void sample_once();
   void paint();
@@ -387,13 +388,15 @@ class StudioPerfWindow {
   HWND hwnd_{nullptr};
   ComPtr<ID2D1HwndRenderTarget> rt_;
   ComPtr<ID2D1SolidColorBrush> brush_;
-  ComPtr<IDWriteTextFormat> f_ui_10_, f_ui_11_, f_ui_11_b_, f_mono_10_, f_mono_11_b_, f_mono_16_b_;
+  ComPtr<IDWriteTextFormat> f_ui_9_, f_ui_10_, f_ui_11_, f_ui_11_b_, f_mono_9_, f_mono_10_, f_mono_11_b_, f_mono_16_b_;
   ThemePalette theme_{};
   PerfRingBuffer ring_;
   HostUiState state_;
   std::vector<HitRegion> hits_;
   bool pinned_{true};
   bool compact_{false};
+  bool details_expanded_{false};
+  std::uint64_t target_link_id_{0};
   float mouse_x_{-1.0F};
   float mouse_y_{-1.0F};
   bool mouse_down_{false};
@@ -627,16 +630,9 @@ class StudioWindowController {
   bool topo_group_box_valid_{false};
   TopologyViewport topo_viewport_{};
   std::vector<TopologyDisplayItem> topo_base_items_;
-  std::vector<TopologyDisplayItem> topo_drag_start_;
-  std::vector<TopologyDisplayItem> topo_preview_;
-  std::vector<TopologyGuideLine> topo_guides_;
   std::vector<std::pair<std::uint32_t, D2D1_RECT_F>> topo_tile_rects_;
   std::uint32_t topo_selected_display_id_{0};
-  std::uint32_t topo_drag_candidate_id_{0};
-  std::vector<std::uint32_t> topo_drag_group_ids_;
-  bool topo_dragging_{false};
-  bool topo_dragging_group_{false};
-  bool topo_swap_preview_{false};
+  TopologyInteractionState topo_interaction_{};
   float topo_drag_press_x_{0.0F};
   float topo_drag_press_y_{0.0F};
 };

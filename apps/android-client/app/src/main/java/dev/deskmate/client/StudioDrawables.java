@@ -191,8 +191,12 @@ final class StudioDrawables {
         return card(context, fillColor, strokeColor, 999f, strokeDp);
     }
 
+    static int withAlpha(int color, int alpha) {
+        return (Math.max(0, Math.min(255, alpha)) << 24) | (color & 0x00FFFFFF);
+    }
+
     static Drawable primaryButton(Context context, Palette p) {
-        return pill(context, p.inv, Color.TRANSPARENT, 0f);
+        return pill(context, p.accent, Color.TRANSPARENT, 0f);
     }
 
     static Drawable accentButton(Context context, Palette p) {

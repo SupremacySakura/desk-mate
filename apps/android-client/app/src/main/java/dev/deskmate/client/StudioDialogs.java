@@ -43,6 +43,19 @@ final class StudioDialogs {
         void onSubmit(String ip, int port, String pin);
     }
 
+    interface ProbeResultListener {
+        void onResult(LanClientPolicy.LanHostEntry host);
+    }
+
+    interface ProbeGate {
+        boolean isDialogShowing();
+        String getCurrentIp();
+    }
+
+    interface ProbeHostCallback {
+        void onProbe(long token, String ip, ProbeGate gate, ProbeResultListener listener);
+    }
+
     interface ResolutionCallback {
         void onSubmit(int width, int height);
     }
@@ -312,8 +325,10 @@ final class StudioDialogs {
             edit.setText(initialValue);
             edit.setSelection(initialValue.length());
         }
+        final int minHeightPx = UiModels.dp(context, heightDp);
+        edit.setMinHeight(minHeightPx);
         edit.setLayoutParams(new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(context, heightDp)));
+            ViewGroup.LayoutParams.MATCH_PARENT, minHeightPx));
         return edit;
     }
 
@@ -539,7 +554,10 @@ final class StudioDialogs {
             "deskmate://pair?v=2&ip=...&port=19820&fp=...&tok=...", "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
             EditorInfo.IME_ACTION_DONE);
-        shell.card.addView(input, UiModels.bottomMarginLp(activity, 12f));
+        final LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 46f));
+        inputLp.bottomMargin = UiModels.dp(activity, 12f);
+        shell.card.addView(input, inputLp);
 
         // Quick clipboard paste pill button
         final LinearLayout pasteRow = new LinearLayout(activity);
@@ -613,9 +631,38 @@ final class StudioDialogs {
                                     String prefillTitle,
                                     ManualConnectCallback onSubmit,
                                     Runnable onScanQr) {
+        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle,
+            onSubmit, onScanQr, null, null);
+    }
+
+    static void showLanManualDialog(Activity activity,
+                                    StudioDrawables.Palette palette,
+                                    String prefillIp,
+                                    int prefillPort,
+                                    String prefillTitle,
+                                    ManualConnectCallback onSubmit,
+                                    Runnable onScanQr,
+                                    ProbeHostCallback onProbe) {
+        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle,
+            onSubmit, onScanQr, onProbe, null);
+    }
+
+    static void showLanManualDialog(Activity activity,
+                                    StudioDrawables.Palette palette,
+                                    String prefillIp,
+                                    int prefillPort,
+                                    String prefillTitle,
+                                    ManualConnectCallback onSubmit,
+                                    Runnable onScanQr,
+                                    ProbeHostCallback onProbe,
+                                    LanClientPolicy.ManualLanProbeState externalProbeState) {
+        final LanClientPolicy.ManualLanProbeState probeState =
+            externalProbeState != null ? externalProbeState : new LanClientPolicy.ManualLanProbeState();
+        probeState.onDialogOpened(prefillIp, prefillPort, prefillTitle);
         final Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
+        dialog.setOnDismissListener(d -> probeState.onDialogClosed());
 
         final LinearLayout sheet = new LinearLayout(activity);
         sheet.setOrientation(LinearLayout.VERTICAL);
@@ -654,9 +701,9 @@ final class StudioDialogs {
             UiModels.dp(activity, 32f), UiModels.dp(activity, 32f)));
         sheet.addView(header, UiModels.bottomMarginLp(activity, 14f));
 
-        // Field 1: 局域网私网 IP + port side-by-side
+        // Field 1: 局域网私网或 Tailscale IP + port side-by-side
         final TextView ipLbl = new TextView(activity);
-        ipLbl.setText("局域网私网 IP");
+        ipLbl.setText("私有局域网或 Tailscale IP");
         ipLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         ipLbl.setTextColor(palette.inkSecondary);
         sheet.addView(ipLbl, UiModels.bottomMarginLp(activity, 8f));
@@ -667,7 +714,7 @@ final class StudioDialogs {
 
         final EditText ipEdit = makeOinkInput(
             activity, palette,
-            "例如 192.168.1.10", prefillIp != null ? prefillIp : "",
+            "例如 192.168.1.10 或 100.x.y.z", prefillIp != null ? prefillIp : "",
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI,
             EditorInfo.IME_ACTION_NEXT, 44f, true);
         final LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
@@ -685,7 +732,121 @@ final class StudioDialogs {
         portEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(5) });
         addrRow.addView(portEdit, new LinearLayout.LayoutParams(
             UiModels.dp(activity, 96f), UiModels.dp(activity, 44f)));
-        sheet.addView(addrRow, UiModels.bottomMarginLp(activity, 14f));
+        sheet.addView(addrRow, UiModels.bottomMarginLp(activity, onProbe != null ? 8f : 14f));
+
+        final TextView[] probeBtnRef = new TextView[1];
+        final TextView[] probeStatusRef = new TextView[1];
+        ipEdit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                final String nextText = s != null ? s.toString() : "";
+                if (probeState.onIpChanged(nextText)) {
+                    titleTv.setText("添加局域网电脑");
+                    portEdit.setText(String.valueOf(LanClientPolicy.DEFAULT_TCP_PORT));
+                    if (probeBtnRef[0] != null) {
+                        probeBtnRef[0].setEnabled(true);
+                        probeBtnRef[0].setText("探测");
+                    }
+                    if (probeStatusRef[0] != null) {
+                        probeStatusRef[0].setText("");
+                    }
+                }
+            }
+        });
+
+        if (onProbe != null) {
+            final LinearLayout probeRow = new LinearLayout(activity);
+            probeRow.setOrientation(LinearLayout.HORIZONTAL);
+            probeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            final TextView probeBtn = new TextView(activity);
+            probeBtn.setText("探测");
+            probeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            probeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            probeBtn.setTextColor(palette.accentDeep);
+            probeBtn.setGravity(Gravity.CENTER);
+            probeBtn.setSingleLine(true);
+            probeBtn.setPadding(
+                UiModels.dp(activity, 12f), 0,
+                UiModels.dp(activity, 12f), 0);
+            probeBtn.setBackground(StudioDrawables.card(
+                activity, palette.accentSoft, palette.accentBorder, 8f, 0.8f));
+            UiModels.attachPressScale(probeBtn);
+            final LinearLayout.LayoutParams probeBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 30f));
+            probeBtnLp.rightMargin = UiModels.dp(activity, 8f);
+            probeRow.addView(probeBtn, probeBtnLp);
+            probeBtnRef[0] = probeBtn;
+
+            final TextView probeStatusTv = new TextView(activity);
+            probeStatusTv.setText("");
+            probeStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            probeStatusTv.setTextColor(palette.inkSecondary);
+            probeStatusTv.setMaxLines(2);
+            probeRow.addView(probeStatusTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            probeStatusRef[0] = probeStatusTv;
+
+            final ProbeGate gate = new ProbeGate() {
+                @Override
+                public boolean isDialogShowing() {
+                    return dialog.isShowing();
+                }
+
+                @Override
+                public String getCurrentIp() {
+                    return ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+                }
+            };
+
+            probeBtn.setOnClickListener(v -> {
+                if (probeState.isProbing()) {
+                    return;
+                }
+                final String targetIp = gate.getCurrentIp();
+                if (targetIp.isEmpty()) {
+                    probeStatusTv.setTextColor(palette.inkSecondary);
+                    probeStatusTv.setText("请先输入私有局域网或 Tailscale IP");
+                    return;
+                }
+                final long token = probeState.beginProbe(targetIp);
+                if (token <= 0L) {
+                    return;
+                }
+                probeBtn.setEnabled(false);
+                probeBtn.setText("探测中…");
+                probeStatusTv.setTextColor(palette.inkSecondary);
+                probeStatusTv.setText("正在向 " + targetIp + " 发送单播探测 (UDP 19822)…");
+                onProbe.onProbe(token, targetIp, gate, host -> {
+                    if (!dialog.isShowing()) {
+                        return;
+                    }
+                    final String currentIp = gate.getCurrentIp();
+                    if (!probeState.canApplyProbeResult(token, currentIp) && probeState.isProbing()) {
+                        return;
+                    }
+                    probeBtn.setEnabled(true);
+                    probeBtn.setText("探测");
+                    if (host != null && targetIp.equals(currentIp)) {
+                        portEdit.setText(String.valueOf(host.port));
+                        titleTv.setText("配对 " + host.hostName);
+                        probeStatusTv.setTextColor(palette.positive);
+                        probeStatusTv.setText("已探测到 " + host.hostName + "（" + host.ip + ":" + host.port
+                            + " · " + (host.trusted ? "已配对" : "待配对") + "）");
+                    } else if (targetIp.equals(currentIp)) {
+                        probeStatusTv.setTextColor(palette.inkSecondary);
+                        probeStatusTv.setText("未收到该 IP 的探测响应，仍可直接尝试连接");
+                    }
+                });
+            });
+            sheet.addView(probeRow, UiModels.bottomMarginLp(activity, 12f));
+        }
 
         // Field 2: 6 位配对码（已信任电脑可留空）
         final TextView pinLbl = new TextView(activity);
@@ -701,7 +862,10 @@ final class StudioDialogs {
             EditorInfo.IME_ACTION_DONE, 44f, true);
         pinEdit.setFontFeatureSettings("tnum");
         pinEdit.setFilters(new InputFilter[] { new InputFilter.LengthFilter(6) });
-        sheet.addView(pinEdit, UiModels.bottomMarginLp(activity, 18f));
+        final LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 44f));
+        pinLp.bottomMargin = UiModels.dp(activity, 18f);
+        sheet.addView(pinEdit, pinLp);
 
         // Bottom actions: [Scan Icon + 扫码配对] + [flex=1 连接并配对]
         final LinearLayout actionRow = new LinearLayout(activity);
@@ -770,10 +934,10 @@ final class StudioDialogs {
                 Toast.makeText(activity, "配对码需为 6 位数字或留空", Toast.LENGTH_SHORT).show();
                 return;
             }
-            dialog.dismiss();
             if (onSubmit != null) {
                 onSubmit.onSubmit(ip, port, pin);
             }
+            dialog.dismiss();
         };
 
         final TextView connectBtn = makeDialogButton(
@@ -926,7 +1090,7 @@ final class StudioDialogs {
         inputRow.addView(swatchDot, dotLp);
 
         final EditText hexEdit = makeOinkInput(
-            activity, palette, "#2E7BFF", currentHex,
+            activity, palette, ThemeTokens.formatHexRgb(palette.accent), currentHex,
             InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS,
             EditorInfo.IME_ACTION_DONE);
         hexEdit.setTypeface(Typeface.MONOSPACE);
@@ -959,7 +1123,7 @@ final class StudioDialogs {
             final int parsed = ThemeTokens.parseHexRgb(
                 hexEdit.getText() != null ? hexEdit.getText().toString() : "");
             if (parsed == 0) {
-                Toast.makeText(activity, "请输入有效的 6 位十六进制颜色，例如 #2E7BFF",
+                Toast.makeText(activity, "请输入有效的 6 位十六进制颜色，例如 " + ThemeTokens.formatHexRgb(palette.accent),
                     Toast.LENGTH_SHORT).show();
                 return;
             }

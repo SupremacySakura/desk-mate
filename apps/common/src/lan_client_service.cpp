@@ -260,6 +260,31 @@ LanClientError map_policy_error(deskmate::lan::LanPolicyError err) noexcept {
 
 }  // namespace
 
+ResolvedLanConnectParams resolve_lan_connect_params(
+    std::string_view target_ip, int requested_timeout_ms,
+    std::uint16_t requested_max_shard_payload) noexcept {
+  ResolvedLanConnectParams params;
+  params.connect_timeout_ms = requested_timeout_ms;
+  params.max_shard_payload =
+      requested_max_shard_payload == 0
+          ? static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)
+          : requested_max_shard_payload;
+
+  if (deskmate::lan::is_cgnat_lan_ipv4(target_ip)) {
+    if (params.connect_timeout_ms <= 0 ||
+        params.connect_timeout_ms == kDefaultLanConnectTimeoutMs) {
+      params.connect_timeout_ms = kTailscaleConnectTimeoutMs;
+    }
+    if (requested_max_shard_payload == 0 ||
+        requested_max_shard_payload ==
+            static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)) {
+      params.max_shard_payload =
+          static_cast<std::uint16_t>(deskmate::lan::kTailscaleLanShardPayload);
+    }
+  }
+  return params;
+}
+
 std::string_view lan_client_error_name(LanClientError error) noexcept {
   switch (error) {
     case LanClientError::None:
@@ -635,14 +660,21 @@ LanClientError LanClientSession::connect(
     return LanClientError::Cancelled;
   }
 
+  const ResolvedLanConnectParams connect_params = resolve_lan_connect_params(
+      target_ip, req.connect_timeout_ms, req.max_shard_payload);
+
   auto tcp = std::make_unique<TcpByteIo>();
+  std::string connect_error_detail;
   if (!TcpByteIo::connect(target_ip, target_port, *tcp, req.allow_loopback,
-                          req.connect_timeout_ms, cancel_flag, &interrupted_)) {
-    if (is_cancelled()) {
+                          connect_params.connect_timeout_ms, cancel_flag,
+                          &interrupted_, &connect_error_detail)) {
+    if (is_cancelled() || connect_error_detail == "cancelled") {
       set_error(LanClientError::Cancelled, "cancelled");
       return LanClientError::Cancelled;
     }
-    set_error(LanClientError::ConnectFailed, "tcp_connect_failed");
+    set_error(LanClientError::ConnectFailed,
+              connect_error_detail.empty() ? "tcp_connect_failed"
+                                           : connect_error_detail);
     return LanClientError::ConnectFailed;
   }
   {
@@ -780,9 +812,7 @@ LanClientError LanClientSession::connect(
   host_udp_port_ = 0;
   fec_mode_ = req.fec_mode;
   max_shard_payload_ = std::clamp<std::uint16_t>(
-      req.max_shard_payload == 0
-          ? static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)
-          : req.max_shard_payload,
+      connect_params.max_shard_payload,
       deskmate::protocol::kLanMinShardPayload,
       deskmate::protocol::kLanMaxShardPayload);
   allow_loopback_ = req.allow_loopback;
@@ -791,12 +821,16 @@ LanClientError LanClientSession::connect(
   udp_active_ = false;
   fallback_tcp_ = !udp_.is_open();
   received_any_udp_ = false;
+  reset_udp_renegotiation_state();
+  last_tcp_video_seq_.reset();
   bind_retry_count_ = 0;
   video_stream_id_ = 0;
   key_epoch_ = 0;
   last_bind_sent_us_ = 0;
   last_feedback_us_ = 0;
   win_rx_bytes_ = 0;
+  tcp_rx_baseline_ = 0;
+  tcp_tx_baseline_ = 0;
 
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -826,6 +860,8 @@ void LanClientSession::disconnect() noexcept {
   udp_active_ = false;
   fallback_tcp_ = false;
   received_any_udp_ = false;
+  reset_udp_renegotiation_state();
+  last_tcp_video_seq_.reset();
   bind_retry_count_ = 0;
   video_stream_id_ = 0;
   key_epoch_ = 0;
@@ -844,10 +880,13 @@ void LanClientSession::disconnect() noexcept {
   deskmate::lan::secure_zero(udp_key_.data(), udp_key_.size());
   session_nonce_ = 0;
   host_udp_port_ = 0;
+  reset_video_config_tracking();
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.connected = false;
     stats_.udp_active = false;
+    stats_.udp_fallback_recoverable = false;
+    sync_video_config_stats_locked();
   }
 }
 
@@ -916,6 +955,77 @@ bool LanClientSession::send_video_config(
          deskmate::protocol::SessionCommandStatus::Ok;
 }
 
+void LanClientSession::reset_video_config_tracking() noexcept {
+  desired_config_stream_id_ = 0;
+  desired_config_key_epoch_ = 0;
+  acked_config_stream_id_ = 0;
+  acked_config_key_epoch_ = 0;
+  config_in_flight_ = false;
+  config_ack_received_ = false;
+  config_retries_sent_ = 0;
+  last_config_sent_us_ = 0;
+}
+
+void LanClientSession::sync_video_config_stats_locked() noexcept {
+  stats_.desired_video_stream_id = desired_config_stream_id_;
+  stats_.acked_video_stream_id = acked_config_stream_id_;
+  stats_.video_config_retries = config_retries_sent_;
+  stats_.video_config_acked = config_ack_received_;
+}
+
+bool LanClientSession::ensure_video_config(
+    deskmate::protocol::DeviceSession& session, std::uint32_t video_stream_id,
+    std::uint8_t key_epoch, std::uint64_t now_us) {
+  if (!is_connected() ||
+      session.state() != deskmate::protocol::SessionState::Streaming ||
+      video_stream_id == 0) {
+    return false;
+  }
+  if (desired_config_stream_id_ != video_stream_id ||
+      desired_config_key_epoch_ != key_epoch) {
+    desired_config_stream_id_ = video_stream_id;
+    desired_config_key_epoch_ = key_epoch;
+    acked_config_stream_id_ = 0;
+    acked_config_key_epoch_ = 0;
+    config_in_flight_ = false;
+    config_ack_received_ = false;
+    config_retries_sent_ = 0;
+    last_config_sent_us_ = 0;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    sync_video_config_stats_locked();
+  }
+  if (config_ack_received_ && acked_config_stream_id_ == video_stream_id &&
+      acked_config_key_epoch_ == key_epoch) {
+    return false;
+  }
+  if (!config_in_flight_) {
+    const bool sent = send_video_config(session, video_stream_id, key_epoch);
+    if (sent) {
+      config_in_flight_ = true;
+      last_config_sent_us_ = now_us;
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      sync_video_config_stats_locked();
+    }
+    return sent;
+  }
+  if (config_retries_sent_ >= kLanVideoConfigMaxRetries) {
+    return false;
+  }
+  const std::uint64_t delay_us = lan_video_config_retry_delay_us(
+      static_cast<std::uint8_t>(config_retries_sent_ + 1U));
+  if (now_us < last_config_sent_us_ + delay_us) {
+    return false;
+  }
+  const bool sent = send_video_config(session, video_stream_id, key_epoch);
+  if (sent) {
+    last_config_sent_us_ = now_us;
+    ++config_retries_sent_;
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    sync_video_config_stats_locked();
+  }
+  return sent;
+}
+
 void LanClientSession::send_udp_bind_burst() {
   if (!udp_.is_open() || host_udp_port_ == 0) {
     return;
@@ -930,6 +1040,43 @@ void LanClientSession::send_udp_bind_burst() {
   }
 }
 
+void LanClientSession::reset_stream_stats_locked() noexcept {
+  tcp_rx_baseline_ = tcp_rx_bytes();
+  tcp_tx_baseline_ = tcp_tx_bytes();
+  stats_.udp_bytes_received = 0;
+  stats_.udp_data_bytes_received = 0;
+  stats_.udp_fec_bytes_received = 0;
+  stats_.udp_datagrams_received = 0;
+  stats_.udp_datagrams_accepted = 0;
+  stats_.tcp_video_frames = 0;
+  stats_.tcp_fallback_frames = 0;
+  stats_.tcp_total_bytes_received = 0;
+  stats_.tcp_total_bytes_sent = 0;
+  stats_.udp_frames_completed = 0;
+  stats_.fec_recovered_frames = 0;
+  stats_.unrecoverable_frames = 0;
+  stats_.rx_bitrate_kbps = 0;
+  stats_.rtt_us = 0;
+  stats_.jitter_us = 0;
+  stats_.loss_ppm = 0;
+}
+
+void LanClientSession::reset_udp_renegotiation_state() noexcept {
+  recoverable_udp_fallback_ = false;
+  renegotiate_in_flight_ = false;
+  renegotiate_seen_tcp_frame_ = false;
+  udp_renegotiate_attempts_ = 0;
+  udp_renegotiate_successes_ = 0;
+  pending_self_fallback_acks_ = 0;
+  renegotiate_earliest_us_ = 0;
+}
+
+void LanClientSession::sync_renegotiation_stats_locked() noexcept {
+  stats_.udp_renegotiate_attempts = udp_renegotiate_attempts_;
+  stats_.udp_renegotiate_successes = udp_renegotiate_successes_;
+  stats_.udp_fallback_recoverable = recoverable_udp_fallback_;
+}
+
 void LanClientSession::handle_video_config_ack(
     const deskmate::protocol::LanVideoConfigMessage& ack,
     std::uint64_t now_us) {
@@ -937,32 +1084,83 @@ void LanClientSession::handle_video_config_ack(
     return;
   }
 
+  // When ensure_video_config() is tracking a desired (stream_id, key_epoch),
+  // strictly drop late ACKs from older streams so they can neither falsely
+  // mark the new stream acknowledged nor clobber active UDP transport state.
+  if (desired_config_stream_id_ != 0) {
+    if (ack.video_stream_id != desired_config_stream_id_ ||
+        ack.key_epoch != desired_config_key_epoch_) {
+      return;
+    }
+    config_ack_received_ = true;
+    config_in_flight_ = false;
+    acked_config_stream_id_ = ack.video_stream_id;
+    acked_config_key_epoch_ = ack.key_epoch;
+  }
+
+  const bool stream_started = video_stream_id_ == 0;
+  const bool stream_changed =
+      !stream_started && (video_stream_id_ != ack.video_stream_id ||
+                          key_epoch_ != ack.key_epoch);
+  if (stream_started || stream_changed) {
+    reset_udp_renegotiation_state();
+    last_tcp_video_seq_.reset();
+  }
+  if (ack.video_stream_id != 0) {
+    video_stream_id_ = ack.video_stream_id;
+  }
+  key_epoch_ = ack.key_epoch;
   const bool force_tcp =
       (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0 ||
       ack.udp_port == 0 || !udp_.is_open() ||
       deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
           deskmate::lan::LanPolicyError::Ok;
+  const bool should_reset_stats = stream_changed || force_tcp != fallback_tcp_;
 
   if (force_tcp) {
+    const bool ack_has_fallback_flag =
+        (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
+    const bool host_forced_tcp =
+        !udp_.is_open() || ack.udp_port == 0 ||
+        deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
+            deskmate::lan::LanPolicyError::Ok;
+    const bool is_self_fallback_echo =
+        !stream_changed && !host_forced_tcp && ack_has_fallback_flag &&
+        pending_self_fallback_acks_ > 0;
+    if (is_self_fallback_echo) {
+      --pending_self_fallback_acks_;
+    } else {
+      pending_self_fallback_acks_ = 0;
+      recoverable_udp_fallback_ = false;
+      renegotiate_in_flight_ = false;
+      renegotiate_seen_tcp_frame_ = false;
+      renegotiate_earliest_us_ = 0;
+    }
     udp_active_ = false;
     fallback_tcp_ = true;
     host_udp_port_ = 0;
     reassembler_.reset();
     std::lock_guard<std::mutex> lock(stats_mutex_);
+    if (should_reset_stats) {
+      reset_stream_stats_locked();
+    }
     stats_.udp_active = false;
     stats_.fallback_tcp = true;
-    stats_.transport_label = "LAN TCP";
+    stats_.transport_label =
+        is_self_fallback_echo ? "LAN TCP (Fallback)" : "LAN TCP";
     stats_.host_udp_port = 0;
+    sync_video_config_stats_locked();
+    sync_renegotiation_stats_locked();
     return;
   }
 
   host_udp_port_ = ack.udp_port;
-  video_stream_id_ = ack.video_stream_id;
-  key_epoch_ = ack.key_epoch;
   reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
       udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
   legacy_udp_keyframe_for_request_.reset();
-  last_tcp_video_seq_.reset();
+  recoverable_udp_fallback_ = false;
+  renegotiate_seen_tcp_frame_ = false;
+  renegotiate_earliest_us_ = 0;
   udp_active_ = true;
   fallback_tcp_ = false;
   received_any_udp_ = false;
@@ -974,10 +1172,15 @@ void LanClientSession::handle_video_config_ack(
   send_udp_bind_burst();
 
   std::lock_guard<std::mutex> lock(stats_mutex_);
+  if (should_reset_stats) {
+    reset_stream_stats_locked();
+  }
   stats_.udp_active = true;
   stats_.fallback_tcp = false;
   stats_.transport_label = "LAN UDP+FEC";
   stats_.host_udp_port = host_udp_port_;
+  sync_video_config_stats_locked();
+  sync_renegotiation_stats_locked();
 }
 
 LanMediaPumpOutput LanClientSession::pump_media(
@@ -993,47 +1196,50 @@ LanMediaPumpOutput LanClientSession::pump_media(
     handle_video_config_ack(msg, now_us);
   }
 
-  if (!udp_active_ || !reassembler_ || !udp_.is_open()) {
-    return out;
-  }
+  const auto refresh_tcp_totals = [&]() {
+    const auto rx = tcp_rx_bytes();
+    const auto tx = tcp_tx_bytes();
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    stats_.tcp_total_bytes_received =
+        rx >= tcp_rx_baseline_ ? rx - tcp_rx_baseline_ : 0;
+    stats_.tcp_total_bytes_sent =
+        tx >= tcp_tx_baseline_ ? tx - tcp_tx_baseline_ : 0;
+  };
 
-  if (!received_any_udp_ &&
-      now_us >= last_bind_sent_us_ + kLanUdpBindRetryDelayUs) {
-    if (bind_retry_count_ < kLanUdpBindMaxRetries) {
-      send_udp_bind_burst();
-      ++bind_retry_count_;
-      last_bind_sent_us_ = now_us;
-    } else {
-      udp_active_ = false;
-      fallback_tcp_ = true;
-      host_udp_port_ = 0;
-      reassembler_.reset();
-      {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        stats_.udp_active = false;
-        stats_.fallback_tcp = true;
-        stats_.transport_label = "LAN TCP (Fallback)";
-        stats_.host_udp_port = 0;
+  if (!udp_active_ || !reassembler_ || !udp_.is_open()) {
+    if (fallback_tcp_ && recoverable_udp_fallback_ && udp_.is_open() &&
+        !renegotiate_in_flight_ &&
+        udp_renegotiate_attempts_ < kLanUdpRenegotiateMaxAttempts &&
+        video_stream_id_ != 0) {
+      if (const auto& tcp = session.last_good_frame();
+          tcp && tcp->header.video_stream_id == video_stream_id_ &&
+          tcp->header.seq != last_tcp_video_seq_) {
+        last_tcp_video_seq_ = tcp->header.seq;
+        renegotiate_seen_tcp_frame_ = true;
       }
-      deskmate::protocol::LanVideoConfigMessage fb_msg;
-      fb_msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
-      fb_msg.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
-      fb_msg.udp_port = 0;
-      fb_msg.max_shard_payload = max_shard_payload_;
-      fb_msg.fec_mode = fec_mode_;
-      fb_msg.key_epoch = key_epoch_;
-      fb_msg.video_stream_id = video_stream_id_;
-      (void)session.send_lan_video_config(fb_msg);
-      return out;
+      if (renegotiate_seen_tcp_frame_ && now_us >= renegotiate_earliest_us_) {
+        if (send_video_config(session, video_stream_id_, key_epoch_)) {
+          ++udp_renegotiate_attempts_;
+          renegotiate_in_flight_ = true;
+          renegotiate_seen_tcp_frame_ = false;
+          std::lock_guard<std::mutex> lock(stats_mutex_);
+          sync_renegotiation_stats_locked();
+        }
+      }
     }
+    refresh_tcp_totals();
+    return out;
   }
 
   if (const auto& tcp = session.last_good_frame();
       tcp && tcp->header.video_stream_id == video_stream_id_ &&
       tcp->header.seq != last_tcp_video_seq_) {
-    reassembler_->note_tcp_frame();
     last_tcp_video_seq_ = tcp->header.seq;
+    reassembler_->note_tcp_frame();
   }
+
+  // Drain pending UDP datagrams before evaluating bind-retry timeouts so
+  // packets already waiting in the socket buffer never cause a false fallback.
   std::array<std::uint8_t, 2048> dgram_buf{};
   for (int i = 0; i < 128; ++i) {
     std::string peer_ip;
@@ -1047,10 +1253,28 @@ LanMediaPumpOutput LanClientSession::pump_media(
       continue;
     }
     received_any_udp_ = true;
+    bool renegotiation_succeeded = false;
+    if (renegotiate_in_flight_) {
+      renegotiate_in_flight_ = false;
+      ++udp_renegotiate_successes_;
+      renegotiation_succeeded = true;
+    }
     win_rx_bytes_ += res.bytes;
 
     auto r = reassembler_->feed_datagram(
         std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      ++stats_.udp_datagrams_received;
+      const auto& rs = reassembler_->stats();
+      stats_.udp_datagrams_accepted = rs.accepted_datagrams;
+      stats_.udp_bytes_received = rs.accepted_bytes;
+      stats_.udp_data_bytes_received = rs.accepted_data_bytes;
+      stats_.udp_fec_bytes_received = rs.accepted_fec_bytes;
+      if (renegotiation_succeeded) {
+        sync_renegotiation_stats_locked();
+      }
+    }
     if (r.should_request_idr) {
       out.should_request_idr = true;
       // A newer complete frame can itself evict its missing reference.
@@ -1070,6 +1294,54 @@ LanMediaPumpOutput LanClientSession::pump_media(
         }
       }
       out.udp_frames.push_back(std::move(*r.frame));
+    }
+  }
+
+  if (!received_any_udp_ &&
+      now_us >= last_bind_sent_us_ + kLanUdpBindRetryDelayUs) {
+    if (bind_retry_count_ < kLanUdpBindMaxRetries) {
+      send_udp_bind_burst();
+      ++bind_retry_count_;
+      last_bind_sent_us_ = now_us;
+    } else {
+      udp_active_ = false;
+      fallback_tcp_ = true;
+      host_udp_port_ = 0;
+      reassembler_.reset();
+      renegotiate_in_flight_ = false;
+      renegotiate_seen_tcp_frame_ = false;
+      recoverable_udp_fallback_ =
+          udp_.is_open() &&
+          udp_renegotiate_attempts_ < kLanUdpRenegotiateMaxAttempts;
+      if (recoverable_udp_fallback_) {
+        const std::uint64_t backoff_us =
+            kLanUdpRenegotiateBaseDelayUs
+            << std::min<std::uint8_t>(udp_renegotiate_attempts_, 3U);
+        renegotiate_earliest_us_ = now_us + backoff_us;
+      } else {
+        renegotiate_earliest_us_ = 0;
+      }
+      ++pending_self_fallback_acks_;
+      {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        reset_stream_stats_locked();
+        stats_.udp_active = false;
+        stats_.fallback_tcp = true;
+        stats_.transport_label = "LAN TCP (Fallback)";
+        stats_.host_udp_port = 0;
+        sync_renegotiation_stats_locked();
+      }
+      deskmate::protocol::LanVideoConfigMessage fb_msg;
+      fb_msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+      fb_msg.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+      fb_msg.udp_port = 0;
+      fb_msg.max_shard_payload = max_shard_payload_;
+      fb_msg.fec_mode = fec_mode_;
+      fb_msg.key_epoch = key_epoch_;
+      fb_msg.video_stream_id = video_stream_id_;
+      (void)session.send_lan_video_config(fb_msg);
+      refresh_tcp_totals();
+      return out;
     }
   }
 
@@ -1116,11 +1388,14 @@ LanMediaPumpOutput LanClientSession::pump_media(
     stats_.unrecoverable_frames = rs.unrecoverable_frames;
   }
 
+  refresh_tcp_totals();
+
   return out;
 }
 
 void LanClientSession::note_tcp_fallback_frame() noexcept {
   std::lock_guard<std::mutex> lock(stats_mutex_);
+  ++stats_.tcp_video_frames;
   ++stats_.tcp_fallback_frames;
 }
 

@@ -638,6 +638,15 @@ extension AppController {
             fallbackHz: targetFrameRate(for: channel),
             sourceDisplayRefreshHz: displaySession.info.refreshRate
         )
+        let startQualityRevision = channel.lastQualityRevision
+        let startQualityPreset = channel.qualityPreset
+        let startMaxBitrateMbps = channel.maxBitrateMbps
+        let startColorProfileRevision = channel.lastColorProfileRevision
+        let startColorProfileMode = channel.colorProfileMode
+        let startDynamicRangeRaw = channel.requestedDynamicRangeRaw
+        let startDynamicRangeMode = channel.requestedDynamicRangeMode
+        let startForceFallback8Bit = channel.unknownDynamicRangeFallback
+        let boundLinkID = channel.linkID
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
@@ -645,21 +654,27 @@ extension AppController {
             height: captureHeight,
             frameRate: captureFrameRate,
             codec: captureCodec,
-            qualityPreset: channel.qualityPreset,
-            maxBitrateMbps: channel.maxBitrateMbps,
+            qualityPreset: startQualityPreset,
+            maxBitrateMbps: startMaxBitrateMbps,
             negotiatedPixelFormat: capturePixelFormat,
-            colorProfileMode: channel.colorProfileMode,
-            dynamicRangeMode: channel.requestedDynamicRangeMode,
-            forceFallback8Bit: channel.unknownDynamicRangeFallback,
+            colorProfileMode: startColorProfileMode,
+            dynamicRangeMode: startDynamicRangeMode,
+            forceFallback8Bit: startForceFallback8Bit,
             idleFrameRatePolicy: idleFrameRatePolicy,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
                 guard let bridge = self?.bridge else { return 0 }
                 return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
             },
-            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback in
+            onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback, appliedRevision in
                 Task { @MainActor [weak self, weak channel] in
                     guard let self, let channel else { return }
                     guard let expected = weakPipeline, channel.capture === expected else { return }
+                    guard ColorProfileAckRetryPolicy.shouldAcceptCallback(
+                        appliedRevision: appliedRevision,
+                        currentRevision: channel.lastColorProfileRevision
+                    ) else {
+                        return
+                    }
                     channel.resolvedColorConfig = appliedConfig
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
@@ -668,7 +683,8 @@ extension AppController {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if let bridge = self.bridge, channel.linkID > 0 {
-                        self.sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                        let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
+                        self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
                         if appliedConfig.pixelFormat == .nv12 &&
                            dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                            dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
@@ -682,9 +698,9 @@ extension AppController {
                     self.syncWindow()
                 }
             },
-            onFrame: { [weak self] frame in
+            onFrame: { [weak self] frame, capturedToken in
                 guard !isDryRun else { return }
-                self?.submit(frame, for: channel)
+                self?.submit(frame, linkID: boundLinkID, sourcePipeline: weakPipeline, expectedEncoderToken: capturedToken)
             },
             onFailure: { [weak self, weak channel] message, recoverable in
                 Task { @MainActor [weak self, weak channel] in
@@ -762,7 +778,54 @@ extension AppController {
                 channel.runtimeMain10FallbackLatched = true
             }
             if let bridge, channel.linkID > 0 {
-                sendColorProfileAck(appliedConfig, for: channel, bridge: bridge)
+                var livePresetRaw: Int32 = 0
+                var liveMaxMbpsRaw: Int32 = 0
+                var liveQualityRev: UInt64 = 0
+                if dm_bridge_quality_state_for_link(bridge, channel.linkID, &livePresetRaw, &liveMaxMbpsRaw, &liveQualityRev) != 0,
+                   liveQualityRev != channel.lastQualityRevision {
+                    channel.lastQualityRevision = liveQualityRev
+                    channel.qualityPreset = StreamQualityPreset(rawValue: livePresetRaw) ?? .standard
+                    channel.maxBitrateMbps = Int(max(0, liveMaxMbpsRaw))
+                }
+                var liveColorModeRaw: Int32 = 0
+                var liveDynamicRangeRaw: Int32 = 0
+                var liveColorRev: UInt64 = 0
+                if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &liveColorModeRaw, &liveDynamicRangeRaw, &liveColorRev) != 0,
+                   liveColorRev != channel.lastColorProfileRevision {
+                    channel.lastColorProfileRevision = liveColorRev
+                    if let pendingAck = channel.pendingColorProfileAck, pendingAck.revision < liveColorRev {
+                        channel.pendingColorProfileAck = nil
+                    }
+                    channel.runtimeMain10FallbackLatched = false
+                    channel.colorProfileMode = ColorProfileMode(rawValue: liveColorModeRaw) ?? .auto
+                    channel.requestedDynamicRangeRaw = liveDynamicRangeRaw
+                    let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(liveDynamicRangeRaw)
+                    channel.requestedDynamicRangeMode = decoded.mode
+                    channel.unknownDynamicRangeFallback = decoded.unknownFallback8Bit
+                }
+            }
+            let syncPlan = StartupConfigSyncPlan.evaluate(
+                startQualityRevision: startQualityRevision,
+                currentQualityRevision: channel.lastQualityRevision,
+                startQualityPreset: startQualityPreset,
+                currentQualityPreset: channel.qualityPreset,
+                startMaxBitrateMbps: startMaxBitrateMbps,
+                currentMaxBitrateMbps: channel.maxBitrateMbps,
+                startColorProfileRevision: startColorProfileRevision,
+                currentColorProfileRevision: channel.lastColorProfileRevision,
+                startColorProfileMode: startColorProfileMode,
+                currentColorProfileMode: channel.colorProfileMode,
+                startDynamicRangeRaw: startDynamicRangeRaw,
+                currentDynamicRangeRaw: channel.requestedDynamicRangeRaw,
+                startDynamicRangeMode: startDynamicRangeMode,
+                currentDynamicRangeMode: channel.requestedDynamicRangeMode,
+                startForceFallback8Bit: startForceFallback8Bit,
+                currentForceFallback8Bit: channel.unknownDynamicRangeFallback
+            )
+            if let bridge, channel.linkID > 0 {
+                if syncPlan.shouldSendInitialAck {
+                    sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
+                }
                 if appliedConfig.pixelFormat == .nv12 &&
                    dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                    dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
@@ -771,6 +834,30 @@ extension AppController {
                         channel.linkID,
                         StreamPixelFormat.nv12.rawValue
                     )
+                }
+            }
+            if syncPlan.qualityChanged {
+                pipeline.updateStreamQuality(
+                    preset: channel.qualityPreset,
+                    maxBitrateMbps: channel.maxBitrateMbps
+                )
+            }
+            if syncPlan.colorChanged {
+                if let bridge, channel.linkID > 0 {
+                    applyPendingOrIncomingColorProfile(
+                        for: channel,
+                        bridge: bridge,
+                        dynamicRangeRaw: syncPlan.dynamicRangeRawToReplay
+                    )
+                } else {
+                    let syncedConfig = pipeline.updateColorProfile(
+                        mode: channel.colorProfileMode,
+                        dynamicRangeMode: channel.requestedDynamicRangeMode,
+                        forceFallback8Bit: channel.unknownDynamicRangeFallback
+                    )
+                    channel.resolvedColorConfig = syncedConfig
+                    channel.effectiveColorSpace = syncedConfig.effectiveColorSpace
+                    channel.activeCapturePixelFormat = syncedConfig.pixelFormat
                 }
             }
             pipeline.requestKeyframe()
@@ -960,22 +1047,30 @@ extension AppController {
         }
     }
 
-    func submit(_ frame: EncodedFrame, for channel: DeviceChannel) {
-        guard let bridge, channel.capture != nil else { return }
+    func submit(
+        _ frame: EncodedFrame,
+        linkID: UInt64,
+        sourcePipeline: CapturePipeline?,
+        expectedEncoderToken: UInt64
+    ) {
+        guard let bridge, linkID > 0, let sourcePipeline else { return }
         let seconds = CMTimeGetSeconds(frame.presentationTime)
         let ptsUs = seconds.isFinite && seconds >= 0
             ? UInt64(seconds * 1_000_000)
             : DispatchTime.now().uptimeNanoseconds / 1_000
-        _ = frame.annexB.withUnsafeBytes { raw -> Int32 in
+        let submitRc = frame.annexB.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return dm_bridge_submit_video_for_link(
                 bridge,
-                channel.linkID,
+                linkID,
                 base,
                 frame.annexB.count,
                 ptsUs,
                 frame.keyframe ? 1 : 0
             )
+        }
+        if submitRc == -2, !frame.keyframe {
+            sourcePipeline.requestKeyframeForBacklog(expectedEncoderToken: expectedEncoderToken)
         }
     }
 }

@@ -1474,6 +1474,117 @@ void test_device_work_mode_ack_revision_tracks_host_acks_only() {
   CHECK_EQ(pair.device.work_mode_ack_revision(), 3U);
 }
 
+void test_text_input_session_roundtrip_capability_gate_and_queue_bound() {
+  // Case 1: Legacy host without kInputCapTextInput (0x2000).
+  {
+    HostSessionConfig host_cfg = default_host_config();
+    host_cfg.host_capabilities.input_capabilities =
+        deskmate::protocol::kInputCapHidKeyboard |
+        deskmate::protocol::kInputCapClipboardSync;
+    DeviceSessionConfig dev_cfg = default_device_config();
+    SessionPair pair(host_cfg, dev_cfg);
+    drive_to_streaming_with_first_idr(pair);
+
+    CHECK(!pair.device.peer_supports_text_input());
+    const auto res = pair.device.send_text_input("hello");
+    CHECK(!res.has_value());
+    CHECK(res.error().code ==
+          deskmate::protocol::ErrorCode::UnsupportedControlOpcode);
+    for (int i = 0; i < 6; ++i) {
+      pair.device.pump();
+      pair.host.pump();
+    }
+    CHECK(pair.host.take_text_input_messages().empty());
+  }
+
+  // Case 2: Negotiated host with kInputCapTextInput (0x2000).
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapHidKeyboard |
+      deskmate::protocol::kInputCapTextInput;
+  DeviceSessionConfig dev_cfg = default_device_config();
+  SessionPair pair(host_cfg, dev_cfg);
+
+  // Reject before Streaming.
+  CHECK(!pair.device.send_text_input("early").has_value());
+
+  drive_to_streaming_with_first_idr(pair);
+  CHECK(pair.device.peer_supports_text_input());
+
+  // Invalid payloads rejected locally without failing session.
+  CHECK(!pair.device.send_text_input("").has_value());
+  CHECK(!pair.device.send_text_input(
+             std::string(deskmate::protocol::kMaxTextInputBytes + 1U, 'a'))
+             .has_value());
+  CHECK(!pair.device.send_text_input(std::string("bad\xED\xA0\x80", 6))
+             .has_value());
+  CHECK(pair.device.state() == SessionState::Streaming);
+
+  // Roundtrip ASCII, Chinese, and Emoji.
+  const std::vector<std::string> samples{"Hello", "你好世界", "🚀🎉"};
+  for (const auto& s : samples) {
+    const auto sent = pair.device.send_text_input(s);
+    CHECK(sent.has_value() && sent.value());
+  }
+  for (int i = 0; i < 10; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto received = pair.host.take_text_input_messages();
+  CHECK_EQ(received.size(), samples.size());
+  for (std::size_t i = 0; i < samples.size(); ++i) {
+    CHECK_EQ(received[i].text, samples[i]);
+  }
+
+  // Bounded queue (64): sending 70 keeps latest 64 and counts 6 dropped.
+  for (int idx = 0; idx < 70; ++idx) {
+    CHECK(pair.device.send_text_input("msg-" + std::to_string(idx)).has_value());
+  }
+  for (int i = 0; i < 20; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(pair.host.text_input_messages_dropped(), 6U);
+  const auto bounded = pair.host.take_text_input_messages();
+  CHECK_EQ(bounded.size(), deskmate::protocol::kMaxQueuedTextInputMessages);
+  CHECK_EQ(bounded.front().text, std::string("msg-6"));
+  CHECK_EQ(bounded.back().text, std::string("msg-69"));
+
+  // Mixed ordered FIFO regression: "中" (0x1D) -> Backspace (Input) -> "文" (0x1D).
+  CHECK(pair.host.input_injection_intent());
+  CHECK(pair.device.send_text_input("中").has_value());
+  deskmate::protocol::InputEvent bs_ev{};
+  bs_ev.kind = deskmate::protocol::InputKind::Key;
+  bs_ev.flags = deskmate::protocol::kKeyFlagDown;
+  bs_ev.keycode = 0x2A;
+  CHECK(pair.device.send_input(bs_ev) == SessionCommandStatus::Ok);
+  CHECK(pair.device.send_text_input("文").has_value());
+  for (int i = 0; i < 10; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto ordered = pair.host.take_ordered_input_and_text();
+  CHECK_EQ(ordered.size(), 3U);
+  CHECK(ordered[0].is_text && ordered[0].text.text == "中");
+  CHECK(!ordered[1].is_text &&
+        ordered[1].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[1].input.keycode == 0x2AU);
+  CHECK(ordered[2].is_text && ordered[2].text.text == "文");
+  CHECK(ordered[0].seq < ordered[1].seq && ordered[1].seq < ordered[2].seq);
+  CHECK(pair.host.take_ordered_input_and_text().empty());
+
+  // Drop when host input injection intent is withdrawn (ScreenLocked).
+  CHECK_EQ(static_cast<int>(pair.host.handle_host_event(HostEvent::ScreenLocked)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK(!pair.host.input_injection_intent());
+  CHECK(pair.device.send_text_input("blocked-by-lock").has_value());
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(pair.host.take_text_input_messages().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1499,6 +1610,8 @@ int main() {
       {"stream profile codec and reconfigure enforce p010 hevc constraint", test_stream_profile_codec_and_reconfigure_enforce_p010_hevc_constraint},
       {"hdr10 capability and dynamic range color profile over session", test_hdr10_capability_and_dynamic_range_color_profile_over_session},
       {"device work mode ack revision tracks host acks only", test_device_work_mode_ack_revision_tracks_host_acks_only},
+      {"text input session roundtrip capability gate and queue bound",
+       test_text_input_session_roundtrip_capability_gate_and_queue_bound},
   };
   return deskmate::test::run_test_suite(tests, "All session extension tests passed");
 }

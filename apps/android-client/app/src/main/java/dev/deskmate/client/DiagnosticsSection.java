@@ -120,12 +120,12 @@ final class DiagnosticsSection {
         copyBtnText.setText("复制完整诊断信息");
         copyBtnText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         copyBtnText.setTypeface(Typeface.DEFAULT_BOLD);
-        copyBtnText.setTextColor(palette.onInv);
+        copyBtnText.setTextColor(palette.accentFg);
         copyBtnText.setGravity(Gravity.CENTER);
         copyBtnText.setPadding(
             UiModels.dp(activity, 14f), 0,
             UiModels.dp(activity, 14f), 0);
-        copyBtnText.setBackground(StudioDrawables.primaryButton(activity, palette));
+        copyBtnText.setBackground(StudioDrawables.accentButton(activity, palette));
         UiModels.attachPressScale(copyBtnText);
         copyBtnText.setOnClickListener(v -> cb.onCopyDiagnostics());
         heroCard.addView(copyBtnText, new LinearLayout.LayoutParams(

@@ -274,6 +274,7 @@ extension AppController {
             setAutoStartService: { [weak self] enabled in self?.setAutoStartService(enabled) },
             setAutoConnectOnPlug: { [weak self] enabled in self?.setAutoConnectOnPlug(enabled) },
             setLanEnabled: { [weak self] enabled in self?.setLanEnabled(enabled) },
+            selectLanIp: { [weak self] ip in self?.selectLanIp(ip) },
             refreshLanPairing: { [weak self] in self?.refreshLanPairing() },
             clearLanTrustedDevices: { [weak self] in self?.clearLanTrustedDevices() },
             setIdleFrameRatePolicy: { [weak self] policy in self?.setIdleFrameRatePolicy(policy) },

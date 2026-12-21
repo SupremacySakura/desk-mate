@@ -128,6 +128,13 @@
       "rtlMirror": false
     },
     {
+      "name": "keyboard",
+      "label": "键盘",
+      "category": "Sections",
+      "keywords": ["keyboard", "keys", "typing", "input"],
+      "rtlMirror": false
+    },
+    {
       "name": "audio",
       "label": "声音",
       "category": "Sections",

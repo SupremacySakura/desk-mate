@@ -217,6 +217,16 @@ Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
 }
 
 JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_probeLanHost(JNIEnv* env, jobject,
+                                                   jstring target_ip,
+                                                   jint timeout_ms) {
+  const std::string json =
+      deskmate::android::ClientEngine::probe_lan_host_json(
+          jstring_to_std_string(env, target_ip), timeout_ms);
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_dev_deskmate_client_NativeBridge_getLanTrustedHosts(
     JNIEnv* env, jobject, jstring trust_store_path) {
   const std::string json =
@@ -476,6 +486,29 @@ Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                             static_cast<std::uint32_t>(keycode))
              ? JNI_TRUE
              : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendTextInputUtf8(JNIEnv* env, jobject,
+                                                        jlong handle,
+                                                        jbyteArray utf8_bytes) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr || utf8_bytes == nullptr) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(utf8_bytes);
+  if (len <= 0 ||
+      static_cast<std::size_t>(len) > deskmate::protocol::kMaxTextInputBytes) {
+    return JNI_FALSE;
+  }
+  std::string utf8(static_cast<std::size_t>(len), '\0');
+  env->GetByteArrayRegion(utf8_bytes, 0, len,
+                          reinterpret_cast<jbyte*>(utf8.data()));
+  if (env->ExceptionCheck() == JNI_TRUE) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+  return engine->send_text_input(utf8) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -888,6 +921,23 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
   append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
   append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
+  append_json_u64_field(json, "decoderPushJitter2x",
+                        snapshot.decoder_push_jitter_2x);
+  append_json_u64_field(json, "decoderPushJitter3x",
+                        snapshot.decoder_push_jitter_3x);
+  append_json_u64_field(json, "decoderOutJitter2x",
+                        snapshot.decoder_out_jitter_2x);
+  append_json_u64_field(json, "decoderOutJitter3x",
+                        snapshot.decoder_out_jitter_3x);
+  append_json_u64_field(json, "decoderWinPushJitter2x",
+                        snapshot.decoder_win_push_jitter_2x);
+  append_json_u64_field(json, "decoderWinPushJitter3x",
+                        snapshot.decoder_win_push_jitter_3x);
+  append_json_u64_field(json, "decoderWinOutJitter2x",
+                        snapshot.decoder_win_out_jitter_2x);
+  append_json_u64_field(json, "decoderWinOutJitter3x",
+                        snapshot.decoder_win_out_jitter_3x);
+  append_json_u64_field(json, "decoderRecoveries", snapshot.decoder_recoveries);
   append_json_double_field(json, "decodeAvgMs", snapshot.decode_avg_ms);
   append_json_double_field(json, "linkRttMs", snapshot.link_rtt_ms);
   append_json_u64_field(json, "decoderOpens", snapshot.decoder_opens);
@@ -936,6 +986,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_hdr10);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
+  append_json_bool_field(json, "hostSupportsTextInput",
+                         snapshot.host_supports_text_input);
   append_json_bool_field(json, "hostSupportsMicUplink",
                          snapshot.host_supports_mic_uplink);
   append_json_bool_field(json, "micRequested", snapshot.mic_requested);
@@ -960,6 +1012,147 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "lanBitrateKbps",
                         static_cast<std::uint64_t>(snapshot.lan_bitrate_kbps));
   append_json_str_field(json, "lanError", snapshot.lan_error);
+  append_json_u64_field(json, "streamId", snapshot.stream_id);
+  append_json_u64_field(json, "sessionGeneration", snapshot.session_generation);
+  append_json_u64_field(json, "clientReceiveFrames",
+                        snapshot.client_receive_frames);
+  append_json_u64_field(json, "clientReceiveWindowFrames",
+                        snapshot.client_receive_window_frames);
+  append_json_u64_field(json, "clientReceiveWindowElapsedNs",
+                        snapshot.client_receive_window_elapsed_ns);
+  append_json_double_field(json, "clientReceiveWindowFps",
+                           snapshot.client_receive_window_fps);
+  append_json_u64_field(json, "clientReceiveEpoch",
+                        snapshot.client_receive_epoch);
+  append_json_u64_field(json, "clientReceiveRollbackCount",
+                        snapshot.client_receive_rollback_count);
+  append_json_bool_field(json, "clientReceiveRollbackDetected",
+                         snapshot.client_receive_rollback_detected);
+  append_json_u64_field(json, "clientSubmitFrames",
+                        snapshot.client_submit_frames);
+  append_json_u64_field(json, "clientSubmitWindowFrames",
+                        snapshot.client_submit_window_frames);
+  append_json_u64_field(json, "clientSubmitWindowElapsedNs",
+                        snapshot.client_submit_window_elapsed_ns);
+  append_json_double_field(json, "clientSubmitWindowFps",
+                           snapshot.client_submit_window_fps);
+  append_json_u64_field(json, "clientSubmitEpoch",
+                        snapshot.client_submit_epoch);
+  append_json_u64_field(json, "clientSubmitRollbackCount",
+                        snapshot.client_submit_rollback_count);
+  append_json_bool_field(json, "clientSubmitRollbackDetected",
+                         snapshot.client_submit_rollback_detected);
+  append_json_u64_field(json, "clientRenderFrames",
+                        snapshot.client_render_frames);
+  append_json_u64_field(json, "clientRenderWindowFrames",
+                        snapshot.client_render_window_frames);
+  append_json_u64_field(json, "clientRenderWindowElapsedNs",
+                        snapshot.client_render_window_elapsed_ns);
+  append_json_double_field(json, "clientRenderWindowFps",
+                           snapshot.client_render_window_fps);
+  append_json_u64_field(json, "clientRenderEpoch",
+                        snapshot.client_render_epoch);
+  append_json_u64_field(json, "clientRenderRollbackCount",
+                        snapshot.client_render_rollback_count);
+  append_json_bool_field(json, "clientRenderRollbackDetected",
+                         snapshot.client_render_rollback_detected);
+  append_json_u64_field(json, "keyframeCount", snapshot.keyframe_count);
+  append_json_u64_field(json, "keyframeWindow", snapshot.keyframe_window);
+  append_json_u64_field(json, "keyframeEpoch", snapshot.keyframe_epoch);
+  append_json_u64_field(json, "keyframeRollbackCount",
+                        snapshot.keyframe_rollback_count);
+  append_json_bool_field(json, "keyframeRollbackDetected",
+                         snapshot.keyframe_rollback_detected);
+  append_json_u64_field(json, "mftCongestion", snapshot.mft_congestion);
+  append_json_u64_field(json, "mftCongestionWindow",
+                        snapshot.mft_congestion_window);
+  append_json_u64_field(json, "idrReject", snapshot.idr_reject);
+  append_json_u64_field(json, "idrRejectWindow", snapshot.idr_reject_window);
+  append_json_u64_field(json, "idrRejectEpoch", snapshot.idr_reject_epoch);
+  append_json_u64_field(json, "idrRejectRollbackCount",
+                        snapshot.idr_reject_rollback_count);
+  append_json_bool_field(json, "idrRejectRollbackDetected",
+                         snapshot.idr_reject_rollback_detected);
+  append_json_u64_field(json, "unrecoverable", snapshot.unrecoverable);
+  append_json_u64_field(json, "unrecoverableWindow",
+                        snapshot.unrecoverable_window);
+  append_json_u64_field(json, "unrecoverableEpoch",
+                        snapshot.unrecoverable_epoch);
+  append_json_u64_field(json, "unrecoverableRollbackCount",
+                        snapshot.unrecoverable_rollback_count);
+  append_json_bool_field(json, "unrecoverableRollbackDetected",
+                         snapshot.unrecoverable_rollback_detected);
+  append_json_u64_field(json, "udpBytesReceived",
+                        snapshot.udp_bytes_received);
+  append_json_u64_field(json, "udpDataBytesReceived",
+                        snapshot.udp_data_bytes_received);
+  append_json_u64_field(json, "udpFecBytesReceived",
+                        snapshot.udp_fec_bytes_received);
+  append_json_u64_field(json, "udpBytesWindow", snapshot.udp_bytes_window);
+  append_json_u64_field(json, "udpDataBytesWindow",
+                        snapshot.udp_data_bytes_window);
+  append_json_u64_field(json, "udpFecBytesWindow",
+                        snapshot.udp_fec_bytes_window);
+  append_json_u64_field(json, "tcpBytesReceived",
+                        snapshot.tcp_bytes_received);
+  append_json_u64_field(json, "tcpBytesSent", snapshot.tcp_bytes_sent);
+  append_json_u64_field(json, "tcpBytesWindow", snapshot.tcp_bytes_window);
+  append_json_u64_field(json, "tcpFallbackFrames",
+                        snapshot.tcp_fallback_frames);
+  append_json_u64_field(json, "tcpFallbackFramesWindow",
+                        snapshot.tcp_fallback_frames_window);
+  append_json_u64_field(json, "tcpVideoFrames", snapshot.tcp_video_frames);
+  append_json_u64_field(json, "tcpVideoFramesWindow",
+                        snapshot.tcp_video_frames_window);
+  append_json_double_field(json, "measuredBitrateKbps",
+                           snapshot.measured_bitrate_kbps);
+  append_json_u64_field(json, "targetBitrateKbps",
+                        snapshot.target_bitrate_kbps);
+  append_json_str_field(json, "targetBitrateSource",
+                        snapshot.target_bitrate_source);
+  append_json_u64_field(json, "recoveryRequests",
+                        snapshot.recovery_requests);
+  append_json_u64_field(json, "recoveryPeerRequests",
+                        snapshot.recovery_peer_requests);
+  append_json_u64_field(json, "recoveryCongestionRequests",
+                        snapshot.recovery_congestion_requests);
+  append_json_u64_field(json, "recoveryClientRequests",
+                        snapshot.recovery_client_requests);
+  append_json_u64_field(json, "recoveryCompleted",
+                        snapshot.recovery_completed);
+  append_json_u64_field(json, "recoverySuperseded",
+                        snapshot.recovery_superseded);
+  append_json_u64_field(json, "recoveryPending",
+                        snapshot.recovery_pending);
+  append_json_u64_field(json, "recoveryLastWaitNs",
+                        snapshot.recovery_last_wait_ns);
+  append_json_u64_field(json, "recoveryMaxWaitNs",
+                        snapshot.recovery_max_wait_ns);
+  append_json_u64_field(json, "recoveryEpoch", snapshot.recovery_epoch);
+  append_json_str_field(json, "recoveryLastSource",
+                        snapshot.recovery_last_source);
+  append_json_u64_field(json, "idrCooldownRejects",
+                        snapshot.idr_cooldown_rejects);
+  append_json_bool_field(json, "lastDisconnectValid",
+                         snapshot.last_disconnect_valid);
+  append_json_str_field(json, "lastDisconnectReason",
+                        snapshot.last_disconnect_reason);
+  append_json_u64_field(json, "lastDisconnectGeneration",
+                        snapshot.last_disconnect_generation);
+  append_json_u64_field(json, "lastDisconnectLinkId",
+                        snapshot.last_disconnect_link_id);
+  append_json_u64_field(json, "lastDisconnectAtUnixMs",
+                        snapshot.last_disconnect_at_unix_ms);
+  append_json_u64_field(json, "reconnectAttempts",
+                        snapshot.reconnect_attempts);
+  append_json_u64_field(json, "reconnectCompleted",
+                        snapshot.reconnect_completed);
+  append_json_u64_field(json, "reconnectLastDurationMs",
+                        snapshot.reconnect_last_duration_ms);
+  append_json_u64_field(json, "reconnectMaxDurationMs",
+                        snapshot.reconnect_max_duration_ms);
+  append_json_str_field(json, "reconnectLastSource",
+                        snapshot.reconnect_last_source);
   json.push_back('}');
   return env->NewStringUTF(json.c_str());
 }

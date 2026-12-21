@@ -28,6 +28,7 @@ inline constexpr std::uint64_t kDefaultPauseGraceTimeoutNs =
 inline constexpr std::size_t kDefaultVideoFragmentPayload = 32U * 1024U;
 inline constexpr std::size_t kMaxCapabilityItems = 8;
 inline constexpr std::size_t kMaxQueuedInputEvents = 256;
+inline constexpr std::size_t kMaxQueuedTextInputMessages = 64;
 inline constexpr std::size_t kMaxQueuedAudioFrames = 16;
 
 enum class VideoEncoder : std::uint8_t {

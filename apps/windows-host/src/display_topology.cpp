@@ -102,6 +102,71 @@ std::vector<TopologyDisplayItem> resolve_any_overlaps(
 
 }  // namespace
 
+void normalize_topology_primary_origin(
+    std::vector<TopologyDisplayItem>& items) {
+  const TopologyDisplayItem* primary = nullptr;
+  for (const auto& item : items) {
+    if (item.is_primary) {
+      primary = &item;
+      break;
+    }
+  }
+  if (primary == nullptr || (primary->x == 0.0 && primary->y == 0.0)) {
+    return;
+  }
+  const double dx = primary->x;
+  const double dy = primary->y;
+  for (auto& item : items) {
+    item.x = std::round(item.x - dx);
+    item.y = std::round(item.y - dy);
+  }
+}
+
+TopologyDragCommitSnapshot extract_topology_drag_commit(
+    const TopologyInteractionState& state) {
+  TopologyDragCommitSnapshot snapshot;
+  if (!state.dragging || state.preview.empty()) {
+    return snapshot;
+  }
+  if (!state.dragging_group &&
+      state.drag_candidate_id == kGhostPreviewDisplayId) {
+    const TopologyDisplayItem* primary = nullptr;
+    const TopologyDisplayItem* ghost = nullptr;
+    for (const auto& item : state.preview) {
+      if (item.is_primary) {
+        primary = &item;
+      }
+      if (item.id == kGhostPreviewDisplayId) {
+        ghost = &item;
+      }
+    }
+    if (primary != nullptr && ghost != nullptr) {
+      const int code = infer_cardinal_position_code(*primary, *ghost);
+      if (code >= 0 && code <= 3) {
+        snapshot.kind = TopologyCommitKind::SetDefaultPosition;
+        snapshot.default_position_code = code;
+      }
+    }
+    return snapshot;
+  }
+  snapshot.layout_items.reserve(state.preview.size());
+  for (const auto& item : state.preview) {
+    if (item.is_ghost_preview) {
+      continue;
+    }
+    snapshot.layout_items.push_back(item);
+  }
+  if (!snapshot.layout_items.empty()) {
+    normalize_topology_primary_origin(snapshot.layout_items);
+    snapshot.kind = TopologyCommitKind::ApplyLayout;
+  }
+  return snapshot;
+}
+
+void cancel_topology_interaction(TopologyInteractionState& state) {
+  state.reset();
+}
+
 TopologyViewport compute_topology_viewport(
     const std::vector<TopologyDisplayItem>& displays, double canvas_width,
     double canvas_height, double padding) {

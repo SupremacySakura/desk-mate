@@ -2,9 +2,11 @@
 
 #include "audio_player.hpp"
 #include "deskmate/platform/lan_client_service.hpp"
+#include "harmony_performance_diagnostics.hpp"
 #include "deskmate/session.hpp"
 #include "mic_capture_lifecycle.hpp"
 #include "mic_capturer.hpp"
+#include "session_reconnect_policy.hpp"
 #include "video_decoder.hpp"
 
 #include <atomic>
@@ -39,6 +41,7 @@ public:
     bool StartLan(const std::string &config_json);
     bool StopLan();
     std::string DiscoverLanHostsJson(int timeout_ms) const;
+    std::string ProbeLanHostJson(const std::string &target_ip, int timeout_ms) const;
     std::string GetLanTrustedHostsJson(const std::string &trust_store_path) const;
     bool ForgetLanHost(const std::string &trust_store_path,
                        const std::string &fingerprint) const;
@@ -92,6 +95,7 @@ public:
     using ClipboardCallback = std::function<void(const std::string &)>;
 
     ClipboardSendStatus SendClipboardText(const std::string &utf8);
+    bool SendTextInput(const std::string &utf8);
     void SetClipboardCallback(ClipboardCallback callback);
     std::string TakeClipboardText();
     void SetPreferredCodec(const std::string &codec);
@@ -121,8 +125,21 @@ private:
     void DrainLanVideo(platform::LanClientSession &lan_client);
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
+    void RequestIdrForObservation(platform::RecoveryRequestSource source);
+    void ObserveRecoveryId(platform::RecoveryRequestSource source,
+                           std::uint64_t now_ns);
+    void ObserveAutoRecovery(platform::RecoveryRequestSource source,
+                             std::uint64_t now_ns);
+    void NoteDisconnectForObservation(std::string reason);
+    void ObservePerformance(std::uint64_t now_ns,
+                            const VideoDecoder::Stats &decoder_stats,
+                            std::uint64_t session_rx_bytes,
+                            const platform::LanClientStats *lan_stats);
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
+    IdrRequestResult RequestLanIdrIfAllowed(
+        std::int64_t now_ns, const char *source,
+        platform::RecoveryRequestSource obs_source);
     void TriggerRuntimeMain10Fallback(const char *reason);
     void DrainVideo();
     void DrainAudio();
@@ -132,6 +149,7 @@ private:
     void EnqueueMicControlLocked(const protocol::MicControlMessage &msg);
     void StopMicCaptureInternal();
     void PumpTimer();
+    void DrainOrderedInputAndText();
 
     mutable std::mutex mutex_;
     std::thread worker_;
@@ -183,18 +201,23 @@ private:
     bool foreground_recovery_requested_ = false;
     bool pending_decoder_recovery_ = false;
     const char *pending_decoder_recovery_reason_ = nullptr;
+    std::uint64_t next_outbound_input_seq_ = 0;
     std::deque<protocol::InputEvent> input_queue_;
+    std::deque<std::uint64_t> input_seq_queue_;
     std::deque<protocol::PenInputEvent> pen_input_queue_;
     std::uint64_t frames_received_ = 0;
+    std::uint64_t frames_transport_received_ = 0;
+    std::uint64_t tcp_video_payload_bytes_ = 0;
     std::uint64_t frames_dropped_ = 0;
     std::uint64_t rx_bytes_ = 0;
     std::uint64_t input_events_sent_ = 0;
     std::uint64_t input_events_rejected_ = 0;
     std::uint64_t decoder_opens_ = 0;
     std::uint64_t decoder_recoveries_ = 0;
-    std::uint64_t stall_last_received_ = 0;
-    std::uint64_t stall_last_rendered_ = 0;
-    std::chrono::steady_clock::time_point stall_since_{};
+    std::uint64_t performance_generation_ = 0;
+    std::uint64_t performance_rx_baseline_bytes_ = 0;
+    std::uint64_t session_idr_rejects_ = 0;
+    RenderStallRecoveryPolicy render_stall_policy_{};
     std::chrono::steady_clock::time_point last_decoder_recovery_{};
     std::uint64_t sessions_started_ = 0;
     std::uint64_t worker_exits_ = 0;
@@ -221,6 +244,8 @@ private:
     std::int64_t clock_offset_us_ = 0;
     std::chrono::steady_clock::time_point last_clock_sync_{};
     VideoDecoder::Stats decoder_stats_{};
+    mutable HarmonyPerformanceDiagnostics performance_diagnostics_{};
+    std::uint64_t observed_recovery_id_{0};
 
     std::atomic<bool> has_pending_touchbar_{false};
     std::deque<protocol::ReceivedTouchBarMessage> touchbar_outbound_queue_;
@@ -239,6 +264,9 @@ private:
 
     std::atomic<bool> has_pending_clipboard_{false};
     std::deque<std::string> clipboard_outbound_queue_;
+    std::atomic<bool> has_pending_text_input_{false};
+    std::deque<std::string> text_input_outbound_queue_;
+    std::deque<std::uint64_t> text_input_seq_queue_;
     std::deque<std::string> clipboard_inbound_queue_;
     bool clipboard_sync_negotiated_ = false;
     mutable std::mutex clipboard_cb_mutex_;
@@ -255,6 +283,9 @@ private:
     std::uint64_t lan_unrecoverable_ = 0;
     std::uint32_t lan_bitrate_kbps_ = 0;
     std::string lan_error_;
+    LanStallRecoveryWatchdog lan_stall_watchdog_{};
+    LanVideoRecoveryCoordinator lan_recovery_coordinator_{};
+    std::uint64_t lan_last_rendered_seen_ = 0;
     mutable std::mutex lan_session_mutex_;
     platform::LanClientSession *active_lan_session_ = nullptr;
 };

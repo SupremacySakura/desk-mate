@@ -3,6 +3,7 @@ import {
   ACCENT_PRESET_STORAGE_KEY,
   APPEARANCE_MODE_STORAGE_KEY,
   CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
   OinkPalette,
   RADIUS_CARD,
   resolveOinkPalette,
@@ -174,8 +175,12 @@ export struct ModeGridView {
     return false;
   }
 
+  private isCompactLayout(): boolean {
+    return this.isPhone || this.compact;
+  }
+
   private gridRows(specs: Array<ModeCoverSpec>): Array<Array<ModeCoverSpec>> {
-    const cols: number = this.compact ? 2 : 4;
+    const cols: number = 2;
     const rows: Array<Array<ModeCoverSpec>> = [];
     for (let i: number = 0; i < specs.length; i += cols) {
       rows.push(specs.slice(i, i + cols));
@@ -226,42 +231,61 @@ export struct ModeGridView {
   private modeGridCard(spec: ModeCoverSpec) {
     Column() {
       Stack({ alignContent: Alignment.Center }) {
-        StudioGlyph({
-          name: spec.glyph,
-          glyphSize: 32,
-          color: '#FFFFFF',
-          strokeWidth: 1.75
-        })
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: spec.glyph,
+            glyphSize: this.isCompactLayout() ? 30 : 42,
+            color: '#FFFFFF',
+            strokeWidth: this.isCompactLayout() ? 1.75 : 1.65
+          })
+        }
+        .width(this.isCompactLayout() ? 54 : 74)
+        .height(this.isCompactLayout() ? 54 : 74)
+        .borderRadius(999)
+        .backgroundColor('#22FFFFFF')
+        .border({ width: 1, color: '#33FFFFFF' })
 
         if (this.isModeRunning(spec.id)) {
-          Row({ space: 4 }) {
+          Row({ space: 5 }) {
             Row()
-              .width(6)
-              .height(6)
-              .borderRadius(3)
+              .width(6.5)
+              .height(6.5)
+              .borderRadius(4)
               .backgroundColor(this.theme().online)
             Text('运行中')
-              .fontSize(10)
+              .fontSize(this.isCompactLayout() ? 10 : 11)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.theme().online)
           }
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(12)
-          .backgroundColor('#C71B1C22')
-          .position({ x: 8, y: 8 })
+          .padding({
+            left: this.isCompactLayout() ? 8 : 10,
+            right: this.isCompactLayout() ? 8 : 10,
+            top: this.isCompactLayout() ? 3 : 4,
+            bottom: this.isCompactLayout() ? 3 : 4
+          })
+          .borderRadius(999)
+          .backgroundColor('#D91B1A18')
+          .border({ width: 0.8, color: '#26FFFFFF' })
+          .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
         } else if (!this.isModeAvailable(spec.id)) {
           Text(this.modeUnavailableTag(spec.id))
-            .fontSize(10)
+            .fontSize(this.isCompactLayout() ? 10 : 11)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FDE68A')
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .borderRadius(12)
-            .backgroundColor('#C71B1C22')
-            .position({ x: 8, y: 8 })
+            .padding({
+              left: this.isCompactLayout() ? 8 : 10,
+              right: this.isCompactLayout() ? 8 : 10,
+              top: this.isCompactLayout() ? 3 : 4,
+              bottom: this.isCompactLayout() ? 3 : 4
+            })
+            .borderRadius(999)
+            .backgroundColor('#D91B1A18')
+            .border({ width: 0.8, color: '#33FDE68A' })
+            .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
         }
       }
       .width('100%')
-      .height(112)
+      .height(this.isCompactLayout() ? 112 : 168)
       .linearGradient({
         angle: 135,
         colors: [
@@ -270,15 +294,29 @@ export struct ModeGridView {
         ]
       })
 
-      Text(spec.title)
-        .fontSize(13)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
-        .textAlign(TextAlign.Center)
-        .padding({ top: 10, bottom: 10, left: 8, right: 8 })
-        .width('100%')
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Column({ space: this.isCompactLayout() ? 3 : 4 }) {
+        Text(spec.title)
+          .fontSize(this.isCompactLayout() ? 14 : 16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(this.modeSubtitle(spec))
+          .fontSize(this.isCompactLayout() ? 11.5 : 12.5)
+          .fontColor(this.theme().text2)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({
+        top: this.isCompactLayout() ? 10 : 14,
+        bottom: this.isCompactLayout() ? 12 : 15,
+        left: this.isCompactLayout() ? 12 : 16,
+        right: this.isCompactLayout() ? 12 : 16
+      })
     }
     .width('100%')
     .backgroundColor(this.theme().card)
@@ -289,7 +327,7 @@ export struct ModeGridView {
     })
     .opacity(this.isModeAvailable(spec.id) ? 1.0 : 0.56)
     .clip(true)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.975 })
     .onClick(() => this.onSelectMode(spec.id))
   }
 
@@ -422,7 +460,7 @@ export struct ModeGridView {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .constraintSize({ maxWidth: 1040 })
+      .constraintSize({ maxWidth: 960 })
       .padding({
         left: 18,
         right: 18,
@@ -442,11 +480,11 @@ export struct ModeGridView {
             }
             .width('100%')
           } else {
-            Column({ space: 12 }) {
+            Column({ space: this.isCompactLayout() ? 12 : 16 }) {
               ForEach(
                 this.gridRows(this.visibleSpecs()),
                 (row: Array<ModeCoverSpec>, rowIndex: number) => {
-                  Row({ space: 12 }) {
+                  Row({ space: this.isCompactLayout() ? 12 : 16 }) {
                     ForEach(
                       row,
                       (spec: ModeCoverSpec) => {
@@ -456,71 +494,26 @@ export struct ModeGridView {
                         .layoutWeight(1)
                       },
                       (spec: ModeCoverSpec) =>
-                        `grid:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.themeKey()}`
+                        `grid:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${this.themeKey()}`
                     )
+                    if (row.length < 2) {
+                      Column().layoutWeight(1)
+                    }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Top)
                 },
                 (row: Array<ModeCoverSpec>, rowIndex: number) =>
-                  `mode-grid-row-${this.compact ? '2' : '4'}-${rowIndex}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.themeKey()}`
+                  `mode-grid-row-2-${rowIndex}:${this.isCompactLayout() ? 1 : 0}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.themeKey()}`
               )
             }
             .width('100%')
           }
-
-          // Active session quick utility strip (clipboard / mic / disconnect)
-          if (this.linkState === 'connected' && !this.disconnected) {
-            Row({ space: 10 }) {
-              if (this.hostSupportsClipboardSync) {
-                PasteButton({
-                  icon: PasteIconStyle.LINES,
-                  text: PasteDescription.PASTE,
-                  buttonType: ButtonType.Capsule
-                })
-                  .iconSize(13)
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.theme().onInv)
-                  .iconColor(this.theme().onInv)
-                  .backgroundColor(this.theme().inv)
-                  .padding({ left: 12, right: 12, top: 7, bottom: 7 })
-                  .textIconSpace(5)
-                  .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-                    this.onSendClipboard(result);
-                  })
-              }
-
-              if (this.micActive) {
-                Button(this.micMuted ? '取消静音' : '麦克风静音', { type: ButtonType.Capsule })
-                  .height(32)
-                  .padding({ left: 12, right: 12 })
-                  .fontSize(12)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.micMuted ? this.theme().primaryDeep : this.theme().text)
-                  .backgroundColor(this.micMuted ? this.theme().primarySoft : this.theme().well)
-                  .onClick(() => this.onToggleMicMute())
-              }
-
-              Blank()
-
-              Button('断开连接', { type: ButtonType.Capsule })
-                .height(32)
-                .padding({ left: 12, right: 12 })
-                .fontSize(12)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.theme().text2)
-                .backgroundColor(this.theme().well)
-                .onClick(() => this.onDisconnect())
-            }
-            .width('100%')
-            .padding({ top: 4 })
-            .alignItems(VerticalAlign.Center)
-          }
         }
         .width('100%')
-        .constraintSize({ maxWidth: 1040 })
-        .padding({ left: 18, right: 18, top: 4, bottom: 16 })
+        .constraintSize({ maxWidth: 960, minHeight: (!this.listMode && !this.isCompactLayout()) ? '100%' : 0 })
+        .justifyContent((!this.listMode && !this.isCompactLayout()) ? FlexAlign.Center : FlexAlign.Start)
+        .padding({ left: 18, right: 18, top: 8, bottom: 16 })
       }
       .width('100%')
       .layoutWeight(1)
@@ -528,44 +521,136 @@ export struct ModeGridView {
       .edgeEffect(EdgeEffect.Spring)
       .scrollBar(BarState.Off)
 
-      // Bottom channel & gesture status bar
-      Row({ space: 8 }) {
-        Row({ space: 6 }) {
-          Text('通道')
-            .fontSize(11.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.theme().primaryDeep)
-          Text(`· ${this.channelSummary()}`)
-            .fontSize(11.5)
-            .fontColor(this.theme().text)
-            .fontFeature('"tnum" 1')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .layoutWeight(1)
-
-        Text(this.gestureSummary())
-          .fontSize(11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().onlineText)
-          .flexShrink(0)
-      }
-      .width('100%')
-      .constraintSize({ maxWidth: 1004 })
-      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-      .margin({
-        left: 18,
-        right: 18,
-        bottom: Math.max(16, this.safeBottomVp + 10)
-      })
-      .backgroundColor(this.theme().card)
-      .border({ width: 1, color: this.theme().border })
-      .borderRadius(14)
-      .alignItems(VerticalAlign.Center)
+      // Unified bottom device status & quick actions card
+      this.bottomControlCard()
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.theme().bg)
     .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  private bottomStatusInfo() {
+    Column({ space: 3 }) {
+      Row({ space: 6 }) {
+        Text('通道')
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.theme().primaryDeep)
+        Text(`· ${this.channelSummary()}`)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text)
+          .fontFeature('"tnum" 1')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(this.gestureSummary())
+        .fontSize(11.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.theme().onlineText)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(this.isCompactLayout() ? 0 : 1)
+    .width(this.isCompactLayout() ? '100%' : undefined)
+  }
+
+  @Builder
+  private bottomQuickActions() {
+    Row({ space: 8 }) {
+      if (this.hostSupportsClipboardSync) {
+        PasteButton({
+          icon: PasteIconStyle.LINES,
+          text: PasteDescription.PASTE,
+          buttonType: ButtonType.Capsule
+        })
+          .iconSize(13)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().onPrimary)
+          .iconColor(this.theme().onPrimary)
+          .backgroundColor(this.theme().primary)
+          .height(34)
+          .padding({ left: 13, right: 13, top: 6, bottom: 6 })
+          .textIconSpace(5)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            this.onSendClipboard(result);
+          })
+      }
+
+      if (this.micActive) {
+        Button(this.micMuted ? '取消静音' : '麦克风静音', { type: ButtonType.Capsule })
+          .height(34)
+          .padding({ left: 13, right: 13 })
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.micMuted ? this.theme().primaryDeep : this.theme().text)
+          .backgroundColor(this.micMuted ? this.theme().primarySoft : this.theme().well)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => this.onToggleMicMute())
+      }
+
+      Button('断开连接', { type: ButtonType.Capsule })
+        .height(34)
+        .padding({ left: 14, right: 14 })
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.theme().danger)
+        .backgroundColor(this.theme().dangerSoft)
+        .border({ width: 1, color: hexWithAlpha(this.theme().danger, 0x40) })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => this.onDisconnect())
+    }
+    .alignItems(VerticalAlign.Center)
+    .justifyContent(this.isCompactLayout() ? FlexAlign.End : FlexAlign.Center)
+    .width(this.isCompactLayout() ? '100%' : undefined)
+    .flexShrink(0)
+  }
+
+  @Builder
+  private bottomControlCard() {
+    Column() {
+      Column() {
+        if (this.isCompactLayout()) {
+          Column({ space: 10 }) {
+            this.bottomStatusInfo()
+            if (this.linkState === 'connected' && !this.disconnected) {
+              Divider().color(this.theme().divider).strokeWidth(0.8)
+              this.bottomQuickActions()
+            }
+          }
+          .width('100%')
+        } else {
+          Row({ space: 14 }) {
+            this.bottomStatusInfo()
+            if (this.linkState === 'connected' && !this.disconnected) {
+              this.bottomQuickActions()
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .backgroundColor(this.theme().card)
+      .border({ width: 1, color: this.theme().border })
+      .borderRadius(RADIUS_CARD)
+    }
+    .width('100%')
+    .constraintSize({ maxWidth: 960 })
+    .padding({
+      left: 18,
+      right: 18,
+      top: 4,
+      bottom: Math.max(16, this.safeBottomVp + 10)
+    })
   }
 }

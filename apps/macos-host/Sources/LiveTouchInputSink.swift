@@ -13,7 +13,15 @@ final class LiveTouchInputSink: TouchInputSink {
     }
 
     func warpCursor(to point: CGPoint) {
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &displayID, &count) == .success && count > 0 {
+            let bounds = CGDisplayBounds(displayID)
+            let local = CGPoint(x: point.x - bounds.origin.x, y: point.y - bounds.origin.y)
+            CGDisplayMoveCursorToPoint(displayID, local)
+        }
         CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
     }
 
     func currentCursorLocation() -> CGPoint? {

@@ -606,6 +606,45 @@ extension HostWindow {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         addInfoRow(label: "局域网 IP", value: ipText)
+                        if lan.localIps.count > 1 {
+                            VStack(alignment: .leading, spacing: 5) {
+                                ForEach(lan.localIps, id: \.self) { ip in
+                                    let isSelected = (ip == lan.localIp)
+                                    let tag = Self.lanIpTag(ip)
+                                    Button {
+                                        selectLanIp(ip)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Text(tag)
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(isSelected ? theme.accentDeepColor : StudioPalette.text3)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                        .fill(isSelected ? theme.accentSoftColor : StudioPalette.well)
+                                                )
+                                            Text(ip)
+                                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                                .foregroundStyle(isSelected ? StudioPalette.text : StudioPalette.text2)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(isSelected ? StudioPalette.card : StudioPalette.card.opacity(0.45))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(isSelected ? theme.accentColor : StudioPalette.line, lineWidth: isSelected ? 1.2 : 0.8)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
                         addInfoRow(label: "监听端口", value: "\(lan.tcpPort)")
                         addInfoRow(label: "Bonjour", value: lan.bonjourStatus)
                     }
@@ -675,6 +714,22 @@ extension HostWindow {
             .padding(.top, 8)
             .padding(.bottom, 16)
         }
+    }
+
+    private static func lanIpTag(_ ip: String) -> String {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        if parts.count == 4 {
+            if parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127 {
+                return "Tailscale"
+            }
+            if parts[0] == 10 || (parts[0] == 172 && parts[1] >= 16 && parts[1] <= 31) || (parts[0] == 192 && parts[1] == 168) {
+                return "局域网"
+            }
+            if parts[0] == 169 && parts[1] == 254 {
+                return "链路"
+            }
+        }
+        return "私网"
     }
 
     private func addInfoRow(label: String, value: String) -> some View {

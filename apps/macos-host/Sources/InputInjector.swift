@@ -336,12 +336,12 @@ final class TouchInputEngine {
         switch currentMode {
         case .compatibleGestures:
             if let pending = pendingSingle, (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: now)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: now)
             }
         case .nativeTouch:
             if !sink.virtualHIDAvailable(for: .nativeTouch),
                let pending = pendingSingle, (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: now)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: now)
             }
         case .virtualTrackpad:
             // Handled by quartzTrackpad.tick(...) above.
@@ -431,6 +431,10 @@ final class TouchInputEngine {
         }
 
         let point = mapPoint(event.x, event.y, in: displayBounds)
+
+        if isHoverOrActive {
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds)
+        }
 
         if !penInProximity || penIsEraser != isEraser {
             if penInProximity {
@@ -750,9 +754,7 @@ final class TouchInputEngine {
             twoFingerDidScroll = false
             scrollRemainderX = 0
             scrollRemainderY = 0
-            sink.warpCursor(to: targetPoint)
-            sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-            lastCursorPoint = targetPoint
+            ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds, alwaysWarp: true)
             return true
         }
 
@@ -765,9 +767,7 @@ final class TouchInputEngine {
         if !twoFingerDidScroll && (twoFingerLockedPinch || (distChangePts > 14.0 && distChangePts > centerPts * 1.15)) {
             twoFingerLockedPinch = true
             if !canvasMagnifyActive {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                lastCursorPoint = targetPoint
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds, alwaysWarp: true)
                 sink.postMagnify(at: targetPoint, magnification: 0.0, phase: .began)
                 canvasMagnifyActive = true
             }
@@ -791,10 +791,7 @@ final class TouchInputEngine {
             twoFingerPrevMidNorm = (mx, my)
             canvasPrevDistPts = distPts
 
-            if lastCursorPoint == nil || !displayBounds.contains(lastCursorPoint!) {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-            }
+            ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
             lastCursorPoint = targetPoint
 
             scrollRemainderY += Double(dyNorm) * Double(displayBounds.height) * 1.25
@@ -1003,12 +1000,12 @@ final class TouchInputEngine {
                       !gestureCooldownUntilZero, maxFingersInGesture <= 1,
                       (now - pending.startTime) < 0.26 {
                 let cursor = currentTrackpadCursor(in: displayBounds)
-                performLeftClick(at: cursor, now: now)
+                performLeftClick(at: cursor, displayBounds: displayBounds, now: now)
             } else if twoFingerActive, maxFingersInGesture == 2, !gestureCooldownUntilZero,
                       !twoFingerDidScroll, !twoFingerLockedPinch,
                       (now - twoFingerStartTime) < 0.30 {
                 let cursor = currentTrackpadCursor(in: displayBounds)
-                performRightClick(at: cursor)
+                performRightClick(at: cursor, displayBounds: displayBounds)
             }
             resetGestureTrackingOnly()
             return true
@@ -1151,12 +1148,12 @@ final class TouchInputEngine {
                 sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 singleDragging = false
             } else if let pending = pendingSingle, !gestureCooldownUntilZero, maxFingersInGesture <= 1 {
-                performLeftClick(at: pending.startPoint, now: now)
+                performLeftClick(at: pending.startPoint, displayBounds: displayBounds, now: now)
             } else if twoFingerActive, maxFingersInGesture == 2, !gestureCooldownUntilZero,
                       !twoFingerDidScroll, !twoFingerLockedPinch,
                       (now - twoFingerStartTime) < 0.30 {
                 let tapPt = mapPoint(twoFingerStartMidNorm.x, twoFingerStartMidNorm.y, in: displayBounds)
-                performRightClick(at: tapPt)
+                performRightClick(at: tapPt, displayBounds: displayBounds)
             }
             resetGestureTrackingOnly()
             return true
@@ -1228,7 +1225,7 @@ final class TouchInputEngine {
         } else if let pending = pendingSingle, pending.id == c.id {
             let travel = hypot(point.x - pending.startPoint.x, point.y - pending.startPoint.y)
             if travel >= 8.0 || (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: pending.startTime)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: pending.startTime)
                 if singleDragging && point != pending.startPoint {
                     let dx = Int64((point.x - pending.startPoint.x).rounded())
                     let dy = Int64((point.y - pending.startPoint.y).rounded())
@@ -1249,12 +1246,10 @@ final class TouchInputEngine {
         return true
     }
 
-    private func commitSinglePressIfNeeded(now: TimeInterval) {
+    private func commitSinglePressIfNeeded(displayBounds: CGRect, now: TimeInterval) {
         guard let pending = pendingSingle, !singleDragging else { return }
         clickCount = nextClickCount(at: pending.startPoint, now: now)
-        lastCursorPoint = pending.startPoint
-        sink.warpCursor(to: pending.startPoint)
-        sink.postMouse(type: .mouseMoved, at: pending.startPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+        ensureCursorInDisplay(at: pending.startPoint, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .leftMouseDown, at: pending.startPoint, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         singleDragging = true
         pendingSingle = nil
@@ -1295,6 +1290,10 @@ final class TouchInputEngine {
 
         if !twoFingerDidScroll && (twoFingerLockedPinch || (distChangePts > 22.0 && distChangePts > centerPts * 1.25)) {
             twoFingerLockedPinch = true
+            if scrollLocation == nil {
+                let targetPoint = mapPoint(mx, my, in: displayBounds)
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
+            }
             if twoFingerPinchRefDistNorm > 0.001 {
                 let ratio = normDist / twoFingerPinchRefDistNorm
                 let delta = normDist - twoFingerPinchRefDistNorm
@@ -1317,10 +1316,8 @@ final class TouchInputEngine {
             twoFingerPrevMidNorm = (mx, my)
 
             let targetPoint = scrollLocation ?? mapPoint(mx, my, in: displayBounds)
-            if scrollLocation == nil && (lastCursorPoint == nil || !displayBounds.contains(lastCursorPoint!)) {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                lastCursorPoint = targetPoint
+            if scrollLocation == nil {
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
             }
 
             scrollRemainderY += Double(dyNorm) * Double(displayBounds.height) * 1.25
@@ -1384,8 +1381,7 @@ final class TouchInputEngine {
             if isTrackpadCoords {
                 trackpadCursor = startPt
             } else {
-                sink.warpCursor(to: startPt)
-                sink.postMouse(type: .mouseMoved, at: startPt, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+                ensureCursorInDisplay(at: startPt, displayBounds: displayBounds, alwaysWarp: true)
             }
             sink.postMouse(type: .leftMouseDown, at: startPt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
             multiFingerDragActive = true
@@ -1504,9 +1500,7 @@ final class TouchInputEngine {
         let point = mapPoint(c.normX, c.normY, in: displayBounds)
         if !singleDragging {
             clickCount = nextClickCount(at: point, now: now)
-            lastCursorPoint = point
-            sink.warpCursor(to: point)
-            sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
             sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
             singleDragging = true
         } else if lastCursorPoint != point {
@@ -1530,10 +1524,8 @@ final class TouchInputEngine {
             let point = mapPoint(event.x, event.y, in: displayBounds)
             clickCount = nextClickCount(at: point, now: now)
             legacyLastPoint = point
-            lastCursorPoint = point
             legacyPrimaryDown = true
-            sink.warpCursor(to: point)
-            sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
             sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
             return true
         case .touchMove:
@@ -1561,11 +1553,8 @@ final class TouchInputEngine {
             return true
         case .scroll:
             let point = mapPoint(event.x, event.y, in: displayBounds)
-            if legacyLastPoint == nil || !displayBounds.contains(legacyLastPoint!) {
-                sink.warpCursor(to: point)
-                sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                legacyLastPoint = point
-            }
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds)
+            legacyLastPoint = point
             scrollRemainderY += Double(event.dy) * Double(displayBounds.height) * 1.25
             scrollRemainderX += Double(event.dx) * Double(displayBounds.width) * 1.25
             let vertical = Int32(scrollRemainderY.rounded(.towardZero))
@@ -1582,19 +1571,28 @@ final class TouchInputEngine {
 
     // MARK: - Pointer & Coordinate Helpers
 
-    private func performLeftClick(at point: CGPoint, now: TimeInterval) {
+    private func ensureCursorInDisplay(
+        at targetPoint: CGPoint,
+        displayBounds: CGRect,
+        alwaysWarp: Bool = false
+    ) {
+        let liveCursor = sink.currentCursorLocation() ?? lastCursorPoint
+        if alwaysWarp || liveCursor == nil || !displayBounds.contains(liveCursor!) {
+            sink.warpCursor(to: targetPoint)
+            sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            lastCursorPoint = targetPoint
+        }
+    }
+
+    private func performLeftClick(at point: CGPoint, displayBounds: CGRect, now: TimeInterval) {
         clickCount = nextClickCount(at: point, now: now)
-        lastCursorPoint = point
-        sink.warpCursor(to: point)
-        sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+        ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
     }
 
-    private func performRightClick(at point: CGPoint) {
-        lastCursorPoint = point
-        sink.warpCursor(to: point)
-        sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+    private func performRightClick(at point: CGPoint, displayBounds: CGRect) {
+        ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .rightMouseDown, at: point, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
         sink.postMouse(type: .rightMouseUp, at: point, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
     }
@@ -1790,6 +1788,52 @@ final class TouchInputEngine {
         pressedConsumerUsages.removeAll()
         heldModifierSnapshotMask = 0
         activeModifierFlags = []
+    }
+
+    static func splitUtf16Chunks(_ text: String, maxCodeUnits: Int = 20) -> [[UniChar]] {
+        guard !text.isEmpty, maxCodeUnits > 0 else { return [] }
+        let codeUnits = Array(text.utf16)
+        var chunks: [[UniChar]] = []
+        var index = 0
+        while index < codeUnits.count {
+            var end = min(index + maxCodeUnits, codeUnits.count)
+            if end < codeUnits.count {
+                let last = codeUnits[end - 1]
+                let next = codeUnits[end]
+                // Never split a UTF-16 surrogate pair across chunk boundaries.
+                if (0xD800...0xDBFF).contains(last) &&
+                   (0xDC00...0xDFFF).contains(next) &&
+                   (end - index) > 1 {
+                    end -= 1
+                }
+            }
+            chunks.append(Array(codeUnits[index..<end]))
+            index = end
+        }
+        return chunks
+    }
+
+    func injectText(_ text: String) {
+        guard !text.isEmpty else { return }
+        guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { return }
+        let chunks = Self.splitUtf16Chunks(text, maxCodeUnits: 20)
+        guard !chunks.isEmpty else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        for chunk in chunks {
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                continue
+            }
+            keyDown.flags = []
+            keyUp.flags = []
+            chunk.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                keyDown.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                keyUp.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+            }
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
     }
 
     private func modifierFlag(forKeyCode code: CGKeyCode) -> CGEventFlags? {

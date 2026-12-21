@@ -45,6 +45,7 @@ struct HostWindow: View {
     let setAutoStartService: (Bool) -> Void
     let setAutoConnectOnPlug: (Bool) -> Void
     let setLanEnabled: (Bool) -> Void
+    let selectLanIp: (String) -> Void
     let refreshLanPairing: () -> Void
     let clearLanTrustedDevices: () -> Void
     let setIdleFrameRatePolicy: (IdleFrameRatePolicy) -> Void

@@ -73,6 +73,134 @@ final class LanClientPolicy {
         }
     }
 
+    /**
+     * Pure-Java state machine guarding manual LAN unicast probes against stale
+     * callbacks, dialog close/reopen races, Activity teardown, and IP edits.
+     */
+    static final class ManualLanProbeState {
+        private long requestGen;
+        private boolean dialogOpen;
+        private boolean probing;
+        private long activeProbeGen;
+        private String activeProbeIp = "";
+        private String boundIp = "";
+        private int boundPort = DEFAULT_TCP_PORT;
+        private String boundFingerprint = "";
+        private String boundHostName = "";
+
+        private static String norm(String raw) {
+            return raw != null ? raw.trim() : "";
+        }
+
+        void onDialogOpened(String prefillIp, int prefillPort, String prefillTitle) {
+            requestGen++;
+            dialogOpen = true;
+            probing = false;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            final String ip = norm(prefillIp);
+            final String title = norm(prefillTitle);
+            if (!ip.isEmpty() && !title.isEmpty()) {
+                boundIp = ip;
+                boundPort = prefillPort > 0 && prefillPort <= 65535 ? prefillPort : DEFAULT_TCP_PORT;
+                boundFingerprint = "";
+                boundHostName = title;
+            } else {
+                clearBoundMetadata();
+            }
+        }
+
+        void onDialogClosed() {
+            dialogOpen = false;
+            probing = false;
+            requestGen++;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            clearBoundMetadata();
+        }
+
+        boolean onIpChanged(String newRawIp) {
+            final String nextIp = norm(newRawIp);
+            final boolean changedFromBound = !boundIp.isEmpty() && !boundIp.equals(nextIp);
+            final boolean changedFromActive = probing && !activeProbeIp.equals(nextIp);
+            if (changedFromBound || changedFromActive) {
+                clearBoundMetadata();
+                probing = false;
+                requestGen++;
+                activeProbeGen = 0L;
+                activeProbeIp = "";
+                return true;
+            }
+            return false;
+        }
+
+        long beginProbe(String rawIp) {
+            final String ip = norm(rawIp);
+            if (!dialogOpen || ip.isEmpty()) {
+                return 0L;
+            }
+            requestGen++;
+            probing = true;
+            activeProbeGen = requestGen;
+            activeProbeIp = ip;
+            return activeProbeGen;
+        }
+
+        boolean canApplyProbeResult(long token, String currentRawIp) {
+            if (!dialogOpen || token <= 0L || token != requestGen || token != activeProbeGen) {
+                return false;
+            }
+            return activeProbeIp.equals(norm(currentRawIp));
+        }
+
+        boolean applyProbeResult(long token, String currentRawIp, LanHostEntry hit) {
+            if (!canApplyProbeResult(token, currentRawIp)) {
+                return false;
+            }
+            probing = false;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            if (hit != null) {
+                boundIp = norm(hit.ip);
+                boundPort = hit.port > 0 && hit.port <= 65535 ? hit.port : DEFAULT_TCP_PORT;
+                boundFingerprint = norm(hit.fingerprint);
+                boundHostName = norm(hit.hostName);
+            } else {
+                clearBoundMetadata();
+            }
+            return true;
+        }
+
+        boolean isProbing() {
+            return probing;
+        }
+
+        String getBoundIp() {
+            return boundIp;
+        }
+
+        int getBoundPort() {
+            return boundPort;
+        }
+
+        String getBoundFingerprintFor(String submittedRawIp) {
+            final String ip = norm(submittedRawIp);
+            return (!boundIp.isEmpty() && boundIp.equals(ip)) ? boundFingerprint : "";
+        }
+
+        String getBoundHostNameFor(String submittedRawIp) {
+            final String ip = norm(submittedRawIp);
+            return (!boundIp.isEmpty() && boundIp.equals(ip)) ? boundHostName : "";
+        }
+
+        private void clearBoundMetadata() {
+            boundIp = "";
+            boundPort = DEFAULT_TCP_PORT;
+            boundFingerprint = "";
+            boundHostName = "";
+        }
+    }
+
     private LanClientPolicy() {}
 
     static String normalizeOsTag(String raw) {
@@ -268,6 +396,60 @@ final class LanClientPolicy {
             out[i] = val;
         }
         return out;
+    }
+
+    /**
+     * Strict numeric IPv4 check for RFC 6598 CGNAT / Tailscale range (100.64.0.0/10).
+     */
+    static boolean isCgnatTailscaleIpv4(String rawIp) {
+        if (rawIp == null) {
+            return false;
+        }
+        final String ip = rawIp.trim();
+        if (ip.isEmpty() || ip.length() > 15) {
+            return false;
+        }
+        final int[] octets = new int[4];
+        int part = 0;
+        int idx = 0;
+        final int len = ip.length();
+        while (idx < len && part < 4) {
+            int digits = 0;
+            int val = 0;
+            final int start = idx;
+            while (idx < len && ip.charAt(idx) != '.') {
+                final char c = ip.charAt(idx);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                val = val * 10 + (c - '0');
+                digits++;
+                if (digits > 3 || val > 255) {
+                    return false;
+                }
+                idx++;
+            }
+            if (digits == 0) {
+                return false;
+            }
+            if (digits > 1 && ip.charAt(start) == '0') {
+                return false;
+            }
+            octets[part++] = val;
+            if (idx < len) {
+                if (ip.charAt(idx) != '.' || part >= 4) {
+                    return false;
+                }
+                idx++;
+                if (idx == len) {
+                    return false;
+                }
+            }
+        }
+        if (part != 4 || idx != len) {
+            return false;
+        }
+        return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127;
     }
 
     static boolean isPrivateLanAddress(String rawIp, boolean allowLoopback) {
@@ -498,26 +680,54 @@ final class LanClientPolicy {
     }
 
     static String formatLanError(String rawError) {
-        if (rawError == null || rawError.trim().isEmpty()) {
+        return formatLanError(rawError, "", "");
+    }
+
+    static String formatLanError(String code, String detail, String targetIp) {
+        final String c = code != null ? code.trim() : "";
+        final String d = detail != null ? detail.trim() : "";
+        if (c.isEmpty() && d.isEmpty()) {
             return "";
         }
-        final String lower = rawError.trim().toLowerCase(Locale.US);
-        if (lower.contains("pairing_required") || lower.contains("untrusted")) {
+        final String codeLower = c.toLowerCase(Locale.US);
+        final String detailLower = d.toLowerCase(Locale.US);
+        final String combined = codeLower + " " + detailLower;
+        final boolean isTailscale = targetIp != null && isCgnatTailscaleIpv4(targetIp);
+        if (combined.contains("pairing_required") || combined.contains("untrusted")) {
             return "该电脑尚未配对，请输入 6 位配对码或粘贴配对链接";
         }
-        if (lower.contains("invalid_lan_address") || lower.contains("non-private")
-                || lower.contains("private")) {
-            return "已拦截非局域网地址，仅支持连接本地私网 IP";
+        if (combined.contains("non_private_address") || combined.contains("public_address")
+                || combined.contains("invalid_lan_address") || combined.contains("non-private")
+                || combined.contains("private")) {
+            return "仅支持私有局域网与 Tailscale 私网地址（10.x / 172.16-31.x / 192.168.x / 100.64-127.x）";
         }
-        if (lower.contains("fingerprint_mismatch")) {
+        if (combined.contains("fingerprint_mismatch")) {
             return "主机指纹不匹配，已中止连接以防局域网劫持";
         }
-        if (lower.contains("auth") || lower.contains("pin") || lower.contains("token")) {
+        if (combined.contains("auth") || combined.contains("pin") || combined.contains("token")) {
             return "配对校验失败，请确认 6 位配对码或二维码是否已过期";
         }
-        if (lower.contains("timeout") || lower.contains("refused") || lower.contains("connect")) {
-            return "无法连接到电脑，请确认与电脑处于同一局域网并开启了无线连接";
+        if (detailLower.equals("connect_unreachable") || combined.contains("connect_unreachable")) {
+            return isTailscale
+                ? "目标 Tailscale 地址路由不可达，请确认系统 VPN / Tailscale 已对本应用生效且目标设备在线"
+                : "目标地址路由不可达，请确认与电脑处于同一私有网络且目标设备在线";
         }
-        return rawError.trim();
+        if (detailLower.equals("connect_timeout") || combined.contains("connect_timeout")) {
+            return isTailscale
+                ? "连接 Tailscale 节点超时，请检查节点延迟或确认电脑防火墙已放行 TCP 19820"
+                : "连接超时，请检查网络连通性或确认电脑防火墙已放行 TCP 19820";
+        }
+        if (detailLower.equals("connect_refused") || combined.contains("connect_refused")) {
+            return "目标电脑拒绝连接，请确认电脑端已开启桌伴副屏局域网服务";
+        }
+        if (detailLower.equals("connect_permission_denied") || combined.contains("connect_permission_denied")) {
+            return "系统网络访问受限，请检查应用网络权限或 VPN 配置";
+        }
+        if (combined.contains("timeout") || combined.contains("refused") || combined.contains("connect")) {
+            return isTailscale
+                ? "无法连接该 Tailscale 节点，请确认 VPN / Tailscale 已生效且电脑端已开启局域网服务"
+                : "无法连接到电脑，请确认与电脑处于同一局域网并开启了无线连接";
+        }
+        return !c.isEmpty() ? c : d;
     }
 }

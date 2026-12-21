@@ -327,14 +327,15 @@ procedure ConfigureLanFirewallRules();
 var
   ResultCode: Integer;
 begin
-  // Idempotent Private/Domain-only firewall rules for DeskMate LAN host channel.
-  // Public profile is intentionally NOT allowed.
+  // Idempotent per-program inbound firewall rules for DeskMate LAN host channel.
+  // profile=any ensures Tailscale / Wintun (often classified as Public) works
+  // while scoping allowance strictly to the DeskMate executable.
   Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Control (TCP 19820)" dir=in action=allow protocol=TCP localport=19820 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Control (TCP 19820)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=TCP localport=19820 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Video (UDP 19821)" dir=in action=allow protocol=UDP localport=19821 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Video (UDP 19821)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19821 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall add rule name="DeskMate LAN Discovery (UDP 19822)" dir=in action=allow protocol=UDP localport=19822 profile=private,domain enable=yes', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Discovery (UDP 19822)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19822 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure RemoveLanFirewallRules();

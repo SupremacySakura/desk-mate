@@ -11,6 +11,7 @@ add_library(deskmate_platform_common STATIC
     src/lan_client_service.cpp
     src/lan_host_service.cpp
     src/lan_socket.cpp
+    src/performance_diagnostics.cpp
     src/session_profile.cpp
     src/update_crypto.cpp
     src/update_ed25519.cpp

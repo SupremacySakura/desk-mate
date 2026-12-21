@@ -1,10 +1,119 @@
 #include "capture_encoder_internal.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
-#ifdef _WIN32
-
 #include <algorithm>
 #include <cstdio>
+#include <string>
+#include <vector>
+
+namespace deskmate::windows {
+
+namespace {
+
+std::string format_placement_target(const MonitorPlacementItemResult& item) {
+  std::string target = item.device_name;
+  if (target.empty()) {
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "handle=0x%llx",
+                  static_cast<unsigned long long>(item.handle));
+    target = buf;
+  }
+  char coord[64]{};
+  std::snprintf(coord, sizeof(coord), "(%d,%d)", item.left, item.top);
+  return target + " target=" + coord;
+}
+
+}  // namespace
+
+std::vector<MonitorPlacement> normalize_monitor_placements_primary_origin(
+    std::vector<MonitorPlacement> placements) {
+  const MonitorPlacement* primary = nullptr;
+  for (const auto& p : placements) {
+    if (p.primary) {
+      primary = &p;
+      break;
+    }
+  }
+  if (primary == nullptr || (primary->left == 0 && primary->top == 0)) {
+    return placements;
+  }
+  const int dx = primary->left;
+  const int dy = primary->top;
+  for (auto& p : placements) {
+    p.left -= dx;
+    p.top -= dy;
+  }
+  return placements;
+}
+
+MonitorLayoutApplyResult summarize_monitor_layout_apply(
+    const std::vector<MonitorPlacementItemResult>& item_results,
+    bool global_apply_attempted, std::int32_t global_apply_code) {
+  MonitorLayoutApplyResult result;
+  result.global_apply_attempted = global_apply_attempted;
+  result.global_apply_code = global_apply_code;
+
+  for (const auto& item : item_results) {
+    switch (item.status) {
+      case MonitorPlacementStageStatus::Unchanged:
+        ++result.unchanged_count;
+        break;
+      case MonitorPlacementStageStatus::Staged:
+        ++result.staged_count;
+        break;
+      case MonitorPlacementStageStatus::ResolveFailed:
+        ++result.failed_count;
+        result.errors.push_back(format_placement_target(item) +
+                                " reason=resolve_failed");
+        break;
+      case MonitorPlacementStageStatus::QuerySettingsFailed:
+        ++result.failed_count;
+        result.errors.push_back(format_placement_target(item) +
+                                " reason=enum_settings_failed code=" +
+                                std::to_string(item.win32_code));
+        break;
+      case MonitorPlacementStageStatus::StageFailed:
+        ++result.failed_count;
+        result.errors.push_back(format_placement_target(item) +
+                                " reason=stage_failed code=" +
+                                std::to_string(item.win32_code));
+        break;
+    }
+  }
+
+  bool global_ok = true;
+  if (result.staged_count == 0) {
+    if (global_apply_attempted && global_apply_code != 0) {
+      global_ok = false;
+      result.errors.push_back("global_apply_failed code=" +
+                              std::to_string(global_apply_code));
+    }
+  } else {
+    if (!global_apply_attempted) {
+      global_ok = false;
+      result.errors.push_back("global_apply_skipped");
+    } else if (global_apply_code != 0) {
+      global_ok = false;
+      result.errors.push_back("global_apply_failed code=" +
+                              std::to_string(global_apply_code));
+    }
+  }
+
+  result.ok = (result.failed_count == 0) && global_ok;
+  if (!result.errors.empty()) {
+    result.summary = "staged=" + std::to_string(result.staged_count) +
+                     " unchanged=" + std::to_string(result.unchanged_count) +
+                     " failed=" + std::to_string(result.failed_count);
+    for (const auto& err : result.errors) {
+      result.summary += "; " + err;
+    }
+  }
+  return result;
+}
+
+}  // namespace deskmate::windows
+
+#ifdef _WIN32
 
 namespace deskmate::windows {
 
@@ -263,13 +372,24 @@ bool arrange_extended_monitors(
          DISP_CHANGE_SUCCESSFUL;
 }
 
-bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements) {
+bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
+                          MonitorLayoutApplyResult* out_result) {
   if (placements.empty()) {
-    return false;
+    const auto summary = summarize_monitor_layout_apply({}, false, 0);
+    if (out_result != nullptr) {
+      *out_result = summary;
+    }
+    return summary.ok;
   }
+  const auto normalized =
+      normalize_monitor_placements_primary_origin(placements);
   const auto monitors = enumerate_monitors();
-  bool any_changed = false;
-  for (const auto& p : placements) {
+  std::vector<MonitorPlacementItemResult> item_results;
+  item_results.reserve(normalized.size());
+  bool has_staged = false;
+  bool has_failed = false;
+
+  for (const auto& p : normalized) {
     std::wstring dev_name_w;
     if (!p.device_name.empty()) {
       dev_name_w = capture_detail::utf8_to_wide(p.device_name);
@@ -288,15 +408,30 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements) {
         }
       }
     }
+    const std::string resolved_dev_name =
+        !p.device_name.empty() ? p.device_name
+                               : capture_detail::wide_to_utf8(dev_name_w.c_str());
     if (dev_name_w.empty()) {
+      has_failed = true;
+      item_results.push_back(MonitorPlacementItemResult{
+          resolved_dev_name, p.handle, p.left, p.top,
+          MonitorPlacementStageStatus::ResolveFailed, 0});
       continue;
     }
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     if (!EnumDisplaySettingsW(dev_name_w.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+      has_failed = true;
+      item_results.push_back(MonitorPlacementItemResult{
+          resolved_dev_name, p.handle, p.left, p.top,
+          MonitorPlacementStageStatus::QuerySettingsFailed,
+          static_cast<std::int32_t>(GetLastError())});
       continue;
     }
     if (dm.dmPosition.x == p.left && dm.dmPosition.y == p.top) {
+      item_results.push_back(MonitorPlacementItemResult{
+          resolved_dev_name, p.handle, p.left, p.top,
+          MonitorPlacementStageStatus::Unchanged, 0});
       continue;
     }
     dm.dmFields = DM_POSITION;
@@ -306,14 +441,34 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements) {
         dev_name_w.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET,
         nullptr);
     if (res == DISP_CHANGE_SUCCESSFUL) {
-      any_changed = true;
+      has_staged = true;
+      item_results.push_back(MonitorPlacementItemResult{
+          resolved_dev_name, p.handle, p.left, p.top,
+          MonitorPlacementStageStatus::Staged, 0});
+    } else {
+      has_failed = true;
+      item_results.push_back(MonitorPlacementItemResult{
+          resolved_dev_name, p.handle, p.left, p.top,
+          MonitorPlacementStageStatus::StageFailed,
+          static_cast<std::int32_t>(res)});
     }
   }
-  if (!any_changed) {
-    return true;
+
+  bool global_apply_attempted = false;
+  std::int32_t global_apply_code = 0;
+  // Avoid committing a partial layout when any display failed resolution or
+  // staging.
+  if (has_staged && !has_failed) {
+    global_apply_attempted = true;
+    global_apply_code = static_cast<std::int32_t>(
+        ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr));
   }
-  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
-         DISP_CHANGE_SUCCESSFUL;
+  const auto summary = summarize_monitor_layout_apply(
+      item_results, global_apply_attempted, global_apply_code);
+  if (out_result != nullptr) {
+    *out_result = summary;
+  }
+  return summary.ok;
 }
 
 }  // namespace deskmate::windows
@@ -331,8 +486,29 @@ bool arrange_extended_monitors(
   return false;
 }
 
-bool apply_monitor_layout(const std::vector<MonitorPlacement>&) {
-  return false;
+bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
+                          MonitorLayoutApplyResult* out_result) {
+  if (placements.empty()) {
+    const auto summary = summarize_monitor_layout_apply({}, false, 0);
+    if (out_result != nullptr) {
+      *out_result = summary;
+    }
+    return summary.ok;
+  }
+  const auto normalized =
+      normalize_monitor_placements_primary_origin(placements);
+  std::vector<MonitorPlacementItemResult> item_results;
+  item_results.reserve(normalized.size());
+  for (const auto& p : normalized) {
+    item_results.push_back(MonitorPlacementItemResult{
+        p.device_name, p.handle, p.left, p.top,
+        MonitorPlacementStageStatus::ResolveFailed, 0});
+  }
+  const auto summary = summarize_monitor_layout_apply(item_results, false, 0);
+  if (out_result != nullptr) {
+    *out_result = summary;
+  }
+  return summary.ok;
 }
 
 }  // namespace deskmate::windows

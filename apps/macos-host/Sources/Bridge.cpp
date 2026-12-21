@@ -87,6 +87,19 @@ uint16_t apply_hdr10_capability_gate(const DMBridge *bridge,
       static_cast<uint16_t>(~deskmate::protocol::kInputCapHdr10));
 }
 
+const char *idr_reason_name(
+    deskmate::protocol::IdrRequestReason reason) noexcept {
+  switch (reason) {
+    case deskmate::protocol::IdrRequestReason::PeerRequest:
+      return "peer_request";
+    case deskmate::protocol::IdrRequestReason::Congestion:
+      return "congestion";
+    case deskmate::protocol::IdrRequestReason::LocalModeRecovery:
+      return "local_mode_recovery";
+  }
+  return "none";
+}
+
 }  // namespace
 
 extern "C" {
@@ -211,13 +224,10 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id,
     link->pending_input_intent = -1;
   }
   if (dispatch_capture >= 0 || dispatch_input >= 0) {
-    if (dispatch_capture >= 0) {
-      link->last_dispatched_capture_intent.store(dispatch_capture);
-    }
-    dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+    publish_authoritative_link_intent(bridge, link);
   }
   if (result == 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -246,7 +256,7 @@ int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge,
     }
   }
   if (result == 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return result;
 }
@@ -255,20 +265,27 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out) {
+  return dm_bridge_quality_state_for_link(bridge, link_id, preset_out,
+                                          max_bitrate_mbps_out, revision_out);
+}
+
+int32_t dm_bridge_quality_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                         int32_t *preset_out,
+                                         int32_t *max_bitrate_mbps_out,
+                                         uint64_t *revision_out) {
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard snap_lock(link->snapshot_mutex);
   if (preset_out != nullptr) {
-    *preset_out = link->cached_quality_preset.load(std::memory_order_relaxed);
+    *preset_out = link->cached_quality_preset;
   }
   if (max_bitrate_mbps_out != nullptr) {
-    *max_bitrate_mbps_out =
-        link->cached_max_bitrate_mbps.load(std::memory_order_relaxed);
+    *max_bitrate_mbps_out = link->cached_max_bitrate_mbps;
   }
   if (revision_out != nullptr) {
-    *revision_out =
-        link->cached_quality_revision.load(std::memory_order_relaxed);
+    *revision_out = link->cached_quality_revision;
   }
   return 1;
 }
@@ -276,29 +293,36 @@ int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out) {
-  return dm_bridge_link_color_profile_ex(bridge, link_id, mode_out, nullptr,
-                                         revision_out);
+  return dm_bridge_color_profile_state_for_link(bridge, link_id, mode_out,
+                                                nullptr, revision_out);
 }
 
 int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
                                         int32_t *mode_out,
                                         int32_t *dynamic_range_mode_out,
                                         uint64_t *revision_out) {
+  return dm_bridge_color_profile_state_for_link(
+      bridge, link_id, mode_out, dynamic_range_mode_out, revision_out);
+}
+
+int32_t dm_bridge_color_profile_state_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *mode_out,
+                                               int32_t *dynamic_range_raw_out,
+                                               uint64_t *revision_out) {
   auto link = find_link(bridge, link_id);
   if (link == nullptr) {
     return 0;
   }
+  std::lock_guard snap_lock(link->snapshot_mutex);
   if (mode_out != nullptr) {
-    *mode_out =
-        link->cached_color_profile_mode.load(std::memory_order_relaxed);
+    *mode_out = link->cached_color_profile_mode;
   }
-  if (dynamic_range_mode_out != nullptr) {
-    *dynamic_range_mode_out =
-        link->cached_dynamic_range_mode.load(std::memory_order_relaxed);
+  if (dynamic_range_raw_out != nullptr) {
+    *dynamic_range_raw_out = link->cached_dynamic_range_mode;
   }
   if (revision_out != nullptr) {
-    *revision_out =
-        link->cached_color_profile_revision.load(std::memory_order_relaxed);
+    *revision_out = link->cached_color_profile_revision;
   }
   return 1;
 }
@@ -577,14 +601,21 @@ void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
       continue;
     }
     if (link->mic_enabled.exchange(false, std::memory_order_acq_rel)) {
-      std::lock_guard lock(link->session_mutex);
-      if (link->session != nullptr) {
-        deskmate::protocol::MicControlMessage stop_msg{};
-        stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
-        stop_msg.flags = 0;
-        stop_msg.sample_rate_hz = 48000U;
-        stop_msg.channels = 1U;
-        (void)link->session->send_mic_control(stop_msg);
+      bool sent_stop = false;
+      {
+        std::lock_guard lock(link->session_mutex);
+        if (link->session != nullptr) {
+          deskmate::protocol::MicControlMessage stop_msg{};
+          stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+          stop_msg.flags = 0;
+          stop_msg.sample_rate_hz = 48000U;
+          stop_msg.channels = 1U;
+          sent_stop = link->session->send_mic_control(stop_msg) ==
+                      deskmate::protocol::SessionCommandStatus::Ok;
+        }
+      }
+      if (sent_stop) {
+        signal_link_tx_wakeup(link);
       }
     }
     link->mic_muted.store(false, std::memory_order_release);
@@ -648,7 +679,7 @@ int32_t dm_bridge_request_resolution_for_link(DMBridge *bridge,
     }
   }
   if (initiated != 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return initiated;
 }
@@ -707,6 +738,16 @@ void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
   }
   bridge->link_clipboard_callback = callback;
   bridge->link_clipboard_context = context;
+}
+
+void dm_bridge_set_link_text_input_callback(DMBridge *bridge,
+                                            DMLinkTextInputCallback callback,
+                                            void *context) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->link_text_input_callback = callback;
+  bridge->link_text_input_context = context;
 }
 
 int32_t dm_bridge_start(DMBridge *bridge) {
@@ -815,6 +856,15 @@ int32_t dm_bridge_submit_video_for_link(DMBridge *bridge, uint64_t link_id,
       if (keyframe == 0) {
         link->frames_dropped_backlog.fetch_add(1);
         link->frames_rejected.fetch_add(1);
+        const std::uint64_t now_ns =
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+        if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
+          link->backlog_drop_keyframe_requests.fetch_add(
+              1, std::memory_order_relaxed);
+        }
         return -2;
       }
       /* A keyframe supersedes the whole backlog: nothing older can be decoded.
@@ -872,8 +922,13 @@ int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
   return 0;
 }
 
-int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
-                                      DMInputEvent *out, int32_t capacity) {
+int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                               DMInputEvent *out,
+                                               int32_t capacity,
+                                               uint64_t *generation_out) {
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
   if (bridge == nullptr || out == nullptr || capacity <= 0) {
     return 0;
   }
@@ -881,24 +936,149 @@ int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
-  std::lock_guard lock(link->input_mutex);
-  const int32_t count = std::min<int32_t>(
-      capacity, static_cast<int32_t>(link->pending_inputs.size()));
-  for (int32_t index = 0; index < count; ++index) {
-    const auto &event = link->pending_inputs.front();
-    out[index].kind = static_cast<int32_t>(event.kind);
-    out[index].pointer_id = event.pointer_id;
-    out[index].flags = event.flags;
-    out[index].x = event.x;
-    out[index].y = event.y;
-    out[index].dx = event.dx;
-    out[index].dy = event.dy;
-    out[index].keycode = event.keycode;
-    out[index].timestamp_us = event.timestamp_us;
-    link->pending_inputs.pop_front();
+  int32_t count = 0;
+  std::string pending_text;
+  std::uint64_t pending_text_gen = 0;
+  {
+    // Lock order: lan_mutex -> input_mutex.
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    std::lock_guard lock(link->input_mutex);
+    if (link->is_lan_link &&
+        link->lan_silenced.load(std::memory_order_acquire)) {
+      link->pending_inputs.clear();
+      link->pending_pen_inputs.clear();
+      return 0;
+    }
+    const std::uint64_t current_gen =
+        link->arbiter_generation.load(std::memory_order_acquire);
+    if (link->is_lan_link) {
+      while (!link->pending_inputs.empty() &&
+             link->pending_inputs.front().arbiter_gen != current_gen) {
+        link->pending_inputs.pop_front();
+      }
+    }
+    while (count < capacity && !link->pending_inputs.empty()) {
+      const auto &item = link->pending_inputs.front();
+      if (link->is_lan_link && item.arbiter_gen != current_gen) {
+        link->pending_inputs.pop_front();
+        continue;
+      }
+      if (item.is_text) {
+        if (count > 0) {
+          // Stop before the text barrier so preceding inputs run first.
+          break;
+        }
+        pending_text = item.text;
+        pending_text_gen = current_gen;
+        link->pending_inputs.pop_front();
+        break;
+      }
+      const auto &event = item.event;
+      out[count].kind = static_cast<int32_t>(event.kind);
+      out[count].pointer_id = event.pointer_id;
+      out[count].flags = event.flags;
+      out[count].x = event.x;
+      out[count].y = event.y;
+      out[count].dx = event.dx;
+      out[count].dy = event.dy;
+      out[count].keycode = event.keycode;
+      out[count].timestamp_us = event.timestamp_us;
+      link->pending_inputs.pop_front();
+      ++count;
+    }
+    if (count > 0) {
+      link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+      if (generation_out != nullptr) {
+        *generation_out = current_gen;
+      }
+    }
   }
-  link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+  if (count == 0 && !pending_text.empty()) {
+    // Dispatch text outside lan_mutex/input_mutex, then let caller drain next input.
+    deskmate::macos_bridge::dispatch_text_input(bridge, link_id, pending_text,
+                                                pending_text_gen);
+    return dm_bridge_take_input_with_gen_for_link(bridge, link_id, out,
+                                                  capacity, generation_out);
+  }
   return count;
+}
+
+int32_t dm_bridge_take_ordered_input_or_text_for_link(
+    DMBridge *bridge, uint64_t link_id, DMInputEvent *event_out,
+    int32_t *is_text_out, char *text_buf, size_t text_cap,
+    size_t *text_len_out, uint64_t *generation_out) {
+  if (is_text_out != nullptr) {
+    *is_text_out = 0;
+  }
+  if (text_len_out != nullptr) {
+    *text_len_out = 0;
+  }
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
+  if (bridge == nullptr || event_out == nullptr || is_text_out == nullptr) {
+    return 0;
+  }
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  // Lock order: lan_mutex -> input_mutex.
+  std::lock_guard lan_lock(bridge->lan_mutex);
+  std::lock_guard lock(link->input_mutex);
+  if (link->is_lan_link &&
+      link->lan_silenced.load(std::memory_order_acquire)) {
+    link->pending_inputs.clear();
+    link->pending_pen_inputs.clear();
+    return -1;
+  }
+  const std::uint64_t current_gen =
+      link->arbiter_generation.load(std::memory_order_acquire);
+  while (!link->pending_inputs.empty()) {
+    auto item = link->pending_inputs.front();
+    if (link->is_lan_link && item.arbiter_gen != current_gen) {
+      link->pending_inputs.pop_front();
+      continue;
+    }
+    link->pending_inputs.pop_front();
+    if (generation_out != nullptr) {
+      *generation_out = current_gen;
+    }
+    if (item.is_text) {
+      *is_text_out = 1;
+      const size_t copy_len =
+          (text_buf != nullptr && text_cap > 0)
+              ? std::min(item.text.size(), text_cap)
+              : 0;
+      if (copy_len > 0) {
+        std::memcpy(text_buf, item.text.data(), copy_len);
+      }
+      if (text_len_out != nullptr) {
+        *text_len_out = copy_len;
+      }
+      return 1;
+    }
+    *is_text_out = 0;
+    const auto &event = item.event;
+    event_out->kind = static_cast<int32_t>(event.kind);
+    event_out->pointer_id = event.pointer_id;
+    event_out->flags = event.flags;
+    event_out->x = event.x;
+    event_out->y = event.y;
+    event_out->dx = event.dx;
+    event_out->dy = event.dy;
+    event_out->keycode = event.keycode;
+    event_out->timestamp_us = event.timestamp_us;
+    link->input_events.fetch_add(1);
+    return 1;
+  }
+  return 0;
+}
+
+int32_t dm_bridge_take_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                      DMInputEvent *out, int32_t capacity) {
+  return dm_bridge_take_input_with_gen_for_link(bridge, link_id, out, capacity,
+                                                nullptr);
 }
 
 int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
@@ -910,9 +1090,14 @@ int32_t dm_bridge_take_input(DMBridge *bridge, DMInputEvent *out,
   return dm_bridge_take_input_for_link(bridge, link->link_id, out, capacity);
 }
 
-int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
-                                          DMPenInputEvent *out,
-                                          int32_t capacity) {
+int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge,
+                                                   uint64_t link_id,
+                                                   DMPenInputEvent *out,
+                                                   int32_t capacity,
+                                                   uint64_t *generation_out) {
+  if (generation_out != nullptr) {
+    *generation_out = 0;
+  }
   if (bridge == nullptr || out == nullptr || capacity <= 0) {
     return 0;
   }
@@ -920,24 +1105,57 @@ int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
   if (link == nullptr) {
     return 0;
   }
+  // Lock order: lan_mutex -> input_mutex.
+  std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
-  const int32_t count = std::min<int32_t>(
-      capacity, static_cast<int32_t>(link->pending_pen_inputs.size()));
-  for (int32_t index = 0; index < count; ++index) {
-    const auto &pen = link->pending_pen_inputs.front();
-    out[index].phase = static_cast<int32_t>(pen.phase);
-    out[index].flags = pen.flags;
-    out[index].x = pen.x;
-    out[index].y = pen.y;
-    out[index].pressure = pen.pressure;
-    out[index].tilt_x = pen.tilt_x;
-    out[index].tilt_y = pen.tilt_y;
-    out[index].twist = pen.twist;
-    out[index].timestamp_us = pen.timestamp_us;
-    link->pending_pen_inputs.pop_front();
+  if (link->is_lan_link &&
+      link->lan_silenced.load(std::memory_order_acquire)) {
+    link->pending_inputs.clear();
+    link->pending_pen_inputs.clear();
+    return 0;
   }
-  link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+  const std::uint64_t current_gen =
+      link->arbiter_generation.load(std::memory_order_acquire);
+  if (link->is_lan_link) {
+    while (!link->pending_pen_inputs.empty() &&
+           link->pending_pen_inputs.front().arbiter_gen != current_gen) {
+      link->pending_pen_inputs.pop_front();
+    }
+  }
+  int32_t count = 0;
+  while (count < capacity && !link->pending_pen_inputs.empty()) {
+    const auto &item = link->pending_pen_inputs.front();
+    if (link->is_lan_link && item.arbiter_gen != current_gen) {
+      link->pending_pen_inputs.pop_front();
+      continue;
+    }
+    const auto &pen = item.event;
+    out[count].phase = static_cast<int32_t>(pen.phase);
+    out[count].flags = pen.flags;
+    out[count].x = pen.x;
+    out[count].y = pen.y;
+    out[count].pressure = pen.pressure;
+    out[count].tilt_x = pen.tilt_x;
+    out[count].tilt_y = pen.tilt_y;
+    out[count].twist = pen.twist;
+    out[count].timestamp_us = pen.timestamp_us;
+    link->pending_pen_inputs.pop_front();
+    ++count;
+  }
+  if (count > 0) {
+    link->input_events.fetch_add(static_cast<std::uint64_t>(count));
+    if (generation_out != nullptr) {
+      *generation_out = current_gen;
+    }
+  }
   return count;
+}
+
+int32_t dm_bridge_take_pen_input_for_link(DMBridge *bridge, uint64_t link_id,
+                                          DMPenInputEvent *out,
+                                          int32_t capacity) {
+  return dm_bridge_take_pen_input_with_gen_for_link(bridge, link_id, out,
+                                                    capacity, nullptr);
 }
 
 int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
@@ -960,7 +1178,7 @@ int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
       for (auto &existing : link->pending_touch_bar_tx) {
         if (existing.opcode == op) {
           existing.body.assign(body, body + body_len);
-          link->wake_cv.notify_one();
+          signal_link_tx_wakeup(link);
           return 0;
         }
       }
@@ -975,7 +1193,7 @@ int32_t dm_bridge_send_touch_bar_for_link(DMBridge *bridge, uint64_t link_id,
     }
     link->pending_touch_bar_tx.push_back(std::move(msg));
   }
-  link->wake_cv.notify_one();
+  signal_link_tx_wakeup(link);
   return 0;
 }
 
@@ -1163,18 +1381,38 @@ int32_t dm_clipboard_guard_evaluate_outgoing(DMClipboardGuard *guard,
 
 int32_t dm_bridge_needs_keyframe_for_link(DMBridge *bridge, uint64_t link_id) {
   auto link = find_link(bridge, link_id);
-  return link != nullptr && link->needs_keyframe.load() ? 1 : 0;
+  return link != nullptr &&
+                 (link->needs_keyframe.load() ||
+                  link->force_keyframe_pending.load(std::memory_order_acquire))
+             ? 1
+             : 0;
 }
 
 int32_t dm_bridge_needs_keyframe(DMBridge *bridge) {
   auto link = first_link(bridge);
-  return link != nullptr && link->needs_keyframe.load() ? 1 : 0;
+  return link != nullptr &&
+                 (link->needs_keyframe.load() ||
+                  link->force_keyframe_pending.load(std::memory_order_acquire))
+             ? 1
+             : 0;
 }
 
 uint32_t dm_bridge_keyframe_request_id_for_link(DMBridge *bridge,
                                                 uint64_t link_id) {
   auto link = find_link(bridge, link_id);
-  return link != nullptr ? link->keyframe_request_id.load() : 0;
+  if (link == nullptr) {
+    return 0;
+  }
+  const uint32_t req = link->keyframe_request_id.load();
+  if (req != 0) {
+    return req;
+  }
+  if (link->force_keyframe_pending.load(std::memory_order_acquire)) {
+    const uint32_t seq =
+        link->force_keyframe_seq.load(std::memory_order_acquire);
+    return 0x80000000U | (seq & 0x3FFFFFFFU);
+  }
+  return 0;
 }
 
 uint32_t dm_bridge_keyframe_request_id(DMBridge *bridge) {
@@ -1347,7 +1585,7 @@ int32_t dm_bridge_request_refresh_hz_for_link(DMBridge *bridge,
     }
   }
   if (initiated_hz > 0) {
-    link->wake_cv.notify_one();
+    signal_link_tx_wakeup(link);
   }
   return initiated_hz;
 }
@@ -1461,10 +1699,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
       aggregate = 0;
     }
     if (dispatch_capture >= 0 || dispatch_input >= 0) {
-      if (dispatch_capture >= 0) {
-        link->last_dispatched_capture_intent.store(dispatch_capture);
-      }
-      dispatch_intent(bridge, link->link_id, dispatch_capture, dispatch_input);
+      publish_authoritative_link_intent(bridge, link);
     }
   }
   return any_session ? aggregate : -1;
@@ -1530,6 +1765,10 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   bool in_awaiting_client_hello = false;
   std::int64_t awaiting_client_hello_ms = 0;
   const auto snapshot_now = std::chrono::steady_clock::now();
+  const auto snapshot_mono_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          snapshot_now.time_since_epoch())
+          .count());
 
   std::uint64_t total_submitted = 0;
   std::uint64_t total_sent = 0;
@@ -1595,15 +1834,158 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     }
 
     const bool link_running = link->running.load();
-    const std::uint64_t submitted = link->frames_submitted.load();
-    const std::uint64_t sent = link->frames_sent.load();
-    const std::uint64_t rejected = link->frames_rejected.load();
-    const std::uint64_t backlog = link->frames_dropped_backlog.load();
-    const std::uint64_t inputs = link->input_events.load();
-    const std::uint64_t reconn = link->reconnects.load();
-    const std::uint64_t rx = link->rx_bytes.load();
-    const std::uint64_t tx = link->tx_bytes.load();
-    const std::uint64_t bulk_err = link->bulk_errors.load();
+    std::uint64_t submitted = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t rejected = 0;
+    std::uint64_t backlog = 0;
+    std::uint64_t inputs = 0;
+    std::uint64_t reconn = 0;
+    std::uint64_t rx = 0;
+    std::uint64_t tx = 0;
+    std::uint64_t bulk_err = 0;
+    std::uint64_t send_window_delta = 0;
+    std::uint64_t send_window_elapsed_ns = 0;
+    std::uint64_t send_window_epoch = 0;
+    std::uint64_t udp_frames_completed = 0;
+    std::uint64_t udp_frames_window_delta = 0;
+    std::uint64_t udp_frames_window_last_completed = 0;
+    std::uint64_t tcp_frames_written = 0;
+    std::uint64_t tcp_frames_written_window_delta = 0;
+    std::uint64_t tcp_frames_written_window_last_completed = 0;
+    std::uint64_t usb_submit_accepted = 0;
+    std::uint64_t usb_submit_accepted_window_delta = 0;
+    std::uint64_t usb_submit_accepted_window_last_completed = 0;
+    std::uint64_t sched_enqueued = 0;
+    std::uint64_t sched_enqueued_window_delta = 0;
+    std::uint64_t sched_enqueued_window_last_completed = 0;
+    std::uint64_t sched_submitted = 0;
+    std::uint64_t sched_failed = 0;
+    std::uint64_t sched_dropped = 0;
+    std::uint64_t sched_bytes_enqueued = 0;
+    std::uint64_t sched_bytes_submitted = 0;
+    std::uint64_t sched_bytes_completed = 0;
+    std::uint64_t tcp_bytes_written = 0;
+    std::uint64_t usb_bytes_submit_accepted = 0;
+    std::uint64_t sched_bytes_partial = 0;
+    std::uint64_t udp_bytes_window_delta = 0;
+    std::uint64_t tcp_bytes_window_delta = 0;
+    std::uint64_t fec_window_delta = 0;
+    std::uint64_t unrec_window_delta = 0;
+    std::uint64_t idr_reject_window_delta = 0;
+    std::uint64_t send_window_last_completed = 0;
+    std::uint64_t udp_window_last_completed = 0;
+    std::uint64_t tcp_window_last_completed = 0;
+    std::uint64_t fec_window_last_completed = 0;
+    std::uint64_t unrec_window_last_completed = 0;
+    std::uint64_t send_window_rollback_count = 0;
+    std::uint64_t udp_window_rollback_count = 0;
+    std::uint64_t tcp_window_rollback_count = 0;
+    std::uint64_t fec_window_rollback_count = 0;
+    std::uint64_t unrec_window_rollback_count = 0;
+    std::uint64_t idr_reject_window_epoch = 0;
+    std::uint64_t idr_reject_window_rollback_count = 0;
+    bool send_window_rollback_detected = false;
+    bool udp_window_rollback_detected = false;
+    bool tcp_window_rollback_detected = false;
+    bool fec_window_rollback_detected = false;
+    bool unrec_window_rollback_detected = false;
+    bool idr_reject_window_rollback_detected = false;
+    {
+      std::lock_guard perf_lock(link->performance_window_mutex);
+      submitted = link->frames_submitted.load();
+      sent = link->frames_sent.load();
+      rejected = link->frames_rejected.load();
+      backlog = link->frames_dropped_backlog.load();
+      inputs = link->input_events.load();
+      reconn = link->reconnects.load();
+      rx = link->rx_bytes.load();
+      tx = link->tx_bytes.load();
+      bulk_err = link->bulk_errors.load();
+      udp_frames_completed =
+          link->lan_udp_frames_sent.load(std::memory_order_relaxed);
+      const std::uint64_t sched_completed =
+          link->scheduler_video_frames_completed.load(std::memory_order_relaxed);
+      tcp_frames_written = link->is_lan_link ? sched_completed : 0U;
+      usb_submit_accepted = link->is_lan_link ? 0U : sched_completed;
+      sched_enqueued =
+          link->scheduler_video_frames_enqueued.load(std::memory_order_relaxed);
+      sched_submitted =
+          link->scheduler_video_frames_submitted.load(std::memory_order_relaxed);
+      sched_failed =
+          link->scheduler_video_frames_failed.load(std::memory_order_relaxed);
+      sched_dropped =
+          link->scheduler_video_frames_dropped.load(std::memory_order_relaxed);
+      sched_bytes_enqueued =
+          link->scheduler_video_bytes_enqueued.load(std::memory_order_relaxed);
+      sched_bytes_submitted =
+          link->scheduler_video_bytes_submitted.load(std::memory_order_relaxed);
+      const std::uint64_t raw_sched_bytes_completed =
+          link->scheduler_video_bytes_completed.load(std::memory_order_relaxed);
+      tcp_bytes_written = link->is_lan_link ? raw_sched_bytes_completed : 0U;
+      usb_bytes_submit_accepted =
+          link->is_lan_link ? 0U : raw_sched_bytes_completed;
+      sched_bytes_completed = tcp_bytes_written;
+      sched_bytes_partial =
+          link->scheduler_video_bytes_partial.load(std::memory_order_relaxed);
+      const auto snapshot_mono_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      const auto send = link->send_window.sample(snapshot_mono_ns);
+      const auto udp_frames =
+          link->lan_udp_frames_window.sample(snapshot_mono_ns);
+      const auto tcp_written =
+          link->tcp_frames_written_window.sample(snapshot_mono_ns);
+      const auto usb_accepted =
+          link->usb_submit_accepted_window.sample(snapshot_mono_ns);
+      const auto sched_enq =
+          link->scheduler_enqueued_window.sample(snapshot_mono_ns);
+      const auto udp = link->lan_udp_bytes_window.sample(snapshot_mono_ns);
+      const auto tcp = link->lan_tcp_bytes_window.sample(snapshot_mono_ns);
+      const auto fec = link->lan_fec_window.sample(snapshot_mono_ns);
+      const auto unrec =
+          link->lan_unrecoverable_window.sample(snapshot_mono_ns);
+      const auto idr_reject = link->idr_reject_window.observe(
+          link->perf_idr_wait.load(std::memory_order_relaxed),
+          snapshot_mono_ns);
+      send_window_delta = send.window_delta;
+      send_window_elapsed_ns = send.window_elapsed_ns;
+      send_window_epoch = send.epoch;
+      send_window_last_completed = send.last_completed_window_delta;
+      send_window_rollback_count = send.rollback_count;
+      send_window_rollback_detected = send.rollback_detected;
+      udp_frames_window_delta = udp_frames.window_delta;
+      udp_frames_window_last_completed = udp_frames.last_completed_window_delta;
+      tcp_frames_written_window_delta = tcp_written.window_delta;
+      tcp_frames_written_window_last_completed =
+          tcp_written.last_completed_window_delta;
+      usb_submit_accepted_window_delta = usb_accepted.window_delta;
+      usb_submit_accepted_window_last_completed =
+          usb_accepted.last_completed_window_delta;
+      sched_enqueued_window_delta = sched_enq.window_delta;
+      sched_enqueued_window_last_completed =
+          sched_enq.last_completed_window_delta;
+      udp_bytes_window_delta = udp.window_delta;
+      tcp_bytes_window_delta = tcp.window_delta;
+      fec_window_delta = fec.window_delta;
+      unrec_window_delta = unrec.window_delta;
+      idr_reject_window_delta = idr_reject.window_delta;
+      idr_reject_window_epoch = idr_reject.epoch;
+      idr_reject_window_rollback_count = idr_reject.rollback_count;
+      udp_window_last_completed = udp.last_completed_window_delta;
+      tcp_window_last_completed = tcp.last_completed_window_delta;
+      fec_window_last_completed = fec.last_completed_window_delta;
+      unrec_window_last_completed = unrec.last_completed_window_delta;
+      udp_window_rollback_count = udp.rollback_count;
+      tcp_window_rollback_count = tcp.rollback_count;
+      fec_window_rollback_count = fec.rollback_count;
+      unrec_window_rollback_count = unrec.rollback_count;
+      udp_window_rollback_detected = udp.rollback_detected;
+      tcp_window_rollback_detected = tcp.rollback_detected;
+      fec_window_rollback_detected = fec.rollback_detected;
+      unrec_window_rollback_detected = unrec.rollback_detected;
+      idr_reject_window_rollback_detected = idr_reject.rollback_detected;
+    }
 
     any_running = any_running || link_running;
     any_input_enabled = any_input_enabled || input_enabled;
@@ -1636,6 +2018,15 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     if (index > 0) {
       links_json << ",";
     }
+    std::int32_t snap_dynamic_range_mode = 0;
+    std::int32_t snap_quality_preset = 0;
+    std::int32_t snap_max_bitrate_mbps = 0;
+    {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      snap_dynamic_range_mode = link->cached_dynamic_range_mode;
+      snap_quality_preset = link->cached_quality_preset;
+      snap_max_bitrate_mbps = link->cached_max_bitrate_mbps;
+    }
     links_json << "{\"linkId\":" << link->link_id << ",\"state\":\""
                << json_escape(state) << "\""
                << ",\"running\":" << (link_running ? "true" : "false")
@@ -1644,8 +2035,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->negotiated_refresh_hz.load()
                << ",\"negotiatedPixelFormat\":"
                << link->negotiated_pixel_format.load()
-               << ",\"dynamicRangeMode\":"
-               << link->cached_dynamic_range_mode.load()
+               << ",\"dynamicRangeMode\":" << snap_dynamic_range_mode
                << ",\"inputEnabled\":" << (input_enabled ? "true" : "false")
                << ",\"clipboardSyncNegotiated\":"
                << (clipboard_sync_negotiated ? "true" : "false")
@@ -1653,6 +2043,12 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"framesSent\":" << sent
                << ",\"framesRejected\":" << rejected
                << ",\"idrWaitRejects\":" << link->perf_idr_wait.load()
+               << ",\"idrRejectWindow\":" << idr_reject_window_delta
+               << ",\"idrRejectWindowEpoch\":" << idr_reject_window_epoch
+               << ",\"idrRejectWindowRollbackCount\":"
+               << idr_reject_window_rollback_count
+               << ",\"idrRejectWindowRollbackDetected\":"
+               << (idr_reject_window_rollback_detected ? "true" : "false")
                << ",\"invalidRejects\":" << link->perf_invalid.load()
                << ",\"otherRejects\":" << link->perf_other_rejected.load()
                << ",\"framesDroppedBacklog\":" << backlog
@@ -1674,19 +2070,107 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"clientPlatform\":\""
                << json_escape(client_platform) << "\""
                << ",\"workMode\":" << link->cached_work_mode.load()
-               << ",\"qualityPreset\":" << link->cached_quality_preset.load()
-               << ",\"maxBitrateMbps\":" << link->cached_max_bitrate_mbps.load()
+               << ",\"qualityPreset\":" << snap_quality_preset
+               << ",\"maxBitrateMbps\":" << snap_max_bitrate_mbps
                << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
                << ",\"transport\":\""
                << (link->is_lan_link
-                       ? ((link->lan_udp_bound.load() &&
-                           !link->lan_fallback_tcp.load())
+                       ? ((link->lan_udp_bound.load(std::memory_order_relaxed) &&
+                           !link->lan_fallback_tcp.load(
+                               std::memory_order_relaxed) &&
+                           static_cast<deskmate::platform::LanUdpFallbackReason>(
+                               link->lan_active_fallback_reason.load(
+                                   std::memory_order_relaxed)) ==
+                               deskmate::platform::LanUdpFallbackReason::None)
                               ? "LAN UDP+FEC"
-                              : "LAN TCP")
+                              : ((link->lan_fallback_tcp.load(
+                                      std::memory_order_relaxed) ||
+                                  static_cast<
+                                      deskmate::platform::LanUdpFallbackReason>(
+                                      link->lan_active_fallback_reason.load(
+                                          std::memory_order_relaxed)) !=
+                                      deskmate::platform::LanUdpFallbackReason::
+                                          None)
+                                     ? "LAN TCP (Fallback)"
+                                     : "LAN TCP"))
                        : "USB")
                << "\""
+               << ",\"lanTcpBytesSent\":"
+               << link->lan_tcp_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpOpen\":"
+               << (link->lan_udp_open.load(std::memory_order_relaxed) ? "true"
+                                                                      : "false")
+               << ",\"lanUdpState\":\""
+               << json_escape(deskmate::platform::lan_udp_state_name(
+                      static_cast<deskmate::platform::LanUdpState>(
+                          link->lan_udp_state.load(std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanFirstFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_first_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanActiveFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_active_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanLatestFallbackReason\":\""
+               << json_escape(deskmate::platform::lan_udp_fallback_reason_name(
+                      static_cast<deskmate::platform::LanUdpFallbackReason>(
+                          link->lan_latest_fallback_reason.load(
+                              std::memory_order_relaxed))))
+               << "\""
+               << ",\"lanHasDiagOriginNs\":"
+               << (link->lan_has_diag_origin_ns.load(std::memory_order_relaxed)
+                       ? "true"
+                       : "false")
+               << ",\"lanDiagOriginNs\":"
+               << link->lan_diag_origin_ns.load(std::memory_order_relaxed)
+               << ",\"lanDiagVideoStreamId\":"
+               << link->lan_diag_video_stream_id.load(std::memory_order_relaxed)
+               << ",\"lanDiagKeyEpoch\":"
+               << static_cast<unsigned>(
+                      link->lan_diag_key_epoch.load(std::memory_order_relaxed))
+               << ",\"lanWriteBackpressureWaits\":"
+               << link->lan_write_backpressure_waits.load(
+                      std::memory_order_relaxed)
+               << ",\"idrRequiredRecoveryRequests\":"
+               << link->idr_required_recovery_requests.load(
+                      std::memory_order_relaxed)
+               << ",\"transportSwitchKeyframeRequests\":"
+               << link->transport_switch_keyframe_requests.load(
+                      std::memory_order_relaxed)
+               << ",\"backlogDropKeyframeRequests\":"
+               << link->backlog_drop_keyframe_requests.load(
+                      std::memory_order_relaxed)
                << ",\"lanSilenced\":"
-               << (link->lan_silenced.load() ? "true" : "false")
+               << (link->lan_silenced.load(std::memory_order_acquire) ? "true"
+                                                                      : "false")
+               << ",\"arbiterGeneration\":"
+               << link->arbiter_generation.load(std::memory_order_acquire)
+               << ",\"pendingLanIdrChannel\":"
+               << static_cast<unsigned>(
+                      link->pending_lan_idr_channel.load(
+                          std::memory_order_acquire))
+               << ",\"lanUdpNeedsFirstIdr\":"
+               << (static_cast<DeviceLink::PendingLanIdrChannel>(
+                       link->pending_lan_idr_channel.load(
+                           std::memory_order_acquire)) ==
+                           DeviceLink::PendingLanIdrChannel::Udp
+                       ? "true"
+                       : "false")
+               << ",\"lanTcpNeedsFirstIdr\":"
+               << (static_cast<DeviceLink::PendingLanIdrChannel>(
+                       link->pending_lan_idr_channel.load(
+                           std::memory_order_acquire)) ==
+                           DeviceLink::PendingLanIdrChannel::Tcp
+                       ? "true"
+                       : "false")
+               << ",\"lanUdpBytesTotalMonotonic\":"
+               << link->lan_udp_bytes_total.load(std::memory_order_acquire)
                << ",\"lanRttUs\":" << link->lan_rtt_us.load()
                << ",\"lanJitterUs\":" << link->lan_jitter_us.load()
                << ",\"lanLossPpm\":" << link->lan_loss_ppm.load()
@@ -1696,6 +2180,164 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->lan_unrecoverable_frames.load()
                << ",\"lanTargetBitrateKbps\":"
                << link->lan_target_bitrate_kbps.load()
+               << ",\"sessionGeneration\":"
+               << link->session_generation.load(std::memory_order_relaxed)
+               << ",\"sendWindowFrames\":" << send_window_delta
+               << ",\"sendWindowElapsedNs\":" << send_window_elapsed_ns
+               << ",\"sendWindowEpoch\":" << send_window_epoch
+               << ",\"sendWindowLastCompleted\":" << send_window_last_completed
+               << ",\"sendWindowRollbackCount\":" << send_window_rollback_count
+               << ",\"sendWindowRollbackDetected\":"
+               << (send_window_rollback_detected ? "true" : "false")
+               << ",\"lanUdpBytesSent\":"
+               << link->lan_udp_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFramesSent\":" << udp_frames_completed
+               << ",\"udpFramesCompleted\":" << udp_frames_completed
+               << ",\"udpFramesCompletedWindow\":" << udp_frames_window_delta
+               << ",\"udpFramesCompletedWindowLast\":"
+               << udp_frames_window_last_completed
+               << ",\"lanTcpFallbackFrames\":"
+               << link->lan_tcp_fallback_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackAttempts\":"
+               << link->lan_fallback_attempts.load(std::memory_order_relaxed)
+               << ",\"lanFallbackTcpQueuedFrames\":"
+               << link->lan_fallback_tcp_queued_frames.load(
+                      std::memory_order_relaxed)
+               << ",\"lanFallbackTcpRejectedFrames\":"
+               << link->lan_fallback_tcp_rejected_frames.load(
+                      std::memory_order_relaxed)
+               << ",\"lanFallbackResolvedAttempts\":"
+               << link->lan_fallback_resolved_attempts.load(
+                      std::memory_order_relaxed)
+               << ",\"tcpFramesWritten\":" << tcp_frames_written
+               << ",\"tcpFramesWrittenWindow\":"
+               << tcp_frames_written_window_delta
+               << ",\"tcpFramesWrittenWindowLast\":"
+               << tcp_frames_written_window_last_completed
+               << ",\"usbFramesSubmitAccepted\":" << usb_submit_accepted
+               << ",\"usbFramesSubmitAcceptedWindow\":"
+               << usb_submit_accepted_window_delta
+               << ",\"usbFramesSubmitAcceptedWindowLast\":"
+               << usb_submit_accepted_window_last_completed
+               << ",\"tcpBytesWritten\":" << tcp_bytes_written
+               << ",\"usbBytesSubmitAccepted\":" << usb_bytes_submit_accepted
+               << ",\"usbCompletionAvailable\":false"
+               << ",\"schedulerFramesEnqueued\":" << sched_enqueued
+               << ",\"schedulerFramesEnqueuedWindow\":"
+               << sched_enqueued_window_delta
+               << ",\"schedulerFramesEnqueuedWindowLast\":"
+               << sched_enqueued_window_last_completed
+               << ",\"schedulerFramesSubmitted\":" << sched_submitted
+               << ",\"schedulerFramesFailed\":" << sched_failed
+               << ",\"schedulerFramesDropped\":" << sched_dropped
+               << ",\"schedulerBytesEnqueued\":" << sched_bytes_enqueued
+               << ",\"schedulerBytesSubmitted\":" << sched_bytes_submitted
+               << ",\"schedulerBytesCompleted\":" << sched_bytes_completed
+               << ",\"schedulerBytesPartial\":" << sched_bytes_partial
+               << ",\"lanUdpDataBytesSent\":"
+               << link->lan_udp_data_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFecBytesSent\":"
+               << link->lan_udp_fec_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpDatagramsSent\":"
+               << link->lan_udp_datagrams_sent.load(std::memory_order_relaxed)
+               << ",\"lanUdpFramesFailed\":"
+               << link->lan_udp_frames_failed.load(std::memory_order_relaxed)
+               << ",\"lanUdpPartialBytesSent\":"
+               << link->lan_udp_partial_bytes_sent.load(std::memory_order_relaxed)
+               << ",\"lanFallbackNoBindFrames\":"
+               << link->lan_fallback_no_bind_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackConfigFrames\":"
+               << link->lan_fallback_config_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackTooLargeFrames\":"
+               << link->lan_fallback_frame_too_large_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackSessionGateFrames\":"
+               << link->lan_fallback_session_gate_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackStreamMismatchFrames\":"
+               << link->lan_fallback_stream_mismatch_frames.load(std::memory_order_relaxed)
+               << ",\"lanFallbackSendErrorFrames\":"
+               << link->lan_fallback_send_error_frames.load(std::memory_order_relaxed)
+               << ",\"lanUdpWindowBytes\":" << udp_bytes_window_delta
+               << ",\"lanTcpWindowBytes\":" << tcp_bytes_window_delta
+               << ",\"lanFecWindow\":" << fec_window_delta
+               << ",\"lanUnrecoverableWindow\":" << unrec_window_delta
+               << ",\"lanUdpWindowLastCompleted\":"
+               << udp_window_last_completed
+               << ",\"lanTcpWindowLastCompleted\":"
+               << tcp_window_last_completed
+               << ",\"lanFecWindowLastCompleted\":"
+               << fec_window_last_completed
+               << ",\"lanUnrecoverableWindowLastCompleted\":"
+               << unrec_window_last_completed
+               << ",\"lanUdpWindowRollbackCount\":"
+               << udp_window_rollback_count
+               << ",\"lanTcpWindowRollbackCount\":"
+               << tcp_window_rollback_count
+               << ",\"lanFecWindowRollbackCount\":"
+               << fec_window_rollback_count
+               << ",\"lanUnrecoverableWindowRollbackCount\":"
+               << unrec_window_rollback_count
+               << ",\"lanUdpWindowRollbackDetected\":"
+               << (udp_window_rollback_detected ? "true" : "false")
+               << ",\"lanTcpWindowRollbackDetected\":"
+               << (tcp_window_rollback_detected ? "true" : "false")
+               << ",\"lanFecWindowRollbackDetected\":"
+               << (fec_window_rollback_detected ? "true" : "false")
+               << ",\"lanUnrecoverableWindowRollbackDetected\":"
+               << (unrec_window_rollback_detected ? "true" : "false")
+               << [&link] {
+                    deskmate::protocol::SchedulerRecoveryStats rec{};
+                    {
+                      std::lock_guard diag_lock(link->idr_diag_mutex);
+                      rec = link->idr_recovery_stats;
+                    }
+                    const char *last_wait_src =
+                        rec.has_last_wait ? idr_reason_name(rec.last_wait_source)
+                                          : "none";
+                    const char *last_completed_src =
+                        rec.has_last_completion
+                            ? idr_reason_name(rec.last_completed_source)
+                            : "none";
+                    const char *last_request_src =
+                        rec.has_last_request
+                            ? idr_reason_name(rec.last_request_source)
+                            : "none";
+                    const char *paired_last_src =
+                        rec.has_last_wait ? last_wait_src : last_request_src;
+                    const char *first_write_semantics =
+                        link->is_lan_link ? "record_written" : "submit_accepted";
+                    std::ostringstream rec_json;
+                    rec_json << ",\"idrRecoveryGeneration\":" << rec.generation
+                             << ",\"idrRecoveryRequests\":" << rec.requests
+                             << ",\"idrRecoveryPeerRequests\":" << rec.peer_requests
+                             << ",\"idrRecoveryCongestionRequests\":"
+                             << rec.congestion_requests
+                             << ",\"idrRecoveryLocalModeRequests\":"
+                             << rec.local_mode_requests
+                             << ",\"idrRecoveryFirstWrites\":" << rec.first_writes
+                             << ",\"idrRecoveryCompleted\":" << rec.completed
+                             << ",\"idrRecoveryActiveRecords\":" << rec.active_records
+                             << ",\"idrRecoveryHasLastWait\":"
+                             << (rec.has_last_wait ? "true" : "false")
+                             << ",\"idrRecoveryLastWaitNs\":"
+                             << (rec.has_last_wait ? rec.last_wait_ns : 0U)
+                             << ",\"idrRecoveryMaxWaitNs\":" << rec.max_wait_ns
+                             << ",\"idrRecoveryLastSource\":\""
+                             << json_escape(paired_last_src) << "\""
+                             << ",\"idrRecoveryLastWaitSource\":\""
+                             << json_escape(last_wait_src) << "\""
+                             << ",\"idrRecoveryLastCompletedSource\":\""
+                             << json_escape(last_completed_src) << "\""
+                             << ",\"idrRecoveryLastRequestSource\":\""
+                             << json_escape(last_request_src) << "\""
+                             << ",\"idrRecoveryFirstWriteSemantics\":\""
+                             << first_write_semantics << "\""
+                             << ",\"configFirstFrameRequests\":"
+                             << link->config_first_frame_requests.load(
+                                    std::memory_order_relaxed);
+                    return rec_json.str();
+                  }()
+               << ",\"lastReconnectDurationMs\":"
+               << link->last_reconnect_duration_ms.load(std::memory_order_relaxed)
                << ",\"error\":\"" << json_escape(error) << "\"}";
   }
   links_json << "]";
@@ -1719,9 +2361,15 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
     standby_count = bridge->standby_links.size();
   }
   std::string standby_status;
+  deskmate::platform::RecentDisconnect recent_disconnect;
+  std::string last_reconnect_source;
+  std::uint64_t last_reconnect_attempts = 0;
   {
     std::lock_guard snap_lock(bridge->snapshot_mutex);
     standby_status = bridge->last_standby_status;
+    recent_disconnect = bridge->last_recent_disconnect;
+    last_reconnect_source = bridge->last_reconnect_source;
+    last_reconnect_attempts = bridge->last_reconnect_attempts;
   }
 
   deskmate::platform::ConnectionDiagnosticSignals diag_signals;
@@ -1790,6 +2438,13 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   pending_json << "]";
 
   std::ostringstream json;
+  std::ostringstream last_disconnect_json;
+  last_disconnect_json << "{\"valid\":"
+                       << (recent_disconnect.valid ? "true" : "false")
+                       << ",\"reason\":\"" << json_escape(recent_disconnect.reason)
+                       << "\",\"generation\":" << recent_disconnect.generation
+                       << ",\"linkId\":" << recent_disconnect.link_id
+                       << ",\"atUnixMs\":" << recent_disconnect.at_unix_ms << "}";
   json << "{\"activeLinkCount\":" << current_links.size()
        << ",\"standbyLinkCount\":" << standby_count
        << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
@@ -1802,7 +2457,18 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
        << ",\"passivelyDisconnectedNames\":"
        << encode_string_array(passive_names)
        << ",\"lastPassiveDisconnectError\":\"" << json_escape(passive_error)
-       << "\""
+       << "\",\"lastDisconnectValid\":"
+       << (recent_disconnect.valid ? "true" : "false")
+       << ",\"lastDisconnectReason\":\""
+       << json_escape(recent_disconnect.reason) << "\""
+       << ",\"lastDisconnectGeneration\":"
+       << recent_disconnect.generation
+       << ",\"lastDisconnectLinkId\":" << recent_disconnect.link_id
+       << ",\"lastDisconnectAtUnixMs\":" << recent_disconnect.at_unix_ms
+       << ",\"lastDisconnect\":" << last_disconnect_json.str()
+       << ",\"lastReconnectAttempts\":" << last_reconnect_attempts
+       << ",\"lastReconnectSource\":\""
+       << json_escape(last_reconnect_source) << "\""
        << ",\"state\":\"" << json_escape(primary_state) << "\""
        << ",\"running\":" << (any_running ? "true" : "false")
        << ",\"negotiated\":\"" << json_escape(primary_negotiated) << "\""

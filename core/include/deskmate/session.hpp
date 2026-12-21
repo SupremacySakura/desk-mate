@@ -16,6 +16,13 @@
 
 namespace deskmate::protocol {
 
+struct OrderedHostInputItem {
+  std::uint64_t seq{0};
+  bool is_text{false};
+  InputEvent input{};
+  TextInputMessage text{};
+};
+
 class HostSession {
  public:
   HostSession(ByteIo& io, MonotonicClock& clock, HostSessionConfig config,
@@ -40,6 +47,12 @@ class HostSession {
   [[nodiscard]] ClientPlatform peer_platform() const;
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
       const;
+  [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
+  last_recovery_completion() const;
+  [[nodiscard]] SchedulerRecoveryStats recovery_stats() const;
+  [[nodiscard]] SchedulerOutputStats output_stats() const;
+  [[nodiscard]] std::size_t pending_recovery_count() const;
+  [[nodiscard]] std::vector<SchedulerRecoveryRecord> recovery_records() const;
   [[nodiscard]] bool has_pending_output() const;
   [[nodiscard]] std::size_t pending_video_bytes() const;
   [[nodiscard]] bool capture_encoding_intent() const;
@@ -80,6 +93,9 @@ class HostSession {
   // permitted by the current Host state.
   [[nodiscard]] std::vector<InputEvent> take_input_events();
   [[nodiscard]] std::vector<PenInputEvent> take_pen_input_events();
+  [[nodiscard]] std::vector<TextInputMessage> take_text_input_messages();
+  [[nodiscard]] std::vector<OrderedHostInputItem> take_ordered_input_and_text();
+  [[nodiscard]] std::uint64_t text_input_messages_dropped() const;
   [[nodiscard]] SessionCommandStatus send_tablet_target_info(
       const TabletTargetInfoMessage& info);
   [[nodiscard]] const std::optional<TabletTargetInfoMessage>&
@@ -153,6 +169,8 @@ class DeviceSession {
   [[nodiscard]] std::size_t pending_uplink_audio_packets() const;
   [[nodiscard]] SessionCommandStatus send_input(const InputEvent& event);
   [[nodiscard]] SessionCommandStatus send_pen_input(const PenInputEvent& event);
+  [[nodiscard]] bool peer_supports_text_input() const;
+  [[nodiscard]] Result<bool> send_text_input(std::string_view utf8);
   [[nodiscard]] SessionCommandStatus request_work_mode(WorkMode mode);
   [[nodiscard]] bool last_work_mode_rejected() const;
   [[nodiscard]] std::uint64_t work_mode_rejection_count() const;

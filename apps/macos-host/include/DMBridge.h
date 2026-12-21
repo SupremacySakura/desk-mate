@@ -40,6 +40,9 @@ typedef void (*DMLinkIntentCallback)(uint64_t link_id, int32_t capture, int32_t 
 typedef void (*DMLinkInputCallback)(uint64_t link_id, void *context);
 typedef void (*DMLinkClipboardCallback)(uint64_t link_id, const char *utf8_text,
                                         size_t utf8_len, void *context);
+typedef void (*DMLinkTextInputCallback)(uint64_t link_id, const char *utf8_text,
+                                        size_t utf8_len, uint64_t arbiter_gen,
+                                        void *context);
 
 typedef struct DMClipboardGuard DMClipboardGuard;
 
@@ -78,6 +81,9 @@ void dm_bridge_set_link_input_callback(DMBridge *bridge,
 void dm_bridge_set_link_clipboard_callback(DMBridge *bridge,
                                            DMLinkClipboardCallback callback,
                                            void *context);
+void dm_bridge_set_link_text_input_callback(DMBridge *bridge,
+                                            DMLinkTextInputCallback callback,
+                                            void *context);
 
 /* Starts the USB/AOA/session worker. Returns 0 on success. */
 int32_t dm_bridge_start(DMBridge *bridge);
@@ -101,20 +107,28 @@ int32_t dm_bridge_set_link_work_mode(DMBridge *bridge, uint64_t link_id, int32_t
 int32_t dm_bridge_send_tablet_target_info_for_link(DMBridge *bridge, uint64_t link_id,
                                                    uint32_t target_width_px,
                                                    uint32_t target_height_px);
-/* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision. */
+/* Reads the latest client-configured stream quality preset (0=Standard, 1=TextSharp), max bitrate Mbps (0=Auto), and monotonic revision atomically under snapshot_mutex. */
 int32_t dm_bridge_link_stream_quality(DMBridge *bridge, uint64_t link_id,
                                       int32_t *preset_out,
                                       int32_t *max_bitrate_mbps_out,
                                       uint64_t *revision_out);
+int32_t dm_bridge_quality_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                         int32_t *preset_out,
+                                         int32_t *max_bitrate_mbps_out,
+                                         uint64_t *revision_out);
 /* Reads the latest client-requested color profile mode (0=Auto, 1=StandardSrgb, 2=DisplayP3) and monotonic revision. */
 int32_t dm_bridge_link_color_profile(DMBridge *bridge, uint64_t link_id,
                                      int32_t *mode_out,
                                      uint64_t *revision_out);
-/* Reads the latest client-requested color profile mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq), and monotonic revision. */
+/* Reads the latest client-requested color profile mode, dynamic range mode (0=Sdr8Bit, 1=Sdr10Bit, 2=Hdr10Pq, or raw unknown byte), and monotonic revision atomically under snapshot_mutex. */
 int32_t dm_bridge_link_color_profile_ex(DMBridge *bridge, uint64_t link_id,
                                         int32_t *mode_out,
                                         int32_t *dynamic_range_mode_out,
                                         uint64_t *revision_out);
+int32_t dm_bridge_color_profile_state_for_link(DMBridge *bridge, uint64_t link_id,
+                                               int32_t *mode_out,
+                                               int32_t *dynamic_range_raw_out,
+                                               uint64_t *revision_out);
 /* Sends a SetColorProfile Ack with the host's active effective color mode (1=StandardSrgb, 2=DisplayP3). */
 int32_t dm_bridge_send_color_profile_ack_for_link(DMBridge *bridge,
                                                   uint64_t link_id,
@@ -279,6 +293,22 @@ typedef struct DMLanLinkMetrics {
     uint32_t target_bitrate_kbps;
     uint64_t udp_frames_sent;
     uint64_t tcp_fallback_frames;
+    uint64_t udp_bytes_sent;
+    uint64_t udp_data_bytes_sent;
+    uint64_t udp_fec_bytes_sent;
+    uint64_t udp_datagrams_sent;
+    uint64_t udp_frames_failed;
+    uint64_t udp_partial_bytes_sent;
+    uint64_t fallback_no_bind_frames;
+    uint64_t fallback_config_frames;
+    uint64_t fallback_frame_too_large_frames;
+    uint64_t fallback_session_gate_frames;
+    uint64_t fallback_stream_mismatch_frames;
+    uint64_t fallback_send_error_frames;
+    uint64_t fallback_attempts;
+    uint64_t fallback_tcp_queued_frames;
+    uint64_t fallback_tcp_rejected_frames;
+    uint64_t fallback_resolved_attempts;
 } DMLanLinkMetrics;
 
 /* Enables or disables the private-LAN TCP/UDP-FEC host service. Returns 0 on success. */
@@ -286,6 +316,8 @@ int32_t dm_bridge_set_lan_enabled(DMBridge *bridge, int32_t enabled);
 int32_t dm_bridge_get_lan_enabled(DMBridge *bridge);
 /* Returns a heap-allocated JSON snapshot of LAN service status, private IP, port, 6-digit PIN, QR URI, and trusted devices; caller must free() it. */
 char *dm_bridge_lan_status_json(DMBridge *bridge);
+/* Selects the advertised LAN IPv4 address for pairing QR URI generation (empty/NULL resets to preferred IP). Returns 0 on success, -1 if invalid or unavailable. */
+int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip);
 /* Rotates the 6-digit pairing PIN and 128-bit one-time QR token. Returns 0 on success. */
 int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge);
 /* Revokes one trusted LAN device by fingerprint (returns 0 if removed, -1 otherwise). */
@@ -295,6 +327,33 @@ int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge);
 /* Reads LAN transport and ABR metrics for link_id. Returns 1 if link_id exists, 0 otherwise. */
 int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
                                    DMLanLinkMetrics *out_metrics);
+/* Reads the latest authoritative dispatched (capture, input, arbiter_generation) intent atomically. */
+int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *capture_out,
+                                               int32_t *input_out,
+                                               uint64_t *generation_out);
+/* Returns 1 if link_id is a LAN link currently silenced by USB priority takeover, 0 otherwise. */
+int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id);
+/* Returns the monotonic arbiter generation for link_id (0 if missing). */
+uint64_t dm_bridge_arbiter_generation_for_link(DMBridge *bridge, uint64_t link_id);
+/* Returns 1 if link_id is not silenced and its current arbiter generation matches `generation`. */
+int32_t dm_bridge_is_lan_input_generation_valid(DMBridge *bridge, uint64_t link_id,
+                                                uint64_t generation);
+/* Generation-tagged input dequeue APIs for rejecting stale batches across USB takeover. */
+int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                               DMInputEvent *out, int32_t capacity,
+                                               uint64_t *generation_out);
+/* Pops the next ordered input or UTF-8 text-input item atomically in FIFO order.
+   Returns 1 on item popped (*is_text_out==0 for DMInputEvent, ==1 for UTF-8 text),
+   0 if empty, or -1 if silenced/stale. */
+int32_t dm_bridge_take_ordered_input_or_text_for_link(
+    DMBridge *bridge, uint64_t link_id, DMInputEvent *event_out,
+    int32_t *is_text_out, char *text_buf, size_t text_cap,
+    size_t *text_len_out, uint64_t *generation_out);
+int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge, uint64_t link_id,
+                                                   DMPenInputEvent *out, int32_t capacity,
+                                                   uint64_t *generation_out);
 /* Test/diagnostics override: configures custom trust store path, ephemeral ports (0), and loopback acceptance before dm_bridge_start. */
 void dm_bridge_set_lan_test_config(DMBridge *bridge,
                                    const char *trust_store_path,

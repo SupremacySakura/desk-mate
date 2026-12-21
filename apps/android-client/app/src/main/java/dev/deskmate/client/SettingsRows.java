@@ -70,7 +70,8 @@ final class SettingsRows {
         row.addView(tCol, tLp);
 
         final ImageView chev = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.inkMuted, 16f);
+            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT,
+            expanded ? p.accent : p.inkMuted, 16f);
         chev.setRotation(expanded ? 90f : 0f);
         row.addView(chev, new LinearLayout.LayoutParams(
             UiModels.dp(activity, 16f), UiModels.dp(activity, 16f)));
@@ -138,13 +139,13 @@ final class SettingsRows {
             seg.setText(labels[i]);
             seg.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp);
             seg.setTypeface(isSel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            seg.setTextColor(!isEnabled ? p.inkMuted : (isSel ? p.onInv : p.inkSecondary));
+            seg.setTextColor(!isEnabled ? p.inkMuted : (isSel ? p.accentFg : p.inkSecondary));
             seg.setAlpha(isEnabled ? 1.0f : 0.45f);
             seg.setGravity(Gravity.CENTER);
             seg.setSingleLine(true);
             seg.setPadding(segPadH, 0, segPadH, 0);
             seg.setBackground(isSel
-                ? StudioDrawables.pill(activity, p.inv, Color.TRANSPARENT, 0f)
+                ? StudioDrawables.pill(activity, p.accent, Color.TRANSPARENT, 0f)
                 : null);
             UiModels.attachPressScale(seg);
             seg.setOnClickListener(view -> onSelect.accept(v));
@@ -399,6 +400,8 @@ final class SettingsRows {
         edit.setGravity(Gravity.CENTER_VERTICAL);
         edit.setBackground(StudioDrawables.card(
             activity, p.subtle, Color.TRANSPARENT, 9f, 0f));
+        edit.setOnFocusChangeListener((v, hasFocus) -> v.setBackground(StudioDrawables.card(
+            activity, p.subtle, hasFocus ? p.accent : Color.TRANSPARENT, 9f, hasFocus ? 1.2f : 0f)));
         if (!TextUtils.isEmpty(value)) {
             edit.setText(value);
             edit.setSelection(value.length());
@@ -432,9 +435,8 @@ final class SettingsRows {
         final int thumbSize = UiModels.dp(activity, 18f);
         final GradientDrawable thumb = new GradientDrawable();
         thumb.setShape(GradientDrawable.OVAL);
-        thumb.setColor(Color.WHITE);
-        thumb.setStroke(Math.max(1, UiModels.dp(activity, 0.8f)),
-            p.dark ? 0x33FFFFFF : 0x221B1C22);
+        thumb.setColor(p.accent);
+        thumb.setStroke(Math.max(1, UiModels.dp(activity, 1.5f)), ThemeTokens.withAlpha(p.accentFg, 0x55));
         thumb.setSize(thumbSize, thumbSize);
         bar.setThumb(thumb);
         bar.setThumbOffset(thumbSize / 2);
@@ -451,8 +453,8 @@ final class SettingsRows {
             p.subtle
         }));
         sw.setThumbTintList(new ColorStateList(states, new int[] {
-            Color.WHITE,
-            Color.WHITE
+            p.accentFg,
+            p.surface
         }));
     }
 

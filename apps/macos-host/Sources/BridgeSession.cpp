@@ -119,6 +119,51 @@ void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
   }
 }
 
+void publish_authoritative_link_intent(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    bool force_disable) {
+  if (bridge == nullptr || link == nullptr) {
+    return;
+  }
+  // Lock order invariant: intent_dispatch_mutex -> lan_mutex -> session_mutex.
+  // All intent callbacks for a given link are strictly serialized here so an
+  // older silence can never be delivered after a newer resume.
+  std::lock_guard intent_lock(link->intent_dispatch_mutex);
+  int32_t want_cap = 0;
+  int32_t want_inp = 0;
+  std::uint64_t gen = 0;
+  {
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    const bool silenced =
+        force_disable ||
+        (link->is_lan_link &&
+         link->lan_silenced.load(std::memory_order_acquire));
+    gen = link->arbiter_generation.load(std::memory_order_acquire);
+    std::lock_guard session_lock(link->session_mutex);
+    if (!silenced && link->session != nullptr && !link->session->is_terminal()) {
+      want_cap = link->session->capture_encoding_intent() ? 1 : 0;
+      want_inp = link->session->input_injection_intent() ? 1 : 0;
+    } else {
+      want_cap = 0;
+      want_inp = 0;
+    }
+  }
+  const int32_t prev_cap =
+      link->last_dispatched_capture_intent.load(std::memory_order_acquire);
+  const int32_t prev_inp =
+      link->last_dispatched_input_intent.load(std::memory_order_acquire);
+  if (link->has_dispatched_intent && prev_cap == want_cap &&
+      prev_inp == want_inp && link->last_dispatched_intent_gen == gen) {
+    return;
+  }
+  link->has_dispatched_intent = true;
+  link->last_dispatched_intent_gen = gen;
+  link->last_dispatched_capture_intent.store(want_cap,
+                                             std::memory_order_release);
+  link->last_dispatched_input_intent.store(want_inp, std::memory_order_release);
+  dispatch_intent(bridge, link->link_id, want_cap, want_inp);
+}
+
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id) {
   if (bridge == nullptr) {
     return;
@@ -138,6 +183,105 @@ void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
   }
   bridge->link_clipboard_callback(link_id, text.c_str(), text.size(),
                                   bridge->link_clipboard_context);
+}
+
+void dispatch_text_input(DMBridge *bridge, std::uint64_t link_id,
+                         const std::string &text, std::uint64_t arbiter_gen) {
+  if (bridge == nullptr || bridge->link_text_input_callback == nullptr ||
+      text.empty()) {
+    return;
+  }
+  bridge->link_text_input_callback(link_id, text.c_str(), text.size(),
+                                   arbiter_gen,
+                                   bridge->link_text_input_context);
+}
+
+bool gate_and_dispatch_text_inputs(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    const std::vector<deskmate::protocol::TextInputMessage> &batch,
+    bool silenced_before_pump, std::uint64_t gen_before_pump) {
+  if (bridge == nullptr || link == nullptr || batch.empty()) {
+    return false;
+  }
+  std::uint64_t dispatch_gen = 0;
+  {
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    const bool lan_silenced =
+        link->is_lan_link &&
+        link->lan_silenced.load(std::memory_order_acquire);
+    const std::uint64_t current_gen =
+        link->arbiter_generation.load(std::memory_order_acquire);
+    const bool valid_gen =
+        !link->is_lan_link ||
+        (!silenced_before_pump && !lan_silenced &&
+         current_gen == gen_before_pump);
+    if (!valid_gen) {
+      return false;
+    }
+    dispatch_gen = gen_before_pump;
+  }
+  for (const auto &msg : batch) {
+    dispatch_text_input(bridge, link->link_id, msg.text, dispatch_gen);
+  }
+  return true;
+}
+
+bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
+                             std::uint64_t now_ns,
+                             std::uint64_t min_interval_ns) {
+  if (link == nullptr) {
+    return false;
+  }
+  if (min_interval_ns > 0) {
+    std::uint64_t prev_ns =
+        link->last_force_keyframe_ns.load(std::memory_order_acquire);
+    while (true) {
+      if (prev_ns != 0 && now_ns >= prev_ns &&
+          (now_ns - prev_ns) < min_interval_ns) {
+        return false;
+      }
+      if (link->last_force_keyframe_ns.compare_exchange_weak(
+              prev_ns, now_ns == 0 ? 1ULL : now_ns,
+              std::memory_order_acq_rel, std::memory_order_acquire)) {
+        break;
+      }
+    }
+  } else {
+    link->last_force_keyframe_ns.store(now_ns == 0 ? 1ULL : now_ns,
+                                       std::memory_order_release);
+  }
+  std::uint32_t seq =
+      link->force_keyframe_seq.fetch_add(1, std::memory_order_relaxed) + 1U;
+  if (seq == 0) {
+    seq = 1U;
+  }
+  link->force_keyframe_pending.store(true, std::memory_order_release);
+  link->needs_keyframe.store(true, std::memory_order_release);
+  link->keyframe_request_id.store(0x80000000U | (seq & 0x3FFFFFFFU),
+                                  std::memory_order_release);
+  link->wake_cv.notify_one();
+  return true;
+}
+
+void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link) {
+  if (link == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard vlock(link->video_mutex);
+    link->tx_wakeup = true;
+  }
+  link->wake_cv.notify_one();
+}
+
+bool should_backoff_lan_tcp_write(bool has_pending_output,
+                                  std::uint64_t before_tx_bytes,
+                                  std::uint64_t after_tx_bytes,
+                                  std::uint64_t before_rx_bytes,
+                                  std::uint64_t after_rx_bytes,
+                                  bool made_progress) noexcept {
+  return has_pending_output && after_tx_bytes == before_tx_bytes &&
+         after_rx_bytes == before_rx_bytes && !made_progress;
 }
 
 void recreate_link_io(const std::shared_ptr<DeviceLink> &link) {
@@ -262,15 +406,62 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
   link->negotiated_refresh_hz.store(0);
   link->negotiated_codec.store(0);
   link->negotiated_pixel_format.store(0);
-  link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
-  link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
-  link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard snap_lock(link->snapshot_mutex);
+    link->cached_color_profile_mode = 0;
+    link->cached_dynamic_range_mode = 0;
+    link->cached_color_profile_revision = 0;
+  }
   link->max_supported_refresh_hz.store(0);
   link->next_config_id = session_config.initial_config_id;
   link->keyframe_request_id.store(0);
   link->needs_keyframe.store(false);
   link->pending_capture_intent = -1;
   link->pending_input_intent = -1;
+  link->session_generation.store(
+      bridge->next_session_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  link->config_first_frame_requests.store(0, std::memory_order_relaxed);
+  link->last_config_first_frame_id = 0;
+  {
+    std::lock_guard diag_lock(link->idr_diag_mutex);
+    link->idr_recovery_stats = session->recovery_stats();
+  }
+  link->scheduler_video_frames_enqueued.store(0, std::memory_order_relaxed);
+  link->scheduler_video_frames_submitted.store(0, std::memory_order_relaxed);
+  link->scheduler_video_frames_completed.store(0, std::memory_order_relaxed);
+  link->scheduler_video_frames_failed.store(0, std::memory_order_relaxed);
+  link->scheduler_video_frames_dropped.store(0, std::memory_order_relaxed);
+  link->scheduler_video_bytes_enqueued.store(0, std::memory_order_relaxed);
+  link->scheduler_video_bytes_submitted.store(0, std::memory_order_relaxed);
+  link->scheduler_video_bytes_completed.store(0, std::memory_order_relaxed);
+  link->scheduler_video_bytes_partial.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard perf_lock(link->performance_window_mutex);
+    const std::uint64_t now_ns =
+        link->clock != nullptr ? link->clock->now_ns() : 0;
+    // Most link counters are persistent across USB session restarts. Rebase
+    // rather than zero so a new generation never inherits or drops historical
+    // cumulative totals, while its delta window begins empty.
+    link->send_window.rebase(
+        link->frames_sent.load(std::memory_order_relaxed), now_ns);
+    link->lan_udp_frames_window.rebase(
+        link->lan_udp_frames_sent.load(std::memory_order_relaxed), now_ns);
+    link->tcp_frames_written_window.rebase(0, now_ns);
+    link->usb_submit_accepted_window.rebase(0, now_ns);
+    link->scheduler_enqueued_window.rebase(0, now_ns);
+    link->lan_udp_bytes_window.rebase(
+        link->lan_udp_bytes_sent.load(std::memory_order_relaxed), now_ns);
+    link->lan_tcp_bytes_window.rebase(
+        link->is_lan_link ? link->tx_bytes.load(std::memory_order_relaxed) : 0U,
+        now_ns);
+    link->lan_fec_window.rebase(
+        link->lan_fec_recovered_frames.load(std::memory_order_relaxed), now_ns);
+    link->lan_unrecoverable_window.rebase(
+        link->lan_unrecoverable_frames.load(std::memory_order_relaxed), now_ns);
+    link->idr_reject_window.rebase(
+        link->perf_idr_wait.load(std::memory_order_relaxed), now_ns);
+  }
   link->session = std::move(session);
 }
 
@@ -293,9 +484,12 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     link->negotiated_refresh_hz.store(0);
     link->negotiated_codec.store(0);
     link->negotiated_pixel_format.store(0);
-    link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
-    link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
-    link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
+    {
+      std::lock_guard snap_lock(link->snapshot_mutex);
+      link->cached_color_profile_mode = 0;
+      link->cached_dynamic_range_mode = 0;
+      link->cached_color_profile_revision = 0;
+    }
     link->max_supported_refresh_hz.store(0);
     link->pending_capture_intent = -1;
     link->pending_input_intent = -1;
@@ -313,9 +507,8 @@ void teardown_link(const std::shared_ptr<DeviceLink> &link) {
     std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
     link->bridge->virtual_mic_shm.reset_silence();
   }
-  if (link->last_dispatched_capture_intent.exchange(0) != 0) {
-    dispatch_intent(link->bridge, link->link_id, 0, 0);
-  }
+  publish_authoritative_link_intent(link->bridge, link,
+                                    /*force_disable=*/true);
   {
     std::lock_guard lock(link->input_mutex);
     link->pending_inputs.clear();
@@ -461,6 +654,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
 #endif
   DMBridge *bridge = link->bridge;
   int handshake_failures = 0;
+  std::uint64_t reconnect_attempts = 0;
   std::uint64_t link_rx_start = link->rx_bytes.load();
   link->running.store(true);
   link->log(
@@ -476,6 +670,15 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     bool disconnected_by_policy = false;
     auto next_status_log = std::chrono::steady_clock::now();
     auto next_perf_log = next_status_log;
+    // Persisted across ticks so 600ms bind timeouts inside pump_bind_packets
+    // never overwrite the transition comparison baseline.
+    bool have_prev_lan_metrics = false;
+    bool prev_fallback_tcp = false;
+    bool prev_udp_active = false;
+    deskmate::platform::LanUdpFallbackReason prev_active_fb =
+        deskmate::platform::LanUdpFallbackReason::None;
+    std::uint32_t prev_stream_id = 0;
+    std::uint8_t prev_key_epoch = 0;
 
     for (;;) {
       if (link->stop_requested.load() || bridge->stop_requested.load()) {
@@ -490,10 +693,13 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       bool terminal = false;
       bool has_pending_output = false;
       bool write_blocked = false;
-      bool got_new_input = false;
+      std::uint64_t input_arbiter_gen = 0;
+      std::uint64_t gen_before_pump = 0;
+      bool silenced_before_pump = false;
+      std::vector<deskmate::protocol::OrderedHostInputItem> ordered_input_batch;
+      std::vector<deskmate::protocol::PenInputEvent> pending_pen_batch;
       std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
-      int32_t dispatch_capture_intent = -1;
-      int32_t dispatch_input_intent = -1;
+      bool need_publish_intent = false;
       {
         std::lock_guard lock(link->session_mutex);
         if (link->session == nullptr) {
@@ -522,8 +728,76 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           }
           const std::uint64_t now_ns =
               link->clock != nullptr ? link->clock->now_ns() : 0ULL;
+          const std::uint64_t before_lan_tx_bytes =
+              (link->is_lan_link && link->lan_tcp_io != nullptr)
+                  ? link->lan_tcp_io->tx_bytes()
+                  : 0ULL;
+          const std::uint64_t before_lan_rx_bytes =
+              (link->is_lan_link && link->lan_tcp_io != nullptr)
+                  ? link->lan_tcp_io->rx_bytes()
+                  : 0ULL;
+          bool lan_made_progress =
+              !audio_batch.empty() || !tb_tx_batch.empty();
+          deskmate::platform::LanLinkMetrics before_cfg_metrics{};
+          std::uint32_t orig_stream_id = 0;
+          std::uint8_t orig_key_epoch = 0;
           if (link->is_lan_link && link->lan_udp_video != nullptr) {
+            const auto pre_pump_metrics = link->lan_udp_video->metrics();
+            orig_stream_id = have_prev_lan_metrics
+                                 ? prev_stream_id
+                                 : pre_pump_metrics.diag_video_stream_id;
+            orig_key_epoch = have_prev_lan_metrics
+                                 ? prev_key_epoch
+                                 : pre_pump_metrics.diag_key_epoch;
+            const bool prev_udp_bound =
+                link->lan_last_udp_bound.load(std::memory_order_acquire) ||
+                pre_pump_metrics.udp_bound;
             (void)link->lan_udp_video->pump_bind_packets(now_ns);
+            before_cfg_metrics = link->lan_udp_video->metrics();
+            link->lan_last_udp_bound.store(before_cfg_metrics.udp_bound,
+                                           std::memory_order_release);
+            // Minor M3: if pump_bind_packets triggered a 600ms fallback timeout,
+            // converge pending Udp IDR -> Tcp BEFORE sending this tick's video
+            // batch so a TCP IDR queued in the same tick clears pending cleanly
+            // without requesting a redundant extra IDR.
+            if (link->pending_lan_idr_channel.load(std::memory_order_acquire) ==
+                    static_cast<std::uint8_t>(
+                        DeviceLink::PendingLanIdrChannel::Udp) &&
+                (before_cfg_metrics.fallback_tcp ||
+                 before_cfg_metrics.active_fallback_reason !=
+                     deskmate::platform::LanUdpFallbackReason::None)) {
+              link->pending_lan_idr_channel.store(
+                  static_cast<std::uint8_t>(
+                      DeviceLink::PendingLanIdrChannel::Tcp),
+                  std::memory_order_release);
+              if (request_bridge_keyframe(link, now_ns, 0)) {
+                link->transport_switch_keyframe_requests.fetch_add(
+                    1, std::memory_order_relaxed);
+                link->log("[link " + std::to_string(link->link_id) +
+                          "] converged pending IDR from UDP to TCP before send");
+              }
+            }
+            // Delayed bind completion: if we owe an IDR on UDP, trigger it now.
+            if (!prev_udp_bound && before_cfg_metrics.udp_bound &&
+                !before_cfg_metrics.fallback_tcp) {
+              const auto pending_ch =
+                  static_cast<DeviceLink::PendingLanIdrChannel>(
+                      link->pending_lan_idr_channel.load(
+                          std::memory_order_acquire));
+              if (pending_ch == DeviceLink::PendingLanIdrChannel::Udp ||
+                  pending_ch == DeviceLink::PendingLanIdrChannel::None) {
+                link->pending_lan_idr_channel.store(
+                    static_cast<std::uint8_t>(
+                        DeviceLink::PendingLanIdrChannel::Udp),
+                    std::memory_order_release);
+                if (request_bridge_keyframe(link, now_ns, 0)) {
+                  link->transport_switch_keyframe_requests.fetch_add(
+                      1, std::memory_order_relaxed);
+                  link->log("[link " + std::to_string(link->link_id) +
+                            "] requested IDR after delayed LAN UDP bind");
+                }
+              }
+            }
           }
           for (const DeviceLink::PendingVideo &frame : batch) {
             if (link->is_lan_link &&
@@ -531,24 +805,100 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               link->perf_inactive.fetch_add(1, std::memory_order_relaxed);
               continue;
             }
+            const auto pending_ch =
+                static_cast<DeviceLink::PendingLanIdrChannel>(
+                    link->pending_lan_idr_channel.load(
+                        std::memory_order_acquire));
+            const bool target_udp_ready =
+                link->is_lan_link && link->lan_udp_video != nullptr &&
+                before_cfg_metrics.udp_open && before_cfg_metrics.udp_bound &&
+                !before_cfg_metrics.fallback_tcp &&
+                before_cfg_metrics.active_fallback_reason ==
+                    deskmate::platform::LanUdpFallbackReason::None;
+            // Guarantee first decodable frame on a newly bound/switched UDP
+            // channel is an IDR (never let a stale P-frame go out first).
+            if (target_udp_ready && !frame.keyframe &&
+                pending_ch == DeviceLink::PendingLanIdrChannel::Udp) {
+              link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
+              link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+              if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
+                link->idr_required_recovery_requests.fetch_add(
+                    1, std::memory_order_relaxed);
+              }
+              continue;
+            }
             bool sent_via_lan_udp = false;
+            bool lan_fallback_attempted = false;
             if (link->is_lan_link && link->lan_udp_video != nullptr) {
               const auto outcome = link->lan_udp_video->try_send_session_frame(
                   *link->session, frame.bytes, frame.pts_us, frame.keyframe,
                   now_ns);
               if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
                 sent_via_lan_udp = true;
+                lan_made_progress = true;
                 link->frames_sent.fetch_add(1, std::memory_order_relaxed);
+                if (frame.keyframe &&
+                    pending_ch == DeviceLink::PendingLanIdrChannel::Udp) {
+                  link->pending_lan_idr_channel.store(
+                      static_cast<std::uint8_t>(
+                          DeviceLink::PendingLanIdrChannel::None),
+                      std::memory_order_release);
+                  link->force_keyframe_pending.store(
+                      false, std::memory_order_release);
+                } else if (frame.keyframe &&
+                           pending_ch ==
+                               DeviceLink::PendingLanIdrChannel::None) {
+                  link->force_keyframe_pending.store(
+                      false, std::memory_order_release);
+                }
+              } else {
+                lan_fallback_attempted = true;
               }
             }
             if (!sent_via_lan_udp) {
+              // Guarantee first decodable frame after falling back to TCP is
+              // an IDR (never send a stale P-frame while awaiting TCP IDR).
+              if (link->is_lan_link && !frame.keyframe &&
+                  pending_ch == DeviceLink::PendingLanIdrChannel::Tcp) {
+                if (lan_fallback_attempted && link->lan_udp_video != nullptr) {
+                  link->lan_udp_video->record_tcp_fallback_queued(false);
+                }
+                link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
+                link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                if (request_bridge_keyframe(link, now_ns, 100'000'000ULL)) {
+                  link->idr_required_recovery_requests.fetch_add(
+                      1, std::memory_order_relaxed);
+                }
+                continue;
+              }
+              // VideoSendStatus::Sent only means SchedulerQueueStatus::Queued.
               const auto status = link->session->send_video_frame(
                   std::span<const std::uint8_t>(frame.bytes), frame.pts_us,
                   frame.keyframe);
+              if (lan_fallback_attempted && link->lan_udp_video != nullptr) {
+                link->lan_udp_video->record_tcp_fallback_queued(
+                    status == deskmate::protocol::VideoSendStatus::Sent);
+              }
               using Status = deskmate::protocol::VideoSendStatus;
               switch (status) {
                 case Status::Sent:
+                  // Compatibility counter (UDP sent + scheduler-enqueued).
                   link->frames_sent.fetch_add(1, std::memory_order_relaxed);
+                  if (frame.keyframe) {
+                    // TCP IDR MUST NOT clear PendingLanIdrChannel::Udp (delayed bind).
+                    if (pending_ch == DeviceLink::PendingLanIdrChannel::Tcp) {
+                      link->pending_lan_idr_channel.store(
+                          static_cast<std::uint8_t>(
+                              DeviceLink::PendingLanIdrChannel::None),
+                          std::memory_order_release);
+                      link->force_keyframe_pending.store(
+                          false, std::memory_order_release);
+                    } else if (pending_ch ==
+                               DeviceLink::PendingLanIdrChannel::None) {
+                      link->force_keyframe_pending.store(
+                          false, std::memory_order_release);
+                    }
+                  }
                   break;
                 case Status::NotStreaming:
                 case Status::Paused:
@@ -557,6 +907,20 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 case Status::IdrRequired:
                   link->perf_idr_wait.fetch_add(1, std::memory_order_relaxed);
                   link->frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                  // Keep Udp pending if delayed bind is still waiting; otherwise require Tcp IDR.
+                  if (pending_ch != DeviceLink::PendingLanIdrChannel::Udp) {
+                    link->pending_lan_idr_channel.store(
+                        static_cast<std::uint8_t>(
+                            DeviceLink::PendingLanIdrChannel::Tcp),
+                        std::memory_order_release);
+                  }
+                  if (request_bridge_keyframe(link, now_ns,
+                                              100'000'000ULL)) {
+                    link->idr_required_recovery_requests.fetch_add(
+                        1, std::memory_order_relaxed);
+                    link->log("[link " + std::to_string(link->link_id) +
+                              "] requested IDR recovery after IdrRequired reject");
+                  }
                   break;
                 case Status::InvalidArgument:
                 case Status::EmptyPayload:
@@ -571,26 +935,233 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
             }
           }
+          gen_before_pump =
+              link->arbiter_generation.load(std::memory_order_acquire);
+          silenced_before_pump =
+              link->is_lan_link &&
+              link->lan_silenced.load(std::memory_order_acquire);
           link->session->pump();
+          if (link->session->state() ==
+                  deskmate::protocol::SessionState::Streaming &&
+              link->reconnect_started_at !=
+                  std::chrono::steady_clock::time_point{}) {
+            const auto reconnect_wait = std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                           link->reconnect_started_at);
+            link->last_reconnect_duration_ms.store(
+                static_cast<std::uint64_t>(std::max<std::int64_t>(
+                    0, reconnect_wait.count())),
+                std::memory_order_relaxed);
+            link->reconnect_started_at = {};
+          }
+          {
+            const auto rec_stats = link->session->recovery_stats();
+            std::lock_guard diag_lock(link->idr_diag_mutex);
+            link->idr_recovery_stats = rec_stats;
+          }
+          bool lan_stream_switched = false;
+          deskmate::platform::LanLinkMetrics latest_lan_metrics{};
           if (link->is_lan_link && link->lan_udp_video != nullptr) {
+            // Refresh before_cfg_metrics strictly to preserve tail UDP bytes
+            // sent before lan_cfgs; do NOT overwrite persisted prev_* baseline.
+            before_cfg_metrics = link->lan_udp_video->metrics();
             link->lan_udp_video->set_stream_bitrate_limit_mbps(
                 link->session->stream_quality().max_bitrate_mbps);
             const auto lan_cfgs =
                 link->session->take_lan_video_config_messages();
+            if (!lan_cfgs.empty()) {
+              lan_made_progress = true;
+            }
             for (const auto &cfg : lan_cfgs) {
               const auto ack =
                   link->lan_udp_video->handle_video_config(cfg, now_ns);
-              (void)link->session->send_lan_video_config(ack);
+              if (link->session->send_lan_video_config(ack) !=
+                  deskmate::protocol::SessionCommandStatus::Ok) {
+                link->lan_udp_video->record_config_ack_send_failed();
+              }
+              const auto step_m = link->lan_udp_video->metrics();
+              const bool next_fallback_tcp = step_m.fallback_tcp;
+              const bool next_udp_requested =
+                  !step_m.fallback_tcp && step_m.udp_open;
+              const bool switched_to_tcp =
+                  have_prev_lan_metrics && !prev_fallback_tcp &&
+                  next_fallback_tcp;
+              const bool switched_to_udp =
+                  have_prev_lan_metrics &&
+                  (prev_fallback_tcp ||
+                   prev_active_fb !=
+                       deskmate::platform::LanUdpFallbackReason::None) &&
+                  next_udp_requested;
+              const bool stream_changed =
+                  have_prev_lan_metrics &&
+                  ((prev_stream_id != 0 && step_m.diag_video_stream_id != 0 &&
+                    prev_stream_id != step_m.diag_video_stream_id) ||
+                   prev_key_epoch != step_m.diag_key_epoch);
+              if (switched_to_tcp) {
+                link->pending_lan_idr_channel.store(
+                    static_cast<std::uint8_t>(
+                        DeviceLink::PendingLanIdrChannel::Tcp),
+                    std::memory_order_release);
+                if (request_bridge_keyframe(link, now_ns, 0)) {
+                  link->transport_switch_keyframe_requests.fetch_add(
+                      1, std::memory_order_relaxed);
+                  link->log("[link " + std::to_string(link->link_id) +
+                            "] requested IDR after switch to LAN TCP");
+                }
+              } else if (switched_to_udp) {
+                link->pending_lan_idr_channel.store(
+                    static_cast<std::uint8_t>(
+                        DeviceLink::PendingLanIdrChannel::Udp),
+                    std::memory_order_release);
+                // Only request immediately if UDP is already bound; for delayed
+                // bind, wait for the false->true udp_bound transition.
+                if (step_m.udp_bound) {
+                  if (request_bridge_keyframe(link, now_ns, 0)) {
+                    link->transport_switch_keyframe_requests.fetch_add(
+                        1, std::memory_order_relaxed);
+                    link->log("[link " + std::to_string(link->link_id) +
+                              "] requested IDR after switch to bound LAN UDP");
+                  }
+                } else {
+                  link->force_keyframe_pending.store(
+                      false, std::memory_order_release);
+                }
+              } else if (stream_changed) {
+                const auto target_ch =
+                    (!step_m.fallback_tcp && step_m.udp_open)
+                        ? DeviceLink::PendingLanIdrChannel::Udp
+                        : DeviceLink::PendingLanIdrChannel::Tcp;
+                link->pending_lan_idr_channel.store(
+                    static_cast<std::uint8_t>(target_ch),
+                    std::memory_order_release);
+                if (target_ch == DeviceLink::PendingLanIdrChannel::Tcp ||
+                    step_m.udp_bound) {
+                  if (request_bridge_keyframe(link, now_ns, 0)) {
+                    link->transport_switch_keyframe_requests.fetch_add(
+                        1, std::memory_order_relaxed);
+                    link->log("[link " + std::to_string(link->link_id) +
+                              "] requested IDR after LAN stream/epoch change");
+                  }
+                } else {
+                  link->force_keyframe_pending.store(
+                      false, std::memory_order_release);
+                }
+              } else if (have_prev_lan_metrics && prev_udp_active &&
+                         !step_m.udp_bound) {
+                const auto target_ch =
+                    (!step_m.fallback_tcp && step_m.udp_open)
+                        ? DeviceLink::PendingLanIdrChannel::Udp
+                        : DeviceLink::PendingLanIdrChannel::Tcp;
+                link->pending_lan_idr_channel.store(
+                    static_cast<std::uint8_t>(target_ch),
+                    std::memory_order_release);
+                if (target_ch == DeviceLink::PendingLanIdrChannel::Tcp) {
+                  if (request_bridge_keyframe(link, now_ns, 0)) {
+                    link->transport_switch_keyframe_requests.fetch_add(
+                        1, std::memory_order_relaxed);
+                  }
+                }
+              }
+              have_prev_lan_metrics = true;
+              prev_fallback_tcp = next_fallback_tcp;
+              prev_udp_active =
+                  step_m.udp_open && step_m.udp_bound && !step_m.fallback_tcp &&
+                  step_m.active_fallback_reason ==
+                      deskmate::platform::LanUdpFallbackReason::None;
+              prev_active_fb = step_m.active_fallback_reason;
+              prev_stream_id = step_m.diag_video_stream_id;
+              prev_key_epoch = step_m.diag_key_epoch;
             }
             const auto feedbacks =
                 link->session->take_lan_transport_feedback_messages();
+            if (!feedbacks.empty()) {
+              lan_made_progress = true;
+            }
             for (const auto &fb : feedbacks) {
               (void)link->lan_udp_video->on_transport_feedback(fb);
             }
             const auto m = link->lan_udp_video->metrics();
+            latest_lan_metrics = m;
+            link->lan_last_udp_bound.store(m.udp_bound,
+                                           std::memory_order_release);
+            // Compare against orig_stream_id / orig_key_epoch captured BEFORE
+            // the cfg loop so resets actually trigger on stream/epoch changes.
+            lan_stream_switched =
+                have_prev_lan_metrics &&
+                ((orig_stream_id != 0 && m.diag_video_stream_id != 0 &&
+                  orig_stream_id != m.diag_video_stream_id) ||
+                 orig_key_epoch != m.diag_key_epoch);
+            const auto cur_pending_ch =
+                static_cast<DeviceLink::PendingLanIdrChannel>(
+                    link->pending_lan_idr_channel.load(
+                        std::memory_order_acquire));
+            const bool fallback_changed =
+                have_prev_lan_metrics &&
+                prev_active_fb != m.active_fallback_reason &&
+                m.active_fallback_reason !=
+                    deskmate::platform::LanUdpFallbackReason::None;
+            const bool pending_udp_fell_back =
+                cur_pending_ch == DeviceLink::PendingLanIdrChannel::Udp &&
+                (m.fallback_tcp ||
+                 m.active_fallback_reason !=
+                     deskmate::platform::LanUdpFallbackReason::None);
+            if (fallback_changed || pending_udp_fell_back) {
+              // Unconditionally converge pending UDP IDR to TCP on fallback
+              // (including 600ms bind timeout) to prevent 100ms IDR storms.
+              link->pending_lan_idr_channel.store(
+                  static_cast<std::uint8_t>(
+                      DeviceLink::PendingLanIdrChannel::Tcp),
+                  std::memory_order_release);
+              if (request_bridge_keyframe(link, now_ns, 0)) {
+                link->transport_switch_keyframe_requests.fetch_add(
+                    1, std::memory_order_relaxed);
+                link->log("[link " + std::to_string(link->link_id) +
+                          "] requested IDR after LAN fallback convergence to TCP");
+              }
+            }
+            have_prev_lan_metrics = true;
+            prev_fallback_tcp = m.fallback_tcp;
+            prev_udp_active =
+                m.udp_open && m.udp_bound && !m.fallback_tcp &&
+                m.active_fallback_reason ==
+                    deskmate::platform::LanUdpFallbackReason::None;
+            prev_active_fb = m.active_fallback_reason;
+            prev_stream_id = m.diag_video_stream_id;
+            prev_key_epoch = m.diag_key_epoch;
+            // Single-writer accumulation preserving tail UDP bytes from before
+            // lan_cfgs, published as ONE atomic value to eliminate double-count
+            // or rollback races during snapshot reads.
+            if (lan_stream_switched ||
+                m.udp_bytes_sent < before_cfg_metrics.udp_bytes_sent) {
+              link->lan_udp_bytes_prev_streams +=
+                  before_cfg_metrics.udp_bytes_sent;
+            }
+            link->lan_udp_bytes_total.store(
+                link->lan_udp_bytes_prev_streams + m.udp_bytes_sent,
+                std::memory_order_release);
             link->lan_udp_bound.store(m.udp_bound, std::memory_order_relaxed);
             link->lan_fallback_tcp.store(m.fallback_tcp,
                                          std::memory_order_relaxed);
+            link->lan_udp_open.store(m.udp_open, std::memory_order_relaxed);
+            link->lan_udp_state.store(static_cast<std::uint8_t>(m.udp_state),
+                                      std::memory_order_relaxed);
+            link->lan_first_fallback_reason.store(
+                static_cast<std::uint8_t>(m.first_fallback_reason),
+                std::memory_order_relaxed);
+            link->lan_active_fallback_reason.store(
+                static_cast<std::uint8_t>(m.active_fallback_reason),
+                std::memory_order_relaxed);
+            link->lan_latest_fallback_reason.store(
+                static_cast<std::uint8_t>(m.latest_fallback_reason),
+                std::memory_order_relaxed);
+            link->lan_has_diag_origin_ns.store(m.has_diag_origin_ns,
+                                               std::memory_order_relaxed);
+            link->lan_diag_origin_ns.store(m.diag_origin_ns,
+                                           std::memory_order_relaxed);
+            link->lan_diag_video_stream_id.store(m.diag_video_stream_id,
+                                                 std::memory_order_relaxed);
+            link->lan_diag_key_epoch.store(m.diag_key_epoch,
+                                           std::memory_order_relaxed);
             link->lan_rtt_us.store(m.rtt_us, std::memory_order_relaxed);
             link->lan_jitter_us.store(m.jitter_us, std::memory_order_relaxed);
             link->lan_loss_ppm.store(m.loss_ppm, std::memory_order_relaxed);
@@ -604,12 +1175,120 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                                             std::memory_order_relaxed);
             link->lan_tcp_fallback_frames.store(m.tcp_fallback_frames,
                                                 std::memory_order_relaxed);
+            link->lan_udp_bytes_sent.store(m.udp_bytes_sent,
+                                           std::memory_order_relaxed);
+            link->lan_udp_data_bytes_sent.store(
+                m.udp_data_bytes_sent, std::memory_order_relaxed);
+            link->lan_udp_fec_bytes_sent.store(m.udp_fec_bytes_sent,
+                                               std::memory_order_relaxed);
+            link->lan_udp_datagrams_sent.store(m.udp_datagrams_sent,
+                                               std::memory_order_relaxed);
+            link->lan_udp_frames_failed.store(m.udp_frames_failed,
+                                              std::memory_order_relaxed);
+            link->lan_udp_partial_bytes_sent.store(
+                m.udp_partial_bytes_sent, std::memory_order_relaxed);
+            link->lan_fallback_no_bind_frames.store(
+                m.fallback_no_bind_frames, std::memory_order_relaxed);
+            link->lan_fallback_config_frames.store(
+                m.fallback_config_frames, std::memory_order_relaxed);
+            link->lan_fallback_frame_too_large_frames.store(
+                m.fallback_frame_too_large_frames,
+                std::memory_order_relaxed);
+            link->lan_fallback_session_gate_frames.store(
+                m.fallback_session_gate_frames, std::memory_order_relaxed);
+            link->lan_fallback_stream_mismatch_frames.store(
+                m.fallback_stream_mismatch_frames,
+                std::memory_order_relaxed);
+            link->lan_fallback_send_error_frames.store(
+                m.fallback_send_error_frames, std::memory_order_relaxed);
+            link->lan_fallback_attempts.store(m.fallback_attempts,
+                                              std::memory_order_relaxed);
+            link->lan_fallback_tcp_queued_frames.store(
+                m.fallback_tcp_queued_frames, std::memory_order_relaxed);
+            link->lan_fallback_tcp_rejected_frames.store(
+                m.fallback_tcp_rejected_frames, std::memory_order_relaxed);
+            link->lan_fallback_resolved_attempts.store(
+                m.fallback_resolved_attempts, std::memory_order_relaxed);
           }
+          const auto sched_out = link->session->output_stats();
+          link->scheduler_video_frames_enqueued.store(
+              sched_out.video_frames_enqueued, std::memory_order_relaxed);
+          link->scheduler_video_frames_submitted.store(
+              sched_out.video_frames_submitted, std::memory_order_relaxed);
+          link->scheduler_video_frames_completed.store(
+              sched_out.video_frames_completed, std::memory_order_relaxed);
+          link->scheduler_video_frames_failed.store(
+              sched_out.video_frames_failed, std::memory_order_relaxed);
+          link->scheduler_video_frames_dropped.store(
+              sched_out.video_frames_dropped, std::memory_order_relaxed);
+          link->scheduler_video_bytes_enqueued.store(
+              sched_out.video_bytes_enqueued, std::memory_order_relaxed);
+          link->scheduler_video_bytes_submitted.store(
+              sched_out.video_bytes_submitted, std::memory_order_relaxed);
+          link->scheduler_video_bytes_completed.store(
+              sched_out.video_bytes_completed, std::memory_order_relaxed);
+          link->scheduler_video_bytes_partial.store(
+              sched_out.video_bytes_partial, std::memory_order_relaxed);
+          std::uint64_t lan_tcp_tx_bytes = 0;
+          std::uint64_t lan_tcp_rx_bytes = 0;
           if (link->is_lan_link && link->lan_tcp_io != nullptr) {
-            link->rx_bytes.store(link->lan_tcp_io->rx_bytes(),
-                                 std::memory_order_relaxed);
-            link->tx_bytes.store(link->lan_tcp_io->tx_bytes(),
-                                 std::memory_order_relaxed);
+            lan_tcp_rx_bytes = link->lan_tcp_io->rx_bytes();
+            lan_tcp_tx_bytes = link->lan_tcp_io->tx_bytes();
+            const std::uint64_t monotonic_udp_bytes =
+                link->lan_udp_bytes_total.load(std::memory_order_acquire);
+            const std::uint64_t total_lan_tx_bytes =
+                lan_tcp_tx_bytes + monotonic_udp_bytes;
+            link->rx_bytes.store(lan_tcp_rx_bytes, std::memory_order_relaxed);
+            link->lan_tcp_bytes_sent.store(lan_tcp_tx_bytes,
+                                           std::memory_order_relaxed);
+            link->tx_bytes.store(total_lan_tx_bytes, std::memory_order_relaxed);
+          }
+          {
+            const std::uint64_t perf_now_ns =
+                link->clock != nullptr ? link->clock->now_ns() : 0ULL;
+            std::lock_guard perf_lock(link->performance_window_mutex);
+            if (lan_stream_switched) {
+              link->lan_udp_frames_window.reset(perf_now_ns);
+              link->lan_udp_bytes_window.reset(perf_now_ns);
+              link->lan_fec_window.reset(perf_now_ns);
+              link->lan_unrecoverable_window.reset(perf_now_ns);
+              link->lan_tcp_bytes_window.rebase(lan_tcp_tx_bytes, perf_now_ns);
+              link->tcp_frames_written_window.rebase(
+                  sched_out.video_frames_completed, perf_now_ns);
+              link->send_window.rebase(
+                  link->frames_sent.load(std::memory_order_relaxed),
+                  perf_now_ns);
+              link->idr_reject_window.rebase(
+                  link->perf_idr_wait.load(std::memory_order_relaxed),
+                  perf_now_ns);
+            }
+            (void)link->send_window.observe(
+                link->frames_sent.load(std::memory_order_relaxed), perf_now_ns);
+            (void)link->lan_udp_frames_window.observe(
+                link->lan_udp_frames_sent.load(std::memory_order_relaxed),
+                perf_now_ns);
+            (void)link->tcp_frames_written_window.observe(
+                link->is_lan_link ? sched_out.video_frames_completed : 0U,
+                perf_now_ns);
+            (void)link->usb_submit_accepted_window.observe(
+                !link->is_lan_link ? sched_out.video_frames_completed : 0U,
+                perf_now_ns);
+            (void)link->scheduler_enqueued_window.observe(
+                sched_out.video_frames_enqueued, perf_now_ns);
+            (void)link->lan_udp_bytes_window.observe(
+                link->lan_udp_bytes_sent.load(std::memory_order_relaxed),
+                perf_now_ns);
+            (void)link->lan_tcp_bytes_window.observe(
+                link->is_lan_link ? lan_tcp_tx_bytes : 0U,
+                perf_now_ns);
+            (void)link->lan_fec_window.observe(
+                link->lan_fec_recovered_frames.load(
+                    std::memory_order_relaxed),
+                perf_now_ns);
+            (void)link->lan_unrecoverable_window.observe(
+                link->lan_unrecoverable_frames.load(
+                    std::memory_order_relaxed),
+                perf_now_ns);
           }
           terminal = link->session->is_terminal();
           has_pending_output =
@@ -617,26 +1296,17 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           if (link->io != nullptr) {
             write_blocked = link->io->consume_write_blocked();
           }
-          auto input_batch = link->session->take_input_events();
-          auto pen_batch = link->session->take_pen_input_events();
-          if (!input_batch.empty() || !pen_batch.empty()) {
-            std::lock_guard input_lock(link->input_mutex);
-            for (const auto &event : input_batch) {
-              if (link->pending_inputs.size() >= 512) {
-                link->pending_inputs.pop_front();
-              }
-              link->pending_inputs.push_back(event);
-            }
-            for (const auto &pen : pen_batch) {
-              if (link->pending_pen_inputs.size() >= 512) {
-                link->pending_pen_inputs.pop_front();
-              }
-              link->pending_pen_inputs.push_back(pen);
-            }
-            got_new_input = true;
+          // B1 lock order fix: only extract input/pen batches while holding
+          // session_mutex; validate generation and enqueue under
+          // lan_mutex -> input_mutex AFTER session_mutex is released.
+          ordered_input_batch = link->session->take_ordered_input_and_text();
+          pending_pen_batch = link->session->take_pen_input_events();
+          if (!ordered_input_batch.empty() || !pending_pen_batch.empty()) {
+            lan_made_progress = true;
           }
           auto tb_rx_batch = link->session->take_touch_bar_messages();
           if (!tb_rx_batch.empty()) {
+            lan_made_progress = true;
             std::lock_guard tb_lock(link->touch_bar_mutex);
             for (auto &tb_msg : tb_rx_batch) {
               if (link->pending_touch_bar_rx.size() >= 64) {
@@ -646,8 +1316,20 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             }
           }
           clipboard_rx_batch = link->session->take_clipboard_texts();
+          if (!clipboard_rx_batch.empty()) {
+            lan_made_progress = true;
+          }
+          if (link->is_lan_link && link->lan_tcp_io != nullptr &&
+              should_backoff_lan_tcp_write(
+                  has_pending_output, before_lan_tx_bytes, lan_tcp_tx_bytes,
+                  before_lan_rx_bytes, lan_tcp_rx_bytes, lan_made_progress)) {
+            write_blocked = true;
+            link->lan_write_backpressure_waits.fetch_add(
+                1, std::memory_order_relaxed);
+          }
           if (!terminal) {
             std::uint32_t keyframe_id = 0;
+            bool awaiting_config_first_idr = false;
             if (const auto &idr = link->session->pending_idr_request();
                 idr.has_value()) {
               keyframe_id = idr->recovery_id;
@@ -658,11 +1340,37 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   reconf->phase == deskmate::protocol::ReconfigurationPhase::
                                        AwaitingFirstIdr) {
                 keyframe_id = reconf->config_id;
+                awaiting_config_first_idr = true;
               }
             }
+            if (awaiting_config_first_idr && keyframe_id != 0) {
+              if (link->last_config_first_frame_id != keyframe_id) {
+                link->last_config_first_frame_id = keyframe_id;
+                link->config_first_frame_requests.fetch_add(
+                    1, std::memory_order_relaxed);
+              }
+            } else {
+              link->last_config_first_frame_id = 0;
+            }
+            const auto pending_idr_ch =
+                static_cast<DeviceLink::PendingLanIdrChannel>(
+                    link->pending_lan_idr_channel.load(
+                        std::memory_order_acquire));
+            const bool channel_needs_kf =
+                link->force_keyframe_pending.load(std::memory_order_acquire) ||
+                pending_idr_ch == DeviceLink::PendingLanIdrChannel::Tcp ||
+                (pending_idr_ch == DeviceLink::PendingLanIdrChannel::Udp &&
+                 latest_lan_metrics.udp_bound &&
+                 !latest_lan_metrics.fallback_tcp);
             if (keyframe_id != 0) {
               link->needs_keyframe.store(true);
               link->keyframe_request_id.store(keyframe_id);
+            } else if (channel_needs_kf) {
+              const std::uint32_t seq =
+                  link->force_keyframe_seq.load(std::memory_order_acquire);
+              link->needs_keyframe.store(true);
+              link->keyframe_request_id.store(0x80000000U |
+                                              (seq & 0x3FFFFFFFU));
             } else {
               link->needs_keyframe.store(false);
               link->keyframe_request_id.store(0);
@@ -729,26 +1437,23 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 static_cast<std::int32_t>(link->session->work_mode()),
                 std::memory_order_relaxed);
             const auto quality = link->session->stream_quality();
-            link->cached_quality_preset.store(
-                static_cast<std::int32_t>(quality.preset),
-                std::memory_order_relaxed);
-            link->cached_max_bitrate_mbps.store(
-                static_cast<std::int32_t>(quality.max_bitrate_mbps),
-                std::memory_order_relaxed);
-            link->cached_quality_revision.store(
-                link->session->stream_quality_revision(),
-                std::memory_order_relaxed);
+            const auto quality_rev = link->session->stream_quality_revision();
             (void)link->session->take_color_profile_messages();
             const auto color_profile = link->session->color_profile();
-            link->cached_color_profile_mode.store(
-                static_cast<std::int32_t>(color_profile.color_mode),
-                std::memory_order_relaxed);
-            link->cached_dynamic_range_mode.store(
-                static_cast<std::int32_t>(color_profile.dynamic_range_mode),
-                std::memory_order_relaxed);
-            link->cached_color_profile_revision.store(
-                link->session->color_profile_revision(),
-                std::memory_order_relaxed);
+            const auto color_rev = link->session->color_profile_revision();
+            {
+              std::lock_guard snap_lock(link->snapshot_mutex);
+              link->cached_quality_preset =
+                  static_cast<std::int32_t>(quality.preset);
+              link->cached_max_bitrate_mbps =
+                  static_cast<std::int32_t>(quality.max_bitrate_mbps);
+              link->cached_quality_revision = quality_rev;
+              link->cached_color_profile_mode =
+                  static_cast<std::int32_t>(color_profile.color_mode);
+              link->cached_dynamic_range_mode =
+                  static_cast<std::int32_t>(color_profile.dynamic_range_mode);
+              link->cached_color_profile_revision = color_rev;
+            }
             const auto mic_ctrl_batch = link->session->take_mic_control_messages();
             for (const auto &mmsg : mic_ctrl_batch) {
               handle_mic_control_message_locked(link, mmsg);
@@ -854,25 +1559,69 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             failure = std::string(
                 deskmate::protocol::session_failure_name(*failure_code));
           }
-          dispatch_capture_intent = link->pending_capture_intent;
-          dispatch_input_intent = link->pending_input_intent;
+          need_publish_intent =
+              (link->pending_capture_intent >= 0 ||
+               link->pending_input_intent >= 0);
           link->pending_capture_intent = -1;
           link->pending_input_intent = -1;
         }
       }
-      if (dispatch_capture_intent >= 0 || dispatch_input_intent >= 0) {
-        if (link->is_lan_link &&
-            link->lan_silenced.load(std::memory_order_acquire) &&
-            dispatch_capture_intent > 0) {
-          dispatch_capture_intent = 0;
+      // B1 & M1: session_mutex is released; validate against generation and
+      // silenced state captured BEFORE session->pump() under
+      // lan_mutex -> input_mutex.
+      bool should_dispatch_input = false;
+      if (!ordered_input_batch.empty() || !pending_pen_batch.empty()) {
+        std::lock_guard lan_lock(bridge->lan_mutex);
+        std::lock_guard input_lock(link->input_mutex);
+        const bool lan_silenced =
+            link->is_lan_link &&
+            link->lan_silenced.load(std::memory_order_acquire);
+        const std::uint64_t current_gen =
+            link->arbiter_generation.load(std::memory_order_acquire);
+        const bool valid_gen =
+            !link->is_lan_link ||
+            (!silenced_before_pump && !lan_silenced &&
+             current_gen == gen_before_pump);
+        if (valid_gen) {
+          input_arbiter_gen = gen_before_pump;
+          for (const auto &item : ordered_input_batch) {
+            if (link->pending_inputs.size() >= 512) {
+              link->pending_inputs.pop_front();
+            }
+            if (item.is_text) {
+              link->pending_inputs.push_back(DeviceLink::QueuedInputItem{
+                  {}, gen_before_pump, true, item.text.text});
+            } else {
+              link->pending_inputs.push_back(DeviceLink::QueuedInputItem{
+                  item.input, gen_before_pump, false, {}});
+            }
+          }
+          for (const auto &pen : pending_pen_batch) {
+            if (link->pending_pen_inputs.size() >= 512) {
+              link->pending_pen_inputs.pop_front();
+            }
+            link->pending_pen_inputs.push_back(
+                DeviceLink::QueuedPenInputItem{pen, gen_before_pump});
+          }
+          should_dispatch_input = true;
         }
-        if (dispatch_capture_intent >= 0) {
-          link->last_dispatched_capture_intent.store(dispatch_capture_intent);
-        }
-        dispatch_intent(bridge, link->link_id, dispatch_capture_intent,
-                        dispatch_input_intent);
       }
-      if (got_new_input) {
+      if (need_publish_intent) {
+        publish_authoritative_link_intent(bridge, link);
+      }
+      if (should_dispatch_input) {
+        std::lock_guard lan_lock(bridge->lan_mutex);
+        const bool lan_silenced =
+            link->is_lan_link &&
+            link->lan_silenced.load(std::memory_order_acquire);
+        const std::uint64_t current_gen =
+            link->arbiter_generation.load(std::memory_order_acquire);
+        if (lan_silenced ||
+            (link->is_lan_link && current_gen != input_arbiter_gen)) {
+          should_dispatch_input = false;
+        }
+      }
+      if (should_dispatch_input) {
         dispatch_input(bridge, link->link_id);
       }
       if (!clipboard_rx_batch.empty()) {
@@ -967,9 +1716,11 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->log(line);
       }
       if (!has_pending_output || write_blocked) {
-        const auto wait_duration = has_pending_output
-                                       ? std::chrono::milliseconds(1)
-                                       : std::chrono::milliseconds(5);
+        const auto wait_duration =
+            has_pending_output
+                ? (link->is_lan_link ? std::chrono::milliseconds(2)
+                                     : std::chrono::milliseconds(1))
+                : std::chrono::milliseconds(5);
         std::unique_lock video_lock(link->video_mutex);
         link->wake_cv.wait_for(video_lock, wait_duration, [&link] {
           return link->stop_requested.load() ||
@@ -1023,14 +1774,22 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       {
         std::lock_guard snap_lock(bridge->snapshot_mutex);
         bridge->last_standby_status = "active";
+        bridge->last_recent_disconnect.valid = true;
+        bridge->last_recent_disconnect.reason = "host_disconnect";
+        bridge->last_recent_disconnect.generation =
+            link->session_generation.load(std::memory_order_relaxed);
+        bridge->last_recent_disconnect.link_id = link->link_id;
+        bridge->last_recent_disconnect.at_unix_ms =
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
       }
       link->log(
           "[link " + std::to_string(link->link_id) +
           "] disconnected by host policy; keeping USB standby for "
           "device-initiated reconnect");
-      if (link->last_dispatched_capture_intent.exchange(0) != 0) {
-        dispatch_intent(bridge, link->link_id, 0, 0);
-      }
+      publish_authoritative_link_intent(bridge, link, /*force_disable=*/true);
       {
         std::lock_guard lock(link->session_mutex);
         link->needs_keyframe.store(false);
@@ -1040,9 +1799,12 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->negotiated_refresh_hz.store(0);
         link->negotiated_codec.store(0);
         link->negotiated_pixel_format.store(0);
-        link->cached_color_profile_mode.store(0, std::memory_order_relaxed);
-        link->cached_dynamic_range_mode.store(0, std::memory_order_relaxed);
-        link->cached_color_profile_revision.store(0, std::memory_order_relaxed);
+      {
+        std::lock_guard snap_lock(link->snapshot_mutex);
+        link->cached_color_profile_mode = 0;
+        link->cached_dynamic_range_mode = 0;
+        link->cached_color_profile_revision = 0;
+      }
         link->max_supported_refresh_hz.store(0);
         link->pending_capture_intent = -1;
         link->pending_input_intent = -1;
@@ -1143,16 +1905,29 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           std::lock_guard snap_lock(bridge->snapshot_mutex);
           bridge->last_standby_status =
               std::string("ended:") + standby_exit_reason;
+          bridge->last_recent_disconnect.valid = true;
+          bridge->last_recent_disconnect.reason = standby_exit_reason;
+          bridge->last_recent_disconnect.generation =
+              link->session_generation.load(std::memory_order_relaxed);
+          bridge->last_recent_disconnect.link_id = link->link_id;
+          bridge->last_recent_disconnect.at_unix_ms =
+              static_cast<std::uint64_t>(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
         }
         link->log("[link " + std::to_string(link->link_id) +
                   "] standby ended (" + std::string(standby_exit_reason) + ")");
         break;
       }
+      link->reconnect_started_at = std::chrono::steady_clock::now();
       {
         std::lock_guard snap_lock(bridge->snapshot_mutex);
         bridge->last_standby_status = "resumed";
+        bridge->last_reconnect_source = "standby_resume";
       }
 
+      std::uint64_t old_id = link->link_id;
       std::uint64_t next_id = 0;
       {
         std::lock_guard lock(bridge->links_mutex);
@@ -1164,6 +1939,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         link->link_id = next_id;
         bridge->links.emplace(next_id, link);
       }
+      update_arbiter_usb_link_id(bridge, link, old_id, next_id);
       {
         std::lock_guard lock(bridge->device_policy_mutex);
         bridge->manually_disconnected_ids.erase(dev_id);
@@ -1197,6 +1973,14 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       }
       link->clear_error();
       link->reconnects.fetch_add(1);
+      ++reconnect_attempts;
+      link->last_reconnect_attempts.store(reconnect_attempts,
+                                          std::memory_order_relaxed);
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_reconnect_attempts = reconnect_attempts;
+        bridge->last_reconnect_source = "standby_resume";
+      }
       link->log("[link " + std::to_string(next_id) +
                 "] resuming from USB standby (device or host reconnect)");
       link_rx_start = link->rx_bytes.load();
@@ -1238,6 +2022,30 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
         handshake_failures = 0;
       }
       link->reconnects.fetch_add(1);
+      ++reconnect_attempts;
+      link->last_reconnect_attempts.store(reconnect_attempts,
+                                          std::memory_order_relaxed);
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_reconnect_attempts = reconnect_attempts;
+        bridge->last_reconnect_source =
+            failure.empty() ? "session_restart" : failure;
+      }
+      link->reconnect_started_at = std::chrono::steady_clock::now();
+      {
+        std::lock_guard snap_lock(bridge->snapshot_mutex);
+        bridge->last_recent_disconnect.valid = true;
+        bridge->last_recent_disconnect.reason =
+            failure.empty() ? "session_terminated" : failure;
+        bridge->last_recent_disconnect.generation =
+            link->session_generation.load(std::memory_order_relaxed);
+        bridge->last_recent_disconnect.link_id = link->link_id;
+        bridge->last_recent_disconnect.at_unix_ms =
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+      }
       if (handshake_retry) {
         link->set_error(failure +
                         " (retrying the session, device has not answered)");
@@ -1262,6 +2070,19 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
 
     const std::string passive_reason =
         failure.empty() ? "session terminated" : failure;
+    {
+      std::lock_guard snap_lock(bridge->snapshot_mutex);
+      bridge->last_recent_disconnect.valid = true;
+      bridge->last_recent_disconnect.reason = passive_reason;
+      bridge->last_recent_disconnect.generation =
+          link->session_generation.load(std::memory_order_relaxed);
+      bridge->last_recent_disconnect.link_id = link->link_id;
+      bridge->last_recent_disconnect.at_unix_ms =
+          static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count());
+    }
     {
       std::string dev_id;
       {

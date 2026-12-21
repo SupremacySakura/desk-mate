@@ -120,6 +120,7 @@ inline constexpr UINT32 kMfVideoPrimariesDciP3 = 11U;
 inline constexpr UINT32 kMfVideoTransFunc2084 = 15U;
 inline constexpr UINT32 kMfVideoTransferMatrixBt2020_10 = 4U;
 
+bool ensure_media_foundation_started();
 bool try_configure_mft_types(
     IMFTransform* encoder, int width, int height, double requested_fps,
     bool hevc, UINT32 bitrate, double& chosen_fps_out, HRESULT& last_out_hr,

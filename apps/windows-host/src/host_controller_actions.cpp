@@ -839,8 +839,11 @@ void HostController::apply_display_layout(
     suppress_layout_capture_until_ =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   }
-  if (!apply_monitor_layout(placements)) {
-    append_log("[topology] 应用多屏拓扑布局失败");
+  MonitorLayoutApplyResult apply_result;
+  if (!apply_monitor_layout(placements, &apply_result)) {
+    append_log("[topology] 应用多屏拓扑布局失败: " +
+               (apply_result.summary.empty() ? std::string("unknown error")
+                                             : apply_result.summary));
     return;
   }
 
@@ -939,7 +942,9 @@ void HostController::apply_display_layout(
     }
   }
   append_log("[topology] 已更新系统多屏拓扑排列 (" +
-             std::to_string(placements.size()) + " 块屏幕)");
+             std::to_string(placements.size()) + " 块屏幕, staged=" +
+             std::to_string(apply_result.staged_count) + ", unchanged=" +
+             std::to_string(apply_result.unchanged_count) + ")");
 }
 
 void HostController::refresh_displays() {
@@ -1435,6 +1440,24 @@ void HostController::set_perf_window_compact(bool compact) {
   std::lock_guard lock(mutex_);
   perf_window_compact_ = compact;
   store_.prefs().perf_window_compact = compact;
+  store_.save();
+}
+
+void HostController::set_perf_window_details_expanded(bool expanded) {
+  std::lock_guard lock(mutex_);
+  perf_window_details_expanded_ = expanded;
+  store_.prefs().perf_window_details_expanded = expanded;
+  store_.save();
+}
+
+void HostController::set_perf_window_position(int x, int y) {
+  std::lock_guard lock(mutex_);
+  perf_window_has_pos_ = true;
+  perf_window_x_ = x;
+  perf_window_y_ = y;
+  store_.prefs().perf_window_has_pos = true;
+  store_.prefs().perf_window_x = x;
+  store_.prefs().perf_window_y = y;
   store_.save();
 }
 

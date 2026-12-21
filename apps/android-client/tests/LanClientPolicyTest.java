@@ -22,6 +22,7 @@ public final class LanClientPolicyTest {
         testHostMergeAndDedup();
         testLabelsAndErrors();
         testFecModes();
+        testManualProbeStateMachine();
         System.out.println("LanClientPolicyTest passed");
     }
 
@@ -127,12 +128,25 @@ public final class LanClientPolicyTest {
     private static void testLabelsAndErrors() {
         check(LanClientPolicy.isLanTransport("lan_udp"), "lan_udp is LAN");
         check(LanClientPolicy.isLanTransport("lan_tcp"), "lan_tcp is LAN");
+        check(!LanClientPolicy.isLanTransport("lan_connecting"), "lan_connecting is not connected LAN");
         check(!LanClientPolicy.isLanTransport("usb"), "usb is not LAN");
         check("局域网 UDP+FEC".equals(LanClientPolicy.formatTransportLabel("lan_udp")), "udp label");
         check("局域网 TCP".equals(LanClientPolicy.formatTransportLabel("lan_tcp")), "tcp label");
         check(LanClientPolicy.formatLanError("pairing_required").contains("配对"), "pairing error msg");
         check(LanClientPolicy.formatLanError("invalid_lan_address").contains("私网"), "private IP error msg");
+        check(LanClientPolicy.formatLanError("non_private_address").contains("100.64-127.x"), "non_private Tailscale hint");
         check(LanClientPolicy.formatLanError("fingerprint_mismatch").contains("指纹"), "MITM error msg");
+        check(LanClientPolicy.isCgnatTailscaleIpv4("100.64.0.1"), "100.64.0.1 is CGNAT");
+        check(LanClientPolicy.isCgnatTailscaleIpv4("100.127.255.255"), "100.127.255.255 is CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.63.255.255"), "100.63.255.255 is not CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.128.0.1"), "100.128.0.1 is not CGNAT");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("100.064.0.1"), "leading zero rejected");
+        check(!LanClientPolicy.isCgnatTailscaleIpv4("192.168.1.10"), "RFC1918 is not CGNAT");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_unreachable", "100.88.1.2").contains("Tailscale"), "ts unreachable hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_unreachable", "192.168.1.2").contains("路由不可达"), "lan unreachable hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_timeout", "100.88.1.2").contains("19820"), "ts timeout hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_refused", "192.168.1.2").contains("拒绝连接"), "refused hint");
+        check(LanClientPolicy.formatLanError("connect_failed", "connect_permission_denied", "192.168.1.2").contains("受限"), "perm denied hint");
     }
 
     private static void testFecModes() {
@@ -147,5 +161,65 @@ public final class LanClientPolicyTest {
         check("自动 (Auto)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_AUTO)), "Auto label");
         check("关闭 (Off)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_OFF)), "Off label");
         check("强抗丢包 (High)".equals(LanClientPolicy.fecModeLabel(LanClientPolicy.FEC_HIGH)), "High label");
+    }
+
+    private static void testManualProbeStateMachine() {
+        final LanClientPolicy.LanHostEntry hostA = new LanClientPolicy.LanHostEntry(
+            "100.88.1.1", 19821, "HostA", "macos", "fp-aaaa", true, false, 1000L);
+        final LanClientPolicy.LanHostEntry hostB = new LanClientPolicy.LanHostEntry(
+            "100.88.1.2", 19822, "HostB", "windows", "fp-bbbb", true, false, 2000L);
+
+        // 1. Delay A probe result, edit IP to B, release A result, submit B -> no A metadata.
+        final LanClientPolicy.ManualLanProbeState s1 = new LanClientPolicy.ManualLanProbeState();
+        s1.onDialogOpened("", LanClientPolicy.DEFAULT_TCP_PORT, "");
+        final long tokA1 = s1.beginProbe("100.88.1.1");
+        check(tokA1 > 0L && s1.isProbing(), "probe A started");
+        check(s1.onIpChanged("100.88.1.2"), "editing IP to B invalidates in-flight probe A");
+        check(!s1.isProbing(), "probing cleared on IP edit");
+        check(!s1.canApplyProbeResult(tokA1, "100.88.1.2"), "late probe A rejected for B");
+        check(!s1.applyProbeResult(tokA1, "100.88.1.1", hostA), "late probe A rejected even with old IP arg");
+        check(s1.getBoundFingerprintFor("100.88.1.2").isEmpty(), "B submit has empty fingerprint");
+        check(s1.getBoundHostNameFor("100.88.1.2").isEmpty(), "B submit has empty hostName");
+
+        // 2. Probe A succeeds, then edit IP to B -> old fingerprint & hostName cleared.
+        final LanClientPolicy.ManualLanProbeState s2 = new LanClientPolicy.ManualLanProbeState();
+        s2.onDialogOpened("", LanClientPolicy.DEFAULT_TCP_PORT, "");
+        final long tokA2 = s2.beginProbe("100.88.1.1");
+        check(s2.applyProbeResult(tokA2, "100.88.1.1", hostA), "probe A applied");
+        check("fp-aaaa".equals(s2.getBoundFingerprintFor("100.88.1.1")), "A fingerprint bound");
+        check("HostA".equals(s2.getBoundHostNameFor("100.88.1.1")), "A hostName bound");
+        check(s2.onIpChanged("100.88.1.2"), "editing IP to B clears bound A metadata");
+        check(s2.getBoundIp().isEmpty(), "boundIp cleared");
+        check(s2.getBoundFingerprintFor("100.88.1.1").isEmpty(), "old A fingerprint cleared after edit");
+        check(s2.getBoundFingerprintFor("100.88.1.2").isEmpty(), "B has no fingerprint");
+        check(s2.getBoundHostNameFor("100.88.1.2").isEmpty(), "B has no hostName");
+
+        // 3. Close dialog after starting probe A, reopen with same IP, old A returns -> ignored.
+        final LanClientPolicy.ManualLanProbeState s3 = new LanClientPolicy.ManualLanProbeState();
+        s3.onDialogOpened("", LanClientPolicy.DEFAULT_TCP_PORT, "");
+        final long oldTok = s3.beginProbe("100.88.1.1");
+        s3.onDialogClosed();
+        check(!s3.canApplyProbeResult(oldTok, "100.88.1.1"), "closed dialog rejects old probe");
+        check(!s3.applyProbeResult(oldTok, "100.88.1.1", hostA), "closed dialog discards old probe write");
+        check(s3.getBoundIp().isEmpty(), "closed dialog keeps empty boundIp");
+        s3.onDialogOpened("", LanClientPolicy.DEFAULT_TCP_PORT, "");
+        final long newTok = s3.beginProbe("100.88.1.1");
+        check(newTok > oldTok, "reopen assigns new monotonic token");
+        check(!s3.applyProbeResult(oldTok, "100.88.1.1", hostA), "old token cannot overwrite reopened dialog");
+        check(s3.isProbing(), "old token rejection preserves new probing flag");
+        final LanClientPolicy.LanHostEntry hostANew = new LanClientPolicy.LanHostEntry(
+            "100.88.1.1", 19901, "HostANew", "macos", "fp-new", true, false, 3000L);
+        check(s3.applyProbeResult(newTok, "100.88.1.1", hostANew), "new token applies cleanly");
+        check("fp-new".equals(s3.getBoundFingerprintFor("100.88.1.1")), "new metadata preserved");
+        check(s3.getBoundFingerprintFor("100.88.1.2").isEmpty(), "new metadata not leaked to B");
+
+        // 4. Re-closing dialog (e.g. Activity destroy/finish) discards any pending result.
+        final LanClientPolicy.ManualLanProbeState s4 = new LanClientPolicy.ManualLanProbeState();
+        s4.onDialogOpened("100.88.1.1", 19820, "PrefillA");
+        final long tokDestroy = s4.beginProbe("100.88.1.1");
+        s4.onDialogClosed();
+        check(!s4.applyProbeResult(tokDestroy, "100.88.1.1", hostA), "destroyed/closed state discards result");
+        check(s4.getBoundFingerprintFor("100.88.1.1").isEmpty(), "no fingerprint leaked after close");
+        check(s4.getBoundHostNameFor("100.88.1.1").isEmpty(), "no hostName leaked after close");
     }
 }

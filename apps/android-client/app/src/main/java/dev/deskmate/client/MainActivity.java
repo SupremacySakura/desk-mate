@@ -88,7 +88,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final int REQ_RECORD_AUDIO = 1002;
     private static final int REQ_CAMERA_QR = 1003;
 
-    private static final long DISPLAY_STALL_TIMEOUT_MS = 4000L;
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
     private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
     private static final long AUTO_ROTATE_DEBOUNCE_MS = 600L;
@@ -112,6 +111,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final DisplayTransitionState displayTransition = new DisplayTransitionState();
 
     private DisplayHudController displayHudController;
+    private DisplayKeyboardOverlay displayKeyboardOverlay;
+    private boolean displayKeyboardActive;
     private final DisplayInputController displayInput = new DisplayInputController(
         new DisplayInputController.Host() {
             @Override public long nativeHandle() { return nativeHandle; }
@@ -243,6 +244,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean hostSupportsHdr10;
     private boolean hdrFallback8Bit;
     private boolean hostSupportsClipboardSync;
+    private boolean hostSupportsTextInput;
     private boolean clipboardSyncReceive = true;
     private boolean usbAutoLaunch = UsbAutoLaunchPolicy.DEFAULT_ENABLED;
     private boolean transitionMaskEnabled = true;
@@ -306,12 +308,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private long lastSampleAt;
     private long lastBatterySampleAt;
     private boolean activityResumed = true;
+    private final DisplayRecoveryWatchdog displayRecoveryWatchdog = new DisplayRecoveryWatchdog();
+    private final DisplayAutoReconnectPolicy displayAutoReconnectPolicy = new DisplayAutoReconnectPolicy();
     private long displayStallSince;
-    private long displayStallLastRendered;
-    private long displayStallLastReceived;
     private long displayReconnectBaselineRendered;
     private boolean displayReconnectSawTransition;
     private boolean displayAutoReconnectAttempted;
+    private boolean displayOrientationReconnectPending;
     private long displayAutoReconnectAt;
 
     private static final long WORK_MODE_SWITCH_GRACE_MS = 1200L;
@@ -453,6 +456,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayHudController.init(
             () -> navigate(UiModels.Page.HOME),
             this::enterKeyboardTrackpadMode,
+            this::toggleDisplayKeyboard,
+            this::toggleShowFpsFromHud,
             this::toggleMirrorModeInSession,
             this::toggleDisplayOrientationInSession,
             () -> setPenOnlyMode(!penOnlyMode),
@@ -498,6 +503,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             started && touchCaptureActive && displayInput.handleSurfaceHover(surfaceView, event));
 
         nativeHandle = NativeBridge.create();
+        displayKeyboardOverlay = new DisplayKeyboardOverlay(
+            this, nativeHandle, isPhone, palette,
+            new DisplayKeyboardOverlay.Host() {
+                @Override public boolean isPortrait() { return resolveEffectivePortrait(); }
+                @Override public boolean hapticsEnabled() { return keyboardHaptics; }
+                @Override public void onClose() { closeDisplayKeyboard(true); }
+            });
+        if (rootView instanceof ViewGroup) {
+            final ViewGroup vg = (ViewGroup) rootView;
+            final int hudIdx = vg.indexOfChild(displayHudContainer);
+            final FrameLayout.LayoutParams kbdLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            if (hudIdx >= 0) {
+                vg.addView(displayKeyboardOverlay, hudIdx, kbdLp);
+            } else {
+                vg.addView(displayKeyboardOverlay, kbdLp);
+            }
+        }
         NativeBridge.setClipboardListener(nativeHandle, utf8Bytes -> {
             if (utf8Bytes == null || utf8Bytes.length == 0) {
                 return;
@@ -749,13 +772,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         activityResumed = true;
         displayStallSince = 0L;
-        if (isTransportConnected()
-                && engine != null
-                && "streaming".equals(engine.session)
-                && engine.audioActive
-                && audioPlayback) {
-            syncBackgroundAudioKeepAlive(true);
-        }
+        syncBackgroundKeepAlive();
     }
 
     @Override
@@ -763,6 +780,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activityResumed = false;
         displayStallSince = 0L;
         micGate.onTransientPause();
+        closeDisplayKeyboard(true);
         displayInput.cancelPen();
         displayInput.resetGestures();
         hideDisplayGestureToastImmediate();
@@ -787,6 +805,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         if (!isChangingConfigurations()) {
+            closeDisplayKeyboard(true);
             if (keyboardTrackpadView != null) {
                 keyboardTrackpadView.releaseAllTouchBarModifiers();
             }
@@ -867,6 +886,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             navigate(UiModels.Page.HOME);
             return;
         }
+        if (page == UiModels.Page.DISPLAY && displayKeyboardActive) {
+            closeDisplayKeyboard(true);
+            return;
+        }
         if (page == UiModels.Page.KEYBOARD) {
             if (keyboardTrackpadView != null && keyboardTrackpadView.handleBackPressed()) {
                 return;
@@ -908,6 +931,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (displayGestureToastDot != null) {
             displayGestureToastDot.setBackground(StudioDrawables.circleDot(palette.accent));
+        }
+        if (displayHudController != null) {
+            displayHudController.updatePalette(palette);
+        }
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.updatePalette(palette);
+        }
+        if (keyboardTrackpadView != null) {
+            keyboardTrackpadView.applyThemeAndSafeInsets(
+                palette, safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom);
         }
         lastStructureKey = "";
         renderAll();
@@ -1045,6 +1078,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 beginKeyboardAutoReconnect(false);
             }
         } else {
+            if (page == UiModels.Page.DISPLAY) {
+                closeDisplayKeyboard(true);
+            }
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
                 sendReleaseAllAndCancel();
@@ -1081,6 +1117,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         activePixelFormat = "nv12";
         hdrFallback8Bit = false;
         hostSupportsClipboardSync = false;
+        hostSupportsTextInput = false;
         pendingMicPermissionToken = null;
         micGate.onDisconnectOrStopService();
         stopLocalMicCapture(false);
@@ -1469,11 +1506,49 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    private void toggleDisplayKeyboard() {
+        if (displayKeyboardActive) {
+            closeDisplayKeyboard(true);
+            return;
+        }
+        controlsExpanded = false;
+        displayKeyboardActive = true;
+        if (displayKeyboardOverlay != null) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+            displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
+            displayKeyboardOverlay.applyKeyboardHeight();
+            displayKeyboardOverlay.setVisibility(View.VISIBLE);
+        }
+        updateDisplayHudState();
+    }
+
+    private void closeDisplayKeyboard(boolean releaseKeys) {
+        final boolean wasActive = displayKeyboardActive
+            || (displayKeyboardOverlay != null && displayKeyboardOverlay.getVisibility() == View.VISIBLE);
+        displayKeyboardActive = false;
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.setVisibility(View.GONE);
+            displayKeyboardOverlay.resetKeys();
+        }
+        if (wasActive && releaseKeys && nativeHandle != 0L) {
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                KeyboardLayout.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
+        }
+        updateDisplayHudState();
+    }
+
+    private void toggleShowFpsFromHud() {
+        showFps = !showFps;
+        prefs.edit().putBoolean(KEY_SHOW_FPS, showFps).apply();
+        updateDisplayHudState();
+    }
+
     private void toggleMirrorModeInSession() {
         if (!hostSupportsMirrorDisplay) {
             showToast("请将电脑端升级至最新版本以启用镜像主屏");
             return;
         }
+        closeDisplayKeyboard(true);
         final int nextMode = (currentWorkMode == 3) ? 1 : 3;
         final long baselineKeyframesRendered = (engine != null) ? engine.decoderKeyframesRendered : 0L;
         final long baselineDecoderOpens = (engine != null) ? engine.decoderOpens : 0L;
@@ -1578,12 +1653,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void resetDisplayStallWatchdog() {
+        displayRecoveryWatchdog.reset(System.currentTimeMillis());
         displayStallSince = 0L;
-        displayStallLastRendered = 0L;
-        displayStallLastReceived = 0L;
         displayReconnectBaselineRendered = 0L;
         displayReconnectSawTransition = false;
         displayAutoReconnectAttempted = false;
+        displayOrientationReconnectPending = false;
         displayAutoReconnectAt = 0L;
     }
 
@@ -1635,11 +1710,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanStreamingTrustRefreshed = false;
         handler.removeCallbacks(autoRotateReconnect);
         defaultConnectModeController.resetSession();
+        closeDisplayKeyboard(true);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
         resetDisplayStallWatchdog();
         resetTelemetryOnly();
-        if (page == UiModels.Page.DISPLAY
-                || page == UiModels.Page.DRAWING_TABLET
-                || page == UiModels.Page.PC_MODES) {
+        if (UiModels.shouldReturnHomeOnDisconnect(
+                keepAlivePageKey(), false, true, false, false)) {
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
             }
@@ -1660,6 +1736,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (lanSessionActive && engine != null && link.state != AccessoryLink.State.CONNECTED) {
             if (LanClientPolicy.isLanTransport(engine.transport)) {
                 lanActiveTransport = engine.transport;
+                lanConnecting = false;
             }
             if (engine.lanHostName != null && !engine.lanHostName.isEmpty()) {
                 lanTargetHostName = engine.lanHostName;
@@ -1676,7 +1753,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     || "stopped".equals(engine.session)) {
                 final String rawErr = !engine.lanError.isEmpty() ? engine.lanError : engine.error;
                 final boolean needPair = rawErr != null && rawErr.toLowerCase(Locale.US).contains("pairing_required");
-                final String friendlyErr = LanClientPolicy.formatLanError(rawErr);
+                final String friendlyErr = LanClientPolicy.formatLanError(engine.lanError, engine.error, lanTargetIp);
                 final String failedIp = lanTargetIp;
                 final int failedPort = lanTargetPort;
                 final String failedName = lanTargetHostName;
@@ -1697,9 +1774,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         if (isTransportConnected() && engine != null) {
-            final boolean audioKeepAliveWanted =
-                audioPlayback && "streaming".equals(engine.session) && engine.audioActive;
-            syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
+            syncBackgroundKeepAlive();
             syncMicStateFromEngine(engine);
             if (onKeyboardPage) {
                 if ("disconnected".equals(engine.session)
@@ -1770,6 +1845,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 activePixelFormat = "nv12";
                 hdrFallback8Bit = false;
                 hostSupportsClipboardSync = false;
+                hostSupportsTextInput = false;
                 applyWindowColorMode();
                 displayInput.clearCanvasTouch();
                 fps = 0;
@@ -1779,17 +1855,33 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 decodeAvgMs = -1.0;
                 linkRttMs = -1.0;
                 applyWindowPreferredRefreshRate(0.0f);
-                if (page == UiModels.Page.DISPLAY) {
-                    resetDisplayStallWatchdog();
-                    syncTouchCapture();
-                    navigate(UiModels.Page.HOME);
-                    return;
+                final long nowMs = System.currentTimeMillis();
+                final boolean reconnectPending =
+                    displayAutoReconnectAttempted || displayOrientationReconnectPending;
+                final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                    displayAutoReconnectAttempted,
+                    displayOrientationReconnectPending,
+                    displayAutoReconnectAt,
+                    nowMs,
+                    DISPLAY_RECONNECT_FALLBACK_MS);
+                if (reconnectPending && !reconnectGrace) {
+                    displayAutoReconnectAttempted = false;
+                    displayOrientationReconnectPending = false;
+                    displayAutoReconnectAt = 0L;
+                    displayReconnectSawTransition = false;
                 }
-                if (page == UiModels.Page.DRAWING_TABLET) {
-                    if (drawingTabletView != null) {
-                        drawingTabletView.onDeactivated();
+                if (UiModels.shouldReturnHomeOnDisconnect(
+                        keepAlivePageKey(), false, true, false, reconnectGrace)) {
+                    if (page == UiModels.Page.DISPLAY) {
+                        closeDisplayKeyboard(true);
+                        resetDisplayStallWatchdog();
                     }
-                    sendReleaseAllAndCancel();
+                    if (page == UiModels.Page.DRAWING_TABLET) {
+                        if (drawingTabletView != null) {
+                            drawingTabletView.onDeactivated();
+                        }
+                        sendReleaseAllAndCancel();
+                    }
                     syncTouchCapture();
                     navigate(UiModels.Page.HOME);
                     return;
@@ -1853,48 +1945,107 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     nowMs
                 );
                 syncDisplayTransitionUi();
+                final boolean reconnectPending =
+                    displayAutoReconnectAttempted || displayOrientationReconnectPending;
+                final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                    displayAutoReconnectAttempted,
+                    displayOrientationReconnectPending,
+                    displayAutoReconnectAt,
+                    nowMs,
+                    DISPLAY_RECONNECT_FALLBACK_MS);
+                if (reconnectPending && !reconnectGrace) {
+                    closeDisplayKeyboard(true);
+                    resetDisplayStallWatchdog();
+                    frameReady = false;
+                    applyWindowPreferredRefreshRate(0.0f);
+                    syncTouchCapture();
+                    navigate(UiModels.Page.HOME);
+                    return;
+                }
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
                     displayStallSince = 0L;
-                    displayStallLastRendered = renderedNow;
-                    displayStallLastReceived = receivedNow;
-                } else if (displayAutoReconnectAttempted) {
+                    displayRecoveryWatchdog.reset(nowMs);
+                    displayAutoReconnectPolicy.clearHealthyWindow();
+                } else if (reconnectPending) {
                     if (!sessionStreaming || renderedNow < displayReconnectBaselineRendered) {
                         displayReconnectSawTransition = true;
                     }
                     final boolean recovered = sessionStreaming && renderedNow > 0L &&
                         (displayReconnectSawTransition ||
                          renderedNow > displayReconnectBaselineRendered) &&
-                        (fps > 0 || renderedNow != displayStallLastRendered);
+                        (fps > 0 || renderedNow != displayRecoveryWatchdog.getLastRenderedObserved());
                     if (recovered) {
-                        displayStallLastRendered = renderedNow;
-                        displayStallLastReceived = receivedNow;
+                        displayRecoveryWatchdog.reset(nowMs);
                         displayStallSince = 0L;
                         displayAutoReconnectAttempted = false;
+                        displayOrientationReconnectPending = false;
                         displayAutoReconnectAt = 0L;
                         displayReconnectSawTransition = false;
-                    } else if (nowMs - displayAutoReconnectAt >= DISPLAY_RECONNECT_FALLBACK_MS) {
+                    } else if (!reconnectGrace) {
+                        closeDisplayKeyboard(true);
                         resetDisplayStallWatchdog();
                         frameReady = false;
                         applyWindowPreferredRefreshRate(0.0f);
                         navigate(UiModels.Page.HOME);
                         return;
                     }
-                } else if (sessionStreaming && (fps > 0 || renderedNow > displayStallLastRendered ||
-                           receivedNow <= displayStallLastReceived)) {
-                    displayStallLastRendered = renderedNow;
-                    displayStallLastReceived = receivedNow;
-                    displayStallSince = 0L;
                 } else {
-                    if (displayStallSince == 0L) {
-                        displayStallSince = nowMs;
-                        displayStallLastRendered = renderedNow;
-                        displayStallLastReceived = receivedNow;
-                    }
-                    final long stallLimit = sessionStreaming
-                        ? DISPLAY_STALL_TIMEOUT_MS
-                        : (sessionReconfiguring ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS);
-                    if (nowMs - displayStallSince >= stallLimit) {
-                        if (!sessionStreaming || !autoReconnect) {
+                    final DisplayRecoveryWatchdog.Sample wdSample =
+                        new DisplayRecoveryWatchdog.Sample();
+                    wdSample.nowMs = nowMs;
+                    wdSample.isLanTransport = LanClientPolicy.isLanTransport(activeTransportTag());
+                    wdSample.isStreaming = sessionStreaming;
+                    wdSample.inForegroundWithSurface = true;
+                    wdSample.workMode = engine.workMode > 0 ? engine.workMode : currentWorkMode;
+                    wdSample.fps = fps;
+                    wdSample.framesReceived = receivedNow;
+                    wdSample.framesDroppedWaitingKeyframe = engine.framesDropped + engine.decoderDropped;
+                    wdSample.framesSubmitted = engine.decoderSubmitted;
+                    wdSample.framesRendered = renderedNow;
+                    wdSample.lanUnrecoverable = engine.lanUnrecoverable;
+                    wdSample.decoderRecoveries = engine.decoderRecoveries;
+                    wdSample.waitingForKeyframe = "awaiting_first_idr".equals(engine.session);
+
+                    final boolean renderDead =
+                        displayRecoveryWatchdog.evaluateRenderDead(wdSample);
+
+                    final DisplayAutoReconnectPolicy.Sample arSample =
+                        new DisplayAutoReconnectPolicy.Sample();
+                    arSample.nowMs = nowMs;
+                    arSample.isStreaming = sessionStreaming;
+                    arSample.inForegroundWithSurface = true;
+                    arSample.reconnectPending = false;
+                    arSample.renderDead = renderDead;
+                    arSample.renderActive = (fps > 0);
+                    arSample.framesRendered = renderedNow;
+                    arSample.decoderRecoveries = engine.decoderRecoveries;
+                    displayAutoReconnectPolicy.observeRenderSample(arSample);
+
+                    if (sessionStreaming) {
+                        displayStallSince = 0L;
+                        if (renderDead) {
+                            if (!displayAutoReconnectPolicy.consumeAutoReconnectAttempt(autoReconnect)) {
+                                resetDisplayStallWatchdog();
+                                frameReady = false;
+                                applyWindowPreferredRefreshRate(0.0f);
+                                syncTouchCapture();
+                                navigate(UiModels.Page.HOME);
+                                return;
+                            }
+                            displayAutoReconnectAttempted = true;
+                            displayAutoReconnectAt = nowMs;
+                            displayReconnectBaselineRendered = renderedNow;
+                            displayReconnectSawTransition = false;
+                            triggerReconnect();
+                            return;
+                        }
+                    } else {
+                        if (displayStallSince == 0L) {
+                            displayStallSince = nowMs;
+                        }
+                        final long stallLimit = sessionReconfiguring
+                            ? 6000L : DISPLAY_DISCONNECTED_TIMEOUT_MS;
+                        if (nowMs - displayStallSince >= stallLimit) {
                             resetDisplayStallWatchdog();
                             frameReady = false;
                             applyWindowPreferredRefreshRate(0.0f);
@@ -1902,28 +2053,39 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             navigate(UiModels.Page.HOME);
                             return;
                         }
-                        displayAutoReconnectAttempted = true;
-                        displayAutoReconnectAt = nowMs;
-                        displayReconnectBaselineRendered = renderedNow;
-                        displayReconnectSawTransition = false;
-                        triggerReconnect();
-                        return;
                     }
                 }
             }
             syncTouchCapture();
         } else {
             syncBackgroundAudioKeepAlive(false);
-            if (page == UiModels.Page.DISPLAY) {
-                resetDisplayStallWatchdog();
-                navigate(UiModels.Page.HOME);
-                return;
+            final long nowMs = System.currentTimeMillis();
+            final boolean reconnectPending =
+                displayAutoReconnectAttempted || displayOrientationReconnectPending;
+            final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                displayAutoReconnectAttempted,
+                displayOrientationReconnectPending,
+                displayAutoReconnectAt,
+                nowMs,
+                DISPLAY_RECONNECT_FALLBACK_MS);
+            if (reconnectPending && !reconnectGrace) {
+                displayAutoReconnectAttempted = false;
+                displayOrientationReconnectPending = false;
+                displayAutoReconnectAt = 0L;
+                displayReconnectSawTransition = false;
             }
-            if (page == UiModels.Page.DRAWING_TABLET) {
-                if (drawingTabletView != null) {
-                    drawingTabletView.onDeactivated();
+            if (UiModels.shouldReturnHomeOnDisconnect(
+                    keepAlivePageKey(), false, false, false, reconnectGrace)) {
+                if (page == UiModels.Page.DISPLAY) {
+                    closeDisplayKeyboard(true);
+                    resetDisplayStallWatchdog();
                 }
-                sendReleaseAllAndCancel();
+                if (page == UiModels.Page.DRAWING_TABLET) {
+                    if (drawingTabletView != null) {
+                        drawingTabletView.onDeactivated();
+                    }
+                    sendReleaseAllAndCancel();
+                }
                 navigate(UiModels.Page.HOME);
                 return;
             }
@@ -1931,8 +2093,35 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
-    private void syncBackgroundAudioKeepAlive(boolean active) {
-        if (active && activityResumed && Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission) {
+    private String keepAlivePageKey() {
+        if (page == UiModels.Page.DISPLAY) {
+            return "display";
+        }
+        if (page == UiModels.Page.KEYBOARD) {
+            return "keyboard";
+        }
+        if (page == UiModels.Page.DRAWING_TABLET) {
+            return "drawing_tablet";
+        }
+        if (page == UiModels.Page.PC_MODES) {
+            return "modes";
+        }
+        return "home";
+    }
+
+    private void syncBackgroundKeepAlive() {
+        final BackgroundKeepAlivePolicy.Input input = new BackgroundKeepAlivePolicy.Input();
+        input.linkConnected = isTransportConnected() && !isDisconnected();
+        input.sessionStage = engine != null ? engine.session : "";
+        input.page = keepAlivePageKey();
+        input.workMode = (engine != null && engine.workMode > 0) ? engine.workMode : currentWorkMode;
+        input.audioActive = engine != null && engine.audioActive;
+        input.audioPlaybackEnabled = audioPlayback;
+        input.transport = activeTransportTag();
+        input.hostName = input.linkConnected ? activeHostIdentity().name : "";
+        final BackgroundKeepAlivePolicy.Plan plan = BackgroundKeepAlivePolicy.evaluate(input);
+        if (plan.mediaSessionWanted && activityResumed
+                && Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 askedNotificationPermission = true;
@@ -1949,8 +2138,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 askedNotificationPermission = true;
             }
         }
-        final String hostName = active ? activeHostIdentity().name : "";
-        backgroundAudioKeeper.sync(this, active, hostName, activityResumed);
+        backgroundAudioKeeper.syncKeepAlive(this, plan, activityResumed);
+    }
+
+    private void syncBackgroundAudioKeepAlive(boolean active) {
+        if (!active) {
+            backgroundAudioKeeper.syncKeepAlive(
+                this,
+                BackgroundKeepAlivePolicy.evaluate(new BackgroundKeepAlivePolicy.Input()),
+                activityResumed);
+            return;
+        }
+        syncBackgroundKeepAlive();
     }
 
     private void refreshBatteryLevel(boolean force) {
@@ -2026,6 +2225,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hostSupportsHdr10 = parsed.hostSupportsHdr10;
             hdrFallback8Bit = parsed.hdrFallback8Bit;
             hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+            hostSupportsTextInput = parsed.hostSupportsTextInput;
             final int nextActiveColor = UiModels.normalizeColorProfileMode(parsed.activeColorProfile);
             final int nextActiveDr = HdrDisplayPolicy.normalizeDynamicRangeMode(parsed.activeDynamicRange);
             final String nextPixelFormat = (parsed.activePixelFormat != null && !parsed.activePixelFormat.isEmpty())
@@ -2139,6 +2339,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsPressureCurveModal.closeModal();
         }
         if (leavingDisplay) {
+            closeDisplayKeyboard(true);
             handler.removeCallbacks(autoRotateReconnect);
             sessionPortraitOverride = null;
             displayTransition.clear();
@@ -2157,6 +2358,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         resetDisplayStallWatchdog();
         page = target;
+        syncBackgroundKeepAlive();
         if (target == UiModels.Page.DISPLAY) {
             refreshBatteryLevel(true);
         }
@@ -2531,7 +2733,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (isTransportConnected() && started && nativeHandle != 0L) {
-            displayAutoReconnectAttempted = true;
+            displayOrientationReconnectPending = true;
             displayAutoReconnectAt = System.currentTimeMillis();
             displayReconnectBaselineRendered = engine != null ? engine.decoderRendered : lastRendered;
             displayReconnectSawTransition = false;
@@ -2608,6 +2810,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 Math.max(dp(10f), vp.safeTopPx + dp(8f)),
                 Math.max(dp(14f), vp.safeRightPx + dp(6f)),
                 Math.max(dp(10f), vp.safeBottomPx + dp(8f)));
+        }
+        if (displayKeyboardOverlay != null) {
+            displayKeyboardOverlay.setSafePadding(
+                Math.max(dp(14f), vp.safeLeftPx + dp(6f)),
+                Math.max(dp(14f), vp.safeRightPx + dp(6f)),
+                Math.max(dp(10f), vp.safeBottomPx + dp(6f)));
+            displayKeyboardOverlay.applyKeyboardHeight();
         }
     }
 
@@ -2741,15 +2950,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void updateDisplayHudState() {
         if (displayHudController != null) {
+            final String transportTag = activeTransportTag();
+            final boolean isLan = LanClientPolicy.isLanTransport(transportTag);
+            final double effRtt = (isLan && engine != null && engine.lanRttMs >= 0.0)
+                ? engine.lanRttMs : linkRttMs;
+            final double effLoss = (isLan && engine != null)
+                ? Math.max(engine.lanLossPct, dropRatePct) : dropRatePct;
             displayHudController.update(
                 controlsExpanded, resolveEffectivePortrait(),
-                currentWorkMode == 3, hostSupportsMirrorDisplay,
+                currentWorkMode == 3, displayKeyboardActive,
+                hostSupportsMirrorDisplay,
                 hostSupportsClipboardSync, penOnlyMode,
                 micActive, micMuted,
-                showFps, fps, rxFps, bitrateMbps,
+                showFps, transportTag, fps, rxFps, bitrateMbps,
                 HdrDisplayPolicy.formatCodecWithBitDepth(activeCodec, activePixelFormat, activeDynamicRange),
-                activeResolution, dropRatePct,
-                linkRttMs, decodeAvgMs, batteryLevel);
+                activeResolution, effLoss,
+                effRtt, decodeAvgMs, batteryLevel);
+        }
+        if (displayKeyboardOverlay != null && page == UiModels.Page.DISPLAY) {
+            final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+            displayKeyboardOverlay.syncHostOs(host.os, handshakeHostOs);
         }
     }
 
@@ -2894,9 +3114,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final String addrLine = isLan
                 ? (!lanTargetIp.isEmpty() ? (lanTargetIp + ":" + lanTargetPort) : "局域网直连")
                 : "USB 直连通道";
+            final boolean isLanConnecting = isLan && (lanConnecting || "lan_connecting".equals(lanActiveTransport));
             final String statusLine = frameReady
                 ? ("已就绪" + fpsStr + rttStr)
-                : (isLan ? "局域网已连接 · 协商中" : "USB 已连接 · 准备中");
+                : (isLan ? (isLanConnecting ? "正在连接…" : "局域网已连接 · 协商中") : "USB 已连接 · 准备中");
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, isLan ? "lan" : "usb",
                 isLan ? lanTargetIp : "", isLan ? lanTargetPort : 0,
@@ -3015,6 +3236,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.gridLayout = modesGridLayout;
         s.hostSupportsMirror = hostSupportsMirrorDisplay;
         s.hostSupportsStylus = hostSupportsStylusPen;
+        s.hostSupportsClipboardSync = hostSupportsClipboardSync;
+        s.fps = fps;
         s.isPhone = isPhone;
         return s;
     }
@@ -3157,6 +3380,80 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.detailRows.add(new String[] { "解码耗时", d.decodeMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.decodeMs) : "--" });
         d.detailRows.add(new String[] { "实时码率", d.bitrateMbps > 0.05 ? String.format(Locale.US, "%.1f Mbps", d.bitrateMbps) : "--" });
         d.detailRows.add(new String[] { "丢帧累计", String.valueOf(d.framesDropped) });
+        if (engine != null) {
+            final String targetCap = engine.targetBitrateKbps > 0L
+                ? String.format(Locale.US, "%d kbps（客户端上限）", engine.targetBitrateKbps)
+                : "自动（未设置客户端上限）";
+            d.detailRows.add(new String[] {
+                "目标 / 实测码率",
+                String.format(Locale.US, "%s / %.1f kbps", targetCap, engine.measuredBitrateKbps)
+            });
+            d.detailRows.add(new String[] {
+                "客户端阶段 FPS",
+                String.format(Locale.US, "接收 %.1f · 提交 %.1f · 渲染 %.1f",
+                    engine.clientReceiveWindowFps,
+                    engine.clientSubmitWindowFps,
+                    engine.clientRenderWindowFps)
+            });
+            d.detailRows.add(new String[] {
+                "UDP 字节",
+                String.format(Locale.US, "总 %d · 数据 %d · FEC %d",
+                    engine.udpBytesReceived,
+                    engine.udpDataBytesReceived,
+                    engine.udpFecBytesReceived)
+            });
+            d.detailRows.add(new String[] {
+                "TCP 字节",
+                String.format(Locale.US, "收 %d · 发 %d · 回退帧 %d · 视频帧 %d",
+                    engine.tcpBytesReceived,
+                    engine.tcpBytesSent,
+                    engine.tcpFallbackFrames,
+                    engine.tcpVideoFrames)
+            });
+            d.detailRows.add(new String[] {
+                "恢复 / 关键帧",
+                String.format(Locale.US,
+                    "KF %d(+%d) · IDR拒绝 %d(+%d) · 不可恢复 %d(+%d) · 冷却拒绝 %d · MFT不适用",
+                    engine.keyframeCount,
+                    engine.keyframeWindow,
+                    engine.idrReject,
+                    engine.idrRejectWindow,
+                    engine.unrecoverable,
+                    engine.unrecoverableWindow,
+                    engine.idrCooldownRejects)
+            });
+            d.detailRows.add(new String[] {
+                "恢复请求",
+                String.format(Locale.US,
+                    "共 %d（对端 %d / 拥塞 %d / 客户端 %d）· 完成 %d · 等待中 %d · 最长 %.1f ms",
+                    engine.recoveryRequests,
+                    engine.recoveryPeerRequests,
+                    engine.recoveryCongestionRequests,
+                    engine.recoveryClientRequests,
+                    engine.recoveryCompleted,
+                    engine.recoveryPending,
+                    engine.recoveryMaxWaitNs / 1000000.0)
+            });
+            if (engine.lastDisconnectValid) {
+                d.detailRows.add(new String[] {
+                    "最近断开",
+                    String.format(Locale.US, "%s · 第 %d 代 · %d",
+                        engine.lastDisconnectReason.isEmpty() ? "unknown" : engine.lastDisconnectReason,
+                        engine.lastDisconnectGeneration,
+                        engine.lastDisconnectAtUnixMs)
+                });
+            }
+            if (engine.reconnectAttempts > 0L) {
+                d.detailRows.add(new String[] {
+                    "重连统计",
+                    String.format(Locale.US, "尝试 %d · 完成 %d · 最近 %d ms · 最长 %d ms",
+                        engine.reconnectAttempts,
+                        engine.reconnectCompleted,
+                        engine.reconnectLastDurationMs,
+                        engine.reconnectMaxDurationMs)
+                });
+            }
+        }
         if (isLan) {
             d.detailRows.add(new String[] { "FEC 恢复包", String.valueOf(d.lanFecRecovered) });
             d.detailRows.add(new String[] { "不可恢复丢失", String.valueOf(d.lanUnrecoverable) });
@@ -3193,6 +3490,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onReconnectUsb() {
+                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
             }
 
@@ -3271,6 +3569,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onSelectWorkMode(String modeId) {
                 handleSelectWorkModeById(modeId);
+            }
+
+            @Override
+            public void onSendClipboardFromModes() {
+                sendLocalClipboardToHost();
             }
 
             @Override
@@ -3492,12 +3795,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if (nativeHandle != 0L) {
                     NativeBridge.setAudioPlaybackEnabled(nativeHandle, enabled);
                 }
-                if (!enabled) {
-                    syncBackgroundAudioKeepAlive(false);
-                } else if (isTransportConnected() && engine != null
-                        && "streaming".equals(engine.session) && engine.audioActive) {
-                    syncBackgroundAudioKeepAlive(true);
-                }
+                syncBackgroundKeepAlive();
             }
 
             @Override
@@ -3521,7 +3819,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onSelectAccentPreset(String presetKey) {
                 StudioDrawables.saveAccentPreset(
-                    MainActivity.this, presetKey, StudioDrawables.loadAccentCustomHex(MainActivity.this));
+                    MainActivity.this, presetKey, ThemeTokens.presetAccentHex(presetKey));
                 refreshThemePalette();
             }
 
@@ -3571,6 +3869,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onReconnectSession() {
+                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
             }
         };
@@ -3921,6 +4220,56 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.lastWorkMode = lastWorkMode;
         s.appVersionName = appVersionName;
         s.deviceModel = Build.MODEL != null ? Build.MODEL : "Android";
+        if (engine != null) {
+            s.measuredBitrateKbps = engine.measuredBitrateKbps;
+            s.targetBitrateKbps = engine.targetBitrateKbps;
+            s.clientReceiveWindowFps = engine.clientReceiveWindowFps;
+            s.clientSubmitWindowFps = engine.clientSubmitWindowFps;
+            s.clientRenderWindowFps = engine.clientRenderWindowFps;
+            s.keyframeCount = engine.keyframeCount;
+            s.keyframeWindow = engine.keyframeWindow;
+            s.mftCongestion = engine.mftCongestion;
+            s.mftCongestionWindow = engine.mftCongestionWindow;
+            s.idrReject = engine.idrReject;
+            s.idrRejectWindow = engine.idrRejectWindow;
+            s.unrecoverable = engine.unrecoverable;
+            s.unrecoverableWindow = engine.unrecoverableWindow;
+            s.udpBytesReceived = engine.udpBytesReceived;
+            s.udpDataBytesReceived = engine.udpDataBytesReceived;
+            s.udpFecBytesReceived = engine.udpFecBytesReceived;
+            s.udpBytesWindow = engine.udpBytesWindow;
+            s.udpDataBytesWindow = engine.udpDataBytesWindow;
+            s.udpFecBytesWindow = engine.udpFecBytesWindow;
+            s.tcpBytesReceived = engine.tcpBytesReceived;
+            s.tcpBytesSent = engine.tcpBytesSent;
+            s.tcpBytesWindow = engine.tcpBytesWindow;
+            s.tcpFallbackFrames = engine.tcpFallbackFrames;
+            s.tcpVideoFrames = engine.tcpVideoFrames;
+            s.recoveryRequests = engine.recoveryRequests;
+            s.recoveryPeerRequests = engine.recoveryPeerRequests;
+            s.recoveryCongestionRequests = engine.recoveryCongestionRequests;
+            s.recoveryClientRequests = engine.recoveryClientRequests;
+            s.recoveryCompleted = engine.recoveryCompleted;
+            s.recoverySuperseded = engine.recoverySuperseded;
+            s.recoveryPending = engine.recoveryPending;
+            s.recoveryLastWaitNs = engine.recoveryLastWaitNs;
+            s.recoveryMaxWaitNs = engine.recoveryMaxWaitNs;
+            s.recoveryLastSource = engine.recoveryLastSource;
+            s.lastDisconnectValid = engine.lastDisconnectValid;
+            s.lastDisconnectReason = engine.lastDisconnectReason;
+            s.lastDisconnectGeneration = engine.lastDisconnectGeneration;
+            s.lastDisconnectLinkId = engine.lastDisconnectLinkId;
+            s.lastDisconnectAtUnixMs = engine.lastDisconnectAtUnixMs;
+            s.reconnectAttempts = engine.reconnectAttempts;
+            s.reconnectCompleted = engine.reconnectCompleted;
+            s.reconnectLastDurationMs = engine.reconnectLastDurationMs;
+            s.reconnectMaxDurationMs = engine.reconnectMaxDurationMs;
+            s.reconnectLastSource = engine.reconnectLastSource;
+            s.decoderPushJitter3x = engine.decoderPushJitter3x;
+            s.decoderOutJitter3x = engine.decoderOutJitter3x;
+            s.decoderWinPushJitter3x = engine.decoderWinPushJitter3x;
+            s.decoderWinOutJitter3x = engine.decoderWinOutJitter3x;
+        }
         return s;
     }
 
@@ -3971,6 +4320,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncDisplayTrackpadTuning();
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        resetDisplayStallWatchdog();
         started = NativeBridge.start(nativeHandle, pendingDescriptor.getFd(),
             surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         NativeBridge.setViewport(nativeHandle, surfaceWidth, surfaceHeight);
@@ -4217,6 +4568,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
+        closeDisplayKeyboard(true);
         defaultConnectModeController.resetSession();
         clearPendingMirrorAutoEnter();
         syncBackgroundAudioKeepAlive(false);
@@ -4334,6 +4686,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        resetDisplayStallWatchdog();
         lanStreamingTrustRefreshed = false;
         String resolvedIp = hostIp != null ? hostIp.trim() : "";
         int resolvedPort = port > 0 && port <= 65535 ? port : LanClientPolicy.DEFAULT_TCP_PORT;
@@ -4405,7 +4759,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         lanTargetIp = resolvedIp;
         lanTargetPort = resolvedPort;
         lanTargetHostName = !resolvedName.isEmpty() ? resolvedName : resolvedIp;
-        lanActiveTransport = "lan_udp";
+        lanActiveTransport = "lan_connecting";
         lanStatusNotice = "正在连接 " + lanTargetHostName + " (" + resolvedIp + ")…";
         lastStructureKey = "";
         renderAll();
@@ -4467,6 +4821,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showLanManualDialog(String prefillIp, int prefillPort, String prefillTitle) {
+        final LanClientPolicy.ManualLanProbeState probeState = new LanClientPolicy.ManualLanProbeState();
         StudioDialogs.showLanManualDialog(
             this, palette, prefillIp, prefillPort, prefillTitle,
             (ipText, portVal, pinText) -> {
@@ -4475,18 +4830,82 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? portVal : LanClientPolicy.DEFAULT_TCP_PORT;
                 final String pin = pinText != null ? pinText.trim() : "";
                 if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
-                    showToast("仅允许输入局域网私网 IP 地址");
+                    showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
                     return;
                 }
                 if (!pin.isEmpty() && !LanClientPolicy.isValidPin(pin)) {
                     showToast("配对码须为 6 位数字");
                     return;
                 }
-                final String displayHost = (prefillTitle != null && !prefillTitle.trim().isEmpty())
-                    ? prefillTitle.trim() : ip;
-                startLanConnection(ip, port, pin, "", "", displayHost);
+                final String expectedFp = probeState.getBoundFingerprintFor(ip);
+                final String boundName = probeState.getBoundHostNameFor(ip);
+                final String displayHost = !boundName.isEmpty() ? boundName : ip;
+                startLanConnection(ip, port, pin, "", expectedFp, displayHost);
             },
-            this::requestScanLanQr);
+            this::requestScanLanQr,
+            (token, targetIp, gate, listener) -> {
+                final String ip = targetIp != null ? targetIp.trim() : "";
+                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
+                    handler.post(() -> {
+                        if (isFinishing() || isDestroyed() || !gate.isDialogShowing()
+                                || !probeState.canApplyProbeResult(token, gate.getCurrentIp())) {
+                            return;
+                        }
+                        probeState.applyProbeResult(token, gate.getCurrentIp(), null);
+                        showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
+                        listener.onResult(null);
+                    });
+                    return;
+                }
+                new Thread(() -> {
+                    final String rawJson = NativeBridge.probeLanHost(ip, 1500);
+                    final List<LanClientPolicy.LanHostEntry> parsed = parseLanHostsJson(rawJson, true, false);
+                    final LanClientPolicy.LanHostEntry hit = parsed.isEmpty() ? null : parsed.get(0);
+                    handler.post(() -> {
+                        if (isFinishing() || isDestroyed() || !gate.isDialogShowing()
+                                || !probeState.canApplyProbeResult(token, gate.getCurrentIp())) {
+                            return;
+                        }
+                        LanClientPolicy.LanHostEntry mergedHit = null;
+                        if (hit != null) {
+                            boolean trusted = false;
+                            for (int i = 0; i < lanTrustedHosts.size(); i++) {
+                                final LanClientPolicy.LanHostEntry t = lanTrustedHosts.get(i);
+                                if (t != null && !hit.fingerprint.isEmpty()
+                                        && hit.fingerprint.equalsIgnoreCase(t.fingerprint)) {
+                                    trusted = true;
+                                    break;
+                                }
+                            }
+                            mergedHit = new LanClientPolicy.LanHostEntry(
+                                hit.ip, hit.port, hit.hostName, hit.osTag, hit.fingerprint,
+                                true, trusted, hit.lastSeenMs);
+                        }
+                        if (!probeState.applyProbeResult(token, gate.getCurrentIp(), mergedHit)) {
+                            return;
+                        }
+                        if (mergedHit != null) {
+                            boolean replaced = false;
+                            for (int i = 0; i < lanUdpHosts.size(); i++) {
+                                final LanClientPolicy.LanHostEntry cur = lanUdpHosts.get(i);
+                                if (cur != null && (mergedHit.ip.equals(cur.ip)
+                                        || (!mergedHit.fingerprint.isEmpty()
+                                            && mergedHit.fingerprint.equalsIgnoreCase(cur.fingerprint)))) {
+                                    lanUdpHosts.set(i, mergedHit);
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                            if (!replaced) {
+                                lanUdpHosts.add(mergedHit);
+                            }
+                            rebuildMergedLanHosts();
+                        }
+                        listener.onResult(mergedHit);
+                    });
+                }, "deskmate-lan-probe").start();
+            },
+            probeState);
     }
 
     private void requestScanLanQr() {

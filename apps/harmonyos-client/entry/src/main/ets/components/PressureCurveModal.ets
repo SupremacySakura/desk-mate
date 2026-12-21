@@ -22,7 +22,17 @@ import {
   pressureCurveModeLabel
 } from '../deskmate/PressureCurve';
 import { StudioGlyph } from './StudioGlyph';
-import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexToRgba,
+  hexWithAlpha,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 
 interface CurvePlotRect {
   left: number;
@@ -61,6 +71,28 @@ export struct PressureCurveModal {
   @Prop @Watch('onConfigPropChanged') config: PressureCurveConfig = createDefaultPressureCurveConfig();
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) @Watch('onThemeChanged') private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) @Watch('onThemeChanged') private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) @Watch('onThemeChanged') private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) @Watch('onThemeChanged') private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private themeKey(): string {
+    return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
+  }
+
+  private onThemeChanged(): void {
+    this.drawCurveCanvas();
+    this.drawSketchCanvas();
+  }
 
   private effectiveReduceMotion(): boolean {
     return this.reduceMotion || this.userReduceMotion;
@@ -245,12 +277,15 @@ export struct PressureCurveModal {
     const bottom: number = top + size;
     const right: number = left + size;
 
+    const palette: OinkPalette = this.theme();
+    const isDark: boolean = palette.isDark;
+
     // Plot surface backdrop
-    ctx.fillStyle = '#090C11';
+    ctx.fillStyle = palette.bg;
     ctx.fillRect(left, top, size, size);
 
     // 4x4 grid lines
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
+    ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(27, 28, 34, 0.08)';
     ctx.lineWidth = 0.8;
     ctx.beginPath();
     for (let i: number = 1; i <= 3; i++) {
@@ -265,14 +300,14 @@ export struct PressureCurveModal {
     ctx.stroke();
 
     // Plot outer frame
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.16)' : 'rgba(27, 28, 34, 0.16)';
     ctx.lineWidth = 1.0;
     ctx.strokeRect(left, top, size, size);
 
     // 45-degree linear reference dashed diagonal
     ctx.save();
     ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.strokeStyle = isDark ? 'rgba(255, 255, 255, 0.22)' : 'rgba(27, 28, 34, 0.22)';
     ctx.lineWidth = 1.1;
     ctx.beginPath();
     ctx.moveTo(left, bottom);
@@ -291,7 +326,7 @@ export struct PressureCurveModal {
     }
     ctx.lineTo(right, bottom);
     ctx.closePath();
-    ctx.fillStyle = 'rgba(61, 130, 255, 0.11)';
+    ctx.fillStyle = hexToRgba(palette.primary, 0.13);
     ctx.fill();
 
     // Tangent lines P0->P1 and P3->P2
@@ -300,7 +335,7 @@ export struct PressureCurveModal {
     const p2x: number = this.normXToCanvas(rect, this.draftConfig.x2);
     const p2y: number = this.normYToCanvas(rect, this.draftConfig.y2);
 
-    ctx.strokeStyle = 'rgba(138, 180, 255, 0.45)';
+    ctx.strokeStyle = hexToRgba(palette.primary, 0.45);
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.moveTo(left, bottom);
@@ -324,11 +359,11 @@ export struct PressureCurveModal {
         ctx.lineTo(cx, cy);
       }
     }
-    ctx.strokeStyle = 'rgba(61, 130, 255, 0.26)';
+    ctx.strokeStyle = hexToRgba(palette.primary, 0.28);
     ctx.lineWidth = 6.0;
     ctx.stroke();
 
-    ctx.strokeStyle = '#4C8DFF';
+    ctx.strokeStyle = palette.primary;
     ctx.lineWidth = 2.4;
     ctx.stroke();
 
@@ -338,7 +373,7 @@ export struct PressureCurveModal {
       const opY: number = this.normYToCanvas(rect, this.liveMappedPressure);
       ctx.save();
       ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = 'rgba(96, 165, 250, 0.45)';
+      ctx.strokeStyle = hexToRgba(palette.primary, 0.50);
       ctx.lineWidth = 1.0;
       ctx.beginPath();
       ctx.moveTo(opX, bottom);
@@ -349,31 +384,31 @@ export struct PressureCurveModal {
 
       ctx.beginPath();
       ctx.arc(opX, opY, 10, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(61, 130, 255, 0.28)';
+      ctx.fillStyle = hexToRgba(palette.primary, 0.28);
       ctx.fill();
 
       ctx.beginPath();
       ctx.arc(opX, opY, 4.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = palette.onPrimary;
       ctx.fill();
-      ctx.strokeStyle = '#3D82FF';
+      ctx.strokeStyle = palette.primary;
       ctx.lineWidth = 1.8;
       ctx.stroke();
     }
 
     // Endpoints P0 & P3
-    ctx.fillStyle = '#737D91';
+    ctx.fillStyle = palette.text3;
     ctx.beginPath();
     ctx.arc(left, bottom, 3.2, 0, Math.PI * 2);
     ctx.arc(right, top, 3.2, 0, Math.PI * 2);
     ctx.fill();
 
     // Draggable control points P1 & P2
-    this.drawControlHandle(ctx, p1x, p1y, 'P1', this.draggingHandle === 1, rect);
-    this.drawControlHandle(ctx, p2x, p2y, 'P2', this.draggingHandle === 2, rect);
+    this.drawControlHandle(ctx, p1x, p1y, 'P1', this.draggingHandle === 1, rect, palette);
+    this.drawControlHandle(ctx, p2x, p2y, 'P2', this.draggingHandle === 2, rect, palette);
 
     // Axis legends
-    ctx.fillStyle = 'rgba(133, 141, 157, 0.80)';
+    ctx.fillStyle = palette.text3;
     ctx.font = '10vp sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('0', left, bottom + 13);
@@ -391,30 +426,31 @@ export struct PressureCurveModal {
     hy: number,
     tag: string,
     active: boolean,
-    rect: CurvePlotRect
+    rect: CurvePlotRect,
+    palette: OinkPalette
   ): void {
     if (active) {
       ctx.beginPath();
       ctx.arc(hx, hy, 17, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(61, 130, 255, 0.26)';
+      ctx.fillStyle = hexToRgba(palette.primary, 0.28);
       ctx.fill();
     }
     const r: number = active ? 9 : 7.5;
     ctx.beginPath();
     ctx.arc(hx, hy, r, 0, Math.PI * 2);
-    ctx.fillStyle = '#151922';
+    ctx.fillStyle = palette.card;
     ctx.fill();
-    ctx.strokeStyle = active ? '#FFFFFF' : '#60A5FA';
+    ctx.strokeStyle = active ? palette.text : palette.primary;
     ctx.lineWidth = 2.2;
     ctx.stroke();
 
     ctx.beginPath();
     ctx.arc(hx, hy, 2.4, 0, Math.PI * 2);
-    ctx.fillStyle = active ? '#FFFFFF' : '#93C5FD';
+    ctx.fillStyle = active ? palette.primary : palette.primaryDeep;
     ctx.fill();
 
     const labelY: number = hy - rect.top < 22 ? hy + 18 : hy - 12;
-    ctx.fillStyle = active ? '#FFFFFF' : 'rgba(214, 219, 229, 0.85)';
+    ctx.fillStyle = active ? palette.text : palette.text2;
     ctx.font = '10vp sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(tag, hx, labelY);
@@ -493,11 +529,14 @@ export struct PressureCurveModal {
     const ctx: CanvasRenderingContext2D = this.sketchCtx;
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = '#090C11';
+    const palette: OinkPalette = this.theme();
+    const isDark: boolean = palette.isDark;
+
+    ctx.fillStyle = palette.bg;
     ctx.fillRect(0, 0, w, h);
 
     // Subtle sketchbook dot grid
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.07)';
+    ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(27, 28, 34, 0.09)';
     for (let gx: number = 18; gx < w - 8; gx += 20) {
       for (let gy: number = 18; gy < h - 8; gy += 20) {
         ctx.fillRect(gx, gy, 1.2, 1.2);
@@ -505,11 +544,11 @@ export struct PressureCurveModal {
     }
 
     if (this.strokes.length === 0) {
-      ctx.fillStyle = 'rgba(133, 141, 157, 0.72)';
+      ctx.fillStyle = palette.text2;
       ctx.font = '11.5vp sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('直接在此试画（仅本地预览，不发送到主机）', w * 0.5, h * 0.5 - 6);
-      ctx.fillStyle = 'rgba(133, 141, 157, 0.48)';
+      ctx.fillStyle = palette.text3;
       ctx.font = '10vp sans-serif';
       ctx.fillText('线条粗细随映射压感实时变化', w * 0.5, h * 0.5 + 14);
     } else {
@@ -521,7 +560,7 @@ export struct PressureCurveModal {
         if (pts.length === 0) {
           continue;
         }
-        const color: string = stroke.isEraser ? '#FBBF24' : '#E2ECFF';
+        const color: string = stroke.isEraser ? '#F59E0B' : palette.text;
         if (pts.length === 1) {
           const p0: SketchPoint = pts[0];
           const mapped: number = this.previewCurve.evaluate(p0.rawPressure);
@@ -550,7 +589,7 @@ export struct PressureCurveModal {
     if (this.hoverActive && !this.liveActive) {
       ctx.beginPath();
       ctx.arc(this.hoverX, this.hoverY, 6, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(138, 180, 255, 0.55)';
+      ctx.strokeStyle = hexToRgba(palette.primary, 0.65);
       ctx.lineWidth = 1.2;
       ctx.stroke();
     }
@@ -671,12 +710,12 @@ export struct PressureCurveModal {
         Text('响应曲线')
           .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#D6DBE5')
+          .fontColor(this.theme().text)
         Blank()
         Text(`P1(${this.draftConfig.x1.toFixed(2)}, ${this.draftConfig.y1.toFixed(2)})  P2(${this.draftConfig.x2.toFixed(2)}, ${this.draftConfig.y2.toFixed(2)})`)
           .fontSize(10.5)
           .fontFeature('"tnum" 1')
-          .fontColor('#858D9D')
+          .fontColor(this.theme().text3)
       }
       .width('100%')
 
@@ -699,7 +738,7 @@ export struct PressureCurveModal {
 
       Text(pressureCurveModeDescription(this.draftConfig.mode))
         .fontSize(11)
-        .fontColor('#858D9D')
+        .fontColor(this.theme().text3)
         .maxLines(2)
         .width('100%')
     }
@@ -708,8 +747,8 @@ export struct PressureCurveModal {
     .height(this.isStackedLayout() ? undefined : '100%')
     .padding(12)
     .borderRadius(14)
-    .backgroundColor('#10131A')
-    .border({ width: 0.6, color: '#10FFFFFF' })
+    .backgroundColor(this.theme().well)
+    .border({ width: 0.7, color: this.theme().border })
   }
 
   @Builder
@@ -719,7 +758,7 @@ export struct PressureCurveModal {
         Text('旁路实时试笔预览')
           .fontSize(12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#D6DBE5')
+          .fontColor(this.theme().text)
 
         Blank()
 
@@ -728,20 +767,21 @@ export struct PressureCurveModal {
             StudioGlyph({
               name: 'trash',
               glyphSize: 12,
-              color: this.strokeCount > 0 ? '#D6DBE5' : '#646C7D'
+              color: this.strokeCount > 0 ? this.theme().text : this.theme().text3
             })
             Text('清空')
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.strokeCount > 0 ? '#D6DBE5' : '#646C7D')
+              .fontColor(this.strokeCount > 0 ? this.theme().text : this.theme().text3)
           }
         }
         .height(26)
         .padding({ left: 9, right: 10 })
         .borderRadius(999)
-        .backgroundColor(this.strokeCount > 0 ? '#1E2432' : '#141821')
-        .border({ width: 0.6, color: this.strokeCount > 0 ? '#1AFFFFFF' : '#0DFFFFFF' })
+        .backgroundColor(this.strokeCount > 0 ? this.theme().card : this.theme().well)
+        .border({ width: 0.7, color: this.theme().border })
         .enabled(this.strokeCount > 0)
+        .opacity(this.strokeCount > 0 ? 1 : 0.6)
         .scale({
           x: this.pressedId === 'clear' ? 0.96 : 1,
           y: this.pressedId === 'clear' ? 0.96 : 1
@@ -759,7 +799,7 @@ export struct PressureCurveModal {
             .fontSize(12.5)
             .fontWeight(FontWeight.Medium)
             .fontFeature('"tnum" 1')
-            .fontColor(this.liveActive ? '#FFFFFF' : '#B7C1D4')
+            .fontColor(this.liveActive ? this.theme().text : this.theme().text2)
 
           Blank()
 
@@ -769,10 +809,10 @@ export struct PressureCurveModal {
               : (this.liveIsStylus ? '手写笔实测' : '就绪')
           )
             .fontSize(10.5)
-            .fontColor(this.liveUsedFinger ? '#FBBF24' : (this.liveIsStylus ? '#60A5FA' : '#7C8598'))
+            .fontColor(this.liveUsedFinger ? this.theme().unpaired : (this.liveIsStylus ? this.theme().primaryDeep : this.theme().text3))
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
             .borderRadius(999)
-            .backgroundColor(this.liveUsedFinger ? '#26F59E0B' : '#16FFFFFF')
+            .backgroundColor(this.liveUsedFinger ? this.theme().unpairedSoft : (this.liveIsStylus ? this.theme().primarySoft : this.theme().well))
         }
         .width('100%')
 
@@ -782,20 +822,20 @@ export struct PressureCurveModal {
             .width('100%')
             .height(4)
             .borderRadius(99)
-            .backgroundColor('#1A202C')
+            .backgroundColor(this.theme().well)
           Row()
             .width(`${Math.round(clamp01(this.liveMappedPressure) * 100)}%`)
             .height(4)
             .borderRadius(99)
-            .backgroundColor('#3D82FF')
+            .backgroundColor(this.theme().primary)
         }
         .width('100%')
       }
       .width('100%')
       .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       .borderRadius(10)
-      .backgroundColor('#151A24')
-      .border({ width: 0.6, color: '#14FFFFFF' })
+      .backgroundColor(this.theme().card)
+      .border({ width: 0.7, color: this.theme().border })
 
       // Local-only sketch canvas
       Canvas(this.sketchCtx)
@@ -803,7 +843,7 @@ export struct PressureCurveModal {
         .height(this.isStackedLayout() ? 204 : undefined)
         .layoutWeight(this.isStackedLayout() ? 0 : 1)
         .borderRadius(10)
-        .border({ width: 0.6, color: '#16FFFFFF' })
+        .border({ width: 0.7, color: this.theme().border })
         .onReady(() => this.drawSketchCanvas())
         .onAreaChange((_oldVal: Area, newVal: Area) => {
           const w: number = Number(newVal.width);
@@ -823,8 +863,8 @@ export struct PressureCurveModal {
     .height(this.isStackedLayout() ? undefined : '100%')
     .padding(12)
     .borderRadius(14)
-    .backgroundColor('#10131A')
-    .border({ width: 0.6, color: '#10FFFFFF' })
+    .backgroundColor(this.theme().well)
+    .border({ width: 0.7, color: this.theme().border })
   }
 
   build() {
@@ -833,13 +873,13 @@ export struct PressureCurveModal {
       Row()
         .width('100%')
         .height('100%')
-        .backgroundColor('#8C000000')
+        .backgroundColor(this.theme().isDark ? '#990A0A09' : '#661B1C22')
         .hitTestBehavior(HitTestMode.Block)
         .transition(backdropScrimTransition(this.effectiveReduceMotion()))
         .onHover(() => {})
         .onClick(() => this.closeModal())
 
-      // Centered Dark Studio Modal Card
+      // Centered Oink Studio Modal Card
       Column({ space: 12 }) {
         // Header
         Row({ space: this.isStackedLayout() ? 6 : 10 }) {
@@ -847,7 +887,7 @@ export struct PressureCurveModal {
             Text('压感曲线与试笔')
               .fontSize(this.isStackedLayout() ? 14 : 15.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F6')
+              .fontColor(this.theme().text)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .flexShrink(1)
@@ -855,12 +895,12 @@ export struct PressureCurveModal {
             Text(pressureCurveModeLabel(this.draftConfig.mode))
               .fontSize(11)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#9DC0FF')
+              .fontColor(this.theme().primaryDeep)
               .maxLines(1)
               .padding({ left: 8, right: 8, top: 3, bottom: 3 })
               .borderRadius(999)
-              .backgroundColor('#1F2D49')
-              .border({ width: 0.6, color: '#4060A5FA' })
+              .backgroundColor(this.theme().primarySoft)
+              .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x45) })
               .flexShrink(0)
           }
           .layoutWeight(1)
@@ -871,21 +911,22 @@ export struct PressureCurveModal {
               StudioGlyph({
                 name: 'refresh',
                 glyphSize: 12,
-                color: this.isLinearDefault() ? '#646C7D' : '#D6DBE5'
+                color: this.isLinearDefault() ? this.theme().text3 : this.theme().text
               })
               Text('恢复线性')
                 .fontSize(this.isStackedLayout() ? 11 : 12)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.isLinearDefault() ? '#646C7D' : '#D6DBE5')
+                .fontColor(this.isLinearDefault() ? this.theme().text3 : this.theme().text)
                 .maxLines(1)
             }
           }
           .height(30)
           .padding({ left: this.isStackedLayout() ? 8 : 11, right: this.isStackedLayout() ? 9 : 12 })
           .borderRadius(999)
-          .backgroundColor(this.isLinearDefault() ? '#171B24' : '#1E2432')
-          .border({ width: 0.6, color: this.isLinearDefault() ? '#0FFFFFFF' : '#1AFFFFFF' })
+          .backgroundColor(this.theme().well)
+          .border({ width: 0.7, color: this.theme().border })
           .enabled(!this.isLinearDefault())
+          .opacity(this.isLinearDefault() ? 0.55 : 1)
           .flexShrink(0)
           .scale({
             x: this.pressedId === 'reset' ? 0.96 : 1,
@@ -899,14 +940,14 @@ export struct PressureCurveModal {
             Text('完成')
               .fontSize(this.isStackedLayout() ? 11.5 : 12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
+              .fontColor(this.theme().onPrimary)
               .maxLines(1)
           }
           .height(30)
           .padding({ left: this.isStackedLayout() ? 12 : 16, right: this.isStackedLayout() ? 12 : 16 })
           .borderRadius(999)
-          .backgroundColor('#2E7BFF')
-          .border({ width: 0.6, color: '#78ADFF' })
+          .backgroundColor(this.theme().primary)
+          .border({ width: 0.7, color: this.theme().primary })
           .flexShrink(0)
           .scale({
             x: this.pressedId === 'done' ? 0.96 : 1,
@@ -926,26 +967,26 @@ export struct PressureCurveModal {
               Text(opt.label)
                 .fontSize(12)
                 .fontWeight(this.draftConfig.mode === opt.mode ? FontWeight.Medium : FontWeight.Normal)
-                .fontColor(this.draftConfig.mode === opt.mode ? '#FFFFFF' : '#9AA3B5')
+                .fontColor(this.draftConfig.mode === opt.mode ? this.theme().onPrimary : this.theme().text2)
                 .maxLines(1)
             }
             .layoutWeight(1)
             .height(30)
             .borderRadius(999)
-            .backgroundColor(this.draftConfig.mode === opt.mode ? '#2E7BFF' : Color.Transparent)
+            .backgroundColor(this.draftConfig.mode === opt.mode ? this.theme().primary : Color.Transparent)
             .border({
               width: this.draftConfig.mode === opt.mode ? 0.6 : 0,
-              color: '#669CFF'
+              color: this.theme().primary
             })
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
             .onClick(() => this.selectPreset(opt.mode))
-          }, (opt: PressureCurvePresetOption) => `pc-seg:${opt.mode}`)
+          }, (opt: PressureCurvePresetOption) => `pc-seg:${opt.mode}:${this.themeKey()}`)
         }
         .width('100%')
         .padding(3)
         .borderRadius(999)
-        .backgroundColor('#10131A')
-        .border({ width: 0.6, color: '#10FFFFFF' })
+        .backgroundColor(this.theme().well)
+        .border({ width: 0.7, color: this.theme().border })
 
         // Responsive Split Body (Side-by-side on tablet/landscape, vertical scroll on narrow)
         if (this.isStackedLayout()) {
@@ -975,13 +1016,13 @@ export struct PressureCurveModal {
       .constraintSize({ maxWidth: 860, maxHeight: 590 })
       .padding(16)
       .borderRadius(18)
-      .backgroundColor('#E6151922')
+      .backgroundColor(hexWithAlpha(this.theme().surface, 0xF2))
       .backgroundBlurStyle(BlurStyle.BACKGROUND_REGULAR, {
-        colorMode: ThemeColorMode.DARK,
+        colorMode: this.theme().isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
         adaptiveColor: AdaptiveColor.DEFAULT,
         scale: 0.95
       })
-      .border({ width: 0.7, color: '#1AFFFFFF' })
+      .border({ width: 0.8, color: this.theme().border })
       .shadow({ radius: 28, color: '#66000000', offsetX: 0, offsetY: 12 })
       .transition(modalScaleTransition(this.effectiveReduceMotion()))
       .onAreaChange((_oldVal: Area, newVal: Area) => {

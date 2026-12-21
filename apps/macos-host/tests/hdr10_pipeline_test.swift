@@ -553,6 +553,466 @@ private func testAnnexBLengthPrefixedConversion() {
     print("PASS AnnexB.convertLengthPrefixed 256..511/1/multi-NAL/error-path regression tests")
 }
 
+private func testAbrAndBitrateHotUpdate() {
+    // 1. User maxBitrateMbps cap must bound ABR target bitrate.
+    let capped = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 80_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(capped == 20_000_000, "ABR must respect user maxBitrateMbps=20 cap, got \(capped)")
+
+    let lowered = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 10_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(lowered == 10_000_000, "ABR below user cap should follow requested bitrate, got \(lowered)")
+
+    let floored = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 1_000,
+        width: 1920,
+        height: 1080,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 20,
+        pixelFormat: .nv12
+    )
+    expect(floored == 4_000_000, "ABR must floor at 4 Mbps, got \(floored)")
+
+    // 2. Auto mode (maxBitrateMbps == 0) coordinates with preset target ceiling.
+    let stdAutoTarget = VideoEncoderCore.computeTargetBitRate(
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    let stdAbrAuto = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 100_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .standard,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    expect(stdAbrAuto == stdAutoTarget, "auto-mode ABR must match preset target ceiling")
+
+    let sharpAutoTarget = VideoEncoderCore.computeTargetBitRate(
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    let sharpAbrAuto = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 100_000,
+        width: 2560,
+        height: 1600,
+        frameRate: 60.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 0,
+        pixelFormat: .nv12
+    )
+    expect(sharpAbrAuto == sharpAutoTarget && sharpAbrAuto > stdAbrAuto,
+           "textSharp auto ABR ceiling should exceed standard ceiling")
+
+    // 3. Live VideoEncoderCore hot bitrate update, ABR cap enforcement,
+    //    20.1 -> 20.0 Mbps exact write (no coarse skip), partial VT failure
+    //    cache invalidation, and stopped failure reporting.
+    do {
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 0,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        expect(encoder.updateStreamBitrateConfig(preset: .standard, maxBitrateMbps: 25),
+               "online bitrate-only hot update must succeed")
+        expect(encoder.targetBitRateBps == 25_000_000,
+               "targetBitRateBps must update to 25 Mbps after hot update")
+        expect(encoder.updateDynamicBitrate(kbps: 80_000),
+               "ABR update clamped to cap must succeed")
+        expect(encoder.targetBitRateBps == 25_000_000,
+               "ABR update must remain clamped to maxBitrateMbps=25")
+        expect(encoder.updateDynamicBitrate(kbps: 12_000),
+               "ABR decrease within cap must succeed")
+        expect(encoder.targetBitRateBps == 12_000_000,
+               "ABR decrease must update targetBitRateBps to 12 Mbps")
+
+        // Verify 20.1 Mbps -> 20.0 Mbps is NOT skipped by coarse delta dedup.
+        var avgWrites: [Int] = []
+        var limitWriteCount = 0
+        var failNextDataRateLimit = false
+        encoder.propertySetterForTesting = { _, key, value in
+            if key == kVTCompressionPropertyKey_AverageBitRate,
+               let num = value as? NSNumber {
+                avgWrites.append(num.intValue)
+                return noErr
+            }
+            if key == kVTCompressionPropertyKey_DataRateLimits {
+                limitWriteCount += 1
+                return failNextDataRateLimit ? kVTParameterErr : noErr
+            }
+            return noErr
+        }
+        expect(encoder.updateDynamicBitrate(kbps: 20_100),
+               "setting 20.1 Mbps must succeed")
+        expect(avgWrites.last == 20_100_000,
+               "expected exact 20.1 Mbps AverageBitRate write")
+        expect(encoder.updateDynamicBitrate(kbps: 20_000),
+               "lowering 20.1 -> 20.0 Mbps must succeed")
+        expect(avgWrites.last == 20_000_000,
+               "20.1 -> 20.0 Mbps must NOT be skipped by coarse dedup")
+
+        // Partial VT failure: AverageBitRate succeeds, DataRateLimits fails.
+        // Cache MUST be invalidated so retrying the exact same target writes again.
+        failNextDataRateLimit = true
+        let writesBeforePartialFail = avgWrites.count
+        expect(!encoder.updateDynamicBitrate(kbps: 19_000),
+               "partial VT failure must return false")
+        expect(avgWrites.count == writesBeforePartialFail + 1,
+               "partial failure should have attempted AverageBitRate write")
+        expect(!encoder.hasSyncedBitRateCache,
+               "partial VT failure must invalidate appliedBitRateBps cache")
+        failNextDataRateLimit = false
+        expect(encoder.updateDynamicBitrate(kbps: 19_000),
+               "retry after partial failure must succeed")
+        expect(avgWrites.count == writesBeforePartialFail + 2 && avgWrites.last == 19_000_000,
+               "retry after partial failure must re-write 19 Mbps (no stale dedup)")
+        expect(encoder.hasSyncedBitRateCache,
+               "successful retry restores synced cache")
+        expect(limitWriteCount >= 4, "expected real DataRateLimits writes")
+        encoder.propertySetterForTesting = nil
+
+        // Color candidate rebuild concurrent bitrate reduction (40 -> 18 Mbps).
+        let candidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        let reconciled = CapturePipeline.reconcileCandidateBitrate(
+            candidate: candidate,
+            builtPreset: .standard,
+            builtMaxBitrateMbps: 40,
+            desiredPreset: .standard,
+            desiredMaxBitrateMbps: 18
+        )
+        expect(reconciled.appliedMaxBitrateMbps == 18 && candidate.targetBitRateBps == 18_000_000,
+               "in-flight color candidate must reconcile to concurrent bitrate drop 18 Mbps")
+        candidate.stop()
+
+        // Startup await window receiving unknown dynamic range raw 255 must replay
+        // raw 255 and suppress the stale initial Ack.
+        let startupPlan = StartupConfigSyncPlan.evaluate(
+            startQualityRevision: 0,
+            currentQualityRevision: 1,
+            startQualityPreset: .standard,
+            currentQualityPreset: .standard,
+            startMaxBitrateMbps: 0,
+            currentMaxBitrateMbps: 22,
+            startColorProfileRevision: 0,
+            currentColorProfileRevision: 1,
+            startColorProfileMode: .auto,
+            currentColorProfileMode: .auto,
+            startDynamicRangeRaw: DynamicRangeMode.sdr8Bit.rawValue,
+            currentDynamicRangeRaw: 255,
+            startDynamicRangeMode: .sdr8Bit,
+            currentDynamicRangeMode: .sdr8Bit,
+            startForceFallback8Bit: false,
+            currentForceFallback8Bit: true
+        )
+        expect(startupPlan.qualityChanged, "startup quality revision bump must replay")
+        expect(startupPlan.colorChanged, "startup raw 255 change must replay")
+        expect(startupPlan.dynamicRangeRawToReplay == 255,
+               "startup replay must preserve unknown dynamic range raw 255")
+        expect(!startupPlan.shouldSendInitialAck,
+               "stale initial color_profile_ack must be suppressed when color changed during startup")
+        let replayColorPlan = PixelFormatTransitionPlanner.planColorProfileUpdate(
+            requestedDynamicRangeRaw: startupPlan.dynamicRangeRawToReplay,
+            currentPixelFormat: .nv12,
+            isReconfiguring: false,
+            requestPixelFormatReconfigure: { _ in false }
+        )
+        expect(replayColorPlan.unknownFallback8Bit,
+               "replaying raw 255 must keep unknownFallback8Bit == true")
+
+        encoder.stop()
+        expect(!encoder.updateDynamicBitrate(kbps: 18_000),
+               "ABR update on stopped encoder must return false")
+        expect(encoder.targetBitRateBps == 19_000_000,
+               "failed ABR update must not mutate configuredBitRate")
+
+        // R3 AC7: Init-time DataRateLimits failure must NOT pre-fill appliedBitRateBps cache,
+        // and the first same-value ABR call must genuinely invoke VT property writes.
+        let initFailEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 20,
+            initPropertySetterForTesting: { session, key, value in
+                if key == kVTCompressionPropertyKey_DataRateLimits {
+                    return -12902
+                }
+                return VTSessionSetProperty(session, key: key, value: value)
+            },
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        expect(!initFailEncoder.hasSyncedBitRateCache,
+               "init DataRateLimits failure must leave appliedBitRateBps cache unset")
+        var abrWrites: [CFString] = []
+        initFailEncoder.propertySetterForTesting = { session, key, value in
+            abrWrites.append(key)
+            return VTSessionSetProperty(session, key: key, value: value)
+        }
+        let initTargetKbps = initFailEncoder.targetBitRateBps / 1000
+        expect(initFailEncoder.updateDynamicBitrate(kbps: initTargetKbps),
+               "first same-value ABR call after init DataRateLimits failure should succeed once VT accepts")
+        expect(abrWrites.contains(kVTCompressionPropertyKey_AverageBitRate) &&
+               abrWrites.contains(kVTCompressionPropertyKey_DataRateLimits),
+               "first same-value ABR call must genuinely write AverageBitRate and DataRateLimits")
+        expect(initFailEncoder.hasSyncedBitRateCache,
+               "successful ABR write must mark appliedBitRateBps synced")
+
+        // R3 AC5: CapturePipeline stale encoderToken on -2 backlog callback must NOT
+        // trigger requestKeyframe() on the new active encoder or a stopped encoder.
+        let pipeline = CapturePipeline(
+            displayID: CGMainDisplayID(),
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            codec: "hevc",
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _, _ in },
+            onFailure: { _, _ in }
+        )
+        let token1 = pipeline.installEncoderForTesting(initFailEncoder, started: true)
+        let replacementEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        let token2 = pipeline.installEncoderForTesting(replacementEncoder, started: true)
+        expect(token2 != token1, "replacing encoder must advance encoderToken")
+        // R4 M4: Allocating a candidate token (e.g. inside buildEncoderWithFallback
+        // before candidate creation/config fails) MUST NOT mutate active encoderToken.
+        let failedCandidateToken = pipeline.allocateCandidateTokenForTesting()
+        expect(failedCandidateToken != token2, "candidate allocator must yield a fresh token")
+        expect(pipeline.currentEncoderTokenForTesting == token2,
+               "allocating a candidate token must not mutate active encoderToken")
+        // Stale token1 must NOT request keyframe on replacementEncoder.
+        replacementEncoder.clearPendingKeyframeForTesting()
+        pipeline.requestKeyframeForBacklog(expectedEncoderToken: token1, minIntervalSeconds: 0)
+        expect(!replacementEncoder.pendingKeyframeRequestedForTesting,
+               "stale encoderToken must not request keyframe on the new active encoder")
+        // Matching token2 STILL requests keyframe on replacementEncoder after failed candidate alloc.
+        pipeline.requestKeyframeForBacklog(expectedEncoderToken: token2, minIntervalSeconds: 0)
+        expect(replacementEncoder.pendingKeyframeRequestedForTesting,
+               "matching encoderToken must request keyframe on the active encoder")
+        // R4 M6: Persist ABR drop (40 -> 18 Mbps while maxBitrateMbps stays 40) and
+        // apply it to the color candidate BEFORE commit so it starts at 18 Mbps.
+        pipeline.updateDynamicBitrate(kbps: 18_000)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.currentAbrTargetKbpsForTesting == 18_000,
+               "CapturePipeline must persist latest ABR target kbps across candidate rebuilds")
+        let abrCandidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        expect(CapturePipeline.applyAbrTargetBeforeCommit(candidate: abrCandidate, targetKbps: 18_000),
+               "applying latest ABR target (18 Mbps) to candidate before commit must succeed")
+        expect(abrCandidate.targetBitRateBps == 18_000_000,
+               "candidate committed during 40->18 Mbps ABR drop must start at 18 Mbps, not 40 Mbps")
+        abrCandidate.stop()
+        // R5 M6: Failed ABR sync during finalizeColorCandidateCommit MUST abort
+        // replacement and keep active encoder/token intact (never commit 40 Mbps).
+        let abrFailCandidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        abrFailCandidate.propertySetterForTesting = { _, _, _ in -12902 }
+        let failedCommit = pipeline.finalizeColorCandidateCommit(
+            candidate: abrFailCandidate,
+            candidateToken: failedCandidateToken,
+            effectivePreset: .standard,
+            effectiveMax: 40,
+            effectiveConfig: pipeline.activeColorConfig,
+            effectiveFallback: false,
+            updateToken: 0,
+            effectiveRevision: 1
+        )
+        expect(!failedCommit,
+               "finalizeColorCandidateCommit must abort when ABR target write fails")
+        expect(pipeline.currentEncoderTokenForTesting == token2,
+               "aborted ABR candidate commit must keep active encoderToken intact")
+
+        // R5 M4: Real failed candidate creation after nextEncoderToken alloc must
+        // keep active encoder alive and producing real encoded output frames.
+        let emitSem = DispatchSemaphore(value: 0)
+        let emitLock = NSLock()
+        var emittedFrames = 0
+        let emittingEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 18,
+            onFrame: { _ in
+                emitLock.lock()
+                emittedFrames += 1
+                emitLock.unlock()
+                emitSem.signal()
+            },
+            onFailure: { _ in }
+        )
+        let livePipe = CapturePipeline(
+            displayID: CGMainDisplayID(),
+            width: 320,
+            height: 180,
+            frameRate: 60,
+            codec: "hevc",
+            qualityPreset: .standard,
+            maxBitrateMbps: 18,
+            onFrame: { _, _ in },
+            onFailure: { _, _ in }
+        )
+        let liveToken = livePipe.installEncoderForTesting(emittingEncoder, started: true)
+        livePipe.forceRebuildFailureForTesting = true
+        let _ = livePipe.allocateCandidateTokenForTesting()
+        livePipe.updateColorProfile(mode: .displayP3, revision: 2)
+        livePipe.flushCaptureQueueForTesting()
+        expect(livePipe.currentEncoderTokenForTesting == liveToken,
+               "failed color candidate creation must preserve live encoderToken")
+        var nv12Buf: CVPixelBuffer?
+        let nv12Attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]]
+        let bufRc = CVPixelBufferCreate(
+            kCFAllocatorDefault, 320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nv12Attrs as CFDictionary, &nv12Buf
+        )
+        expect(bufRc == kCVReturnSuccess && nv12Buf != nil, "failed to allocate NV12 smoke buffer")
+        emittingEncoder.requestKeyframe()
+        try emittingEncoder.encode(
+            pixelBuffer: nv12Buf!,
+            presentationTime: CMTime(value: 1, timescale: 60),
+            duration: CMTime(value: 1, timescale: 60)
+        )
+        expect(emitSem.wait(timeout: .now() + 3.0) == .success && emittedFrames >= 1,
+               "active encoder must keep emitting real frames after failed candidate creation")
+        emittingEncoder.stop()
+
+        // R4/R5 M5: Old pendingColorProfileAck revision and stale async callback
+        // revision r1 (when currentRevision == r2) must both be rejected.
+        expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 1, currentRevision: 2),
+               "stale pendingColorProfileAck revision 1 must be dropped when current revision is 2")
+        expect(ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: 2, currentRevision: 2),
+               "matching pendingColorProfileAck revision 2 may be retried")
+        expect(!ColorProfileAckRetryPolicy.shouldRetry(pendingRevision: nil, currentRevision: 2),
+               "nil pendingColorProfileAck must not retry")
+        expect(!ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 1, currentRevision: 2),
+               "late async onColorConfigChanged callback r1 must be dropped when current revision is r2")
+        expect(ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 2, currentRevision: 2),
+               "matching async onColorConfigChanged callback r2 must be accepted")
+        expect(ColorProfileAckRetryPolicy.shouldAcceptCallback(appliedRevision: 0, currentRevision: 2),
+               "internal non-revision fallback callback (rev 0) must be accepted")
+        // Verify candidate concurrent drop 40->18 Mbps where hot-update fails returns nil
+        // (must NOT commit stale 40 Mbps candidate).
+        let staleCandidate = try VideoEncoderCore(
+            codec: "hevc",
+            width: 1280,
+            height: 720,
+            frameRate: 60,
+            qualityPreset: .standard,
+            maxBitrateMbps: 40,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        staleCandidate.propertySetterForTesting = { _, _, _ in -12902 }
+        let failedReconcile = CapturePipeline.reconcileCandidateBitrateOrNil(
+            candidate: staleCandidate,
+            builtPreset: .standard,
+            builtMaxBitrateMbps: 40,
+            desiredPreset: .standard,
+            desiredMaxBitrateMbps: 18
+        )
+        expect(failedReconcile == nil,
+               "concurrent drop 40->18 Mbps with failed hot-update must return nil instead of committing stale 40 Mbps")
+        // Verify real double failure (hot-update fails + rebuild fails) keeps
+        // hasPendingQualityMismatch == true so same-revision retry is allowed.
+        replacementEncoder.propertySetterForTesting = { _, _, _ in -12902 }
+        pipeline.forceRebuildFailureForTesting = true
+        pipeline.updateStreamQuality(preset: .standard, maxBitrateMbps: 18)
+        pipeline.flushCaptureQueueForTesting()
+        expect(pipeline.hasPendingQualityMismatch,
+               "double failure (hot-update + rebuild) must report hasPendingQualityMismatch == true so same-revision retry is allowed")
+
+        staleCandidate.stop()
+        replacementEncoder.clearPendingKeyframeForTesting()
+        replacementEncoder.stop()
+        pipeline.requestKeyframeForBacklog(expectedEncoderToken: token2, minIntervalSeconds: 0)
+        expect(!replacementEncoder.pendingKeyframeRequestedForTesting,
+               "stopped encoder must ignore requestKeyframeForBacklog even with matching token")
+        initFailEncoder.stop()
+        print("PASS ABR validation, cap coordination, and bitrate hot-update tests")
+    } catch {
+        expect(false, "failed to create test VideoEncoderCore: \(error)")
+    }
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -563,5 +1023,6 @@ private enum Hdr10PipelineTest {
         testHardwareMain10ProbeAndEncodeSmoke()
         testHdrMetadataInsertionModePolicy()
         testAnnexBLengthPrefixedConversion()
+        testAbrAndBitrateHotUpdate()
     }
 }

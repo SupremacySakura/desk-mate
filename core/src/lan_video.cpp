@@ -386,18 +386,21 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
   LanReassembleResult result;
   if (datagram.size() <= kLanVideoShardHeaderSize + kLanVideoShardTagSize) {
     ++stats_.rejected_shards;
+    result.status = LanReassembleStatus::Dropped;
     return result;
   }
 
   const auto hdr_opt = decode_shard_header(datagram);
   if (!hdr_opt.has_value()) {
     ++stats_.rejected_shards;
+    result.status = LanReassembleStatus::Dropped;
     return result;
   }
   const LanVideoShardHeader& hdr = *hdr_opt;
   if (hdr.session_nonce != session_nonce_ ||
       hdr.video_stream_id != video_stream_id_ || hdr.key_epoch != key_epoch_) {
     ++stats_.rejected_shards;
+    result.status = LanReassembleStatus::Dropped;
     return result;
   }
 
@@ -409,6 +412,7 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
   if (shard_size < min_expected_shard ||
       shard_size > deskmate::protocol::kLanMaxShardPayload) {
     ++stats_.rejected_shards;
+    result.status = LanReassembleStatus::Dropped;
     return result;
   }
 
@@ -432,6 +436,7 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     }
     if (!late) {
       ++stats_.rejected_shards;
+      result.status = LanReassembleStatus::Dropped;
       return result;
     }
   }
@@ -448,12 +453,22 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
       datagram.subspan(kLanVideoShardHeaderSize + kLanVideoShardTagSize);
   if (!aead_open(key_, nonce, aad, ct, tag, plain)) {
     ++stats_.rejected_shards;
+    result.status = LanReassembleStatus::Dropped;
     return result;
   }
 
   // Count a late shard only after authenticating it, checking metadata and
   // deduplicating. It never re-enters the decoder or the jitter estimator.
   ShardReceipt* receipt = late ? static_cast<ShardReceipt*>(late) : target;
+  const auto account_accepted = [&]() noexcept {
+    ++stats_.accepted_datagrams;
+    stats_.accepted_bytes += datagram.size();
+    if (hdr.shard_index >= hdr.data_shards) {
+      stats_.accepted_fec_bytes += datagram.size();
+    } else {
+      stats_.accepted_data_bytes += datagram.size();
+    }
+  };
   if (receipt) {
     if (receipt->data_shards != hdr.data_shards ||
         receipt->parity_shards != hdr.parity_shards ||
@@ -461,6 +476,7 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
         receipt->timestamp_us != hdr.timestamp_us ||
         receipt->shard_size != shard_size) {
       ++stats_.rejected_shards;
+      result.status = LanReassembleStatus::Dropped;
       return result;
     }
     if (receipt->present[hdr.shard_index]) {
@@ -470,6 +486,7 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
     }
     if (late) {
       late->present[hdr.shard_index] = true;
+      account_accepted();
       if (++late->received_count == late->present.size()) {
         finish_receipt(*late);
       }
@@ -494,6 +511,7 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
       }
       if (seq_is_older(hdr.frame_seq, oldest->frame_seq)) {
         ++stats_.rejected_shards;
+        result.status = LanReassembleStatus::Dropped;
         return result;
       }
       drop_slot_unrecoverable(*oldest, now_us, result.should_request_idr);
@@ -520,6 +538,8 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
   target->shards[hdr.shard_index] = std::move(plain);
   target->present[hdr.shard_index] = true;
   ++target->received_count;
+  account_accepted();
+  result.status = LanReassembleStatus::Incomplete;
   update_jitter(now_us, hdr.timestamp_us);
 
   if (target->received_count < target->data_shards) {

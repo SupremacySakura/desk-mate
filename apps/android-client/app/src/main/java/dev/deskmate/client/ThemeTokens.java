@@ -82,6 +82,49 @@ final class ThemeTokens {
             0xFFFFFFFF, 0xFFFFFFFF)
     };
 
+    static String presetAccentHex(String presetKey) {
+        final String key = normalizeAccentKey(presetKey);
+        for (int i = 0; i < PRESET_ACCENTS.length; i++) {
+            if (PRESET_ACCENTS[i].key.equals(key)) {
+                return formatHexRgb(PRESET_ACCENTS[i].primary);
+            }
+        }
+        return formatHexRgb(PRESET_ACCENTS[0].primary);
+    }
+
+    static boolean shouldReturnHomeOnDisconnect(String page, boolean linkConnected,
+                                                boolean disconnected, boolean lanSessionActive,
+                                                boolean displayReconnectPending) {
+        if (page == null || displayReconnectPending) {
+            return false;
+        }
+        final boolean isDevicePage =
+            "modes".equals(page)
+                || "mode_grid".equals(page)
+                || "display".equals(page)
+                || "keyboard".equals(page)
+                || "keyboard_trackpad".equals(page)
+                || "drawing_tablet".equals(page);
+        if (!isDevicePage) {
+            return false;
+        }
+        return disconnected || (!linkConnected && !lanSessionActive);
+    }
+
+    static boolean isDisplayReconnectGraceActive(boolean autoReconnectAttempted,
+                                                 boolean orientationReconnectPending,
+                                                 long reconnectStartedAtMs,
+                                                 long nowMs,
+                                                 long fallbackTimeoutMs) {
+        if ((!autoReconnectAttempted && !orientationReconnectPending)
+                || reconnectStartedAtMs <= 0L
+                || fallbackTimeoutMs <= 0L
+                || nowMs < reconnectStartedAtMs) {
+            return false;
+        }
+        return (nowMs - reconnectStartedAtMs) < fallbackTimeoutMs;
+    }
+
     static final class AccentSpec {
         final String key;
         final String label;

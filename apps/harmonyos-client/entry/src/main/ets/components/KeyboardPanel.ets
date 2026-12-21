@@ -15,6 +15,15 @@ import {
 import { StudioGlyph } from './StudioGlyph';
 import { TB_ACTION_SWITCH_IME, TouchBarModifierBridge } from './TouchBarPanel';
 import { KeyboardPalmClock, triggerSoftKeyHaptic } from '../deskmate/KeyboardFeedback';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 
 interface ActiveKeyboardTouch {
   touchId: number;
@@ -45,6 +54,20 @@ struct StaticKeyboardGrid {
   @Prop osLayout: KeyboardOsLayout = 'macos';
   @Prop isPhone: boolean = false;
   @Prop includeFunctionRow: boolean = false;
+  @Prop translucentSurface: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
 
   @Builder
   private keycapContent(key: KeyboardKeyDef, fontSize: number) {
@@ -52,13 +75,13 @@ struct StaticKeyboardGrid {
       StudioGlyph({
         name: key.glyph,
         glyphSize: fontSize + 2,
-        color: $r('app.color.dm_ink')
+        color: this.theme().text
       })
     } else {
       Text(key.label)
         .fontSize(fontSize)
         .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.dm_ink'))
+        .fontColor(this.theme().text)
         .maxLines(1)
     }
   }
@@ -75,8 +98,12 @@ struct StaticKeyboardGrid {
                 }
                 .width('100%')
                 .layoutWeight(1)
-                .backgroundColor($r('app.color.dm_subtle'))
-                .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+                .backgroundColor(
+                  this.translucentSurface
+                    ? hexWithAlpha(this.theme().well, 0xB8)
+                    : this.theme().well
+                )
+                .border({ width: 0.8, color: this.theme().border })
                 .borderRadius(this.isPhone ? 5 : 6)
 
                 Stack({ alignContent: Alignment.Center }) {
@@ -84,8 +111,12 @@ struct StaticKeyboardGrid {
                 }
                 .width('100%')
                 .layoutWeight(1)
-                .backgroundColor($r('app.color.dm_subtle'))
-                .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+                .backgroundColor(
+                  this.translucentSurface
+                    ? hexWithAlpha(this.theme().well, 0xB8)
+                    : this.theme().well
+                )
+                .border({ width: 0.8, color: this.theme().border })
                 .borderRadius(this.isPhone ? 5 : 6)
               }
               .height('100%')
@@ -96,11 +127,11 @@ struct StaticKeyboardGrid {
                   Column({ space: 1 }) {
                     Text(key.shiftLabel)
                       .fontSize(9.5)
-                      .fontColor($r('app.color.dm_ink_muted'))
+                      .fontColor(this.theme().text3)
                     Text(key.label)
                       .fontSize(12.5)
                       .fontWeight(FontWeight.Medium)
-                      .fontColor($r('app.color.dm_ink'))
+                      .fontColor(this.theme().text)
                   }
                   .alignItems(HorizontalAlign.Center)
                 } else {
@@ -116,10 +147,10 @@ struct StaticKeyboardGrid {
               .layoutWeight(key.weight)
               .backgroundColor(
                 key.isAction || key.isModifier || key.isFn
-                  ? $r('app.color.dm_subtle')
-                  : $r('app.color.dm_surface')
+                  ? (this.translucentSurface ? hexWithAlpha(this.theme().well, 0xB8) : this.theme().well)
+                  : (this.translucentSurface ? hexWithAlpha(this.theme().card, 0xCC) : this.theme().card)
               )
-              .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+              .border({ width: 0.8, color: this.theme().border })
               .borderRadius(this.isPhone ? 7 : 9)
               .shadow(
                 key.isAction || key.isModifier || key.isFn
@@ -127,11 +158,11 @@ struct StaticKeyboardGrid {
                   : { radius: 2, color: '#14000000', offsetX: 0, offsetY: 1 }
               )
             }
-          }, (key: KeyboardKeyDef) => `${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${key.id}`)
+          }, (key: KeyboardKeyDef) => `${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.translucentSurface ? 't' : 's'}-${this.theme().isDark ? 'd' : 'l'}-${key.id}`)
         }
         .width('100%')
         .layoutWeight(1)
-      }, (_row: Array<KeyboardKeyDef>, index: number) => `row-${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${index}`)
+      }, (_row: Array<KeyboardKeyDef>, index: number) => `row-${this.osLayout}-${this.includeFunctionRow ? 1 : 0}-${this.translucentSurface ? 't' : 's'}-${this.theme().isDark ? 'd' : 'l'}-${index}`)
     }
     .width('100%')
     .height('100%')
@@ -150,12 +181,26 @@ export struct KeyboardPanel {
   @Prop @Watch('onLayoutChanged') includeFunctionRow: boolean = false;
   @Prop isPhone: boolean = false;
   @Prop keyboardHaptics: boolean = true;
+  @Prop translucentSurface: boolean = false;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
-  resetToken: number = 0;
+  @Prop @Watch('onResetTokenChanged') resetToken: number = 0;
   onFnActiveChange: (active: boolean) => void = () => {};
 
   @State private highlights: Array<KeyHighlightRect> = [];
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
 
   private widthVp: number = 900;
   private heightVp: number = 340;
@@ -171,6 +216,10 @@ export struct KeyboardPanel {
   }
 
   onLayoutChanged(): void {
+    this.clearAllState();
+  }
+
+  onResetTokenChanged(): void {
     this.clearAllState();
   }
 
@@ -491,7 +540,8 @@ export struct KeyboardPanel {
       StaticKeyboardGrid({
         osLayout: this.osLayout,
         isPhone: this.isPhone,
-        includeFunctionRow: this.includeFunctionRow
+        includeFunctionRow: this.includeFunctionRow,
+        translucentSurface: this.translucentSurface
       })
 
       ForEach(this.highlights, (hl: KeyHighlightRect) => {
@@ -501,24 +551,43 @@ export struct KeyboardPanel {
               .width(5)
               .height(5)
               .borderRadius(2.5)
-              .backgroundColor($r('app.color.dm_accent'))
+              .backgroundColor(this.theme().primary)
               .margin({ left: 6, top: 5 })
           }
         }
         .position({ x: hl.x, y: hl.y })
         .width(hl.w)
         .height(hl.h)
-        .backgroundColor(hl.locked ? '#4A2E7BFF' : '#362E7BFF')
-        .border({ width: hl.locked ? 1.5 : 1.15, color: $r('app.color.dm_accent') })
+        .backgroundColor(hl.locked
+          ? hexWithAlpha(this.theme().primary, 0x4A)
+          : hexWithAlpha(this.theme().primary, 0x36))
+        .border({ width: hl.locked ? 1.5 : 1.15, color: this.theme().primary })
         .borderRadius(hl.isSplitArrow ? (this.isPhone ? 5 : 6) : (this.isPhone ? 7 : 9))
-        .shadow({ radius: hl.locked ? 8 : 6, color: '#442E7BFF', offsetX: 0, offsetY: 0 })
+        .shadow({
+          radius: hl.locked ? 8 : 6,
+          color: hexWithAlpha(this.theme().primary, 0x44),
+          offsetX: 0,
+          offsetY: 0
+        })
         .hitTestBehavior(HitTestMode.None)
       }, (hl: KeyHighlightRect) => hl.id)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.dm_canvas'))
-    .border({ width: 0.8, color: $r('app.color.dm_hairline') })
+    .backgroundColor(
+      this.translucentSurface
+        ? hexWithAlpha(this.theme().bg, 0xB8)
+        : this.theme().bg
+    )
+    .backgroundBlurStyle(
+      this.translucentSurface ? BlurStyle.BACKGROUND_THIN : BlurStyle.NONE,
+      {
+        colorMode: this.theme().isDark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT,
+        adaptiveColor: AdaptiveColor.DEFAULT,
+        scale: 0.85
+      }
+    )
+    .border({ width: 0.8, color: this.theme().border })
     .borderRadius(14)
     .hitTestBehavior(HitTestMode.Block)
     .onAreaChange((_oldArea: Area, newArea: Area) => {

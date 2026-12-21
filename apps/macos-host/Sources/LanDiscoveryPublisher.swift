@@ -31,6 +31,8 @@ final class LanDiscoveryPublisher: NSObject, NetServiceDelegate {
     private var publishedName: String = ""
     private var publishedFingerprint: String = ""
 
+    internal var currentService: NetService? { service }
+
     func update(enabled: Bool, tcpPort: Int, hostName: String, fingerprint: String) {
         let trimmedName = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveName = trimmedName.isEmpty ? (Host.current().localizedName ?? "Mac") : trimmedName
@@ -42,6 +44,7 @@ final class LanDiscoveryPublisher: NSObject, NetServiceDelegate {
         }
 
         if service != nil,
+           (state == .publishing || state == .published),
            publishedPort == tcpPort,
            publishedName == effectiveName,
            publishedFingerprint == fp16 {
@@ -77,15 +80,21 @@ final class LanDiscoveryPublisher: NSObject, NetServiceDelegate {
     }
 
     func stop() {
+        clearService(stopIfNeeded: true)
+        setState(.idle)
+    }
+
+    private func clearService(stopIfNeeded: Bool) {
         if let svc = service {
             svc.delegate = nil
-            svc.stop()
+            if stopIfNeeded {
+                svc.stop()
+            }
         }
         service = nil
         publishedPort = 0
         publishedName = ""
         publishedFingerprint = ""
-        setState(.idle)
     }
 
     func netServiceDidPublish(_ sender: NetService) {
@@ -95,6 +104,7 @@ final class LanDiscoveryPublisher: NSObject, NetServiceDelegate {
 
     func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
         guard sender === service else { return }
+        clearService(stopIfNeeded: true)
         let code = errorDict[NetService.errorCode]?.intValue ?? 0
         if code == -72008 || code == -65570 {
             setState(.failed("本地网络权限被拒绝，请在「系统设置 → 隐私与安全性 → 本地网络」中允许桌伴副屏"))
@@ -105,6 +115,7 @@ final class LanDiscoveryPublisher: NSObject, NetServiceDelegate {
 
     func netServiceDidStop(_ sender: NetService) {
         guard sender === service else { return }
+        clearService(stopIfNeeded: false)
         if case .failed = state {
             return
         }

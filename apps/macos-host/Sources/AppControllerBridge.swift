@@ -8,6 +8,7 @@ private struct BridgeLanStatusSnapshot: Decodable {
     let tcpPort: Int
     let discoveryPort: Int?
     let localIp: String
+    let localIps: [String]?
     let hostName: String?
     let hostFingerprint: String
     let pin: String
@@ -151,8 +152,8 @@ extension AppController {
             var presetRaw: Int32 = 0
             var maxMbpsRaw: Int32 = 0
             var revision: UInt64 = 0
-            if dm_bridge_link_stream_quality(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
-               revision != channel.lastQualityRevision {
+            if dm_bridge_quality_state_for_link(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
+               (revision != channel.lastQualityRevision || (channel.capture?.hasPendingQualityMismatch ?? false)) {
                 channel.lastQualityRevision = revision
                 channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
                 channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
@@ -161,11 +162,19 @@ extension AppController {
             var colorModeRaw: Int32 = 0
             var dynamicRangeRaw: Int32 = 0
             var colorRev: UInt64 = 0
-            if dm_bridge_link_color_profile_ex(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
+            if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
                colorRev != channel.lastColorProfileRevision {
                 channel.lastColorProfileRevision = colorRev
+                if let pendingAck = channel.pendingColorProfileAck,
+                   !ColorProfileAckRetryPolicy.shouldRetry(
+                       pendingRevision: pendingAck.revision,
+                       currentRevision: colorRev
+                   ) {
+                    channel.pendingColorProfileAck = nil
+                }
                 channel.runtimeMain10FallbackLatched = false
                 channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                channel.requestedDynamicRangeRaw = dynamicRangeRaw
                 applyPendingOrIncomingColorProfile(
                     for: channel,
                     bridge: bridge,
@@ -242,6 +251,8 @@ extension AppController {
         state.running = decoded.running
         state.tcpPort = decoded.tcpPort
         state.localIp = decoded.localIp
+        let candidateIps = decoded.localIps ?? []
+        state.localIps = candidateIps.isEmpty ? (decoded.localIp.isEmpty ? [] : [decoded.localIp]) : candidateIps
         state.hostFingerprint = decoded.hostFingerprint
         state.pin = decoded.pin
         state.pinLocked = decoded.pinLocked
@@ -261,9 +272,20 @@ extension AppController {
 
     func sendColorProfileAck(
         _ config: ResolvedStreamColorConfig,
+        revision: UInt64,
         for channel: DeviceChannel,
         bridge: OpaquePointer
     ) {
+        if revision < channel.lastColorProfileRevision {
+            if let pending = channel.pendingColorProfileAck,
+               !ColorProfileAckRetryPolicy.shouldRetry(
+                   pendingRevision: pending.revision,
+                   currentRevision: channel.lastColorProfileRevision
+               ) {
+                channel.pendingColorProfileAck = nil
+            }
+            return
+        }
         let rc = dm_bridge_send_color_profile_ack_ex_for_link(
             bridge,
             channel.linkID,
@@ -271,7 +293,7 @@ extension AppController {
             config.effectiveDynamicRange.rawValue,
             config.fallback8Bit ? 1 : 0
         )
-        channel.pendingColorProfileAck = (rc == 0) ? nil : config
+        channel.pendingColorProfileAck = (rc == 0) ? nil : (config: config, revision: revision)
     }
 
     func applyPendingOrIncomingColorProfile(
@@ -290,6 +312,7 @@ extension AppController {
                 dm_bridge_request_pixel_format_for_link(bridge, channel.linkID, desired.rawValue) != 0
             }
         )
+        channel.requestedDynamicRangeRaw = dynamicRangeRaw
         channel.requestedDynamicRangeMode = plan.requestedRange
         channel.unknownDynamicRangeFallback = plan.unknownFallback8Bit
 
@@ -310,12 +333,13 @@ extension AppController {
                     mode: requestedMode,
                     dynamicRangeMode: plan.requestedRange,
                     negotiatedPixelFormat: pixelFormat,
-                    forceFallback8Bit: forceFallback8Bit
+                    forceFallback8Bit: forceFallback8Bit,
+                    revision: channel.lastColorProfileRevision
                 )
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
                 if capture.activeColorConfig == resolvedConfig {
-                    sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
+                    sendColorProfileAck(resolvedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                 }
             } else {
                 let displayID = channel.displaySession?.info.displayID ?? CGMainDisplayID()
@@ -332,7 +356,7 @@ extension AppController {
                 )
                 channel.resolvedColorConfig = resolvedConfig
                 channel.effectiveColorSpace = resolvedConfig.effectiveColorSpace
-                sendColorProfileAck(resolvedConfig, for: channel, bridge: bridge)
+                sendColorProfileAck(resolvedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
             }
         }
     }
@@ -425,6 +449,32 @@ extension AppController {
             let lanRttMs = isLan ? (Double(linkSnap?.lanRttUs ?? 0) / 1000.0) : 0.0
             let lanLossPercent = isLan ? (Double(linkSnap?.lanLossPpm ?? 0) / 10000.0) : 0.0
             let lanFecRecovered = UInt64(linkSnap?.lanFecRecovered ?? 0)
+            let lanSilenced = linkSnap?.lanSilenced ?? false
+            let lanActiveFallbackReason = linkSnap?.lanActiveFallbackReason ?? "none"
+            let lanTargetBitrateKbps = linkSnap?.lanTargetBitrateKbps ?? 0
+            let lanDiagVideoStreamId = linkSnap?.lanDiagVideoStreamId ?? 0
+            let lanDiagKeyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let capStats = channel.capture?.statsSnapshot()
+            let idlePacingEnabled = (idleFrameRatePolicy != .off)
+            let hasRecentIdleFrame = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+                lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
+                lastIdleSubmittedUptime: capStats?.lastIdleSubmittedUptime ?? 0,
+                nowUptime: nowUptime
+            )
+            let hasActiveAnomaly =
+                ((linkSnap?.idrRejectWindow ?? 0) > 0) ||
+                ((linkSnap?.lanUnrecoverableWindow ?? 0) > 0) ||
+                ((linkSnap?.pendingVideoBytes ?? 0) > 0) ||
+                (lanLossPercent > 2.5) ||
+                (lanRttMs > 30.0)
+            let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+                streaming: summary.streaming,
+                hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
+                idlePacingEnabled: idlePacingEnabled,
+                hasRecentIdleFrame: hasRecentIdleFrame,
+                hasActiveAnomaly: hasActiveAnomaly
+            )
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
@@ -455,6 +505,13 @@ extension AppController {
                 lanRttMs: lanRttMs,
                 lanLossPercent: lanLossPercent,
                 lanFecRecovered: lanFecRecovered,
+                lanSilenced: lanSilenced,
+                lanActiveFallbackReason: lanActiveFallbackReason,
+                lanTargetBitrateKbps: lanTargetBitrateKbps,
+                lanDiagVideoStreamId: lanDiagVideoStreamId,
+                lanDiagKeyEpoch: lanDiagKeyEpoch,
+                isIdleStatic: isIdleStatic,
+                hasActiveAnomaly: hasActiveAnomaly,
                 error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
             )
         }
@@ -681,36 +738,178 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
-                    $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount,
+                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d(win=%d,last=%d) encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
+                    $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount, $0.windowKeyframes, $0.lastCompletedWindowKeyframes,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
                     $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
                     $0.effectiveColorSpaceLabel
                 )
             } ?? "capture=inactive color=\(channel.resolvedColorConfig.diagnosticLabel)"
             let linkSnap = channel.lastBridgeLinkSnapshot
-            let usbDetail = linkSnap.map {
-                "usbSent=\($0.framesSent)/\($0.framesSubmitted) rej=\($0.framesRejected)(idr=\($0.idrWaitRejects ?? 0) inv=\($0.invalidRejects ?? 0) oth=\($0.otherRejects ?? 0)) backlog=\($0.framesDroppedBacklog) timeout=\($0.writeTimeouts ?? 0) pending=\($0.pendingVideoBytes ?? 0)B"
-            } ?? "usb=none"
+            let isLan = linkSnap?.isLan ?? false
+            let transportDetail: String = linkSnap.map { snap in
+                let prefix = isLan ? "lanAccepted" : "usbAccepted"
+                let schedEnq = snap.schedulerFramesEnqueued ?? 0
+                let schedEnqWin = snap.schedulerFramesEnqueuedWindow ?? 0
+                let schedFail = snap.schedulerFramesFailed ?? 0
+                let schedDrop = snap.schedulerFramesDropped ?? 0
+                let schedPartialB = snap.schedulerBytesPartial ?? 0
+                if isLan {
+                    let udpDone = snap.udpFramesCompleted ?? snap.lanUdpFramesSent ?? 0
+                    let udpDoneWin = snap.udpFramesCompletedWindow ?? 0
+                    let tcpWritten = snap.tcpFramesWritten ?? 0
+                    let tcpWrittenWin = snap.tcpFramesWrittenWindow ?? 0
+                    let tcpWrittenB = snap.tcpBytesWritten ?? snap.schedulerBytesCompleted ?? 0
+                    return "\(prefix)=\(snap.framesSent)/\(snap.framesSubmitted)(compat) udpCompleted=\(udpDone)(win=\(udpDoneWin)) tcpWritten=\(tcpWritten)(win=\(tcpWrittenWin) writtenB=\(tcpWrittenB)) tcpSched(enq=\(schedEnq),win=\(schedEnqWin),fail=\(schedFail),drop=\(schedDrop),partialB=\(schedPartialB)) rej=\(snap.framesRejected)(idr=\(snap.idrWaitRejects ?? 0) inv=\(snap.invalidRejects ?? 0) oth=\(snap.otherRejects ?? 0)) backlog=\(snap.framesDroppedBacklog) timeout=\(snap.writeTimeouts ?? 0) pending=\(snap.pendingVideoBytes ?? 0)B"
+                }
+                let usbAccept = snap.usbFramesSubmitAccepted ?? 0
+                let usbAcceptWin = snap.usbFramesSubmitAcceptedWindow ?? 0
+                let usbAcceptB = snap.usbBytesSubmitAccepted ?? 0
+                let usbCompStr = (snap.usbCompletionAvailable ?? false) ? "available" : "unavailable"
+                return "\(prefix)=\(snap.framesSent)/\(snap.framesSubmitted)(compat) usbSubmitAccepted=\(usbAccept)(win=\(usbAcceptWin) submitAcceptedB=\(usbAcceptB)) usbCompletion=\(usbCompStr) usbSched(enq=\(schedEnq),win=\(schedEnqWin),fail=\(schedFail),drop=\(schedDrop),partialB=\(schedPartialB)) rej=\(snap.framesRejected)(idr=\(snap.idrWaitRejects ?? 0) inv=\(snap.invalidRejects ?? 0) oth=\(snap.otherRejects ?? 0)) backlog=\(snap.framesDroppedBacklog) timeout=\(snap.writeTimeouts ?? 0) pending=\(snap.pendingVideoBytes ?? 0)B"
+            } ?? "transport=none"
             let transportLabel = linkSnap?.transport ?? "USB"
+            let perfDetail: String = linkSnap.map { snap in
+                let windowSec = Double(snap.sendWindowElapsedNs ?? 0) / 1_000_000_000.0
+                let sendFps = (snap.sendWindowElapsedNs ?? 0) > 0
+                    ? Double(snap.sendWindowFrames ?? 0) * 1_000_000_000.0 /
+                        Double(snap.sendWindowElapsedNs ?? 1)
+                    : 0.0
+                let stageSummary: String
+                if isLan {
+                    stageSummary = String(
+                        format: "udp_completed=%llu(win=%llu) tcp_written=%llu(win=%llu) sched_enq=%llu(win=%llu) compat_accepted=%llu(win=%llu/%.1fs fps=%.1f epoch=%llu rollback=%llu)",
+                        snap.udpFramesCompleted ?? snap.lanUdpFramesSent ?? 0,
+                        snap.udpFramesCompletedWindow ?? 0,
+                        snap.tcpFramesWritten ?? 0,
+                        snap.tcpFramesWrittenWindow ?? 0,
+                        snap.schedulerFramesEnqueued ?? 0,
+                        snap.schedulerFramesEnqueuedWindow ?? 0,
+                        snap.framesSent,
+                        snap.sendWindowFrames ?? 0,
+                        windowSec,
+                        sendFps,
+                        snap.sendWindowEpoch ?? 0,
+                        snap.sendWindowRollbackCount ?? 0
+                    )
+                } else {
+                    stageSummary = String(
+                        format: "usb_submit_accepted=%llu(win=%llu) usb_completion=%@ sched_enq=%llu(win=%llu) compat_accepted=%llu(win=%llu/%.1fs fps=%.1f epoch=%llu rollback=%llu)",
+                        snap.usbFramesSubmitAccepted ?? 0,
+                        snap.usbFramesSubmitAcceptedWindow ?? 0,
+                        (snap.usbCompletionAvailable ?? false) ? "available" : "unavailable",
+                        snap.schedulerFramesEnqueued ?? 0,
+                        snap.schedulerFramesEnqueuedWindow ?? 0,
+                        snap.framesSent,
+                        snap.sendWindowFrames ?? 0,
+                        windowSec,
+                        sendFps,
+                        snap.sendWindowEpoch ?? 0,
+                        snap.sendWindowRollbackCount ?? 0
+                    )
+                }
+                let waitSemantics = snap.idrRecoveryFirstWriteSemantics ?? (isLan ? "record_written" : "submit_accepted")
+                return String(
+                    format: "\n  perf gen=%llu stages %@; capture recv=%d winFps=%.1f; encode enc=%d kf=%d winKf=%d\n  counters idrReject=%llu(win=%llu epoch=%llu rollback=%llu) unrec=%u(win=%llu)\n  recovery gen=%llu requests=%llu(peer=%llu cong=%llu localMode=%llu) firstWrite=%llu(%@) completed=%llu active=%llu lastWaitMs=%.2f(valid=%@ src=%@) maxWaitMs=%.2f lastCompletedSrc=%@ configFirstFrames=%llu reconnectLastMs=%llu reconnectAttempts=%llu disconnect=%@ gen=%llu",
+                    snap.sessionGeneration ?? 0,
+                    stageSummary,
+                    capStats?.receivedFrames ?? 0,
+                    capStats?.windowFps ?? 0.0,
+                    capStats?.encodedFrames ?? 0,
+                    capStats?.keyframeCount ?? 0,
+                    capStats?.windowKeyframes ?? 0,
+                    snap.idrWaitRejects ?? 0,
+                    snap.idrRejectWindow ?? 0,
+                    snap.idrRejectWindowEpoch ?? 0,
+                    snap.idrRejectWindowRollbackCount ?? 0,
+                    snap.lanUnrecoverable ?? 0,
+                    snap.lanUnrecoverableWindow ?? 0,
+                    snap.idrRecoveryGeneration ?? 0,
+                    snap.idrRecoveryRequests ?? 0,
+                    snap.idrRecoveryPeerRequests ?? 0,
+                    snap.idrRecoveryCongestionRequests ?? 0,
+                    snap.idrRecoveryLocalModeRequests ?? 0,
+                    snap.idrRecoveryFirstWrites ?? 0,
+                    waitSemantics,
+                    snap.idrRecoveryCompleted ?? 0,
+                    snap.idrRecoveryActiveRecords ?? 0,
+                    Double(snap.idrRecoveryLastWaitNs ?? 0) / 1_000_000.0,
+                    (snap.idrRecoveryHasLastWait ?? false) ? "true" : "false",
+                    snap.idrRecoveryLastWaitSource ?? snap.idrRecoveryLastSource ?? "none",
+                    Double(snap.idrRecoveryMaxWaitNs ?? 0) / 1_000_000.0,
+                    snap.idrRecoveryLastCompletedSource ?? "none",
+                    snap.configFirstFrameRequests ?? 0,
+                    snap.lastReconnectDurationMs ?? 0,
+                    snapshot?.lastReconnectAttempts ?? 0,
+                    snapshot?.lastDisconnectReason ?? "none",
+                    snapshot?.lastDisconnectGeneration ?? 0
+                )
+            } ?? ""
             let lanDetail: String = {
                 guard linkSnap?.isLan == true else { return "" }
                 let rttMs = Double(linkSnap?.lanRttUs ?? 0) / 1000.0
                 let jitterMs = Double(linkSnap?.lanJitterUs ?? 0) / 1000.0
                 let lossPct = Double(linkSnap?.lanLossPpm ?? 0) / 10000.0
+                let udpBytes = linkSnap?.lanUdpBytesSent ?? 0
+                let udpDataBytes = linkSnap?.lanUdpDataBytesSent ?? 0
+                let udpFecBytes = linkSnap?.lanUdpFecBytesSent ?? 0
+                let tcpBytes = linkSnap?.lanTcpBytesSent ?? linkSnap?.tcpBytesWritten ?? linkSnap?.txBytes ?? 0
+                let activeFb = linkSnap?.lanActiveFallbackReason ?? "none"
+                let firstFb = linkSnap?.lanFirstFallbackReason ?? "none"
+                let latestFb = linkSnap?.lanLatestFallbackReason ?? "none"
+                let udpState = linkSnap?.lanUdpState ?? "unknown"
+                let streamId = linkSnap?.lanDiagVideoStreamId ?? 0
+                let keyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
+                let originNs = linkSnap?.lanDiagOriginNs ?? 0
+                let backpressureWaits = linkSnap?.lanWriteBackpressureWaits ?? 0
+                let idrReqRecover = linkSnap?.idrRequiredRecoveryRequests ?? 0
+                let switchKf = linkSnap?.transportSwitchKeyframeRequests ?? 0
+                let backlogKf = linkSnap?.backlogDropKeyframeRequests ?? 0
                 return String(
-                    format: "\n  lan transport=%@ silenced=%d rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu unrec=%llu abr=%ukbps",
+                    format: "\n  lan transport=%@ silenced=%d udpState=%@ streamId=%u epoch=%u originNs=%llu rtt=%.1fms jitter=%.1fms loss=%.2f%% fecRec=%llu abrTarget=%ukbps\n  lan-bytes total=%llu udp=%llu(data=%llu fec=%llu) tcp=%llu udpCompleted=%llu(win=%llu) tcpFallback(attempts=%llu queued=%llu rejected=%llu resolved=%llu) failed=%llu partial=%llu udpWin=%llu tcpWin=%llu fecWin=%llu\n  fallback-state active=%@ first=%@ latest=%@ backpressureWaits=%llu kfRecover(idrReq=%llu switch=%llu backlog=%llu)\n  fallback-reasons noBind=%llu config=%llu tooLarge=%llu sessionGate=%llu streamMismatch=%llu sendError=%llu",
                     transportLabel,
                     (linkSnap?.lanSilenced ?? false) ? 1 : 0,
+                    udpState,
+                    streamId,
+                    UInt32(keyEpoch),
+                    originNs,
                     rttMs,
                     jitterMs,
                     lossPct,
                     linkSnap?.lanFecRecovered ?? 0,
-                    linkSnap?.lanUnrecoverable ?? 0,
-                    linkSnap?.lanTargetBitrateKbps ?? 0
+                    linkSnap?.lanTargetBitrateKbps ?? 0,
+                    linkSnap?.txBytes ?? 0,
+                    udpBytes,
+                    udpDataBytes,
+                    udpFecBytes,
+                    tcpBytes,
+                    linkSnap?.udpFramesCompleted ?? linkSnap?.lanUdpFramesSent ?? 0,
+                    linkSnap?.udpFramesCompletedWindow ?? 0,
+                    linkSnap?.lanFallbackAttempts ?? 0,
+                    linkSnap?.lanFallbackTcpQueuedFrames ?? linkSnap?.lanTcpFallbackFrames ?? 0,
+                    linkSnap?.lanFallbackTcpRejectedFrames ?? 0,
+                    linkSnap?.lanFallbackResolvedAttempts ?? 0,
+                    linkSnap?.lanUdpFramesFailed ?? 0,
+                    linkSnap?.lanUdpPartialBytesSent ?? 0,
+                    linkSnap?.lanUdpWindowBytes ?? 0,
+                    linkSnap?.lanTcpWindowBytes ?? 0,
+                    linkSnap?.lanFecWindow ?? 0,
+                    activeFb,
+                    firstFb,
+                    latestFb,
+                    backpressureWaits,
+                    idrReqRecover,
+                    switchKf,
+                    backlogKf,
+                    linkSnap?.lanFallbackNoBindFrames ?? 0,
+                    linkSnap?.lanFallbackConfigFrames ?? 0,
+                    linkSnap?.lanFallbackTooLargeFrames ?? 0,
+                    linkSnap?.lanFallbackSessionGateFrames ?? 0,
+                    linkSnap?.lanFallbackStreamMismatchFrames ?? 0,
+                    linkSnap?.lanFallbackSendErrorFrames ?? 0
                 )
             }()
-            channelDiagnostics += "\n- link=\(channel.linkID) transport=\(transportLabel) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(usbDetail)\(lanDetail)"
+            channelDiagnostics += "\n- link=\(channel.linkID) transport=\(transportLabel) device=\(channel.deviceName) (\(channel.deviceID)) state=\(channel.bridgeState) pos=\(channel.position.shortLabel) display=\(displayIDText) mode=[\(modeSummary)] bounds=\(boundsText) stream=\(channel.negotiated) px=\(channel.activeCapturePixelFormat.shortLabel) fps=\(channel.liveFps) bitrate=\(String(format: "%.1f", channel.liveBitrateMbps))Mbps inputs=\(channel.inputEvents)\n  \(capDetail)\n  \(transportDetail)\(perfDetail)\(lanDetail)"
             if let capErr = channel.captureError {
                 channelDiagnostics += " captureError=\(capErr)"
             }
@@ -751,8 +950,8 @@ extension AppController {
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
         // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
-        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec)
-        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000
+        // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec) | 0x2000 (TextInput)
+        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000 | 0x2000
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         _ = dm_bridge_set_lan_enabled(bridge, lanEnabled ? 1 : 0)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
@@ -779,6 +978,24 @@ extension AppController {
                 controller.handleRemoteClipboardText(text)
             }
         }, Unmanaged.passUnretained(self).toOpaque())
+        dm_bridge_set_link_text_input_callback(bridge, { linkID, utf8Ptr, utf8Len, arbiterGen, context in
+            guard let context, let utf8Ptr, utf8Len > 0 else { return }
+            let data = Data(bytes: utf8Ptr, count: utf8Len)
+            guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+            let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async {
+                guard let liveBridge = controller.bridge,
+                      dm_bridge_is_lan_input_generation_valid(liveBridge, linkID, arbiterGen) != 0,
+                      let channel = controller.channels[linkID],
+                      channel.inputWanted,
+                      controller.allowInput,
+                      controller.cachedInputPermission,
+                      !controller.powerPolicy.isInputBlocked else {
+                    return
+                }
+                channel.inputEngine.injectText(text)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())
 
         syncBlockedDevicesToBridge()
         syncAutoConnectPolicyToBridge()
@@ -792,22 +1009,49 @@ extension AppController {
 
     func applyIntent(linkID: UInt64, capture: Int32, input: Int32) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.bridge != nil else { return }
+            guard let self, let bridge = self.bridge else { return }
             self.refreshSnapshotFromBridge()
             let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
             guard let channel = self.channels[linkID] ?? linkSnap.map({ self.getOrCreateChannel(linkID: linkID, hint: $0) }) else {
                 self.syncWindow()
                 return
             }
-            if input >= 0 {
-                channel.inputWanted = input != 0
+            var liveCap: Int32 = capture
+            var liveInp: Int32 = input
+            var liveIntentGen: UInt64 = 0
+            let hasAuthoritativeIntent = dm_bridge_current_link_intent_for_link(
+                bridge, linkID, &liveCap, &liveInp, &liveIntentGen
+            ) != 0
+            let liveArbiterGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+            // If an arbiter switch occurred after this authoritative intent was
+            // published, this callback is stale; wait for the newer generation.
+            if hasAuthoritativeIntent && liveArbiterGen > liveIntentGen {
+                return
+            }
+            let gen = hasAuthoritativeIntent ? liveIntentGen : max(liveArbiterGen, linkSnap?.arbiterGeneration ?? 0)
+            if gen < channel.lastArbiterGeneration {
+                return
+            }
+            channel.lastArbiterGeneration = gen
+            // When authoritative intent is available, never OR with a stale
+            // linkSnap.lanSilenced snapshot value.
+            let isLanSilenced = hasAuthoritativeIntent
+                ? (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0)
+                : ((dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
+                    (linkSnap?.lanSilenced ?? false))
+            let baseCap: Int32 = hasAuthoritativeIntent ? liveCap : capture
+            let baseInp: Int32 = hasAuthoritativeIntent ? liveInp : input
+            let effectiveInput: Int32 = isLanSilenced ? 0 : baseInp
+            let effectiveCapture: Int32 = isLanSilenced ? 0 : baseCap
+            if effectiveInput >= 0 {
+                channel.inputWanted = effectiveInput != 0
                 if !channel.inputWanted {
                     channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
                     self.syncMomentumTimer()
                 }
             }
-            if capture >= 0 {
-                channel.captureWanted = capture != 0
+            if effectiveCapture >= 0 {
+                channel.captureWanted = effectiveCapture != 0
                 if channel.captureWanted {
                     channel.destroyDisplayTask?.cancel()
                     channel.destroyDisplayTask = nil
@@ -914,9 +1158,10 @@ extension AppController {
                 drainInput(bridge, for: channel)
                 if let snap = channel.lastBridgeLinkSnapshot,
                    snap.isLan == true,
+                   !(snap.lanSilenced ?? false),
                    let targetKbps = snap.lanTargetBitrateKbps,
                    targetKbps > 0 {
-                    // The encoder deduplicates against its own configured rate.
+                    // The encoder enforces maxBitrateMbps/preset caps and deduplicates.
                     // A channel can outlive (or still be waiting for) its encoder.
                     channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
                 }
@@ -936,7 +1181,14 @@ extension AppController {
             if let bridge, channel.linkID > 0,
                channel.bridgeState == "streaming",
                let pendingAck = channel.pendingColorProfileAck {
-                sendColorProfileAck(pendingAck, for: channel, bridge: bridge)
+                if ColorProfileAckRetryPolicy.shouldRetry(
+                    pendingRevision: pendingAck.revision,
+                    currentRevision: channel.lastColorProfileRevision
+                ) {
+                    sendColorProfileAck(pendingAck.config, revision: pendingAck.revision, for: channel, bridge: bridge)
+                } else {
+                    channel.pendingColorProfileAck = nil
+                }
             }
             if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
@@ -1002,9 +1254,21 @@ extension AppController {
 
     func updateLiveMetrics(for channel: DeviceChannel) {
         let now = ProcessInfo.processInfo.systemUptime
+        let snap = channel.lastBridgeLinkSnapshot
+        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\((snap?.isLan ?? false) ? "lan" : "usb")"
+        let encoded = channel.capture?.encodedFrameCount ?? 0
+        if !channel.lastMetricStreamKey.isEmpty && channel.lastMetricStreamKey != streamKey {
+            channel.liveFps = 0
+            channel.liveBitrateMbps = 0.0
+            channel.lastMetricTime = now
+            channel.lastMetricFrames = encoded
+            channel.lastMetricTxBytes = channel.txBytes
+            channel.lastMetricStreamKey = streamKey
+            return
+        }
+        channel.lastMetricStreamKey = streamKey
         let dt = now - channel.lastMetricTime
         guard dt >= 0.45 else { return }
-        let encoded = channel.capture?.encodedFrameCount ?? 0
         if channel.capture != nil && encoded >= channel.lastMetricFrames {
             channel.liveFps = Int((Double(encoded - channel.lastMetricFrames) / dt).rounded())
         } else {
@@ -1093,64 +1357,111 @@ extension AppController {
 
     func drainInput(_ bridge: OpaquePointer, for channel: DeviceChannel) {
         channel.inputEngine.isDrawingTabletMode = (channel.workMode == 4)
-        let canInject = channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
+        let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, channel.linkID) != 0) ||
+            (channel.lastBridgeLinkSnapshot?.lanSilenced ?? false)
+        if isLanSilenced {
+            channel.inputWanted = false
+            channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+        }
+        let canInject = !isLanSilenced && channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
         let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
             powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
         var wokeDisplay = false
-        var buffer = [DMInputEvent](repeating: DMInputEvent(), count: 32)
+        var event = DMInputEvent()
+        var textBuffer = [CChar](repeating: 0, count: 4096)
+        var droppedCount: Int32 = 0
         while true {
-            let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
-                guard let base = pointer.baseAddress else { return 0 }
-                return dm_bridge_take_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+            var isText: Int32 = 0
+            var textLen: Int = 0
+            var batchGen: UInt64 = 0
+            let result = textBuffer.withUnsafeMutableBufferPointer { textPtr -> Int32 in
+                guard let base = textPtr.baseAddress else { return 0 }
+                return dm_bridge_take_ordered_input_or_text_for_link(
+                    bridge, channel.linkID, &event, &isText, base, textPtr.count, &textLen, &batchGen
+                )
             }
-            if count <= 0 { break }
-            if canInject {
-                let bounds: CGRect
-                if channel.workMode == 4 || channel.workMode == 3 {
-                    bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
-                } else {
-                    bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
-                }
-                if !channel.loggedFirstInputBatch {
-                    channel.loggedFirstInputBatch = true
-                    NSLog("DeskMate: [link %llu] injecting touch batch count=%d mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
-                          channel.linkID, count, touchInputMode.rawValue,
-                          bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
-                }
-                for index in 0..<Int(count) {
-                    _ = channel.inputEngine.process(DMInputEventValue(buffer[index]), displayBounds: bounds)
-                }
+            if result <= 0 { break }
+            if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                channel.inputWanted = false
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
                 syncMomentumTimer()
+                break
+            }
+            if canInject {
+                if isText != 0 {
+                    if textLen > 0 {
+                        let data = textBuffer.withUnsafeBytes { raw -> Data in
+                            guard let base = raw.baseAddress else { return Data() }
+                            return Data(bytes: base, count: min(textLen, raw.count))
+                        }
+                        if let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                            channel.inputEngine.injectText(text)
+                        }
+                    }
+                } else {
+                    let bounds: CGRect
+                    if channel.workMode == 4 || channel.workMode == 3 {
+                        bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
+                    } else {
+                        bounds = channel.displaySession?.bounds() ?? CGDisplayBounds(CGMainDisplayID())
+                    }
+                    if !channel.loggedFirstInputBatch {
+                        channel.loggedFirstInputBatch = true
+                        NSLog("DeskMate: [link %llu] injecting ordered input mode=%@ bounds=(%.0f,%.0f %.0fx%.0f)",
+                              channel.linkID, touchInputMode.rawValue,
+                              bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
+                    }
+                    _ = channel.inputEngine.process(DMInputEventValue(event), displayBounds: bounds)
+                    syncMomentumTimer()
+                }
             } else {
+                droppedCount += 1
                 if shouldWakeDisplayOnInput && !wokeDisplay {
                     wokeDisplay = true
                     powerKeepAlive.declareUserActivityToWakeDisplay()
                 }
-                let now = ProcessInfo.processInfo.systemUptime
-                if (now - channel.lastBlockedInputLogTime) >= 2.0 {
-                    channel.lastBlockedInputLogTime = now
-                    NSLog("DeskMate: [link %llu] dropped %d touch events (inputWanted=%d allowInput=%d ax=%d postEvent=%d hasDisplay=%d)",
-                          channel.linkID, count, channel.inputWanted ? 1 : 0, allowInput ? 1 : 0,
-                          cachedAXPermission ? 1 : 0, cachedPostEventPermission ? 1 : 0,
-                          channel.displaySession != nil ? 1 : 0)
-                }
             }
-            if count < Int32(buffer.count) { break }
+        }
+        if droppedCount > 0 && !shouldWakeDisplayOnInput {
+            let now = ProcessInfo.processInfo.systemUptime
+            if (now - channel.lastBlockedInputLogTime) >= 2.0 {
+                channel.lastBlockedInputLogTime = now
+                NSLog("DeskMate: [link %llu] dropped %d ordered input/text events (inputWanted=%d allowInput=%d ax=%d postEvent=%d hasDisplay=%d)",
+                      channel.linkID, droppedCount, channel.inputWanted ? 1 : 0, allowInput ? 1 : 0,
+                      cachedAXPermission ? 1 : 0, cachedPostEventPermission ? 1 : 0,
+                      channel.displaySession != nil ? 1 : 0)
+            }
         }
 
         var penBuffer = [DMPenInputEvent](repeating: DMPenInputEvent(), count: 64)
         while true {
+            var batchGen: UInt64 = 0
             let penCount = penBuffer.withUnsafeMutableBufferPointer { pointer -> Int32 in
                 guard let base = pointer.baseAddress else { return 0 }
-                return dm_bridge_take_pen_input_for_link(bridge, channel.linkID, base, Int32(pointer.count))
+                return dm_bridge_take_pen_input_with_gen_for_link(
+                    bridge, channel.linkID, base, Int32(pointer.count), &batchGen
+                )
             }
             if penCount <= 0 { break }
+            if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                channel.inputWanted = false
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                break
+            }
             if canInject {
+                var abortedForTakeover = false
                 for index in 0..<Int(penCount) {
+                    if dm_bridge_is_lan_input_generation_valid(bridge, channel.linkID, batchGen) == 0 {
+                        channel.inputWanted = false
+                        channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+                        abortedForTakeover = true
+                        break
+                    }
                     let event = DMPenInputEventValue(penBuffer[index])
                     let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: event.isDrawingTabletSurface)
                     _ = channel.inputEngine.processPen(event, displayBounds: bounds)
                 }
+                if abortedForTakeover { break }
             } else if shouldWakeDisplayOnInput && !wokeDisplay {
                 wokeDisplay = true
                 powerKeepAlive.declareUserActivityToWakeDisplay()

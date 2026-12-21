@@ -37,7 +37,8 @@ final class KeyboardPanelView extends View {
         return UiModels.dp(getContext(), value);
     }
 
-    private final boolean includeFunctionRow;
+    private boolean includeFunctionRow;
+    private boolean translucentSurface;
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keyFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint keyStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -87,8 +88,31 @@ final class KeyboardPanelView extends View {
 
     void updatePalette(StudioDrawables.Palette p) {
         palette = p;
-        setBackground(StudioDrawables.card(getContext(), p.canvas, p.hairline, 14f, 0.8f));
+        final int bgFill = translucentSurface
+            ? StudioDrawables.withAlpha(p.canvas, 0xCC)
+            : p.canvas;
+        final int border = translucentSurface
+            ? StudioDrawables.withAlpha(p.hairline, 0xCC)
+            : p.hairline;
+        setBackground(StudioDrawables.card(getContext(), bgFill, border, 14f, 0.8f));
         invalidate();
+    }
+
+    void setIncludeFunctionRow(boolean include) {
+        if (this.includeFunctionRow == include) {
+            return;
+        }
+        this.includeFunctionRow = include;
+        clearAllState();
+        invalidate();
+    }
+
+    void setTranslucentSurface(boolean translucent) {
+        if (this.translucentSurface == translucent) {
+            return;
+        }
+        this.translucentSurface = translucent;
+        updatePalette(palette);
     }
 
     void setOsLayout(boolean mac) {
@@ -346,8 +370,13 @@ final class KeyboardPanelView extends View {
     private void drawKeycap(Canvas canvas, KeyboardLayout.KeyDef key,
                             float x, float y, float w, float h, float radius) {
         final boolean special = key.isAction || key.isModifier || key.isFn;
-        keyFillPaint.setColor(special ? palette.subtle : palette.surface);
-        keyStrokePaint.setColor(palette.hairline);
+        final int baseFill = special ? palette.subtle : palette.surface;
+        keyFillPaint.setColor(translucentSurface
+            ? StudioDrawables.withAlpha(baseFill, special ? 0xC8 : 0xD8)
+            : baseFill);
+        keyStrokePaint.setColor(translucentSurface
+            ? StudioDrawables.withAlpha(palette.hairline, 0xD0)
+            : palette.hairline);
         rect.set(x, y, x + w, y + h);
         canvas.drawRoundRect(rect, radius, radius, keyFillPaint);
         canvas.drawRoundRect(rect, radius, radius, keyStrokePaint);
@@ -380,7 +409,7 @@ final class KeyboardPanelView extends View {
         final boolean locked = isKeyLocked(key);
         final boolean active = isKeyActive(key.id);
         if (locked || active) {
-            hlFillPaint.setColor(locked ? 0x4A2E7BFF : 0x362E7BFF);
+            hlFillPaint.setColor(StudioDrawables.withAlpha(palette.accent, locked ? 0x4A : 0x36));
             hlStrokePaint.setColor(palette.accent);
             hlStrokePaint.setStrokeWidth(dp(locked ? 1.5f : 1.15f));
             canvas.drawRoundRect(rect, radius, radius, hlFillPaint);

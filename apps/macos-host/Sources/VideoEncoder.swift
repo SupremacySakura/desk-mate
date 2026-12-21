@@ -349,8 +349,28 @@ final class VideoEncoderCore {
     let width: Int
     let height: Int
     let frameRate: Double
-    let qualityPreset: StreamQualityPreset
-    let maxBitrateMbps: Int
+    private(set) var qualityPreset: StreamQualityPreset
+    private(set) var maxBitrateMbps: Int
+    private var appliedBitRateBps: Int?
+    /// Optional internal test hook to intercept VTSessionSetProperty calls.
+    internal var propertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
+    /// Optional init-time property setter hook (e.g. injecting DataRateLimits failure during createSession).
+    internal let initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
+    internal var hasSyncedBitRateCache: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return appliedBitRateBps != nil
+    }
+    internal var pendingKeyframeRequestedForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return forceKeyframeNext
+    }
+    internal func clearPendingKeyframeForTesting() {
+        lock.lock()
+        forceKeyframeNext = false
+        lock.unlock()
+    }
     let effectiveColorSpace: EffectiveColorSpace
     let pixelFormat: StreamPixelFormat
     let dynamicRangeMode: DynamicRangeMode
@@ -361,6 +381,7 @@ final class VideoEncoderCore {
     private let callbackContext = EncoderCallbackContext()
     private var retainedCallbackContext: Unmanaged<EncoderCallbackContext>?
     private var session: VTCompressionSession?
+    private var invalidated = false
     private var parameterSets = Data()
     private var forceKeyframeNext = true
     private var framesEncoded = 0
@@ -459,6 +480,7 @@ final class VideoEncoderCore {
         effectiveColorSpace: EffectiveColorSpace = .bt709,
         pixelFormat: StreamPixelFormat = .nv12,
         dynamicRangeMode: DynamicRangeMode = .sdr8Bit,
+        initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)? = nil,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -474,6 +496,7 @@ final class VideoEncoderCore {
         self.effectiveColorSpace = effectiveColorSpace
         self.pixelFormat = (codec == "hevc" && pixelFormat == .p010) ? .p010 : .nv12
         self.dynamicRangeMode = (self.pixelFormat == .p010) ? dynamicRangeMode : .sdr8Bit
+        self.initPropertySetterForTesting = initPropertySetterForTesting
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -509,40 +532,188 @@ final class VideoEncoderCore {
 
     func requestKeyframe() {
         lock.lock()
-        forceKeyframeNext = true
+        if !invalidated && session != nil {
+            forceKeyframeNext = true
+        }
         lock.unlock()
     }
 
-    func updateDynamicBitrate(kbps: Int) {
-        let clampedKbps = min(120_000, max(4_000, kbps))
-        let targetBps = clampedKbps * 1_000
-        lock.lock()
-        guard let activeSession = session else {
-            lock.unlock()
-            return
+    static func effectiveDynamicBitrateBps(
+        requestedKbps: Int,
+        width: Int,
+        height: Int,
+        frameRate: Double,
+        codec: String,
+        qualityPreset: StreamQualityPreset,
+        maxBitrateMbps: Int,
+        pixelFormat: StreamPixelFormat = .nv12
+    ) -> Int {
+        let minBps = 4_000_000
+        let ceilingBps: Int
+        if maxBitrateMbps > 0 {
+            ceilingBps = min(120, max(5, maxBitrateMbps)) * 1_000_000
+        } else {
+            ceilingBps = computeTargetBitRate(
+                width: width,
+                height: height,
+                frameRate: frameRate,
+                codec: codec,
+                qualityPreset: qualityPreset,
+                maxBitrateMbps: 0,
+                pixelFormat: pixelFormat
+            )
         }
-        if abs(configuredBitRate - targetBps) < 250_000 {
-            lock.unlock()
-            return
-        }
-        configuredBitRate = targetBps
-        lock.unlock()
+        let requestedBps = max(minBps, min(120_000_000, requestedKbps * 1_000))
+        return min(max(minBps, ceilingBps), requestedBps)
+    }
 
-        _ = VTSessionSetProperty(
+    private func setSessionProperty(
+        _ activeSession: VTCompressionSession,
+        key: CFString,
+        value: CFTypeRef
+    ) -> OSStatus {
+        if let setter = propertySetterForTesting {
+            return setter(activeSession, key, value)
+        }
+        return VTSessionSetProperty(activeSession, key: key, value: value)
+    }
+
+    private func applyBitrateProperties(
+        session activeSession: VTCompressionSession,
+        targetBps: Int,
+        preset: StreamQualityPreset,
+        qualityHintChanged: Bool = false
+    ) -> Bool {
+        let avgStatus = setSessionProperty(
             activeSession,
             key: kVTCompressionPropertyKey_AverageBitRate,
             value: NSNumber(value: targetBps)
         )
+        guard avgStatus == noErr else {
+            NSLog("DeskMate: VTSessionSetProperty(AverageBitRate=%d) failed: %d", targetBps, Int(avgStatus))
+            return false
+        }
         let burstWindowSec = 0.25
-        let burstMultiplier = (qualityPreset == .textSharp) ? 1.35 : 1.25
+        let burstMultiplier = (preset == .textSharp) ? 1.35 : 1.25
         let rawBurstBytes = Int(Double(targetBps) / 8.0 * burstMultiplier * burstWindowSec)
         let safeFrameCeilingBytes = max(400_000, Int(600_000.0 * max(1.0, frameRate * burstWindowSec * 0.45)))
         let burstBytes = min(safeFrameCeilingBytes, max(200_000, rawBurstBytes))
-        _ = VTSessionSetProperty(
+        let limitStatus = setSessionProperty(
             activeSession,
             key: kVTCompressionPropertyKey_DataRateLimits,
             value: [NSNumber(value: burstBytes), NSNumber(value: burstWindowSec)] as CFArray
         )
+        guard limitStatus == noErr else {
+            // AverageBitRate already succeeded while DataRateLimits failed:
+            // invalidate cache so the next call cannot deduplicate stale state.
+            lock.lock()
+            appliedBitRateBps = nil
+            lock.unlock()
+            NSLog("DeskMate: VTSessionSetProperty(DataRateLimits=%d) failed: %d", burstBytes, Int(limitStatus))
+            return false
+        }
+        if qualityHintChanged {
+            let qualityValue: NSNumber = (preset == .textSharp) ? NSNumber(value: 0.85) : NSNumber(value: 0.65)
+            let qStatus = setSessionProperty(
+                activeSession,
+                key: kVTCompressionPropertyKey_Quality,
+                value: qualityValue
+            )
+            guard qStatus == noErr else {
+                lock.lock()
+                appliedBitRateBps = nil
+                lock.unlock()
+                NSLog("DeskMate: VTSessionSetProperty(Quality) failed: %d", Int(qStatus))
+                return false
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func updateStreamBitrateConfig(preset: StreamQualityPreset, maxBitrateMbps nextMaxMbps: Int) -> Bool {
+        lock.lock()
+        let activeSession = session
+        let prevPreset = qualityPreset
+        let prevMax = maxBitrateMbps
+        let prevApplied = appliedBitRateBps
+        lock.unlock()
+
+        guard let activeSession else {
+            return false
+        }
+        let clampedMax = max(0, nextMaxMbps)
+        let targetBps = Self.computeTargetBitRate(
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            codec: codec,
+            qualityPreset: preset,
+            maxBitrateMbps: clampedMax,
+            pixelFormat: pixelFormat
+        )
+        let qualityHintChanged = (prevPreset != preset)
+        // Exact match only: never skip a necessary adjustment (e.g. 20.1 -> 20.0 Mbps)
+        // or skip when cache was invalidated after a partial VT failure.
+        if !qualityHintChanged && prevMax == clampedMax && prevApplied == targetBps {
+            return true
+        }
+        let ok = applyBitrateProperties(
+            session: activeSession,
+            targetBps: targetBps,
+            preset: preset,
+            qualityHintChanged: qualityHintChanged
+        )
+        if ok {
+            lock.lock()
+            qualityPreset = preset
+            maxBitrateMbps = clampedMax
+            configuredBitRate = targetBps
+            appliedBitRateBps = targetBps
+            lock.unlock()
+        }
+        return ok
+    }
+
+    @discardableResult
+    func updateDynamicBitrate(kbps: Int) -> Bool {
+        lock.lock()
+        let activeSession = session
+        let prevApplied = appliedBitRateBps
+        let preset = qualityPreset
+        let capMbps = maxBitrateMbps
+        lock.unlock()
+
+        guard let activeSession else {
+            return false
+        }
+        let targetBps = Self.effectiveDynamicBitrateBps(
+            requestedKbps: kbps,
+            width: width,
+            height: height,
+            frameRate: frameRate,
+            codec: codec,
+            qualityPreset: preset,
+            maxBitrateMbps: capMbps,
+            pixelFormat: pixelFormat
+        )
+        // Exact match only: never skip a cap-clamping step like 20.1 -> 20.0 Mbps,
+        // and never skip when cache was invalidated after partial VT failure.
+        if prevApplied == targetBps {
+            return true
+        }
+        let ok = applyBitrateProperties(
+            session: activeSession,
+            targetBps: targetBps,
+            preset: preset
+        )
+        if ok {
+            lock.lock()
+            configuredBitRate = targetBps
+            appliedBitRateBps = targetBps
+            lock.unlock()
+        }
+        return ok
     }
 
     func encode(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, duration: CMTime) throws {
@@ -588,6 +759,7 @@ final class VideoEncoderCore {
 
     func stop() {
         lock.lock()
+        invalidated = true
         let activeSession = session
         session = nil
         lock.unlock()
@@ -732,6 +904,7 @@ final class VideoEncoderCore {
         )
         lock.lock()
         configuredBitRate = bitRate
+        appliedBitRateBps = nil
         lock.unlock()
         let isHdr10Pq = isP010Main10 && dynamicRangeMode == .hdr10Pq
         let colorPrimaries: CFString
@@ -880,8 +1053,24 @@ final class VideoEncoderCore {
             }
         }
 
+        var dataRateLimitsSucceeded = false
         for (key, value) in optionalProperties {
-            _ = VTSessionSetProperty(created, key: key, value: value)
+            let optStatus: OSStatus
+            if let hook = initPropertySetterForTesting {
+                optStatus = hook(created, key, value)
+            } else {
+                optStatus = VTSessionSetProperty(created, key: key, value: value)
+            }
+            if key == kVTCompressionPropertyKey_DataRateLimits {
+                if optStatus == noErr {
+                    dataRateLimitsSucceeded = true
+                } else {
+                    NSLog(
+                        "DeskMate VideoEncoder: initial DataRateLimits set failed (%d); leaving appliedBitRateBps cache unset",
+                        Int(optStatus)
+                    )
+                }
+            }
         }
 
         let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(created)
@@ -892,7 +1081,12 @@ final class VideoEncoderCore {
             releaseCallbackContext()
             throw EncoderError.sessionPreparation(prepareStatus)
         }
+        lock.lock()
         session = created
+        // Only mark appliedBitRateBps synced when BOTH AverageBitRate (required)
+        // and DataRateLimits returned noErr.
+        appliedBitRateBps = dataRateLimitsSucceeded ? bitRate : nil
+        lock.unlock()
     }
 
     private func releaseCallbackContext() {
