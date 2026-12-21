@@ -140,6 +140,120 @@ class CaptureEncoder {
   }
 };
 
+struct CaptureMetricSnapshot {
+  bool active{false};
+  std::uint64_t received_frames{0};
+  std::uint64_t encoded_frames{0};
+  std::uint64_t keyframes{0};
+  std::uint64_t mft_congestion_skips{0};
+  std::uint64_t usb_congestion_skips{0};
+};
+
+// Reads a consistent metric snapshot; caller MUST hold the mutex that guards
+// `capture` publishing and detachment (e.g., HostController::mutex_).
+[[nodiscard]] inline CaptureMetricSnapshot read_capture_metrics_guarded(
+    const CaptureEncoder* capture) {
+  if (capture == nullptr) {
+    return {};
+  }
+  return CaptureMetricSnapshot{
+      true,
+      capture->received_frame_count(),
+      capture->encoded_frame_count(),
+      capture->keyframe_count(),
+      capture->mft_congestion_skips(),
+      capture->usb_congestion_skips(),
+  };
+}
+
+// Acquires `mutex` and returns a consistent snapshot of `capture` metrics so
+// detach/publish cannot race with dereferencing the unique_ptr.
+[[nodiscard]] inline CaptureMetricSnapshot snapshot_capture_metrics_locked(
+    const std::unique_ptr<CaptureEncoder>& capture, std::mutex& mutex) {
+  std::lock_guard lock(mutex);
+  return read_capture_metrics_guarded(capture.get());
+}
+
+// Cross-platform event-bridge revoke coordinator used by MftEventCallback and
+// release_async_event_bridge(). The alive check, enqueue, and event signal all
+// execute inside the same mutex lock, and revoke() clears alive and nulls the
+// non-owning event handle under that lock so a late callback can never signal
+// a closed or reused OS handle.
+template <typename Item, typename Handle>
+class AsyncEventBridgeState {
+ public:
+  explicit AsyncEventBridgeState(Handle event_handle = Handle{})
+      : event_(event_handle) {}
+
+  template <typename SignalFn>
+  bool try_enqueue_and_signal(Item item, SignalFn&& signal_fn) {
+    std::lock_guard lock(mutex_);
+    if (!alive_) {
+      return false;
+    }
+    results_.push_back(std::move(item));
+    if (event_ != Handle{}) {
+      signal_fn(event_);
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::optional<Item> pop_front() {
+    std::lock_guard lock(mutex_);
+    if (results_.empty()) {
+      return std::nullopt;
+    }
+    Item item = std::move(results_.front());
+    results_.pop_front();
+    return item;
+  }
+
+  template <typename SignalFn, typename ReleaseItemFn>
+  void revoke(SignalFn&& signal_fn, ReleaseItemFn&& release_item) {
+    std::lock_guard lock(mutex_);
+    alive_ = false;
+    const Handle wake_handle = event_;
+    event_ = Handle{};
+    if (wake_handle != Handle{}) {
+      signal_fn(wake_handle);
+    }
+    for (auto& item : results_) {
+      release_item(item);
+    }
+    results_.clear();
+  }
+
+  template <typename ReleaseItemFn>
+  void drain_all(ReleaseItemFn&& release_item) {
+    std::lock_guard lock(mutex_);
+    for (auto& item : results_) {
+      release_item(item);
+    }
+    results_.clear();
+  }
+
+  [[nodiscard]] bool alive() const {
+    std::lock_guard lock(mutex_);
+    return alive_;
+  }
+
+  [[nodiscard]] std::size_t pending_count() const {
+    std::lock_guard lock(mutex_);
+    return results_.size();
+  }
+
+  [[nodiscard]] Handle event_handle() const {
+    std::lock_guard lock(mutex_);
+    return event_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  bool alive_{true};
+  Handle event_{};
+  std::deque<Item> results_;
+};
+
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();
 
 [[nodiscard]] std::vector<MonitorInfo> enumerate_monitors();

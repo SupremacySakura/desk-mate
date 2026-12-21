@@ -8933,6 +8933,181 @@ void test_monitor_layout_apply_result_semantics() {
   }
 }
 
+void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
+  using namespace deskmate::windows;
+
+  // 1. AsyncEventBridgeState revoke barrier: callbacks interleaving with
+  //    revoke() must never signal the handle after revoke() completes, and
+  //    every item must be released once (either on drain/revoke or rejected).
+  {
+    std::atomic<bool> handle_closed{false};
+    std::atomic<int> signals_before_revoke{0};
+    std::atomic<int> signals_after_close{0};
+    std::atomic<int> released_count{0};
+    std::atomic<int> accepted_count{0};
+    std::atomic<int> rejected_count{0};
+    std::atomic<bool> stop_producers{false};
+    int dummy_event_token = 1;
+
+    AsyncEventBridgeState<int, int*> bridge(&dummy_event_token);
+
+    // Enqueue one item prior to revoke so revoke drains it cleanly.
+    CHECK(bridge.try_enqueue_and_signal(100, [&](int* h) {
+      CHECK(h == &dummy_event_token);
+      signals_before_revoke.fetch_add(1, std::memory_order_relaxed);
+    }));
+    accepted_count.fetch_add(1, std::memory_order_relaxed);
+
+    std::vector<std::thread> producers;
+    for (int t = 0; t < 4; ++t) {
+      producers.emplace_back([&, t]() {
+        for (int i = 0; i < 4000; ++i) {
+          if (stop_producers.load(std::memory_order_acquire)) {
+            break;
+          }
+          const int item = (t + 1) * 10000 + i;
+          const bool ok = bridge.try_enqueue_and_signal(item, [&](int* h) {
+            CHECK(h == &dummy_event_token);
+            if (handle_closed.load(std::memory_order_acquire)) {
+              signals_after_close.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              signals_before_revoke.fetch_add(1, std::memory_order_relaxed);
+            }
+          });
+          if (ok) {
+            accepted_count.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            rejected_count.fetch_add(1, std::memory_order_relaxed);
+            released_count.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+
+    // Pop a few items while active, then revoke and mark handle closed.
+    int popped_count = 0;
+    for (int i = 0; i < 200; ++i) {
+      if (auto item = bridge.pop_front(); item.has_value()) {
+        ++popped_count;
+        released_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      std::this_thread::yield();
+    }
+
+    int revoke_wake_calls = 0;
+    bridge.revoke(
+        [&](int* h) {
+          CHECK(h == &dummy_event_token);
+          ++revoke_wake_calls;
+        },
+        [&](int) { released_count.fetch_add(1, std::memory_order_relaxed); });
+    handle_closed.store(true, std::memory_order_release);
+
+    CHECK(revoke_wake_calls == 1);
+    CHECK(!bridge.alive());
+    CHECK(bridge.event_handle() == nullptr);
+    CHECK(bridge.pending_count() == 0U);
+
+    // Late enqueue after revoke must fail without signaling.
+    const bool late_ok = bridge.try_enqueue_and_signal(999999, [&](int*) {
+      signals_after_close.fetch_add(1, std::memory_order_relaxed);
+    });
+    CHECK(!late_ok);
+
+    stop_producers.store(false, std::memory_order_release);
+    for (auto& th : producers) {
+      th.join();
+    }
+
+    CHECK(signals_after_close.load(std::memory_order_acquire) == 0);
+    CHECK(signals_before_revoke.load(std::memory_order_acquire) ==
+          accepted_count.load(std::memory_order_acquire));
+    CHECK(released_count.load(std::memory_order_acquire) ==
+          accepted_count.load(std::memory_order_acquire) +
+              rejected_count.load(std::memory_order_acquire));
+    (void)popped_count;
+  }
+
+  // 2. Capture metric snapshot under mutex must only ever observe either an
+  //    inactive (null) slot or a single coherent CaptureEncoder instance across
+  //    concurrent detach/publish churn.
+  {
+    struct FakeCapture final : public CaptureEncoder {
+      std::uint64_t base{};
+      explicit FakeCapture(std::uint64_t id) : base(id * 100U) {}
+      bool start(const CaptureOptions&, FrameCallback, FailureCallback,
+                 std::string&) override {
+        return true;
+      }
+      void request_keyframe() override {}
+      void stop() override {}
+      [[nodiscard]] bool running() const override { return true; }
+      [[nodiscard]] std::uint64_t received_frame_count() const override {
+        return base + 1U;
+      }
+      [[nodiscard]] std::uint64_t encoded_frame_count() const override {
+        return base + 2U;
+      }
+      [[nodiscard]] std::uint64_t keyframe_count() const override {
+        return base + 3U;
+      }
+      [[nodiscard]] std::uint64_t mft_congestion_skips() const override {
+        return base + 4U;
+      }
+      [[nodiscard]] std::uint64_t usb_congestion_skips() const override {
+        return base + 5U;
+      }
+    };
+
+    std::mutex mu;
+    std::unique_ptr<CaptureEncoder> slot;
+    std::atomic<bool> done{false};
+    std::atomic<int> active_reads{0};
+    std::atomic<int> inactive_reads{0};
+
+    std::thread reader([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        const CaptureMetricSnapshot snap =
+            snapshot_capture_metrics_locked(slot, mu);
+        if (!snap.active) {
+          CHECK(snap.received_frames == 0U && snap.encoded_frames == 0U &&
+                snap.keyframes == 0U && snap.mft_congestion_skips == 0U &&
+                snap.usb_congestion_skips == 0U);
+          inactive_reads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          const std::uint64_t base = snap.received_frames - 1U;
+          CHECK(base >= 100U && (base % 100U) == 0U);
+          CHECK(snap.encoded_frames == base + 2U);
+          CHECK(snap.keyframes == base + 3U);
+          CHECK(snap.mft_congestion_skips == base + 4U);
+          CHECK(snap.usb_congestion_skips == base + 5U);
+          active_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+
+    for (std::uint64_t gen = 1; gen <= 2000; ++gen) {
+      std::unique_ptr<CaptureEncoder> old_cap;
+      {
+        std::lock_guard lock(mu);
+        old_cap = std::move(slot);
+      }
+      // Simulate out-of-lock stop/destroy before publishing replacement.
+      old_cap.reset();
+      auto next_cap = std::make_unique<FakeCapture>(gen);
+      {
+        std::lock_guard lock(mu);
+        slot = std::move(next_cap);
+      }
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(active_reads.load(std::memory_order_acquire) > 0);
+    CHECK(inactive_reads.load(std::memory_order_acquire) >= 0);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -9016,6 +9191,7 @@ int main() {
   test_windows_text_input_lan_silence_and_ordered_fifo();
   test_topology_pointer_up_commit_and_capture_changed();
   test_monitor_layout_apply_result_semantics();
+  test_async_event_bridge_revoke_and_capture_metrics_concurrency();
 
   if (failures != 0) {
     return 1;

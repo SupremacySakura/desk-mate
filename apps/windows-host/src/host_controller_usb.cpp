@@ -1661,17 +1661,16 @@ void HostController::update_channel_metrics(
           .count());
   const auto st = ch->session->stats();
   const auto lan = ch->session->lan_metrics();
-  const std::uint64_t captured =
-      ch->capture != nullptr ? ch->capture->received_frame_count() : 0U;
-  const std::uint64_t encoded =
-      ch->capture != nullptr ? ch->capture->encoded_frame_count() : 0U;
-  const std::uint64_t keyframes =
-      ch->capture != nullptr ? ch->capture->keyframe_count() : 0U;
-  const std::uint64_t mft_congestion =
-      ch->capture != nullptr ? ch->capture->mft_congestion_skips() : 0U;
-  const std::uint64_t usb_congestion =
-      ch->capture != nullptr ? ch->capture->usb_congestion_skips() : 0U;
   std::lock_guard lock(mutex_);
+  // Snapshot capture metrics under the same mutex_ that guards publishing and
+  // detaching ch->capture so mode switching cannot race with dereference.
+  const CaptureMetricSnapshot cap_snap =
+      read_capture_metrics_guarded(ch->capture.get());
+  const std::uint64_t captured = cap_snap.received_frames;
+  const std::uint64_t encoded = cap_snap.encoded_frames;
+  const std::uint64_t keyframes = cap_snap.keyframes;
+  const std::uint64_t mft_congestion = cap_snap.mft_congestion_skips;
+  const std::uint64_t usb_congestion = cap_snap.usb_congestion_skips;
   if (ch->session_generation != 0 &&
       ch->session_generation != ch->session->session_generation()) {
     ch->session_generation = ch->session->session_generation();
