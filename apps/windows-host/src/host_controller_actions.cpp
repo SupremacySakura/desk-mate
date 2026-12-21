@@ -1,4 +1,5 @@
 #include "deskmate/windows/host_controller.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 
 #include <algorithm>
 #include <array>
@@ -473,6 +474,35 @@ void HostController::set_touch_input_mode(TouchInputMode mode) {
   }
 }
 
+void HostController::set_multi_finger_gesture_mode(
+    MultiFingerGestureMode mode) {
+  std::lock_guard lock(mutex_);
+  multi_finger_gesture_mode_ = mode;
+  store_.prefs().multi_finger_gesture_mode = mode;
+  store_.save();
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_multi_finger_gesture_mode(mode);
+    }
+  }
+}
+
+void HostController::set_game_touch_multi_finger_gestures(bool enabled) {
+  std::lock_guard lock(mutex_);
+  game_touch_multi_finger_gestures_ = enabled;
+  store_.prefs().game_touch_multi_finger_gestures = enabled;
+  store_.save();
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->set_game_touch_multi_finger_gestures(enabled);
+    }
+  }
+}
+
 void HostController::set_auto_virtual_display(bool enabled) {
   {
     std::lock_guard lock(mutex_);
@@ -809,8 +839,11 @@ void HostController::apply_display_layout(
     suppress_layout_capture_until_ =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
   }
-  if (!apply_monitor_layout(placements)) {
-    append_log("[topology] 应用多屏拓扑布局失败");
+  MonitorLayoutApplyResult apply_result;
+  if (!apply_monitor_layout(placements, &apply_result)) {
+    append_log("[topology] 应用多屏拓扑布局失败: " +
+               (apply_result.summary.empty() ? std::string("unknown error")
+                                             : apply_result.summary));
     return;
   }
 
@@ -909,7 +942,9 @@ void HostController::apply_display_layout(
     }
   }
   append_log("[topology] 已更新系统多屏拓扑排列 (" +
-             std::to_string(placements.size()) + " 块屏幕)");
+             std::to_string(placements.size()) + " 块屏幕, staged=" +
+             std::to_string(apply_result.staged_count) + ", unchanged=" +
+             std::to_string(apply_result.unchanged_count) + ")");
 }
 
 void HostController::refresh_displays() {
@@ -1333,6 +1368,99 @@ void HostController::cleanup_legacy_update_files() {
   }
 }
 
+void HostController::set_link_quality_preset(
+    std::uint64_t link_id, deskmate::protocol::StreamQualityPreset preset) {
+  std::shared_ptr<LinkChannel> ch;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end()) {
+      return;
+    }
+    ch = it->second;
+    ch->quality_override = preset;
+    ch->capture_force_restart.store(true, std::memory_order_release);
+    ch->capture_dirty.store(true, std::memory_order_release);
+  }
+  if (ch != nullptr) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+}
+
+void HostController::set_ui_theme_mode(const std::string& mode) {
+  std::lock_guard lock(mutex_);
+  ui_theme_mode_ = normalize_theme_mode(mode);
+  store_.prefs().ui_theme_mode = ui_theme_mode_;
+  store_.save();
+}
+
+void HostController::set_ui_accent_preset(const std::string& preset) {
+  std::lock_guard lock(mutex_);
+  ui_accent_preset_ = normalize_accent_preset(preset);
+  store_.prefs().ui_accent_preset = ui_accent_preset_;
+  store_.save();
+}
+
+void HostController::set_ui_accent_custom_hex(const std::string& hex) {
+  std::lock_guard lock(mutex_);
+  ui_accent_custom_hex_ = normalize_hex_color(hex, ui_accent_custom_hex_);
+  ui_accent_preset_ = "custom";
+  store_.prefs().ui_accent_custom_hex = ui_accent_custom_hex_;
+  store_.prefs().ui_accent_preset = ui_accent_preset_;
+  store_.save();
+}
+
+void HostController::set_ui_reduce_motion(bool enabled) {
+  std::lock_guard lock(mutex_);
+  ui_reduce_motion_ = enabled;
+  store_.prefs().ui_reduce_motion = enabled;
+  store_.save();
+}
+
+void HostController::set_ui_sidebar_collapsed(bool collapsed) {
+  std::lock_guard lock(mutex_);
+  ui_sidebar_collapsed_ = collapsed;
+  store_.prefs().ui_sidebar_collapsed = collapsed;
+  store_.save();
+}
+
+void HostController::set_perf_window_pinned(bool pinned) {
+  std::lock_guard lock(mutex_);
+  perf_window_pinned_ = pinned;
+  store_.prefs().perf_window_pinned = pinned;
+  store_.save();
+}
+
+void HostController::set_perf_window_compact(bool compact) {
+  std::lock_guard lock(mutex_);
+  perf_window_compact_ = compact;
+  store_.prefs().perf_window_compact = compact;
+  store_.save();
+}
+
+void HostController::set_perf_window_details_expanded(bool expanded) {
+  std::lock_guard lock(mutex_);
+  perf_window_details_expanded_ = expanded;
+  store_.prefs().perf_window_details_expanded = expanded;
+  store_.save();
+}
+
+void HostController::set_perf_window_position(int x, int y) {
+  std::lock_guard lock(mutex_);
+  perf_window_has_pos_ = true;
+  perf_window_x_ = x;
+  perf_window_y_ = y;
+  store_.prefs().perf_window_has_pos = true;
+  store_.prefs().perf_window_x = x;
+  store_.prefs().perf_window_y = y;
+  store_.save();
+}
+
 bool is_current_process_elevated() noexcept {
 #ifdef _WIN32
   HANDLE token = nullptr;
@@ -1639,6 +1767,7 @@ void HostController::remove_device(const std::string& device_id) {
 
 void HostController::retry() {
   invalidate_vdd_status();
+  vdd_.reset_create_backoff();
   bool running_now = false;
   std::vector<std::shared_ptr<LinkChannel>> to_wake;
   {

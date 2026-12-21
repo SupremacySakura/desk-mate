@@ -1,0 +1,1176 @@
+#include "BridgeInternal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <unistd.h>
+
+namespace deskmate::macos_bridge {
+
+namespace {
+
+std::string trim_and_collapse_lower(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  bool pending_space = false;
+  for (unsigned char ch : raw) {
+    if (ch <= 0x7F && std::isspace(ch)) {
+      if (!out.empty()) {
+        pending_space = true;
+      }
+      continue;
+    }
+    if (pending_space) {
+      out.push_back(' ');
+      pending_space = false;
+    }
+    if (ch <= 0x7F) {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+std::string resolve_usb_stable_key(const UsbDeviceIdentity &identity,
+                                   std::uint64_t link_id) {
+  if (!identity.serial.empty()) {
+    const std::string serial = trim_and_collapse_lower(identity.serial);
+    if (!serial.empty()) {
+      return "usb:serial:" + serial;
+    }
+  }
+  if (!identity.id.empty()) {
+    return "usb:id:" + identity.id;
+  }
+  return "usb:link:" + std::to_string(link_id);
+}
+
+std::string resolve_lan_stable_key(const deskmate::lan::LanPeerIdentity &peer,
+                                   std::uint64_t link_id) {
+  if (!peer.fingerprint.empty()) {
+    const std::string fp = trim_and_collapse_lower(peer.fingerprint);
+    if (!fp.empty()) {
+      return "lan:" + fp;
+    }
+  }
+  return "lan:link:" + std::to_string(link_id);
+}
+
+bool arbiter_key_has_other_same_transport_stable_key_locked(
+    DMBridge *bridge, bool is_lan, const std::string &arbiter_key,
+    const std::string &stable_key) {
+  const auto &same_map = is_lan ? bridge->arbiter_lan_links_by_key
+                                : bridge->arbiter_usb_links_by_key;
+  const auto it = same_map.find(arbiter_key);
+  if (it == same_map.end()) {
+    return false;
+  }
+  for (const std::uint64_t id : it->second) {
+    const auto rec_it = bridge->arbiter_records_by_link_id.find(id);
+    if (rec_it != bridge->arbiter_records_by_link_id.end() &&
+        rec_it->second.stable_key != stable_key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
+                                      const std::string &stable_key,
+                                      const std::string &canonical_name,
+                                      const std::string &raw_id_token) {
+  // Cross-transport (USB <-> LAN) merging strictly requires deterministic
+  // identity proof; name-based guessing is forbidden.
+  // 1. Exact stable_key already active on either transport.
+  if (bridge->arbiter_usb_links_by_key.count(stable_key) > 0 ||
+      bridge->arbiter_lan_links_by_key.count(stable_key) > 0) {
+    return stable_key;
+  }
+  for (const auto &kv : bridge->arbiter_records_by_link_id) {
+    if (kv.second.stable_key == stable_key) {
+      return kv.second.arbiter_key;
+    }
+  }
+
+  // 2. Explicit paired USB <-> LAN identity binding.
+  {
+    const auto &bind_map = is_lan ? bridge->arbiter_lan_to_usb_bindings
+                                  : bridge->arbiter_usb_to_lan_bindings;
+    const auto bind_it = bind_map.find(stable_key);
+    if (bind_it != bind_map.end()) {
+      const std::string &peer_stable = bind_it->second;
+      for (const auto &kv : bridge->arbiter_records_by_link_id) {
+        if (kv.second.is_lan != is_lan &&
+            kv.second.stable_key == peer_stable) {
+          return kv.second.arbiter_key;
+        }
+      }
+      return is_lan ? stable_key : peer_stable;
+    }
+  }
+
+  // 3. Exact cross-transport hardware identifier match (serial == fingerprint).
+  if (!raw_id_token.empty()) {
+    std::string matched_key;
+    bool ambiguous = false;
+    for (const auto &kv : bridge->arbiter_records_by_link_id) {
+      const auto &rec = kv.second;
+      if (rec.is_lan == is_lan || rec.raw_id_token.empty() ||
+          rec.raw_id_token != raw_id_token) {
+        continue;
+      }
+      if (matched_key.empty()) {
+        matched_key = rec.arbiter_key;
+      } else if (matched_key != rec.arbiter_key) {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (!ambiguous && !matched_key.empty() &&
+        !arbiter_key_has_other_same_transport_stable_key_locked(
+            bridge, is_lan, matched_key, stable_key)) {
+      return matched_key;
+    }
+  }
+
+  return stable_key;
+}
+
+void remove_arbiter_record_locked(DMBridge *bridge, std::uint64_t link_id,
+                                  bool is_lan, std::string *removed_key_out,
+                                  bool *key_now_empty_out) {
+  if (removed_key_out != nullptr) {
+    removed_key_out->clear();
+  }
+  if (key_now_empty_out != nullptr) {
+    *key_now_empty_out = false;
+  }
+  const auto rec_it = bridge->arbiter_records_by_link_id.find(link_id);
+  if (rec_it == bridge->arbiter_records_by_link_id.end() ||
+      rec_it->second.is_lan != is_lan) {
+    return;
+  }
+  const std::string key = rec_it->second.arbiter_key;
+  bridge->arbiter_records_by_link_id.erase(rec_it);
+
+  auto &map = is_lan ? bridge->arbiter_lan_links_by_key
+                     : bridge->arbiter_usb_links_by_key;
+  const auto set_it = map.find(key);
+  if (set_it != map.end()) {
+    set_it->second.erase(link_id);
+    if (set_it->second.empty()) {
+      map.erase(set_it);
+      if (key_now_empty_out != nullptr) {
+        *key_now_empty_out = true;
+      }
+    }
+  }
+  if (removed_key_out != nullptr) {
+    *removed_key_out = key;
+  }
+}
+
+struct SilencedLanTarget {
+  std::shared_ptr<DeviceLink> link;
+  std::uint64_t generation{0};
+  bool was_active{false};
+};
+
+void register_usb_link_locked(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link,
+    const UsbDeviceIdentity &identity, bool insert_into_links,
+    std::string *key_out,
+    std::vector<SilencedLanTarget> *silenced_targets_out) {
+  if (usb_link->link_id == 0) {
+    usb_link->link_id = bridge->next_link_id++;
+  }
+  if (insert_into_links) {
+    bridge->links.emplace(usb_link->link_id, usb_link);
+  }
+
+  // If this link_id was already registered under a previous key, detach it first.
+  std::string prev_key;
+  bool prev_empty = false;
+  remove_arbiter_record_locked(bridge, usb_link->link_id, false, &prev_key,
+                               &prev_empty);
+
+  const std::string stable_key =
+      resolve_usb_stable_key(identity, usb_link->link_id);
+  const std::string canonical_name = trim_and_collapse_lower(identity.name);
+  const std::string raw_id_token = trim_and_collapse_lower(identity.serial);
+  const std::string key = select_arbiter_key_locked(
+      bridge, false, stable_key, canonical_name, raw_id_token);
+
+  if (prev_empty && !prev_key.empty() && prev_key != key) {
+    (void)bridge->transport_arbiter.on_usb_disconnected(prev_key, true);
+  }
+
+  DMBridge::ArbiterLinkRecord rec{};
+  rec.link_id = usb_link->link_id;
+  rec.is_lan = false;
+  rec.stable_key = stable_key;
+  rec.arbiter_key = key;
+  rec.canonical_name = canonical_name;
+  rec.raw_id_token = raw_id_token;
+  bridge->arbiter_records_by_link_id[usb_link->link_id] = std::move(rec);
+  bridge->arbiter_usb_links_by_key[key].insert(usb_link->link_id);
+  usb_link->arbiter_stable_key = stable_key;
+  usb_link->arbiter_device_key = key;
+
+  const auto action = bridge->transport_arbiter.on_usb_connected(key);
+  const bool lan_silenced_now = bridge->transport_arbiter.is_lan_silenced(key);
+  if (action == deskmate::lan::ArbiterAction::SwitchLanToUsb ||
+      lan_silenced_now) {
+    for (const auto &pair : bridge->links) {
+      const auto &other = pair.second;
+      if (other != nullptr && other->is_lan_link &&
+          other->arbiter_device_key == key) {
+        const std::uint64_t next_gen =
+            other->arbiter_generation.fetch_add(1, std::memory_order_acq_rel) +
+            1ULL;
+        other->lan_silenced.store(true, std::memory_order_release);
+        // Lock order: lan_mutex -> links_mutex -> input_mutex.
+        // Clearing inside input_mutex after setting lan_silenced=true guarantees
+        // no concurrent producer/consumer can retain or dequeue residual events.
+        {
+          std::lock_guard input_lock(other->input_mutex);
+          other->pending_inputs.clear();
+          other->pending_pen_inputs.clear();
+        }
+        const bool was_capture =
+            other->last_dispatched_capture_intent.exchange(0) != 0;
+        const bool was_input =
+            other->last_dispatched_input_intent.exchange(0) != 0;
+        if (silenced_targets_out != nullptr) {
+          silenced_targets_out->push_back(
+              SilencedLanTarget{other, next_gen, was_capture || was_input});
+        }
+      }
+    }
+  }
+  if (key_out != nullptr) {
+    *key_out = key;
+  }
+}
+
+void finalize_silenced_lan_targets(
+    DMBridge *bridge, const std::string &key,
+    const std::vector<SilencedLanTarget> &silenced_targets) {
+  for (const auto &target : silenced_targets) {
+    const auto &other = target.link;
+    if (other == nullptr) {
+      continue;
+    }
+    publish_authoritative_link_intent(bridge, other);
+    other->log("[lan] silenced duplicate LAN stream (USB wired link active for " +
+               key + ")");
+  }
+}
+
+std::string effective_lan_host_name(DMBridge *bridge) {
+  std::string name;
+  if (bridge != nullptr) {
+    std::lock_guard lock(bridge->host_identity_mutex);
+    name = bridge->host_display_name;
+  }
+  if (name.empty()) {
+    char buf[256] = {};
+    if (::gethostname(buf, sizeof(buf) - 1) == 0) {
+      name = buf;
+      constexpr std::string_view kLocalSuffix = ".local";
+      if (name.size() > kLocalSuffix.size() &&
+          name.compare(name.size() - kLocalSuffix.size(), kLocalSuffix.size(),
+                       kLocalSuffix) == 0) {
+        name.resize(name.size() - kLocalSuffix.size());
+      }
+    }
+  }
+  if (name.empty()) {
+    name = "Mac";
+  }
+  return name;
+}
+
+std::string resolve_local_lan_ip(bool allow_loopback) {
+  const auto interfaces = deskmate::platform::enumerate_local_lan_ipv4();
+  if (!interfaces.preferred_ipv4.empty()) {
+    return interfaces.preferred_ipv4;
+  }
+  if (allow_loopback) {
+    return "127.0.0.1";
+  }
+  return "";
+}
+
+std::string effective_local_lan_ip_locked(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return "";
+  }
+  if (!bridge->lan_selected_local_ip.empty()) {
+    const auto &ips = bridge->lan_cached_local_ips;
+    if (std::find(ips.begin(), ips.end(), bridge->lan_selected_local_ip) !=
+        ips.end()) {
+      bridge->lan_cached_local_ip = bridge->lan_selected_local_ip;
+      return bridge->lan_cached_local_ip;
+    }
+    bridge->lan_selected_local_ip.clear();
+  }
+  if (!bridge->lan_cached_local_ips.empty()) {
+    bridge->lan_cached_local_ip = bridge->lan_cached_local_ips.front();
+    return bridge->lan_cached_local_ip;
+  }
+  bridge->lan_cached_local_ip =
+      resolve_local_lan_ip(bridge->lan_allow_loopback_override);
+  return bridge->lan_cached_local_ip;
+}
+
+void refresh_local_lan_ips_locked(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  const auto interfaces = deskmate::platform::enumerate_local_lan_ipv4();
+  bridge->lan_cached_local_ips.clear();
+  bridge->lan_cached_local_ips.reserve(interfaces.candidates.size());
+  for (const auto &cand : interfaces.candidates) {
+    if (!cand.ipv4.empty()) {
+      bridge->lan_cached_local_ips.push_back(cand.ipv4);
+    }
+  }
+  if (bridge->lan_cached_local_ips.empty() &&
+      bridge->lan_allow_loopback_override) {
+    bridge->lan_cached_local_ips.push_back("127.0.0.1");
+  }
+  (void)effective_local_lan_ip_locked(bridge);
+}
+
+void ensure_lan_identity_and_pairing_locked(DMBridge *bridge) {
+  if (!bridge->lan_identity_store.is_loaded()) {
+    const std::string path = bridge->lan_trust_store_path_override.empty()
+                                 ? default_lan_trust_store_path()
+                                 : bridge->lan_trust_store_path_override;
+    if (!bridge->lan_identity_store.load_or_create(path)) {
+      bridge->lan_last_error = "failed to load/create lan_trust.json at " + path;
+      bridge->log("[lan] " + bridge->lan_last_error);
+    }
+  }
+  if (bridge->lan_pairing == nullptr) {
+    bridge->lan_pairing =
+        std::make_unique<deskmate::platform::LanPairingSessionManager>(
+            bridge->lan_clock);
+    (void)bridge->lan_pairing->refresh_pairing();
+  }
+}
+
+void attach_lan_peer(DMBridge *bridge,
+                     deskmate::platform::AcceptedLanPeer &&accepted) {
+  if (bridge == nullptr || accepted.encrypted_io == nullptr ||
+      accepted.tcp_io == nullptr) {
+    return;
+  }
+
+  const std::string device_id = "lan:" + accepted.peer.fingerprint;
+  if (is_device_blocked(bridge, device_id)) {
+    bridge->log("[lan] rejected blocked device " + accepted.peer.device_name +
+                " (" + device_id + ")");
+    return;
+  }
+
+  {
+    std::lock_guard lock(bridge->device_policy_mutex);
+    bridge->manually_disconnected_ids.erase(device_id);
+    bridge->manually_disconnected_names.erase(device_id);
+    bridge->passively_disconnected_reasons.erase(device_id);
+  }
+  {
+    std::lock_guard snap_lock(bridge->snapshot_mutex);
+    auto erase_pair = [&device_id](std::vector<std::string> &ids,
+                                   std::vector<std::string> &names) {
+      for (std::size_t i = ids.size(); i > 0; --i) {
+        if (ids[i - 1] == device_id) {
+          ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i - 1));
+          if (i - 1 < names.size()) {
+            names.erase(names.begin() + static_cast<std::ptrdiff_t>(i - 1));
+          }
+        }
+      }
+    };
+    erase_pair(bridge->manually_disconnected_device_ids,
+               bridge->manually_disconnected_device_names);
+    erase_pair(bridge->passively_disconnected_device_ids,
+               bridge->passively_disconnected_device_names);
+  }
+
+  auto link = std::make_shared<DeviceLink>();
+  link->bridge = bridge;
+  link->is_lan_link = true;
+  link->lan_tcp_io = std::move(accepted.tcp_io);
+  link->lan_encrypted_io = std::move(accepted.encrypted_io);
+  link->lan_udp_video = std::move(accepted.udp_video);
+  link->lan_peer_ip = accepted.peer_ip;
+  link->lan_fingerprint = accepted.peer.fingerprint;
+  link->boundary = std::make_unique<HostBoundaryImpl>(link.get());
+  link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
+
+  UsbDeviceIdentity identity{};
+  identity.id = device_id;
+  identity.name = accepted.peer.device_name.empty() ? "LAN 设备"
+                                                    : accepted.peer.device_name;
+  identity.manufacturer = "DeskMate LAN";
+  identity.serial = accepted.peer.fingerprint;
+  identity.in_accessory_mode = false;
+  {
+    std::lock_guard snap_lock(link->snapshot_mutex);
+    link->active_device = identity;
+    link->active_device_valid = true;
+    link->cached_state = "starting";
+    link->cached_client_platform =
+        std::string(deskmate::protocol::client_platform_name(
+            accepted.peer.platform));
+  }
+
+  start_session(link);
+  bool start_silenced = false;
+  register_and_attach_lan_link(bridge, link, accepted.peer, &start_silenced);
+  if (start_silenced) {
+    {
+      std::lock_guard slock(link->session_mutex);
+      if (link->pending_capture_intent > 0) {
+        link->pending_capture_intent = 0;
+      }
+      if (link->pending_input_intent > 0) {
+        link->pending_input_intent = 0;
+      }
+    }
+    link->last_dispatched_capture_intent.store(0);
+    link->last_dispatched_input_intent.store(0);
+  }
+  bridge->log("[lan] accepted peer " + identity.name + " (" + accepted.peer_ip +
+              ", fp=" + accepted.peer.fingerprint + ", link=" +
+              std::to_string(link->link_id) +
+              (start_silenced ? ", silenced: USB active)" : ")"));
+  link->worker = std::thread(link_worker, link);
+}
+
+void lan_worker_main(DMBridge *bridge) {
+  auto next_ip_refresh = std::chrono::steady_clock::now();
+  while (!bridge->lan_stop_requested.load(std::memory_order_acquire) &&
+         !bridge->stop_requested.load(std::memory_order_acquire)) {
+    std::vector<deskmate::platform::AcceptedLanPeer> accepted;
+    {
+      std::lock_guard lock(bridge->lan_mutex);
+      if (bridge->lan_server != nullptr && bridge->lan_server->is_running()) {
+        bridge->lan_server->pump();
+        accepted = bridge->lan_server->take_accepted_peers();
+      }
+      if (bridge->lan_discovery.is_running()) {
+        (void)bridge->lan_discovery.pump();
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= next_ip_refresh) {
+        next_ip_refresh = now + std::chrono::seconds(3);
+        refresh_local_lan_ips_locked(bridge);
+      }
+    }
+    for (auto &peer : accepted) {
+      attach_lan_peer(bridge, std::move(peer));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+}  // namespace
+
+std::string default_lan_trust_store_path() {
+  const char *home = std::getenv("HOME");
+  if (home != nullptr && home[0] != '\0') {
+    return std::string(home) +
+           "/Library/Application Support/DeskMate/lan_trust.json";
+  }
+  return "/tmp/deskmate_lan_trust.json";
+}
+
+void start_lan_services(DMBridge *bridge) {
+  if (bridge == nullptr || !bridge->lan_enabled.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (bridge->lan_worker.joinable()) {
+    return;
+  }
+
+  const std::string host_name = effective_lan_host_name(bridge);
+  bool started_ok = false;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    ensure_lan_identity_and_pairing_locked(bridge);
+    bridge->lan_last_error.clear();
+
+    if (bridge->lan_server == nullptr) {
+      bridge->lan_server = std::make_unique<deskmate::platform::LanHostServer>(
+          bridge->lan_identity_store, *bridge->lan_pairing, bridge->lan_clock);
+    }
+
+    deskmate::platform::LanHostServerConfig cfg;
+    cfg.tcp_port = bridge->lan_tcp_port_override;
+    cfg.udp_video_port = bridge->lan_udp_video_port_override;
+    cfg.host_name = host_name;
+    cfg.host_platform = deskmate::protocol::ClientPlatform::Unknown;
+    cfg.allow_loopback = bridge->lan_allow_loopback_override;
+    cfg.bind_ip = cfg.allow_loopback ? "127.0.0.1" : "";
+    cfg.pbkdf2_iterations = bridge->lan_pbkdf2_iterations_override;
+
+    if (!bridge->lan_server->start(cfg)) {
+      bridge->lan_last_error = "LAN TCP server failed to bind port " +
+                               std::to_string(cfg.tcp_port);
+      bridge->log("[lan] " + bridge->lan_last_error);
+      return;
+    }
+
+    const std::uint16_t bound_tcp_port = bridge->lan_server->local_tcp_port();
+    if (!bridge->lan_discovery.start(
+            bridge->lan_discovery_udp_port_override, host_name,
+            bridge->lan_identity_store.host_fingerprint(), "mac",
+            bound_tcp_port, bridge->lan_allow_loopback_override,
+            bridge->lan_allow_loopback_override ? "127.0.0.1" : "")) {
+      bridge->log("[lan] discovery UDP responder failed to bind port " +
+                  std::to_string(bridge->lan_discovery_udp_port_override));
+    }
+
+    refresh_local_lan_ips_locked(bridge);
+    bridge->log("[lan] server started on tcp=" + std::to_string(bound_tcp_port) +
+                " discovery_udp=" +
+                std::to_string(bridge->lan_discovery.local_port()) + " ip=" +
+                bridge->lan_cached_local_ip);
+    started_ok = true;
+  }
+
+  if (started_ok) {
+    bridge->lan_stop_requested.store(false, std::memory_order_release);
+    bridge->lan_worker = std::thread(lan_worker_main, bridge);
+  }
+}
+
+void stop_lan_services(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  bridge->lan_stop_requested.store(true, std::memory_order_release);
+  if (bridge->lan_worker.joinable()) {
+    bridge->lan_worker.join();
+  }
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    if (bridge->lan_server != nullptr) {
+      bridge->lan_server->stop();
+    }
+    bridge->lan_discovery.stop();
+  }
+
+  // Stop any active LAN links cleanly without disturbing USB links.
+  const auto current_links = snapshot_links(bridge);
+  for (const auto &link : current_links) {
+    if (link != nullptr && link->is_lan_link) {
+      link->stop_requested.store(true);
+      link->wake_cv.notify_all();
+    }
+  }
+}
+
+void update_lan_host_name(DMBridge *bridge, const std::string &host_name) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  if (bridge->lan_server != nullptr) {
+    bridge->lan_server->set_host_name(host_name);
+    if (bridge->lan_discovery.is_running()) {
+      bridge->lan_discovery.update_advertisement(
+          host_name, bridge->lan_identity_store.host_fingerprint(),
+          bridge->lan_server->local_tcp_port());
+    }
+  }
+}
+
+void register_and_attach_lan_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &lan_link,
+                                  const deskmate::lan::LanPeerIdentity &peer,
+                                  bool *start_silenced_out) {
+  if (bridge == nullptr || lan_link == nullptr || !lan_link->is_lan_link) {
+    return;
+  }
+  bool start_silenced = false;
+  {
+    std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
+    if (lan_link->link_id == 0) {
+      lan_link->link_id = bridge->next_link_id++;
+    }
+    std::string prev_key;
+    bool prev_empty = false;
+    remove_arbiter_record_locked(bridge, lan_link->link_id, true, &prev_key,
+                                 &prev_empty);
+
+    const std::string stable_key =
+        resolve_lan_stable_key(peer, lan_link->link_id);
+    const std::string canonical_name =
+        trim_and_collapse_lower(peer.device_name);
+    const std::string raw_id_token = trim_and_collapse_lower(peer.fingerprint);
+    const std::string arbiter_key = select_arbiter_key_locked(
+        bridge, true, stable_key, canonical_name, raw_id_token);
+
+    if (prev_empty && !prev_key.empty() && prev_key != arbiter_key) {
+      (void)bridge->transport_arbiter.on_lan_disconnected(prev_key);
+    }
+
+    DMBridge::ArbiterLinkRecord rec{};
+    rec.link_id = lan_link->link_id;
+    rec.is_lan = true;
+    rec.stable_key = stable_key;
+    rec.arbiter_key = arbiter_key;
+    rec.canonical_name = canonical_name;
+    rec.raw_id_token = raw_id_token;
+    bridge->arbiter_records_by_link_id[lan_link->link_id] = std::move(rec);
+    bridge->arbiter_lan_links_by_key[arbiter_key].insert(lan_link->link_id);
+
+    (void)bridge->transport_arbiter.on_lan_connected(arbiter_key);
+    start_silenced = bridge->transport_arbiter.is_lan_silenced(arbiter_key);
+    lan_link->arbiter_stable_key = stable_key;
+    lan_link->arbiter_device_key = arbiter_key;
+    lan_link->arbiter_generation.fetch_add(1, std::memory_order_acq_rel);
+    lan_link->lan_silenced.store(start_silenced, std::memory_order_release);
+    if (start_silenced) {
+      std::lock_guard input_lock(lan_link->input_mutex);
+      lan_link->pending_inputs.clear();
+      lan_link->pending_pen_inputs.clear();
+    }
+    bridge->links.emplace(lan_link->link_id, lan_link);
+  }
+  if (start_silenced_out != nullptr) {
+    *start_silenced_out = start_silenced;
+  }
+}
+
+void bind_arbiter_device_identity(DMBridge *bridge,
+                                  const std::string &usb_stable_key,
+                                  const std::string &lan_fingerprint) {
+  if (bridge == nullptr || usb_stable_key.empty() || lan_fingerprint.empty()) {
+    return;
+  }
+  const std::string lan_stable_key =
+      "lan:" + trim_and_collapse_lower(lan_fingerprint);
+  std::lock_guard lock(bridge->lan_mutex);
+  bridge->arbiter_usb_to_lan_bindings[usb_stable_key] = lan_stable_key;
+  bridge->arbiter_lan_to_usb_bindings[lan_stable_key] = usb_stable_key;
+}
+
+void register_and_attach_usb_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link) {
+  if (bridge == nullptr || usb_link == nullptr || usb_link->is_lan_link) {
+    return;
+  }
+  UsbDeviceIdentity identity{};
+  bool valid = false;
+  {
+    std::lock_guard snap_lock(usb_link->snapshot_mutex);
+    valid = usb_link->active_device_valid;
+    if (valid) {
+      identity = usb_link->active_device;
+    }
+  }
+  std::string key;
+  std::vector<SilencedLanTarget> silenced_targets;
+  {
+    std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
+    if (valid) {
+      register_usb_link_locked(bridge, usb_link, identity, true, &key,
+                               &silenced_targets);
+    } else {
+      if (usb_link->link_id == 0) {
+        usb_link->link_id = bridge->next_link_id++;
+      }
+      bridge->links.emplace(usb_link->link_id, usb_link);
+    }
+  }
+  finalize_silenced_lan_targets(bridge, key, silenced_targets);
+}
+
+void update_arbiter_usb_link_id(DMBridge *bridge,
+                                const std::shared_ptr<DeviceLink> &usb_link,
+                                std::uint64_t old_link_id,
+                                std::uint64_t new_link_id) {
+  if (bridge == nullptr || usb_link == nullptr || usb_link->is_lan_link ||
+      old_link_id == new_link_id) {
+    return;
+  }
+  std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
+  const auto rec_it = bridge->arbiter_records_by_link_id.find(old_link_id);
+  if (rec_it == bridge->arbiter_records_by_link_id.end() ||
+      rec_it->second.is_lan) {
+    return;
+  }
+  DMBridge::ArbiterLinkRecord moved = std::move(rec_it->second);
+  bridge->arbiter_records_by_link_id.erase(rec_it);
+  const std::string key = moved.arbiter_key;
+  moved.link_id = new_link_id;
+  bridge->arbiter_records_by_link_id[new_link_id] = std::move(moved);
+  auto &set = bridge->arbiter_usb_links_by_key[key];
+  set.erase(old_link_id);
+  set.insert(new_link_id);
+}
+
+void notify_arbiter_usb_connected(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link) {
+  if (bridge == nullptr || usb_link == nullptr || usb_link->is_lan_link) {
+    return;
+  }
+  UsbDeviceIdentity identity{};
+  {
+    std::lock_guard snap_lock(usb_link->snapshot_mutex);
+    if (!usb_link->active_device_valid) {
+      return;
+    }
+    identity = usb_link->active_device;
+  }
+  std::string key;
+  std::vector<SilencedLanTarget> silenced_targets;
+  {
+    std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
+    register_usb_link_locked(bridge, usb_link, identity, false, &key,
+                             &silenced_targets);
+  }
+  finalize_silenced_lan_targets(bridge, key, silenced_targets);
+}
+
+void notify_arbiter_usb_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link) {
+  if (bridge == nullptr || usb_link == nullptr || usb_link->is_lan_link) {
+    return;
+  }
+  std::string key;
+  struct ResumedTarget {
+    std::shared_ptr<DeviceLink> link;
+    std::uint64_t generation{0};
+  };
+  std::vector<ResumedTarget> resumed_targets;
+  {
+    std::scoped_lock lock(bridge->lan_mutex, bridge->links_mutex);
+    bool key_now_empty = false;
+    remove_arbiter_record_locked(bridge, usb_link->link_id, false, &key,
+                                 &key_now_empty);
+    if (key.empty()) {
+      return;
+    }
+    usb_link->arbiter_device_key.clear();
+    usb_link->arbiter_stable_key.clear();
+    if (!key_now_empty) {
+      return;
+    }
+    const auto action = bridge->transport_arbiter.on_usb_disconnected(key, true);
+    if (action == deskmate::lan::ArbiterAction::SwitchUsbToLan ||
+        action == deskmate::lan::ArbiterAction::ActivateLan) {
+      for (const auto &pair : bridge->links) {
+        const auto &other = pair.second;
+        if (other != nullptr && other->is_lan_link &&
+            other->arbiter_device_key == key) {
+          const std::uint64_t next_gen =
+              other->arbiter_generation.fetch_add(1,
+                                                  std::memory_order_acq_rel) +
+              1ULL;
+          other->lan_silenced.store(false, std::memory_order_release);
+          other->needs_keyframe.store(true, std::memory_order_release);
+          resumed_targets.push_back(ResumedTarget{other, next_gen});
+        }
+      }
+    }
+  }
+  for (const auto &target : resumed_targets) {
+    const auto &other = target.link;
+    publish_authoritative_link_intent(bridge, other);
+    other->wake_cv.notify_all();
+    other->log("[lan] resumed LAN stream after USB disconnect for " + key);
+  }
+}
+
+void notify_arbiter_lan_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &lan_link) {
+  if (bridge == nullptr || lan_link == nullptr || !lan_link->is_lan_link) {
+    return;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  std::string key;
+  bool key_now_empty = false;
+  remove_arbiter_record_locked(bridge, lan_link->link_id, true, &key,
+                               &key_now_empty);
+  if (key.empty()) {
+    return;
+  }
+  lan_link->arbiter_device_key.clear();
+  lan_link->arbiter_stable_key.clear();
+  if (key_now_empty) {
+    (void)bridge->transport_arbiter.on_lan_disconnected(key);
+  }
+}
+
+}  // namespace deskmate::macos_bridge
+
+extern "C" {
+
+int32_t dm_bridge_set_lan_enabled(DMBridge *bridge, int32_t enabled) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  const bool next = enabled != 0;
+  bridge->lan_enabled.store(next, std::memory_order_release);
+  if (next) {
+    if (!bridge->stop_requested.load(std::memory_order_acquire)) {
+      deskmate::macos_bridge::start_lan_services(bridge);
+    }
+  } else {
+    deskmate::macos_bridge::stop_lan_services(bridge);
+  }
+  return 0;
+}
+
+int32_t dm_bridge_get_lan_enabled(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return 0;
+  }
+  return bridge->lan_enabled.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+char *dm_bridge_lan_status_json(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return nullptr;
+  }
+  const std::string host_name =
+      deskmate::macos_bridge::effective_lan_host_name(bridge);
+  std::ostringstream json;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
+    const bool enabled = bridge->lan_enabled.load(std::memory_order_acquire);
+    const bool running =
+        bridge->lan_server != nullptr && bridge->lan_server->is_running();
+    const std::uint16_t tcp_port =
+        running ? bridge->lan_server->local_tcp_port()
+                : bridge->lan_tcp_port_override;
+    const std::uint16_t discovery_port =
+        bridge->lan_discovery.is_running()
+            ? bridge->lan_discovery.local_port()
+            : bridge->lan_discovery_udp_port_override;
+    if (bridge->lan_cached_local_ips.empty()) {
+      deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+    }
+    const std::string local_ip =
+        deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
+    std::vector<std::string> local_ips = bridge->lan_cached_local_ips;
+    if (local_ips.empty() && !local_ip.empty()) {
+      local_ips.push_back(local_ip);
+    }
+    const std::string host_fp = bridge->lan_identity_store.host_fingerprint();
+    const std::string pin =
+        bridge->lan_pairing != nullptr ? bridge->lan_pairing->current_pin() : "";
+    const bool pin_locked = bridge->lan_pairing != nullptr &&
+                            bridge->lan_pairing->is_pin_locked_out();
+    const std::uint64_t qr_remaining_s =
+        bridge->lan_pairing != nullptr
+            ? bridge->lan_pairing->qr_remaining_seconds()
+            : 0;
+    const std::string qr_uri =
+        (bridge->lan_pairing != nullptr && !local_ip.empty() && tcp_port > 0)
+            ? bridge->lan_pairing->build_pairing_qr_uri(
+                  local_ip, tcp_port, host_name, host_fp,
+                  bridge->lan_allow_loopback_override)
+            : "";
+    const auto trusted = bridge->lan_identity_store.trusted_devices();
+
+    json << "{\"enabled\":" << (enabled ? "true" : "false")
+         << ",\"running\":" << (running ? "true" : "false")
+         << ",\"tcpPort\":" << tcp_port
+         << ",\"discoveryPort\":" << discovery_port
+         << ",\"localIp\":\"" << deskmate::macos_bridge::json_escape(local_ip)
+         << "\""
+         << ",\"localIps\":[";
+    for (std::size_t i = 0; i < local_ips.size(); ++i) {
+      if (i > 0) {
+        json << ",";
+      }
+      json << "\"" << deskmate::macos_bridge::json_escape(local_ips[i]) << "\"";
+    }
+    json << "]"
+         << ",\"hostName\":\""
+         << deskmate::macos_bridge::json_escape(host_name) << "\""
+         << ",\"hostFingerprint\":\""
+         << deskmate::macos_bridge::json_escape(host_fp) << "\""
+         << ",\"pin\":\"" << deskmate::macos_bridge::json_escape(pin) << "\""
+         << ",\"pinLocked\":" << (pin_locked ? "true" : "false")
+         << ",\"qrRemainingSeconds\":" << qr_remaining_s
+         << ",\"qrUri\":\"" << deskmate::macos_bridge::json_escape(qr_uri)
+         << "\""
+         << ",\"trustedCount\":" << trusted.size()
+         << ",\"trustedDevices\":[";
+    for (std::size_t i = 0; i < trusted.size(); ++i) {
+      if (i > 0) {
+        json << ",";
+      }
+      json << "{\"fingerprint\":\""
+           << deskmate::macos_bridge::json_escape(trusted[i].fingerprint)
+           << "\",\"name\":\""
+           << deskmate::macos_bridge::json_escape(trusted[i].device_name)
+           << "\",\"lastSeenEpochS\":" << trusted[i].last_seen_epoch_s << "}";
+    }
+    json << "],\"error\":\""
+         << deskmate::macos_bridge::json_escape(bridge->lan_last_error)
+         << "\"}";
+  }
+
+  const std::string text = json.str();
+  auto *buffer = static_cast<char *>(std::malloc(text.size() + 1));
+  if (buffer == nullptr) {
+    return nullptr;
+  }
+  std::memcpy(buffer, text.c_str(), text.size() + 1);
+  return buffer;
+}
+
+int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  if (ip == nullptr || ip[0] == '\0') {
+    bridge->lan_selected_local_ip.clear();
+    (void)deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
+    return 0;
+  }
+  const std::string candidate(ip);
+  if (deskmate::lan::validate_lan_address(
+          candidate, bridge->lan_allow_loopback_override) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return -1;
+  }
+  if (bridge->lan_cached_local_ips.empty()) {
+    deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+  }
+  const auto &ips = bridge->lan_cached_local_ips;
+  if (std::find(ips.begin(), ips.end(), candidate) == ips.end()) {
+    return -1;
+  }
+  bridge->lan_selected_local_ip = candidate;
+  bridge->lan_cached_local_ip = candidate;
+  return 0;
+}
+
+int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
+  return bridge->lan_pairing->refresh_pairing() ? 0 : -1;
+}
+
+int32_t dm_bridge_lan_revoke_device(DMBridge *bridge, const char *fingerprint) {
+  if (bridge == nullptr || fingerprint == nullptr || fingerprint[0] == '\0') {
+    return -1;
+  }
+  bool revoked = false;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
+    revoked = bridge->lan_identity_store.revoke_device(fingerprint);
+  }
+  if (revoked) {
+    const auto links = deskmate::macos_bridge::snapshot_links(bridge);
+    for (const auto &link : links) {
+      if (link != nullptr && link->is_lan_link &&
+          link->lan_fingerprint == fingerprint) {
+        link->disconnect_requested.store(true);
+        link->wake_cv.notify_all();
+      }
+    }
+  }
+  return revoked ? 0 : -1;
+}
+
+int32_t dm_bridge_lan_clear_trusted_devices(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  bool ok = false;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    deskmate::macos_bridge::ensure_lan_identity_and_pairing_locked(bridge);
+    ok = bridge->lan_identity_store.clear_trusted_devices();
+  }
+  const auto links = deskmate::macos_bridge::snapshot_links(bridge);
+  for (const auto &link : links) {
+    if (link != nullptr && link->is_lan_link) {
+      link->disconnect_requested.store(true);
+      link->wake_cv.notify_all();
+    }
+  }
+  return ok ? 0 : -1;
+}
+
+int32_t dm_bridge_link_lan_metrics(DMBridge *bridge, uint64_t link_id,
+                                   DMLanLinkMetrics *out) {
+  if (bridge == nullptr || out == nullptr) {
+    return 0;
+  }
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::memset(out, 0, sizeof(*out));
+  out->is_lan = link->is_lan_link ? 1 : 0;
+  out->udp_active =
+      (link->is_lan_link && link->lan_udp_bound.load(std::memory_order_relaxed) &&
+       !link->lan_fallback_tcp.load(std::memory_order_relaxed))
+          ? 1
+          : 0;
+  out->fallback_tcp =
+      (link->is_lan_link &&
+       link->lan_fallback_tcp.load(std::memory_order_relaxed))
+          ? 1
+          : 0;
+  out->silenced_by_usb =
+      (link->is_lan_link && link->lan_silenced.load(std::memory_order_relaxed))
+          ? 1
+          : 0;
+  out->rtt_us = link->lan_rtt_us.load(std::memory_order_relaxed);
+  out->jitter_us = link->lan_jitter_us.load(std::memory_order_relaxed);
+  out->loss_ppm = link->lan_loss_ppm.load(std::memory_order_relaxed);
+  out->fec_recovered_frames =
+      link->lan_fec_recovered_frames.load(std::memory_order_relaxed);
+  out->unrecoverable_frames =
+      link->lan_unrecoverable_frames.load(std::memory_order_relaxed);
+  out->target_bitrate_kbps =
+      link->lan_target_bitrate_kbps.load(std::memory_order_relaxed);
+  out->udp_frames_sent =
+      link->lan_udp_frames_sent.load(std::memory_order_relaxed);
+  out->tcp_fallback_frames =
+      link->lan_tcp_fallback_frames.load(std::memory_order_relaxed);
+  out->udp_bytes_sent =
+      link->lan_udp_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_data_bytes_sent =
+      link->lan_udp_data_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_fec_bytes_sent =
+      link->lan_udp_fec_bytes_sent.load(std::memory_order_relaxed);
+  out->udp_datagrams_sent =
+      link->lan_udp_datagrams_sent.load(std::memory_order_relaxed);
+  out->udp_frames_failed =
+      link->lan_udp_frames_failed.load(std::memory_order_relaxed);
+  out->udp_partial_bytes_sent =
+      link->lan_udp_partial_bytes_sent.load(std::memory_order_relaxed);
+  out->fallback_no_bind_frames =
+      link->lan_fallback_no_bind_frames.load(std::memory_order_relaxed);
+  out->fallback_config_frames =
+      link->lan_fallback_config_frames.load(std::memory_order_relaxed);
+  out->fallback_frame_too_large_frames =
+      link->lan_fallback_frame_too_large_frames.load(std::memory_order_relaxed);
+  out->fallback_session_gate_frames =
+      link->lan_fallback_session_gate_frames.load(std::memory_order_relaxed);
+  out->fallback_stream_mismatch_frames =
+      link->lan_fallback_stream_mismatch_frames.load(std::memory_order_relaxed);
+  out->fallback_send_error_frames =
+      link->lan_fallback_send_error_frames.load(std::memory_order_relaxed);
+  out->fallback_attempts =
+      link->lan_fallback_attempts.load(std::memory_order_relaxed);
+  out->fallback_tcp_queued_frames =
+      link->lan_fallback_tcp_queued_frames.load(std::memory_order_relaxed);
+  out->fallback_tcp_rejected_frames =
+      link->lan_fallback_tcp_rejected_frames.load(std::memory_order_relaxed);
+  out->fallback_resolved_attempts =
+      link->lan_fallback_resolved_attempts.load(std::memory_order_relaxed);
+  return 1;
+}
+
+int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
+                                               uint64_t link_id,
+                                               int32_t *capture_out,
+                                               int32_t *input_out,
+                                               uint64_t *generation_out) {
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  std::lock_guard intent_lock(link->intent_dispatch_mutex);
+  if (capture_out != nullptr) {
+    *capture_out =
+        link->last_dispatched_capture_intent.load(std::memory_order_acquire);
+  }
+  if (input_out != nullptr) {
+    *input_out =
+        link->last_dispatched_input_intent.load(std::memory_order_acquire);
+  }
+  if (generation_out != nullptr) {
+    *generation_out = link->has_dispatched_intent
+                          ? link->last_dispatched_intent_gen
+                          : link->arbiter_generation.load(
+                                std::memory_order_acquire);
+  }
+  return link->has_dispatched_intent ? 1 : 0;
+}
+
+int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id) {
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr || !link->is_lan_link) {
+    return 0;
+  }
+  return link->lan_silenced.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+uint64_t dm_bridge_arbiter_generation_for_link(DMBridge *bridge,
+                                               uint64_t link_id) {
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  return link->arbiter_generation.load(std::memory_order_acquire);
+}
+
+int32_t dm_bridge_is_lan_input_generation_valid(DMBridge *bridge,
+                                                uint64_t link_id,
+                                                uint64_t generation) {
+  auto link = deskmate::macos_bridge::find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  if (!link->is_lan_link) {
+    return 1;
+  }
+  std::lock_guard lan_lock(bridge->lan_mutex);
+  if (link->lan_silenced.load(std::memory_order_acquire)) {
+    return 0;
+  }
+  return link->arbiter_generation.load(std::memory_order_acquire) == generation
+             ? 1
+             : 0;
+}
+
+void dm_bridge_set_lan_test_config(DMBridge *bridge,
+                                   const char *trust_store_path,
+                                   uint16_t tcp_port, uint16_t udp_video_port,
+                                   uint16_t discovery_udp_port,
+                                   int32_t allow_loopback,
+                                   uint32_t pbkdf2_iterations) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  if (trust_store_path != nullptr && trust_store_path[0] != '\0') {
+    bridge->lan_trust_store_path_override = trust_store_path;
+  }
+  bridge->lan_tcp_port_override = tcp_port;
+  bridge->lan_udp_video_port_override = udp_video_port;
+  bridge->lan_discovery_udp_port_override = discovery_udp_port;
+  bridge->lan_allow_loopback_override = (allow_loopback != 0);
+  if (pbkdf2_iterations > 0) {
+    bridge->lan_pbkdf2_iterations_override = pbkdf2_iterations;
+  }
+}
+
+}  // extern "C"

@@ -2,438 +2,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-struct TouchContactSample: Equatable {
-    let id: Int
-    let x: Float
-    let y: Float
-}
-
-enum TouchScrollPhase: Equatable {
-    case began
-    case changed
-    case ended
-}
-
-enum TouchMomentumPhase: Equatable {
-    case none
-    case begin
-    case continuous
-    case end
-}
-
-enum TouchGesturePhase: Equatable {
-    case began
-    case changed
-    case ended
-}
-
-protocol TouchInputSink: AnyObject {
-    func warpCursor(to point: CGPoint)
-    func currentCursorLocation() -> CGPoint?
-    func postMouse(
-        type: CGEventType,
-        at point: CGPoint,
-        button: CGMouseButton,
-        deltaX: Int64,
-        deltaY: Int64,
-        clickState: Int64
-    )
-    func postScroll(
-        at point: CGPoint,
-        deltaX: Int32,
-        deltaY: Int32,
-        phase: TouchScrollPhase,
-        momentumPhase: TouchMomentumPhase
-    )
-    func postMagnify(
-        at point: CGPoint,
-        magnification: Double,
-        phase: TouchGesturePhase
-    )
-    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags)
-    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool)
-    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode)
-    func postConsumerKey(usage: UInt32, down: Bool)
-    func desktopUnionBounds(fallback: CGRect) -> CGRect
-    func virtualHIDAvailable(for mode: TouchInputMode) -> Bool
-    func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool
-    func resetVirtualHID()
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint)
-    func postTabletPoint(
-        phase: DMPenPhase,
-        at point: CGPoint,
-        pressure: Double,
-        tiltX: Double,
-        tiltY: Double,
-        buttons: UInt32,
-        isEraser: Bool,
-        useSecondaryButton: Bool,
-        clickState: Int64,
-        deviceID: UInt64
-    )
-}
-
-extension TouchInputSink {
-    func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase) {
-        postScroll(at: point, deltaX: deltaX, deltaY: deltaY, phase: phase, momentumPhase: .none)
-    }
-    func postMagnify(at point: CGPoint, magnification: Double, phase: TouchGesturePhase) {}
-    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {}
-    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {}
-    func postConsumerKey(usage: UInt32, down: Bool) {}
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint) {}
-    func postTabletPoint(
-        phase: DMPenPhase,
-        at point: CGPoint,
-        pressure: Double,
-        tiltX: Double,
-        tiltY: Double,
-        buttons: UInt32,
-        isEraser: Bool,
-        useSecondaryButton: Bool,
-        clickState: Int64,
-        deviceID: UInt64
-    ) {}
-}
-
-final class LiveTouchInputSink: TouchInputSink {
-    private let eventSource = CGEventSource(stateID: .hidSystemState)
-    private var hidSession: DMVirtualHIDSession?
-    private var hidSessionMode: DMVirtualHIDMode?
-    private var mouseEventNumber: Int64 = 1
-
-    init() {
-        eventSource?.localEventsSuppressionInterval = 0.0
-    }
-
-    func warpCursor(to point: CGPoint) {
-        CGWarpMouseCursorPosition(point)
-    }
-
-    func currentCursorLocation() -> CGPoint? {
-        CGEvent(source: nil)?.location
-    }
-
-    func postMouse(
-        type: CGEventType,
-        at point: CGPoint,
-        button: CGMouseButton,
-        deltaX: Int64,
-        deltaY: Int64,
-        clickState: Int64
-    ) {
-        guard let event = CGEvent(
-            mouseEventSource: eventSource,
-            mouseType: type,
-            mouseCursorPosition: point,
-            mouseButton: button
-        ) else {
-            return
-        }
-        if type == .leftMouseDown || type == .rightMouseDown {
-            mouseEventNumber &+= 1
-        }
-        if type != .mouseMoved {
-            event.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
-        }
-        if type == .leftMouseDown || type == .leftMouseDragged {
-            event.setDoubleValueField(.mouseEventPressure, value: 1.0)
-        } else if type == .leftMouseUp {
-            event.setDoubleValueField(.mouseEventPressure, value: 0.0)
-        }
-        if deltaX != 0 || deltaY != 0 {
-            event.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
-            event.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
-        }
-        if clickState > 0 {
-            event.setIntegerValueField(.mouseEventClickState, value: clickState)
-        }
-        event.post(tap: .cghidEventTap)
-    }
-
-    func postScroll(
-        at point: CGPoint,
-        deltaX: Int32,
-        deltaY: Int32,
-        phase: TouchScrollPhase,
-        momentumPhase: TouchMomentumPhase = .none
-    ) {
-        guard let scroll = CGEvent(
-            scrollWheelEvent2Source: eventSource,
-            units: .pixel,
-            wheelCount: 2,
-            wheel1: deltaY,
-            wheel2: deltaX,
-            wheel3: 0
-        ) else {
-            return
-        }
-        scroll.location = point
-        scroll.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        if momentumPhase == .none {
-            let cgPhase: Int64
-            switch phase {
-            case .began: cgPhase = Int64(CGScrollPhase.began.rawValue)
-            case .changed: cgPhase = Int64(CGScrollPhase.changed.rawValue)
-            case .ended: cgPhase = Int64(CGScrollPhase.ended.rawValue)
-            }
-            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: cgPhase)
-            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
-        } else {
-            let cgMom: Int64
-            switch momentumPhase {
-            case .none: cgMom = 0
-            case .begin: cgMom = Int64(CGMomentumScrollPhase.begin.rawValue)
-            case .continuous: cgMom = Int64(CGMomentumScrollPhase.continuous.rawValue)
-            case .end: cgMom = Int64(CGMomentumScrollPhase.end.rawValue)
-            }
-            scroll.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
-            scroll.setIntegerValueField(.scrollWheelEventMomentumPhase, value: cgMom)
-        }
-        scroll.post(tap: .cghidEventTap)
-    }
-
-    func postMagnify(at point: CGPoint, magnification: Double, phase: TouchGesturePhase) {
-        guard let event = CGEvent(source: eventSource),
-              let gestureType = CGEventType(rawValue: 29),
-              let subtypeField = CGEventField(rawValue: 110),
-              let magField = CGEventField(rawValue: 113),
-              let phaseField = CGEventField(rawValue: 132) else {
-            return
-        }
-        // CGEvent type 29 (kCGEventGesture) with subtype 8 decodes to
-        // NSEventType.magnify (30) carrying magnification delta (113) and phase (132).
-        event.type = gestureType
-        event.location = point
-        event.setIntegerValueField(subtypeField, value: 8)
-        event.setDoubleValueField(magField, value: phase == .changed ? magnification : 0.0)
-        let cgPhase: CGGesturePhase
-        switch phase {
-        case .began: cgPhase = .began
-        case .changed: cgPhase = .changed
-        case .ended: cgPhase = .ended
-        }
-        event.setIntegerValueField(phaseField, value: Int64(cgPhase.rawValue))
-        event.post(tap: .cghidEventTap)
-    }
-
-    func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
-        guard let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
-            return
-        }
-        keyDown.flags = modifiers
-        keyUp.flags = modifiers
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
-    }
-
-    func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {
-        guard let keyEvent = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) else {
-            return
-        }
-        keyEvent.flags = modifiers
-        keyEvent.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
-        keyEvent.post(tap: .cghidEventTap)
-    }
-
-    func postModifierFlags(_ modifiers: CGEventFlags, keyCode: CGKeyCode) {
-        guard let flagEvent = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) else {
-            return
-        }
-        flagEvent.type = .flagsChanged
-        flagEvent.flags = modifiers
-        flagEvent.post(tap: .cghidEventTap)
-    }
-
-    func postConsumerKey(usage: UInt32, down: Bool) {
-        if usage == 0x20A || usage == 0x065 {
-            if down {
-                postShortcut(keyCode: 21 /* 4 */, modifiers: [.maskCommand, .maskShift])
-            }
-            return
-        }
-        let nxKeyType: Int?
-        switch usage {
-        case 0xE9: nxKeyType = 0   // NX_KEYTYPE_SOUND_UP
-        case 0xEA: nxKeyType = 1   // NX_KEYTYPE_SOUND_DOWN
-        case 0x6F: nxKeyType = 2   // NX_KEYTYPE_BRIGHTNESS_UP
-        case 0x70: nxKeyType = 3   // NX_KEYTYPE_BRIGHTNESS_DOWN
-        case 0xE2: nxKeyType = 7   // NX_KEYTYPE_MUTE
-        case 0xCD: nxKeyType = 16  // NX_KEYTYPE_PLAY
-        case 0xB5: nxKeyType = 17  // NX_KEYTYPE_NEXT
-        case 0xB6: nxKeyType = 18  // NX_KEYTYPE_PREVIOUS
-        default: nxKeyType = nil
-        }
-        guard let nxKeyType else { return }
-        let keyState = down ? 0x0A : 0x0B
-        let data1 = (nxKeyType << 16) | (keyState << 8)
-        let modFlags = NSEvent.ModifierFlags(rawValue: down ? 0x0A00 : 0x0B00)
-        guard let event = NSEvent.otherEvent(
-            with: .systemDefined,
-            location: .zero,
-            modifierFlags: modFlags,
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: 0,
-            context: nil,
-            subtype: 8,
-            data1: data1,
-            data2: -1
-        ), let cgEvent = event.cgEvent else {
-            return
-        }
-        cgEvent.post(tap: .cghidEventTap)
-    }
-
-    func desktopUnionBounds(fallback: CGRect) -> CGRect {
-        let ids = DisplayInventory.onlineDisplayIDs()
-        guard !ids.isEmpty else { return fallback }
-        var union = CGRect.null
-        for id in ids {
-            let bounds = CGDisplayBounds(id)
-            if !bounds.isEmpty {
-                union = union.isNull ? bounds : union.union(bounds)
-            }
-        }
-        return union.isNull || union.isEmpty ? fallback : union
-    }
-
-    func virtualHIDAvailable(for mode: TouchInputMode) -> Bool {
-        guard mode.usesVirtualHIDWhenAvailable else { return false }
-        let info = DMVirtualHIDSession.probeCapability()
-        return (info["available"] as? Bool) ?? false
-    }
-
-    func sendVirtualHID(mode: TouchInputMode, contacts: [TouchContactSample], primaryButton: Bool) -> Bool {
-        let targetMode: DMVirtualHIDMode
-        switch mode {
-        case .nativeTouch:
-            targetMode = .touchScreen
-        case .virtualTrackpad:
-            targetMode = .trackpad
-        default:
-            return false
-        }
-
-        if hidSessionMode != targetMode {
-            hidSession?.invalidate()
-            hidSession = nil
-            hidSessionMode = nil
-        }
-        if hidSession == nil {
-            hidSession = try? DMVirtualHIDSession.create(mode: targetMode)
-            if hidSession != nil {
-                hidSessionMode = targetMode
-            }
-        }
-        guard let hidSession else { return false }
-
-        var rawContacts = contacts.prefix(10).map { contact -> DMVirtualHIDContact in
-            let clampedX = UInt16((min(max(contact.x, 0), 1) * 32767.0).rounded())
-            let clampedY = UInt16((min(max(contact.y, 0), 1) * 32767.0).rounded())
-            return DMVirtualHIDContact(
-                contactID: UInt8(clamping: max(0, contact.id)),
-                active: 1,
-                x: clampedX,
-                y: clampedY
-            )
-        }
-        return rawContacts.withUnsafeMutableBufferPointer { buffer in
-            hidSession.sendContacts(buffer.baseAddress, count: buffer.count, primaryButton: primaryButton)
-        }
-    }
-
-    func resetVirtualHID() {
-        hidSession?.invalidate()
-        hidSession = nil
-        hidSessionMode = nil
-    }
-
-    func postTabletProximity(entering: Bool, isEraser: Bool, deviceID: UInt64, at point: CGPoint) {
-        guard let event = CGEvent(source: eventSource) else { return }
-        event.type = .tabletProximity
-        event.location = point
-        event.setIntegerValueField(.tabletProximityEventVendorID, value: 0x056A)
-        event.setIntegerValueField(.tabletProximityEventTabletID, value: 1)
-        event.setIntegerValueField(.tabletProximityEventPointerID, value: 1)
-        event.setIntegerValueField(.tabletProximityEventDeviceID, value: Int64(bitPattern: deviceID))
-        event.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 1)
-        event.setIntegerValueField(.tabletProximityEventVendorPointerType, value: isEraser ? 0x080A : 0x0802)
-        event.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x0FFF)
-        event.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
-        event.setIntegerValueField(.tabletProximityEventPointerType, value: isEraser ? 3 : 1)
-        event.post(tap: .cghidEventTap)
-    }
-
-    func postTabletPoint(
-        phase: DMPenPhase,
-        at point: CGPoint,
-        pressure: Double,
-        tiltX: Double,
-        tiltY: Double,
-        buttons: UInt32,
-        isEraser: Bool,
-        useSecondaryButton: Bool,
-        clickState: Int64,
-        deviceID: UInt64
-    ) {
-        let mouseType: CGEventType
-        let button: CGMouseButton = useSecondaryButton ? .right : .left
-        switch phase {
-        case .hoverEnter, .hoverMove, .hoverExit:
-            mouseType = .mouseMoved
-        case .down:
-            mouseType = useSecondaryButton ? .rightMouseDown : .leftMouseDown
-        case .move:
-            mouseType = useSecondaryButton ? .rightMouseDragged : .leftMouseDragged
-        case .up, .cancel:
-            mouseType = useSecondaryButton ? .rightMouseUp : .leftMouseUp
-        }
-        guard let event = CGEvent(
-            mouseEventSource: eventSource,
-            mouseType: mouseType,
-            mouseCursorPosition: point,
-            mouseButton: button
-        ) else {
-            return
-        }
-        if mouseType == .leftMouseDown || mouseType == .rightMouseDown {
-            mouseEventNumber &+= 1
-        }
-        if mouseType != .mouseMoved {
-            event.setIntegerValueField(.mouseEventNumber, value: mouseEventNumber)
-        }
-        if clickState > 0 && mouseType != .mouseMoved {
-            event.setIntegerValueField(.mouseEventClickState, value: clickState)
-        }
-        let clampedPressure = min(max(pressure, 0.0), 1.0)
-        let normTiltX = min(max(tiltX / 90.0, -1.0), 1.0)
-        let normTiltY = min(max(tiltY / 90.0, -1.0), 1.0)
-        // NX_SUBTYPE_TABLET_POINT == 1
-        event.setIntegerValueField(.mouseEventSubtype, value: 1)
-        event.setDoubleValueField(.mouseEventPressure, value: clampedPressure)
-        event.setDoubleValueField(.tabletEventPointPressure, value: clampedPressure)
-        event.setDoubleValueField(.tabletEventTiltX, value: normTiltX)
-        event.setDoubleValueField(.tabletEventTiltY, value: normTiltY)
-        event.setIntegerValueField(.tabletEventPointButtons, value: Int64(buttons))
-        event.setIntegerValueField(.tabletEventDeviceID, value: Int64(bitPattern: deviceID))
-        event.setIntegerValueField(.tabletEventPointX, value: Int64(point.x.rounded()))
-        event.setIntegerValueField(.tabletEventPointY, value: Int64(point.y.rounded()))
-        event.setIntegerValueField(.tabletEventPointZ, value: 0)
-        if isEraser {
-            event.setIntegerValueField(.tabletProximityEventPointerType, value: 3)
-        }
-        event.post(tap: .cghidEventTap)
-    }
-
-    static func probeCapabilityDetail() -> (available: Bool, detail: String) {
-        let info = DMVirtualHIDSession.probeCapability()
-        let available = (info["available"] as? Bool) ?? false
-        let detail = (info["detail"] as? String) ?? ""
-        return (available, detail)
-    }
-}
-
 /// Stateful 4-mode multi-touch interpreter running on normalized tablet input.
 final class TouchInputEngine {
     private struct ActiveContact {
@@ -497,14 +65,12 @@ final class TouchInputEngine {
     private var scrollRemainderX: Double = 0
     private var scrollRemainderY: Double = 0
 
-    private var multiSwipeActive = false
-    private var multiSwipeFingerCount = 0
-    private var multiSwipeStartCentroid: (x: Float, y: Float) = (0, 0)
-    private var multiSwipeTriggered = false
+    private let multiFingerRouter: MultiFingerGestureRouter
+    private var multiFingerDragActive = false
 
     private var virtualHIDActive = false
     private var virtualHIDActiveMode: TouchInputMode?
-    private let quartzTrackpad = QuartzTrackpadSurfaceState()
+    private let quartzTrackpad: QuartzTrackpadSurfaceState
     var isDrawingTabletMode: Bool = false {
         didSet {
             quartzTrackpad.suppressTapAndSystemGestures = isDrawingTabletMode
@@ -538,9 +104,35 @@ final class TouchInputEngine {
         quartzTrackpad.hasActiveMomentum
     }
 
-    init(sink: TouchInputSink, mode: TouchInputMode = .compatibleGestures) {
+    var multiFingerGestureMode: MultiFingerGestureMode {
+        get { multiFingerRouter.mode }
+        set {
+            multiFingerRouter.mode = newValue
+            quartzTrackpad.multiFingerGestureMode = newValue
+        }
+    }
+
+    init(
+        sink: TouchInputSink,
+        mode: TouchInputMode = .compatibleGestures,
+        multiFingerGestureMode: MultiFingerGestureMode = .auto,
+        preferencesProvider: MacTrackpadPreferencesProvider = SystemMacTrackpadPreferencesProvider(),
+        gestureExecutor: MacSystemGestureExecutor = SystemMacGestureExecutor()
+    ) {
         self.sink = sink
         self.currentMode = mode
+        self.multiFingerRouter = MultiFingerGestureRouter(
+            mode: multiFingerGestureMode,
+            preferencesProvider: preferencesProvider,
+            executor: gestureExecutor
+        )
+        self.quartzTrackpad = QuartzTrackpadSurfaceState(
+            multiFingerRouter: MultiFingerGestureRouter(
+                mode: multiFingerGestureMode,
+                preferencesProvider: preferencesProvider,
+                executor: gestureExecutor
+            )
+        )
     }
 
     var mode: TouchInputMode {
@@ -643,7 +235,7 @@ final class TouchInputEngine {
         let isSingleFingerTouch = isTouchPointer && !event.isCanvasTouch && event.reportedContactCount <= 1
         let isActiveMultitouchGesture =
             contacts.count >= 2 || twoFingerActive || twoFingerDidScroll ||
-            multiSwipeActive || maxFingersInGesture >= 2 || canvasTouchActive
+            multiFingerRouter.isActive || maxFingersInGesture >= 2 || canvasTouchActive
         if isSingleFingerTouch && !isActiveMultitouchGesture && isPenPalmProtected(at: effectiveTime) {
             releaseResidualSingleFingerPress(displayBounds: displayBounds)
             return false
@@ -744,12 +336,12 @@ final class TouchInputEngine {
         switch currentMode {
         case .compatibleGestures:
             if let pending = pendingSingle, (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: now)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: now)
             }
         case .nativeTouch:
             if !sink.virtualHIDAvailable(for: .nativeTouch),
                let pending = pendingSingle, (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: now)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: now)
             }
         case .virtualTrackpad:
             // Handled by quartzTrackpad.tick(...) above.
@@ -839,6 +431,10 @@ final class TouchInputEngine {
         }
 
         let point = mapPoint(event.x, event.y, in: displayBounds)
+
+        if isHoverOrActive {
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds)
+        }
 
         if !penInProximity || penIsEraser != isEraser {
             if penInProximity {
@@ -994,7 +590,8 @@ final class TouchInputEngine {
             sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
             twoFingerDidScroll = false
         }
-        if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
+        let wasMultiDragging = multiFingerRouter.reset()
+        if singleDragging || trackpadLatchDragging || legacyPrimaryDown || multiFingerDragActive || wasMultiDragging {
             sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         }
         if virtualHIDActive {
@@ -1008,6 +605,7 @@ final class TouchInputEngine {
         gestureCooldownUntilZero = false
         pendingSingle = nil
         singleDragging = false
+        multiFingerDragActive = false
         trackpadLatchDragging = false
         trackpadCursor = nil
         trackpadLastNorm = nil
@@ -1016,9 +614,6 @@ final class TouchInputEngine {
         twoFingerLockedPinch = false
         canvasTouchActive = false
         canvasPrevDistPts = 0
-        multiSwipeActive = false
-        multiSwipeFingerCount = 0
-        multiSwipeTriggered = false
         scrollRemainderX = 0
         scrollRemainderY = 0
     }
@@ -1036,7 +631,7 @@ final class TouchInputEngine {
 
     private func releaseResidualSingleFingerPress(displayBounds: CGRect?) {
         guard contacts.count <= 1 && !twoFingerActive && !twoFingerDidScroll &&
-              !multiSwipeActive && !canvasTouchActive && maxFingersInGesture <= 1 else {
+              !multiFingerRouter.isActive && !canvasTouchActive && maxFingersInGesture <= 1 else {
             return
         }
         if singleDragging || trackpadLatchDragging || legacyPrimaryDown {
@@ -1104,7 +699,7 @@ final class TouchInputEngine {
             return evaluateRelativeTrackpadFrame(displayBounds: displayBounds, now: now)
         case .nativeTouch:
             if sink.virtualHIDAvailable(for: .nativeTouch) {
-                return dispatchNativeTouchHID(displayBounds: displayBounds)
+                return dispatchNativeTouchHID(displayBounds: displayBounds, now: now)
             }
             return evaluateCompatibleGesturesFrame(displayBounds: displayBounds, now: now)
         }
@@ -1159,9 +754,7 @@ final class TouchInputEngine {
             twoFingerDidScroll = false
             scrollRemainderX = 0
             scrollRemainderY = 0
-            sink.warpCursor(to: targetPoint)
-            sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-            lastCursorPoint = targetPoint
+            ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds, alwaysWarp: true)
             return true
         }
 
@@ -1174,9 +767,7 @@ final class TouchInputEngine {
         if !twoFingerDidScroll && (twoFingerLockedPinch || (distChangePts > 14.0 && distChangePts > centerPts * 1.15)) {
             twoFingerLockedPinch = true
             if !canvasMagnifyActive {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                lastCursorPoint = targetPoint
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds, alwaysWarp: true)
                 sink.postMagnify(at: targetPoint, magnification: 0.0, phase: .began)
                 canvasMagnifyActive = true
             }
@@ -1200,10 +791,7 @@ final class TouchInputEngine {
             twoFingerPrevMidNorm = (mx, my)
             canvasPrevDistPts = distPts
 
-            if lastCursorPoint == nil || !displayBounds.contains(lastCursorPoint!) {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-            }
+            ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
             lastCursorPoint = targetPoint
 
             scrollRemainderY += Double(dyNorm) * Double(displayBounds.height) * 1.25
@@ -1224,7 +812,61 @@ final class TouchInputEngine {
 
     // MARK: - Mode 1: Native Touch Screen (IOHIDUserDevice)
 
-    private func dispatchNativeTouchHID(displayBounds: CGRect) -> Bool {
+    private func dispatchNativeTouchHID(displayBounds: CGRect, now: TimeInterval) -> Bool {
+        let count = contacts.count
+        if count == 0 {
+            _ = multiFingerRouter.reset()
+            gestureCooldownUntilZero = false
+            maxFingersInGesture = 0
+            let hadHID = virtualHIDActive
+            virtualHIDActive = false
+            virtualHIDActiveMode = nil
+            if hadHID {
+                return sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+            }
+            return true
+        }
+
+        if gestureCooldownUntilZero {
+            return true
+        }
+
+        if count >= 3 {
+            let active = Array(contacts.values)
+            let cx = Double(active.reduce(Float(0)) { $0 + $1.normX }) / Double(active.count)
+            let cy = Double(active.reduce(Float(0)) { $0 + $1.normY }) / Double(active.count)
+            let step = multiFingerRouter.processFrame(
+                contactCount: count,
+                centroidX: cx,
+                centroidY: cy,
+                timestamp: now,
+                allowThreeFingerDrag: false,
+                onBeforeSystemGesture: { [self] in
+                    if self.virtualHIDActive {
+                        _ = self.sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+                        self.virtualHIDActive = false
+                        self.virtualHIDActiveMode = nil
+                    }
+                }
+            )
+            switch step {
+            case .triggered, .cooldown:
+                gestureCooldownUntilZero = true
+                return true
+            case .pendingStabilization:
+                if virtualHIDActive {
+                    _ = sink.sendVirtualHID(mode: .nativeTouch, contacts: [], primaryButton: false)
+                    virtualHIDActive = false
+                    virtualHIDActiveMode = nil
+                }
+                return true
+            default:
+                break
+            }
+        } else if multiFingerRouter.isActive {
+            _ = multiFingerRouter.reset()
+        }
+
         let unionBounds = sink.desktopUnionBounds(fallback: displayBounds)
         let samples = contacts.values
             .sorted { $0.id < $1.id }
@@ -1237,9 +879,6 @@ final class TouchInputEngine {
             }
         virtualHIDActive = !samples.isEmpty
         virtualHIDActiveMode = virtualHIDActive ? .nativeTouch : nil
-        if contacts.isEmpty {
-            maxFingersInGesture = 0
-        }
         return sink.sendVirtualHID(mode: .nativeTouch, contacts: samples, primaryButton: false)
     }
 
@@ -1248,6 +887,12 @@ final class TouchInputEngine {
     private func dispatchVirtualTrackpadHID(displayBounds: CGRect, now: TimeInterval) -> Bool {
         let count = contacts.count
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             let hadState = virtualHIDActive || trackpadLatchDragging
             pendingSingle = nil
             trackpadLatchDragging = false
@@ -1258,6 +903,38 @@ final class TouchInputEngine {
             if hadState {
                 return sink.sendVirtualHID(mode: .virtualTrackpad, contacts: [], primaryButton: false)
             }
+            return true
+        }
+
+        if gestureCooldownUntilZero {
+            return true
+        }
+
+        if count >= 3 {
+            pendingSingle = nil
+            trackpadLatchDragging = false
+            let flushHID: () -> Void = { [self] in
+                if self.virtualHIDActive {
+                    _ = self.sink.sendVirtualHID(mode: .virtualTrackpad, contacts: [], primaryButton: false)
+                    self.virtualHIDActive = false
+                    self.virtualHIDActiveMode = nil
+                }
+            }
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: true,
+                beforeAction: flushHID
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
+            gestureCooldownUntilZero = true
             return true
         }
 
@@ -1303,6 +980,12 @@ final class TouchInputEngine {
         let count = contacts.count
 
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             if twoFingerDidScroll {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended)
@@ -1317,12 +1000,12 @@ final class TouchInputEngine {
                       !gestureCooldownUntilZero, maxFingersInGesture <= 1,
                       (now - pending.startTime) < 0.26 {
                 let cursor = currentTrackpadCursor(in: displayBounds)
-                performLeftClick(at: cursor, now: now)
+                performLeftClick(at: cursor, displayBounds: displayBounds, now: now)
             } else if twoFingerActive, maxFingersInGesture == 2, !gestureCooldownUntilZero,
                       !twoFingerDidScroll, !twoFingerLockedPinch,
                       (now - twoFingerStartTime) < 0.30 {
                 let cursor = currentTrackpadCursor(in: displayBounds)
-                performRightClick(at: cursor)
+                performRightClick(at: cursor, displayBounds: displayBounds)
             }
             resetGestureTrackingOnly()
             return true
@@ -1343,7 +1026,21 @@ final class TouchInputEngine {
             endTwoFingerScrollIfNeeded(at: currentTrackpadCursor(in: displayBounds))
             twoFingerActive = false
             twoFingerLockedPinch = false
-            return handleMultiFingerSwipe(count: count)
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: true
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
         }
 
         if count == 2 {
@@ -1435,6 +1132,12 @@ final class TouchInputEngine {
         let count = contacts.count
 
         if count == 0 {
+            let wasMultiDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasMultiDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+            }
             if twoFingerDidScroll {
                 let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
                 sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended)
@@ -1445,12 +1148,12 @@ final class TouchInputEngine {
                 sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 singleDragging = false
             } else if let pending = pendingSingle, !gestureCooldownUntilZero, maxFingersInGesture <= 1 {
-                performLeftClick(at: pending.startPoint, now: now)
+                performLeftClick(at: pending.startPoint, displayBounds: displayBounds, now: now)
             } else if twoFingerActive, maxFingersInGesture == 2, !gestureCooldownUntilZero,
                       !twoFingerDidScroll, !twoFingerLockedPinch,
                       (now - twoFingerStartTime) < 0.30 {
                 let tapPt = mapPoint(twoFingerStartMidNorm.x, twoFingerStartMidNorm.y, in: displayBounds)
-                performRightClick(at: tapPt)
+                performRightClick(at: tapPt, displayBounds: displayBounds)
             }
             resetGestureTrackingOnly()
             return true
@@ -1470,7 +1173,21 @@ final class TouchInputEngine {
             endTwoFingerScrollIfNeeded(at: lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY))
             twoFingerActive = false
             twoFingerLockedPinch = false
-            return handleMultiFingerSwipe(count: count)
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: true,
+                isTrackpadCoords: false
+            )
+        } else if multiFingerDragActive || multiFingerRouter.isActive {
+            let wasDragging = multiFingerRouter.reset()
+            if multiFingerDragActive || wasDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
         }
 
         if count == 2 {
@@ -1508,7 +1225,7 @@ final class TouchInputEngine {
         } else if let pending = pendingSingle, pending.id == c.id {
             let travel = hypot(point.x - pending.startPoint.x, point.y - pending.startPoint.y)
             if travel >= 8.0 || (now - pending.startTime) >= 0.045 {
-                commitSinglePressIfNeeded(now: pending.startTime)
+                commitSinglePressIfNeeded(displayBounds: displayBounds, now: pending.startTime)
                 if singleDragging && point != pending.startPoint {
                     let dx = Int64((point.x - pending.startPoint.x).rounded())
                     let dy = Int64((point.y - pending.startPoint.y).rounded())
@@ -1529,12 +1246,10 @@ final class TouchInputEngine {
         return true
     }
 
-    private func commitSinglePressIfNeeded(now: TimeInterval) {
+    private func commitSinglePressIfNeeded(displayBounds: CGRect, now: TimeInterval) {
         guard let pending = pendingSingle, !singleDragging else { return }
         clickCount = nextClickCount(at: pending.startPoint, now: now)
-        lastCursorPoint = pending.startPoint
-        sink.warpCursor(to: pending.startPoint)
-        sink.postMouse(type: .mouseMoved, at: pending.startPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+        ensureCursorInDisplay(at: pending.startPoint, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .leftMouseDown, at: pending.startPoint, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         singleDragging = true
         pendingSingle = nil
@@ -1575,6 +1290,10 @@ final class TouchInputEngine {
 
         if !twoFingerDidScroll && (twoFingerLockedPinch || (distChangePts > 22.0 && distChangePts > centerPts * 1.25)) {
             twoFingerLockedPinch = true
+            if scrollLocation == nil {
+                let targetPoint = mapPoint(mx, my, in: displayBounds)
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
+            }
             if twoFingerPinchRefDistNorm > 0.001 {
                 let ratio = normDist / twoFingerPinchRefDistNorm
                 let delta = normDist - twoFingerPinchRefDistNorm
@@ -1597,10 +1316,8 @@ final class TouchInputEngine {
             twoFingerPrevMidNorm = (mx, my)
 
             let targetPoint = scrollLocation ?? mapPoint(mx, my, in: displayBounds)
-            if scrollLocation == nil && (lastCursorPoint == nil || !displayBounds.contains(lastCursorPoint!)) {
-                sink.warpCursor(to: targetPoint)
-                sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                lastCursorPoint = targetPoint
+            if scrollLocation == nil {
+                ensureCursorInDisplay(at: targetPoint, displayBounds: displayBounds)
             }
 
             scrollRemainderY += Double(dyNorm) * Double(displayBounds.height) * 1.25
@@ -1619,38 +1336,93 @@ final class TouchInputEngine {
         return true
     }
 
-    private func handleMultiFingerSwipe(count: Int) -> Bool {
-        guard count >= 3 else { return false }
+    private func handleDisplayMultiFingerFrame(
+        displayBounds: CGRect,
+        now: TimeInterval,
+        allowThreeFingerDrag: Bool,
+        isTrackpadCoords: Bool,
+        beforeAction: (() -> Void)? = nil
+    ) -> Bool {
         let active = Array(contacts.values)
-        let cx = active.reduce(Float(0)) { $0 + $1.normX } / Float(active.count)
-        let cy = active.reduce(Float(0)) { $0 + $1.normY } / Float(active.count)
+        guard active.count >= 3 else { return false }
+        let cx = Double(active.reduce(Float(0)) { $0 + $1.normX }) / Double(active.count)
+        let cy = Double(active.reduce(Float(0)) { $0 + $1.normY }) / Double(active.count)
+        let anchorPoint = isTrackpadCoords
+            ? currentTrackpadCursor(in: displayBounds)
+            : (lastCursorPoint ?? mapPoint(Float(cx), Float(cy), in: displayBounds))
 
-        if !multiSwipeActive || multiSwipeFingerCount != count {
-            multiSwipeActive = true
-            multiSwipeFingerCount = count
-            multiSwipeStartCentroid = (cx, cy)
-            return true
-        }
+        let step = multiFingerRouter.processFrame(
+            contactCount: active.count,
+            centroidX: cx,
+            centroidY: cy,
+            timestamp: now,
+            allowThreeFingerDrag: allowThreeFingerDrag,
+            onBeforeSystemGesture: { [self] in
+                beforeAction?()
+                if self.multiFingerDragActive {
+                    self.sink.postMouse(type: .leftMouseUp, at: anchorPoint, button: .left, deltaX: 0, deltaY: 0, clickState: self.clickCount)
+                    self.multiFingerDragActive = false
+                }
+                if self.singleDragging || self.trackpadLatchDragging {
+                    self.sink.postMouse(type: .leftMouseUp, at: anchorPoint, button: .left, deltaX: 0, deltaY: 0, clickState: self.clickCount)
+                    self.singleDragging = false
+                    self.trackpadLatchDragging = false
+                }
+                self.endTwoFingerScrollIfNeeded(at: anchorPoint)
+            }
+        )
 
-        guard !multiSwipeTriggered else { return true }
-        let dx = cx - multiSwipeStartCentroid.x
-        let dy = cy - multiSwipeStartCentroid.y
-        let absX = abs(dx)
-        let absY = abs(dy)
-        let threshold: Float = 0.055
-
-        if absX >= threshold && absX >= absY * 1.2 {
-            // Left swipe moves to the next Space on the right; right swipe moves left.
-            let keyCode = dx < 0 ? KeyCodes.rightArrow : KeyCodes.leftArrow
-            sink.postShortcut(keyCode: keyCode, modifiers: .maskControl)
-            multiSwipeTriggered = true
+        switch step {
+        case .threeFingerDragBegin:
+            beforeAction?()
+            let startPt = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : mapPoint(Float(cx), Float(cy), in: displayBounds)
+            clickCount = 1
+            lastCursorPoint = startPt
+            if isTrackpadCoords {
+                trackpadCursor = startPt
+            } else {
+                ensureCursorInDisplay(at: startPt, displayBounds: displayBounds, alwaysWarp: true)
+            }
+            sink.postMouse(type: .leftMouseDown, at: startPt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+            multiFingerDragActive = true
+        case .threeFingerDragMove(let dx, let dy):
+            let desktopBounds = sink.desktopUnionBounds(fallback: displayBounds)
+            let prev = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : (lastCursorPoint ?? mapPoint(Float(cx), Float(cy), in: displayBounds))
+            let nextPt: CGPoint
+            if isTrackpadCoords {
+                let gain = 1.25
+                nextPt = clampPoint(
+                    CGPoint(
+                        x: prev.x + dx * Double(displayBounds.width) * gain,
+                        y: prev.y + dy * Double(displayBounds.height) * gain
+                    ),
+                    to: desktopBounds
+                )
+                trackpadCursor = nextPt
+            } else {
+                nextPt = mapPoint(Float(cx), Float(cy), in: displayBounds)
+            }
+            let deltaX = Int64((nextPt.x.rounded() - prev.x.rounded()))
+            let deltaY = Int64((nextPt.y.rounded() - prev.y.rounded()))
+            lastCursorPoint = nextPt
+            if deltaX != 0 || deltaY != 0 || nextPt != prev {
+                sink.postMouse(type: .leftMouseDragged, at: nextPt, button: .left, deltaX: deltaX, deltaY: deltaY, clickState: 1)
+            }
+        case .threeFingerDragEnd:
+            if multiFingerDragActive {
+                let pt = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : (lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY))
+                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+                multiFingerDragActive = false
+            }
             gestureCooldownUntilZero = true
-        } else if absY >= threshold && absY >= absX * 1.2 {
-            // Up opens Mission Control; down opens App Exposé.
-            let keyCode = dy < 0 ? KeyCodes.upArrow : KeyCodes.downArrow
-            sink.postShortcut(keyCode: keyCode, modifiers: .maskControl)
-            multiSwipeTriggered = true
+        case .triggered, .cooldown:
+            beforeAction?()
+            multiFingerDragActive = false
             gestureCooldownUntilZero = true
+        case .pendingStabilization:
+            beforeAction?()
+        case .ignored:
+            break
         }
         return true
     }
@@ -1668,9 +1440,8 @@ final class TouchInputEngine {
         twoFingerActive = false
         twoFingerLockedPinch = false
         twoFingerDidScroll = false
-        multiSwipeActive = false
-        multiSwipeFingerCount = 0
-        multiSwipeTriggered = false
+        _ = multiFingerRouter.reset()
+        multiFingerDragActive = false
         gestureCooldownUntilZero = false
         maxFingersInGesture = 0
         scrollRemainderX = 0
@@ -1681,6 +1452,7 @@ final class TouchInputEngine {
 
     private func evaluateSingleTouchOnlyFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
         if contacts.isEmpty {
+            _ = multiFingerRouter.reset()
             if singleDragging {
                 let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
                 sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
@@ -1694,6 +1466,22 @@ final class TouchInputEngine {
 
         if gestureCooldownUntilZero {
             return true
+        }
+
+        if contacts.count >= 3 {
+            if singleDragging {
+                let point = lastCursorPoint ?? CGPoint(x: displayBounds.midX, y: displayBounds.midY)
+                sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
+                singleDragging = false
+            }
+            return handleDisplayMultiFingerFrame(
+                displayBounds: displayBounds,
+                now: now,
+                allowThreeFingerDrag: false,
+                isTrackpadCoords: false
+            )
+        } else if multiFingerRouter.isActive {
+            _ = multiFingerRouter.reset()
         }
 
         guard let targetID = primaryID ?? contacts.keys.sorted().first else { return false }
@@ -1712,9 +1500,7 @@ final class TouchInputEngine {
         let point = mapPoint(c.normX, c.normY, in: displayBounds)
         if !singleDragging {
             clickCount = nextClickCount(at: point, now: now)
-            lastCursorPoint = point
-            sink.warpCursor(to: point)
-            sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
             sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
             singleDragging = true
         } else if lastCursorPoint != point {
@@ -1738,10 +1524,8 @@ final class TouchInputEngine {
             let point = mapPoint(event.x, event.y, in: displayBounds)
             clickCount = nextClickCount(at: point, now: now)
             legacyLastPoint = point
-            lastCursorPoint = point
             legacyPrimaryDown = true
-            sink.warpCursor(to: point)
-            sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
             sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
             return true
         case .touchMove:
@@ -1769,11 +1553,8 @@ final class TouchInputEngine {
             return true
         case .scroll:
             let point = mapPoint(event.x, event.y, in: displayBounds)
-            if legacyLastPoint == nil || !displayBounds.contains(legacyLastPoint!) {
-                sink.warpCursor(to: point)
-                sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
-                legacyLastPoint = point
-            }
+            ensureCursorInDisplay(at: point, displayBounds: displayBounds)
+            legacyLastPoint = point
             scrollRemainderY += Double(event.dy) * Double(displayBounds.height) * 1.25
             scrollRemainderX += Double(event.dx) * Double(displayBounds.width) * 1.25
             let vertical = Int32(scrollRemainderY.rounded(.towardZero))
@@ -1790,19 +1571,28 @@ final class TouchInputEngine {
 
     // MARK: - Pointer & Coordinate Helpers
 
-    private func performLeftClick(at point: CGPoint, now: TimeInterval) {
+    private func ensureCursorInDisplay(
+        at targetPoint: CGPoint,
+        displayBounds: CGRect,
+        alwaysWarp: Bool = false
+    ) {
+        let liveCursor = sink.currentCursorLocation() ?? lastCursorPoint
+        if alwaysWarp || liveCursor == nil || !displayBounds.contains(liveCursor!) {
+            sink.warpCursor(to: targetPoint)
+            sink.postMouse(type: .mouseMoved, at: targetPoint, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+            lastCursorPoint = targetPoint
+        }
+    }
+
+    private func performLeftClick(at point: CGPoint, displayBounds: CGRect, now: TimeInterval) {
         clickCount = nextClickCount(at: point, now: now)
-        lastCursorPoint = point
-        sink.warpCursor(to: point)
-        sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+        ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .leftMouseDown, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
         sink.postMouse(type: .leftMouseUp, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
     }
 
-    private func performRightClick(at point: CGPoint) {
-        lastCursorPoint = point
-        sink.warpCursor(to: point)
-        sink.postMouse(type: .mouseMoved, at: point, button: .left, deltaX: 0, deltaY: 0, clickState: 0)
+    private func performRightClick(at point: CGPoint, displayBounds: CGRect) {
+        ensureCursorInDisplay(at: point, displayBounds: displayBounds, alwaysWarp: true)
         sink.postMouse(type: .rightMouseDown, at: point, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
         sink.postMouse(type: .rightMouseUp, at: point, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
     }
@@ -2000,6 +1790,52 @@ final class TouchInputEngine {
         activeModifierFlags = []
     }
 
+    static func splitUtf16Chunks(_ text: String, maxCodeUnits: Int = 20) -> [[UniChar]] {
+        guard !text.isEmpty, maxCodeUnits > 0 else { return [] }
+        let codeUnits = Array(text.utf16)
+        var chunks: [[UniChar]] = []
+        var index = 0
+        while index < codeUnits.count {
+            var end = min(index + maxCodeUnits, codeUnits.count)
+            if end < codeUnits.count {
+                let last = codeUnits[end - 1]
+                let next = codeUnits[end]
+                // Never split a UTF-16 surrogate pair across chunk boundaries.
+                if (0xD800...0xDBFF).contains(last) &&
+                   (0xDC00...0xDFFF).contains(next) &&
+                   (end - index) > 1 {
+                    end -= 1
+                }
+            }
+            chunks.append(Array(codeUnits[index..<end]))
+            index = end
+        }
+        return chunks
+    }
+
+    func injectText(_ text: String) {
+        guard !text.isEmpty else { return }
+        guard AXIsProcessTrusted() && CGPreflightPostEventAccess() else { return }
+        let chunks = Self.splitUtf16Chunks(text, maxCodeUnits: 20)
+        guard !chunks.isEmpty else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        for chunk in chunks {
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                continue
+            }
+            keyDown.flags = []
+            keyUp.flags = []
+            chunk.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                keyDown.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                keyUp.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+            }
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+        }
+    }
+
     private func modifierFlag(forKeyCode code: CGKeyCode) -> CGEventFlags? {
         switch code {
         case 56, 60: return .maskShift
@@ -2018,8 +1854,11 @@ enum InputInjector {
     private static let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
     private static var cachedProbe = LiveTouchInputSink.probeCapabilityDetail()
 
-    static func makeEngine(mode: TouchInputMode) -> TouchInputEngine {
-        TouchInputEngine(sink: sink, mode: mode)
+    static func makeEngine(
+        mode: TouchInputMode,
+        multiFingerGestureMode: MultiFingerGestureMode = engine.multiFingerGestureMode
+    ) -> TouchInputEngine {
+        TouchInputEngine(sink: sink, mode: mode, multiFingerGestureMode: multiFingerGestureMode)
     }
 
     static var hasVirtualTrackpadHID: Bool {
@@ -2029,6 +1868,11 @@ enum InputInjector {
     static var mode: TouchInputMode {
         get { engine.mode }
         set { engine.mode = newValue }
+    }
+
+    static var multiFingerGestureMode: MultiFingerGestureMode {
+        get { engine.multiFingerGestureMode }
+        set { engine.multiFingerGestureMode = newValue }
     }
 
     static func refreshCapability() -> TouchCapabilityStatus {
@@ -2052,151 +1896,4 @@ enum InputInjector {
     static func reset(displayBounds: CGRect? = nil) {
         engine.reset(displayBounds: displayBounds)
     }
-}
-
-struct DMInputEventValue {
-    enum Kind {
-        case touchDown, touchMove, touchUp, touchCancel, scroll, key
-    }
-
-    let kind: Kind
-    let pointerID: Int
-    let flags: Int
-    let x: Float
-    let y: Float
-    let dx: Float
-    let dy: Float
-    let keycode: UInt32
-    let timestampUs: UInt64
-
-    var isMultiTouchFrame: Bool { (flags & 0x0002) != 0 }
-    var isFrameCommit: Bool { (flags & 0x0004) != 0 }
-    var isTrackpadSurface: Bool { (flags & 0x0008) != 0 }
-    var isCanvasTouch: Bool { (flags & 0x0020) != 0 }
-    var reportedContactCount: Int { (flags & 0x0F00) >> 8 }
-
-    init(_ raw: DMInputEvent) {
-        switch raw.kind {
-        case 1: kind = .touchDown
-        case 2: kind = .touchMove
-        case 3: kind = .touchUp
-        case 4: kind = .touchCancel
-        case 5: kind = .scroll
-        default: kind = .key
-        }
-        pointerID = Int(raw.pointer_id)
-        flags = Int(raw.flags)
-        x = raw.x
-        y = raw.y
-        dx = raw.dx
-        dy = raw.dy
-        keycode = raw.keycode
-        timestampUs = raw.timestamp_us
-    }
-
-    init(
-        kind: Kind,
-        pointerID: Int = 0,
-        flags: Int = 0,
-        x: Float = 0,
-        y: Float = 0,
-        dx: Float = 0,
-        dy: Float = 0,
-        keycode: UInt32 = 0,
-        timestampUs: UInt64 = 0
-    ) {
-        self.kind = kind
-        self.pointerID = pointerID
-        self.flags = flags
-        self.x = x
-        self.y = y
-        self.dx = dx
-        self.dy = dy
-        self.keycode = keycode
-        self.timestampUs = timestampUs
-    }
-}
-
-enum DMPenPhase: Int32, Equatable {
-    case hoverEnter = 1
-    case hoverMove = 2
-    case hoverExit = 3
-    case down = 4
-    case move = 5
-    case up = 6
-    case cancel = 7
-}
-
-struct DMPenInputEventValue: Equatable {
-    let phase: DMPenPhase
-    let flags: Int
-    let x: Float
-    let y: Float
-    let pressure: Float
-    let tiltX: Float
-    let tiltY: Float
-    let twist: Float
-    let timestampUs: UInt64
-
-    var inRange: Bool { (flags & 0x0001) != 0 }
-    var tipDown: Bool { (flags & 0x0002) != 0 }
-    var barrelPrimary: Bool { (flags & 0x0004) != 0 }
-    var barrelSecondary: Bool { (flags & 0x0008) != 0 }
-    var isEraser: Bool { (flags & 0x0010) != 0 }
-    var isDrawingTabletSurface: Bool { (flags & 0x0020) != 0 }
-
-    var tabletButtonsMask: UInt32 {
-        var mask: UInt32 = 0
-        if tipDown { mask |= 0x0001 }
-        if barrelPrimary { mask |= 0x0002 }
-        if barrelSecondary { mask |= 0x0004 }
-        return mask
-    }
-
-    init(_ raw: DMPenInputEvent) {
-        phase = DMPenPhase(rawValue: raw.phase) ?? .hoverMove
-        flags = Int(raw.flags)
-        x = raw.x
-        y = raw.y
-        pressure = raw.pressure
-        tiltX = raw.tilt_x
-        tiltY = raw.tilt_y
-        twist = raw.twist
-        timestampUs = raw.timestamp_us
-    }
-
-    init(
-        phase: DMPenPhase,
-        flags: Int = 0,
-        x: Float = 0,
-        y: Float = 0,
-        pressure: Float = 0,
-        tiltX: Float = 0,
-        tiltY: Float = 0,
-        twist: Float = 0,
-        timestampUs: UInt64 = 0
-    ) {
-        self.phase = phase
-        self.flags = flags
-        self.x = x
-        self.y = y
-        self.pressure = pressure
-        self.tiltX = tiltX
-        self.tiltY = tiltY
-        self.twist = twist
-        self.timestampUs = timestampUs
-    }
-}
-
-func resolvePenTargetBounds(
-    workMode: Int32,
-    isDrawingTabletSurface: Bool,
-    mirrorPhysicalBounds: () -> CGRect?,
-    virtualDisplayBounds: CGRect?,
-    mainDisplayBounds: CGRect
-) -> CGRect {
-    if workMode == 3 || workMode == 4 || isDrawingTabletSurface {
-        return mirrorPhysicalBounds() ?? mainDisplayBounds
-    }
-    return virtualDisplayBounds ?? mainDisplayBounds
 }

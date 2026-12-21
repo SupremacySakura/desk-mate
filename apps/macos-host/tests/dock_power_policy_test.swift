@@ -10,6 +10,7 @@ struct DockPowerPolicyTests {
         testRapidLockUnlockAndPassiveDisconnectRecovery()
         testDisplayOnlySleepWithoutLock()
         testFastUserSwitchSessionRecovery()
+        testLanDiscoveryPublisherLifecycleAndRetry()
         print("PASS dock and power policy")
     }
 
@@ -397,6 +398,115 @@ struct DockPowerPolicyTests {
         expect(!policy.isInputBlocked, "sessionDidBecomeActive keeps input unblocked")
         expect(!policy.isClipboardBlocked, "sessionDidBecomeActive restores clipboard sync")
         expect(!policy.shouldSuppressExternalLayoutChanges, "sessionDidBecomeActive allows layout changes")
+    }
+
+    private static func testLanDiscoveryPublisherLifecycleAndRetry() {
+        let publisher = LanDiscoveryPublisher()
+        var states: [LanDiscoveryPublisher.PublishState] = []
+        publisher.onStateChange = { states.append($0) }
+
+        // 1. First publish creates a NetService and enters .publishing.
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.state == .publishing, "initial publish enters .publishing")
+        guard let svc1 = publisher.currentService else {
+            fail("expected first NetService instance to exist")
+        }
+
+        // 2. Identical parameters while .publishing stay idempotent (no rebuild).
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.currentService === svc1, "same params while .publishing keep existing NetService")
+
+        // 3. Identical parameters while .published stay idempotent (no rebuild).
+        publisher.netServiceDidPublish(svc1)
+        expect(publisher.state == .published, "didPublish enters .published")
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.currentService === svc1, "same params while .published keep existing NetService")
+
+        // 4. Publish failure clears active service and allows identical-param retry.
+        publisher.netService(svc1, didNotPublish: [NetService.errorCode: NSNumber(value: -72000)])
+        if case .failed(let reason) = publisher.state {
+            expect(reason.contains("-72000"), "failure reason includes error code")
+        } else {
+            fail("expected .failed state after didNotPublish")
+        }
+        expect(publisher.currentService == nil, "didNotPublish clears held NetService")
+
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.state == .publishing, "same-param retry after failure enters .publishing")
+        guard let svc2 = publisher.currentService else {
+            fail("expected rebuilt NetService after failure retry")
+        }
+        expect(svc2 !== svc1, "retry after failure creates a new NetService instance")
+
+        // 5. Stale callbacks from old svc1 are ignored.
+        publisher.netService(svc1, didNotPublish: [NetService.errorCode: NSNumber(value: -72008)])
+        publisher.netServiceDidStop(svc1)
+        expect(publisher.state == .publishing, "stale callbacks from old service are ignored")
+        expect(publisher.currentService === svc2, "stale callbacks do not clear current service")
+
+        // 6. netServiceDidStop clears active service and allows identical-param retry.
+        publisher.netServiceDidStop(svc2)
+        expect(publisher.state == .idle, "didStop transitions active service to .idle")
+        expect(publisher.currentService == nil, "didStop clears held NetService")
+
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.state == .publishing, "same-param retry after didStop enters .publishing")
+        guard let svc3 = publisher.currentService else {
+            fail("expected rebuilt NetService after didStop retry")
+        }
+        expect(svc3 !== svc2, "retry after didStop creates a new NetService instance")
+
+        // 7. Permission denied error clears service and surfaces permission guidance.
+        publisher.netService(svc3, didNotPublish: [NetService.errorCode: NSNumber(value: -72008)])
+        if case .failed(let reason) = publisher.state {
+            expect(reason.contains("本地网络权限被拒绝"), "permission error reports local network denial")
+        } else {
+            fail("expected .failed state after -72008")
+        }
+        expect(publisher.currentService == nil, "permission error clears held NetService")
+
+        publisher.update(
+            enabled: true,
+            tcpPort: 19001,
+            hostName: "TestMac",
+            fingerprint: "0123456789abcdef9999"
+        )
+        expect(publisher.state == .publishing, "retry after permission error rebuilds")
+        guard let svc4 = publisher.currentService else {
+            fail("expected rebuilt NetService after permission retry")
+        }
+        expect(svc4 !== svc3, "retry after permission error creates a new NetService instance")
+
+        // 8. Explicit stop clears service and returns to .idle.
+        publisher.stop()
+        expect(publisher.state == .idle, "stop sets .idle")
+        expect(publisher.currentService == nil, "stop clears held NetService")
+        expect(!states.isEmpty, "state change callback fired")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {

@@ -7,7 +7,11 @@ target_sources(deskmate-windows-contract-tests PRIVATE
     ../src/capture_encoder_mft.cpp
     ../src/monitor_layout.cpp
     ../src/input_injector.cpp
+    ../src/input_synthetic_planner.cpp
+    ../src/input_touch_sink.cpp
+    ../src/trackpad_engine.cpp
     ../src/updater.cpp
+    ../src/virtual_mic.cpp
 )
 target_link_libraries(deskmate-windows-contract-tests PRIVATE
     deskmate_windows_link

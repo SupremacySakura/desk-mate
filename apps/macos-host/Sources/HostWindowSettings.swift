@@ -1,264 +1,489 @@
 import AppKit
 import SwiftUI
 
+private struct OinkSectionOffsetKey: PreferenceKey {
+    static var defaultValue: [OinkSettingsSection: CGFloat] = [:]
+    static func reduce(value: inout [OinkSettingsSection: CGFloat], nextValue: () -> [OinkSettingsSection: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 extension HostWindow {
-    // MARK: - Settings Left Sidebar (Oink-style Category List)
+    // MARK: - Settings Left Sidebar (Capsule Search + 10 Strict 2-3 Char Categories)
 
     var settingsSidebarContent: some View {
-        let backHover = (model.hoveredSidebarItemID == "settings:back")
+        let query = model.settingsSearchQuery
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
         return VStack(alignment: .leading, spacing: 10) {
-            Button {
-                model.rootMode = .home
-            } label: {
-                HStack(spacing: 8) {
-                    StudioGlyph(name: "back", size: 15)
-                    Text("设置")
-                        .font(.system(size: 14, weight: .semibold))
-                        .tracking(-0.2)
-                    Spacer(minLength: 0)
+            // Capsule search box
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(StudioPalette.text3)
+
+                TextField("搜索设置", text: $model.settingsSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(StudioPalette.text)
+
+                if !query.isEmpty {
+                    Button {
+                        model.settingsSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(StudioPalette.text3)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空搜索")
                 }
-                .foregroundStyle(StudioPalette.ink)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(backHover ? StudioPalette.rowHover : Color.clear)
-                )
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 8)
-            .onHover { hovering in
-                model.hoveredSidebarItemID = hovering ? "settings:back" : (model.hoveredSidebarItemID == "settings:back" ? nil : model.hoveredSidebarItemID)
-            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(Capsule().fill(StudioPalette.well))
+            .overlay(Capsule().stroke(StudioPalette.line, lineWidth: 1.0))
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 3) {
-                    ForEach(SettingsSection.allCases) { section in
-                        let active = (model.settingsSection == section)
+                VStack(spacing: 2) {
+                    ForEach(OinkSettingsSection.allCases) { section in
+                        let matched = section.matches(trimmed)
+                        let active = (model.settingsSection == section) && matched
                         let itemHoverKey = "settings:\(section.rawValue)"
                         let hovered = (model.hoveredSidebarItemID == itemHoverKey)
+
                         Button {
+                            if !matched {
+                                model.settingsSearchQuery = ""
+                            }
                             model.settingsSection = section
+                            model.scrollTargetSection = section
                         } label: {
-                            HStack(spacing: 10) {
-                                StudioGlyph(name: section.glyphName, size: 18)
-                                    .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
-                                    .frame(width: 20, alignment: .center)
+                            HStack(spacing: 9) {
+                                Image(systemName: section.symbolName)
+                                    .font(.system(size: 13.5, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? theme.accentDeepColor : StudioPalette.text2)
+                                    .frame(width: 18, alignment: .center)
 
                                 Text(section.rawValue)
                                     .font(.system(size: 13, weight: active ? .semibold : .regular))
-                                    .foregroundStyle(active ? StudioPalette.ink : StudioPalette.inkSecondary)
+                                    .foregroundStyle(active ? StudioPalette.text : StudioPalette.text2)
 
                                 Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8.5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(active ? StudioPalette.subtleSurface : (hovered ? StudioPalette.rowHover : Color.clear))
+                                    .fill(active ? StudioPalette.well : (hovered ? StudioPalette.hover : Color.clear))
                             )
+                            .opacity(matched ? 1.0 : 0.36)
                             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .onHover { hovering in
-                            model.hoveredSidebarItemID = hovering ? itemHoverKey : (model.hoveredSidebarItemID == itemHoverKey ? nil : model.hoveredSidebarItemID)
-                        }
+                        .onHover { setHover(itemHoverKey, $0) }
                     }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.bottom, 12)
             }
         }
-        .padding(.top, 2)
     }
 
-    // MARK: - Settings Right Detail Pane
+    // MARK: - Settings Right Continuous-Scroll Pane (ScrollSpy + Smooth Jump)
 
     var settingsDetailPane: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(model.settingsSection.rawValue)
-                    .font(.system(size: 18, weight: .semibold))
-                    .tracking(-0.3)
-                    .foregroundStyle(StudioPalette.ink)
+        let visibleSections = OinkSettingsSection.filtered(by: model.settingsSearchQuery)
 
-                switch model.settingsSection {
-                case .general:
-                    generalSettingsCard
-                case .display:
-                    displaySettingsCard
-                case .touch:
-                    touchInputCard
-                case .audio:
-                    audioSettingsCard
-                case .permissions:
-                    permissionsSettingsCard
-                case .updates:
-                    updateSettingsCard
-                case .diagnostics:
-                    diagnosticsContent
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                if visibleSections.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 24, weight: .light))
+                            .foregroundStyle(StudioPalette.text3)
+                        Text("未找到匹配的设置项")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.text2)
+                        Button("清空搜索") {
+                            model.settingsSearchQuery = ""
+                        }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 90)
+                } else {
+                    VStack(alignment: .leading, spacing: 22) {
+                        ForEach(visibleSections) { section in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(section.rawValue)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .tracking(-0.2)
+                                    .foregroundStyle(StudioPalette.text)
+                                    .padding(.leading, 4)
+
+                                settingsSectionCard(for: section)
+                            }
+                            .id(section)
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: OinkSectionOffsetKey.self,
+                                        value: [section: geo.frame(in: .named("oinkSettingsScroll")).minY]
+                                    )
+                                }
+                            )
+                        }
+                    }
+                    .frame(maxWidth: 680, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 12)
+                    .padding(.bottom, 40)
+                    .frame(maxWidth: .infinity, alignment: .top)
                 }
             }
-            .frame(maxWidth: 720, alignment: .leading)
-            .padding(.horizontal, 28)
-            .padding(.top, 38)
-            .padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .top)
+            .coordinateSpace(name: "oinkSettingsScroll")
+            .onPreferenceChange(OinkSectionOffsetKey.self) { offsets in
+                guard model.scrollTargetSection == nil else { return }
+                updateScrollSpy(offsets: offsets, visible: visibleSections)
+            }
+            .onChange(of: model.scrollTargetSection) { _, target in
+                guard let target else { return }
+                if reduceMotion {
+                    proxy.scrollTo(target, anchor: .top)
+                } else {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        proxy.scrollTo(target, anchor: .top)
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                    if model.scrollTargetSection == target {
+                        model.scrollTargetSection = nil
+                    }
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: StudioPalette.stageRadius, style: .continuous)
+                .fill(StudioPalette.well)
+        )
+        .padding(.top, 4)
+        .padding(.leading, 8)
+        .padding(.trailing, 14)
+        .padding(.bottom, 14)
+    }
+
+    private func updateScrollSpy(offsets: [OinkSettingsSection: CGFloat], visible: [OinkSettingsSection]) {
+        guard !visible.isEmpty else { return }
+        let threshold: CGFloat = 54
+        var candidate: OinkSettingsSection?
+        var bestPassedY = -CGFloat.infinity
+        for section in visible {
+            if let y = offsets[section], y <= threshold, y > bestPassedY {
+                bestPassedY = y
+                candidate = section
+            }
+        }
+        let resolved = candidate ?? visible.first
+        if let resolved, model.settingsSection != resolved {
+            model.settingsSection = resolved
         }
     }
 
-    // MARK: - 1. General
+    @ViewBuilder
+    private func settingsSectionCard(for section: OinkSettingsSection) -> some View {
+        switch section {
+        case .general: generalSettingsCard
+        case .appearance: appearanceSettingsCard
+        case .network: networkSettingsCard
+        case .layout: layoutSettingsCard
+        case .display: displaySettingsCard
+        case .touch: touchInputCard
+        case .clipboard: clipboardSettingsCard
+        case .audio: audioSettingsCard
+        case .diagnostics: diagnosticsContent
+        case .system: systemSettingsCard
+        }
+    }
+
+    private func oinkCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(StudioPalette.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(StudioPalette.line, lineWidth: 1.0)
+        )
+    }
+
+    private var hairline: some View {
+        Rectangle()
+            .fill(StudioPalette.line)
+            .frame(height: 1.0)
+            .padding(.leading, 16)
+    }
+
+    // MARK: - 1. 通用
 
     private var generalSettingsCard: some View {
-        VStack(spacing: 0) {
+        oinkCard {
             controlToggleRow(
-                title: "登录时打开桌伴副屏",
-                subtitle: state.loginItemSummary.isEmpty ? "配置 macOS 登录项，登录系统时自动启动应用。" : state.loginItemSummary,
+                title: "登录时打开",
+                subtitle: state.loginItemNeedsApproval ? "需在系统登录项中批准" : nil,
                 isOn: state.launchAtLogin,
                 action: { setLaunchAtLogin(!state.launchAtLogin) }
             )
 
             if state.loginItemNeedsApproval || (state.loginItemError?.isEmpty == false) {
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+                hairline
+                HStack(spacing: 10) {
+                    Text(state.loginItemError ?? "请在系统设置中允许登录项")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.warning)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("登录项设置") { openLoginItemsSettings() }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(StudioPalette.warningWash)
+            }
+
+            hairline
+
+            controlToggleRow(
+                title: "启动后自动运行服务",
+                isOn: state.autoStartService,
+                action: { setAutoStartService(!state.autoStartService) }
+            )
+        }
+    }
+
+    // MARK: - 2. 外观
+
+    private var appearanceSettingsCard: some View {
+        let customBinding = Binding<Color>(
+            get: { OinkHexColor.color(hex: theme.customAccentHex) },
+            set: { newColor in
+                theme.setCustomAccentColor(newColor)
+                model.customHexDraft = theme.customAccentHex
+            }
+        )
+
+        return oinkCard {
+            HStack(spacing: 12) {
+                Text("外观模式")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.text)
+
+                Spacer(minLength: 10)
+
+                StudioSegmentBar {
+                    ForEach(OinkAppearanceMode.allCases) { mode in
+                        StudioSegmentOption(
+                            title: mode.label,
+                            active: theme.appearanceMode == mode,
+                            action: { theme.appearanceMode = mode }
+                        )
+                    }
+                }
+                .frame(width: 230)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            hairline
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("主题色")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Spacer(minLength: 8)
+                    Text(theme.accentPreset == .custom ? theme.customAccentHex : theme.accentPreset.label)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(StudioPalette.text3)
+                }
 
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(state.loginItemNeedsApproval ? "需要在系统登录项中批准" : "登录项注册错误")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(StudioPalette.ink)
-
-                        if let err = state.loginItemError, !err.isEmpty {
-                            Text(err)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(StudioPalette.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                    ForEach(OinkAccentPreset.builtInPresets) { preset in
+                        let selected = (theme.accentPreset == preset)
+                        Button {
+                            theme.accentPreset = preset
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(OinkHexColor.color(hex: preset.hexString))
+                                    .frame(width: 24, height: 24)
+                                if selected {
+                                    Circle()
+                                        .stroke(StudioPalette.text, lineWidth: 2)
+                                        .frame(width: 30, height: 30)
+                                }
+                            }
+                            .frame(width: 30, height: 30)
+                            .contentShape(Circle())
                         }
+                        .buttonStyle(.plain)
+                        .help(preset.label)
+                        .accessibilityLabel("主题色 \(preset.label)")
                     }
 
                     Spacer(minLength: 8)
 
-                    Button("打开登录项设置") {
-                        openLoginItemsSettings()
+                    ColorPicker("", selection: customBinding, supportsOpacity: false)
+                        .labelsHidden()
+                        .frame(width: 26, height: 26)
+                        .help("自定义主题色")
+
+                    TextField("#F5B82E", text: $model.customHexDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(StudioPalette.text)
+                        .frame(width: 74)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(StudioPalette.well)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(theme.accentPreset == .custom ? theme.accentBorderColor : StudioPalette.line, lineWidth: 1.0)
+                        )
+                        .onAppear {
+                            model.customHexDraft = theme.customAccentHex
+                        }
+                        .onSubmit {
+                            if theme.setCustomAccentHex(model.customHexDraft) {
+                                model.customHexDraft = theme.customAccentHex
+                            } else {
+                                model.customHexDraft = theme.customAccentHex
+                            }
+                        }
+
+                    Button("应用") {
+                        if theme.setCustomAccentHex(model.customHexDraft) {
+                            model.customHexDraft = theme.customAccentHex
+                        } else {
+                            model.customHexDraft = theme.customAccentHex
+                        }
                     }
                     .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(OinkHexColor.normalize(model.customHexDraft) == nil)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(StudioPalette.warningWash)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             controlToggleRow(
-                title: "打开应用后自动启动服务",
-                subtitle: "与上方登录项同时开启后，登录 Mac 即可自动提供 USB 扩展串流服务。",
-                isOn: state.autoStartService,
-                action: { setAutoStartService(!state.autoStartService) }
+                title: "减弱动态效果",
+                isOn: theme.reduceMotion,
+                action: { theme.reduceMotion.toggle() }
             )
+        }
+    }
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+    // MARK: - 3. 连接
 
+    private var networkSettingsCard: some View {
+        let lan = state.lan
+        let addr = lan.localIp.isEmpty ? "未检测到私网 IP" : "\(lan.localIp):\(lan.tcpPort)"
+
+        return oinkCard {
             controlToggleRow(
                 title: "插入设备时自动连接",
-                subtitle: "关闭后插入平板仅在左侧显示为待连接设备，不会自动唤起平板端应用，避免打断充电或文件传输。",
                 isOn: state.autoConnectOnPlug,
                 action: { setAutoConnectOnPlug(!state.autoConnectOnPlug) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             controlToggleRow(
-                title: "跨端剪贴板同步（纯 USB）",
-                subtitle: "自动双向同步纯文本剪贴板，无需网络权限（仅支持 UTF-8 纯文本，上限 64 KB）。",
-                isOn: state.clipboardSyncEnabled,
-                action: { setClipboardSyncEnabled(!state.clipboardSyncEnabled) }
+                title: "局域网无线连接",
+                subtitle: "同设备接入 USB 时自动有线优先",
+                isOn: lan.enabled,
+                action: { setLanEnabled(!lan.enabled) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text("当前串流服务")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-
-                        StudioStatusBadge(
-                            text: state.serviceRunning ? "运行中" : "已停止",
-                            tone: state.serviceRunning ? .positive : .neutral
-                        )
-                    }
-
-                    Text(state.serviceRunning ? "正在监听 USB 平板连接并管理虚拟显示器" : "服务已停止，不会自动接管 USB 设备")
+                    Text("监听端口与地址")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text(lan.bonjourStatus)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkMuted)
+                        .foregroundStyle(StudioPalette.text3)
+                        .lineLimit(1)
                 }
-
-                Spacer(minLength: 10)
-
-                if state.serviceRunning {
-                    Button("停止服务") { setServiceRunning(false) }
-                        .buttonStyle(StudioSecondaryButtonStyle())
-                } else {
-                    Button("启动服务") { setServiceRunning(true) }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                }
+                Spacer(minLength: 8)
+                Text(addr)
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(StudioPalette.text2)
+                StudioStatusBadge(
+                    text: lan.running ? "监听中" : "未运行",
+                    tone: lan.running ? .positive : .neutral
+                )
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 11)
+            .padding(.vertical, 11.5)
+
+            hairline
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("局域网配对")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text("已信任 \(lan.trustedCount) 台无线设备")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.text3)
+                }
+
+                Spacer(minLength: 8)
+
+                if lan.trustedCount > 0 {
+                    Button("清除信任") { clearLanTrustedDevices() }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                }
+
+                Button("扫码配对") {
+                    model.navMode = .add
+                }
+                .buttonStyle(StudioPrimaryButtonStyle())
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
     }
 
-    // MARK: - 2. Display & Layout
+    // MARK: - 4. 布局
 
-    private var displaySettingsCard: some View {
-        VStack(spacing: 0) {
+    private var layoutSettingsCard: some View {
+        oinkCard {
             controlToggleRow(
-                title: "画面推流",
-                subtitle: "编码发送扩展桌面至已连接设备（当前状态：\(state.video)）",
-                isOn: state.videoEnabled,
-                action: { setVideo(!state.videoEnabled) }
-            )
-
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-            controlToggleRow(
-                title: "自动匹配设备生成虚拟屏",
-                subtitle: "连接时读取平板比例创建 HiDPI 扩展屏，断开后自动销毁",
+                title: "自动匹配生成虚拟屏",
                 isOn: state.autoVirtualDisplay,
                 action: { setAutoVirtual(!state.autoVirtualDisplay) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
-            controlToggleRow(
-                title: "拔插自动恢复副屏窗口",
-                subtitle: state.inputPermission
-                    ? "重新连接并恢复虚拟副屏后，自动将原副屏窗口还原至相对位置与尺寸"
-                    : "需开启辅助功能权限以自动归位窗口（无权限时将静默跳过）",
-                isOn: state.windowSnapbackEnabled,
-                action: { setWindowSnapbackEnabled(!state.windowSnapbackEnabled) }
-            )
+            HStack(spacing: 12) {
+                Text("默认方位")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.text)
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("默认扩展位置")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                    Spacer(minLength: 8)
-                    Text("相对 Mac 主屏的对齐方向")
-                        .font(.system(size: 11))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                }
+                Spacer(minLength: 10)
 
                 StudioSegmentBar {
                     ForEach(DisplayPosition.allCases, id: \.self) { pos in
@@ -270,102 +495,92 @@ extension HostWindow {
                         )
                     }
                 }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12.5)
-
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("输出帧率")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("在客户端设备「桌伴副屏」设置中切换目标帧率")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                }
-                Spacer(minLength: 8)
-                Text(state.negotiatedRefreshLabel.isEmpty ? "跟随客户端" : "跟随客户端 · \(state.negotiatedRefreshLabel)")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(StudioPalette.inkSecondary)
+                .frame(width: 240)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
+
+            controlToggleRow(
+                title: "拔插窗口记忆归位",
+                subtitle: state.inputPermission ? nil : "需开启辅助功能权限",
+                isOn: state.windowSnapbackEnabled,
+                action: { setWindowSnapbackEnabled(!state.windowSnapbackEnabled) }
+            )
+        }
+    }
+
+    // MARK: - 5. 显示
+
+    private var displaySettingsCard: some View {
+        oinkCard {
+            controlToggleRow(
+                title: "画面推流",
+                subtitle: state.negotiatedRefreshLabel.isEmpty ? nil : "客户端协商刷新率 \(state.negotiatedRefreshLabel)",
+                isOn: state.videoEnabled,
+                action: { setVideo(!state.videoEnabled) }
+            )
+
+            hairline
 
             idleFrameRateSettingsSection
 
-            if !state.autoVirtualDisplay {
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("10-bit / HDR 硬件编码")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text("按客户端色彩协商自动切换 HEVC Main10")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.text3)
+                }
+                Spacer(minLength: 8)
+                StudioStatusBadge(
+                    text: state.hardwareHdr10Supported ? "硬件支持" : "8-bit 回退",
+                    tone: state.hardwareHdr10Supported ? .positive : .neutral
+                )
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
+
+            if !state.autoVirtualDisplay && !state.fixedSource && !state.choices.isEmpty {
+                hairline
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(state.fixedSource ? "固定输出显示源" : "选择现有物理 / 虚拟显示器")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-                        Spacer()
-                        Text(state.source)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(StudioPalette.inkSecondary)
-                    }
-
-                    if !state.fixedSource && !state.choices.isEmpty {
-                        VStack(spacing: 6) {
-                            ForEach(state.choices) { choice in
-                                let selected = (state.selected == choice.id)
-                                Button {
-                                    chooseSource(choice.id)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Circle()
-                                            .fill(selected ? StudioPalette.accent : Color.clear)
-                                            .frame(width: 7, height: 7)
-                                            .overlay(
-                                                Circle()
-                                                    .stroke(selected ? StudioPalette.accent : StudioPalette.inkMuted, lineWidth: 1.0)
-                                            )
-
-                                        Text(choice.title)
-                                            .font(.system(size: 12, weight: selected ? .medium : .regular))
-                                            .foregroundStyle(selected ? StudioPalette.accent : StudioPalette.ink)
-
-                                        Spacer()
-
-                                        if selected {
-                                            Text("当前使用")
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(StudioPalette.accent)
-                                        }
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                                            .fill(selected ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                                            .stroke(selected ? StudioPalette.accentBorder : StudioPalette.softHairline, lineWidth: 1.0)
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                    Text("手动显示源")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(StudioPalette.text2)
+                    ForEach(state.choices) { choice in
+                        let selected = (state.selected == choice.id)
+                        Button {
+                            chooseSource(choice.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(selected ? theme.accentColor : Color.clear)
+                                    .frame(width: 7, height: 7)
+                                    .overlay(Circle().stroke(selected ? theme.accentColor : StudioPalette.text3, lineWidth: 1.0))
+                                Text(choice.title)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? theme.accentDeepColor : StudioPalette.text)
+                                Spacer()
                             }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(selected ? theme.accentSoftColor : StudioPalette.well)
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.vertical, 11)
             }
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
     }
 
     private var idleFrameRateSettingsSection: some View {
@@ -376,166 +591,91 @@ extension HostWindow {
         let parsedDraft = Int(model.customIdleFpsDraft.trimmingCharacters(in: .whitespacesAndNewlines))
         let canApplyDraft: Bool = {
             guard let parsedDraft else { return false }
-            let target = IdleFrameRatePolicy.fixedClamped(parsedDraft)
-            return target != policy
+            return IdleFrameRatePolicy.fixedClamped(parsedDraft) != policy
         }()
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Text("屏幕不活跃帧率")
+                Text("屏幕不活跃刷新率")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(StudioPalette.ink)
-
+                    .foregroundStyle(StudioPalette.text)
                 Spacer(minLength: 8)
-
                 Text(policy.badgeLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(isOff ? StudioPalette.inkSecondary : StudioPalette.accent)
-                    .lineLimit(1)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Capsule()
-                            .fill(isOff ? StudioPalette.subtleSurface : StudioPalette.accentSoft)
-                    )
+                    .foregroundStyle(isOff ? StudioPalette.text2 : theme.accentDeepColor)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(isOff ? StudioPalette.well : theme.accentSoftColor))
             }
 
             StudioSegmentBar {
-                StudioSegmentOption(
-                    title: "关闭",
-                    active: policy == .off,
-                    expand: true,
-                    action: { setIdleFrameRatePolicy(.off) }
-                )
-                ForEach(IdleFrameRatePolicy.presetValues, id: \.self) { fps in
-                    StudioSegmentOption(
-                        title: "\(fps)",
-                        active: policy == .fixed(fps),
-                        expand: true,
-                        action: { setIdleFrameRatePolicy(.fixed(fps)) }
-                    )
+                StudioSegmentOption(title: "关闭", active: policy == .off, expand: true) {
+                    setIdleFrameRatePolicy(.off)
                 }
-                StudioSegmentOption(
-                    title: "跟随",
-                    active: policy == .matchTarget,
-                    expand: true,
-                    action: { setIdleFrameRatePolicy(.matchTarget) }
-                )
+                ForEach(IdleFrameRatePolicy.presetValues, id: \.self) { fps in
+                    StudioSegmentOption(title: "\(fps)", active: policy == .fixed(fps), expand: true) {
+                        setIdleFrameRatePolicy(.fixed(fps))
+                    }
+                }
+                StudioSegmentOption(title: "跟随", active: policy == .matchTarget, expand: true) {
+                    setIdleFrameRatePolicy(.matchTarget)
+                }
             }
 
             HStack(spacing: 8) {
                 Text("自定义 (1–120 FPS)")
-                    .font(.system(size: 12, weight: isCustom ? .medium : .regular))
-                    .foregroundStyle(isCustom ? StudioPalette.ink : StudioPalette.inkSecondary)
-                    .lineLimit(1)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.text3)
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
-                    let atMin = (policy == .fixed(IdleFrameRatePolicy.minFixedFps))
-                    let atMax = (policy == .fixed(IdleFrameRatePolicy.maxFixedFps))
-
-                    Button {
-                        let next = max(IdleFrameRatePolicy.minFixedFps, currentNumeric - 1)
-                        setIdleFrameRatePolicy(.fixed(next))
-                    } label: {
-                        Text("-")
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundStyle(StudioPalette.ink)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(StudioPalette.subtleSurface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                HStack(spacing: 5) {
+                    Button("-") {
+                        setIdleFrameRatePolicy(.fixed(max(IdleFrameRatePolicy.minFixedFps, currentNumeric - 1)))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(atMin)
-                    .opacity(atMin ? 0.4 : 1.0)
-                    .accessibilityLabel("降低自定义不活跃帧率")
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(policy == .fixed(IdleFrameRatePolicy.minFixedFps))
 
                     TextField("60", text: $model.customIdleFpsDraft)
                         .textFieldStyle(.plain)
                         .multilineTextAlignment(.center)
                         .font(.system(size: 12, weight: isCustom ? .semibold : .medium, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(isCustom ? StudioPalette.accent : StudioPalette.ink)
-                        .frame(width: 52, height: 26)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isCustom ? StudioPalette.accentSoft : StudioPalette.subtleSurface)
-                        )
+                        .foregroundStyle(isCustom ? theme.accentDeepColor : StudioPalette.text)
+                        .frame(width: 48, height: 26)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(StudioPalette.well))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(isCustom ? StudioPalette.accentBorder : StudioPalette.hairline, lineWidth: 1.0)
+                                .stroke(isCustom ? theme.accentBorderColor : StudioPalette.line, lineWidth: 1.0)
                         )
-                        .onAppear {
-                            syncCustomIdleFpsDraft(for: policy)
-                        }
-                        .onChange(of: state.idleFrameRatePolicy) { _, newPolicy in
-                            syncCustomIdleFpsDraft(for: newPolicy)
-                        }
-                        .onSubmit {
-                            commitCustomIdleFpsDraft()
-                        }
+                        .onAppear { syncCustomIdleFpsDraft(for: policy) }
+                        .onChange(of: state.idleFrameRatePolicy) { _, newPolicy in syncCustomIdleFpsDraft(for: newPolicy) }
+                        .onSubmit { commitCustomIdleFpsDraft() }
 
-                    Button {
-                        let next = min(IdleFrameRatePolicy.maxFixedFps, currentNumeric + 1)
-                        setIdleFrameRatePolicy(.fixed(next))
-                    } label: {
-                        Text("+")
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .foregroundStyle(StudioPalette.ink)
-                            .frame(width: 26, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(StudioPalette.subtleSurface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(atMax)
-                    .opacity(atMax ? 0.4 : 1.0)
-                    .accessibilityLabel("提高自定义不活跃帧率")
-
-                    Button("应用") {
-                        commitCustomIdleFpsDraft()
+                    Button("+") {
+                        setIdleFrameRatePolicy(.fixed(min(IdleFrameRatePolicy.maxFixedFps, currentNumeric + 1)))
                     }
                     .buttonStyle(StudioSecondaryButtonStyle())
-                    .disabled(!canApplyDraft)
+                    .disabled(policy == .fixed(IdleFrameRatePolicy.maxFixedFps))
+
+                    Button("应用") { commitCustomIdleFpsDraft() }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                        .disabled(!canApplyDraft)
                 }
             }
-            .animation(.easeOut(duration: 0.16), value: isCustom)
-
-            Text("画面静止时自动补帧以维持流畅度；实际不会超过当前副屏刷新率，设为较高帧率会略增功耗。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(StudioPalette.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12.5)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private func syncCustomIdleFpsDraft(for policy: IdleFrameRatePolicy) {
         switch policy.normalized {
         case .fixed(let fps):
             let text = "\(fps)"
-            if model.customIdleFpsDraft != text {
-                model.customIdleFpsDraft = text
-            }
+            if model.customIdleFpsDraft != text { model.customIdleFpsDraft = text }
         case .off, .matchTarget:
-            if !model.customIdleFpsDraft.isEmpty {
-                model.customIdleFpsDraft = ""
-            }
+            if !model.customIdleFpsDraft.isEmpty { model.customIdleFpsDraft = "" }
         }
     }
 
@@ -550,274 +690,182 @@ extension HostWindow {
         syncCustomIdleFpsDraft(for: resolved)
     }
 
-    // MARK: - 3. Touch Input
+    // MARK: - 6. 触控
 
     private var touchInputCard: some View {
-        VStack(spacing: 0) {
+        let gainBinding = Binding<Double>(
+            get: { state.pointerSpeedGain },
+            set: { setPointerSpeedGain($0) }
+        )
+
+        return oinkCard {
             controlToggleRow(
-                title: "平板触控回传",
-                subtitle: "选择 Mac 如何接收客户端触控；支持按场景切换触控模式并实时生效。",
+                title: "允许输入注入",
+                subtitle: state.inputPermission ? nil : "需开启辅助功能权限",
                 isOn: state.inputEnabled,
                 action: { setInput(!state.inputEnabled) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("输入模式")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("触控模式")
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("选择单指、多指手势或原生/妙控板映射方式")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                }
-
-                Spacer(minLength: 10)
-
-                Menu {
-                    ForEach(TouchInputMode.allCases) { mode in
-                        Button {
-                            setTouchInputMode(mode)
-                        } label: {
-                            if state.touchInputMode == mode {
-                                Label(mode.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(mode.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    Text(state.touchInputMode.displayName)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                        .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(StudioPalette.subtleSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                        )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-            touchModeDetailPanel
-        }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
-    }
-
-    @ViewBuilder
-    private var touchModeDetailPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !state.inputPermission {
-                HStack(spacing: 10) {
-                    StudioStatusBadge(text: "需要辅助功能", tone: .warning)
-                    Spacer(minLength: 6)
-                    Button("一键获取") {
-                        requestAccessibility(false)
-                    }
-                    .buttonStyle(StudioPrimaryButtonStyle())
-                    .fixedSize()
-                    Button("重置旧授权") {
-                        requestAccessibility(true)
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-                    .fixedSize()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .fill(StudioPalette.warningWash)
-                )
-            }
-
-            if state.touchInputMode.usesVirtualHIDWhenAvailable {
-                HStack(spacing: 10) {
-                    StudioStatusBadge(
-                        text: state.touchCapability.virtualHIDAvailable
-                            ? "虚拟 HID 可用"
-                            : (state.touchInputMode == .virtualTrackpad ? "妙控板手势模拟" : "兼容手势映射回退"),
-                        tone: state.touchCapability.virtualHIDAvailable ? .positive : .neutral
-                    )
-
+                        .foregroundStyle(StudioPalette.text)
+                    Spacer()
                     Text(state.touchCapability.activeBackendLabel)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                        .lineLimit(1)
+                        .foregroundStyle(StudioPalette.text3)
+                }
 
-                    Spacer(minLength: 8)
-
-                    if state.touchInputMode == .virtualTrackpad {
-                        Button("触控板设置") {
-                            openTrackpadSettings()
-                        }
-                        .buttonStyle(StudioSecondaryButtonStyle())
+                StudioSegmentBar {
+                    ForEach(TouchInputMode.allCases) { mode in
+                        StudioSegmentOption(
+                            title: mode.shortLabel,
+                            active: state.touchInputMode == mode,
+                            expand: true,
+                            action: { setTouchInputMode(mode) }
+                        )
                     }
-
-                    Button("管理授权") {
-                        openPermission(false)
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
 
-            Text(state.touchInputMode.summaryText)
-                .font(.system(size: 12))
-                .foregroundStyle(StudioPalette.inkSecondary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
+            hairline
 
-            if state.touchInputMode == .compatibleGestures {
-                VStack(spacing: 6) {
-                    ForEach(state.touchInputMode.compatibleGestureRows, id: \.fingers) { row in
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            Text(row.fingers)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(StudioPalette.ink)
-                                .frame(width: 82, alignment: .leading)
-
-                            Text(row.description)
-                                .font(.system(size: 12))
-                                .foregroundStyle(StudioPalette.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            Spacer(minLength: 0)
-                        }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("三指手势与四指调度中心")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Spacer()
+                    if !state.resolvedMultiFingerPolicySummary.isEmpty {
+                        Text(state.resolvedMultiFingerPolicySummary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.accentDeepColor)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.top, 2)
-            } else if state.touchInputMode == .virtualTrackpad {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(state.touchInputMode.trackpadGuidanceLines, id: \.self) { line in
-                        Text(line)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(StudioPalette.inkMuted)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
+
+                StudioSegmentBar {
+                    ForEach(MultiFingerGestureMode.allCases) { mode in
+                        StudioSegmentOption(
+                            title: mode.displayName,
+                            active: state.multiFingerGestureMode == mode,
+                            expand: true,
+                            action: { setMultiFingerGestureMode(mode) }
+                        )
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: StudioPalette.cornerRadius, style: .continuous)
-                        .fill(StudioPalette.subtleSurface)
-                )
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
+
+            hairline
+
+            HStack(spacing: 12) {
+                Text("指针速度增益")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.text)
+
+                Spacer(minLength: 8)
+
+                Slider(value: gainBinding, in: 0.5...2.0, step: 0.05)
+                    .tint(theme.accentColor)
+                    .frame(width: 170)
+
+                Text(String(format: "%.2fx", state.pointerSpeedGain))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(StudioPalette.text2)
+                    .frame(width: 44, alignment: .trailing)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11.5)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 
-    // MARK: - 4. Audio
+    // MARK: - 7. 剪贴板
+
+    private var clipboardSettingsCard: some View {
+        oinkCard {
+            controlToggleRow(
+                title: "跨端剪贴板双向同步",
+                subtitle: "纯文本 UTF-8，上限 64 KB",
+                isOn: state.clipboardSyncEnabled,
+                action: { setClipboardSyncEnabled(!state.clipboardSyncEnabled) }
+            )
+        }
+    }
+
+    // MARK: - 8. 音频
 
     private var audioSettingsCard: some View {
         let activeTargets = state.activeSessions.filter {
             !$0.deviceID.isEmpty && state.audioTargetDeviceIDs.contains($0.deviceID)
         }
-        return VStack(spacing: 0) {
+
+        return oinkCard {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text("音频输出状态")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-
-                        StudioStatusBadge(
-                            text: state.audioActive
-                                ? (state.audioMuteHost ? "设备端播放 · 本机静音" : "设备端 + 本机同播")
-                                : "仅电脑本机",
-                            tone: state.audioActive ? .accent : .neutral
-                        )
-                    }
-
-                    Text(
-                        activeTargets.isEmpty
-                        ? "在首页左侧设备列表点击扬声器图标，即可随时切换是否向对应设备输出音频。"
-                        : "当前输出目标：\(activeTargets.map(\.deviceName).joined(separator: "、"))"
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text("音频输出至副屏")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text(activeTargets.isEmpty ? "在设备行点击扬声器图标切换" : activeTargets.map(\.deviceName).joined(separator: "、"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(StudioPalette.text3)
+                        .lineLimit(1)
                 }
-
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                StudioStatusBadge(
+                    text: state.audioActive ? "输出中" : "仅本机",
+                    tone: state.audioActive ? .accent : .neutral
+                )
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11.5)
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             controlToggleRow(
                 title: "路由时本机静音",
-                subtitle: "向已连接设备输出电脑音频时自动静音 Mac 扬声器；全部关闭后自动恢复。",
                 isOn: state.audioMuteHost,
                 action: { setAudioMuteHost(!state.audioMuteHost) }
             )
 
-            if let audioErr = state.audioError, !audioErr.isEmpty {
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-                Text(audioErr)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.warning)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(StudioPalette.warningWash)
-            }
-
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
-                        Text("虚拟麦克风插件")
+                        Text("平板虚拟麦克风")
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-
+                            .foregroundStyle(StudioPalette.text)
                         StudioStatusBadge(
                             text: state.virtualMicDriverInstalled ? "已安装" : "未安装",
                             tone: state.virtualMicDriverInstalled ? .positive : .neutral
                         )
                     }
-
-                    Text(
-                        state.virtualMicStatusMessage
-                            ?? (state.virtualMicDriverInstalled
-                                ? "已注册「桌伴副屏麦克风 (DeskMate Mic)」，可在系统声音输入或会议软件中选择。"
-                                : "首次使用平板作为电脑麦克风时可一键安装内置开源插件，无需外网下载。")
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                    if let msg = state.virtualMicStatusMessage, !msg.isEmpty {
+                        Text(msg)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(StudioPalette.text3)
+                            .lineLimit(1)
+                    }
                 }
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 8)
 
                 if state.virtualMicDriverInstalled {
-                    Button(state.virtualMicBusy ? "处理中…" : "卸载虚拟麦克风插件") {
+                    Button(state.virtualMicBusy ? "处理中…" : "卸载插件") {
                         uninstallVirtualMicDriver()
                     }
                     .buttonStyle(StudioSecondaryButtonStyle())
                     .disabled(state.virtualMicBusy)
                 } else {
-                    Button(state.virtualMicBusy ? "安装中…" : "一键安装插件") {
+                    Button(state.virtualMicBusy ? "安装中…" : "一键安装") {
                         installVirtualMicDriver()
                     }
                     .buttonStyle(StudioPrimaryButtonStyle())
@@ -825,269 +873,122 @@ extension HostWindow {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11.5)
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
     }
 
-    // MARK: - 5. Permissions
+    // MARK: - 10. 系统
 
-    private var permissionsSettingsCard: some View {
-        VStack(spacing: 0) {
-            permissionRow(
-                title: "屏幕录制",
+    private var systemSettingsCard: some View {
+        let u = state.update
+        let busy = (u.phase == .checking || u.phase == .downloading ||
+                    u.phase == .verifying || u.phase == .installing)
+
+        return oinkCard {
+            permissionCompactRow(
+                title: "屏幕录制权限",
                 granted: state.screenPermission,
-                detail: state.screenPermission
-                    ? "已授予系统屏幕捕捉权限"
-                    : (state.needsRestart ? "请重启桌伴副屏以应用授权" : "需要授权以采集副屏画面"),
-                actionTitle: "前往系统设置",
+                actionTitle: "前往授权",
                 action: { openPermission(true) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text("辅助功能")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-
-                        StudioStatusBadge(
-                            text: state.inputPermission ? "已授权" : "未授权",
-                            tone: state.inputPermission ? .positive : .warning
-                        )
-                    }
-
-                    Text(state.inputPermission
-                        ? "已授予输入事件注入权限"
-                        : "一键弹窗注册权限并直达系统设置勾选桌伴副屏；重编覆盖后若失效可点重置。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkMuted)
+                HStack(spacing: 8) {
+                    Text("辅助功能权限")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    StudioStatusBadge(
+                        text: state.inputPermission ? "已授权" : "未授权",
+                        tone: state.inputPermission ? .positive : .warning
+                    )
                 }
-
-                Spacer(minLength: 10)
-
+                Spacer(minLength: 8)
                 if state.inputPermission {
-                    Button("系统设置") {
-                        openPermission(false)
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-                } else {
-                    HStack(spacing: 8) {
-                        Button("重置旧授权") {
-                            requestAccessibility(true)
-                        }
+                    Button("系统设置") { openPermission(false) }
                         .buttonStyle(StudioSecondaryButtonStyle())
-
-                        Button("一键获取") {
-                            requestAccessibility(false)
-                        }
+                } else {
+                    Button("重置") { requestAccessibility(true) }
+                        .buttonStyle(StudioSecondaryButtonStyle())
+                    Button("一键授权") { requestAccessibility(false) }
                         .buttonStyle(StudioPrimaryButtonStyle())
-                    }
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
-        }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
-    }
 
-    // MARK: - 6. Updates
+            hairline
 
-    private var updateSettingsCard: some View {
-        let u = state.update
-        let busy = (u.phase == .checking || u.phase == .downloading ||
-                    u.phase == .verifying || u.phase == .installing)
-        let badgeInfo: (String, StudioTone) = {
-            switch u.phase {
-            case .idle: return ("v\(u.currentVersion)", .neutral)
-            case .checking: return ("检查中", .neutral)
-            case .upToDate: return ("已是最新", .positive)
-            case .available: return ("v\(u.availableVersion ?? "") 可用", .accent)
-            case .downloading: return ("下载中 \(Int((u.progress * 100.0).rounded()))%", .accent)
-            case .verifying: return ("校验签名中", .accent)
-            case .installing: return ("正在安装", .accent)
-            case .failed: return ("更新失败", .warning)
-            }
-        }()
-
-        return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("当前版本 v\(u.currentVersion)")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(StudioPalette.ink)
-                        StudioStatusBadge(text: badgeInfo.0, tone: badgeInfo.1)
-                    }
-
-                    Text(u.errorMessage ?? u.statusText)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(u.phase == .failed ? StudioPalette.warning : StudioPalette.inkMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 10)
-
                 HStack(spacing: 8) {
-                    Button("Releases") {
-                        openReleasesPage()
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-
-                    if u.phase == .available {
-                        Button("重新检查") {
-                            checkForUpdates()
-                        }
-                        .buttonStyle(StudioSecondaryButtonStyle())
-
-                        Button("立即更新并重启") {
-                            installUpdate()
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                    } else if !busy {
-                        Button("检查更新") {
-                            checkForUpdates()
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                    }
+                    Text("本地网络权限")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    StudioStatusBadge(
+                        text: state.lan.running ? "正常" : (state.lan.enabled ? "待就绪" : "已关闭"),
+                        tone: state.lan.running ? .positive : .neutral
+                    )
                 }
+                Spacer(minLength: 8)
+                Text(state.lan.bonjourStatus)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioPalette.text3)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
 
-            if u.phase == .downloading || u.phase == .verifying || u.phase == .installing {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(StudioPalette.softHairline)
-                            .frame(height: 5)
-                        Capsule()
-                            .fill(StudioPalette.accent)
-                            .frame(width: max(6, geo.size.width * CGFloat(min(1.0, max(0.0, u.progress)))), height: 5)
-                    }
-                }
-                .frame(height: 5)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
-            }
-
-            if u.phase == .available && !u.releaseNotes.isEmpty {
-                Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
-
-                Text(u.releaseNotes)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(StudioPalette.subtleSurface)
-            }
-
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
             controlToggleRow(
-                title: "启动时自动检查更新",
-                subtitle: "从 GitHub Releases 检查带 Ed25519 签名的新版本（免手动重新解除隔离）",
+                title: "自动检查更新",
                 isOn: u.autoCheckEnabled,
                 action: { setAutoCheckUpdates(!u.autoCheckEnabled) }
             )
 
-            Rectangle().fill(StudioPalette.softHairline).frame(height: 1.0)
+            hairline
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("GitHub 加速前缀（可选）")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-                    Spacer()
-                    Text("通过 Ed25519 校验完整性，留空即直连")
-                        .font(.system(size: 11))
-                        .foregroundStyle(StudioPalette.inkMuted)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前版本 v\(u.currentVersion)")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text(u.errorMessage ?? u.statusText)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(u.phase == .failed ? StudioPalette.warning : StudioPalette.text3)
+                        .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    TextField("例如 https://ghfast.top/", text: $model.mirrorDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(StudioPalette.subtleSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-                        )
-                        .onAppear {
-                            model.mirrorDraft = state.update.mirrorPrefix
-                        }
-                        .onChange(of: state.update.mirrorPrefix) { _, newValue in
-                            if model.mirrorDraft != newValue {
-                                model.mirrorDraft = newValue
-                            }
-                        }
+                Spacer(minLength: 8)
 
-                    Button("保存") {
-                        setUpdateMirrorPrefix(model.mirrorDraft)
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-
-                    if !state.update.mirrorPrefix.isEmpty {
-                        Button("清除") {
-                            model.mirrorDraft = ""
-                            setUpdateMirrorPrefix("")
-                        }
+                if u.phase == .available {
+                    Button("立即更新") { installUpdate() }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                } else {
+                    Button(busy ? "检查中…" : "检查更新") { checkForUpdates() }
                         .buttonStyle(StudioSecondaryButtonStyle())
-                    }
+                        .disabled(busy)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11.5)
         }
-        .background(StudioPalette.cardSurface)
-        .clipShape(RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                .stroke(StudioPalette.hairline, lineWidth: 1.0)
-        )
     }
 
-    private func permissionRow(title: String, granted: Bool, detail: String, actionTitle: String, action: @escaping () -> Void) -> some View {
+    private func permissionCompactRow(title: String, granted: Bool, actionTitle: String, action: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(StudioPalette.ink)
-
-                    StudioStatusBadge(
-                        text: granted ? "已授权" : "未授权",
-                        tone: granted ? .positive : .warning
-                    )
-                }
-
-                Text(detail)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.inkMuted)
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(StudioPalette.text)
+                StudioStatusBadge(
+                    text: granted ? "已授权" : "未授权",
+                    tone: granted ? .positive : .warning
+                )
             }
-
-            Spacer(minLength: 10)
-
-            Button(actionTitle, action: action)
+            Spacer(minLength: 8)
+            Button(granted ? "系统设置" : actionTitle, action: action)
                 .buttonStyle(StudioSecondaryButtonStyle())
         }
         .padding(.horizontal, 16)

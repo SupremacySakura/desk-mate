@@ -1,132 +1,15 @@
 #include "deskmate/windows/input_injector.hpp"
 
 #include "deskmate/windows/trackpad_engine.hpp"
-#include "deskmate/windows/uipi_guard.hpp"
 
 #include <algorithm>
 #include <array>
-#include <string_view>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <mutex>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 namespace deskmate::windows {
-
-const char* touch_mode_id(TouchInputMode mode) noexcept {
-  switch (mode) {
-    case TouchInputMode::NativeTouch:
-      return "native_touch";
-    case TouchInputMode::VirtualTrackpad:
-      return "virtual_trackpad";
-    case TouchInputMode::CompatibleGestures:
-      return "compatible_gestures";
-    case TouchInputMode::SingleTouchOnly:
-      return "single_touch_only";
-    case TouchInputMode::GameTouch:
-      return "game_touch";
-  }
-  return "compatible_gestures";
-}
-
-TouchInputMode touch_mode_from_id(const std::string& id) noexcept {
-  if (id == "native_touch") {
-    return TouchInputMode::NativeTouch;
-  }
-  if (id == "virtual_trackpad") {
-    return TouchInputMode::VirtualTrackpad;
-  }
-  if (id == "single_touch_only") {
-    return TouchInputMode::SingleTouchOnly;
-  }
-  if (id == "game_touch") {
-    return TouchInputMode::GameTouch;
-  }
-  return TouchInputMode::CompatibleGestures;
-}
-
-std::string touch_mode_display_name(TouchInputMode mode) {
-  switch (mode) {
-    case TouchInputMode::NativeTouch:
-      return "原生屏幕触控 (实验性)";
-    case TouchInputMode::VirtualTrackpad:
-      return "虚拟触控板";
-    case TouchInputMode::CompatibleGestures:
-      return "兼容手势映射";
-    case TouchInputMode::SingleTouchOnly:
-      return "仅单点触控";
-    case TouchInputMode::GameTouch:
-      return "触屏游戏模式（卡牌/策略直控）";
-  }
-  return "兼容手势映射";
-}
-
-std::string touch_mode_short_label(TouchInputMode mode) {
-  switch (mode) {
-    case TouchInputMode::NativeTouch:
-      return "原生触控";
-    case TouchInputMode::VirtualTrackpad:
-      return "虚拟触控板";
-    case TouchInputMode::CompatibleGestures:
-      return "兼容手势";
-    case TouchInputMode::SingleTouchOnly:
-      return "仅单点触控";
-    case TouchInputMode::GameTouch:
-      return "触屏游戏";
-  }
-  return "兼容手势";
-}
-
-std::string touch_mode_summary_text(TouchInputMode mode) {
-  switch (mode) {
-    case TouchInputMode::NativeTouch:
-      return "将客户端触点通过 Windows 触摸注入传给应用，支持最多 10 个独立触点；不可用时自动采用兼容手势映射。";
-    case TouchInputMode::VirtualTrackpad:
-      return "与键鼠模式同款物理触控板引擎：支持单指精准移动/轻拍拖拽、双指 120 Hz 惯性滚动/右键/捏合与三指拖移手势。";
-    case TouchInputMode::CompatibleGestures:
-      return "将客户端触控映射为鼠标操作与 Windows 系统快捷键。";
-    case TouchInputMode::SingleTouchOnly:
-      return "保留单指点击和拖动，关闭多指手势。";
-    case TouchInputMode::GameTouch:
-      return "无需鼠标先移到副屏，落指零延迟绝对定位左键点击/拖拽，内置最小按压保底防漏点，并关闭三/四指系统手势防误切桌面。";
-  }
-  return {};
-}
-
-std::vector<TouchGestureRow> touch_mode_gesture_rows(TouchInputMode mode) {
-  if (mode == TouchInputMode::GameTouch) {
-    return {
-        {"单指", "落指即精准左键点击/拖拽（自动跨屏直达，防 60 FPS 游戏漏点）"},
-        {"双指轻点", "在双指中点触发鼠标右键（取消选牌/查看详情）"},
-        {"双指滑动", "在当前位置平滑滚轮滚动（缩放视野/列表翻页）"},
-        {"三指 / 四指", "已禁用系统快捷键，避免游戏中误切桌面"},
-    };
-  }
-  if (mode != TouchInputMode::CompatibleGestures) {
-    return {};
-  }
-  return {
-      {"单指", "点击、拖动与指针移动"},
-      {"双指", "滚动、右键与前台应用缩放（Ctrl+/-）"},
-      {"三指 / 四指", "虚拟桌面切换、任务视图与显示桌面"},
-  };
-}
-
-std::vector<std::string> touch_mode_trackpad_guidance(TouchInputMode mode) {
-  if (mode != TouchInputMode::VirtualTrackpad) {
-    return {};
-  }
-  return {
-      "单指相对移动/轻点左键/双击轻拍拖拽，双指轻点右键、惯性滚动与捏合缩放，三指拖移与系统手势。",
-      "可在平板端「系统设置 → 触控板指针/滚动速度」中实时调校灵敏度。",
-  };
-}
-
 namespace {
 
 double monotonic_seconds() {
@@ -137,1249 +20,8 @@ double monotonic_seconds() {
 
 float clamp01(float v) { return std::clamp(v, 0.0F, 1.0F); }
 
-#ifdef _WIN32
-
-// Dynamically resolved Win32 touch injection types so both MSVC and older
-// MinGW SDK headers compile cleanly without version-gated errors.
-#ifndef POINTER_FLAG_NONE
-#define POINTER_FLAG_NONE 0x00000000
-#define POINTER_FLAG_NEW 0x00000001
-#define POINTER_FLAG_INRANGE 0x00000002
-#define POINTER_FLAG_INCONTACT 0x00000004
-#define POINTER_FLAG_FIRSTBUTTON 0x00000010
-#define POINTER_FLAG_PRIMARY 0x00002000
-#define POINTER_FLAG_DOWN 0x00010000
-#define POINTER_FLAG_UPDATE 0x00020000
-#define POINTER_FLAG_UP 0x00040000
-#endif
-
-#ifndef POINTER_FLAG_SECONDBUTTON
-#define POINTER_FLAG_SECONDBUTTON 0x00000020
-#endif
-
-#ifndef POINTER_FLAG_CANCELED
-#define POINTER_FLAG_CANCELED 0x00008000
-#endif
-
-#ifndef TOUCH_FEEDBACK_DEFAULT
-#define TOUCH_FEEDBACK_DEFAULT 0x1
-#define TOUCH_FEEDBACK_INDIRECT 0x2
-#define TOUCH_FEEDBACK_NONE 0x3
-#endif
-
-#ifndef POINTER_FEEDBACK_DEFAULT
-#define POINTER_FEEDBACK_DEFAULT 0x1
-#endif
-
-#ifndef POINTER_FEEDBACK_INDIRECT
-#define POINTER_FEEDBACK_INDIRECT 0x2
-#endif
-
-#ifndef PT_TOUCH
-#define PT_TOUCH 0x00000002
-#endif
-
-#ifndef PT_PEN
-#define PT_PEN 0x00000003
-#endif
-
-#ifndef PEN_FLAG_NONE
-#define PEN_FLAG_NONE 0x00000000
-#define PEN_FLAG_BARREL 0x00000001
-#define PEN_FLAG_INVERTED 0x00000002
-#define PEN_FLAG_ERASER 0x00000004
-#endif
-
-#ifndef PEN_MASK_PRESSURE
-#define PEN_MASK_PRESSURE 0x00000001
-#define PEN_MASK_ROTATION 0x00000002
-#define PEN_MASK_TILT_X 0x00000004
-#define PEN_MASK_TILT_Y 0x00000008
-#endif
-
-// Must match Win32 POINTER_INFO as a nested struct so x64 8-byte tail padding
-// (sizeof(POINTER_INFO) == 96) aligns trailing touch/pen fields identically.
-struct DmPointerInfo {
-  DWORD pointerType;
-  UINT32 pointerId;
-  UINT32 frameId;
-  UINT32 pointerFlags;
-  HANDLE sourceDevice;
-  HWND hwndTarget;
-  POINT ptPixelLocation;
-  POINT ptHimetricLocation;
-  POINT ptPixelLocationRaw;
-  POINT ptHimetricLocationRaw;
-  DWORD dwTime;
-  UINT32 historyCount;
-  INT32 InputData;
-  DWORD dwKeyStates;
-  UINT64 PerformanceCount;
-  INT32 ButtonChangeType;
-};
-
-struct DmPointerTouchInfo {
-  DmPointerInfo pointerInfo;
-  UINT32 touchFlags;
-  UINT32 touchMask;
-  RECT rcContact;
-  RECT rcContactRaw;
-  UINT32 orientation;
-  UINT32 pressure;
-};
-
-struct DmPointerPenInfo {
-  DmPointerInfo pointerInfo;
-  UINT32 penFlags;
-  UINT32 penMask;
-  UINT32 pressure;
-  UINT32 rotation;
-  INT32 tiltX;
-  INT32 tiltY;
-};
-
-#if defined(_WIN64)
-static_assert(sizeof(DmPointerInfo) == 96, "POINTER_INFO x64 size mismatch");
-static_assert(offsetof(DmPointerPenInfo, penFlags) == 96,
-              "POINTER_PEN_INFO::penFlags x64 offset mismatch");
-static_assert(offsetof(DmPointerPenInfo, penMask) == 100,
-              "POINTER_PEN_INFO::penMask x64 offset mismatch");
-static_assert(offsetof(DmPointerPenInfo, pressure) == 104,
-              "POINTER_PEN_INFO::pressure x64 offset mismatch");
-static_assert(offsetof(DmPointerPenInfo, tiltX) == 112,
-              "POINTER_PEN_INFO::tiltX x64 offset mismatch");
-static_assert(offsetof(DmPointerPenInfo, tiltY) == 116,
-              "POINTER_PEN_INFO::tiltY x64 offset mismatch");
-#endif
-
-struct DmPointerTypeInfo {
-  DWORD type;
-  union {
-    DmPointerTouchInfo touchInfo;
-    DmPointerPenInfo penInfo;
-  };
-};
-
-#if defined(_WIN64)
-static_assert(sizeof(DmPointerTouchInfo) == 144,
-              "POINTER_TOUCH_INFO x64 size mismatch");
-static_assert(offsetof(DmPointerTouchInfo, touchFlags) == 96,
-              "POINTER_TOUCH_INFO::touchFlags x64 offset mismatch");
-static_assert(offsetof(DmPointerTouchInfo, pressure) == 140,
-              "POINTER_TOUCH_INFO::pressure x64 offset mismatch");
-static_assert(sizeof(DmPointerPenInfo) == 120,
-              "POINTER_PEN_INFO x64 size mismatch");
-static_assert(sizeof(DmPointerTypeInfo) == 152,
-              "POINTER_TYPE_INFO x64 size mismatch");
-static_assert(offsetof(DmPointerTypeInfo, touchInfo) == 8,
-              "POINTER_TYPE_INFO::touchInfo x64 offset mismatch");
-static_assert(offsetof(DmPointerTypeInfo, penInfo) == 8,
-              "POINTER_TYPE_INFO::penInfo x64 offset mismatch");
-#endif
-
-using FnInitializeTouchInjection = BOOL(WINAPI*)(UINT32 maxCount, DWORD dwMode);
-using FnInjectTouchInput = BOOL(WINAPI*)(UINT32 count,
-                                         const DmPointerTouchInfo* contacts);
-using FnCreateSyntheticPointerDevice = HANDLE(WINAPI*)(DWORD pointerType,
-                                                       ULONG maxCount,
-                                                       DWORD mode);
-using FnInjectSyntheticPointerInput = BOOL(WINAPI*)(
-    HANDLE device, const DmPointerTypeInfo* pointerInfo, UINT32 count);
-using FnDestroySyntheticPointerDevice = VOID(WINAPI*)(HANDLE device);
-
-struct Win32TouchInjectionApi {
-  FnInitializeTouchInjection init{nullptr};
-  FnInjectTouchInput inject{nullptr};
-  bool ready{false};
-};
-
-struct Win32PenInjectionApi {
-  FnCreateSyntheticPointerDevice create_device{nullptr};
-  FnInjectSyntheticPointerInput inject{nullptr};
-  FnDestroySyntheticPointerDevice destroy_device{nullptr};
-  bool available{false};
-};
-
-class ScopedPerMonitorV2Dpi {
- public:
-  ScopedPerMonitorV2Dpi() {
-    prev_ = SetThreadDpiAwarenessContext(
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  }
-  ~ScopedPerMonitorV2Dpi() {
-    if (prev_ != nullptr) {
-      (void)SetThreadDpiAwarenessContext(prev_);
-    }
-  }
-  ScopedPerMonitorV2Dpi(const ScopedPerMonitorV2Dpi&) = delete;
-  ScopedPerMonitorV2Dpi& operator=(const ScopedPerMonitorV2Dpi&) = delete;
-
- private:
-  DPI_AWARENESS_CONTEXT prev_{nullptr};
-};
-
-// InitializeTouchInjection creates/resets the process-wide kernel touch
-// context and DWM feedback layer; invoking it repeatedly from UI timers causes
-// periodic desktop micro-stutters, so initialize at most once per process.
-const Win32TouchInjectionApi& win32_touch_api() {
-  static std::once_flag once;
-  static Win32TouchInjectionApi api;
-  std::call_once(once, [] {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32 != nullptr) {
-      api.init = reinterpret_cast<FnInitializeTouchInjection>(
-          reinterpret_cast<void*>(
-              GetProcAddress(user32, "InitializeTouchInjection")));
-      api.inject = reinterpret_cast<FnInjectTouchInput>(
-          reinterpret_cast<void*>(GetProcAddress(user32, "InjectTouchInput")));
-      if (api.init != nullptr && api.inject != nullptr) {
-        api.ready = (api.init(10, TOUCH_FEEDBACK_DEFAULT) != FALSE);
-      }
-    }
-  });
-  return api;
-}
-
-const Win32PenInjectionApi& win32_pen_api() {
-  static std::once_flag once;
-  static Win32PenInjectionApi api;
-  std::call_once(once, [] {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32 != nullptr) {
-      api.create_device = reinterpret_cast<FnCreateSyntheticPointerDevice>(
-          reinterpret_cast<void*>(
-              GetProcAddress(user32, "CreateSyntheticPointerDevice")));
-      api.inject = reinterpret_cast<FnInjectSyntheticPointerInput>(
-          reinterpret_cast<void*>(
-              GetProcAddress(user32, "InjectSyntheticPointerInput")));
-      api.destroy_device = reinterpret_cast<FnDestroySyntheticPointerDevice>(
-          reinterpret_cast<void*>(
-              GetProcAddress(user32, "DestroySyntheticPointerDevice")));
-      api.available =
-          (api.create_device != nullptr && api.inject != nullptr);
-    }
-  });
-  return api;
-}
-
-#ifndef SECURITY_MANDATORY_HIGH_RID
-#define SECURITY_MANDATORY_HIGH_RID (0x00003000L)
-#endif
-
-std::int64_t monotonic_ms() noexcept {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-
-bool is_uipi_access_error(DWORD err) noexcept {
-  return err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD;
-}
-
-std::string wide_to_utf8_uipi(const wchar_t* wide, int len) {
-  if (wide == nullptr || len <= 0) {
-    return {};
-  }
-  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, len, nullptr, 0,
-                                        nullptr, nullptr);
-  if (bytes <= 0) {
-    return {};
-  }
-  std::string out(static_cast<std::size_t>(bytes), '\0');
-  (void)WideCharToMultiByte(CP_UTF8, 0, wide, len, out.data(), bytes, nullptr,
-                            nullptr);
-  return out;
-}
-
-std::string extract_process_basename_utf8(HANDLE proc) {
-  if (proc == nullptr) {
-    return {};
-  }
-  std::array<wchar_t, 1024> buf{};
-  DWORD size = static_cast<DWORD>(buf.size());
-  if (QueryFullProcessImageNameW(proc, 0, buf.data(), &size) == FALSE ||
-      size == 0) {
-    return {};
-  }
-  std::wstring_view full(buf.data(), static_cast<std::size_t>(size));
-  const std::size_t slash = full.find_last_of(L"\\/");
-  const std::wstring_view base =
-      (slash == std::wstring_view::npos) ? full : full.substr(slash + 1);
-  return wide_to_utf8_uipi(base.data(), static_cast<int>(base.size()));
-}
-
-enum class TargetWindowPrivilege {
-  Unknown,
-  Normal,
-  Elevated,
-};
-
-struct TargetWindowProbeResult {
-  TargetWindowPrivilege privilege{TargetWindowPrivilege::Unknown};
-  std::string process_name;
-};
-
-TargetWindowProbeResult probe_window_privilege(HWND hwnd) {
-  TargetWindowProbeResult result;
-  if (hwnd == nullptr) {
-    return result;
-  }
-  if (HWND root = GetAncestor(hwnd, GA_ROOT); root != nullptr) {
-    hwnd = root;
-  }
-  std::array<char, 128> cls{};
-  const int cls_len =
-      GetClassNameA(hwnd, cls.data(), static_cast<int>(cls.size()));
-  if (cls_len > 0 &&
-      is_harmless_shell_window_class(
-          std::string_view(cls.data(), static_cast<std::size_t>(cls_len)))) {
-    return result;
-  }
-  DWORD pid = 0;
-  (void)GetWindowThreadProcessId(hwnd, &pid);
-  if (pid == 0 || pid == GetCurrentProcessId()) {
-    return result;
-  }
-
-  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (proc == nullptr) {
-    if (GetLastError() == ERROR_ACCESS_DENIED) {
-      result.privilege = TargetWindowPrivilege::Elevated;
-    }
-    return result;
-  }
-  result.process_name = extract_process_basename_utf8(proc);
-
-  HANDLE tok = nullptr;
-  if (OpenProcessToken(proc, TOKEN_QUERY, &tok) == FALSE) {
-    const DWORD err = GetLastError();
-    CloseHandle(proc);
-    if (err == ERROR_ACCESS_DENIED) {
-      result.privilege = TargetWindowPrivilege::Elevated;
-    }
-    return result;
-  }
-
-  TOKEN_ELEVATION elev{};
-  DWORD ret_len = 0;
-  if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev),
-                          &ret_len) != FALSE &&
-      elev.TokenIsElevated != 0) {
-    CloseHandle(tok);
-    CloseHandle(proc);
-    result.privilege = TargetWindowPrivilege::Elevated;
-    return result;
-  }
-
-  DWORD il_len = 0;
-  (void)GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &il_len);
-  if (il_len > 0 && il_len <= 4096) {
-    std::vector<BYTE> il_buf(il_len);
-    if (GetTokenInformation(tok, TokenIntegrityLevel, il_buf.data(), il_len,
-                            &il_len) != FALSE) {
-      const auto* tml =
-          reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(il_buf.data());
-      if (tml->Label.Sid != nullptr) {
-        if (PUCHAR sub_count = GetSidSubAuthorityCount(tml->Label.Sid);
-            sub_count != nullptr && *sub_count > 0) {
-          const DWORD rid = *GetSidSubAuthority(
-              tml->Label.Sid, static_cast<DWORD>(*sub_count - 1));
-          if (rid >= static_cast<DWORD>(SECURITY_MANDATORY_HIGH_RID)) {
-            CloseHandle(tok);
-            CloseHandle(proc);
-            result.privilege = TargetWindowPrivilege::Elevated;
-            return result;
-          }
-        }
-      }
-    }
-  }
-
-  CloseHandle(tok);
-  CloseHandle(proc);
-  result.privilege = TargetWindowPrivilege::Normal;
-  return result;
-}
-
-TargetWindowProbeResult probe_target_window(bool has_point, int screen_x,
-                                            int screen_y) {
-  HWND hwnd = nullptr;
-  if (has_point) {
-    POINT pt{screen_x, screen_y};
-    hwnd = WindowFromPoint(pt);
-    if (hwnd != nullptr) {
-      if (HWND root = GetAncestor(hwnd, GA_ROOT); root != nullptr) {
-        hwnd = root;
-      }
-    }
-  }
-  if (hwnd == nullptr) {
-    hwnd = GetForegroundWindow();
-  }
-  return probe_window_privilege(hwnd);
-}
-
-class Win32TouchInputSink final : public TouchInputSink {
- public:
-  Win32TouchInputSink() {
-    const auto& api = win32_touch_api();
-    init_touch_ = api.init;
-    inject_touch_ = api.inject;
-    touch_ready_ = api.ready;
-    const auto& pen_api = win32_pen_api();
-    create_pen_device_ = pen_api.create_device;
-    inject_pen_ = pen_api.inject;
-    destroy_pen_device_ = pen_api.destroy_device;
-    pen_available_ = pen_api.available;
-  }
-
-  ~Win32TouchInputSink() override {
-    reset_native_touch();
-    destroy_owned_touch_device();
-    reset_pen_input();
-    destroy_owned_pen_device();
-  }
-
-  void warp_cursor(int x, int y) override {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    SetCursorPos(x, y);
-  }
-
-  bool current_cursor_location(int& x, int& y) override {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    POINT pt{};
-    if (!GetCursorPos(&pt)) {
-      return false;
-    }
-    x = pt.x;
-    y = pt.y;
-    return true;
-  }
-
-  bool post_mouse(MouseActionKind action, int x, int y) override {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    (void)SetCursorPos(x, y);
-    int abs_x = 0;
-    int abs_y = 0;
-    to_virtual_absolute(x, y, abs_x, abs_y);
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dx = abs_x;
-    input.mi.dy = abs_y;
-    input.mi.dwFlags =
-        MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
-    switch (action) {
-      case MouseActionKind::Move:
-      case MouseActionKind::LeftDrag:
-        break;
-      case MouseActionKind::LeftDown:
-        input.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
-        break;
-      case MouseActionKind::LeftUp:
-        input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
-        break;
-      case MouseActionKind::RightDown:
-        input.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
-        break;
-      case MouseActionKind::RightUp:
-        input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-        break;
-    }
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), true, x, y);
-    } else if (action == MouseActionKind::LeftDown ||
-               action == MouseActionKind::RightDown) {
-      maybe_probe_signal_b(true, x, y, true);
-    }
-    return ok;
-  }
-
-  bool post_scroll(int x, int y, int delta_x, int delta_y) override {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    if (x != 0 || y != 0) {
-      POINT pt{};
-      if (!GetCursorPos(&pt) || std::abs(pt.x - x) > 4 ||
-          std::abs(pt.y - y) > 4) {
-        (void)SetCursorPos(x, y);
-      }
-    }
-    bool ok = true;
-    if (delta_y != 0) {
-      INPUT v{};
-      v.type = INPUT_MOUSE;
-      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
-      v.mi.mouseData = static_cast<DWORD>(delta_y);
-      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
-    }
-    if (delta_x != 0) {
-      INPUT h{};
-      h.type = INPUT_MOUSE;
-      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-      h.mi.mouseData = static_cast<DWORD>(delta_x);
-      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
-    }
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), x != 0 || y != 0, x, y);
-    }
-    return ok;
-  }
-
-  bool post_shortcut(ShortcutKey shortcut) override {
-    std::vector<INPUT> inputs;
-    auto push_key = [&](WORD vk, bool up) {
-      INPUT in{};
-      in.type = INPUT_KEYBOARD;
-      in.ki.wVk = vk;
-      in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
-      inputs.push_back(in);
-    };
-    switch (shortcut) {
-      case ShortcutKey::ZoomIn:
-        push_key(VK_CONTROL, false);
-        push_key(VK_OEM_PLUS, false);
-        push_key(VK_OEM_PLUS, true);
-        push_key(VK_CONTROL, true);
-        break;
-      case ShortcutKey::ZoomOut:
-        push_key(VK_CONTROL, false);
-        push_key(VK_OEM_MINUS, false);
-        push_key(VK_OEM_MINUS, true);
-        push_key(VK_CONTROL, true);
-        break;
-      case ShortcutKey::PrevDesktop:
-        push_key(VK_LWIN, false);
-        push_key(VK_CONTROL, false);
-        push_key(VK_LEFT, false);
-        push_key(VK_LEFT, true);
-        push_key(VK_CONTROL, true);
-        push_key(VK_LWIN, true);
-        break;
-      case ShortcutKey::NextDesktop:
-        push_key(VK_LWIN, false);
-        push_key(VK_CONTROL, false);
-        push_key(VK_RIGHT, false);
-        push_key(VK_RIGHT, true);
-        push_key(VK_CONTROL, true);
-        push_key(VK_LWIN, true);
-        break;
-      case ShortcutKey::TaskView:
-        push_key(VK_LWIN, false);
-        push_key(VK_TAB, false);
-        push_key(VK_TAB, true);
-        push_key(VK_LWIN, true);
-        break;
-      case ShortcutKey::ShowDesktop:
-        push_key(VK_LWIN, false);
-        push_key('D', false);
-        push_key('D', true);
-        push_key(VK_LWIN, true);
-        break;
-    }
-    if (inputs.empty()) {
-      return false;
-    }
-    const bool ok =
-        SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
-                  sizeof(INPUT)) == inputs.size();
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    } else {
-      maybe_probe_signal_b(false, 0, 0, true);
-    }
-    return ok;
-  }
-
-  bool post_key(std::uint32_t keycode, bool down) override {
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = static_cast<WORD>(keycode);
-    input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    } else if (down) {
-      maybe_probe_signal_b(false, 0, 0, true);
-    }
-    return ok;
-  }
-
-  bool post_mouse_relative(int dx, int dy) override {
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dx = dx;
-    input.mi.dy = dy;
-    input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    }
-    return ok;
-  }
-
-  bool post_mouse_button(MouseButtonKind button, bool down) override {
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    if (button == MouseButtonKind::Left) {
-      input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-    } else {
-      input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-    }
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    } else if (down) {
-      maybe_probe_signal_b(false, 0, 0, true);
-    }
-    return ok;
-  }
-
-  bool post_wheel_delta(int delta_x, int delta_y) override {
-    bool ok = true;
-    if (delta_y != 0) {
-      INPUT v{};
-      v.type = INPUT_MOUSE;
-      v.mi.dwFlags = MOUSEEVENTF_WHEEL;
-      v.mi.mouseData = static_cast<DWORD>(delta_y);
-      ok = ok && (SendInput(1, &v, sizeof(v)) == 1);
-    }
-    if (delta_x != 0) {
-      INPUT h{};
-      h.type = INPUT_MOUSE;
-      h.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-      h.mi.mouseData = static_cast<DWORD>(delta_x);
-      ok = ok && (SendInput(1, &h, sizeof(h)) == 1);
-    }
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    }
-    return ok;
-  }
-
-  bool post_scancode_key(std::uint16_t scancode, bool extended,
-                         bool down) override {
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wScan = scancode;
-    input.ki.dwFlags = KEYEVENTF_SCANCODE |
-                       (extended ? KEYEVENTF_EXTENDEDKEY : 0) |
-                       (down ? 0 : KEYEVENTF_KEYUP);
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    } else if (down) {
-      maybe_probe_signal_b(false, 0, 0, true);
-    }
-    return ok;
-  }
-
-  bool post_vk_key(std::uint16_t vk, bool down) override {
-    INPUT input{};
-    input.type = INPUT_KEYBOARD;
-    input.ki.wVk = vk;
-    input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
-    const bool ok = SendInput(1, &input, sizeof(input)) == 1;
-    if (!ok) {
-      handle_signal_a_failure(GetLastError(), false, 0, 0);
-    } else if (down) {
-      maybe_probe_signal_b(false, 0, 0, true);
-    }
-    return ok;
-  }
-
-  DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (w <= 0 || h <= 0) {
-      return {fallback.left, fallback.top, fallback.width, fallback.height};
-    }
-    return {GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN), w, h};
-  }
-
-  [[nodiscard]] bool native_touch_available() const override {
-    return pen_available_ || touch_ready_;
-  }
-
-  bool send_native_touch(
-      const std::vector<TouchContactSample>& contacts) override {
-    if (pen_available_ && create_pen_device_ != nullptr &&
-        inject_pen_ != nullptr) {
-      ScopedPerMonitorV2Dpi dpi_guard;
-      const DesktopRect vbounds = query_virtual_screen_bounds();
-      if (!ensure_touch_device_for_bounds(vbounds)) {
-        return false;
-      }
-      auto dispatch = [&]() -> bool {
-        int next_primary = touch_primary_id_;
-        const auto items = plan_synthetic_touch_frame(
-            prev_contacts_, contacts, next_primary, vbounds, false);
-        if (items.empty()) {
-          prev_contacts_.clear();
-          touch_primary_id_ = -1;
-          return true;
-        }
-        const bool has_new_down = std::any_of(
-            contacts.begin(), contacts.end(),
-            [&](const TouchContactSample& c) {
-              return prev_contacts_.count(c.id) == 0;
-            });
-        if (inject_synthetic_touch_items(touch_device_, items)) {
-          std::map<int, TouchContactSample> next_prev;
-          for (const auto& c : contacts) {
-            if (next_prev.size() >= 10) {
-              break;
-            }
-            next_prev[c.id] = c;
-          }
-          prev_contacts_ = std::move(next_prev);
-          touch_primary_id_ = next_primary;
-          if (has_new_down && !contacts.empty()) {
-            maybe_probe_signal_b(true, contacts.front().screen_x,
-                                 contacts.front().screen_y, true);
-          }
-          return true;
-        }
-        return false;
-      };
-      if (dispatch()) {
-        return true;
-      }
-      const DWORD err = GetLastError();
-      if (err == ERROR_INVALID_HANDLE) {
-        destroy_owned_touch_device();
-        prev_contacts_.clear();
-        touch_primary_id_ = -1;
-        if (ensure_touch_device_for_bounds(vbounds)) {
-          if (dispatch()) {
-            return true;
-          }
-          handle_signal_a_failure(
-              GetLastError(), !contacts.empty(),
-              contacts.empty() ? 0 : contacts.front().screen_x,
-              contacts.empty() ? 0 : contacts.front().screen_y);
-          release_touch_on_device(touch_device_, vbounds);
-          return false;
-        }
-      }
-      handle_signal_a_failure(
-          err, !contacts.empty(),
-          contacts.empty() ? 0 : contacts.front().screen_x,
-          contacts.empty() ? 0 : contacts.front().screen_y);
-      release_touch_on_device(touch_device_, vbounds);
-      return false;
-    }
-    if (!touch_ready_ || inject_touch_ == nullptr) {
-      return false;
-    }
-    ScopedPerMonitorV2Dpi dpi_guard;
-    std::vector<DmPointerTouchInfo> payload;
-    std::map<int, TouchContactSample> next_prev;
-    bool has_new_down = false;
-
-    for (const auto& c : contacts) {
-      if (payload.size() >= 10) {
-        break;
-      }
-      const bool existed = prev_contacts_.count(c.id) != 0;
-      if (!existed) {
-        has_new_down = true;
-      }
-      DmPointerTouchInfo info{};
-      info.pointerInfo.pointerType = PT_TOUCH;
-      info.pointerInfo.pointerId = static_cast<UINT32>(c.id);
-      info.pointerInfo.pointerFlags =
-          POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT |
-          (existed ? POINTER_FLAG_UPDATE : POINTER_FLAG_DOWN);
-      info.pointerInfo.ptPixelLocation.x = c.screen_x;
-      info.pointerInfo.ptPixelLocation.y = c.screen_y;
-      info.pointerInfo.ptPixelLocationRaw = info.pointerInfo.ptPixelLocation;
-      info.pointerInfo.historyCount = 1;
-      info.touchMask = 0x00000001 | 0x00000002 | 0x00000004;
-      info.rcContact = {c.screen_x - 2, c.screen_y - 2, c.screen_x + 2,
-                        c.screen_y + 2};
-      info.rcContactRaw = info.rcContact;
-      info.orientation = 90;
-      info.pressure = 512;
-      payload.push_back(info);
-      next_prev[c.id] = c;
-    }
-    for (const auto& [old_id, old_sample] : prev_contacts_) {
-      if (next_prev.count(old_id) == 0 && payload.size() < 10) {
-        DmPointerTouchInfo info{};
-        info.pointerInfo.pointerType = PT_TOUCH;
-        info.pointerInfo.pointerId = static_cast<UINT32>(old_id);
-        info.pointerInfo.pointerFlags = POINTER_FLAG_UP;
-        info.pointerInfo.ptPixelLocation.x = old_sample.screen_x;
-        info.pointerInfo.ptPixelLocation.y = old_sample.screen_y;
-        info.pointerInfo.ptPixelLocationRaw = info.pointerInfo.ptPixelLocation;
-        info.pointerInfo.historyCount = 1;
-        payload.push_back(info);
-      }
-    }
-    if (payload.empty()) {
-      prev_contacts_.clear();
-      return true;
-    }
-    if (inject_touch_(static_cast<UINT32>(payload.size()), payload.data()) !=
-        FALSE) {
-      prev_contacts_ = std::move(next_prev);
-      if (has_new_down && !contacts.empty()) {
-        maybe_probe_signal_b(true, contacts.front().screen_x,
-                             contacts.front().screen_y, true);
-      }
-      return true;
-    }
-    const DWORD touch_err = GetLastError();
-    handle_signal_a_failure(
-        touch_err, !contacts.empty(),
-        contacts.empty() ? 0 : contacts.front().screen_x,
-        contacts.empty() ? 0 : contacts.front().screen_y);
-    // Injection failed (e.g. UIPI): release any previously active contacts so
-    // none stay dangling in the kernel touch context, and reset local tracking.
-    if (!prev_contacts_.empty()) {
-      std::vector<DmPointerTouchInfo> cancel_payload;
-      for (const auto& [old_id, old_sample] : prev_contacts_) {
-        if (cancel_payload.size() >= 10) {
-          break;
-        }
-        DmPointerTouchInfo info{};
-        info.pointerInfo.pointerType = PT_TOUCH;
-        info.pointerInfo.pointerId = static_cast<UINT32>(old_id);
-        info.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
-        info.pointerInfo.ptPixelLocation.x = old_sample.screen_x;
-        info.pointerInfo.ptPixelLocation.y = old_sample.screen_y;
-        info.pointerInfo.ptPixelLocationRaw = info.pointerInfo.ptPixelLocation;
-        info.pointerInfo.historyCount = 1;
-        cancel_payload.push_back(info);
-      }
-      if (!cancel_payload.empty()) {
-        (void)inject_touch_(static_cast<UINT32>(cancel_payload.size()),
-                            cancel_payload.data());
-      }
-      prev_contacts_.clear();
-    }
-    return false;
-  }
-
-  void reset_native_touch() override {
-    if (prev_contacts_.empty()) {
-      touch_primary_id_ = -1;
-      return;
-    }
-    if (pen_available_ && touch_device_ != nullptr) {
-      ScopedPerMonitorV2Dpi dpi_guard;
-      release_touch_on_device(touch_device_, touch_virtual_bounds_);
-      return;
-    }
-    (void)send_native_touch({});
-  }
-
-  [[nodiscard]] bool pen_injection_available() const override {
-    return pen_available_;
-  }
-
-  void notify_display_topology_changed() override {
-    pen_topology_dirty_ = true;
-    touch_topology_dirty_ = true;
-  }
-
-  void set_uipi_callbacks(UipiSignalCallbacks callbacks) override {
-    uipi_ = std::move(callbacks);
-  }
-
-  bool send_pen_input(const PenContactSample& sample) override {
-    if (!pen_available_ || inject_pen_ == nullptr) {
-      return false;
-    }
-    ScopedPerMonitorV2Dpi dpi_guard;
-    const DesktopRect vbounds = query_virtual_screen_bounds();
-    if (!ensure_pen_device_for_bounds(vbounds)) {
-      return false;
-    }
-
-    auto dispatch = [&]() {
-      return inject_pen_to_device(pen_device_, vbounds, sample);
-    };
-    if (dispatch()) {
-      if (sample.phase == deskmate::protocol::PenPhase::Down ||
-          sample.barrel) {
-        maybe_probe_signal_b(true, sample.screen_x, sample.screen_y, true);
-      }
-      return true;
-    }
-    const DWORD err = GetLastError();
-    if (err == ERROR_INVALID_HANDLE) {
-      destroy_owned_pen_device();
-      pen_in_range_ = false;
-      pen_in_contact_ = false;
-      if (ensure_pen_device_for_bounds(vbounds)) {
-        if (dispatch()) {
-          if (sample.phase == deskmate::protocol::PenPhase::Down ||
-              sample.barrel) {
-            maybe_probe_signal_b(true, sample.screen_x, sample.screen_y, true);
-          }
-          return true;
-        }
-        handle_signal_a_failure(GetLastError(), true, sample.screen_x,
-                                sample.screen_y);
-        return false;
-      }
-    }
-    handle_signal_a_failure(err, true, sample.screen_x, sample.screen_y);
-    return false;
-  }
-
-  void reset_pen_input() override {
-    if (!pen_available_ || pen_device_ == nullptr ||
-        (!pen_in_range_ && !pen_in_contact_)) {
-      pen_in_range_ = false;
-      pen_in_contact_ = false;
-      return;
-    }
-    ScopedPerMonitorV2Dpi dpi_guard;
-    release_pen_on_device(pen_device_, pen_virtual_bounds_);
-  }
-
- private:
-  static DesktopRect query_virtual_screen_bounds() {
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    return {vx, vy, std::max(0, vw), std::max(0, vh)};
-  }
-
-  void destroy_owned_pen_device() {
-    if (pen_device_ != nullptr && destroy_pen_device_ != nullptr) {
-      destroy_pen_device_(pen_device_);
-    }
-    pen_device_ = nullptr;
-    pen_virtual_bounds_ = {};
-  }
-
-  bool inject_pen_to_device(HANDLE device, const DesktopRect& vbounds,
-                            const PenContactSample& sample) {
-    if (device == nullptr || inject_pen_ == nullptr) {
-      return false;
-    }
-    const SyntheticPoint pt =
-        to_synthetic_pointer_pixel(sample.screen_x, sample.screen_y, vbounds);
-    const auto steps =
-        plan_synthetic_pen_frames(pen_in_range_, pen_in_contact_, sample);
-    if (steps.empty()) {
-      return true;
-    }
-
-    for (const auto& step : steps) {
-      DmPointerTypeInfo pti{};
-      pti.type = PT_PEN;
-      auto& pen = pti.penInfo;
-      pen.pointerInfo.pointerType = PT_PEN;
-      pen.pointerInfo.pointerId = 1;
-      pen.pointerInfo.pointerFlags = step.pointer_flags;
-      pen.pointerInfo.ptPixelLocation.x = pt.x;
-      pen.pointerInfo.ptPixelLocation.y = pt.y;
-      pen.pointerInfo.ptPixelLocationRaw.x = pt.x;
-      pen.pointerInfo.ptPixelLocationRaw.y = pt.y;
-      pen.pointerInfo.historyCount = 1;
-      pen.pointerInfo.dwTime = 0;
-      pen.pointerInfo.PerformanceCount = 0;
-      pen.pointerInfo.ButtonChangeType = step.button_change_type;
-      pen.penFlags = step.pen_flags;
-      pen.penMask = step.pen_mask;
-      pen.pressure = step.pressure;
-      pen.rotation = step.rotation;
-      pen.tiltX = step.tilt_x;
-      pen.tiltY = step.tilt_y;
-
-      if (inject_pen_(device, &pti, 1) == FALSE) {
-        return false;
-      }
-      pen_last_x_ = sample.screen_x;
-      pen_last_y_ = sample.screen_y;
-      pen_in_range_ = step.next_in_range;
-      pen_in_contact_ = step.next_in_contact;
-    }
-    return true;
-  }
-
-  void release_pen_on_device(HANDLE device, const DesktopRect& vbounds) {
-    if (device == nullptr || (!pen_in_range_ && !pen_in_contact_)) {
-      pen_in_range_ = false;
-      pen_in_contact_ = false;
-      return;
-    }
-    const int last_x = pen_last_x_;
-    const int last_y = pen_last_y_;
-    if (pen_in_contact_) {
-      PenContactSample cancel_sample{};
-      cancel_sample.phase = deskmate::protocol::PenPhase::Cancel;
-      cancel_sample.screen_x = last_x;
-      cancel_sample.screen_y = last_y;
-      cancel_sample.in_range = false;
-      cancel_sample.in_contact = false;
-      (void)inject_pen_to_device(device, vbounds, cancel_sample);
-    }
-    if (pen_in_range_) {
-      PenContactSample exit_sample{};
-      exit_sample.phase = deskmate::protocol::PenPhase::HoverExit;
-      exit_sample.screen_x = last_x;
-      exit_sample.screen_y = last_y;
-      exit_sample.in_range = false;
-      exit_sample.in_contact = false;
-      (void)inject_pen_to_device(device, vbounds, exit_sample);
-    }
-    pen_in_range_ = false;
-    pen_in_contact_ = false;
-  }
-
-  bool ensure_pen_device_for_bounds(const DesktopRect& vbounds) {
-    if (create_pen_device_ == nullptr || inject_pen_ == nullptr) {
-      return false;
-    }
-    const bool need_rebuild =
-        (pen_device_ == nullptr) || pen_topology_dirty_ ||
-        virtual_bounds_changed(pen_virtual_bounds_, vbounds);
-    if (!need_rebuild) {
-      return true;
-    }
-    if (pen_device_ != nullptr) {
-      release_pen_on_device(pen_device_, pen_virtual_bounds_);
-      destroy_owned_pen_device();
-    }
-    pen_in_range_ = false;
-    pen_in_contact_ = false;
-    pen_device_ =
-        create_pen_device_(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
-    if (pen_device_ == nullptr) {
-      pen_topology_dirty_ = true;
-      return false;
-    }
-    pen_virtual_bounds_ = vbounds;
-    pen_topology_dirty_ = false;
-    return true;
-  }
-
-  static void to_virtual_absolute(int sx, int sy, int& abs_x, int& abs_y) {
-    ScopedPerMonitorV2Dpi dpi_guard;
-    const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
-    const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    abs_x = static_cast<int>(
-        std::lround(static_cast<double>(sx - vx) * 65535.0 / vw));
-    abs_y = static_cast<int>(
-        std::lround(static_cast<double>(sy - vy) * 65535.0 / vh));
-  }
-
-  void destroy_owned_touch_device() {
-    if (touch_device_ != nullptr && destroy_pen_device_ != nullptr) {
-      destroy_pen_device_(touch_device_);
-    }
-    touch_device_ = nullptr;
-    touch_virtual_bounds_ = {};
-  }
-
-  bool inject_synthetic_touch_items(
-      HANDLE device, const std::vector<SyntheticTouchFrameItem>& items) {
-    if (device == nullptr || inject_pen_ == nullptr) {
-      return false;
-    }
-    if (items.empty()) {
-      return true;
-    }
-    std::vector<DmPointerTypeInfo> payload;
-    payload.reserve(items.size());
-    for (const auto& item : items) {
-      DmPointerTypeInfo pti{};
-      pti.type = PT_TOUCH;
-      auto& ti = pti.touchInfo;
-      ti.pointerInfo.pointerType = PT_TOUCH;
-      ti.pointerInfo.pointerId = item.pointer_id;
-      ti.pointerInfo.pointerFlags = item.pointer_flags;
-      ti.pointerInfo.ptPixelLocation.x = item.x;
-      ti.pointerInfo.ptPixelLocation.y = item.y;
-      ti.pointerInfo.ptPixelLocationRaw.x = item.x;
-      ti.pointerInfo.ptPixelLocationRaw.y = item.y;
-      ti.pointerInfo.historyCount = 1;
-      ti.pointerInfo.dwTime = 0;
-      ti.pointerInfo.PerformanceCount = 0;
-      ti.pointerInfo.ButtonChangeType = item.button_change_type;
-      ti.touchMask = 0x00000001 | 0x00000002 | 0x00000004;
-      ti.rcContact = {item.contact_left, item.contact_top, item.contact_right,
-                      item.contact_bottom};
-      ti.rcContactRaw = ti.rcContact;
-      ti.orientation = 90;
-      ti.pressure = 512;
-      payload.push_back(pti);
-    }
-    return inject_pen_(device, payload.data(),
-                       static_cast<UINT32>(payload.size())) != FALSE;
-  }
-
-  void release_touch_on_device(HANDLE device, const DesktopRect& vbounds) {
-    if (device == nullptr || prev_contacts_.empty()) {
-      prev_contacts_.clear();
-      touch_primary_id_ = -1;
-      return;
-    }
-    int tmp_primary = touch_primary_id_;
-    const auto cancel_items = plan_synthetic_touch_frame(
-        prev_contacts_, {}, tmp_primary, vbounds, true);
-    if (!cancel_items.empty()) {
-      (void)inject_synthetic_touch_items(device, cancel_items);
-    }
-    prev_contacts_.clear();
-    touch_primary_id_ = -1;
-  }
-
-  bool ensure_touch_device_for_bounds(const DesktopRect& vbounds) {
-    if (create_pen_device_ == nullptr || inject_pen_ == nullptr) {
-      return false;
-    }
-    const bool need_rebuild =
-        (touch_device_ == nullptr) || touch_topology_dirty_ ||
-        virtual_bounds_changed(touch_virtual_bounds_, vbounds);
-    if (!need_rebuild) {
-      return true;
-    }
-    if (touch_device_ != nullptr) {
-      release_touch_on_device(touch_device_, touch_virtual_bounds_);
-      destroy_owned_touch_device();
-    }
-    prev_contacts_.clear();
-    touch_primary_id_ = -1;
-    touch_device_ = create_pen_device_(PT_TOUCH, 10, POINTER_FEEDBACK_INDIRECT);
-    if (touch_device_ == nullptr) {
-      touch_topology_dirty_ = true;
-      return false;
-    }
-    touch_virtual_bounds_ = vbounds;
-    touch_topology_dirty_ = false;
-    return true;
-  }
-
-  FnInitializeTouchInjection init_touch_{};
-  FnInjectTouchInput inject_touch_{};
-  bool touch_ready_{false};
-  FnCreateSyntheticPointerDevice create_pen_device_{};
-  FnInjectSyntheticPointerInput inject_pen_{};
-  FnDestroySyntheticPointerDevice destroy_pen_device_{};
-  bool pen_available_{false};
-  HANDLE pen_device_{nullptr};
-  DesktopRect pen_virtual_bounds_{};
-  bool pen_topology_dirty_{true};
-  bool pen_in_range_{false};
-  bool pen_in_contact_{false};
-  int pen_last_x_{0};
-  int pen_last_y_{0};
-  void handle_signal_a_failure(DWORD err, bool has_point, int screen_x,
-                               int screen_y) {
-    if (uipi_.self_elevated || !uipi_.on_blocked ||
-        !is_uipi_access_error(err)) {
-      return;
-    }
-    HDESK input_desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (input_desk == nullptr) {
-      if (GetLastError() == ERROR_ACCESS_DENIED) {
-        return;
-      }
-    } else {
-      CloseDesktop(input_desk);
-    }
-
-    const auto res = probe_target_window(has_point, screen_x, screen_y);
-    if (res.privilege == TargetWindowPrivilege::Elevated) {
-      uipi_.on_blocked(res.process_name, monotonic_ms());
-      return;
-    }
-
-    TargetWindowProbeResult fg{};
-    if (has_point) {
-      fg = probe_window_privilege(GetForegroundWindow());
-      if (fg.privilege == TargetWindowPrivilege::Elevated) {
-        uipi_.on_blocked(fg.process_name, monotonic_ms());
-        return;
-      }
-    }
-
-    if (res.privilege == TargetWindowPrivilege::Normal ||
-        (has_point && fg.privilege == TargetWindowPrivilege::Normal)) {
-      return;
-    }
-
-    uipi_.on_blocked({}, monotonic_ms());
-  }
-
-  void maybe_probe_signal_b(bool has_point, int screen_x, int screen_y,
-                            bool injection_ok) {
-    if (uipi_.self_elevated || !uipi_.should_probe_target) {
-      return;
-    }
-    const std::int64_t now_ms = monotonic_ms();
-    if (!uipi_.should_probe_target(now_ms)) {
-      return;
-    }
-    const auto res = probe_target_window(has_point, screen_x, screen_y);
-    if (res.privilege == TargetWindowPrivilege::Elevated) {
-      if (uipi_.on_blocked) {
-        uipi_.on_blocked(res.process_name, now_ms);
-      }
-    } else if (res.privilege == TargetWindowPrivilege::Normal &&
-               injection_ok) {
-      if (uipi_.on_normal_input) {
-        uipi_.on_normal_input(now_ms);
-      }
-    }
-  }
-
-  HANDLE touch_device_{nullptr};
-  DesktopRect touch_virtual_bounds_{};
-  bool touch_topology_dirty_{true};
-  int touch_primary_id_{-1};
-  std::map<int, TouchContactSample> prev_contacts_;
-  UipiSignalCallbacks uipi_;
-};
-
-#else
-
-class NullTouchInputSink final : public TouchInputSink {
- public:
-  void warp_cursor(int, int) override {}
-  bool current_cursor_location(int&, int&) override { return false; }
-  bool post_mouse(MouseActionKind, int, int) override { return true; }
-  bool post_scroll(int, int, int, int) override { return true; }
-  bool post_shortcut(ShortcutKey) override { return true; }
-  bool post_key(std::uint32_t, bool) override { return false; }
-  bool post_mouse_relative(int, int) override { return true; }
-  bool post_mouse_button(MouseButtonKind, bool) override { return true; }
-  bool post_wheel_delta(int, int) override { return true; }
-  bool post_scancode_key(std::uint16_t, bool, bool) override { return true; }
-  bool post_vk_key(std::uint16_t, bool) override { return true; }
-  DesktopRect desktop_union_bounds(const InjectorTarget& fallback) override {
-    return {fallback.left, fallback.top, fallback.width, fallback.height};
-  }
-  [[nodiscard]] bool native_touch_available() const override { return false; }
-  bool send_native_touch(const std::vector<TouchContactSample>&) override {
-    return false;
-  }
-  void reset_native_touch() override {}
-};
-
-#endif
 
 }  // namespace
-
-std::unique_ptr<TouchInputSink> make_win32_touch_sink() {
-#ifdef _WIN32
-  return std::make_unique<Win32TouchInputSink>();
-#else
-  return std::make_unique<NullTouchInputSink>();
-#endif
-}
 
 InputInjector::InputInjector(InjectorTarget target, TouchInputSink* custom_sink,
                              TouchInputMode mode)
@@ -1390,7 +32,13 @@ InputInjector::InputInjector(InjectorTarget target, TouchInputSink* custom_sink,
     owned_sink_ = make_win32_touch_sink();
     sink_ = owned_sink_.get();
   }
+  MultiFingerGestureConfig router_cfg{};
+  router_cfg.mode = multi_finger_gesture_mode_;
+  router_cfg.use_physical_mm = false;
+  router_cfg.invert_horizontal_desktop_swipe = true;
+  multi_finger_router_.set_config(router_cfg);
   trackpad_ = std::make_unique<TrackpadEngine>(sink_);
+  trackpad_->set_multi_finger_gesture_mode(multi_finger_gesture_mode_);
 }
 
 InputInjector::~InputInjector() = default;
@@ -1437,6 +85,22 @@ void InputInjector::set_mode(TouchInputMode mode) {
   mode_ = mode;
 }
 
+void InputInjector::set_multi_finger_gesture_mode(
+    MultiFingerGestureMode mode) {
+  if (mode == multi_finger_gesture_mode_) {
+    return;
+  }
+  multi_finger_gesture_mode_ = mode;
+  multi_finger_router_.set_mode(mode);
+  if (trackpad_ != nullptr) {
+    trackpad_->set_multi_finger_gesture_mode(mode);
+  }
+}
+
+void InputInjector::set_game_touch_multi_finger_gestures(bool enabled) {
+  game_touch_multi_finger_gestures_ = enabled;
+}
+
 void InputInjector::set_drawing_tablet_mode(bool enabled) {
   if (drawing_tablet_mode_ == enabled) {
     return;
@@ -1446,32 +110,6 @@ void InputInjector::set_drawing_tablet_mode(bool enabled) {
     trackpad_->set_suppress_taps(enabled);
   }
   reset();
-}
-
-TouchCapabilityStatus describe_touch_capability(TouchInputMode mode,
-                                                  bool native_available) {
-  switch (mode) {
-    case TouchInputMode::NativeTouch:
-      if (native_available) {
-        return {true, false, "Windows 原生触摸注入 (最多 10 触点)",
-                "已启用 Windows 合成指针 / 原生多点触控注入通路。"};
-      }
-      return {false, true, "兼容手势映射（回退）",
-              "当前环境未初始化 Windows 触摸注入，已自动回退为兼容手势映射。"};
-    case TouchInputMode::VirtualTrackpad:
-      return {native_available, false, "相对触控板手势映射",
-              "使用相对指针移动 + 长按拖拽锁存与系统桌面手势。"};
-    case TouchInputMode::CompatibleGestures:
-      return {native_available, false, "兼容手势映射",
-              "使用 SendInput 鼠标/滚轮事件与系统快捷键执行单指与多指操作。"};
-    case TouchInputMode::SingleTouchOnly:
-      return {native_available, false, "仅单点触控",
-              "仅处理主触点点击与拖动，忽略多指手势。"};
-    case TouchInputMode::GameTouch:
-      return {native_available, false, "触屏游戏直控（鼠标绝对定位）",
-              "单指零延迟左键点击/拖拽与 28 ms 防漏点保底，双指右键/滚轮，已禁用三/四指系统手势。"};
-  }
-  return {};
 }
 
 TouchCapabilityStatus InputInjector::capability_status() const {
@@ -1638,8 +276,8 @@ void InputInjector::reset_touch_state_only(bool release_keys) {
   two_finger_locked_pinch_ = false;
   two_finger_did_scroll_ = false;
   multi_swipe_active_ = false;
-  multi_swipe_finger_count_ = 0;
-  multi_swipe_triggered_ = false;
+  multi_finger_dragging_ = false;
+  multi_finger_router_.reset();
   scroll_rem_x_ = 0.0;
   scroll_rem_y_ = 0.0;
   native_touch_active_ = false;
@@ -2163,6 +801,44 @@ bool InputInjector::evaluate_frame(double now) {
   switch (mode_) {
     case TouchInputMode::NativeTouch:
       if (sink_->native_touch_available()) {
+        const int count = static_cast<int>(contacts_.size());
+        if (count == 0) {
+          if (multi_swipe_active_ || gesture_cooldown_until_zero_) {
+            end_multi_finger_drag_if_active();
+            reset_gesture_tracking_only();
+            if (native_touch_active_) {
+              sink_->reset_native_touch();
+              native_touch_active_ = false;
+            }
+            return true;
+          }
+          if (native_touch_active_) {
+            if (dispatch_native_touch()) {
+              return true;
+            }
+            sink_->reset_native_touch();
+            native_touch_active_ = false;
+          }
+          return evaluate_compatible_gestures(now);
+        }
+        if (gesture_cooldown_until_zero_) {
+          return true;
+        }
+        if (count >= 3 &&
+            multi_finger_router_.should_intercept_native_touch(count)) {
+          if (native_touch_active_) {
+            sink_->reset_native_touch();
+            native_touch_active_ = false;
+          }
+          return handle_multi_finger_swipe(count, now);
+        }
+        if (multi_swipe_active_) {
+          (void)multi_finger_router_.end_or_drop(count);
+          end_multi_finger_drag_if_active();
+          multi_swipe_active_ = false;
+          gesture_cooldown_until_zero_ = true;
+          return true;
+        }
         if (dispatch_native_touch()) {
           return true;
         }
@@ -2324,6 +1000,7 @@ bool InputInjector::dispatch_native_touch() {
 bool InputInjector::evaluate_relative_trackpad(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (trackpad_latch_dragging_ || single_dragging_) {
       int cx = 0;
       int cy = 0;
@@ -2369,11 +1046,16 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
-    return handle_multi_finger_swipe(count);
+    return handle_multi_finger_swipe(count, now);
   }
 
   if (count == 2) {
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -2392,6 +1074,11 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
 
   // count == 1
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
     gesture_cooldown_until_zero_ = true;
@@ -2476,6 +1163,7 @@ bool InputInjector::evaluate_relative_trackpad(double now) {
 bool InputInjector::evaluate_compatible_gestures(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (single_dragging_) {
       const int x =
           has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
@@ -2517,11 +1205,16 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
     has_pending_single_ = false;
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
-    return handle_multi_finger_swipe(count);
+    return handle_multi_finger_swipe(count, now);
   }
 
   if (count == 2) {
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -2540,6 +1233,11 @@ bool InputInjector::evaluate_compatible_gestures(double now) {
 
   // count == 1
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     two_finger_active_ = false;
     two_finger_locked_pinch_ = false;
     gesture_cooldown_until_zero_ = true;
@@ -2693,7 +1391,22 @@ bool InputInjector::handle_two_finger_frame(bool use_trackpad_cursor,
   return true;
 }
 
-bool InputInjector::handle_multi_finger_swipe(int count) {
+void InputInjector::end_multi_finger_drag_if_active() {
+  if (!multi_finger_dragging_) {
+    return;
+  }
+  multi_finger_dragging_ = false;
+  if (sink_ != nullptr) {
+    const int x =
+        has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+    const int y =
+        has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+    sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+  }
+  primary_down_ = false;
+}
+
+bool InputInjector::handle_multi_finger_swipe(int count, double now) {
   if (count < 3 || contacts_.empty()) {
     return false;
   }
@@ -2706,41 +1419,58 @@ bool InputInjector::handle_multi_finger_swipe(int count) {
   }
   const float cx = sum_x / static_cast<float>(contacts_.size());
   const float cy = sum_y / static_cast<float>(contacts_.size());
+  multi_swipe_active_ = true;
 
-  if (!multi_swipe_active_ || multi_swipe_finger_count_ != count) {
-    multi_swipe_active_ = true;
-    multi_swipe_finger_count_ = count;
-    multi_swipe_start_cx_ = cx;
-    multi_swipe_start_cy_ = cy;
-    return true;
+  const MultiFingerFrameResult res = multi_finger_router_.update(
+      count, cx, cy, static_cast<double>(target_.width),
+      static_cast<double>(target_.height), now, drawing_tablet_mode_);
+  switch (res.action) {
+    case MultiFingerActionKind::None:
+    case MultiFingerActionKind::CooldownOnly:
+      break;
+    case MultiFingerActionKind::TriggerShortcut:
+      sink_->post_shortcut(res.shortcut);
+      break;
+    case MultiFingerActionKind::TriggerAltTab:
+      break;
+    case MultiFingerActionKind::ThreeFingerDragBegin: {
+      int px = 0;
+      int py = 0;
+      map_point(cx, cy, px, py);
+      last_cursor_x_ = px;
+      last_cursor_y_ = py;
+      has_last_cursor_ = true;
+      sink_->warp_cursor(px, py);
+      sink_->post_mouse(MouseActionKind::LeftDown, px, py);
+      multi_finger_dragging_ = true;
+      primary_down_ = true;
+      break;
+    }
+    case MultiFingerActionKind::ThreeFingerDragMove:
+      if (multi_finger_dragging_) {
+        int px = 0;
+        int py = 0;
+        map_point(cx, cy, px, py);
+        last_cursor_x_ = px;
+        last_cursor_y_ = py;
+        has_last_cursor_ = true;
+        sink_->post_mouse(MouseActionKind::LeftDrag, px, py);
+      }
+      break;
+    case MultiFingerActionKind::ThreeFingerDragEnd:
+      end_multi_finger_drag_if_active();
+      break;
   }
-  if (multi_swipe_triggered_) {
-    return true;
-  }
-
-  const float dx = cx - multi_swipe_start_cx_;
-  const float dy = cy - multi_swipe_start_cy_;
-  const float abs_x = std::abs(dx);
-  const float abs_y = std::abs(dy);
-  constexpr float kThreshold = 0.055F;
-
-  if (abs_x >= kThreshold && abs_x >= abs_y * 1.2F) {
-    sink_->post_shortcut(dx < 0.0F ? ShortcutKey::NextDesktop
-                                   : ShortcutKey::PrevDesktop);
-    multi_swipe_triggered_ = true;
-    gesture_cooldown_until_zero_ = true;
-  } else if (abs_y >= kThreshold && abs_y >= abs_x * 1.2F) {
-    sink_->post_shortcut(dy < 0.0F ? ShortcutKey::TaskView
-                                   : ShortcutKey::ShowDesktop);
-    multi_swipe_triggered_ = true;
+  if (res.entered_cooldown) {
     gesture_cooldown_until_zero_ = true;
   }
   return true;
 }
 
 bool InputInjector::evaluate_single_touch_only(double now) {
-  (void)now;
-  if (contacts_.empty()) {
+  const int count = static_cast<int>(contacts_.size());
+  if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (single_dragging_) {
       const int x =
           has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
@@ -2750,12 +1480,29 @@ bool InputInjector::evaluate_single_touch_only(double now) {
       single_dragging_ = false;
       primary_down_ = false;
     }
-    primary_id_ = -1;
-    gesture_cooldown_until_zero_ = false;
-    max_fingers_in_gesture_ = 0;
+    reset_gesture_tracking_only();
     return true;
   }
   if (gesture_cooldown_until_zero_) {
+    return true;
+  }
+  if (count >= 3) {
+    if (single_dragging_) {
+      const int x =
+          has_last_cursor_ ? last_cursor_x_ : target_.left + target_.width / 2;
+      const int y =
+          has_last_cursor_ ? last_cursor_y_ : target_.top + target_.height / 2;
+      sink_->post_mouse(MouseActionKind::LeftUp, x, y);
+      single_dragging_ = false;
+      primary_down_ = false;
+    }
+    return handle_multi_finger_swipe(count, now);
+  }
+  if (multi_swipe_active_) {
+    (void)multi_finger_router_.end_or_drop(count);
+    end_multi_finger_drag_if_active();
+    multi_swipe_active_ = false;
+    gesture_cooldown_until_zero_ = true;
     return true;
   }
   if (primary_id_ < 0) {
@@ -2809,6 +1556,7 @@ bool InputInjector::evaluate_game_touch(double now) {
   const int count = static_cast<int>(contacts_.size());
 
   if (count == 0) {
+    end_multi_finger_drag_if_active();
     if (has_pending_single_) {
       flush_pending_game_release();
       flush_pending_game_right_release();
@@ -2856,6 +1604,8 @@ bool InputInjector::evaluate_game_touch(double now) {
   }
 
   if (count >= 3) {
+    flush_pending_game_release();
+    flush_pending_game_right_release();
     has_pending_single_ = false;
     if (single_dragging_) {
       const int x = has_last_cursor_ ? last_cursor_x_ : game_press_x_;
@@ -2865,9 +1615,12 @@ bool InputInjector::evaluate_game_touch(double now) {
       primary_down_ = false;
     }
     two_finger_active_ = false;
+    if (game_touch_multi_finger_gestures_ && !gesture_cooldown_until_zero_) {
+      return handle_multi_finger_swipe(count, now);
+    }
     gesture_cooldown_until_zero_ = true;
-    // Never emit 3/4-finger OS shortcuts in game mode so players are not
-    // switched out to desktop mid-game.
+    // By default never emit 3/4-finger OS shortcuts in game mode so players
+    // are not switched out to desktop mid-game.
     return true;
   }
 
@@ -2892,6 +1645,11 @@ bool InputInjector::evaluate_game_touch(double now) {
       return true;
     }
     if (max_fingers_in_gesture_ > 2) {
+      if (multi_swipe_active_) {
+        (void)multi_finger_router_.end_or_drop(count);
+        end_multi_finger_drag_if_active();
+        multi_swipe_active_ = false;
+      }
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -2947,6 +1705,11 @@ bool InputInjector::evaluate_game_touch(double now) {
     return true;
   }
   if (max_fingers_in_gesture_ > 1) {
+    if (multi_swipe_active_) {
+      (void)multi_finger_router_.end_or_drop(count);
+      end_multi_finger_drag_if_active();
+      multi_swipe_active_ = false;
+    }
     if (!two_finger_active_ || two_finger_did_scroll_ ||
         max_fingers_in_gesture_ > 2) {
       two_finger_active_ = false;
@@ -3077,8 +1840,8 @@ void InputInjector::reset_gesture_tracking_only() {
   two_finger_locked_pinch_ = false;
   two_finger_did_scroll_ = false;
   multi_swipe_active_ = false;
-  multi_swipe_finger_count_ = 0;
-  multi_swipe_triggered_ = false;
+  multi_finger_dragging_ = false;
+  multi_finger_router_.reset();
   gesture_cooldown_until_zero_ = false;
   max_fingers_in_gesture_ = 0;
   primary_id_ = -1;
@@ -3120,299 +1883,5 @@ void InputInjector::clamp_to_rect(int& x, int& y,
   y = std::clamp(y, rect.top, max_y);
 }
 
-SyntheticPoint to_synthetic_pointer_pixel(
-    int screen_x, int screen_y, const DesktopRect& virtual_bounds) noexcept {
-  return {screen_x - virtual_bounds.left, screen_y - virtual_bounds.top};
-}
-
-bool virtual_bounds_changed(const DesktopRect& prev,
-                            const DesktopRect& curr) noexcept {
-  return prev.left != curr.left || prev.top != curr.top ||
-         prev.width != curr.width || prev.height != curr.height;
-}
-
-std::vector<SyntheticTouchFrameItem> plan_synthetic_touch_frame(
-    const std::map<int, TouchContactSample>& prev_contacts,
-    const std::vector<TouchContactSample>& next_contacts,
-    int& primary_contact_id, const DesktopRect& virtual_bounds, bool canceled) {
-  constexpr std::uint32_t kPtrFlagNew = 0x00000001U;
-  constexpr std::uint32_t kPtrFlagInRange = 0x00000002U;
-  constexpr std::uint32_t kPtrFlagInContact = 0x00000004U;
-  constexpr std::uint32_t kPtrFlagFirstButton = 0x00000010U;
-  constexpr std::uint32_t kPtrFlagPrimary = 0x00002000U;
-  constexpr std::uint32_t kPtrFlagCanceled = 0x00008000U;
-  constexpr std::uint32_t kPtrFlagDown = 0x00010000U;
-  constexpr std::uint32_t kPtrFlagUpdate = 0x00020000U;
-  constexpr std::uint32_t kPtrFlagUp = 0x00040000U;
-  constexpr std::int32_t kBtnChangeNone = 0;
-  constexpr std::int32_t kBtnChangeFirstDown = 1;
-  constexpr std::int32_t kBtnChangeFirstUp = 2;
-  constexpr std::size_t kMaxContacts = 10U;
-
-  std::vector<SyntheticTouchFrameItem> items;
-  if (canceled) {
-    items.reserve(std::min<std::size_t>(kMaxContacts, prev_contacts.size()));
-    for (const auto& [old_id, old_sample] : prev_contacts) {
-      if (items.size() >= kMaxContacts) {
-        break;
-      }
-      const SyntheticPoint pt = to_synthetic_pointer_pixel(
-          old_sample.screen_x, old_sample.screen_y, virtual_bounds);
-      SyntheticTouchFrameItem item{};
-      item.pointer_id = static_cast<std::uint32_t>(old_id);
-      item.pointer_flags = kPtrFlagUp | kPtrFlagCanceled;
-      if (old_id == primary_contact_id) {
-        item.pointer_flags |= kPtrFlagPrimary;
-      }
-      item.button_change_type = kBtnChangeFirstUp;
-      item.x = pt.x;
-      item.y = pt.y;
-      item.contact_left = pt.x - 2;
-      item.contact_top = pt.y - 2;
-      item.contact_right = pt.x + 2;
-      item.contact_bottom = pt.y + 2;
-      items.push_back(item);
-    }
-    primary_contact_id = -1;
-    return items;
-  }
-
-  std::vector<TouchContactSample> active;
-  active.reserve(std::min<std::size_t>(kMaxContacts, next_contacts.size()));
-  for (const auto& c : next_contacts) {
-    if (active.size() >= kMaxContacts) {
-      break;
-    }
-    const bool dup = std::any_of(active.begin(), active.end(),
-                                 [&](const TouchContactSample& s) {
-                                   return s.id == c.id;
-                                 });
-    if (!dup) {
-      active.push_back(c);
-    }
-  }
-  auto is_active = [&](int cid) {
-    return std::any_of(active.begin(), active.end(),
-                       [&](const TouchContactSample& s) {
-                         return s.id == cid;
-                       });
-  };
-
-  int frame_primary_id = -1;
-  if (primary_contact_id >= 0 &&
-      (prev_contacts.count(primary_contact_id) != 0 ||
-       is_active(primary_contact_id))) {
-    frame_primary_id = primary_contact_id;
-  } else if (!active.empty()) {
-    primary_contact_id = active.front().id;
-    frame_primary_id = primary_contact_id;
-  } else {
-    primary_contact_id = -1;
-  }
-
-  items.reserve(std::min<std::size_t>(kMaxContacts,
-                                      active.size() + prev_contacts.size()));
-  for (const auto& c : active) {
-    const bool existed = prev_contacts.count(c.id) != 0;
-    const SyntheticPoint pt =
-        to_synthetic_pointer_pixel(c.screen_x, c.screen_y, virtual_bounds);
-    SyntheticTouchFrameItem item{};
-    item.pointer_id = static_cast<std::uint32_t>(c.id);
-    if (!existed) {
-      item.pointer_flags = kPtrFlagNew | kPtrFlagInRange | kPtrFlagInContact |
-                           kPtrFlagDown | kPtrFlagFirstButton;
-      item.button_change_type = kBtnChangeFirstDown;
-    } else {
-      item.pointer_flags = kPtrFlagInRange | kPtrFlagInContact |
-                           kPtrFlagUpdate | kPtrFlagFirstButton;
-      item.button_change_type = kBtnChangeNone;
-    }
-    if (c.id == frame_primary_id) {
-      item.pointer_flags |= kPtrFlagPrimary;
-    }
-    item.x = pt.x;
-    item.y = pt.y;
-    item.contact_left = pt.x - 2;
-    item.contact_top = pt.y - 2;
-    item.contact_right = pt.x + 2;
-    item.contact_bottom = pt.y + 2;
-    items.push_back(item);
-  }
-
-  for (const auto& [old_id, old_sample] : prev_contacts) {
-    if (items.size() >= kMaxContacts) {
-      break;
-    }
-    if (is_active(old_id)) {
-      continue;
-    }
-    const SyntheticPoint pt = to_synthetic_pointer_pixel(
-        old_sample.screen_x, old_sample.screen_y, virtual_bounds);
-    SyntheticTouchFrameItem item{};
-    item.pointer_id = static_cast<std::uint32_t>(old_id);
-    item.pointer_flags = kPtrFlagUp;
-    if (old_id == frame_primary_id) {
-      item.pointer_flags |= kPtrFlagPrimary;
-    }
-    item.button_change_type = kBtnChangeFirstUp;
-    item.x = pt.x;
-    item.y = pt.y;
-    item.contact_left = pt.x - 2;
-    item.contact_top = pt.y - 2;
-    item.contact_right = pt.x + 2;
-    item.contact_bottom = pt.y + 2;
-    items.push_back(item);
-  }
-
-  if (active.empty()) {
-    primary_contact_id = -1;
-  } else if (!is_active(primary_contact_id)) {
-    primary_contact_id = active.front().id;
-  }
-  return items;
-}
-
-std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
-    bool prev_in_range, bool prev_in_contact, const PenContactSample& sample) {
-  using deskmate::protocol::PenPhase;
-  constexpr std::uint32_t kPtrFlagNew = 0x00000001U;
-  constexpr std::uint32_t kPtrFlagInRange = 0x00000002U;
-  constexpr std::uint32_t kPtrFlagInContact = 0x00000004U;
-  constexpr std::uint32_t kPtrFlagFirstButton = 0x00000010U;
-  constexpr std::uint32_t kPtrFlagSecondButton = 0x00000020U;
-  constexpr std::uint32_t kPtrFlagPrimary = 0x00002000U;
-  constexpr std::uint32_t kPtrFlagCanceled = 0x00008000U;
-  constexpr std::uint32_t kPtrFlagDown = 0x00010000U;
-  constexpr std::uint32_t kPtrFlagUpdate = 0x00020000U;
-  constexpr std::uint32_t kPtrFlagUp = 0x00040000U;
-  constexpr std::int32_t kBtnChangeNone = 0;
-  constexpr std::int32_t kBtnChangeFirstDown = 1;
-  constexpr std::int32_t kBtnChangeFirstUp = 2;
-  constexpr std::uint32_t kPenFlagBarrel = 0x00000001U;
-  constexpr std::uint32_t kPenFlagInverted = 0x00000002U;
-  constexpr std::uint32_t kPenFlagEraser = 0x00000004U;
-  constexpr std::uint32_t kPenMaskPressure = 0x00000001U;
-  constexpr std::uint32_t kPenMaskRotation = 0x00000002U;
-  constexpr std::uint32_t kPenMaskTiltX = 0x00000004U;
-  constexpr std::uint32_t kPenMaskTiltY = 0x00000008U;
-
-  std::vector<SyntheticPenFrameSpec> steps;
-  auto make_step = [&](std::uint32_t pflags, std::int32_t button_change,
-                       bool next_in_range, bool next_in_contact,
-                       std::uint32_t pressure) {
-    SyntheticPenFrameSpec spec{};
-    if (sample.barrel && next_in_range) {
-      pflags |= kPtrFlagSecondButton;
-    }
-    spec.pointer_flags = pflags | kPtrFlagPrimary;
-    std::uint32_t pen_flags = 0U;
-    if (sample.barrel) pen_flags |= kPenFlagBarrel;
-    if (sample.inverted) pen_flags |= kPenFlagInverted;
-    if (sample.eraser) pen_flags |= kPenFlagEraser;
-    spec.pen_flags = pen_flags;
-    std::uint32_t pen_mask =
-        kPenMaskPressure | kPenMaskTiltX | kPenMaskTiltY;
-    if (sample.rotation != 0U) {
-      pen_mask |= kPenMaskRotation;
-    }
-    spec.pen_mask = pen_mask;
-    spec.pressure = next_in_contact ? std::min<std::uint32_t>(1024U, pressure)
-                                    : 0U;
-    spec.rotation = sample.rotation % 360U;
-    spec.tilt_x = std::clamp<std::int32_t>(sample.tilt_x, -90, 90);
-    spec.tilt_y = std::clamp<std::int32_t>(sample.tilt_y, -90, 90);
-    spec.button_change_type = button_change;
-    spec.next_in_range = next_in_range;
-    spec.next_in_contact = next_in_contact;
-    return spec;
-  };
-
-  bool in_range = prev_in_range;
-  bool in_contact = prev_in_contact;
-  auto ensure_in_range = [&]() {
-    if (!in_range) {
-      steps.push_back(make_step(kPtrFlagInRange | kPtrFlagNew | kPtrFlagUpdate,
-                                kBtnChangeNone, true, false, 0U));
-      in_range = true;
-      in_contact = false;
-    }
-  };
-
-  switch (sample.phase) {
-    case PenPhase::HoverEnter:
-    case PenPhase::HoverMove: {
-      if (in_contact) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
-                                  kBtnChangeFirstUp, true, false, 0U));
-        in_range = true;
-        in_contact = false;
-      }
-      const std::uint32_t new_flag = in_range ? 0U : kPtrFlagNew;
-      steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUpdate | new_flag,
-                                kBtnChangeNone, true, false, 0U));
-      break;
-    }
-    case PenPhase::Down: {
-      ensure_in_range();
-      if (in_contact) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
-                                      kPtrFlagUpdate | kPtrFlagFirstButton,
-                                  kBtnChangeNone, true, true, sample.pressure));
-      } else {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
-                                      kPtrFlagDown | kPtrFlagFirstButton,
-                                  kBtnChangeFirstDown, true, true,
-                                  sample.pressure));
-      }
-      break;
-    }
-    case PenPhase::Move: {
-      ensure_in_range();
-      if (!in_contact) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
-                                      kPtrFlagDown | kPtrFlagFirstButton,
-                                  kBtnChangeFirstDown, true, true,
-                                  sample.pressure));
-      } else {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagInContact |
-                                      kPtrFlagUpdate | kPtrFlagFirstButton,
-                                  kBtnChangeNone, true, true, sample.pressure));
-      }
-      break;
-    }
-    case PenPhase::Up: {
-      if (in_contact) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
-                                  kBtnChangeFirstUp, true, false, 0U));
-      } else if (in_range) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUpdate,
-                                  kBtnChangeNone, true, false, 0U));
-      }
-      break;
-    }
-    case PenPhase::HoverExit: {
-      if (in_contact) {
-        steps.push_back(make_step(kPtrFlagInRange | kPtrFlagUp,
-                                  kBtnChangeFirstUp, true, false, 0U));
-        in_range = true;
-        in_contact = false;
-      }
-      if (in_range) {
-        steps.push_back(make_step(kPtrFlagUpdate, kBtnChangeNone, false, false,
-                                  0U));
-      }
-      break;
-    }
-    case PenPhase::Cancel: {
-      if (in_contact || in_range) {
-        steps.push_back(make_step(
-            kPtrFlagCanceled | (in_contact ? kPtrFlagUp : kPtrFlagUpdate),
-            in_contact ? kBtnChangeFirstUp : kBtnChangeNone, false, false, 0U));
-      }
-      break;
-    }
-  }
-  return steps;
-}
 
 }  // namespace deskmate::windows

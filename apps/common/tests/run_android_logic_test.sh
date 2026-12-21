@@ -67,6 +67,8 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/HdrDisplayPolicy.java" \
   "$JAVA_SRC/TouchBarCustomScenes.java" \
   "$JAVA_SRC/DefaultConnectModePolicy.java" \
+  "$JAVA_SRC/LanClientPolicy.java" \
+  "$JAVA_SRC/ThemeTokens.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
   "$TEST_SRC/PressureCurveTest.java" \
   "$TEST_SRC/CanvasGestureRecognizerTest.java" \
@@ -76,7 +78,10 @@ echo "==> javac pure-Java Android logic tests"
   "$TEST_SRC/MicSessionGateTest.java" \
   "$TEST_SRC/HdrDisplayPolicyTest.java" \
   "$TEST_SRC/TouchBarCustomScenesTest.java" \
-  "$TEST_SRC/DefaultConnectModePolicyTest.java"
+  "$TEST_SRC/DefaultConnectModePolicyTest.java" \
+  "$TEST_SRC/MultiFingerTouchPassthroughTest.java" \
+  "$TEST_SRC/LanClientPolicyTest.java" \
+  "$TEST_SRC/MobileThemeAndSettingsModelTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
@@ -107,3 +112,12 @@ echo "==> java dev.deskmate.client.TouchBarCustomScenesTest"
 
 echo "==> java dev.deskmate.client.DefaultConnectModePolicyTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DefaultConnectModePolicyTest
+
+echo "==> java dev.deskmate.client.MultiFingerTouchPassthroughTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MultiFingerTouchPassthroughTest
+
+echo "==> java dev.deskmate.client.LanClientPolicyTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.LanClientPolicyTest
+
+echo "==> java dev.deskmate.client.MobileThemeAndSettingsModelTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MobileThemeAndSettingsModelTest

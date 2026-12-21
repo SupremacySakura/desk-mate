@@ -94,20 +94,27 @@ void VideoDecoder::set_error(std::string message) {
   error_ = std::move(message);
 }
 
-void VideoDecoder::request_keyframe_if_cooled(std::int64_t now_ns) {
+void VideoDecoder::request_keyframe_if_cooled(std::int64_t now_ns,
+                                              KeyframeRequestReason reason) {
   const std::int64_t stamp = std::max<std::int64_t>(1, now_ns);
   std::int64_t last = last_idr_request_ns_.load(std::memory_order_relaxed);
-  while (last == 0 || stamp - last >= kMinIdrRequestIntervalNs) {
+  for (;;) {
+    if (last != 0 && stamp - last < kMinIdrRequestIntervalNs) {
+      counters_->idr_cooldown_rejects.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (last_idr_request_ns_.compare_exchange_weak(
             last, stamp, std::memory_order_acq_rel,
             std::memory_order_relaxed)) {
+      pending_keyframe_reason_.store(static_cast<int>(reason),
+                                     std::memory_order_release);
       needs_keyframe_request_.store(true, std::memory_order_release);
       if (wake_fd_ >= 0) {
         const std::uint64_t value = 1;
         const ssize_t written = ::write(wake_fd_, &value, sizeof(value));
         (void)written;
       }
-      break;
+      return;
     }
   }
 }
@@ -127,6 +134,7 @@ bool VideoDecoder::open(const DecoderConfig& config, ANativeWindow* window,
   }
   awaiting_keyframe_.store(true, std::memory_order_release);
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
   stop_.store(false, std::memory_order_release);
   open_.store(true, std::memory_order_release);
@@ -194,7 +202,12 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   last_render_target_ns_ = 0;
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard lock(jitter_mutex_);
+    jitter_tracker_.Reset(config.frame_rate);
+  }
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
   {
     std::lock_guard lock(timing_mutex_);
@@ -203,6 +216,10 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   }
   if (counters_ != nullptr) {
     counters_->decode_avg_us.store(-1, std::memory_order_relaxed);
+    counters_->win_push_jitter_2x.store(0, std::memory_order_relaxed);
+    counters_->win_push_jitter_3x.store(0, std::memory_order_relaxed);
+    counters_->win_out_jitter_2x.store(0, std::memory_order_relaxed);
+    counters_->win_out_jitter_3x.store(0, std::memory_order_relaxed);
   }
   width_.store(config.width, std::memory_order_relaxed);
   height_.store(config.height, std::memory_order_relaxed);
@@ -239,6 +256,7 @@ void VideoDecoder::close() {
   window_ = nullptr;
   last_render_target_ns_ = 0;
   needs_keyframe_request_.store(false, std::memory_order_release);
+  pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
 }
 
@@ -257,12 +275,19 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
              !win_push_max_ns_.compare_exchange_weak(cur_max, gap, std::memory_order_relaxed)) {
       }
     }
+    std::lock_guard lock(jitter_mutex_);
+    jitter_tracker_.OnPush(now_ns);
+    const auto jsnap = jitter_tracker_.snapshot();
+    counters_->win_push_jitter_2x.store(jsnap.win_push_jitter_2x_frames,
+                                        std::memory_order_relaxed);
+    counters_->win_push_jitter_3x.store(jsnap.win_push_jitter_3x_frames,
+                                        std::memory_order_relaxed);
   }
   if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
     // Feeding a P-frame before the first IDR produces no output and can
     // wedge some decoders; drop it instead.
     if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
-      request_keyframe_if_cooled(now_ns);
+      request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
     }
     counters_->dropped.fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -271,7 +296,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
     std::lock_guard lock(mutex_);
     if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
       if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
-        request_keyframe_if_cooled(now_ns);
+        request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
       }
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -292,7 +317,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
       // request a recovery IDR with a cooldown so long-GOP streams recover
       // quickly without triggering an IDR storm.
       awaiting_keyframe_.store(true, std::memory_order_release);
-      request_keyframe_if_cooled(now_ns);
+      request_keyframe_if_cooled(now_ns, KeyframeRequestReason::QueueOverflow);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
@@ -342,7 +367,8 @@ void VideoDecoder::input_loop() {
             counters_->errors.fetch_add(1, std::memory_order_relaxed);
             counters_->dropped.fetch_add(1, std::memory_order_relaxed);
             awaiting_keyframe_.store(true, std::memory_order_release);
-            request_keyframe_if_cooled(push_ns);
+            request_keyframe_if_cooled(push_ns,
+                                       KeyframeRequestReason::DecoderError);
             set_error("AMediaCodec_queueInputBuffer failed: " +
                       std::to_string(queued));
           } else {
@@ -362,7 +388,8 @@ void VideoDecoder::input_loop() {
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
           counters_->dropped.fetch_add(1, std::memory_order_relaxed);
           awaiting_keyframe_.store(true, std::memory_order_release);
-          request_keyframe_if_cooled(monotonic_now_ns());
+          request_keyframe_if_cooled(monotonic_now_ns(),
+                                     KeyframeRequestReason::InputFailure);
           set_error("decoder input buffer unavailable or too small");
         }
         break;
@@ -373,7 +400,8 @@ void VideoDecoder::input_loop() {
       counters_->errors.fetch_add(1, std::memory_order_relaxed);
       counters_->dropped.fetch_add(1, std::memory_order_relaxed);
       awaiting_keyframe_.store(true, std::memory_order_release);
-      request_keyframe_if_cooled(monotonic_now_ns());
+      request_keyframe_if_cooled(monotonic_now_ns(),
+                                 KeyframeRequestReason::InputFailure);
       set_error("AMediaCodec_dequeueInputBuffer failed: " +
                 std::to_string(index));
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -446,6 +474,31 @@ void VideoDecoder::output_loop() {
               break;
             }
           }
+        }
+        bool jitter_window_rolled = false;
+        DecoderJitterSnapshot jsnap{};
+        {
+          std::lock_guard lock(jitter_mutex_);
+          jitter_window_rolled = jitter_tracker_.OnOutput(now_ns);
+          jsnap = jitter_tracker_.snapshot();
+        }
+        counters_->win_push_jitter_2x.store(jsnap.win_push_jitter_2x_frames,
+                                            std::memory_order_relaxed);
+        counters_->win_push_jitter_3x.store(jsnap.win_push_jitter_3x_frames,
+                                            std::memory_order_relaxed);
+        counters_->win_out_jitter_2x.store(jsnap.win_out_jitter_2x_frames,
+                                           std::memory_order_relaxed);
+        counters_->win_out_jitter_3x.store(jsnap.win_out_jitter_3x_frames,
+                                           std::memory_order_relaxed);
+        if (jitter_window_rolled) {
+          counters_->push_jitter_2x.store(jsnap.push_jitter_2x_frames,
+                                          std::memory_order_relaxed);
+          counters_->push_jitter_3x.store(jsnap.push_jitter_3x_frames,
+                                          std::memory_order_relaxed);
+          counters_->out_jitter_2x.store(jsnap.out_jitter_2x_frames,
+                                         std::memory_order_relaxed);
+          counters_->out_jitter_3x.store(jsnap.out_jitter_3x_frames,
+                                         std::memory_order_relaxed);
         }
         if (win_start_ns == 0) {
           win_start_ns = now_ns;
@@ -538,6 +591,8 @@ VideoDecoder::Stats VideoDecoder::stats() const {
       counters_->keyframes_rendered.load(std::memory_order_relaxed);
   copy.dropped = counters_->dropped.load(std::memory_order_relaxed);
   copy.errors = counters_->errors.load(std::memory_order_relaxed);
+  copy.idr_cooldown_rejects =
+      counters_->idr_cooldown_rejects.load(std::memory_order_relaxed);
   copy.width = width_.load(std::memory_order_relaxed);
   copy.height = height_.load(std::memory_order_relaxed);
   copy.push_max_gap_ms = static_cast<double>(counters_->push_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
@@ -545,6 +600,14 @@ VideoDecoder::Stats VideoDecoder::stats() const {
   copy.out_avg_gap_ms = static_cast<double>(counters_->out_avg_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.out_max_gap_ms = static_cast<double>(counters_->out_max_gap_us.load(std::memory_order_relaxed)) / 1000.0;
   copy.frames_5s = counters_->frames_5s.load(std::memory_order_relaxed);
+  copy.push_jitter_2x = counters_->push_jitter_2x.load(std::memory_order_relaxed);
+  copy.push_jitter_3x = counters_->push_jitter_3x.load(std::memory_order_relaxed);
+  copy.out_jitter_2x = counters_->out_jitter_2x.load(std::memory_order_relaxed);
+  copy.out_jitter_3x = counters_->out_jitter_3x.load(std::memory_order_relaxed);
+  copy.win_push_jitter_2x = counters_->win_push_jitter_2x.load(std::memory_order_relaxed);
+  copy.win_push_jitter_3x = counters_->win_push_jitter_3x.load(std::memory_order_relaxed);
+  copy.win_out_jitter_2x = counters_->win_out_jitter_2x.load(std::memory_order_relaxed);
+  copy.win_out_jitter_3x = counters_->win_out_jitter_3x.load(std::memory_order_relaxed);
   const std::int64_t decode_us = counters_->decode_avg_us.load(std::memory_order_relaxed);
   copy.decode_avg_ms = decode_us >= 0 ? static_cast<double>(decode_us) / 1000.0 : -1.0;
   return copy;

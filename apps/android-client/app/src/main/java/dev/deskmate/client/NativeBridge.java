@@ -1,6 +1,7 @@
 package dev.deskmate.client;
 
 import android.view.Surface;
+import java.nio.charset.StandardCharsets;
 
 final class NativeBridge {
     static {
@@ -18,6 +19,27 @@ final class NativeBridge {
 
     static native boolean start(long handle, int accessoryFd, Surface surface,
                                 int width, int height, int refreshHz);
+
+    static native boolean startLan(long handle, String hostIp, int tcpPort,
+                                   String pin, String qrUri,
+                                   String expectedFingerprint,
+                                   String trustStorePath, String deviceName,
+                                   int fecMode, Surface surface,
+                                   int width, int height, int refreshHz);
+
+    static native void stopLan(long handle);
+
+    static native String discoverLanHosts(int timeoutMs);
+
+    static native String probeLanHost(String targetIp, int timeoutMs);
+
+    static native String getLanTrustedHosts(String trustStorePath);
+
+    static native boolean forgetLanHost(String trustStorePath, String fingerprint);
+
+    static native String parseLanPairingUri(String uri);
+
+    static native String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride);
 
     static native boolean isRunning(long handle);
 
@@ -44,6 +66,8 @@ final class NativeBridge {
 
     static native void setTouchEnabled(long handle, boolean enabled);
 
+    static native void setAudioPlaybackEnabled(long handle, boolean enabled);
+
     static native void setDisplayTrackpadTuning(long handle, float pointerSpeed,
                                                 float scrollSpeed);
 
@@ -64,6 +88,15 @@ final class NativeBridge {
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,
                                     float dy, int keycode);
+
+    static native boolean sendTextInputUtf8(long handle, byte[] utf8Bytes);
+
+    static boolean sendTextInput(long handle, String text) {
+        if (handle == 0L || text == null || text.isEmpty()) {
+            return false;
+        }
+        return sendTextInputUtf8(handle, text.getBytes(StandardCharsets.UTF_8));
+    }
 
     static native boolean sendPenInput(long handle, int phase, int flags,
                                        float x, float y, float pressure,

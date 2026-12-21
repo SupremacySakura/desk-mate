@@ -1,4 +1,5 @@
 #include "capture_encoder_internal.hpp"
+#include "capture_encoder_async.hpp"
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/virtual_display.hpp"
@@ -14,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 
@@ -197,32 +199,40 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     int pool_slot{-1};
   };
 
-  // The MFT invokes IMFAsyncCallback on its own worker thread. The bridge is
-  // shared with the callback so a late notification can never dereference a
-  // destroyed encoder; `alive` gates every access to the encoder's event.
-  struct EventBridge {
-    std::atomic<bool> alive{true};
-    // Non-owning: points at the encoder's auto-reset work_event_.
-    HANDLE event{nullptr};
-    std::mutex mutex;
-    // Queue, not a single slot: if the MFT posts a second notification before
-    // the encoder thread calls EndGetEvent(), replacing the older result would
-    // drop a NeedInput/HaveOutput event and stall the pipeline.
-    std::deque<IMFAsyncResult*> results;
+  // One self-owned lifetime for the async MFT event subscription. Both COM
+  // interfaces are held by the callback state until every Invoke() has exited
+  // and the lifecycle barrier has drained; EndGetEvent() is always completed
+  // on the RTWorkQ callback thread. Processed event counts are the only data
+  // handed to the encoder thread; raw IMFAsyncResult pointers never cross
+  // threads.
+  struct MftEventState {
+    MftEventState(IMFMediaEventGenerator* generator, IMFTransform* transform,
+                  IMFDXGIDeviceManager* manager)
+        : event_gen(generator), transform(transform), dxgi_manager(manager) {
+      wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
 
-    ~EventBridge() {
-      for (auto* result : results) {
-        if (result != nullptr) {
-          result->Release();
-        }
+    ~MftEventState() {
+      if (wake_event != nullptr) {
+        (void)CloseHandle(wake_event);
       }
     }
+
+    ComPtr<IMFMediaEventGenerator> event_gen;
+    ComPtr<IMFTransform> transform;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager;
+    MftEventLifecycle lifecycle;
+    std::atomic<int> need_input_events{0};
+    std::atomic<int> have_output_events{0};
+    std::atomic<int> error_events{0};
+    std::atomic<long> last_error_hr{0};
+    HANDLE wake_event{nullptr};
   };
 
   class MftEventCallback final : public IMFAsyncCallback {
    public:
-    explicit MftEventCallback(std::shared_ptr<EventBridge> bridge)
-        : bridge_(std::move(bridge)) {}
+    explicit MftEventCallback(std::shared_ptr<MftEventState> state)
+        : state_(std::move(state)) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
                                              void** object) override {
@@ -261,20 +271,47 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* result) override {
-      if (result == nullptr ||
-          !bridge_->alive.load(std::memory_order_acquire)) {
+      auto state = state_;
+      if (result == nullptr || state == nullptr) {
         return S_OK;
       }
-      result->AddRef();
-      {
-        std::lock_guard lock(bridge_->mutex);
-        if (!bridge_->alive.load(std::memory_order_acquire)) {
-          result->Release();
-          return S_OK;
-        }
-        bridge_->results.push_back(result);
-      }
-      (void)SetEvent(bridge_->event);
+      (void)invoke_mft_event_callback<ComPtr<IMFMediaEvent>>(
+          state->lifecycle,
+          [&]() -> std::optional<ComPtr<IMFMediaEvent>> {
+            ComPtr<IMFMediaEvent> event;
+            const HRESULT hr =
+                state->event_gen != nullptr
+                    ? state->event_gen->EndGetEvent(result, &event)
+                    : MF_E_SHUTDOWN;
+            if (FAILED(hr) || event == nullptr) {
+              return std::nullopt;
+            }
+            return event;
+          },
+          [&](ComPtr<IMFMediaEvent>& event) {
+            MediaEventType type = MEUnknown;
+            if (SUCCEEDED(event->GetType(&type))) {
+              if (type == METransformNeedInput) {
+                state->need_input_events.fetch_add(1,
+                                                   std::memory_order_acq_rel);
+              } else if (type == METransformHaveOutput) {
+                state->have_output_events.fetch_add(1,
+                                                    std::memory_order_acq_rel);
+              } else if (type == MEError) {
+                HRESULT ev_hr = E_FAIL;
+                (void)event->GetStatus(&ev_hr);
+                state->last_error_hr.store(static_cast<long>(ev_hr),
+                                           std::memory_order_release);
+                state->error_events.fetch_add(1, std::memory_order_acq_rel);
+              }
+            }
+            return true;
+          },
+          [&]() {
+            return state->event_gen != nullptr &&
+                   SUCCEEDED(state->event_gen->BeginGetEvent(this, nullptr));
+          },
+          [&]() { signal_win32_encoder_event(state->wake_event); });
       return S_OK;
     }
 
@@ -282,10 +319,49 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     ~MftEventCallback() = default;
 
     std::atomic<long> refs_{1};
-    std::shared_ptr<EventBridge> bridge_;
+    std::shared_ptr<MftEventState> state_;
   };
 
+  // The reaper owns this bundle independently of the capture session.
+  struct RetiredMftResources {
+    std::shared_ptr<MftEventState> event_state;
+    ComPtr<IMFAsyncCallback> event_callback;
+    ComPtr<IMFTransform> encoder;
+    ComPtr<IMFActivate> encoder_activate;
+    ComPtr<IMFMediaEventGenerator> event_gen;
+    ComPtr<ICodecAPI> codec_api;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager;
+  };
+
+  template <typename ReleaseCodec, typename ReleaseEventState>
+  static void shutdown_encoder_resources(
+      ComPtr<IMFTransform>& encoder, ComPtr<IMFAsyncCallback>& event_callback,
+      ComPtr<IMFActivate>& encoder_activate,
+      ComPtr<IMFMediaEventGenerator>& event_gen,
+      ReleaseCodec&& release_codec, ReleaseEventState&& release_event_state) {
+    shutdown_mft_resources(
+        encoder, event_callback, encoder_activate,
+        [&] {
+          (void)encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+          (void)encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+          (void)encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        },
+        [&] {
+          event_gen.Reset();
+          release_codec();
+        },
+        [&] {
+          ComPtr<IMFShutdown> shutdown;
+          (void)encoder.As(&shutdown);
+          return shutdown;
+        },
+        release_event_state);
+  }
+
  public:
+  explicit DxgiCaptureEncoder(std::shared_ptr<MftReaper> reaper)
+      : reaper_(std::move(reaper)) {}
+
   ~DxgiCaptureEncoder() override { stop(); }
 
   bool start(const CaptureOptions& options, FrameCallback on_frame,
@@ -378,30 +454,86 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     runtime_main10_fallback_.store(false, std::memory_order_release);
     parsec_vdd_hdr_limited_.store(false, std::memory_order_release);
 
-    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_ = {};
+    }
+    start_return_ns_ = 0;
+    first_capture_frame_recorded_.store(false, std::memory_order_release);
+    first_capture_frame_ns_.store(0, std::memory_order_release);
+    const std::uint64_t start_total_begin_ns = steady_now_ns();
+    auto finalize_startup_timings = [&](bool mark_return) {
+      const std::uint64_t end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.valid = true;
+      startup_timings_.capture_start_total_ns =
+          end_ns >= start_total_begin_ns ? (end_ns - start_total_begin_ns) : 0U;
+      if (mark_return) {
+        start_return_ns_ = end_ns;
+      }
+    };
+
+    const std::uint64_t mf_begin_ns = steady_now_ns();
+    const bool mf_ok = capture_detail::ensure_media_foundation_started();
+    const std::uint64_t mf_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mf_startup_ns =
+          mf_end_ns >= mf_begin_ns ? (mf_end_ns - mf_begin_ns) : 0U;
+    }
+    if (!mf_ok) {
+      finalize_startup_timings(false);
       error = "MFStartup failed";
       return false;
     }
-    mf_started_ = true;
-    if (!create_device_and_duplication(error)) {
+    const std::uint64_t d3d_begin_ns = steady_now_ns();
+    const bool d3d_ok = create_device_and_duplication(error);
+    const std::uint64_t d3d_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.d3d_duplication_ns =
+          d3d_end_ns >= d3d_begin_ns ? (d3d_end_ns - d3d_begin_ns) : 0U;
+    }
+    if (!d3d_ok) {
+      finalize_startup_timings(false);
       cleanup_resources();
       return false;
     }
-    if (active_p010_ && !probe_p010_gpu_rtv_support(error)) {
-      runtime_main10_fallback_.store(true, std::memory_order_release);
-      fallback_8bit_.store(true, std::memory_order_release);
-      active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
-                                 std::memory_order_release);
-      cleanup_resources();
-      return false;
+    if (active_p010_) {
+      const std::uint64_t p010_begin_ns = steady_now_ns();
+      const bool p010_ok = probe_p010_gpu_rtv_support(error);
+      const std::uint64_t p010_end_ns = steady_now_ns();
+      {
+        std::lock_guard lock(startup_timings_mutex_);
+        startup_timings_.p010_probe_ns =
+            p010_end_ns >= p010_begin_ns ? (p010_end_ns - p010_begin_ns) : 0U;
+      }
+      if (!p010_ok) {
+        runtime_main10_fallback_.store(true, std::memory_order_release);
+        fallback_8bit_.store(true, std::memory_order_release);
+        active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
+                                   std::memory_order_release);
+        finalize_startup_timings(false);
+        cleanup_resources();
+        return false;
+      }
     }
-    if (!create_encoder(error, false)) {
+    const std::uint64_t enc_begin_ns = steady_now_ns();
+    const bool enc_ok = create_encoder(error, false);
+    const std::uint64_t enc_end_ns = steady_now_ns();
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.encoder_create_ns =
+          enc_end_ns >= enc_begin_ns ? (enc_end_ns - enc_begin_ns) : 0U;
+    }
+    if (!enc_ok) {
       if (active_p010_) {
         runtime_main10_fallback_.store(true, std::memory_order_release);
         fallback_8bit_.store(true, std::memory_order_release);
         active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
                                    std::memory_order_release);
       }
+      finalize_startup_timings(false);
       cleanup_resources();
       return false;
     }
@@ -415,6 +547,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       capture_wait_event_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     }
     if (work_event_ == nullptr || capture_wait_event_ == nullptr) {
+      finalize_startup_timings(false);
       cleanup_resources();
       error = "CreateEvent failed";
       return false;
@@ -431,6 +564,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         pacing_timer_.reset(CreateWaitableTimerW(nullptr, FALSE, nullptr));
       }
     }
+    finalize_startup_timings(true);
     running_.store(true, std::memory_order_release);
     encoder_thread_ = std::thread([this] { encoder_loop(); });
     capture_thread_ = std::thread([this] { capture_loop(); });
@@ -440,6 +574,79 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   void request_keyframe() override {
     force_keyframe_.store(true, std::memory_order_release);
     signal_work();
+  }
+
+  void set_dynamic_bitrate_kbps(std::uint32_t kbps) override {
+    const std::uint32_t clamped = std::clamp<std::uint32_t>(kbps, 4000U, 120000U);
+    pending_dynamic_bitrate_kbps_.store(clamped, std::memory_order_release);
+    signal_work();
+  }
+
+  bool apply_quality_live(deskmate::protocol::StreamQualityPreset preset,
+                          std::uint16_t max_bitrate_mbps) override {
+    if (!running_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    std::lock_guard lock(codec_api_mutex_);
+    if (!running_.load(std::memory_order_acquire) || codec_api_ == nullptr) {
+      return false;
+    }
+    const UINT32 target_bps = compute_target_bitrate_bps(
+        options_.width, options_.height,
+        static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
+        preset, max_bitrate_mbps, options_.usb_high_speed_cap);
+    const bool text_sharp =
+        preset == deskmate::protocol::StreamQualityPreset::TextSharp;
+    const bool high_fps = options_.refresh_hz > 65.0;
+    const ULONG cur_qvs =
+        (options_.quality_preset ==
+             deskmate::protocol::StreamQualityPreset::TextSharp &&
+         !high_fps)
+            ? 20U
+            : 0U;
+    const ULONG new_qvs = (text_sharp && !high_fps) ? 20U : 0U;
+
+    if (new_qvs != cur_qvs) {
+      VARIANT qv{};
+      VariantInit(&qv);
+      qv.vt = VT_UI4;
+      qv.ulVal = new_qvs;
+      if (FAILED(codec_api_->SetValue(&kCodecApiCommonQualityVsSpeed, &qv))) {
+        return false;
+      }
+    }
+
+    VARIANT bv{};
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = target_bps;
+    if (FAILED(codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv))) {
+      return false;
+    }
+
+    // Attempt PeakConstrainedVBR bounds and VBV buffer size, but do not fail
+    // the live update when a driver in CBR mode returns E_NOTIMPL or ignores
+    // optional VBV properties while MeanBitRate succeeds.
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = static_cast<ULONG>(
+        static_cast<std::uint64_t>(target_bps) *
+        (text_sharp ? 135ULL : 130ULL) / 100ULL);
+    (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
+
+    VariantInit(&bv);
+    bv.vt = VT_UI4;
+    bv.ulVal = static_cast<ULONG>(
+        compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+    (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+
+    options_.quality_preset = preset;
+    options_.max_bitrate_mbps = max_bitrate_mbps;
+    // Clear any stale queued LAN ABR target and sync the applied baseline so
+    // an older ABR update does not overwrite the new quality preset.
+    pending_dynamic_bitrate_kbps_.store(0, std::memory_order_release);
+    last_applied_dynamic_bitrate_kbps_ = target_bps / 1000U;
+    return true;
   }
 
   void notify_desktop_resumed() override {
@@ -487,6 +694,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return dropped_frames_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] std::uint64_t keyframe_count() const override {
+    return keyframe_count_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t mft_congestion_skips() const override {
+    return mft_cong_skips_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t usb_congestion_skips() const override {
+    return usb_cong_skips_.load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] EffectiveColorSpace effective_color_space() const override {
     return effective_color_space_.load(std::memory_order_acquire);
   }
@@ -523,6 +742,20 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     // Only shown once the NV12 pool had to break its "never reuse a texture
     // the encoder still holds" rule, which points at a driver/MFT stall.
     return out + " poolReuse=" + std::to_string(forced);
+  }
+
+  [[nodiscard]] CaptureStartupTimings startup_timings() const override {
+    CaptureStartupTimings copy{};
+    {
+      std::lock_guard lock(startup_timings_mutex_);
+      copy = startup_timings_;
+    }
+    if (first_capture_frame_recorded_.load(std::memory_order_acquire)) {
+      copy.has_first_capture_frame = true;
+      copy.first_capture_frame_ns =
+          first_capture_frame_ns_.load(std::memory_order_acquire);
+    }
+    return copy;
   }
 
   [[nodiscard]] std::string jitter_summary() const override {
@@ -573,7 +806,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
  private:
   void cleanup_resources() {
-    shutdown_encoder_only();
+    (void)shutdown_encoder_only();
     duplication_.Reset();
     output_.Reset();
     factory_.Reset();
@@ -654,10 +887,6 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     vp_verified_ = false;
     vp_zero_frames_ = 0;
     disable_d3d11_encoder_ = false;
-    if (mf_started_) {
-      MFShutdown();
-      mf_started_ = false;
-    }
   }
 
   bool create_device_and_duplication(std::string& error) {
@@ -1127,16 +1356,26 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return false;
   }
 
-  void shutdown_encoder_only() {
-    release_async_event_bridge();
-    if (encoder_ != nullptr) {
-      encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-      encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+  bool shutdown_encoder_only() {
+    auto* lifecycle = event_state_ ? &event_state_->lifecycle : nullptr;
+    if (!finish_retired_mft_resources(
+            lifecycle, kForegroundMftDrainTimeout, [&] {
+              shutdown_encoder_resources(
+                  encoder_, event_callback_, encoder_activate_, event_gen_,
+                  [&] {
+                    std::lock_guard lock(codec_api_mutex_);
+                    codec_api_.Reset();
+                    last_applied_dynamic_bitrate_kbps_ = 0;
+                  },
+                  [&] {
+                    std::lock_guard lock(event_state_mutex_);
+                    event_state_.reset();
+                  });
+            })) {
+      retire_async_event_bridge();
+      return false;
     }
-    event_gen_.Reset();
-    codec_api_.Reset();
-    encoder_.Reset();
-    is_async_mft_ = false;
+    is_async_mft_.store(false, std::memory_order_release);
     d3d11_encoder_aware_.store(false, std::memory_order_release);
     capture_gpu_enabled_.store(false, std::memory_order_release);
     need_input_count_.store(0, std::memory_order_release);
@@ -1144,10 +1383,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     submitted_timestamps_us_.clear();
     awaiting_forced_idr_ = false;
     forced_idr_submitted_at_ = {};
+    return true;
   }
 
   bool try_activate_encoder(IMFActivate* activate, std::string& error) {
-    shutdown_encoder_only();
+    if (!shutdown_encoder_only()) {
+      error = "previous async MFT callback still draining";
+      return false;
+    }
 
     std::string mft_name = "MF-MFT";
     wchar_t* fname = nullptr;
@@ -1162,24 +1405,43 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       CoTaskMemFree(fname);
     }
 
+    const bool record_startup_mft = !running_.load(std::memory_order_acquire);
+    const std::uint64_t act_begin_ns =
+        record_startup_mft ? steady_now_ns() : 0U;
     HRESULT hr = activate->ActivateObject(IID_PPV_ARGS(&encoder_));
+    if (record_startup_mft) {
+      const std::uint64_t act_end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mft_activate_ns +=
+          act_end_ns >= act_begin_ns ? (act_end_ns - act_begin_ns) : 0U;
+    }
     if (FAILED(hr) || encoder_ == nullptr) {
       error = mft_name + " activation failed: " + hex_hr(hr);
       return false;
     }
+    encoder_activate_ = activate;
 
     auto abort_activate = [&](std::string msg) {
       error = std::move(msg);
-      shutdown_encoder_only();
-      activate->ShutdownObject();
+      const bool activate_owned = (encoder_activate_.Get() == activate);
+      (void)shutdown_encoder_only();
+      if (!activate_owned && activate != nullptr) {
+        (void)activate->ShutdownObject();
+      }
       return false;
     };
 
+    deskmate::protocol::StreamQualityPreset quality_preset{};
+    std::uint16_t max_bitrate_mbps = 0;
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      quality_preset = options_.quality_preset;
+      max_bitrate_mbps = options_.max_bitrate_mbps;
+    }
     const UINT32 bitrate = compute_target_bitrate_bps(
         options_.width, options_.height,
         static_cast<int>(std::lround(options_.refresh_hz)), options_.hevc,
-        options_.quality_preset, options_.max_bitrate_mbps,
-        options_.usb_high_speed_cap);
+        quality_preset, max_bitrate_mbps, options_.usb_high_speed_cap);
 
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(encoder_->GetAttributes(&attrs)) && attrs != nullptr) {
@@ -1189,7 +1451,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (FAILED(attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) {
           return abort_activate(mft_name + " MF_TRANSFORM_ASYNC_UNLOCK failed");
         }
-        is_async_mft_ = true;
+        is_async_mft_.store(true, std::memory_order_release);
         encoder_.As(&event_gen_);
         if (event_gen_ == nullptr) {
           return abort_activate(mft_name +
@@ -1214,6 +1476,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
 
     auto apply_codec_api_pre_type = [&](UINT32 target_bitrate) {
+      std::lock_guard lock(codec_api_mutex_);
       if (codec_api_ == nullptr) {
         (void)encoder_.As(&codec_api_);
       }
@@ -1279,49 +1542,53 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     auto apply_long_gop = [&](int fps_hint) {
-      if (codec_api_ == nullptr) {
-        return;
-      }
       ULONG target_gop = static_cast<ULONG>(std::max(1, fps_hint) * 600);
-      VARIANT min_v{}, max_v{}, step_v{};
-      VariantInit(&min_v);
-      VariantInit(&max_v);
-      VariantInit(&step_v);
-      auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
-        if (var.vt == VT_UI4) return var.ulVal;
-        if (var.vt == VT_I4 && var.lVal >= 0)
-          return static_cast<ULONG>(var.lVal);
-        return fallback;
-      };
-      if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize, &min_v,
-                                                  &max_v, &step_v))) {
-        const ULONG lo = variant_u32(min_v, 1U);
-        const ULONG hi = variant_u32(max_v, target_gop);
-        if (hi > 0 && hi >= lo) {
-          target_gop = std::clamp(target_gop, lo, hi);
+      HRESULT gop_hr = E_FAIL;
+      {
+        std::lock_guard lock(codec_api_mutex_);
+        if (codec_api_ == nullptr) {
+          return;
         }
-      }
-      VariantClear(&min_v);
-      VariantClear(&max_v);
-      VariantClear(&step_v);
+        VARIANT min_v{}, max_v{}, step_v{};
+        VariantInit(&min_v);
+        VariantInit(&max_v);
+        VariantInit(&step_v);
+        auto variant_u32 = [](const VARIANT& var, ULONG fallback) -> ULONG {
+          if (var.vt == VT_UI4) return var.ulVal;
+          if (var.vt == VT_I4 && var.lVal >= 0)
+            return static_cast<ULONG>(var.lVal);
+          return fallback;
+        };
+        if (SUCCEEDED(codec_api_->GetParameterRange(&kCodecApiMPVGOPSize,
+                                                    &min_v, &max_v, &step_v))) {
+          const ULONG lo = variant_u32(min_v, 1U);
+          const ULONG hi = variant_u32(max_v, target_gop);
+          if (hi > 0 && hi >= lo) {
+            target_gop = std::clamp(target_gop, lo, hi);
+          }
+        }
+        VariantClear(&min_v);
+        VariantClear(&max_v);
+        VariantClear(&step_v);
 
-      VARIANT v{};
-      VariantInit(&v);
-      v.vt = VT_UI4;
-      v.ulVal = target_gop;
-      HRESULT gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
-      if (FAILED(gop_hr)) {
-        // Some NVIDIA MFT builds reject large GOP values; retry with 0
-        // (infinite GOP) or 65535 before giving up.
-        v.ulVal = 0;
+        VARIANT v{};
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = target_gop;
         gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
-        if (SUCCEEDED(gop_hr)) {
-          target_gop = 0;
-        } else {
-          v.ulVal = 65535;
+        if (FAILED(gop_hr)) {
+          // Some NVIDIA MFT builds reject large GOP values; retry with 0
+          // (infinite GOP) or 65535 before giving up.
+          v.ulVal = 0;
           gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
           if (SUCCEEDED(gop_hr)) {
-            target_gop = 65535;
+            target_gop = 0;
+          } else {
+            v.ulVal = 65535;
+            gop_hr = codec_api_->SetValue(&kCodecApiMPVGOPSize, &v);
+            if (SUCCEEDED(gop_hr)) {
+              target_gop = 65535;
+            }
           }
         }
       }
@@ -1362,6 +1629,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     double chosen_fps = std::max(1.0, options_.refresh_hz);
     HRESULT out_hr = E_FAIL;
     HRESULT in_hr = E_FAIL;
+    const std::uint64_t type_begin_ns =
+        record_startup_mft ? steady_now_ns() : 0U;
     bool configured = try_configure_mft_types(
         encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
         options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
@@ -1378,6 +1647,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
           &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
           &color_meta_accepted);
+    }
+    if (record_startup_mft) {
+      const std::uint64_t type_end_ns = steady_now_ns();
+      std::lock_guard lock(startup_timings_mutex_);
+      startup_timings_.mft_type_config_ns +=
+          type_end_ns >= type_begin_ns ? (type_end_ns - type_begin_ns) : 0U;
     }
     if (!configured) {
       if (FAILED(out_hr)) {
@@ -1424,7 +1699,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     {
       std::lock_guard nlock(name_mutex_);
       encoder_name_ =
-          mft_name + (is_async_mft_ ? " [async]" : " [sync]") +
+          mft_name +
+          (is_async_mft_.load(std::memory_order_acquire) ? " [async]"
+                                                         : " [sync]") +
           (active_p010_ ? " [p010-main10]" : " [nv12]") +
           (d3d11_encoder_aware_.load(std::memory_order_acquire)
                ? " [d3d11-zc]"
@@ -1466,8 +1743,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     for (std::size_t fi = 0; fi < search_count; ++fi) {
       IMFActivate** activates = nullptr;
       UINT32 count = 0;
+      const bool record_startup_mft = !running_.load(std::memory_order_acquire);
+      const std::uint64_t enum_begin_ns =
+          record_startup_mft ? steady_now_ns() : 0U;
       const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, search_flags[fi],
                                    &input_type, &output_type, &activates, &count);
+      if (record_startup_mft) {
+        const std::uint64_t enum_end_ns = steady_now_ns();
+        std::lock_guard lock(startup_timings_mutex_);
+        startup_timings_.mft_enum_ns +=
+            enum_end_ns >= enum_begin_ns ? (enum_end_ns - enum_begin_ns) : 0U;
+      }
       if (FAILED(hr) || count == 0 || activates == nullptr) {
         continue;
       }
@@ -1512,8 +1798,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const double paced_hz =
         std::clamp(resolve_idle_keepalive_hz(effective_hz), 1.0, 240.0);
     FramePacer pacer(paced_hz);
-    const std::int64_t frame_period_us = std::llround(1'000'000.0 / paced_hz);
-    const std::int64_t min_frame_interval_us = (frame_period_us * 92) / 100;
+    const std::int64_t min_frame_interval_us =
+        compute_min_frame_interval_us(paced_hz);
     std::int64_t next_tick_us = 0;
     std::int64_t last_submit_us = 0;
     bool cursor_dirty = false;
@@ -1536,9 +1822,16 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     while (running_.load(std::memory_order_acquire)) {
-      if (next_tick_us > 0) {
+      const bool need_immediate_before_wait =
+          encoded_frames_.load(std::memory_order_relaxed) == 0 ||
+          force_keyframe_.load(std::memory_order_acquire);
+      const CapturePacingWaitDecision wait_plan =
+          resolve_capture_wait_deadline_us(next_tick_us, last_submit_us,
+                                           min_frame_interval_us,
+                                           need_immediate_before_wait);
+      if (wait_plan.wait_deadline_us > 0) {
         const auto wait_start_us = current_time_us();
-        wait_until_us(next_tick_us);
+        wait_until_us(wait_plan.wait_deadline_us);
         const auto wait_end_us = current_time_us();
         if (wait_end_us >= wait_start_us) {
           record_window_max(wait_end_us, wait_end_us - wait_start_us,
@@ -1569,12 +1862,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       const bool need_immediate =
           encoded_frames_.load(std::memory_order_relaxed) == 0 ||
           force_keyframe_.load(std::memory_order_acquire);
-      const bool spacing_ok =
-          last_submit_us == 0 ||
-          (now_i64 - last_submit_us) >= min_frame_interval_us;
+      const bool spacing_ok = is_capture_min_interval_satisfied(
+          now_i64, last_submit_us, min_frame_interval_us);
       const bool usb_congested = (is_congested_ && is_congested_());
       const bool mft_congested =
-          is_async_mft_ &&
+          is_async_mft_.load(std::memory_order_acquire) &&
           need_input_count_.load(std::memory_order_acquire) <= 0 &&
           !pending_frames_.empty();
       const bool congested =
@@ -1601,11 +1893,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
       if (gdi_fallback_mode_) {
         capture_gdi_fallback();
+        if (!last_nv12_.empty()) {
+          record_first_capture_frame();
+        }
         if (!last_nv12_.empty() && !congested &&
             (need_immediate || spacing_ok)) {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
-          submit_nv12(last_nv12_, now_us);
-          last_submit_us = now_i64;
+          (void)record_capture_submit_result(
+              last_submit_us, now_i64, submit_nv12(last_nv12_, now_us));
         }
         continue;
       }
@@ -1614,9 +1909,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         (void)reopen_duplication();
         if (duplication_ == nullptr) {
           if (!congested && (need_immediate || spacing_ok)) {
-            if (submit_cached_frame(now_us)) {
-              last_submit_us = now_i64;
-            } else {
+            if (!record_capture_submit_result(last_submit_us, now_i64,
+                                              submit_cached_frame(now_us))) {
               cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
             }
           }
@@ -1678,9 +1972,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         dupl_null_.store(true, std::memory_order_relaxed);
         (void)reopen_duplication();
         if (!congested && (need_immediate || spacing_ok)) {
-          if (submit_cached_frame(now_us)) {
-            last_submit_us = now_i64;
-          } else {
+          if (!record_capture_submit_result(last_submit_us, now_i64,
+                                            submit_cached_frame(now_us))) {
             cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -1707,11 +2000,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         duplication_->ReleaseFrame();
 
         if (copied) {
+          record_first_capture_frame();
           if (!congested && (need_immediate || spacing_ok)) {
-            if (encode_copied_frame(src_desc, used_gpu_vp, now_us)) {
+            if (record_capture_submit_result(
+                    last_submit_us, now_i64,
+                    encode_copied_frame(src_desc, used_gpu_vp, now_us))) {
               vp_frame_unencoded_ = false;
               cursor_dirty = false;
-              last_submit_us = now_i64;
             } else if (used_gpu_vp) {
               vp_frame_unencoded_ = true;
             }
@@ -1731,17 +2026,19 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             restore_prev_cursor_patch();
             draw_cursor_on_vp_input();
           }
-          if (encode_copied_frame(last_vp_src_desc_, true, now_us)) {
+          if (record_capture_submit_result(
+                  last_submit_us, now_i64,
+                  encode_copied_frame(last_vp_src_desc_, true, now_us))) {
             vp_frame_unencoded_ = false;
             cursor_dirty = false;
-            last_submit_us = now_i64;
           }
-        } else if (cursor_dirty && encode_cursor_only_frame(now_us)) {
+        } else if (cursor_dirty &&
+                   record_capture_submit_result(
+                       last_submit_us, now_i64,
+                       encode_cursor_only_frame(now_us))) {
           cursor_dirty = false;
-          last_submit_us = now_i64;
-        } else if (submit_cached_frame(now_us)) {
-          last_submit_us = now_i64;
-        } else {
+        } else if (!record_capture_submit_result(last_submit_us, now_i64,
+                                                 submit_cached_frame(now_us))) {
           cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
         }
       }
@@ -1752,6 +2049,28 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     if (mmcs != nullptr) {
       (void)AvRevertMmThreadCharacteristics(mmcs);
+    }
+  }
+
+  static std::uint64_t steady_now_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  void record_first_capture_frame() {
+    if (!first_capture_frame_recorded_.load(std::memory_order_relaxed)) {
+      bool expected = false;
+      if (first_capture_frame_recorded_.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel)) {
+        const std::uint64_t now_ns = steady_now_ns();
+        const std::uint64_t delay_ns =
+            (start_return_ns_ > 0 && now_ns >= start_return_ns_)
+                ? (now_ns - start_return_ns_)
+                : 0U;
+        first_capture_frame_ns_.store(delay_ns, std::memory_order_release);
+      }
     }
   }
 
@@ -1807,8 +2126,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     if (!running_.load(std::memory_order_acquire)) {
       return false;
     }
-    return WaitForSingleObject(work_event_.get(), timeout_ms) == WAIT_OBJECT_0 &&
-           running_.load(std::memory_order_acquire);
+    std::shared_ptr<MftEventState> state;
+    { std::lock_guard lock(event_state_mutex_); state = event_state_; }
+    return wait_for_encoder_events(
+        running_, work_event_.get(), state ? state->wake_event : nullptr,
+        timeout_ms, wait_for_win32_encoder_events);
   }
 
   bool wait_for_capture(DWORD timeout_ms) {
@@ -4295,8 +4617,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
             if (slot_index >= 0) {
               rollback_slot(slot_index);
             }
-            submit_nv12(last_nv12_, timestamp_us);
-            return true;
+            return submit_nv12(last_nv12_, timestamp_us);
           }
         }
         if (direct_gpu) {
@@ -4321,8 +4642,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           if (slot_index >= 0) {
             rollback_slot(slot_index);
           }
-          submit_nv12(last_nv12_, timestamp_us);
-          return true;
+          return submit_nv12(last_nv12_, timestamp_us);
         }
       }
       if (slot_index >= 0) {
@@ -4399,109 +4719,114 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           last_nv12_);
     }
     device_context_->Unmap(bgra_staging_.Get(), 0);
-    submit_nv12(last_nv12_, timestamp_us);
-    return true;
+    return submit_nv12(last_nv12_, timestamp_us);
   }
 
   bool pump_async_events(std::uint64_t timestamp_us) {
-    if (!is_async_mft_ || event_gen_ == nullptr) {
+    if (!is_async_mft_.load(std::memory_order_acquire) ||
+        event_gen_ == nullptr) {
       return false;
     }
-    if (event_bridge_ == nullptr) {
-      event_bridge_ = std::make_shared<EventBridge>();
-      event_bridge_->event = work_event_.get();
-    }
-    if (!async_event_armed_) {
-      if (event_callback_ == nullptr) {
-        event_callback_.Attach(new MftEventCallback(event_bridge_));
-      }
-      const HRESULT arm_hr =
-          event_gen_->BeginGetEvent(event_callback_.Get(), nullptr);
-      if (FAILED(arm_hr)) {
+    if (event_state_ == nullptr) {
+      auto state = std::make_shared<MftEventState>(
+          event_gen_.Get(), encoder_.Get(), dxgi_manager_.Get());
+      if (state->wake_event == nullptr) {
         return false;
       }
-      async_event_armed_ = true;
+      { std::lock_guard lock(event_state_mutex_); event_state_ = std::move(state); }
+    }
+    if (event_callback_ == nullptr) {
+      event_callback_.Attach(new MftEventCallback(event_state_));
+    }
+    const auto begin_result = event_state_->lifecycle.begin([&]() {
+      return SUCCEEDED(event_gen_->BeginGetEvent(event_callback_.Get(), nullptr));
+    });
+    if (begin_result == MftEventLifecycle::BeginResult::Closed ||
+        begin_result == MftEventLifecycle::BeginResult::BeginFailed) {
+      return false;
     }
     bool processed = false;
-    while (running_.load(std::memory_order_acquire)) {
-      IMFAsyncResult* pending_result = nullptr;
-      {
-        std::lock_guard lock(event_bridge_->mutex);
-        if (event_bridge_->results.empty()) {
-          break;
-        }
-        pending_result = event_bridge_->results.front();
-        event_bridge_->results.pop_front();
-      }
-      ComPtr<IMFAsyncResult> result;
-      result.Attach(pending_result);
-      ComPtr<IMFMediaEvent> event;
-      const HRESULT hr = event_gen_->EndGetEvent(result.Get(), &event);
-      async_event_armed_ = false;
-      // Re-arm immediately: the MFT stops posting notifications (and the
-      // stream stalls) until BeginGetEvent is called again.
-      if (running_.load(std::memory_order_acquire) &&
-          SUCCEEDED(event_gen_->BeginGetEvent(event_callback_.Get(), nullptr))) {
-        async_event_armed_ = true;
-      }
-      if (!running_.load(std::memory_order_acquire)) {
-        // stop() is waiting for this thread: hand the async result back so the
-        // callback object can be released cleanly.
-        break;
-      }
-      if (FAILED(hr) || event == nullptr) {
-        break;
+    int need = event_state_->need_input_events.exchange(
+        0, std::memory_order_acq_rel);
+    if (need > 0) {
+      need_input_count_.fetch_add(need, std::memory_order_acq_rel);
+      processed = true;
+    }
+    int outputs = event_state_->have_output_events.exchange(
+        0, std::memory_order_acq_rel);
+    while (outputs-- > 0 && running_.load(std::memory_order_acquire)) {
+      // Drain first, retire second: the input texture is only guaranteed to
+      // be free once ProcessOutput has handed the encoded sample back.
+      if (drain_output(timestamp_us)) {
+        release_inflight_slot();
       }
       processed = true;
-      MediaEventType type = MEUnknown;
-      if (SUCCEEDED(event->GetType(&type))) {
-        if (type == METransformNeedInput) {
-          need_input_count_.fetch_add(1, std::memory_order_acq_rel);
-        } else if (type == METransformHaveOutput) {
-          // Drain first, retire second: the input texture is only guaranteed
-          // to be free once ProcessOutput has handed the encoded sample back.
-          // Retiring before the drain let the capture thread reuse a texture
-          // the GPU was still reading.
-          if (drain_output(timestamp_us)) {
-            release_inflight_slot();
-          }
-        } else if (type == MEError) {
-          HRESULT ev_hr = E_FAIL;
-          (void)event->GetStatus(&ev_hr);
-          last_encode_error_ = "async MFT MEError: " + hex_hr(ev_hr);
-          ++consecutive_process_input_errors_;
-          if (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
-              consecutive_process_input_errors_ >= 5) {
-            (void)fallback_to_sync_encoder();
-          }
-          return processed;
-        }
+    }
+    const int errors =
+        event_state_->error_events.exchange(0, std::memory_order_acq_rel);
+    if (errors > 0) {
+      const HRESULT ev_hr = static_cast<HRESULT>(
+          event_state_->last_error_hr.load(std::memory_order_acquire));
+      last_encode_error_ = "async MFT MEError: " + hex_hr(ev_hr);
+      consecutive_process_input_errors_ += errors;
+      if (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
+          consecutive_process_input_errors_ >= 5) {
+        (void)fallback_to_sync_encoder();
       }
+      processed = true;
     }
     return processed;
   }
 
-  void release_async_event_bridge() {
-    if (event_bridge_ != nullptr) {
-      event_bridge_->alive.store(false, std::memory_order_release);
-      if (event_bridge_->event != nullptr) {
-        (void)SetEvent(event_bridge_->event);
-      }
-      std::lock_guard lock(event_bridge_->mutex);
-      for (auto* result : event_bridge_->results) {
-        if (result != nullptr) {
-          result->Release();
-        }
-      }
-      event_bridge_->results.clear();
+  void retire_async_event_bridge() {
+    // A callback or BeginGetEvent is still running. Transfer ownership and
+    // let the reaper finish the same shutdown sequence after the drain.
+    auto retired = std::make_shared<RetiredMftResources>();
+    {
+      std::lock_guard lock(event_state_mutex_);
+      retired->event_state = std::move(event_state_);
     }
-    async_event_armed_ = false;
-    event_callback_.Reset();
-    event_bridge_.reset();
+    retired->event_callback = std::move(event_callback_);
+    retired->encoder = std::move(encoder_);
+    retired->encoder_activate = std::move(encoder_activate_);
+    retired->event_gen = std::move(event_gen_);
+    retired->dxgi_manager = std::move(dxgi_manager_);
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      retired->codec_api = std::move(codec_api_);
+      last_applied_dynamic_bitrate_kbps_ = 0;
+    }
+    dxgi_reset_token_ = 0;
+    {
+      std::lock_guard lock(pool_mutex_);
+      submitted_slots_.clear();
+      unretired_outputs_ = 0;
+      cached_slot_ = -1;
+      pool_starved_since_ = {};
+      pool_ready_ = false;
+    }
+    is_async_mft_.store(false, std::memory_order_release);
+    d3d11_encoder_aware_.store(false, std::memory_order_release);
+    capture_gpu_enabled_.store(false, std::memory_order_release);
+    need_input_count_.store(0, std::memory_order_release);
+    encode_pts_index_ = 0;
+    submitted_timestamps_us_.clear();
+    awaiting_forced_idr_ = false;
+    forced_idr_submitted_at_ = {};
+    auto lifecycle = std::shared_ptr<MftEventLifecycle>(
+        retired->event_state, &retired->event_state->lifecycle);
+    reaper_->retire(std::move(lifecycle), [retired] {
+      shutdown_encoder_resources(
+          retired->encoder, retired->event_callback,
+          retired->encoder_activate, retired->event_gen,
+          [&] { retired->codec_api.Reset(); },
+          [&] { retired->event_state.reset(); });
+    });
   }
 
   bool fallback_to_sync_encoder() {
-    if (sync_fallback_attempted_ || !is_async_mft_) {
+    if (sync_fallback_attempted_ ||
+        !is_async_mft_.load(std::memory_order_acquire)) {
       return false;
     }
     sync_fallback_attempted_ = true;
@@ -4605,8 +4930,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       capture_gdi_fallback();
     }
     if (!last_nv12_.empty()) {
-      submit_nv12(last_nv12_, now_us);
-      return true;
+      return submit_nv12(last_nv12_, now_us);
     }
     return false;
   }
@@ -4641,34 +4965,46 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     return queue_frame(std::move(sample), timestamp_us, true, pool_slot);
   }
 
-  void submit_nv12(const std::vector<std::uint8_t>& nv12,
+  bool submit_nv12(const std::vector<std::uint8_t>& nv12,
                    std::uint64_t timestamp_us) {
-    if (nv12.empty() || encoder_ == nullptr) {
-      return;
+    if (nv12.empty() || encoder_ == nullptr ||
+        nv12.size() > (std::numeric_limits<DWORD>::max)()) {
+      return false;
     }
+    const DWORD byte_len = static_cast<DWORD>(nv12.size());
     ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(
-            MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer))) {
-      return;
+    if (FAILED(MFCreateMemoryBuffer(byte_len, &buffer)) || buffer == nullptr) {
+      return false;
     }
     BYTE* dst = nullptr;
-    if (FAILED(buffer->Lock(&dst, nullptr, nullptr))) {
-      return;
+    DWORD max_len = 0;
+    if (FAILED(buffer->Lock(&dst, &max_len, nullptr))) {
+      return false;
+    }
+    if (dst == nullptr || max_len < byte_len) {
+      (void)buffer->Unlock();
+      return false;
     }
     std::memcpy(dst, nv12.data(), nv12.size());
-    buffer->Unlock();
-    buffer->SetCurrentLength(static_cast<DWORD>(nv12.size()));
+    if (FAILED(buffer->Unlock())) {
+      return false;
+    }
+    if (FAILED(buffer->SetCurrentLength(byte_len))) {
+      return false;
+    }
 
     ComPtr<IMFSample> sample;
-    if (FAILED(MFCreateSample(&sample))) {
-      return;
+    if (FAILED(MFCreateSample(&sample)) || sample == nullptr) {
+      return false;
     }
-    sample->AddBuffer(buffer.Get());
-    sample->SetSampleTime(static_cast<LONGLONG>(timestamp_us) * 10);
-    sample->SetSampleDuration(
-        10'000'000LL /
-        std::max<int>(1, encoder_fps_.load(std::memory_order_acquire)));
-    (void)queue_frame(std::move(sample), timestamp_us, false);
+    if (FAILED(sample->AddBuffer(buffer.Get())) ||
+        FAILED(sample->SetSampleTime(static_cast<LONGLONG>(timestamp_us) * 10)) ||
+        FAILED(sample->SetSampleDuration(
+            10'000'000LL /
+            std::max<int>(1, encoder_fps_.load(std::memory_order_acquire))))) {
+      return false;
+    }
+    return queue_frame(std::move(sample), timestamp_us, false);
   }
 
   bool submit_sample(IMFSample* sample, std::uint64_t timestamp_us,
@@ -4681,12 +5017,13 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       first_submit_time_ = now;
     }
 
-    if (is_async_mft_) {
+    if (is_async_mft_.load(std::memory_order_acquire)) {
       pump_async_events(timestamp_us);
       if (need_input_count_.load(std::memory_order_acquire) <= 0) {
         if (force_keyframe_.load(std::memory_order_acquire) &&
             now - last_idr_retry_ >= std::chrono::milliseconds(120)) {
           last_idr_retry_ = now;
+          std::lock_guard lock(codec_api_mutex_);
           if (codec_api_ != nullptr) {
             VARIANT v{};
             VariantInit(&v);
@@ -4703,9 +5040,46 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       }
     }
 
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      const std::uint32_t pending_kbps =
+          pending_dynamic_bitrate_kbps_.exchange(0, std::memory_order_acq_rel);
+      if (pending_kbps > 0 && codec_api_ != nullptr &&
+          (last_applied_dynamic_bitrate_kbps_ == 0 ||
+           (pending_kbps > last_applied_dynamic_bitrate_kbps_
+                ? (pending_kbps - last_applied_dynamic_bitrate_kbps_)
+                : (last_applied_dynamic_bitrate_kbps_ - pending_kbps)) >=
+               250U)) {
+        last_applied_dynamic_bitrate_kbps_ = pending_kbps;
+        const UINT32 target_bps = pending_kbps * 1000U;
+        const bool text_sharp =
+            options_.quality_preset ==
+            deskmate::protocol::StreamQualityPreset::TextSharp;
+        VARIANT bv{};
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = target_bps;
+        (void)codec_api_->SetValue(&kCodecApiCommonMeanBitRate, &bv);
+
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = static_cast<ULONG>(
+            static_cast<std::uint64_t>(target_bps) *
+            (text_sharp ? 135ULL : 130ULL) / 100ULL);
+        (void)codec_api_->SetValue(&kCodecApiCommonMaxBitRate, &bv);
+
+        VariantInit(&bv);
+        bv.vt = VT_UI4;
+        bv.ulVal = static_cast<ULONG>(
+            compute_vbv_buffer_bytes(target_bps, options_.usb_high_speed_cap));
+        (void)codec_api_->SetValue(&kCodecApiCommonBufferSize, &bv);
+      }
+    }
+
     const bool want_keyframe = force_keyframe_.load(std::memory_order_acquire);
     if (want_keyframe) {
       sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+      std::lock_guard lock(codec_api_mutex_);
       if (codec_api_ != nullptr) {
         VARIANT v{};
         VariantInit(&v);
@@ -4750,7 +5124,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           }
           on_failure_("D3D11 零拷贝编码失败，回退失败: " + fb_error);
         }
-      } else if (is_async_mft_ &&
+      } else if (is_async_mft_.load(std::memory_order_acquire) &&
                  encoded_frames_.load(std::memory_order_relaxed) == 0 &&
                  consecutive_process_input_errors_ >= 5) {
         (void)fallback_to_sync_encoder();
@@ -4775,13 +5149,13 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       submitted_timestamps_us_.pop_front();
     }
     submitted_timestamps_us_.push_back(timestamp_us);
-    if (is_async_mft_) {
+    if (is_async_mft_.load(std::memory_order_acquire)) {
       commit_inflight_slot(pool_slot);
     } else if (pool_slot >= 0) {
       rollback_slot(pool_slot);
     }
 
-    if (is_async_mft_) {
+    if (is_async_mft_.load(std::memory_order_acquire)) {
       int cur_need = need_input_count_.load(std::memory_order_acquire);
       while (cur_need > 0 &&
              !need_input_count_.compare_exchange_weak(
@@ -4883,7 +5257,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         cached_param_sets_ = inline_sets;
       }
       if (!annex_b_has_vcl_nal(annex_b, options_.hevc)) {
-        if (is_async_mft_) {
+        if (is_async_mft_.load(std::memory_order_acquire)) {
           return produced_vcl;
         }
         continue;
@@ -4970,7 +5344,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       if (on_frame_) {
         on_frame_(std::move(unit));
       }
-      if (is_async_mft_) {
+      if (is_async_mft_.load(std::memory_order_acquire)) {
         // Async MFT emits one METransformHaveOutput per output sample.
         return produced_vcl;
       }
@@ -4984,6 +5358,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::function<bool()> cursor_fallback_probe_;
   std::atomic<bool> running_{false};
   std::atomic<bool> force_keyframe_{true};
+  std::atomic<std::uint32_t> pending_dynamic_bitrate_kbps_{0};
+  std::uint32_t last_applied_dynamic_bitrate_kbps_{0};
   std::atomic<std::uint64_t> encoded_frames_{0};
   std::atomic<std::uint64_t> received_frames_{0};
   std::atomic<std::uint64_t> dropped_frames_{0};
@@ -5011,8 +5387,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::uint64_t enc_win_start_us_{0};
   std::uint64_t enc_win_gap_max_us_{0};
   std::uint64_t enc_win_max_bytes_{0};
-  bool mf_started_{false};
-  bool is_async_mft_{false};
+  std::atomic<bool> is_async_mft_{false};
   std::atomic<bool> d3d11_encoder_aware_{false};
   std::atomic<bool> capture_gpu_enabled_{false};
   bool disable_d3d11_encoder_{false};
@@ -5053,9 +5428,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::unique_ptr<void, EventHandleDeleter> work_event_;
   std::unique_ptr<void, EventHandleDeleter> capture_wait_event_;
   std::unique_ptr<void, EventHandleDeleter> pacing_timer_;
-  std::shared_ptr<EventBridge> event_bridge_;
+  const std::shared_ptr<MftReaper> reaper_;
+  std::mutex event_state_mutex_;
+  std::shared_ptr<MftEventState> event_state_;
   ComPtr<IMFAsyncCallback> event_callback_;
-  bool async_event_armed_{false};
   std::chrono::steady_clock::time_point last_duplication_retry_{};
   std::atomic<bool> reopen_now_{false};
   int access_denied_streak_{0};
@@ -5170,7 +5546,14 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   DXGI_FORMAT bgra_format_{DXGI_FORMAT_UNKNOWN};
 
   ComPtr<IMFTransform> encoder_;
+  ComPtr<IMFActivate> encoder_activate_;
   ComPtr<IMFMediaEventGenerator> event_gen_;
+  mutable std::mutex codec_api_mutex_;
+  mutable std::mutex startup_timings_mutex_;
+  CaptureStartupTimings startup_timings_{};
+  std::uint64_t start_return_ns_{0};
+  std::atomic<bool> first_capture_frame_recorded_{false};
+  std::atomic<std::uint64_t> first_capture_frame_ns_{0};
   ComPtr<ICodecAPI> codec_api_;
   std::vector<std::uint8_t> cached_param_sets_;
   std::vector<std::uint8_t> last_nv12_;
@@ -5179,7 +5562,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 }  // namespace
 
 std::unique_ptr<CaptureEncoder> make_capture_encoder() {
-  return std::make_unique<DxgiCaptureEncoder>();
+  // Each capture owns the reaper through its destructor, even if the static
+  // owner has already been destroyed during process teardown.
+  static const auto reaper = std::make_shared<capture_detail::MftReaper>();
+  return std::make_unique<DxgiCaptureEncoder>(reaper);
 }
 
 }  // namespace deskmate::windows

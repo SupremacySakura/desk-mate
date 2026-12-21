@@ -1,5 +1,20 @@
 import { AccessoryLink, LinkSnapshot } from '../deskmate/AccessoryLink';
-import { BackgroundAudioKeeper } from '../deskmate/BackgroundAudioKeeper';
+import {
+  DiscoveredLanHost,
+  LanConnectionManager,
+  lanErrorDisplayMessage,
+  lanTransportDisplayName,
+  TrustedLanHost
+} from '../deskmate/LanConnectionManager';
+import {
+  DisplayAutoReconnectPolicy,
+  DisplayRecoveryWatchdog
+} from '../deskmate/DisplayRecoveryWatchdog';
+import {
+  BackgroundAudioKeeper,
+  BackgroundKeepAlivePlan,
+  evaluateBackgroundKeepAlive
+} from '../deskmate/BackgroundAudioKeeper';
 import { MicPermissionToken, MicSessionGate } from '../deskmate/MicSessionGate';
 import {
   computeDisplayMetricsPx,
@@ -25,6 +40,7 @@ import {
 import {
   buildClientDiagnosticSummary,
   classifyClientConnectionFault,
+  ClientPerformanceSignals,
   ClientDiagnosticSignals,
   ClientFaultAttribution
 } from '../deskmate/ConnectionDiagnostics';
@@ -57,6 +73,7 @@ import {
   DEFAULT_TRACKPAD_SCROLL_SPEED,
   DEFAULT_TRACKPAD_SPEED,
   DiagnosticRow,
+  EnginePerformance,
   EngineSnapshot,
   findWorkModeById,
   HostDeviceItem,
@@ -79,16 +96,31 @@ import {
   resolveTargetResolutionDims,
   resolveUsbHostIdentity,
   serializeRecentHosts,
+  shouldReturnHomeOnDisconnect,
   streamQualityDisplayName,
   upsertRecentHost,
+  WorkModeId,
   WorkModeItem
 } from '../deskmate/UiModels';
+import {
+  ACCENT_PRESET_STORAGE_KEY,
+  AccentPresetId,
+  APPEARANCE_MODE_STORAGE_KEY,
+  AppearanceMode,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
 import { AboutContentView } from '../components/AboutView';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { DisplayHudOverlay } from '../components/DisplayHudOverlay';
+import { DisplayKeyboardOverlay } from '../components/DisplayKeyboardOverlay';
 import { DisplayTransitionState } from '../deskmate/DisplayTransitionState';
 import { DrawingTabletView } from '../components/DrawingTabletView';
-import { HomeView } from '../components/HomeView';
+import { ComputerCardModel, EMPTY_COMPUTER_CARD, HomeView } from '../components/HomeView';
+import { ModeGridView } from '../components/ModeGridView';
 import { KeyboardTrackpadView } from '../components/KeyboardTrackpadView';
 import { PenInputRouter, PenSurfaceRect, isStylusSourceTool } from '../deskmate/PenInputRouter';
 import {
@@ -101,7 +133,6 @@ import {
   CanvasGestureListener,
   CanvasGestureRecognizer,
   CanvasPointerInput,
-  CanvasPointerPhase,
   CanvasShortcutSpec,
   normalizeCanvasGestureActivationMode
 } from '../deskmate/CanvasGestureRecognizer';
@@ -116,23 +147,10 @@ import { PressureCurveModal } from '../components/PressureCurveModal';
 import { SettingsView } from '../components/SettingsView';
 import { StudioGlyph } from '../components/StudioGlyph';
 import {
-  HID_FLAG_KEY_DOWN,
   HID_FLAG_RELEASE_ALL,
-  HID_MOD_ALT,
-  HID_MOD_CTRL,
-  HID_MOD_META,
-  HID_MOD_SHIFT,
   KEY_KIND,
-  TP_FLAG_COUNT_SHIFT,
-  TP_FLAG_FRAME_COMMIT,
-  TP_FLAG_MULTI_TOUCH,
-  TP_FLAG_PRIMARY_BUTTON,
   TP_FLAG_SURFACE,
-  TP_FLAG_CANVAS_TOUCH,
   TP_KIND_CANCEL,
-  TP_KIND_DOWN,
-  TP_KIND_MOVE,
-  TP_KIND_UP,
   trackpadBackendLabel
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
@@ -140,11 +158,7 @@ import {
   EXPRESS_KEYS_STORAGE_KEY_COLLAPSED,
   EXPRESS_KEYS_STORAGE_KEY_CONFIG,
   EXPRESS_KEYS_STORAGE_KEY_ON_RIGHT,
-  EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS,
-  HID_KEY_LALT,
-  HID_KEY_LCTRL,
-  HID_KEY_LMETA,
-  HID_KEY_LSHIFT
+  EXPRESS_KEYS_STORAGE_KEY_PROPORTIONS
 } from '../deskmate/TabletExpressKeys';
 import {
   TOUCH_BAR_CONFIG_STORAGE_KEY,
@@ -154,6 +168,8 @@ import native from 'libdeskmate_device.so';
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { display, UIContext, window } from '@kit.ArkUI';
+import { buildCanvasPointerInputs } from '../deskmate/CanvasPointerInputs';
+import { DisplayTouchRouter } from '../deskmate/DisplayTouchRouter';
 
 PersistentStorage.persistProp('deskMateShowFps', false);
 PersistentStorage.persistProp('deskMateCodec', 'auto');
@@ -184,6 +200,18 @@ PersistentStorage.persistProp(TOUCH_BAR_CONFIG_STORAGE_KEY, '');
 PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
 PersistentStorage.persistProp('deskMateDefaultConnectMode', DEFAULT_CONNECT_MODE_STAY_HOME);
 PersistentStorage.persistProp('deskMateLastWorkMode', '');
+PersistentStorage.persistProp('deskMateLanFecMode', 0);
+PersistentStorage.persistProp(APPEARANCE_MODE_STORAGE_KEY, 'system');
+PersistentStorage.persistProp(ACCENT_PRESET_STORAGE_KEY, 'amber');
+PersistentStorage.persistProp(CUSTOM_ACCENT_HEX_STORAGE_KEY, '#F5B82E');
+PersistentStorage.persistProp(USER_REDUCE_MOTION_STORAGE_KEY, false);
+PersistentStorage.persistProp('deskMateTransitionMaskEnabled', true);
+PersistentStorage.persistProp('deskMateWiredFirst', true);
+PersistentStorage.persistProp('deskMateAutoReconnect', true);
+PersistentStorage.persistProp('deskMateThreeFingerGesture', true);
+PersistentStorage.persistProp('deskMateFourFingerMissionControl', true);
+PersistentStorage.persistProp('deskMateAudioPlayback', true);
+PersistentStorage.persistProp('deskMateMicAec', true);
 
 @Entry
 @Component
@@ -220,6 +248,35 @@ struct Index {
   @StorageLink(TOUCH_BAR_RECENT_APPS_STORAGE_KEY) private touchBarRecentAppsJson: string = '[]';
   @StorageLink('deskMateDefaultConnectMode') private defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
   @StorageLink('deskMateLastWorkMode') private lastWorkMode: string = '';
+  @StorageLink('deskMateLanFecMode') private lanFecMode: number = 0;
+  @StorageLink(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: AppearanceMode = 'system';
+  @StorageLink(ACCENT_PRESET_STORAGE_KEY) private accentPreset: AccentPresetId = 'amber';
+  @StorageLink(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+  @StorageLink(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageLink('deskMateTransitionMaskEnabled') private transitionMaskEnabled: boolean = true;
+  @StorageLink('deskMateWiredFirst') private wiredFirstEnabled: boolean = true;
+  @StorageLink('deskMateAutoReconnect') private autoReconnectEnabled: boolean = true;
+  @StorageLink('deskMateThreeFingerGesture') private threeFingerGestureEnabled: boolean = true;
+  @StorageLink('deskMateFourFingerMissionControl') private fourFingerMissionControlEnabled: boolean = true;
+  @StorageLink('deskMateAudioPlayback') private audioPlaybackEnabled: boolean = true;
+  @StorageLink('deskMateMicAec') private micAecEnabled: boolean = true;
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDarkMode: boolean = false;
+  @State private selectedComputerName: string = '';
+  @State private settingsReturnPage: Page = 'home';
+  @State private lanSessionActive: boolean = false;
+  @State private activeTransport: string = 'usb';
+  @State private lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  @State private lanTrustedHosts: Array<TrustedLanHost> = [];
+  @State private lanScanning: boolean = false;
+  @State private lanStatusNotice: string = '';
+  @State private lanHostIp: string = '';
+  @State private lanHostName: string = '';
+  @State private lanFingerprint: string = '';
+  @State private lanRttMs: number = -1;
+  @State private lanLossPct: number = 0;
+  @State private lanFecRecovered: number = 0;
+  private lastLanErrorCode: string = '';
+  private lastSyncedLanTrustFp: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @State private displayGestureToastText: string = '';
   @State private displayGestureToastVisible: boolean = false;
@@ -232,6 +289,8 @@ struct Index {
   @State private hostSupportsStylusPen: boolean = false;
   @State private hostSupportsCanvasNativeTouch: boolean = false;
   @State private hostSupportsClipboardSync: boolean = false;
+  @State private hostSupportsTextInput: boolean = false;
+  @State private displayKeyboardOpen: boolean = false;
   @State private hostSupportsColorProfile: boolean = false;
   @State private hostSupportsHdr10: boolean = false;
   @State private hostSupportsMicUplink: boolean = false;
@@ -255,21 +314,25 @@ struct Index {
   private displayPenRouter: PenInputRouter = new PenInputRouter();
   private displayGestureToastTimer: number = -1;
   private displayGestureGateTimer: number = -1;
-  private displayTouchSlots: Map<number, number> = new Map<number, number>();
-  private displayTouchPositions: Map<number, CanvasDisplayOutputPoint> = new Map<number, CanvasDisplayOutputPoint>();
-  private displayPrimarySlot: number = -1;
-  private displayCanvasTouchActive: boolean = false;
   private lastDisplayGestureGateSent: boolean = false;
   private displayGestureRecognizer: CanvasGestureRecognizer = new CanvasGestureRecognizer();
+  private readonly displayTouchRouter: DisplayTouchRouter = new DisplayTouchRouter({
+    threeFingerEnabled: () => this.threeFingerGestureEnabled,
+    fourFingerEnabled: () => this.fourFingerMissionControlEnabled,
+    supportsCanvasTouch: () => this.hostSupportsCanvasNativeTouch,
+    shortcutGateOpen: (nowMs: number) => this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs),
+    pointerSpeed: () => this.trackpadSpeed,
+    scrollSpeed: () => this.trackpadScrollSpeed
+  });
   private readonly displayGestureListener: CanvasGestureListener = {
     onTriggerShortcut: (spec: CanvasShortcutSpec) => {
-      this.sendDisplayShortcutSpec(spec);
+      this.displayTouchRouter.sendDisplayShortcutSpec(spec);
       this.showDisplayGestureToast(spec.toastText);
     },
     onTrackpadFrame: () => {},
     onTrackpadCancel: () => {},
     onDisplayTouchFrame: (cancel: boolean, points: Array<CanvasDisplayOutputPoint>) => {
-      this.emitDisplayTouchSnapshot(cancel, points);
+      this.displayTouchRouter.emitDisplayTouchSnapshot(cancel, points);
     }
   };
   private lastDisplayWorkMode: number = 1;
@@ -285,6 +348,9 @@ struct Index {
   @State private customResolutionError: string = '';
   @State private activeWorkModeId: string = '';
   @State private diagnosticsReturnPage: Page = 'home';
+  @State private inspectedCard: ComputerCardModel | undefined = undefined;
+  @State private pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @State private pendingPairToken: number = 0;
   @State private appVersionName: string = FALLBACK_VERSION_NAME;
   @State private appVersionCode: number = FALLBACK_VERSION_CODE;
   @State private appBundleName: string = FALLBACK_BUNDLE_NAME;
@@ -298,6 +364,12 @@ struct Index {
   @State private bitrateMbps: number = 0;
   @State private decodeAvgMs: number = -1;
   @State private linkRttMs: number = -1;
+  @State private decoderOutMaxGapMs: number = 0;
+  @State private decoderPushMaxGapMs: number = 0;
+  @State private decoderOutJitter3x: number = 0;
+  @State private decoderPushJitter3x: number = 0;
+  @State private decoderWaitingForKeyframe: boolean = false;
+  @State private effectiveTargetRefreshHz: number = 60;
   @State private batteryLevel: number = -1;
   @State private activeCodec: string = '';
   @State private activeResolution: string = '';
@@ -356,6 +428,12 @@ struct Index {
 
   private accessoryLink: AccessoryLink =
     new AccessoryLink((snapshot: LinkSnapshot) => {
+      // P0 fix: While a LAN session is active, never let USB polling non-connected
+      // snapshots (searching / error like 14400004 / disconnected) overwrite this.link
+      // or kick an active LAN display page back to home.
+      if (this.lanSessionActive && (snapshot.state !== 'connected' || !this.wiredFirstEnabled)) {
+        return;
+      }
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
@@ -380,6 +458,8 @@ struct Index {
         this.hostSupportsStylusPen = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsTextInput = false;
+        this.closeDisplayKeyboard(true);
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -392,7 +472,7 @@ struct Index {
         this.micMuted = false;
         this.audioDownlinkActive = false;
         this.micEchoHintShownThisSession = false;
-        this.displayCanvasTouchActive = false;
+        this.displayTouchRouter.clearCanvasTouch();
         this.clipboardEchoGuard.reset();
         this.tabletTargetWidth = 0;
         this.tabletTargetHeight = 0;
@@ -418,7 +498,8 @@ struct Index {
         this.lastSampleAt = 0;
         this.lastRenderProgressAt = 0;
         this.lastRenderedObserved = 0;
-        this.lastFramesReceivedObserved = 0;
+        this.displayRecoveryWatchdog.reset(0);
+        this.resetDisplayAutoReconnectBudget();
         this.reconnectBaselineRendered = 0;
         this.reconnectSawTransition = false;
         this.nonStreamingSince = 0;
@@ -427,7 +508,7 @@ struct Index {
         this.recentHostRecordedSig = '';
         this.latestEngineJson = '{}';
         this.engine = '{}';
-        this.syncBackgroundAudioKeepAlive(false);
+        this.stopBackgroundKeepAlive();
         this.syncTouchCapture();
         if (this.page === 'keyboard') {
           const calmDisconnect: boolean =
@@ -440,10 +521,18 @@ struct Index {
             if (snapshot.message === 'peer_disconnected') {
               this.showToast('电脑端已主动断开连接');
             }
-          } else {
+          } else if (this.autoReconnectEnabled) {
             this.beginKeyboardAutoReconnect(false);
+          } else {
+            this.keyboardReconnectState = 'failed';
           }
-        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          snapshot.state === 'disconnected',
+          this.lanSessionActive,
+          this.displayReconnectPending
+        )) {
           if (this.page === 'drawing_tablet') {
             this.drawingTabletHideToken += 1;
           }
@@ -466,14 +555,15 @@ struct Index {
         this.linkSearchingSinceMs = 0;
       }
       const becameConnected: boolean =
-        snapshot.state === 'connected' && this.link.state !== 'connected';
+        snapshot.state === 'connected' &&
+        (this.link.state !== 'connected' || this.lanSessionActive);
       const prevShowHost: boolean =
         this.link.state === 'connected' || this.link.state === 'disconnected' || this.link.state === 'error';
       const nextShowHost: boolean =
         snapshot.state === 'connected' || snapshot.state === 'disconnected' || snapshot.state === 'error';
       if (prevShowHost !== nextShowHost && this.page === 'home') {
         try {
-          this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.32, 1.0), () => {
+          this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
             this.link = snapshot;
           });
         } catch (error) {
@@ -483,10 +573,28 @@ struct Index {
         this.link = snapshot;
       }
       if (becameConnected) {
+        this.bgKeepAliveSuppressedByCancel = false;
+        if (this.lanSessionActive) {
+          this.lanManager.stopLan();
+        }
+        this.lanSessionActive = false;
+        this.resetDisplayAutoReconnectBudget();
+        this.displayRecoveryWatchdog.reset(Date.now());
+        this.activeTransport = 'usb';
+        this.lanHostIp = '';
+        this.lanHostName = '';
+        this.lanFingerprint = '';
+        this.lastSyncedLanTrustFp = '';
+        this.lanStatusNotice = '';
+        this.lastLanErrorCode = '';
+        this.syncAccessoryPreemptionPolicy();
+        native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+        native.setMicAecEnabled(this.micAecEnabled);
         this.recordRecentUsbHost();
       }
     });
   private refreshTimer: number = -1;
+  private lanHomePollTimer: number = -1;
   private lastRendered: number = 0;
   private lastReceived: number = 0;
   private lastDropped: number = 0;
@@ -495,7 +603,8 @@ struct Index {
   private lastBatterySampleAt: number = 0;
   private lastRenderProgressAt: number = 0;
   private lastRenderedObserved: number = 0;
-  private lastFramesReceivedObserved: number = 0;
+  private readonly displayRecoveryWatchdog: DisplayRecoveryWatchdog = new DisplayRecoveryWatchdog();
+  private readonly displayAutoReconnectPolicy: DisplayAutoReconnectPolicy = new DisplayAutoReconnectPolicy();
   private reconnectBaselineRendered: number = 0;
   private reconnectSawTransition: boolean = false;
   private nonStreamingSince: number = 0;
@@ -520,7 +629,11 @@ struct Index {
   private keyboardReconnectTimer: number = -1;
   private keyboardWorkModeLastSentAt: number = 0;
   private backgroundAudioKeeper: BackgroundAudioKeeper = new BackgroundAudioKeeper();
+  private bgKeepAliveSuppressedByCancel: boolean = false;
+  private lastKeepAliveSessionStage: string = '';
+  private lastKeepAliveAudioActive: boolean = false;
   private clipboardEchoGuard: ClipboardEchoGuard = new ClipboardEchoGuard();
+  private lanManager: LanConnectionManager = new LanConnectionManager();
 
   private resolveAbilityContext(): common.UIAbilityContext | undefined {
     try {
@@ -530,12 +643,72 @@ struct Index {
     }
   }
 
-  private syncBackgroundAudioKeepAlive(active: boolean): void {
-    const hostName: string = active ? this.activeHostIdentity().name : '';
-    this.backgroundAudioKeeper.sync(
+  private syncAccessoryPreemptionPolicy(): void {
+    this.accessoryLink.setAutoStartSuspended(this.lanSessionActive && !this.wiredFirstEnabled);
+  }
+
+  private syncDisplayMultiFingerConfig(): void {
+    try {
+      native.setDisplayMultiFingerConfig(
+        this.threeFingerGestureEnabled,
+        this.fourFingerMissionControlEnabled
+      );
+    } catch (_err) {
+      // Ignore if native helper is unavailable.
+    }
+  }
+
+  private startLanHomePollTimer(): void {
+    if (this.lanHomePollTimer >= 0) {
+      return;
+    }
+    this.lanHomePollTimer = setInterval(() => {
+      if (this.isDisappeared || this.page !== 'home' || !this.appInForeground) {
+        return;
+      }
+      this.refreshLanHosts();
+    }, 5000);
+  }
+
+  private stopLanHomePollTimer(): void {
+    if (this.lanHomePollTimer >= 0) {
+      clearInterval(this.lanHomePollTimer);
+      this.lanHomePollTimer = -1;
+    }
+  }
+
+  private syncBackgroundAudioKeepAlive(sessionStage?: string, audioActive?: boolean): void {
+    if (sessionStage !== undefined) {
+      this.lastKeepAliveSessionStage = sessionStage;
+    }
+    if (audioActive !== undefined) {
+      this.lastKeepAliveAudioActive = audioActive;
+    }
+    const plan: BackgroundKeepAlivePlan = evaluateBackgroundKeepAlive({
+      linkConnected: this.link.state === 'connected',
+      sessionStage: this.lastKeepAliveSessionStage,
+      page: this.page,
+      workMode: this.currentWorkMode,
+      audioActive: this.lastKeepAliveAudioActive,
+      audioPlaybackEnabled: this.audioPlaybackEnabled,
+      suppressedByUserCancel: this.bgKeepAliveSuppressedByCancel
+    });
+    const hostName: string = plan.active ? this.activeHostIdentity().name : '';
+    this.backgroundAudioKeeper.syncKeepAlive(
       this.resolveAbilityContext(),
-      active,
+      plan,
       hostName,
+      this.appBundleName
+    );
+  }
+
+  private stopBackgroundKeepAlive(): void {
+    this.lastKeepAliveSessionStage = '';
+    this.lastKeepAliveAudioActive = false;
+    this.backgroundAudioKeeper.syncKeepAlive(
+      this.resolveAbilityContext(),
+      { active: false, bgModes: [], avSessionWanted: false },
+      '',
       this.appBundleName
     );
   }
@@ -549,14 +722,6 @@ struct Index {
     } catch (_err) {
       // Ignore if native helper is unavailable.
     }
-  }
-
-  private encodeDisplayTrackpadTuningKeycode(): number {
-    const ptr: number = Math.min(4.0, Math.max(0.4, normalizeTrackpadSpeed(this.trackpadSpeed)));
-    const scroll: number = Math.min(4.0, Math.max(0.25, normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed)));
-    const ptrU16: number = Math.round(ptr * 1000.0);
-    const scrollU16: number = Math.round(scroll * 1000.0);
-    return ((ptrU16 << 16) | (scrollU16 & 0xFFFF)) >>> 0;
   }
 
   private isDisplayMacHost(): boolean {
@@ -589,7 +754,7 @@ struct Index {
     }
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastText = text;
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.displayGestureToastVisible = true;
     } else {
       try {
@@ -605,7 +770,7 @@ struct Index {
       if (this.isDisappeared) {
         return;
       }
-      if (this.reduceMotion) {
+      if (this.effectiveReduceMotion()) {
         this.displayGestureToastVisible = false;
       } else {
         try {
@@ -670,246 +835,6 @@ struct Index {
     }
   }
 
-  private sendDisplayShortcutSpec(spec: CanvasShortcutSpec): void {
-    if (spec.hidUsage === 0) {
-      return;
-    }
-    const extraModUsages: Array<number> = [];
-    const extraModBits: Array<number> = [];
-    if ((spec.modMask & HID_MOD_CTRL) !== 0) {
-      extraModUsages.push(HID_KEY_LCTRL);
-      extraModBits.push(HID_MOD_CTRL);
-    }
-    if ((spec.modMask & HID_MOD_ALT) !== 0) {
-      extraModUsages.push(HID_KEY_LALT);
-      extraModBits.push(HID_MOD_ALT);
-    }
-    if ((spec.modMask & HID_MOD_SHIFT) !== 0) {
-      extraModUsages.push(HID_KEY_LSHIFT);
-      extraModBits.push(HID_MOD_SHIFT);
-    }
-    if ((spec.modMask & HID_MOD_META) !== 0) {
-      extraModUsages.push(HID_KEY_LMETA);
-      extraModBits.push(HID_MOD_META);
-    }
-    let runningMask: number = 0;
-    for (let i: number = 0; i < extraModUsages.length; i++) {
-      runningMask |= extraModBits[i];
-      native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, extraModUsages[i]);
-    }
-    native.sendInput(KEY_KIND, 0, runningMask | HID_FLAG_KEY_DOWN, 0, 0, 0, 0, spec.hidUsage);
-    native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, spec.hidUsage);
-    for (let i: number = extraModUsages.length - 1; i >= 0; i--) {
-      runningMask &= ~extraModBits[i];
-      native.sendInput(KEY_KIND, 0, runningMask, 0, 0, 0, 0, extraModUsages[i]);
-    }
-  }
-
-  private allocateDisplayTouchSlot(pointerId: number): number {
-    const existing: number | undefined = this.displayTouchSlots.get(pointerId);
-    if (existing !== undefined) {
-      return existing;
-    }
-    const used: Set<number> = new Set<number>(this.displayTouchSlots.values());
-    for (let slot: number = 0; slot < 10; slot++) {
-      if (!used.has(slot)) {
-        this.displayTouchSlots.set(pointerId, slot);
-        return slot;
-      }
-    }
-    return -1;
-  }
-
-  private emitDisplayTouchSnapshot(cancel: boolean, points: Array<CanvasDisplayOutputPoint>): void {
-    interface QueuedDisplayTouch {
-      kind: number;
-      slot: number;
-      normX: number;
-      normY: number;
-      dx: number;
-      dy: number;
-    }
-    const tuningKeycode: number = this.encodeDisplayTrackpadTuningKeycode();
-    const nowMs: number = Date.now();
-    if (!cancel && points.length >= 2 && this.hostSupportsCanvasNativeTouch
-      && this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)) {
-      this.displayCanvasTouchActive = true;
-    }
-    const attachCanvasTouch: boolean = this.hostSupportsCanvasNativeTouch && this.displayCanvasTouchActive;
-    const queue: Array<QueuedDisplayTouch> = [];
-    if (cancel) {
-      this.displayTouchSlots.forEach((slot: number) => {
-        const pos: CanvasDisplayOutputPoint | undefined = this.displayTouchPositions.get(slot);
-        queue.push({
-          kind: TP_KIND_CANCEL,
-          slot: slot,
-          normX: pos !== undefined ? pos.normX : 0.5,
-          normY: pos !== undefined ? pos.normY : 0.5,
-          dx: 0,
-          dy: 0
-        });
-      });
-      this.displayTouchSlots.clear();
-      this.displayTouchPositions.clear();
-      this.displayPrimarySlot = -1;
-      this.displayCanvasTouchActive = false;
-      for (let i: number = 0; i < queue.length; i++) {
-        let flags: number = TP_FLAG_MULTI_TOUCH | (i === queue.length - 1 ? TP_FLAG_FRAME_COMMIT : 0);
-        if (attachCanvasTouch) {
-          flags |= TP_FLAG_CANVAS_TOUCH;
-        }
-        native.sendInput(queue[i].kind, queue[i].slot, flags, queue[i].normX, queue[i].normY, 0, 0, tuningKeycode);
-      }
-      return;
-    }
-
-    const presentIds: Set<number> = new Set<number>();
-    for (let i: number = 0; i < points.length; i++) {
-      presentIds.add(points[i].id);
-    }
-    const toRemoveIds: Array<number> = [];
-    this.displayTouchSlots.forEach((slot: number, id: number) => {
-      if (!presentIds.has(id)) {
-        toRemoveIds.push(id);
-        const prev: CanvasDisplayOutputPoint | undefined = this.displayTouchPositions.get(slot);
-        queue.push({
-          kind: TP_KIND_UP,
-          slot: slot,
-          normX: prev !== undefined ? prev.normX : 0.5,
-          normY: prev !== undefined ? prev.normY : 0.5,
-          dx: 0,
-          dy: 0
-        });
-      }
-    });
-    for (let i: number = 0; i < toRemoveIds.length; i++) {
-      const removedId: number = toRemoveIds[i];
-      const removedSlot: number | undefined = this.displayTouchSlots.get(removedId);
-      this.displayTouchSlots.delete(removedId);
-      if (removedSlot !== undefined) {
-        this.displayTouchPositions.delete(removedSlot);
-        if (this.displayPrimarySlot === removedSlot) {
-          this.displayPrimarySlot = -1;
-        }
-      }
-    }
-    if (this.displayPrimarySlot < 0) {
-      let nextPrimary: number = -1;
-      this.displayTouchPositions.forEach((_pt: CanvasDisplayOutputPoint, slot: number) => {
-        if (nextPrimary < 0 || slot < nextPrimary) {
-          nextPrimary = slot;
-        }
-      });
-      this.displayPrimarySlot = nextPrimary;
-    }
-
-    for (let i: number = 0; i < points.length; i++) {
-      const pt: CanvasDisplayOutputPoint = points[i];
-      const slot: number = this.allocateDisplayTouchSlot(pt.id);
-      if (slot < 0) {
-        continue;
-      }
-      const prev: CanvasDisplayOutputPoint | undefined = this.displayTouchPositions.get(slot);
-      if (prev === undefined) {
-        this.displayTouchPositions.set(slot, pt);
-        if (this.displayPrimarySlot < 0) {
-          this.displayPrimarySlot = slot;
-        }
-        queue.push({
-          kind: TP_KIND_DOWN,
-          slot: slot,
-          normX: pt.normX,
-          normY: pt.normY,
-          dx: 0,
-          dy: 0
-        });
-      } else {
-        const dx: number = pt.normX - prev.normX;
-        const dy: number = pt.normY - prev.normY;
-        this.displayTouchPositions.set(slot, pt);
-        queue.push({
-          kind: TP_KIND_MOVE,
-          slot: slot,
-          normX: pt.normX,
-          normY: pt.normY,
-          dx: dx,
-          dy: dy
-        });
-      }
-    }
-
-    const activeCount: number = Math.min(10, this.displayTouchPositions.size);
-    const countBits: number = (activeCount & 0x0F) << TP_FLAG_COUNT_SHIFT;
-    for (let i: number = 0; i < queue.length; i++) {
-      const q: QueuedDisplayTouch = queue[i];
-      const isUp: boolean = q.kind === TP_KIND_UP || q.kind === TP_KIND_CANCEL;
-      let flags: number = TP_FLAG_MULTI_TOUCH | countBits;
-      if (!isUp && q.slot === this.displayPrimarySlot) {
-        flags |= TP_FLAG_PRIMARY_BUTTON;
-      }
-      if (attachCanvasTouch) {
-        flags |= TP_FLAG_CANVAS_TOUCH;
-      }
-      if (i === queue.length - 1) {
-        flags |= TP_FLAG_FRAME_COMMIT;
-      }
-      native.sendInput(q.kind, q.slot, flags, q.normX, q.normY, q.dx, q.dy, tuningKeycode);
-    }
-    if (points.length === 0 || this.displayTouchPositions.size === 0) {
-      this.displayCanvasTouchActive = false;
-    }
-  }
-
-  private buildDisplayCanvasPointerInputs(event: TouchEvent): Array<CanvasPointerInput> {
-    const out: Array<CanvasPointerInput> = [];
-    const seenIds: Set<number> = new Set<number>();
-    const activeStylusId: number = this.displayPenRouter.getActiveStylusTouchId();
-    const mapPhase = (touchType: TouchType): CanvasPointerPhase => {
-      if (touchType === TouchType.Down) {
-        return 'down';
-      }
-      if (touchType === TouchType.Move) {
-        return 'move';
-      }
-      if (touchType === TouchType.Cancel) {
-        return 'cancel';
-      }
-      return 'up';
-    };
-    const pushTouch = (pt: TouchObject, defaultPhase: CanvasPointerPhase) => {
-      if (pt.id === activeStylusId || seenIds.has(pt.id)) {
-        return;
-      }
-      seenIds.add(pt.id);
-      const w: number = pt.width !== undefined && Number.isFinite(pt.width) ? pt.width : 0;
-      const h: number = pt.height !== undefined && Number.isFinite(pt.height) ? pt.height : 0;
-      const phase: CanvasPointerPhase = pt.type !== undefined ? mapPhase(pt.type) : defaultPhase;
-      out.push({
-        id: pt.id,
-        phase: phase,
-        xVp: pt.x,
-        yVp: pt.y,
-        majorVp: Math.max(w, h),
-        normalizedSize: 0,
-        canceled: phase === 'cancel' || event.type === TouchType.Cancel
-      });
-    };
-    const fallbackPhase: CanvasPointerPhase = mapPhase(event.type);
-    if (event.changedTouches !== undefined) {
-      for (let i: number = 0; i < event.changedTouches.length; i++) {
-        pushTouch(event.changedTouches[i], fallbackPhase);
-      }
-    }
-    if (event.touches !== undefined) {
-      for (let i: number = 0; i < event.touches.length; i++) {
-        const pt: TouchObject = event.touches[i];
-        const ptPhase: CanvasPointerPhase = pt.type !== undefined ? mapPhase(pt.type) : 'move';
-        pushTouch(pt, ptPhase);
-      }
-    }
-    return out;
-  }
-
   private syncTouchCapture(): void {
     const active: boolean =
       this.page === 'display' && this.link.state === 'connected' && this.frameReady;
@@ -917,6 +842,7 @@ struct Index {
       this.touchCaptureActive = active;
       if (active) {
         this.syncDisplayTrackpadTuning();
+        this.syncDisplayMultiFingerConfig();
       } else {
         this.displayPenRouter.cancelIfActive(false);
         this.displayGestureRecognizer.reset(true, this.displayGestureListener);
@@ -1436,6 +1362,7 @@ struct Index {
   }
 
   private triggerReconnect(forceHard: boolean = false): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.codecChangedWhileConnected = false;
     this.refreshChangedWhileConnected = false;
     this.resolutionChangedWhileConnected = false;
@@ -1455,9 +1382,10 @@ struct Index {
     this.lastDropped = 0;
     this.lastRxBytes = 0;
     this.lastSampleAt = 0;
+    const resetNow: number = Date.now();
     this.lastRenderedObserved = 0;
-    this.lastFramesReceivedObserved = 0;
-    this.lastRenderProgressAt = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
     this.nonStreamingSince = 0;
 
     if (!forceHard && this.link.state === 'connected' && native.isRunning()) {
@@ -1472,7 +1400,14 @@ struct Index {
     this.accessoryLink.reconnect();
   }
 
+  private resetDisplayAutoReconnectBudget(): void {
+    this.displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+    this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
+  }
+
   private handleReconnectUsbAction(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
+    this.resetDisplayAutoReconnectBudget();
     if (this.link.state === 'connected') {
       this.triggerReconnect(false);
     } else {
@@ -1494,11 +1429,15 @@ struct Index {
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
+        if (this.frameReady) {
+          this.frameReady = false;
+        }
+        this.closeDisplayKeyboard(true);
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
         this.syncDisplayTransitionUi();
-        this.syncBackgroundAudioKeepAlive(false);
+        this.stopBackgroundKeepAlive();
         if (onKeyboardPage) {
           const calmLinkDrop: boolean =
             this.link.state === 'disconnected' &&
@@ -1509,9 +1448,19 @@ struct Index {
             this.enteredThisLink = false;
             this.navigate('home');
           } else if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
-        } else if (this.page === 'display' || this.page === 'drawing_tablet') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          this.link.state === 'disconnected',
+          this.lanSessionActive,
+          this.displayReconnectPending
+        )) {
           if (this.page === 'drawing_tablet') {
             this.sendReleaseAllAndCancel();
           }
@@ -1528,9 +1477,7 @@ struct Index {
       if (parsed === undefined) {
         return;
       }
-      const audioKeepAliveWanted: boolean =
-        parsed.session === 'streaming' && parsed.audioActive === true;
-      this.syncBackgroundAudioKeepAlive(audioKeepAliveWanted);
+      this.syncBackgroundAudioKeepAlive(parsed.session, parsed.audioActive === true);
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
@@ -1556,7 +1503,11 @@ struct Index {
             return;
           }
           if (this.keyboardReconnectState === 'connected') {
-            this.beginKeyboardAutoReconnect(false);
+            if (this.autoReconnectEnabled) {
+              this.beginKeyboardAutoReconnect(false);
+            } else {
+              this.keyboardReconnectState = 'failed';
+            }
           }
           return;
         }
@@ -1589,9 +1540,37 @@ struct Index {
         return;
       }
       this.updateTelemetry(parsed);
+      if (this.lanSessionActive && parsed.lanError !== undefined && parsed.lanError.length > 0 && parsed.lanError !== this.lastLanErrorCode) {
+        this.lastLanErrorCode = parsed.lanError;
+        const targetIp: string = parsed.lanIp !== undefined && parsed.lanIp.length > 0 ? parsed.lanIp : this.lanHostIp;
+        this.lanStatusNotice = lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp);
+        this.showToast(this.lanStatusNotice);
+      }
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
-          parsed.session === 'failed') {
+          parsed.session === 'failed' ||
+          parsed.session === 'error') {
+        if (this.lanSessionActive) {
+          this.lanSessionActive = false;
+          this.resetDisplayAutoReconnectBudget();
+          this.displayRecoveryWatchdog.reset(0);
+          this.activeTransport = 'usb';
+          this.lanHostIp = '';
+          this.lanHostName = '';
+          this.lanFingerprint = '';
+          this.lastSyncedLanTrustFp = '';
+          this.lanRttMs = -1;
+          this.lanLossPct = 0;
+          this.lanFecRecovered = 0;
+          this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
+          this.link = { state: 'searching', message: 'lan_ended', accessoryFd: -1 };
+          this.syncAccessoryPreemptionPolicy();
+          if (this.page === 'home') {
+            this.refreshLanHosts();
+          }
+        } else if (parsed.session === 'stopped' && this.link.state === 'connected') {
+          this.accessoryLink.pollNow();
+        }
         this.defaultConnectModeController.resetSession();
         this.clearPendingMirrorAutoEnter();
         this.displayTransition.clear();
@@ -1600,6 +1579,8 @@ struct Index {
         this.frameReady = false;
         this.hostSupportsCanvasNativeTouch = false;
         this.hostSupportsClipboardSync = false;
+        this.hostSupportsTextInput = false;
+        this.closeDisplayKeyboard(true);
         this.hostSupportsColorProfile = false;
         this.hostSupportsHdr10 = false;
         this.hostSupportsMicUplink = false;
@@ -1611,7 +1592,7 @@ struct Index {
         this.micMuted = false;
         this.audioDownlinkActive = false;
         this.micEchoHintShownThisSession = false;
-        this.displayCanvasTouchActive = false;
+        this.displayTouchRouter.clearCanvasTouch();
         this.fps = 0;
         this.rxFps = 0;
         this.dropRatePct = 0;
@@ -1622,7 +1603,13 @@ struct Index {
           this.sendReleaseAllAndCancel();
           this.enteredThisLink = false;
           this.navigate('home');
-        } else if (this.page === 'display') {
+        } else if (shouldReturnHomeOnDisconnect(
+          this.page,
+          false,
+          parsed.session === 'disconnected',
+          this.lanSessionActive,
+          false
+        )) {
           this.enteredThisLink = false;
           this.displayReconnectPending = false;
           this.displayReconnectDeadline = 0;
@@ -1639,17 +1626,26 @@ struct Index {
       const receivedNow: number = parsed.framesReceived || 0;
       const inForegroundWithSurface: boolean =
         parsed.lifecycle !== 'background' && parsed.surface === 'attached';
-      if (renderedNow > 0 && renderedNow !== this.lastRenderedObserved) {
-        this.lastRenderedObserved = renderedNow;
-        this.lastFramesReceivedObserved = receivedNow;
-        this.lastRenderProgressAt = now;
-      } else if (this.lastRenderProgressAt === 0 || !inForegroundWithSurface ||
-          receivedNow <= this.lastFramesReceivedObserved) {
-        if (receivedNow < this.lastFramesReceivedObserved) {
-          this.lastFramesReceivedObserved = receivedNow;
-        }
-        this.lastRenderProgressAt = now;
-      }
+      const isLanTransport: boolean =
+        this.lanSessionActive ||
+        (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+      const watchdogRenderDead: boolean = this.displayRecoveryWatchdog.evaluateRenderDead({
+        nowMs: now,
+        isLanTransport: isLanTransport,
+        isStreaming: parsed.session === 'streaming',
+        inForegroundWithSurface: inForegroundWithSurface,
+        workMode: parsed.workMode || this.currentWorkMode,
+        fps: this.fps,
+        framesReceived: receivedNow,
+        framesDroppedWaitingKeyframe: parsed.decoderWaitingKeyframeDrops || 0,
+        framesSubmitted: parsed.decoderSubmitted || 0,
+        framesRendered: renderedNow,
+        lanUnrecoverable: parsed.lanUnrecoverable || 0,
+        decoderRecoveries: parsed.decoderRecoveries || 0,
+        waitingForKeyframe: parsed.decoderWaitingForKeyframe === true
+      });
+      this.lastRenderedObserved = this.displayRecoveryWatchdog.getLastRenderedObserved();
+      this.lastRenderProgressAt = this.displayRecoveryWatchdog.getLastRenderProgressAtMs();
 
       this.displayTransition.onSessionSample(
         this.page === 'display',
@@ -1659,7 +1655,18 @@ struct Index {
         parsed.decoderKeyframesRendered || 0,
         parsed.decoderOpens || 0,
         parsed.workModeAckRevision || 0,
-        now
+        now,
+        {
+          inForegroundWithSurface: inForegroundWithSurface,
+          workMode: parsed.workMode || this.currentWorkMode,
+          framesReceived: receivedNow,
+          framesRendered: renderedNow,
+          framesDroppedWaitingKeyframe: parsed.decoderWaitingKeyframeDrops || 0,
+          lanUnrecoverable: parsed.lanUnrecoverable || 0,
+          decoderRecoveries: parsed.decoderRecoveries || 0,
+          waitingForKeyframe: parsed.decoderWaitingForKeyframe === true,
+          reconnectPending: this.displayReconnectPending
+        }
       );
       this.syncDisplayTransitionUi();
 
@@ -1673,7 +1680,6 @@ struct Index {
         this.recordRecentUsbHost();
         if (!this.displayReconnectPending && renderActive) {
           this.nonStreamingSince = 0;
-          this.autoReconnectAttempts = 0;
         }
       } else if (!sessionReady) {
         this.frameReady = false;
@@ -1681,6 +1687,18 @@ struct Index {
           this.recordRecentUsbHost();
         }
       }
+      const renderActiveForBudget: boolean = (now - this.lastRenderProgressAt) < 2000;
+      this.displayAutoReconnectPolicy.observeRenderSample({
+        nowMs: now,
+        isStreaming: parsed.session === 'streaming',
+        inForegroundWithSurface: inForegroundWithSurface,
+        reconnectPending: this.displayReconnectPending,
+        renderDead: watchdogRenderDead,
+        renderActive: renderActiveForBudget,
+        framesRendered: renderedNow,
+        decoderRecoveries: parsed.decoderRecoveries || 0
+      });
+      this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
       if (this.maybeCompletePendingMirrorAutoEnter(parsed)) {
         return;
       }
@@ -1704,7 +1722,6 @@ struct Index {
             this.displayReconnectPending = false;
             this.displayReconnectDeadline = 0;
             this.reconnectSawTransition = false;
-            this.autoReconnectAttempts = 0;
           } else if (now >= this.displayReconnectDeadline) {
             this.displayReconnectPending = false;
             this.displayReconnectDeadline = 0;
@@ -1724,9 +1741,7 @@ struct Index {
           } else {
             this.nonStreamingSince = 0;
           }
-          const renderDead: boolean =
-            parsed.session === 'streaming' && this.fps === 0 &&
-            (now - this.lastRenderProgressAt) >= 4000;
+          const renderDead: boolean = watchdogRenderDead;
           const nonStreamingGraceMs: number = inLiveReconfigure ? 6000 : 2000;
           const sessionDead: boolean =
             this.nonStreamingSince > 0 && (now - this.nonStreamingSince) >= nonStreamingGraceMs;
@@ -1741,14 +1756,19 @@ struct Index {
             this.syncTouchCapture();
             this.navigate('home');
           } else if (renderDead) {
-            if (this.autoReconnectAttempts < 1) {
-              this.autoReconnectAttempts += 1;
+            if (this.displayAutoReconnectPolicy.consumeAutoReconnectAttempt(this.autoReconnectEnabled)) {
+              this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
               this.displayReconnectPending = true;
               this.displayReconnectDeadline = now + 5000;
               this.reconnectBaselineRendered = renderedNow;
               this.reconnectSawTransition = false;
               this.triggerReconnect(false);
             } else {
+              this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
+              this.displayReconnectPending = false;
+              this.displayReconnectDeadline = 0;
+              this.reconnectSawTransition = false;
+              this.nonStreamingSince = 0;
               this.frameReady = false;
               this.enteredThisLink = false;
               this.syncTouchCapture();
@@ -1762,6 +1782,7 @@ struct Index {
   }
 
   private stopAccessoryServices(): void {
+    this.stopLanHomePollTimer();
     if (this.refreshTimer >= 0) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = -1;
@@ -1787,6 +1808,9 @@ struct Index {
 
   aboutToAppear(): void {
     this.isDisappeared = false;
+    this.backgroundAudioKeeper.setSystemCancelCallback(() => {
+      this.bgKeepAliveSuppressedByCancel = true;
+    });
     this.syncPressureCurveFromStorage();
     this.loadBundleMetadata();
     this.refreshBatteryLevel(true);
@@ -1802,6 +1826,9 @@ struct Index {
     native.setColorProfile(normalizeColorProfileMode(this.colorProfileMode));
     native.setDynamicRangeMode(normalizeDynamicRangeMode(this.dynamicRangeMode));
     native.setPreferredRefreshHz(this.preferredRefreshHz);
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.syncDisplayMultiFingerConfig();
     this.syncPreferredResolutionToNative();
     try {
       native.setClipboardCallback((text: string) => {
@@ -1827,10 +1854,18 @@ struct Index {
     Promise.race([metricsReady, timeoutPromise]).then(() => {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
+        this.refreshLanHosts();
+        if (this.page === 'home') {
+          this.startLanHomePollTimer();
+        }
       }
     }).catch(() => {
       if (!this.isDisappeared) {
         this.startAccessoryServices();
+        this.refreshLanHosts();
+        if (this.page === 'home') {
+          this.startLanHomePollTimer();
+        }
       }
     });
   }
@@ -1868,11 +1903,16 @@ struct Index {
     } catch (_err) {
       // Ignore teardown cleanup errors.
     }
+    if (this.lanSessionActive) {
+      this.lanManager.stopLan();
+      this.lanSessionActive = false;
+    }
     this.stopAccessoryServices();
   }
 
   onPageHide(): void {
     this.pressureCurveModalOpen = false;
+    this.closeDisplayKeyboard(true);
     this.clearDisplayGestureGateTimer();
     this.clearDisplayGestureToastTimer();
     this.displayGestureToastVisible = false;
@@ -1924,6 +1964,12 @@ struct Index {
       this.bitrateMbps = 0;
       this.decodeAvgMs = -1;
       this.linkRttMs = -1;
+      this.decoderOutMaxGapMs = 0;
+      this.decoderPushMaxGapMs = 0;
+      this.decoderOutJitter3x = 0;
+      this.decoderPushJitter3x = 0;
+      this.decoderWaitingForKeyframe = false;
+      this.effectiveTargetRefreshHz = 60;
       this.activeCodec = '';
       this.activeResolution = '';
       this.droppedFrames = 0;
@@ -1931,6 +1977,27 @@ struct Index {
     }
     this.activeCodec = parsed.codec || '';
     this.activeResolution = parsed.resolution || '';
+    if (parsed.transport !== undefined && parsed.transport.length > 0) {
+      this.activeTransport = parsed.transport;
+    }
+    if (parsed.lanIp !== undefined) {
+      this.lanHostIp = parsed.lanIp;
+    }
+    if (parsed.lanHostName !== undefined) {
+      this.lanHostName = parsed.lanHostName;
+    }
+    if (parsed.lanFingerprint !== undefined && parsed.lanFingerprint.length > 0) {
+      this.lanFingerprint = parsed.lanFingerprint;
+    }
+    if (parsed.lanRttMs !== undefined) {
+      this.lanRttMs = parsed.lanRttMs;
+    }
+    if (parsed.lanLossPct !== undefined) {
+      this.lanLossPct = parsed.lanLossPct;
+    }
+    if (parsed.lanFecRecovered !== undefined) {
+      this.lanFecRecovered = parsed.lanFecRecovered;
+    }
     if (parsed.workMode !== undefined && parsed.workMode > 0) {
       this.currentWorkMode = parsed.workMode;
       if (parsed.workMode === 1 || parsed.workMode === 3) {
@@ -1941,6 +2008,32 @@ struct Index {
       parsed.session === 'streaming' || parsed.session === 'paused' ||
       parsed.session === 'reconfiguring' || parsed.session === 'awaiting_first_idr';
     if (handshakeEstablished) {
+      if (this.lanSessionActive) {
+        const trustKey: string = this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp;
+        if (trustKey.length > 0 && trustKey !== this.lastSyncedLanTrustFp) {
+          this.lastSyncedLanTrustFp = trustKey;
+          this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
+          const fpMatch: string = this.lanFingerprint;
+          const ipMatch: string = this.lanHostIp;
+          this.lanDiscoveredHosts = this.lanDiscoveredHosts.map((host: DiscoveredLanHost): DiscoveredLanHost => {
+            const matched: boolean =
+              (fpMatch.length > 0 && host.fingerprint === fpMatch) ||
+              (ipMatch.length > 0 && host.ip === ipMatch);
+            if (!matched || host.trusted) {
+              return host;
+            }
+            return {
+              ip: host.ip,
+              tcpPort: host.tcpPort,
+              hostName: host.hostName,
+              osTag: host.osTag,
+              fingerprint: host.fingerprint,
+              lastSeenMs: host.lastSeenMs,
+              trusted: true
+            };
+          });
+        }
+      }
       if (parsed.hostSupportsMirrorDisplay !== undefined) {
         this.hostSupportsMirrorDisplay = parsed.hostSupportsMirrorDisplay;
       }
@@ -1955,6 +2048,9 @@ struct Index {
       }
       if (parsed.hostSupportsClipboardSync !== undefined) {
         this.hostSupportsClipboardSync = parsed.hostSupportsClipboardSync;
+      }
+      if (parsed.hostSupportsTextInput !== undefined) {
+        this.hostSupportsTextInput = parsed.hostSupportsTextInput;
       }
       if (parsed.hostSupportsColorProfile !== undefined) {
         this.hostSupportsColorProfile = parsed.hostSupportsColorProfile;
@@ -2008,7 +2104,10 @@ struct Index {
       } else if ((parsed.workMode === 1 || parsed.workMode === 3) && this.page === 'drawing_tablet') {
         this.drawingTabletHideToken += 1;
         this.sendReleaseAllAndCancel();
-        this.lastRenderProgressAt = Date.now();
+        const resetNow: number = Date.now();
+        this.lastRenderProgressAt = resetNow;
+        this.displayRecoveryWatchdog.reset(resetNow);
+        this.displayAutoReconnectPolicy.clearHealthyWindow();
         this.nonStreamingSince = 0;
         this.displayReconnectPending = false;
         this.reconnectSawTransition = false;
@@ -2039,6 +2138,30 @@ struct Index {
     this.linkRttMs = (parsed.linkRttMs !== undefined && parsed.linkRttMs >= 0)
       ? parsed.linkRttMs
       : -1;
+    const outMaxCandidate: number = Math.max(
+      parsed.decoderOutMaxGapMs || 0,
+      parsed.decoderWinOutMaxGapMs || 0
+    );
+    const pushMaxCandidate: number = Math.max(
+      parsed.decoderPushMaxGapMs || 0,
+      parsed.decoderWinPushMaxGapMs || 0
+    );
+    this.decoderOutMaxGapMs = outMaxCandidate > 0 ? outMaxCandidate : 0;
+    this.decoderPushMaxGapMs = pushMaxCandidate > 0 ? pushMaxCandidate : 0;
+    const outJitter3xCompleted: number = parsed.decoderOutJitter3x || 0;
+    const outJitter3xWin: number = parsed.performance?.decoderJitter?.winOutJitter3x || 0;
+    const pushJitter3xCompleted: number = parsed.decoderPushJitter3x || 0;
+    const pushJitter3xWin: number = parsed.performance?.decoderJitter?.winPushJitter3x || 0;
+    this.decoderOutJitter3x = Math.max(0, outJitter3xCompleted + outJitter3xWin);
+    this.decoderPushJitter3x = Math.max(0, pushJitter3xCompleted + pushJitter3xWin);
+    this.decoderWaitingForKeyframe = parsed.decoderWaitingForKeyframe === true;
+    const refreshCandidate: number =
+      parsed.preferredRefreshHz !== undefined && parsed.preferredRefreshHz > 0
+        ? parsed.preferredRefreshHz
+        : (parsed.displayRefreshHz !== undefined && parsed.displayRefreshHz > 0
+          ? parsed.displayRefreshHz
+          : this.preferredRefreshHz);
+    this.effectiveTargetRefreshHz = refreshCandidate > 0 ? refreshCandidate : 60;
     this.refreshBatteryLevel(false);
 
     const now: number = Date.now();
@@ -2067,7 +2190,13 @@ struct Index {
     this.rxFps = Math.round(rxDelta * 1000 / elapsedMs);
     const denom: number = rxDelta + dropDelta;
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
-    this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    const isLanTransport: boolean =
+      this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
+    if (isLanTransport && byteDelta <= 0 && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
+      this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
+    } else {
+      this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
+    }
     this.lastRendered = rendered;
     this.lastReceived = received;
     this.lastDropped = totalDropped;
@@ -2103,12 +2232,19 @@ struct Index {
       this.micGate.onTrueBackground();
       this.micActive = false;
       this.micMuted = false;
+      this.closeDisplayKeyboard(true);
       if (this.page === 'keyboard') {
         this.sendReleaseAllAndCancel();
       }
       return;
     }
     this.micGate.onForeground();
+    if (!this.isDisappeared) {
+      if (this.page === 'home') {
+        this.refreshLanHosts();
+      }
+      this.accessoryLink.pollNow();
+    }
     if (!this.isDisappeared && this.link.state === 'connected') {
       this.latestEngineJson = native.snapshotJson();
       this.evaluateMicGate(this.parseEngine());
@@ -2189,13 +2325,22 @@ struct Index {
       }
       const granted: boolean = result.authResults !== undefined && result.authResults.length > 0 && result.authResults[0] === 0;
       if (granted) {
-        const started: boolean = native.startMicCapture(token.sessionGen, token.requestGen);
+        const started: boolean = native.startMicCapture(
+          token.sessionGen,
+          token.requestGen,
+          this.micAecEnabled
+        );
         if (started) {
           this.micActive = true;
           this.micMuted = false;
-          if (this.audioDownlinkActive && !this.micEchoHintShownThisSession) {
+          if (this.audioDownlinkActive && (!this.micEchoHintShownThisSession || !this.micAecEnabled)) {
             this.micEchoHintShownThisSession = true;
-            this.showToast('同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声', 3000);
+            this.showToast(
+              this.micAecEnabled
+                ? '同时开启电脑音频与平板麦克风，建议佩戴耳机以防回声'
+                : '已关闭麦克风降噪，同时开启电脑音频与平板麦克风建议佩戴耳机以防回声',
+              3000
+            );
           }
         } else {
           this.latestEngineJson = native.snapshotJson();
@@ -2341,10 +2486,26 @@ struct Index {
   }
 
   private activeHostIdentity(): ResolvedUsbHostIdentity {
+    if (this.lanSessionActive) {
+      const lanOs = this.handshakeHostOs === 'macos'
+        ? 'macos'
+        : (this.handshakeHostOs === 'windows' ? 'windows' : 'desktop');
+      const lanName: string = this.lanHostName.length > 0
+        ? this.lanHostName
+        : (this.lanHostIp.length > 0 ? this.lanHostIp : '局域网电脑主机');
+      return {
+        id: `lan:${this.lanHostIp.length > 0 ? this.lanHostIp : 'host'}`,
+        name: lanName,
+        os: lanOs
+      };
+    }
     return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription, this.handshakeHostOs);
   }
 
   private recordRecentUsbHost(): void {
+    if (this.lanSessionActive || this.activeTransport !== 'usb') {
+      return;
+    }
     const identity: ResolvedUsbHostIdentity = this.activeHostIdentity();
     const sig: string =
       `${identity.id}|${identity.name}|${identity.os}|${this.activeCodec}|${this.activeResolution}|${this.frameReady ? 1 : 0}`;
@@ -2368,7 +2529,7 @@ struct Index {
   private visibleRecentHosts(): Array<HostDeviceItem> {
     const records: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
     const hideActiveHost: boolean =
-      this.link.state === 'connected' || this.isDisconnected() || this.link.state === 'error';
+      this.link.state === 'connected' && !this.isDisconnected();
     const activeIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
     const activeStub: RecentHostRecord = {
       id: activeIdentity.id,
@@ -2391,8 +2552,259 @@ struct Index {
     return out;
   }
 
+  private refreshLanHosts(): void {
+    if (this.lanScanning) {
+      return;
+    }
+    this.lanScanning = true;
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+    this.lanManager.discoverHostsAsync(ctx, 550).then((found: Array<DiscoveredLanHost>) => {
+      if (this.isDisappeared) {
+        return;
+      }
+      this.lanDiscoveredHosts = found;
+      this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+      this.lanScanning = false;
+    }).catch(() => {
+      if (!this.isDisappeared) {
+        this.lanScanning = false;
+      }
+    });
+  }
+
+  private handleConnectLanHost(
+    ip: string,
+    port: number,
+    pin: string,
+    expectedFingerprint: string = ''
+  ): boolean {
+    const trimmedIp: string = ip.trim();
+    if (trimmedIp.length === 0) {
+      this.lanStatusNotice = '请输入电脑的局域网私网 IP 地址';
+      return false;
+    }
+    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+      this.accessoryLink.setAutoStartSuspended(true);
+      this.accessoryLink.disconnectSession();
+    }
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    this.lanStatusNotice = '';
+    this.lastLanErrorCode = '';
+    const ok: boolean = this.lanManager.startLan(ctx, {
+      hostIp: trimmedIp,
+      tcpPort: port > 0 ? port : 19820,
+      pin: pin.trim(),
+      expectedFingerprint: expectedFingerprint.trim(),
+      clientName: this.localDeviceLabel(),
+      fecMode: this.lanFecMode,
+      preferUdpVideo: true
+    });
+    if (!ok) {
+      this.syncAccessoryPreemptionPolicy();
+      this.lanStatusNotice = '局域网连接启动失败，请检查地址与配对码（若已插 USB 则有线优先）';
+      this.showToast(this.lanStatusNotice);
+      return false;
+    }
+    const fpTrimmed: string = expectedFingerprint.trim();
+    const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+      (host: DiscoveredLanHost) =>
+        (fpTrimmed.length > 0 && host.fingerprint === fpTrimmed) ||
+        host.ip === trimmedIp
+    );
+    const matchedTrusted: TrustedLanHost | undefined = fpTrimmed.length > 0
+      ? this.lanTrustedHosts.find((host: TrustedLanHost) => host.fingerprint === fpTrimmed)
+      : undefined;
+    this.lanHostName = matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0
+      ? matchedDiscovered.hostName
+      : (matchedTrusted !== undefined && matchedTrusted.name.length > 0 ? matchedTrusted.name : trimmedIp);
+    this.lanSessionActive = true;
+    this.bgKeepAliveSuppressedByCancel = false;
+    this.lanHostIp = trimmedIp;
+    this.lanFingerprint = fpTrimmed;
+    this.lastSyncedLanTrustFp = '';
+    this.resetDisplayAutoReconnectBudget();
+    this.displayRecoveryWatchdog.reset(Date.now());
+    this.activeTransport = 'lan_connecting';
+    this.frameReady = false;
+    this.fps = 0;
+    this.linkRttMs = -1;
+    this.lanRttMs = -1;
+    this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.syncAccessoryPreemptionPolicy();
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.latestEngineJson = native.snapshotJson();
+    this.engine = this.latestEngineJson;
+    this.showToast(`正在局域网连接 ${trimmedIp}…`);
+    return true;
+  }
+
+  private async handleScanLanQr(): Promise<void> {
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    const scanRes = await this.lanManager.scanPairingQrCode(ctx);
+    if (this.isDisappeared || scanRes.cancelled) {
+      return;
+    }
+    if (scanRes.error.length > 0 || scanRes.uri.length === 0) {
+      this.lanStatusNotice = scanRes.error.length > 0 ? scanRes.error : '二维码扫描失败';
+      this.showToast(this.lanStatusNotice);
+      return;
+    }
+    const parsedUri = this.lanManager.parsePairingUri(scanRes.uri);
+    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+      this.accessoryLink.setAutoStartSuspended(true);
+      this.accessoryLink.disconnectSession();
+    }
+    this.lanStatusNotice = '';
+    this.lastLanErrorCode = '';
+    const ok: boolean = this.lanManager.startLan(ctx, {
+      qrUri: scanRes.uri,
+      clientName: this.localDeviceLabel(),
+      fecMode: this.lanFecMode,
+      preferUdpVideo: true
+    });
+    if (!ok) {
+      this.syncAccessoryPreemptionPolicy();
+      this.lanStatusNotice = '扫码配对启动失败（若已插 USB 则有线优先）';
+      this.showToast(this.lanStatusNotice);
+      return;
+    }
+    if (parsedUri.valid) {
+      const scannedIp: string = parsedUri.hostIp !== undefined ? parsedUri.hostIp : '';
+      const scannedFp: string = parsedUri.fingerprint !== undefined ? parsedUri.fingerprint : '';
+      if (scannedIp.length > 0) {
+        this.lanHostIp = scannedIp;
+      }
+      this.lanFingerprint = scannedFp;
+      this.lastSyncedLanTrustFp = '';
+      const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+        (host: DiscoveredLanHost) =>
+          (scannedFp.length > 0 && host.fingerprint === scannedFp) ||
+          (scannedIp.length > 0 && host.ip === scannedIp)
+      );
+      if (matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0) {
+        this.lanHostName = matchedDiscovered.hostName;
+      } else if (scannedIp.length > 0) {
+        this.lanHostName = scannedIp;
+      }
+    }
+    this.lanSessionActive = true;
+    this.bgKeepAliveSuppressedByCancel = false;
+    this.resetDisplayAutoReconnectBudget();
+    this.displayRecoveryWatchdog.reset(Date.now());
+    this.activeTransport = 'lan_connecting';
+    this.frameReady = false;
+    this.fps = 0;
+    this.linkRttMs = -1;
+    this.lanRttMs = -1;
+    this.link = { state: 'connected', message: 'lan_connected', accessoryFd: -1 };
+    this.syncAccessoryPreemptionPolicy();
+    native.setAudioPlaybackEnabled(this.audioPlaybackEnabled);
+    native.setMicAecEnabled(this.micAecEnabled);
+    this.latestEngineJson = native.snapshotJson();
+    this.engine = this.latestEngineJson;
+    this.showToast('扫码成功，正在建立加密局域网连接…');
+  }
+
+  private async handleProbeLanHost(ip: string): Promise<Array<DiscoveredLanHost>> {
+    if (this.isDisappeared) {
+      return [];
+    }
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    const probed: Array<DiscoveredLanHost> = await this.lanManager.probeHostAsync(ctx, ip, 1500);
+    if (this.isDisappeared) {
+      return [];
+    }
+    if (probed.length > 0) {
+      const merged: Array<DiscoveredLanHost> = this.lanDiscoveredHosts.slice();
+      for (let i: number = 0; i < probed.length; i++) {
+        const hit: DiscoveredLanHost = probed[i];
+        const hitKey: string = hit.fingerprint.length > 0 ? hit.fingerprint : `${hit.ip}:${hit.tcpPort}`;
+        const existingIdx: number = merged.findIndex((item: DiscoveredLanHost) => {
+          const itemKey: string = item.fingerprint.length > 0 ? item.fingerprint : `${item.ip}:${item.tcpPort}`;
+          return itemKey === hitKey || item.ip === hit.ip;
+        });
+        if (existingIdx >= 0) {
+          merged[existingIdx] = hit;
+        } else {
+          merged.push(hit);
+        }
+      }
+      this.lanDiscoveredHosts = merged;
+    }
+    return probed;
+  }
+
+  private handleForgetLanHost(fingerprint: string): void {
+    const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
+    if (this.lanManager.forgetTrustedHost(ctx, fingerprint)) {
+      this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+      this.refreshLanHosts();
+      this.showToast('已移除该已信任局域网主机');
+    }
+  }
+
+  private cleanupAndReturnHomeOnDisconnect(): void {
+    this.closeDisplayKeyboard(true);
+    this.defaultConnectModeController.resetSession();
+    this.clearPendingMirrorAutoEnter();
+    this.displayTransition.clear();
+    this.syncDisplayTransitionUi();
+    this.micGate.onDisconnect();
+    this.micActive = false;
+    this.micMuted = false;
+    this.audioDownlinkActive = false;
+    this.displayReconnectPending = false;
+    this.displayReconnectDeadline = 0;
+    this.reconnectSawTransition = false;
+    this.nonStreamingSince = 0;
+    this.stopBackgroundKeepAlive();
+    this.syncTouchCapture();
+    if (shouldReturnHomeOnDisconnect(this.page, false, true, false, false)) {
+      if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
+        this.clearKeyboardReconnectState();
+        this.sendReleaseAllAndCancel();
+      }
+      if (this.page === 'drawing_tablet') {
+        this.drawingTabletHideToken += 1;
+      }
+      this.enteredThisLink = false;
+      this.navigate('home');
+    }
+  }
+
+  private toggleShowFps(enabled: boolean): void {
+    this.showFps = enabled;
+  }
+
   private handleDisconnectUsb(): void {
+    if (this.lanSessionActive) {
+      this.lanManager.stopLan();
+      this.lanSessionActive = false;
+      this.resetDisplayAutoReconnectBudget();
+      this.displayRecoveryWatchdog.reset(0);
+      this.activeTransport = 'usb';
+      this.lanHostIp = '';
+      this.lanHostName = '';
+      this.lanFingerprint = '';
+      this.lastSyncedLanTrustFp = '';
+      this.lanRttMs = -1;
+      this.lanLossPct = 0;
+      this.lanFecRecovered = 0;
+      this.frameReady = false;
+      this.link = { state: 'searching', message: 'user_disconnected', accessoryFd: -1 };
+      this.latestEngineJson = native.snapshotJson();
+      this.engine = this.latestEngineJson;
+      this.syncAccessoryPreemptionPolicy();
+      this.refreshLanHosts();
+      this.cleanupAndReturnHomeOnDisconnect();
+      this.showToast('已断开局域网会话');
+      return;
+    }
     this.accessoryLink.disconnectSession();
+    this.frameReady = false;
+    this.cleanupAndReturnHomeOnDisconnect();
     this.showToast('已断开 USB 会话，点击重新连接即可恢复');
   }
 
@@ -2420,6 +2832,17 @@ struct Index {
       const current: Array<RecentHostRecord> = parseRecentHostsJson(this.recentHostsJson);
       this.recentHostsJson = serializeRecentHosts(removeRecentHost(current, host.id));
       this.showToast(`已移除「${host.name}」`);
+    }
+  }
+
+  private closeDisplayKeyboard(releaseKeys: boolean = true): void {
+    if (!this.displayKeyboardOpen) {
+      return;
+    }
+    this.displayKeyboardOpen = false;
+    this.keyboardReleaseModifiersToken += 1;
+    if (releaseKeys) {
+      native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
     }
   }
 
@@ -2453,6 +2876,7 @@ struct Index {
     this.keyboardReconnectState = 'reconnecting';
     this.keyboardReconnectAttempt = 0;
     if (immediate) {
+      this.bgKeepAliveSuppressedByCancel = false;
       this.runKeyboardReconnectStep();
     } else {
       this.keyboardReconnectTimer = setTimeout(() => {
@@ -2519,12 +2943,15 @@ struct Index {
   }
 
   private resetDisplayWatchdogForEntry(): void {
-    this.lastRenderProgressAt = Date.now();
+    const now: number = Date.now();
+    this.lastRenderProgressAt = now;
+    this.displayRecoveryWatchdog.reset(now);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.displayReconnectDeadline = 0;
     this.reconnectSawTransition = false;
-    this.autoReconnectAttempts = 0;
+    this.autoReconnectAttempts = this.displayAutoReconnectPolicy.getAttempts();
   }
 
   private beginMirrorDisplayEntry(parsed?: EngineSnapshot): boolean {
@@ -2622,6 +3049,7 @@ struct Index {
   }
 
   private enterKeyboardTrackpadMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.clearKeyboardReconnectState();
     this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'keyboard_trackpad';
@@ -2633,9 +3061,13 @@ struct Index {
   }
 
   private switchKeyboardToDisplayMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.clearKeyboardReconnectState();
     this.sendReleaseAllAndCancel();
-    this.lastRenderProgressAt = Date.now();
+    const resetNow: number = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.reconnectSawTransition = false;
@@ -2660,6 +3092,7 @@ struct Index {
   }
 
   private enterDrawingTabletMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'drawing_tablet';
     this.recordLastWorkMode('drawing_tablet');
@@ -2670,8 +3103,12 @@ struct Index {
   }
 
   private switchDrawingTabletToDisplayMode(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
     this.sendReleaseAllAndCancel();
-    this.lastRenderProgressAt = Date.now();
+    const resetNow: number = Date.now();
+    this.lastRenderProgressAt = resetNow;
+    this.displayRecoveryWatchdog.reset(resetNow);
+    this.displayAutoReconnectPolicy.clearHealthyWindow();
     this.nonStreamingSince = 0;
     this.displayReconnectPending = false;
     this.reconnectSawTransition = false;
@@ -2723,10 +3160,12 @@ struct Index {
     const baselineWorkModeAckRevision: number =
       parsed !== undefined ? (parsed.workModeAckRevision || 0) : 0;
     this.currentWorkMode = nextMode;
+    this.bgKeepAliveSuppressedByCancel = false;
     this.lastDisplayWorkMode = nextMode;
     this.activeWorkModeId = nextMode === 3 ? 'mirror_display' : 'extend_display';
     this.recordLastWorkMode(this.activeWorkModeId);
     this.controlsExpanded = false;
+    this.closeDisplayKeyboard(true);
     this.displayTransition.beginModeSwitch(
       nextMode,
       baselineKeyframesRendered,
@@ -2754,6 +3193,7 @@ struct Index {
           this.showToast('请将电脑端升级至最新版本以启用镜像主屏');
           return;
         }
+        this.bgKeepAliveSuppressedByCancel = false;
         if (mode.id === 'mirror_display') {
           this.defaultConnectModeController.markActiveSessionConsumed();
           if (!this.beginMirrorDisplayEntry()) {
@@ -2775,7 +3215,7 @@ struct Index {
         this.showToast('正在准备扩展画面，请稍候…');
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -2792,7 +3232,7 @@ struct Index {
         this.enterKeyboardTrackpadMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
       return;
     }
 
@@ -2813,11 +3253,82 @@ struct Index {
         this.enterDrawingTabletMode();
         return;
       }
-      this.showToast('请先使用 USB-C 数据线连接电脑');
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
+    }
+  }
+
+  private currentPalette(): OinkPalette {
+    return resolveOinkPalette(this.appearanceMode, this.systemDarkMode, this.accentPreset, this.customAccentHex);
+  }
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
+
+  private handleRefreshAll(): void {
+    this.refreshLanHosts();
+    if (!this.lanSessionActive && this.link.state !== 'connected') {
+      this.accessoryLink.retry();
+    }
+  }
+
+  private handleOpenComputerModes(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
+      if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+        return;
+      }
+    }
+    this.selectedComputerName = card.name;
+    this.navigate('modes');
+  }
+
+  private handleQuickLaunchComputer(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
+      if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+        return;
+      }
+      this.selectedComputerName = card.name;
+      this.navigate('modes');
+      return;
+    }
+    const targetModeId: WorkModeId = this.resolveQuickLaunchWorkModeId();
+    this.handleSelectModeById(targetModeId);
+  }
+
+  private resolveQuickLaunchWorkModeId(): WorkModeId {
+    const pref: string = normalizeDefaultConnectModePreference(this.defaultConnectMode);
+    if (pref === 'mirror_display' || pref === 'drawing_tablet' || pref === 'keyboard_trackpad' || pref === 'extend_display') {
+      return pref as WorkModeId;
+    }
+    if (pref === 'last_used') {
+      const last: string = normalizeLastWorkMode(this.lastWorkMode);
+      if (last === 'mirror_display' || last === 'drawing_tablet' || last === 'keyboard_trackpad' || last === 'extend_display') {
+        return last as WorkModeId;
+      }
+    }
+    return 'extend_display';
+  }
+
+  private handleSelectModeById(modeId: WorkModeId): void {
+    const modes: Array<WorkModeItem> = buildWorkModesForState(
+      this.link.state,
+      this.frameReady,
+      this.isDisconnected(),
+      this.isPhone,
+      this.hostSupportsMirrorDisplay,
+      this.hostSupportsStylusPen
+    );
+    const target: WorkModeItem | undefined =
+      modes.find((item: WorkModeItem) => item.id === modeId) ?? findWorkModeById(modeId);
+    if (target !== undefined) {
+      this.handleSelectWorkMode(target);
     }
   }
 
   private navigate(page: Page): void {
+    if (this.page === 'diagnostics' && page !== 'diagnostics') {
+      this.inspectedCard = undefined;
+    }
     if (page !== 'home') {
       this.clearPendingMirrorAutoEnter();
     }
@@ -2829,6 +3340,7 @@ struct Index {
       this.drawingTabletHideToken += 1;
     }
     if (page !== 'display') {
+      this.closeDisplayKeyboard(true);
       this.clearAutoRotateTimer();
       this.displayTransition.clear();
       this.syncDisplayTransitionUi();
@@ -2843,6 +3355,12 @@ struct Index {
     this.page = page;
     if (page === 'home') {
       this.activeWorkModeId = '';
+      this.stopBackgroundKeepAlive();
+      this.refreshLanHosts();
+      this.startLanHomePollTimer();
+    } else {
+      this.stopLanHomePollTimer();
+      this.syncBackgroundAudioKeepAlive();
     }
     if (page === 'display') {
       this.refreshBatteryLevel(true);
@@ -2852,12 +3370,24 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.page === 'display' && this.displayKeyboardOpen) {
+      this.closeDisplayKeyboard(true);
+      return true;
+    }
     if (this.pressureCurveModalOpen) {
       this.pressureCurveModalOpen = false;
       return true;
     }
     if (this.page === 'diagnostics') {
       this.navigate(this.diagnosticsReturnPage);
+      return true;
+    }
+    if (this.page === 'settings') {
+      this.navigate(this.settingsReturnPage);
+      return true;
+    }
+    if (this.page === 'modes') {
+      this.navigate('home');
       return true;
     }
     if (this.page === 'about') {
@@ -2891,6 +3421,7 @@ struct Index {
     const parsed: EngineSnapshot | undefined = this.parseEngine();
     const nowMs: number = Date.now();
     const hostIdentity: ResolvedUsbHostIdentity = this.activeHostIdentity();
+    const performance: ClientPerformanceSignals | undefined = this.buildPerformanceSignals(parsed?.performance);
     return {
       linkState: this.link.state,
       linkMessage: this.link.message,
@@ -2918,7 +3449,84 @@ struct Index {
       defaultConnectMode: this.defaultConnectMode,
       lastWorkMode: this.lastWorkMode,
       appVersionName: this.appVersionName,
-      deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS'
+      deviceModel: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS',
+      performance: performance
+    };
+  }
+
+  private buildPerformanceSignals(performance: EnginePerformance | undefined): ClientPerformanceSignals | undefined {
+    if (performance === undefined) {
+      return undefined;
+    }
+    return {
+      streamId: performance.streamId,
+      generation: performance.generation,
+      captureFps: performance.capture?.windowFps,
+      encodeFps: performance.encode?.windowFps,
+      hostSendFps: performance.hostSend?.windowFps,
+      clientReceiveFps: performance.clientReceive?.windowFps,
+      clientSubmitFps: performance.clientSubmit?.windowFps,
+      clientRenderFps: performance.clientRender?.windowFps,
+      kfCumulative: performance.kf?.cumulative,
+      kfWindow: performance.kf?.window,
+      kfLastCompletedWindow: performance.kf?.lastCompletedWindow,
+      mftCongCumulative: performance.mftCong?.cumulative,
+      mftCongWindow: performance.mftCong?.window,
+      mftCongLastCompletedWindow: performance.mftCong?.lastCompletedWindow,
+      mftCongApplicable: performance.mftCongApplicable,
+      idrRejectCumulative: performance.idrReject?.cumulative,
+      idrRejectWindow: performance.idrReject?.window,
+      idrRejectLastCompletedWindow: performance.idrReject?.lastCompletedWindow,
+      unrecCumulative: performance.unrec?.cumulative,
+      unrecWindow: performance.unrec?.window,
+      unrecLastCompletedWindow: performance.unrec?.lastCompletedWindow,
+      udpBytes: performance.udpBytes,
+      udpDataBytes: performance.udpDataBytes,
+      udpFecBytes: performance.udpFecBytes,
+      udpBytesWindow: performance.udpBytesWindow,
+      udpDataBytesWindow: performance.udpDataBytesWindow,
+      udpFecBytesWindow: performance.udpFecBytesWindow,
+      udpDatagramsReceived: performance.udpDatagramsReceived,
+      udpDatagramsAccepted: performance.udpDatagramsAccepted,
+      tcpVideoBytes: performance.tcpVideoBytes,
+      tcpVideoBytesWindow: performance.tcpVideoBytesWindow,
+      tcpTotalBytes: performance.tcpTotalBytes,
+      tcpTotalBytesWindow: performance.tcpTotalBytesWindow,
+      tcpFallbackFrames: performance.tcpFallbackFrames,
+      tcpFallbackFramesWindow: performance.tcpFallbackFramesWindow,
+      configuredMaxBitrateKbps: performance.configuredMaxBitrateKbps,
+      targetBitrateKbps: performance.targetBitrateKbps,
+      targetBitrateSource: performance.targetBitrateSource,
+      measuredRxBitrateKbps: performance.measuredRxBitrateKbps,
+      lanBitrateKbps: performance.lanBitrateKbps,
+      decoderQueueOverflow: performance.decoderQueueOverflow,
+      decoderKeyframeSuperseded: performance.decoderKeyframeSuperseded,
+      decoderIdrWaitRejects: performance.decoderIdrWaitRejects,
+      recoveryRequests: performance.recovery?.requests,
+      recoveryPeerRequests: performance.recovery?.peerRequests,
+      recoveryCongestionRequests: performance.recovery?.congestionRequests,
+      recoveryClientRequests: performance.recovery?.clientRequests,
+      recoveryCompleted: performance.recovery?.completed,
+      recoverySuperseded: performance.recovery?.superseded,
+      recoveryPending: performance.recovery?.pending,
+      recoveryLastWaitMs: performance.recovery?.lastWaitNs !== undefined
+        ? performance.recovery.lastWaitNs / 1_000_000
+        : undefined,
+      recoveryMaxWaitMs: performance.recovery?.maxWaitNs !== undefined
+        ? performance.recovery.maxWaitNs / 1_000_000
+        : undefined,
+      recoveryEpoch: performance.recovery?.epoch,
+      recoveryLastSource: performance.recovery?.lastSource,
+      lastDisconnectValid: performance.lastDisconnect?.valid,
+      lastDisconnectReason: performance.lastDisconnect?.reason,
+      lastDisconnectGeneration: performance.lastDisconnect?.generation,
+      lastDisconnectLinkId: performance.lastDisconnect?.linkId,
+      lastDisconnectAtUnixMs: performance.lastDisconnect?.atUnixMs,
+      reconnectAttempts: performance.reconnect?.attempts,
+      reconnectCompleted: performance.reconnect?.completed,
+      reconnectLastDurationMs: performance.reconnect?.lastDurationMs,
+      reconnectMaxDurationMs: performance.reconnect?.maxDurationMs,
+      reconnectLastSource: performance.reconnect?.lastSource
     };
   }
 
@@ -2926,10 +3534,66 @@ struct Index {
     return classifyClientConnectionFault(this.buildDiagnosticSignals());
   }
 
+  private inspectedStatusLabel(card: ComputerCardModel): string {
+    if (!card.paired || card.state === 'unpaired') {
+      return '在线 · 待配对';
+    }
+    if (card.state === 'online') {
+      return '在线 · 未连接';
+    }
+    if (card.statusText.includes('已断开')) {
+      return '未连接 · 已断开';
+    }
+    return '未连接 · 离线';
+  }
+
+  private inspectedDiagnosticRows(card: ComputerCardModel): Array<DiagnosticRow> {
+    const channelText: string = card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C';
+    const rows: Array<DiagnosticRow> = [
+      { label: '目标主机', value: card.name },
+      { label: '连接状态', value: this.inspectedStatusLabel(card) },
+      { label: '传输通道', value: channelText }
+    ];
+    if (card.addressText.length > 0) {
+      rows.push({ label: '设备地址', value: card.addressText });
+    }
+    rows.push({ label: '配对状态', value: card.paired ? '已配对' : '未配对' });
+    if (card.lanFingerprint.length > 0) {
+      rows.push({ label: '设备指纹', value: card.lanFingerprint });
+    }
+    rows.push({ label: '会话状态', value: '当前未与该设备建立连接' });
+    return rows;
+  }
+
+  private buildInspectedDiagnosticSummary(card: ComputerCardModel): string {
+    const lines: Array<string> = [
+      'DeskMate 设备连接状态摘要',
+      `目标主机: ${card.name}`,
+      `连接状态: ${this.inspectedStatusLabel(card)}`,
+      `传输通道: ${card.channelTag === 'LAN' ? '局域网 LAN' : 'USB-C'}`,
+      `配对状态: ${card.paired ? '已配对' : '未配对'}`
+    ];
+    if (card.addressText.length > 0) {
+      lines.push(`设备地址: ${card.addressText}`);
+    }
+    if (card.lanFingerprint.length > 0) {
+      lines.push(`设备指纹: ${card.lanFingerprint}`);
+    }
+    lines.push('实时指标: 当前未与该设备建立连接（FPS/延迟/码率: --）');
+    return lines.join('\n');
+  }
+
   private async handleCopyDiagnosticSummary(): Promise<void> {
-    const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
-    const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
-    const summary: string = buildClientDiagnosticSummary(signals, fault);
+    const inspectingOther: boolean =
+      this.page === 'diagnostics' && this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession;
+    let summary: string = '';
+    if (inspectingOther && this.inspectedCard !== undefined) {
+      summary = this.buildInspectedDiagnosticSummary(this.inspectedCard);
+    } else {
+      const signals: ClientDiagnosticSignals = this.buildDiagnosticSignals();
+      const fault: ClientFaultAttribution = classifyClientConnectionFault(signals);
+      summary = buildClientDiagnosticSummary(signals, fault);
+    }
     try {
       const data: pasteboard.PasteData =
         pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, summary);
@@ -3061,18 +3725,43 @@ struct Index {
         { label: '目标帧率', value: refreshDisplayName(this.preferredRefreshHz) },
         { label: '会话快照', value: '暂无会话数据' }
       );
+      this.appendPerformanceDiagnosticRows(rows, undefined);
       return rows;
     }
     const dropped: number = (parsed.framesDropped || 0) + (parsed.decoderDropped || 0);
+    const pushAvg: string = (parsed.decoderPushAvgGapMs || 0).toFixed(2);
     const pushMax: string = (parsed.decoderPushMaxGapMs || 0).toFixed(2);
+    const winPushMax: string = (parsed.decoderWinPushMaxGapMs || 0).toFixed(2);
     const outMin: string = (parsed.decoderOutMinGapMs || 0).toFixed(2);
     const outAvg: string = (parsed.decoderOutAvgGapMs || 0).toFixed(2);
     const outMax: string = (parsed.decoderOutMaxGapMs || 0).toFixed(2);
+    const winOutMax: string = (parsed.decoderWinOutMaxGapMs || 0).toFixed(2);
+    const qWaitAvg: string = (parsed.decoderQueueWaitAvgMs || 0).toFixed(2);
+    const qWaitMax: string = (parsed.decoderQueueWaitMaxMs || 0).toFixed(2);
     const refreshLabel: string = parsed.preferredRefreshLabel || refreshDisplayName(this.preferredRefreshHz);
+    const isLanRow: boolean =
+      this.lanSessionActive ||
+      this.activeTransport.startsWith('lan') ||
+      (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+    const rowRttMs: number = isLanRow
+      ? (this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs)
+      : this.linkRttMs;
+    const rowRttLabel: string = isLanRow ? 'LAN RTT' : 'USB RTT';
     const rows: Array<DiagnosticRow> = [
       { label: '连接状态', value: this.statusTitle() },
-      { label: 'USB 链路', value: this.link.message }
+      { label: '传输通道', value: lanTransportDisplayName(this.activeTransport) },
+      { label: '链路状态', value: this.link.message }
     ];
+    if (this.lanSessionActive || (parsed.transport !== undefined && parsed.transport.startsWith('lan'))) {
+      rows.push(
+        { label: '局域网主机', value: `${parsed.lanHostName || this.lanHostName || '--'} (${parsed.lanIp || this.lanHostIp || '--'})` },
+        { label: '局域网链路质量', value: `RTT ${this.lanRttMs >= 0 ? this.lanRttMs.toFixed(1) + ' ms' : '--'} · 丢包 ${this.lanLossPct.toFixed(2)}% · FEC恢复 ${this.lanFecRecovered} 帧` }
+      );
+      if (parsed.lanError !== undefined && parsed.lanError.length > 0) {
+        const targetIp: string = parsed.lanIp !== undefined && parsed.lanIp.length > 0 ? parsed.lanIp : this.lanHostIp;
+        rows.push({ label: '局域网错误', value: lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp) });
+      }
+    }
     if (hasHostIdentity) {
       rows.push({ label: '当前主机', value: hostRowValue });
     }
@@ -3089,14 +3778,94 @@ struct Index {
       { label: '协商编码', value: `${parsed.codec || '未协商'}（偏好：${codecDisplayName(parsed.preferredCodec || this.preferredCodec)}）` },
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
-      { label: '链路与解码延迟', value: `USB RTT ${this.linkRttMs >= 0 ? this.linkRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
-      { label: '解码抖动(5s)', value: `pushMax ${pushMax}ms · out ${outMin}/${outAvg}/${outMax}ms (${parsed.decoderFrames5s || 0}帧)` },
+      { label: '链路与解码延迟', value: `${rowRttLabel} ${rowRttMs >= 0 ? rowRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
+      { label: '解码抖动(5s)', value: `push ${pushAvg}/${pushMax}ms (实时${winPushMax}ms, 2x:${parsed.decoderPushJitter2x || 0} 3x:${parsed.decoderPushJitter3x || 0}) · out ${outMin}/${outAvg}/${outMax}ms (实时${winOutMax}ms, 2x:${parsed.decoderOutJitter2x || 0} 3x:${parsed.decoderOutJitter3x || 0}) · 排队 ${qWaitAvg}/${qWaitMax}ms (深${parsed.decoderQueueDepthMax || 0}) · ${parsed.decoderFrames5s || 0}帧` },
       { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },
       { label: '失败原因', value: parsed.failure.length > 0 ? parsed.failure : '无' },
       { label: '错误详情', value: parsed.error.length > 0 ? parsed.error : '无' }
     );
+    this.appendPerformanceDiagnosticRows(rows, parsed.performance);
     return rows;
+  }
+
+  private formatPerformanceNumber(value: number | undefined, digits: number): string {
+    if (value === undefined || !Number.isFinite(value)) {
+      return '--';
+    }
+    return value.toFixed(digits);
+  }
+
+  private formatPerformanceInteger(value: number | undefined): string {
+    if (value === undefined || !Number.isFinite(value)) {
+      return '--';
+    }
+    return `${Math.round(value)}`;
+  }
+
+  private formatPerformanceText(value: string | undefined): string {
+    return value !== undefined && value.length > 0 ? value : 'none';
+  }
+
+  private formatPerformanceBoolean(value: boolean | undefined): string {
+    if (value === undefined) {
+      return '--';
+    }
+    return value ? 'yes' : 'no';
+  }
+
+  private appendPerformanceDiagnosticRows(
+    rows: Array<DiagnosticRow>,
+    performance: EnginePerformance | undefined
+  ): void {
+    if (performance === undefined) {
+      rows.push(
+        { label: '分阶段性能', value: '--' },
+        { label: '性能计数', value: '--' },
+        { label: '恢复与重连', value: '--' }
+      );
+      return;
+    }
+    const stageText: string =
+      `clientReceive ${this.formatPerformanceNumber(performance.clientReceive?.windowFps, 1)} · ` +
+      `clientSubmit ${this.formatPerformanceNumber(performance.clientSubmit?.windowFps, 1)} · ` +
+      `clientRender ${this.formatPerformanceNumber(performance.clientRender?.windowFps, 1)} FPS · ` +
+      `hostSend ${this.formatPerformanceNumber(performance.hostSend?.windowFps, 1)} · ` +
+      `capture ${this.formatPerformanceNumber(performance.capture?.windowFps, 1)} · ` +
+      `encode ${this.formatPerformanceNumber(performance.encode?.windowFps, 1)} · ` +
+      `target ${this.formatPerformanceInteger(performance.targetBitrateKbps)} kbps (${this.formatPerformanceText(performance.targetBitrateSource)}) · ` +
+      `configuredMax ${this.formatPerformanceInteger(performance.configuredMaxBitrateKbps)} kbps · ` +
+      `measuredRx ${this.formatPerformanceInteger(performance.measuredRxBitrateKbps)} kbps · ` +
+      `LAN ${this.formatPerformanceInteger(performance.lanBitrateKbps)} kbps`;
+    const countersText: string =
+      `kf ${this.formatPerformanceInteger(performance.kf?.cumulative)} (win ${this.formatPerformanceInteger(performance.kf?.window)}, last ${this.formatPerformanceInteger(performance.kf?.lastCompletedWindow)}) · ` +
+      `mftCong ${this.formatPerformanceInteger(performance.mftCong?.cumulative)} (win ${this.formatPerformanceInteger(performance.mftCong?.window)}, last ${this.formatPerformanceInteger(performance.mftCong?.lastCompletedWindow)}, applicable ${this.formatPerformanceBoolean(performance.mftCongApplicable)}) · ` +
+      `idrReject ${this.formatPerformanceInteger(performance.idrReject?.cumulative)} (win ${this.formatPerformanceInteger(performance.idrReject?.window)}, last ${this.formatPerformanceInteger(performance.idrReject?.lastCompletedWindow)}) · ` +
+      `unrec ${this.formatPerformanceInteger(performance.unrec?.cumulative)} (win ${this.formatPerformanceInteger(performance.unrec?.window)}, last ${this.formatPerformanceInteger(performance.unrec?.lastCompletedWindow)}) · ` +
+      `UDP ${this.formatPerformanceInteger(performance.udpBytes)}B (win ${this.formatPerformanceInteger(performance.udpBytesWindow)}B, data ${this.formatPerformanceInteger(performance.udpDataBytes)}/${this.formatPerformanceInteger(performance.udpDataBytesWindow)}B, FEC ${this.formatPerformanceInteger(performance.udpFecBytes)}/${this.formatPerformanceInteger(performance.udpFecBytesWindow)}B, datagrams ${this.formatPerformanceInteger(performance.udpDatagramsReceived)}/${this.formatPerformanceInteger(performance.udpDatagramsAccepted)}) · ` +
+      `TCP ${this.formatPerformanceInteger(performance.tcpTotalBytes)}B (win ${this.formatPerformanceInteger(performance.tcpTotalBytesWindow)}B, video ${this.formatPerformanceInteger(performance.tcpVideoBytes)}/${this.formatPerformanceInteger(performance.tcpVideoBytesWindow)}B, fallback ${this.formatPerformanceInteger(performance.tcpFallbackFrames)}/${this.formatPerformanceInteger(performance.tcpFallbackFramesWindow)}) · ` +
+      `decoderOverflow ${this.formatPerformanceInteger(performance.decoderQueueOverflow)} · ` +
+      `keyframeSuperseded ${this.formatPerformanceInteger(performance.decoderKeyframeSuperseded)} · ` +
+      `idrWaitRejects ${this.formatPerformanceInteger(performance.decoderIdrWaitRejects)}`;
+    const recoveryText: string =
+      `recovery requests ${this.formatPerformanceInteger(performance.recovery?.requests)} (peer ${this.formatPerformanceInteger(performance.recovery?.peerRequests)}, ` +
+      `congestion ${this.formatPerformanceInteger(performance.recovery?.congestionRequests)}, client ${this.formatPerformanceInteger(performance.recovery?.clientRequests)}) · ` +
+      `completed ${this.formatPerformanceInteger(performance.recovery?.completed)}, superseded ${this.formatPerformanceInteger(performance.recovery?.superseded)}, ` +
+      `pending ${this.formatPerformanceInteger(performance.recovery?.pending)}, ` +
+      `lastWait ${performance.recovery?.lastWaitNs !== undefined ? this.formatPerformanceNumber(performance.recovery.lastWaitNs / 1_000_000, 1) : '--'} ms, ` +
+      `maxWait ${performance.recovery?.maxWaitNs !== undefined ? this.formatPerformanceNumber(performance.recovery.maxWaitNs / 1_000_000, 1) : '--'} ms, ` +
+      `epoch ${this.formatPerformanceInteger(performance.recovery?.epoch)}, source ${this.formatPerformanceText(performance.recovery?.lastSource)} · ` +
+      `reconnect ${this.formatPerformanceInteger(performance.reconnect?.attempts)} attempts / ${this.formatPerformanceInteger(performance.reconnect?.completed)} completed, ` +
+      `last ${this.formatPerformanceInteger(performance.reconnect?.lastDurationMs)} ms, max ${this.formatPerformanceInteger(performance.reconnect?.maxDurationMs)} ms, ` +
+      `source ${this.formatPerformanceText(performance.reconnect?.lastSource)} · ` +
+      `lastDisconnect ${performance.lastDisconnect?.valid === true
+        ? `${this.formatPerformanceText(performance.lastDisconnect.reason)} (gen ${this.formatPerformanceInteger(performance.lastDisconnect.generation)}, link ${this.formatPerformanceInteger(performance.lastDisconnect.linkId)}, at ${this.formatPerformanceInteger(performance.lastDisconnect.atUnixMs)})`
+        : 'none'}`;
+    rows.push(
+      { label: '分阶段性能', value: stageText },
+      { label: '性能计数', value: countersText },
+      { label: '恢复与重连', value: recoveryText }
+    );
   }
 
   private subpageTitle(): string {
@@ -3110,114 +3879,6 @@ struct Index {
       return '关于与隐私';
     }
     return APP_DISPLAY_NAME;
-  }
-
-  @Builder
-  private settingsViewNode(compact: boolean) {
-    SettingsView({
-      compact: compact,
-      windowWidthVp: this.windowWidthVp,
-      isPhone: this.isPhone,
-      showFps: this.showFps,
-      preferredCodec: this.preferredCodec,
-      streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
-      maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
-      colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
-      activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
-      hostSupportsColorProfile: this.hostSupportsColorProfile,
-      dynamicRangeMode: normalizeDynamicRangeMode(this.dynamicRangeMode),
-      activeDynamicRange: normalizeDynamicRangeMode(this.activeDynamicRange),
-      activePixelFormat: this.activePixelFormat,
-      clientSupportsHevcMain10: this.clientSupportsHevcMain10,
-      clientSupportsHdr10Display: this.clientSupportsHdr10Display,
-      hostSupportsHdr10: this.hostSupportsHdr10,
-      hdrFallback8Bit: this.hdrFallback8Bit,
-      isConnected: this.link.state === 'connected',
-      preferredRefreshHz: this.preferredRefreshHz,
-      preferredResolution: this.preferredResolution,
-      customWidth: this.customWidth,
-      customHeight: this.customHeight,
-      customWidthDraft: this.customWidthDraft,
-      customHeightDraft: this.customHeightDraft,
-      customResolutionError: this.customResolutionError,
-      safeAreaMode: this.safeAreaMode,
-      displayOrientation: this.displayOrientation,
-      keyboardHaptics: this.keyboardHaptics,
-      trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
-      trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
-      activeCodec: this.activeCodec,
-      activeResolution: this.activeResolution,
-      pendingReconnect: this.hasPendingReconnectChange(),
-      appVersionName: this.appVersionName,
-      appVersionCode: this.appVersionCode,
-      appBundleName: this.appBundleName,
-      pressureCurveConfig: this.pressureCurveConfig,
-      canvasGesturesEnabled: this.canvasGesturesEnabled,
-      canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
-      penOnlyMode: this.penOnlyMode,
-      clipboardSyncReceive: this.clipboardSyncReceive,
-      defaultConnectMode: this.defaultConnectMode,
-      lastWorkMode: this.lastWorkMode,
-      onToggleShowFps: (enabled: boolean) => {
-        this.showFps = enabled;
-      },
-      onSelectDefaultConnectMode: (mode: string) => {
-        this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
-      },
-      onToggleKeyboardHaptics: (enabled: boolean) => {
-        this.keyboardHaptics = enabled;
-      },
-      onSelectTrackpadSpeed: (speed: number) => {
-        this.trackpadSpeed = normalizeTrackpadSpeed(speed);
-        this.syncDisplayTrackpadTuning();
-      },
-      onSelectTrackpadScrollSpeed: (speed: number) => {
-        this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
-        this.syncDisplayTrackpadTuning();
-      },
-      onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
-      onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
-      onSelectCodec: (codec: string) => this.selectCodec(codec),
-      onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
-      onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
-      onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
-      onSelectDynamicRangeMode: (mode: number) => this.selectDynamicRangeMode(mode),
-      onSelectResolution: (key: string) => this.selectResolution(key),
-      onCustomWidthChange: (val: string) => {
-        this.customWidthDraft = val;
-        this.customResolutionError = '';
-      },
-      onCustomHeightChange: (val: string) => {
-        this.customHeightDraft = val;
-        this.customResolutionError = '';
-      },
-      onApplyCustomResolution: () => this.applyCustomResolution(),
-      onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
-      onReconnect: () => this.triggerReconnect(false),
-      onOpenDiagnostics: () => {
-        this.diagnosticsReturnPage = 'settings';
-        this.navigate('diagnostics');
-      },
-      onReconnectUsb: () => this.handleReconnectUsbAction(),
-      onOpenPressureCurve: () => {
-        this.pressureCurveModalOpen = true;
-      },
-      onToggleCanvasGesturesEnabled: (enabled: boolean) => {
-        this.canvasGesturesEnabled = enabled;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
-        this.canvasGestureActivationRaw = mode;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onTogglePenOnlyMode: (enabled: boolean) => {
-        this.penOnlyMode = enabled;
-        this.onCanvasGestureSettingsChanged();
-      },
-      onToggleClipboardSyncReceive: (enabled: boolean) => {
-        this.clipboardSyncReceive = enabled;
-      }
-    })
   }
 
   @Builder
@@ -3251,206 +3912,358 @@ struct Index {
   @Builder
   private shell() {
     Column() {
-      // Unified top navigation bar shared across Home, Settings, Diagnostics, and About
-      Row({ space: 10 }) {
-        if (this.page === 'home') {
-          Row({ space: 9 }) {
-            Stack({ alignContent: Alignment.Center }) {
-              StudioGlyph({
-                name: 'display',
-                glyphSize: 16,
-                color: $r('app.color.dm_accent_fg')
-              })
+      if (this.page === 'home') {
+        HomeView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          peerDisconnected: this.isPeerDisconnected(),
+          userDisconnected: this.isUserDisconnected(),
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          activeHostName: this.activeHostIdentity().name,
+          activeHostOs: this.activeHostIdentity().os,
+          activeTransport: this.activeTransport,
+          lanSessionActive: this.lanSessionActive,
+          lanHostIp: this.lanHostIp,
+          lanFingerprint: this.lanFingerprint,
+          lanDiscoveredHosts: this.lanDiscoveredHosts,
+          lanTrustedHosts: this.lanTrustedHosts,
+          lanScanning: this.lanScanning,
+          lanStatusNotice: this.lanStatusNotice,
+          recentHosts: this.visibleRecentHosts(),
+          pendingPairToken: this.pendingPairToken,
+          pendingPairCard: this.pendingPairCard,
+          onOpenDiagnostics: (card?: ComputerCardModel) => {
+            this.inspectedCard = card;
+            this.diagnosticsReturnPage = 'home';
+            this.navigate('diagnostics');
+          },
+          onScanLanQr: () => {
+            void this.handleScanLanQr();
+          },
+          onOpenSettings: () => {
+            this.settingsReturnPage = 'home';
+            this.navigate('settings');
+          },
+          onRefreshAll: () => this.handleRefreshAll(),
+          onOpenComputerModes: (card: ComputerCardModel) => this.handleOpenComputerModes(card),
+          onQuickLaunchComputer: (card: ComputerCardModel) => this.handleQuickLaunchComputer(card),
+          onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
+            this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
+          },
+          onProbeLanHost: (ip: string): Promise<Array<DiscoveredLanHost>> => {
+            return this.handleProbeLanHost(ip);
+          },
+          onReconnectUsb: () => this.handleReconnectUsbAction(),
+          onDisconnectActive: () => this.handleDisconnectUsb(),
+          onForgetLanHost: (fp: string) => this.handleForgetLanHost(fp),
+          onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
+        })
+      } else if (this.page === 'modes') {
+        ModeGridView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          computerName: this.selectedComputerName.length > 0 ? this.selectedComputerName : this.activeHostIdentity().name,
+          activeTransport: this.activeTransport,
+          fps: this.fps,
+          activeResolution: this.activeResolution,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          currentWorkMode: this.currentWorkMode,
+          hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+          micActive: this.micActive,
+          micMuted: this.micMuted,
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
+          workModes: buildWorkModesForState(
+            this.link.state,
+            this.frameReady,
+            this.isDisconnected(),
+            this.isPhone,
+            this.hostSupportsMirrorDisplay,
+            this.hostSupportsStylusPen
+          ),
+          onBack: () => this.navigate('home'),
+          onOpenSettings: () => {
+            this.settingsReturnPage = 'modes';
+            this.navigate('settings');
+          },
+          onSelectMode: (modeId: WorkModeId) => this.handleSelectModeById(modeId),
+          onSendClipboard: (result: PasteButtonOnClickResult) => {
+            void this.handlePasteButtonSend(result, false);
+          },
+          onToggleMicMute: () => this.toggleLocalMicMute(),
+          onDisconnect: () => this.handleDisconnectUsb()
+        })
+      } else if (this.page === 'settings') {
+        // Inline directly in @Builder shell() so ArkUI V1 observes compact/state props reactively without positional @Builder value capture.
+        SettingsView({
+          compact: this.isCompactLayout(),
+          windowWidthVp: this.windowWidthVp,
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          showFps: this.showFps,
+          preferredCodec: this.preferredCodec,
+          streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
+          maxBitrateMbps: normalizeMaxBitrateMbps(this.maxBitrateMbps),
+          colorProfileMode: normalizeColorProfileMode(this.colorProfileMode),
+          activeColorProfile: normalizeColorProfileMode(this.activeColorProfile),
+          hostSupportsColorProfile: this.hostSupportsColorProfile,
+          dynamicRangeMode: normalizeDynamicRangeMode(this.dynamicRangeMode),
+          activeDynamicRange: normalizeDynamicRangeMode(this.activeDynamicRange),
+          activePixelFormat: this.activePixelFormat,
+          clientSupportsHevcMain10: this.clientSupportsHevcMain10,
+          clientSupportsHdr10Display: this.clientSupportsHdr10Display,
+          hostSupportsHdr10: this.hostSupportsHdr10,
+          hdrFallback8Bit: this.hdrFallback8Bit,
+          isConnected: this.link.state === 'connected',
+          preferredRefreshHz: this.preferredRefreshHz,
+          preferredResolution: this.preferredResolution,
+          customWidth: this.customWidth,
+          customHeight: this.customHeight,
+          customWidthDraft: this.customWidthDraft,
+          customHeightDraft: this.customHeightDraft,
+          customResolutionError: this.customResolutionError,
+          safeAreaMode: this.safeAreaMode,
+          displayOrientation: this.displayOrientation,
+          transitionMaskEnabled: this.transitionMaskEnabled,
+          defaultConnectMode: this.defaultConnectMode,
+          lastWorkMode: this.lastWorkMode,
+          lanFecMode: this.lanFecMode,
+          wiredFirstEnabled: this.wiredFirstEnabled,
+          autoReconnectEnabled: this.autoReconnectEnabled,
+          keyboardHaptics: this.keyboardHaptics,
+          trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
+          trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
+          pressureCurveConfig: this.pressureCurveConfig,
+          canvasGesturesEnabled: this.canvasGesturesEnabled,
+          canvasGestureActivation: normalizeCanvasGestureActivationMode(this.canvasGestureActivationRaw),
+          penOnlyMode: this.penOnlyMode,
+          audioPlaybackEnabled: this.audioPlaybackEnabled,
+          micAecEnabled: this.micAecEnabled,
+          clipboardSyncReceive: this.clipboardSyncReceive,
+          userReduceMotion: this.userReduceMotion,
+          activeTransport: this.activeTransport,
+          frameReady: this.frameReady,
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          dropRatePct: this.dropRatePct,
+          lanLossPct: this.lanLossPct,
+          targetRefreshHz: this.effectiveTargetRefreshHz,
+          decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+          decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          decoderOutJitter3x: this.decoderOutJitter3x,
+          decoderPushJitter3x: this.decoderPushJitter3x,
+          waitingForKeyframe: this.decoderWaitingForKeyframe,
+          recovering: this.displayTransitionVisible || this.displayReconnectPending,
+          copiedSummary: this.copiedDiagnosticSummary,
+          activeCodec: this.activeCodec,
+          activeResolution: this.activeResolution,
+          pendingReconnect: this.hasPendingReconnectChange(),
+          appVersionName: this.appVersionName,
+          appVersionCode: this.appVersionCode,
+          appBundleName: this.appBundleName,
+          onBack: () => this.navigate(this.settingsReturnPage),
+          onToggleShowFps: (enabled: boolean) => {
+            this.toggleShowFps(enabled);
+          },
+          onSelectDefaultConnectMode: (mode: string) => {
+            this.defaultConnectMode = normalizeDefaultConnectModePreference(mode);
+          },
+          onSelectLanFecMode: (mode: number) => {
+            this.lanFecMode = mode;
+          },
+          onToggleWiredFirst: (enabled: boolean) => {
+            this.wiredFirstEnabled = enabled;
+            this.syncAccessoryPreemptionPolicy();
+          },
+          onToggleAutoReconnect: (enabled: boolean) => {
+            this.autoReconnectEnabled = enabled;
+          },
+          onToggleTransitionMask: (enabled: boolean) => {
+            this.transitionMaskEnabled = enabled;
+          },
+          onToggleThreeFingerGesture: (enabled: boolean) => {
+            this.threeFingerGestureEnabled = enabled;
+            this.syncDisplayMultiFingerConfig();
+          },
+          onToggleFourFingerMissionControl: (enabled: boolean) => {
+            this.fourFingerMissionControlEnabled = enabled;
+            this.syncDisplayMultiFingerConfig();
+          },
+          onToggleKeyboardHaptics: (enabled: boolean) => {
+            this.keyboardHaptics = enabled;
+          },
+          onSelectTrackpadSpeed: (speed: number) => {
+            this.trackpadSpeed = normalizeTrackpadSpeed(speed);
+            this.syncDisplayTrackpadTuning();
+          },
+          onSelectTrackpadScrollSpeed: (speed: number) => {
+            this.trackpadScrollSpeed = normalizeTrackpadScrollSpeed(speed);
+            this.syncDisplayTrackpadTuning();
+          },
+          onSelectSafeArea: (mode: string) => this.selectSafeAreaMode(mode),
+          onSelectDisplayOrientation: (mode: string) => this.selectDisplayOrientation(mode),
+          onSelectCodec: (codec: string) => this.selectCodec(codec),
+          onSelectStreamQuality: (preset: number) => this.selectStreamQuality(preset),
+          onSelectMaxBitrateMbps: (mbps: number) => this.selectMaxBitrateMbps(mbps),
+          onSelectColorProfile: (mode: number) => this.selectColorProfile(mode),
+          onSelectDynamicRangeMode: (mode: number) => this.selectDynamicRangeMode(mode),
+          onSelectResolution: (key: string) => this.selectResolution(key),
+          onCustomWidthChange: (val: string) => {
+            this.customWidthDraft = val;
+            this.customResolutionError = '';
+          },
+          onCustomHeightChange: (val: string) => {
+            this.customHeightDraft = val;
+            this.customResolutionError = '';
+          },
+          onApplyCustomResolution: () => this.applyCustomResolution(),
+          onSelectRefreshHz: (encodedHz: number) => this.selectRefreshHz(encodedHz),
+          onReconnect: () => {
+            this.resetDisplayAutoReconnectBudget();
+            this.triggerReconnect(false);
+          },
+          onOpenDiagnostics: () => {
+            this.inspectedCard = undefined;
+            this.diagnosticsReturnPage = 'settings';
+            this.navigate('diagnostics');
+          },
+          onCopyDiagnostics: () => {
+            void this.handleCopyDiagnosticSummary();
+          },
+          onOpenPressureCurve: () => {
+            this.pressureCurveModalOpen = true;
+          },
+          onToggleCanvasGesturesEnabled: (enabled: boolean) => {
+            this.canvasGesturesEnabled = enabled;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onSelectCanvasGestureActivation: (mode: CanvasGestureActivationMode) => {
+            this.canvasGestureActivationRaw = mode;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onTogglePenOnlyMode: (enabled: boolean) => {
+            this.penOnlyMode = enabled;
+            this.onCanvasGestureSettingsChanged();
+          },
+          onToggleAudioPlayback: (enabled: boolean) => {
+            this.audioPlaybackEnabled = enabled;
+            native.setAudioPlaybackEnabled(enabled);
+            this.syncBackgroundAudioKeepAlive();
+          },
+          onToggleMicAec: (enabled: boolean) => {
+            this.micAecEnabled = enabled;
+            native.setMicAecEnabled(enabled);
+            if (this.micActive && !enabled && this.audioDownlinkActive) {
+              this.showToast('已关闭麦克风降噪，建议佩戴耳机以防回声');
             }
-            .width(28)
-            .height(28)
-            .borderRadius(8)
-            .backgroundColor($r('app.color.dm_accent'))
-            .flexShrink(0)
-
-            Text(APP_DISPLAY_NAME)
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .letterSpacing(-0.2)
-              .fontColor($r('app.color.dm_ink'))
-              .maxLines(1)
-
-            if (!this.isCompactLayout()) {
-              Text(this.localDeviceLabel())
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('app.color.dm_ink_muted'))
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .backgroundColor($r('app.color.dm_subtle'))
-                .borderRadius(999)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ maxWidth: 180 })
-            }
+          },
+          onToggleClipboardSyncReceive: (enabled: boolean) => {
+            this.clipboardSyncReceive = enabled;
+          },
+          onSelectAppearanceMode: (mode: AppearanceMode) => {
+            this.appearanceMode = mode;
+          },
+          onSelectAccentPreset: (preset: AccentPresetId) => {
+            this.accentPreset = preset;
+          },
+          onApplyCustomAccentHex: (hex: string) => {
+            this.customAccentHex = hex;
+            this.accentPreset = 'custom';
+          },
+          onToggleUserReduceMotion: (enabled: boolean) => {
+            this.userReduceMotion = enabled;
           }
-          .alignItems(VerticalAlign.Center)
-        } else {
-          Row({ space: 10 }) {
-            this.topActionIconButton('back', false, '返回', () => this.onBackPress())
-
-            Text(this.subpageTitle())
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .letterSpacing(-0.2)
-              .fontColor($r('app.color.dm_ink'))
-              .maxLines(1)
-
-            if (!this.isCompactLayout()) {
-              Row({ space: 6 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.statusDotColor())
-                Text(this.shortStatusLabel())
-                  .fontSize(11)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(this.badgeFgColor())
-              }
-              .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-              .backgroundColor(this.badgeBgColor())
-              .borderRadius(999)
-            }
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-
-        Blank()
-
-        Row({ space: 8 }) {
-          this.topActionIconButton('diagnostics', this.page === 'diagnostics', '连接诊断', () => {
-            if (this.page !== 'diagnostics') {
-              this.diagnosticsReturnPage = this.page === 'settings' ? 'settings' : 'home';
-              this.navigate('diagnostics');
-            }
-          })
-
-          this.topActionIconButton('settings', this.page === 'settings' || this.page === 'about', '系统设置', () => {
-            if (this.page !== 'settings') {
-              this.navigate('settings');
-            }
-          })
-        }
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .padding({
-        left: this.isCompactLayout() ? 16 : 24,
-        right: this.isCompactLayout() ? 16 : 24,
-        top: Math.max(this.safeTopVp + 6, this.isCompactLayout() ? 12 : 16),
-        bottom: 10
-      })
-      .backgroundColor($r('app.color.dm_canvas'))
-
-      Divider().color($r('app.color.dm_soft_hairline')).strokeWidth(0.8)
-
-      if (!this.isCompactLayout() && this.page === 'settings') {
-        Column() {
-          this.settingsViewNode(false)
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Center)
-      } else {
+        })
+      } else if (this.page === 'about') {
         Scroll() {
           Column() {
-            if (this.page === 'home') {
-              HomeView({
-                compact: this.isCompactLayout(),
-                isPhone: this.isPhone,
-                linkState: this.link.state,
-                frameReady: this.frameReady,
-                disconnected: this.isDisconnected(),
-                peerDisconnected: this.isPeerDisconnected(),
-                userDisconnected: this.isUserDisconnected(),
-                fps: this.fps,
-                bitrateMbps: this.bitrateMbps,
-                activeCodec: this.activeCodec,
-                activeResolution: this.activeResolution,
-                preferredCodec: this.preferredCodec,
-                statusTitleText: this.statusTitle(),
-                statusDetailText: this.statusDetail(),
-                activeHostName: this.activeHostIdentity().name,
-                activeHostOs: this.activeHostIdentity().os,
-                hostSupportsClipboardSync: this.hostSupportsClipboardSync,
-                micActive: this.micActive,
-                micMuted: this.micMuted,
-                workModes: buildWorkModesForState(
-                  this.link.state,
-                  this.frameReady,
-                  this.isDisconnected(),
-                  this.isPhone,
-                  this.hostSupportsMirrorDisplay,
-                  this.hostSupportsStylusPen
-                ),
-                recentHosts: this.visibleRecentHosts(),
-                onDisconnect: () => this.handleDisconnectUsb(),
-                onRetryUsb: () => this.accessoryLink.retry(),
-                onReconnect: () => this.triggerReconnect(false),
-                onSendClipboard: (result: PasteButtonOnClickResult) => {
-                  void this.handlePasteButtonSend(result, false);
-                },
-                onToggleMicMute: () => this.toggleLocalMicMute(),
-                onSelectWorkMode: (mode: WorkModeItem) => this.handleSelectWorkMode(mode),
-                onSelectRecentHost: (host: HostDeviceItem) => this.handleSelectRecentHost(host),
-                onRemoveRecentHost: (host: HostDeviceItem) => this.handleRemoveRecentHost(host)
-              })
-            } else if (this.page === 'settings') {
-              this.settingsViewNode(true)
-            } else if (this.page === 'about') {
-              AboutContentView({
-                compact: this.isCompactLayout(),
-                appVersionName: this.appVersionName,
-                appVersionCode: this.appVersionCode,
-                appBundleName: this.appBundleName,
-                onNavigateSettings: () => this.navigate('settings'),
-                onNavigateHome: () => this.navigate('home')
-              })
-            } else {
-              DiagnosticsView({
-                compact: this.isCompactLayout(),
-                isPhone: this.isPhone,
-                linkState: this.link.state,
-                frameReady: this.frameReady,
-                disconnected: this.isDisconnected(),
-                peerDisconnected: this.isPeerDisconnected(),
-                fps: this.fps,
-                activeCodec: this.activeCodec,
-                activeResolution: this.activeResolution,
-                faultKind: this.currentFaultAttribution().kind,
-                faultTitle: this.currentFaultAttribution().title,
-                faultDetail: this.currentFaultAttribution().detail,
-                faultIsWarning: this.currentFaultAttribution().isWarning,
-                copiedSummary: this.copiedDiagnosticSummary,
-                rows: this.diagnosticRows(),
-                onReconnectUsb: () => this.handleReconnectUsbAction(),
-                onCopySummary: () => {
-                  void this.handleCopyDiagnosticSummary();
-                },
-                onBackSettings: () => this.navigate('settings'),
-                onBackHome: () => this.navigate('home')
-              })
-            }
+            AboutContentView({
+              compact: this.isCompactLayout(),
+              appVersionName: this.appVersionName,
+              appVersionCode: this.appVersionCode,
+              appBundleName: this.appBundleName,
+              onNavigateSettings: () => this.navigate('settings'),
+              onNavigateHome: () => this.navigate('home')
+            })
           }
           .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .padding({ bottom: Math.max(16, this.safeBottomVp + 8) })
+          .padding({ top: Math.max(16, this.safeTopVp + 8), bottom: Math.max(16, this.safeBottomVp + 8) })
         }
         .width('100%')
-        .layoutWeight(1)
-        .align(Alignment.Top)
-        .edgeEffect(EdgeEffect.Spring)
-        .scrollBar(BarState.Auto)
+        .height('100%')
+      } else {
+        DiagnosticsView({
+          compact: this.isCompactLayout(),
+          isPhone: this.isPhone,
+          safeTopVp: this.safeTopVp,
+          safeBottomVp: this.safeBottomVp,
+          linkState: this.link.state,
+          frameReady: this.frameReady,
+          disconnected: this.isDisconnected(),
+          lanSessionActive: this.lanSessionActive,
+          activeTransport: this.activeTransport,
+          fps: this.fps,
+          linkRttMs: this.linkRttMs,
+          lanRttMs: this.lanRttMs,
+          dropRatePct: this.dropRatePct,
+          lanLossPct: this.lanLossPct,
+          targetRefreshHz: this.effectiveTargetRefreshHz,
+          decoderOutMaxGapMs: this.decoderOutMaxGapMs,
+          decoderPushMaxGapMs: this.decoderPushMaxGapMs,
+          decoderOutJitter3x: this.decoderOutJitter3x,
+          decoderPushJitter3x: this.decoderPushJitter3x,
+          waitingForKeyframe: this.decoderWaitingForKeyframe,
+          recovering: this.displayTransitionVisible || this.displayReconnectPending,
+          copiedSummary: this.copiedDiagnosticSummary,
+          hasInspectedCard: this.inspectedCard !== undefined,
+          inspectedCard: this.inspectedCard ?? EMPTY_COMPUTER_CARD,
+          activeHostName: this.activeHostIdentity().name,
+          rows: (this.inspectedCard !== undefined && !this.inspectedCard.isActiveSession)
+            ? this.inspectedDiagnosticRows(this.inspectedCard)
+            : this.diagnosticRows(),
+          onReconnect: () => {
+            this.inspectedCard = undefined;
+            this.handleReconnectUsbAction();
+          },
+          onConnectInspectedLan: (card: ComputerCardModel) => {
+            if (this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+              this.inspectedCard = undefined;
+            }
+          },
+          onPairInspectedLan: (card: ComputerCardModel) => {
+            this.inspectedCard = undefined;
+            this.pendingPairCard = card;
+            this.pendingPairToken += 1;
+            this.navigate('home');
+          },
+          onCopySummary: () => {
+            void this.handleCopyDiagnosticSummary();
+          },
+          onBack: () => {
+            this.inspectedCard = undefined;
+            this.navigate(this.diagnosticsReturnPage);
+          }
+        })
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('app.color.dm_canvas'))
+    .backgroundColor(this.currentPalette().bg)
     .zIndex(1)
   }
 
@@ -3546,7 +4359,8 @@ struct Index {
               return;
             }
             const vp: DisplayViewport = this.currentDisplayViewport();
-            const pointers: Array<CanvasPointerInput> = this.buildDisplayCanvasPointerInputs(event);
+            const pointers: Array<CanvasPointerInput> =
+              buildCanvasPointerInputs(event, this.displayPenRouter.getActiveStylusTouchId());
             this.displayGestureRecognizer.processTouchFrame(
               nowMs,
               vp.widthVp,
@@ -3627,6 +4441,8 @@ struct Index {
           keyboardHaptics: this.keyboardHaptics,
           trackpadSpeed: normalizeTrackpadSpeed(this.trackpadSpeed),
           trackpadScrollSpeed: normalizeTrackpadScrollSpeed(this.trackpadScrollSpeed),
+          threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+          fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
           padLeft: Math.max(10, this.safeLeftVp, this.cutoutLeftVp),
           padRight: Math.max(10, this.safeRightVp, this.cutoutRightVp),
           padTop: Math.max(6, this.cutoutTopVp > 0 ? this.cutoutTopVp + 2 : 6),
@@ -3688,29 +4504,36 @@ struct Index {
             .zIndex(20)
         }
       } else {
-        if (this.page === 'display' && this.displayTransitionVisible) {
-          Column({ space: 12 }) {
-            LoadingProgress()
-              .width(36)
-              .height(36)
-              .color('#60A5FA')
-            Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
-              .maxLines(1)
-            if (this.displayTransitionSubtitle.length > 0) {
-              Text(this.displayTransitionSubtitle)
-                .fontSize(12.5)
-                .fontColor('#94A3B8')
+        if (this.page === 'display' && this.displayTransitionVisible && this.transitionMaskEnabled) {
+          Column() {
+            Column({ space: 12 }) {
+              LoadingProgress()
+                .width(36)
+                .height(36)
+                .color(this.currentPalette().primary)
+              Text(this.displayTransitionTitle.length > 0 ? this.displayTransitionTitle : '正在切换显示模式…')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.currentPalette().text)
                 .maxLines(1)
+              if (this.displayTransitionSubtitle.length > 0) {
+                Text(this.displayTransitionSubtitle)
+                  .fontSize(12.5)
+                  .fontColor(this.currentPalette().text2)
+                  .maxLines(1)
+              }
             }
+            .padding({ left: 28, right: 28, top: 24, bottom: 24 })
+            .borderRadius(16)
+            .backgroundColor(this.currentPalette().card)
+            .border({ width: 1, color: this.currentPalette().border })
+            .alignItems(HorizontalAlign.Center)
           }
           .width('100%')
           .height('100%')
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .backgroundColor('#0B0E14')
+          .backgroundColor(this.currentPalette().bg)
           .zIndex(5)
         }
         // DisplayHudOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(10)。
@@ -3724,6 +4547,7 @@ struct Index {
           isMirrorMode: this.currentWorkMode === 3,
           hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
+          displayKeyboardActive: this.displayKeyboardOpen,
           penOnlyMode: this.penOnlyMode,
           micActive: this.micActive,
           micMuted: this.micMuted,
@@ -3740,6 +4564,9 @@ struct Index {
           linkRttMs: this.linkRttMs,
           decodeAvgMs: this.decodeAvgMs,
           batteryLevel: this.batteryLevel,
+          activeTransport: this.activeTransport,
+          lanRttMs: this.lanRttMs,
+          lanLossPct: this.lanLossPct,
           padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
           padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
           padTop: Math.max(10, this.currentDisplayViewport().safeTopVp + 8),
@@ -3752,16 +4579,46 @@ struct Index {
             this.penOnlyMode = !this.penOnlyMode;
             this.onCanvasGestureSettingsChanged();
           },
+          onToggleShowFps: () => this.toggleShowFps(!this.showFps),
           onToggleMicMute: () => this.toggleLocalMicMute(),
+          onToggleDisplayKeyboard: () => {
+            if (this.displayKeyboardOpen) {
+              this.closeDisplayKeyboard(true);
+            } else {
+              this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
+                this.controlsExpanded = false;
+              });
+              this.displayKeyboardOpen = true;
+            }
+          },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
           },
           onToggleControls: () => {
-            this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 1.0), () => {
+            this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {
               this.controlsExpanded = !this.controlsExpanded;
             });
           }
         })
+
+        // DisplayKeyboardOverlay 内部根 Stack 已自带 .hitTestBehavior(HitTestMode.None) 与 .zIndex(25)。
+        // 严禁在自定义 @Component 调用点链式附加 .zIndex() 等外层通用属性，避免生成阻断画布触控的 __Common__ 包装节点。
+        if (this.displayKeyboardOpen) {
+          DisplayKeyboardOverlay({
+            isPhone: this.isPhone,
+            isPortrait: this.resolveEffectivePortrait(),
+            hostOs: this.activeHostIdentity().os,
+            handshakeHostOs: this.handshakeHostOs,
+            keyboardHaptics: this.keyboardHaptics,
+            resetToken: this.keyboardReleaseModifiersToken,
+            padLeft: Math.max(14, this.currentDisplayViewport().safeLeftVp + 6),
+            padRight: Math.max(14, this.currentDisplayViewport().safeRightVp + 6),
+            padBottom: Math.max(10, this.currentDisplayViewport().safeBottomVp + 8),
+            onClose: () => {
+              this.closeDisplayKeyboard(true);
+            }
+          })
+        }
 
         if (this.displayGestureToastVisible && this.displayGestureToastText.length > 0) {
           Row({ space: 7 }) {
@@ -3769,16 +4626,16 @@ struct Index {
               .width(6)
               .height(6)
               .borderRadius(99)
-              .backgroundColor('#60A5FA')
+              .backgroundColor(this.currentPalette().primary)
             Text(this.displayGestureToastText)
               .fontSize(12.5)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#F3F6FB')
+              .fontColor('#F4F4F6')
               .maxLines(1)
           }
           .padding({ left: 13, right: 14, top: 8, bottom: 8 })
           .borderRadius(14)
-          .backgroundColor('#E6161C28')
+          .backgroundColor('#E61B1A18')
           .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
             colorMode: ThemeColorMode.DARK,
             adaptiveColor: AdaptiveColor.DEFAULT,

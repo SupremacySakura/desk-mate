@@ -415,6 +415,47 @@ constexpr Path kIcon19StrokePaths[] = {
 };
 
 constexpr Command kIcon20Stroke0Commands[] = {
+    {CommandType::Move, {4.5f, 6.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Line, {19.5f, 6.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Cubic, {20.880712f, 6.0f}, {22.0f, 7.119288f}, {22.0f, 8.5f}},
+    {CommandType::Line, {22.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Cubic, {22.0f, 16.880712f}, {20.880712f, 18.0f}, {19.5f, 18.0f}},
+    {CommandType::Line, {4.5f, 18.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Cubic, {3.119288f, 18.0f}, {2.0f, 16.880712f}, {2.0f, 15.5f}},
+    {CommandType::Line, {2.0f, 8.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Cubic, {2.0f, 7.119288f}, {3.119288f, 6.0f}, {4.5f, 6.0f}},
+    {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+};
+
+constexpr Command kIcon20Stroke1Commands[] = {
+    {CommandType::Move, {6.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Line, {7.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+};
+
+constexpr Command kIcon20Stroke2Commands[] = {
+    {CommandType::Move, {11.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Line, {12.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+};
+
+constexpr Command kIcon20Stroke3Commands[] = {
+    {CommandType::Move, {16.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Line, {17.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+};
+
+constexpr Command kIcon20Stroke4Commands[] = {
+    {CommandType::Move, {7.5f, 14.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+    {CommandType::Line, {16.5f, 14.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+};
+
+constexpr Path kIcon20StrokePaths[] = {
+    {kIcon20Stroke0Commands, 10},
+    {kIcon20Stroke1Commands, 2},
+    {kIcon20Stroke2Commands, 2},
+    {kIcon20Stroke3Commands, 2},
+    {kIcon20Stroke4Commands, 2},
+};
+
+constexpr Command kIcon21Stroke0Commands[] = {
     {CommandType::Move, {9.5f, 14.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {7.3f, 16.7f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {5.919288f, 18.080712f}, {5.919288f, 20.319288f}, {7.3f, 21.7f}},
@@ -422,7 +463,7 @@ constexpr Command kIcon20Stroke0Commands[] = {
     {CommandType::Line, {14.5f, 19.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon20Stroke1Commands[] = {
+constexpr Command kIcon21Stroke1Commands[] = {
     {CommandType::Move, {14.5f, 9.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {16.7f, 7.3f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {18.080712f, 5.919288f}, {18.080712f, 3.680712f}, {16.7f, 2.3f}},
@@ -430,18 +471,18 @@ constexpr Command kIcon20Stroke1Commands[] = {
     {CommandType::Line, {9.5f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon20Stroke2Commands[] = {
+constexpr Command kIcon21Stroke2Commands[] = {
     {CommandType::Move, {8.5f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {15.5f, 8.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon20StrokePaths[] = {
-    {kIcon20Stroke0Commands, 5},
-    {kIcon20Stroke1Commands, 5},
-    {kIcon20Stroke2Commands, 2},
+constexpr Path kIcon21StrokePaths[] = {
+    {kIcon21Stroke0Commands, 5},
+    {kIcon21Stroke1Commands, 5},
+    {kIcon21Stroke2Commands, 2},
 };
 
-constexpr Command kIcon21Fill0Commands[] = {
+constexpr Command kIcon22Fill0Commands[] = {
     {CommandType::Move, {8.0f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {8.0f, 12.828427f}, {7.328427f, 13.5f}, {6.5f, 13.5f}},
     {CommandType::Cubic, {5.671573f, 13.5f}, {5.0f, 12.828427f}, {5.0f, 12.0f}},
@@ -450,7 +491,7 @@ constexpr Command kIcon21Fill0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon21Fill1Commands[] = {
+constexpr Command kIcon22Fill1Commands[] = {
     {CommandType::Move, {13.5f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.5f, 12.828427f}, {12.828427f, 13.5f}, {12.0f, 13.5f}},
     {CommandType::Cubic, {11.171573f, 13.5f}, {10.5f, 12.828427f}, {10.5f, 12.0f}},
@@ -459,7 +500,7 @@ constexpr Command kIcon21Fill1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon21Fill2Commands[] = {
+constexpr Command kIcon22Fill2Commands[] = {
     {CommandType::Move, {19.0f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {19.0f, 12.828427f}, {18.328427f, 13.5f}, {17.5f, 13.5f}},
     {CommandType::Cubic, {16.671573f, 13.5f}, {16.0f, 12.828427f}, {16.0f, 12.0f}},
@@ -468,20 +509,20 @@ constexpr Command kIcon21Fill2Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon21FillPaths[] = {
-    {kIcon21Fill0Commands, 6},
-    {kIcon21Fill1Commands, 6},
-    {kIcon21Fill2Commands, 6},
+constexpr Path kIcon22FillPaths[] = {
+    {kIcon22Fill0Commands, 6},
+    {kIcon22Fill1Commands, 6},
+    {kIcon22Fill2Commands, 6},
 };
 
-constexpr Command kIcon22Stroke0Commands[] = {
+constexpr Command kIcon23Stroke0Commands[] = {
     {CommandType::Move, {9.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {9.0f, 6.2f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {19.0f, 4.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {19.0f, 15.3f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon22Stroke1Commands[] = {
+constexpr Command kIcon23Stroke1Commands[] = {
     {CommandType::Move, {9.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {9.0f, 18.880712f}, {7.880712f, 20.0f}, {6.5f, 20.0f}},
     {CommandType::Cubic, {5.119288f, 20.0f}, {4.0f, 18.880712f}, {4.0f, 17.5f}},
@@ -490,7 +531,7 @@ constexpr Command kIcon22Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon22Stroke2Commands[] = {
+constexpr Command kIcon23Stroke2Commands[] = {
     {CommandType::Move, {19.0f, 15.3f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {19.0f, 16.680712f}, {17.880712f, 17.8f}, {16.5f, 17.8f}},
     {CommandType::Cubic, {15.119288f, 17.8f}, {14.0f, 16.680712f}, {14.0f, 15.3f}},
@@ -499,13 +540,13 @@ constexpr Command kIcon22Stroke2Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon22StrokePaths[] = {
-    {kIcon22Stroke0Commands, 4},
-    {kIcon22Stroke1Commands, 6},
-    {kIcon22Stroke2Commands, 6},
+constexpr Path kIcon23StrokePaths[] = {
+    {kIcon23Stroke0Commands, 4},
+    {kIcon23Stroke1Commands, 6},
+    {kIcon23Stroke2Commands, 6},
 };
 
-constexpr Command kIcon23Stroke0Commands[] = {
+constexpr Command kIcon24Stroke0Commands[] = {
     {CommandType::Move, {8.0f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {9.0f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {9.828427f, 4.5f}, {10.5f, 5.171573f}, {10.5f, 6.0f}},
@@ -518,7 +559,7 @@ constexpr Command kIcon23Stroke0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon23Stroke1Commands[] = {
+constexpr Command kIcon24Stroke1Commands[] = {
     {CommandType::Move, {15.0f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {16.0f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {16.828427f, 4.5f}, {17.5f, 5.171573f}, {17.5f, 6.0f}},
@@ -531,12 +572,12 @@ constexpr Command kIcon23Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon23StrokePaths[] = {
-    {kIcon23Stroke0Commands, 10},
-    {kIcon23Stroke1Commands, 10},
+constexpr Path kIcon24StrokePaths[] = {
+    {kIcon24Stroke0Commands, 10},
+    {kIcon24Stroke1Commands, 10},
 };
 
-constexpr Command kIcon24Fill0Commands[] = {
+constexpr Command kIcon25Fill0Commands[] = {
     {CommandType::Move, {13.2f, 16.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.2f, 16.662742f}, {12.662742f, 17.2f}, {12.0f, 17.2f}},
     {CommandType::Cubic, {11.337258f, 17.2f}, {10.8f, 16.662742f}, {10.8f, 16.0f}},
@@ -545,27 +586,27 @@ constexpr Command kIcon24Fill0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon24FillPaths[] = {
-    {kIcon24Fill0Commands, 6},
+constexpr Path kIcon25FillPaths[] = {
+    {kIcon25Fill0Commands, 6},
 };
 
-constexpr Command kIcon24Stroke0Commands[] = {
+constexpr Command kIcon25Stroke0Commands[] = {
     {CommandType::Move, {4.5f, 16.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {4.5f, 11.857864f}, {7.857864f, 8.5f}, {12.0f, 8.5f}},
     {CommandType::Cubic, {16.142136f, 8.5f}, {19.5f, 11.857864f}, {19.5f, 16.0f}},
 };
 
-constexpr Command kIcon24Stroke1Commands[] = {
+constexpr Command kIcon25Stroke1Commands[] = {
     {CommandType::Move, {12.0f, 16.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {15.5f, 10.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon24StrokePaths[] = {
-    {kIcon24Stroke0Commands, 3},
-    {kIcon24Stroke1Commands, 2},
+constexpr Path kIcon25StrokePaths[] = {
+    {kIcon25Stroke0Commands, 3},
+    {kIcon25Stroke1Commands, 2},
 };
 
-constexpr Command kIcon25Stroke0Commands[] = {
+constexpr Command kIcon26Stroke0Commands[] = {
     {CommandType::Move, {8.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {8.5f, 8.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {8.5f, 6.067003f}, {10.067003f, 4.5f}, {12.0f, 4.5f}},
@@ -573,7 +614,7 @@ constexpr Command kIcon25Stroke0Commands[] = {
     {CommandType::Line, {15.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon25Stroke1Commands[] = {
+constexpr Command kIcon26Stroke1Commands[] = {
     {CommandType::Move, {9.0f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {15.0f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {16.380712f, 10.0f}, {17.5f, 11.119288f}, {17.5f, 12.5f}},
@@ -586,7 +627,7 @@ constexpr Command kIcon25Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon25Stroke2Commands[] = {
+constexpr Command kIcon26Stroke2Commands[] = {
     {CommandType::Move, {13.0f, 14.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.0f, 14.552285f}, {12.552285f, 15.0f}, {12.0f, 15.0f}},
     {CommandType::Cubic, {11.447715f, 15.0f}, {11.0f, 14.552285f}, {11.0f, 14.0f}},
@@ -595,19 +636,19 @@ constexpr Command kIcon25Stroke2Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon25Stroke3Commands[] = {
+constexpr Command kIcon26Stroke3Commands[] = {
     {CommandType::Move, {12.0f, 15.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 16.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon25StrokePaths[] = {
-    {kIcon25Stroke0Commands, 5},
-    {kIcon25Stroke1Commands, 10},
-    {kIcon25Stroke2Commands, 6},
-    {kIcon25Stroke3Commands, 2},
+constexpr Path kIcon26StrokePaths[] = {
+    {kIcon26Stroke0Commands, 5},
+    {kIcon26Stroke1Commands, 10},
+    {kIcon26Stroke2Commands, 6},
+    {kIcon26Stroke3Commands, 2},
 };
 
-constexpr Command kIcon26Stroke0Commands[] = {
+constexpr Command kIcon27Stroke0Commands[] = {
     {CommandType::Move, {7.5f, 5.2f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {7.5f, 18.8f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {7.499271f, 19.163884f}, {7.696263f, 19.499443f}, {8.014355f, 19.676161f}},
@@ -621,16 +662,16 @@ constexpr Command kIcon26Stroke0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon26StrokePaths[] = {
-    {kIcon26Stroke0Commands, 11},
+constexpr Path kIcon27StrokePaths[] = {
+    {kIcon27Stroke0Commands, 11},
 };
 
-constexpr Command kIcon27Stroke0Commands[] = {
+constexpr Command kIcon28Stroke0Commands[] = {
     {CommandType::Move, {12.0f, 3.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 11.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon27Stroke1Commands[] = {
+constexpr Command kIcon28Stroke1Commands[] = {
     {CommandType::Move, {7.05f, 6.55f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {4.704671f, 8.610413f}, {3.880917f, 11.908155f}, {4.981856f, 14.829422f}},
     {CommandType::Cubic, {6.082795f, 17.750689f}, {8.878162f, 19.684492f}, {12.0f, 19.684492f}},
@@ -638,43 +679,43 @@ constexpr Command kIcon27Stroke1Commands[] = {
     {CommandType::Cubic, {20.119083f, 11.908155f}, {19.295329f, 8.610413f}, {16.95f, 6.55f}},
 };
 
-constexpr Path kIcon27StrokePaths[] = {
-    {kIcon27Stroke0Commands, 2},
-    {kIcon27Stroke1Commands, 5},
+constexpr Path kIcon28StrokePaths[] = {
+    {kIcon28Stroke0Commands, 2},
+    {kIcon28Stroke1Commands, 5},
 };
 
-constexpr Command kIcon28Stroke0Commands[] = {
+constexpr Command kIcon29Stroke0Commands[] = {
     {CommandType::Move, {5.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {6.092403f, 7.607899f}, {7.899015f, 5.703524f}, {10.256608f, 4.985996f}},
     {CommandType::Cubic, {12.6142f, 4.268468f}, {15.175415f, 4.843503f}, {17.0f, 6.5f}},
 };
 
-constexpr Command kIcon28Stroke1Commands[] = {
+constexpr Command kIcon29Stroke1Commands[] = {
     {CommandType::Move, {17.0f, 3.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {17.0f, 6.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {14.0f, 6.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon28Stroke2Commands[] = {
+constexpr Command kIcon29Stroke2Commands[] = {
     {CommandType::Move, {18.5f, 14.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {17.907597f, 16.392101f}, {16.100985f, 18.296476f}, {13.743392f, 19.014004f}},
     {CommandType::Cubic, {11.3858f, 19.731532f}, {8.824585f, 19.156497f}, {7.0f, 17.5f}},
 };
 
-constexpr Command kIcon28Stroke3Commands[] = {
+constexpr Command kIcon29Stroke3Commands[] = {
     {CommandType::Move, {7.0f, 20.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {7.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {10.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon28StrokePaths[] = {
-    {kIcon28Stroke0Commands, 3},
-    {kIcon28Stroke1Commands, 3},
-    {kIcon28Stroke2Commands, 3},
-    {kIcon28Stroke3Commands, 3},
+constexpr Path kIcon29StrokePaths[] = {
+    {kIcon29Stroke0Commands, 3},
+    {kIcon29Stroke1Commands, 3},
+    {kIcon29Stroke2Commands, 3},
+    {kIcon29Stroke3Commands, 3},
 };
 
-constexpr Command kIcon29Stroke0Commands[] = {
+constexpr Command kIcon30Stroke0Commands[] = {
     {CommandType::Move, {20.0f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {19.996999f, 15.81642f}, {17.298638f, 19.099308f}, {13.555007f, 19.841127f}},
     {CommandType::Cubic, {9.811376f, 20.582946f}, {6.065028f, 18.577109f}, {4.606913f, 15.050216f}},
@@ -682,46 +723,46 @@ constexpr Command kIcon29Stroke0Commands[] = {
     {CommandType::Cubic, {10.73406f, 3.220884f}, {14.962883f, 3.639883f}, {17.66f, 6.34f}},
 };
 
-constexpr Command kIcon29Stroke1Commands[] = {
+constexpr Command kIcon30Stroke1Commands[] = {
     {CommandType::Move, {14.16f, 6.34f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {17.66f, 6.34f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {17.66f, 2.84f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon29StrokePaths[] = {
-    {kIcon29Stroke0Commands, 5},
-    {kIcon29Stroke1Commands, 3},
+constexpr Path kIcon30StrokePaths[] = {
+    {kIcon30Stroke0Commands, 5},
+    {kIcon30Stroke1Commands, 3},
 };
 
-constexpr Command kIcon30Stroke0Commands[] = {
+constexpr Command kIcon31Stroke0Commands[] = {
     {CommandType::Move, {4.0f, 8.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {4.0f, 7.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {4.0f, 5.343146f}, {5.343146f, 4.0f}, {7.0f, 4.0f}},
     {CommandType::Line, {8.5f, 4.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon30Stroke1Commands[] = {
+constexpr Command kIcon31Stroke1Commands[] = {
     {CommandType::Move, {15.5f, 4.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {17.0f, 4.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {18.656854f, 4.0f}, {20.0f, 5.343146f}, {20.0f, 7.0f}},
     {CommandType::Line, {20.0f, 8.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon30Stroke2Commands[] = {
+constexpr Command kIcon31Stroke2Commands[] = {
     {CommandType::Move, {20.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {20.0f, 17.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {20.0f, 18.656854f}, {18.656854f, 20.0f}, {17.0f, 20.0f}},
     {CommandType::Line, {15.5f, 20.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon30Stroke3Commands[] = {
+constexpr Command kIcon31Stroke3Commands[] = {
     {CommandType::Move, {8.5f, 20.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {7.0f, 20.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {5.343146f, 20.0f}, {4.0f, 18.656854f}, {4.0f, 17.0f}},
     {CommandType::Line, {4.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon30Stroke4Commands[] = {
+constexpr Command kIcon31Stroke4Commands[] = {
     {CommandType::Move, {14.5f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {14.5f, 13.380712f}, {13.380712f, 14.5f}, {12.0f, 14.5f}},
     {CommandType::Cubic, {10.619288f, 14.5f}, {9.5f, 13.380712f}, {9.5f, 12.0f}},
@@ -730,15 +771,15 @@ constexpr Command kIcon30Stroke4Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon30StrokePaths[] = {
-    {kIcon30Stroke0Commands, 4},
-    {kIcon30Stroke1Commands, 4},
-    {kIcon30Stroke2Commands, 4},
-    {kIcon30Stroke3Commands, 4},
-    {kIcon30Stroke4Commands, 6},
+constexpr Path kIcon31StrokePaths[] = {
+    {kIcon31Stroke0Commands, 4},
+    {kIcon31Stroke1Commands, 4},
+    {kIcon31Stroke2Commands, 4},
+    {kIcon31Stroke3Commands, 4},
+    {kIcon31Stroke4Commands, 6},
 };
 
-constexpr Command kIcon31Stroke0Commands[] = {
+constexpr Command kIcon32Stroke0Commands[] = {
     {CommandType::Move, {11.1f, 3.45f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.9f, 3.45f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {13.5f, 4.96f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
@@ -774,7 +815,7 @@ constexpr Command kIcon31Stroke0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon31Stroke1Commands[] = {
+constexpr Command kIcon32Stroke1Commands[] = {
     {CommandType::Move, {15.15f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {15.15f, 13.739697f}, {13.739697f, 15.15f}, {12.0f, 15.15f}},
     {CommandType::Cubic, {10.260303f, 15.15f}, {8.85f, 13.739697f}, {8.85f, 12.0f}},
@@ -783,17 +824,17 @@ constexpr Command kIcon31Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon31StrokePaths[] = {
-    {kIcon31Stroke0Commands, 33},
-    {kIcon31Stroke1Commands, 6},
+constexpr Path kIcon32StrokePaths[] = {
+    {kIcon32Stroke0Commands, 33},
+    {kIcon32Stroke1Commands, 6},
 };
 
-constexpr Command kIcon32Stroke0Commands[] = {
+constexpr Command kIcon33Stroke0Commands[] = {
     {CommandType::Move, {6.0f, 5.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {6.0f, 18.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon32Stroke1Commands[] = {
+constexpr Command kIcon33Stroke1Commands[] = {
     {CommandType::Move, {18.0f, 6.6f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {18.0f, 17.4f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {18.000729f, 17.763884f}, {17.803737f, 18.099443f}, {17.485645f, 18.276161f}},
@@ -807,17 +848,17 @@ constexpr Command kIcon32Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon32StrokePaths[] = {
-    {kIcon32Stroke0Commands, 2},
-    {kIcon32Stroke1Commands, 11},
+constexpr Path kIcon33StrokePaths[] = {
+    {kIcon33Stroke0Commands, 2},
+    {kIcon33Stroke1Commands, 11},
 };
 
-constexpr Command kIcon33Stroke0Commands[] = {
+constexpr Command kIcon34Stroke0Commands[] = {
     {CommandType::Move, {18.0f, 5.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {18.0f, 18.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon33Stroke1Commands[] = {
+constexpr Command kIcon34Stroke1Commands[] = {
     {CommandType::Move, {6.0f, 6.6f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {6.0f, 17.4f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {5.999271f, 17.763884f}, {6.196263f, 18.099443f}, {6.514355f, 18.276161f}},
@@ -831,12 +872,12 @@ constexpr Command kIcon33Stroke1Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon33StrokePaths[] = {
-    {kIcon33Stroke0Commands, 2},
-    {kIcon33Stroke1Commands, 11},
+constexpr Path kIcon34StrokePaths[] = {
+    {kIcon34Stroke0Commands, 2},
+    {kIcon34Stroke1Commands, 11},
 };
 
-constexpr Command kIcon34Stroke0Commands[] = {
+constexpr Command kIcon35Stroke0Commands[] = {
     {CommandType::Move, {10.0f, 12.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {10.0f, 7.75f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {10.0f, 6.921573f}, {10.671573f, 6.25f}, {11.5f, 6.25f}},
@@ -844,7 +885,7 @@ constexpr Command kIcon34Stroke0Commands[] = {
     {CommandType::Line, {13.0f, 11.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon34Stroke1Commands[] = {
+constexpr Command kIcon35Stroke1Commands[] = {
     {CommandType::Move, {13.0f, 11.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {13.0f, 6.75f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.0f, 5.921573f}, {13.671573f, 5.25f}, {14.5f, 5.25f}},
@@ -852,7 +893,7 @@ constexpr Command kIcon34Stroke1Commands[] = {
     {CommandType::Line, {16.0f, 13.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon34Stroke2Commands[] = {
+constexpr Command kIcon35Stroke2Commands[] = {
     {CommandType::Move, {10.0f, 12.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {8.7f, 11.2f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {8.092487f, 10.592487f}, {7.107513f, 10.592487f}, {6.5f, 11.2f}},
@@ -864,18 +905,18 @@ constexpr Command kIcon34Stroke2Commands[] = {
     {CommandType::Line, {18.5f, 13.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon34StrokePaths[] = {
-    {kIcon34Stroke0Commands, 5},
-    {kIcon34Stroke1Commands, 5},
-    {kIcon34Stroke2Commands, 9},
+constexpr Path kIcon35StrokePaths[] = {
+    {kIcon35Stroke0Commands, 5},
+    {kIcon35Stroke1Commands, 5},
+    {kIcon35Stroke2Commands, 9},
 };
 
-constexpr Command kIcon35Stroke0Commands[] = {
+constexpr Command kIcon36Stroke0Commands[] = {
     {CommandType::Move, {4.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {19.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon35Stroke1Commands[] = {
+constexpr Command kIcon36Stroke1Commands[] = {
     {CommandType::Move, {9.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {9.5f, 5.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {9.5f, 4.671573f}, {10.171573f, 4.0f}, {11.0f, 4.0f}},
@@ -884,7 +925,7 @@ constexpr Command kIcon35Stroke1Commands[] = {
     {CommandType::Line, {14.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon35Stroke2Commands[] = {
+constexpr Command kIcon36Stroke2Commands[] = {
     {CommandType::Move, {6.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {7.3f, 19.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {7.353333f, 20.565334f}, {8.233333f, 21.401334f}, {9.3f, 21.4f}},
@@ -893,25 +934,25 @@ constexpr Command kIcon35Stroke2Commands[] = {
     {CommandType::Line, {17.5f, 7.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon35Stroke3Commands[] = {
+constexpr Command kIcon36Stroke3Commands[] = {
     {CommandType::Move, {10.0f, 11.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {10.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon35Stroke4Commands[] = {
+constexpr Command kIcon36Stroke4Commands[] = {
     {CommandType::Move, {14.0f, 11.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {14.0f, 17.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon35StrokePaths[] = {
-    {kIcon35Stroke0Commands, 2},
-    {kIcon35Stroke1Commands, 6},
-    {kIcon35Stroke2Commands, 6},
-    {kIcon35Stroke3Commands, 2},
-    {kIcon35Stroke4Commands, 2},
+constexpr Path kIcon36StrokePaths[] = {
+    {kIcon36Stroke0Commands, 2},
+    {kIcon36Stroke1Commands, 6},
+    {kIcon36Stroke2Commands, 6},
+    {kIcon36Stroke3Commands, 2},
+    {kIcon36Stroke4Commands, 2},
 };
 
-constexpr Command kIcon36Stroke0Commands[] = {
+constexpr Command kIcon37Stroke0Commands[] = {
     {CommandType::Move, {5.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {5.0f, 18.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {5.0f, 19.104569f}, {5.895431f, 20.0f}, {7.0f, 20.0f}},
@@ -920,24 +961,24 @@ constexpr Command kIcon36Stroke0Commands[] = {
     {CommandType::Line, {19.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon36Stroke1Commands[] = {
+constexpr Command kIcon37Stroke1Commands[] = {
     {CommandType::Move, {12.0f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 13.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon36Stroke2Commands[] = {
+constexpr Command kIcon37Stroke2Commands[] = {
     {CommandType::Move, {8.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 13.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {15.5f, 10.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon36StrokePaths[] = {
-    {kIcon36Stroke0Commands, 6},
-    {kIcon36Stroke1Commands, 2},
-    {kIcon36Stroke2Commands, 3},
+constexpr Path kIcon37StrokePaths[] = {
+    {kIcon37Stroke0Commands, 6},
+    {kIcon37Stroke1Commands, 2},
+    {kIcon37Stroke2Commands, 3},
 };
 
-constexpr Command kIcon37Fill0Commands[] = {
+constexpr Command kIcon38Fill0Commands[] = {
     {CommandType::Move, {13.4f, 20.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.4f, 20.773199f}, {12.773199f, 21.4f}, {12.0f, 21.4f}},
     {CommandType::Cubic, {11.226801f, 21.4f}, {10.6f, 20.773199f}, {10.6f, 20.0f}},
@@ -946,27 +987,27 @@ constexpr Command kIcon37Fill0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon37FillPaths[] = {
-    {kIcon37Fill0Commands, 6},
+constexpr Path kIcon38FillPaths[] = {
+    {kIcon38Fill0Commands, 6},
 };
 
-constexpr Command kIcon37Stroke0Commands[] = {
+constexpr Command kIcon38Stroke0Commands[] = {
     {CommandType::Move, {12.0f, 18.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 7.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon37Stroke1Commands[] = {
+constexpr Command kIcon38Stroke1Commands[] = {
     {CommandType::Move, {9.5f, 9.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 7.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {14.5f, 9.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon37Stroke2Commands[] = {
+constexpr Command kIcon38Stroke2Commands[] = {
     {CommandType::Move, {12.0f, 15.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {8.5f, 12.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon37Stroke3Commands[] = {
+constexpr Command kIcon38Stroke3Commands[] = {
     {CommandType::Move, {8.8f, 11.8f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {8.8f, 12.51797f}, {8.21797f, 13.1f}, {7.5f, 13.1f}},
     {CommandType::Cubic, {6.78203f, 13.1f}, {6.2f, 12.51797f}, {6.2f, 11.8f}},
@@ -975,12 +1016,12 @@ constexpr Command kIcon37Stroke3Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon37Stroke4Commands[] = {
+constexpr Command kIcon38Stroke4Commands[] = {
     {CommandType::Move, {12.0f, 13.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {16.0f, 10.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon37Stroke5Commands[] = {
+constexpr Command kIcon38Stroke5Commands[] = {
     {CommandType::Move, {16.5f, 9.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {18.0f, 9.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {18.276142f, 9.0f}, {18.5f, 9.223858f}, {18.5f, 9.5f}},
@@ -993,27 +1034,27 @@ constexpr Command kIcon37Stroke5Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon37StrokePaths[] = {
-    {kIcon37Stroke0Commands, 2},
-    {kIcon37Stroke1Commands, 3},
-    {kIcon37Stroke2Commands, 2},
-    {kIcon37Stroke3Commands, 6},
-    {kIcon37Stroke4Commands, 2},
-    {kIcon37Stroke5Commands, 10},
+constexpr Path kIcon38StrokePaths[] = {
+    {kIcon38Stroke0Commands, 2},
+    {kIcon38Stroke1Commands, 3},
+    {kIcon38Stroke2Commands, 2},
+    {kIcon38Stroke3Commands, 6},
+    {kIcon38Stroke4Commands, 2},
+    {kIcon38Stroke5Commands, 10},
 };
 
-constexpr Command kIcon38Fill0Commands[] = {
+constexpr Command kIcon39Fill0Commands[] = {
     {CommandType::Move, {10.0f, 9.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {15.0f, 12.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {10.0f, 14.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon38FillPaths[] = {
-    {kIcon38Fill0Commands, 4},
+constexpr Path kIcon39FillPaths[] = {
+    {kIcon39Fill0Commands, 4},
 };
 
-constexpr Command kIcon38Stroke0Commands[] = {
+constexpr Command kIcon39Stroke0Commands[] = {
     {CommandType::Move, {6.0f, 5.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {18.0f, 5.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {19.656854f, 5.0f}, {21.0f, 6.343146f}, {21.0f, 8.0f}},
@@ -1026,11 +1067,11 @@ constexpr Command kIcon38Stroke0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon38StrokePaths[] = {
-    {kIcon38Stroke0Commands, 10},
+constexpr Path kIcon39StrokePaths[] = {
+    {kIcon39Stroke0Commands, 10},
 };
 
-constexpr Command kIcon39Fill0Commands[] = {
+constexpr Command kIcon40Fill0Commands[] = {
     {CommandType::Move, {13.0f, 16.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {13.0f, 17.052285f}, {12.552285f, 17.5f}, {12.0f, 17.5f}},
     {CommandType::Cubic, {11.447715f, 17.5f}, {11.0f, 17.052285f}, {11.0f, 16.5f}},
@@ -1039,11 +1080,11 @@ constexpr Command kIcon39Fill0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon39FillPaths[] = {
-    {kIcon39Fill0Commands, 6},
+constexpr Path kIcon40FillPaths[] = {
+    {kIcon40Fill0Commands, 6},
 };
 
-constexpr Command kIcon39Stroke0Commands[] = {
+constexpr Command kIcon40Stroke0Commands[] = {
     {CommandType::Move, {10.3f, 4.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Cubic, {10.664679f, 3.911566f}, {11.307725f, 3.553565f}, {12.0f, 3.553565f}},
     {CommandType::Cubic, {12.692275f, 3.553565f}, {13.335321f, 3.911566f}, {13.7f, 4.5f}},
@@ -1056,14 +1097,14 @@ constexpr Command kIcon39Stroke0Commands[] = {
     {CommandType::Close, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Command kIcon39Stroke1Commands[] = {
+constexpr Command kIcon40Stroke1Commands[] = {
     {CommandType::Move, {12.0f, 9.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
     {CommandType::Line, {12.0f, 13.5f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
 };
 
-constexpr Path kIcon39StrokePaths[] = {
-    {kIcon39Stroke0Commands, 10},
-    {kIcon39Stroke1Commands, 2},
+constexpr Path kIcon40StrokePaths[] = {
+    {kIcon40Stroke0Commands, 10},
+    {kIcon40Stroke1Commands, 2},
 };
 
 constexpr Icon kIcons[] = {
@@ -1087,26 +1128,27 @@ constexpr Icon kIcons[] = {
     {"drag", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon17StrokePaths, 6},
     {"edit", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon18StrokePaths, 2},
     {"info", 24.0f, 24.0f, 1.5f, kIcon19FillPaths, 1, kIcon19StrokePaths, 2},
-    {"link", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon20StrokePaths, 3},
-    {"more", 24.0f, 24.0f, 1.5f, kIcon21FillPaths, 3, nullptr, 0},
-    {"music", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon22StrokePaths, 3},
-    {"pause", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon23StrokePaths, 2},
-    {"performance", 24.0f, 24.0f, 1.5f, kIcon24FillPaths, 1, kIcon24StrokePaths, 2},
-    {"permissions", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon25StrokePaths, 4},
-    {"play", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon26StrokePaths, 1},
-    {"power", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon27StrokePaths, 2},
-    {"reconnect", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon28StrokePaths, 4},
-    {"refresh", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon29StrokePaths, 2},
-    {"screenshot", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon30StrokePaths, 5},
-    {"settings", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon31StrokePaths, 2},
-    {"skip-back", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon32StrokePaths, 2},
-    {"skip-forward", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon33StrokePaths, 2},
-    {"touch", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon34StrokePaths, 3},
-    {"trash", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon35StrokePaths, 5},
-    {"update", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon36StrokePaths, 3},
-    {"usb", 24.0f, 24.0f, 1.5f, kIcon37FillPaths, 1, kIcon37StrokePaths, 6},
-    {"video", 24.0f, 24.0f, 1.5f, kIcon38FillPaths, 1, kIcon38StrokePaths, 1},
-    {"warning", 24.0f, 24.0f, 1.5f, kIcon39FillPaths, 1, kIcon39StrokePaths, 2},
+    {"keyboard", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon20StrokePaths, 5},
+    {"link", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon21StrokePaths, 3},
+    {"more", 24.0f, 24.0f, 1.5f, kIcon22FillPaths, 3, nullptr, 0},
+    {"music", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon23StrokePaths, 3},
+    {"pause", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon24StrokePaths, 2},
+    {"performance", 24.0f, 24.0f, 1.5f, kIcon25FillPaths, 1, kIcon25StrokePaths, 2},
+    {"permissions", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon26StrokePaths, 4},
+    {"play", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon27StrokePaths, 1},
+    {"power", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon28StrokePaths, 2},
+    {"reconnect", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon29StrokePaths, 4},
+    {"refresh", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon30StrokePaths, 2},
+    {"screenshot", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon31StrokePaths, 5},
+    {"settings", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon32StrokePaths, 2},
+    {"skip-back", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon33StrokePaths, 2},
+    {"skip-forward", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon34StrokePaths, 2},
+    {"touch", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon35StrokePaths, 3},
+    {"trash", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon36StrokePaths, 5},
+    {"update", 24.0f, 24.0f, 1.5f, nullptr, 0, kIcon37StrokePaths, 3},
+    {"usb", 24.0f, 24.0f, 1.5f, kIcon38FillPaths, 1, kIcon38StrokePaths, 6},
+    {"video", 24.0f, 24.0f, 1.5f, kIcon39FillPaths, 1, kIcon39StrokePaths, 1},
+    {"warning", 24.0f, 24.0f, 1.5f, kIcon40FillPaths, 1, kIcon40StrokePaths, 2},
 };
 
 }  // namespace

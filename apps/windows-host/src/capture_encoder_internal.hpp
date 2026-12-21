@@ -68,6 +68,11 @@ inline constexpr GUID kCodecApiCommonQualityVsSpeed = {
     0x03cd,
     0x476b,
     {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
+inline constexpr GUID kCodecApiCommonMeanBitRate = {
+    0xf7222374,
+    0x2144,
+    0x4815,
+    {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
 inline constexpr GUID kCodecApiCommonMaxBitRate = {
     0x9651eae4,
     0x39b9,
@@ -115,6 +120,7 @@ inline constexpr UINT32 kMfVideoPrimariesDciP3 = 11U;
 inline constexpr UINT32 kMfVideoTransFunc2084 = 15U;
 inline constexpr UINT32 kMfVideoTransferMatrixBt2020_10 = 4U;
 
+bool ensure_media_foundation_started();
 bool try_configure_mft_types(
     IMFTransform* encoder, int width, int height, double requested_fps,
     bool hevc, UINT32 bitrate, double& chosen_fps_out, HRESULT& last_out_hr,

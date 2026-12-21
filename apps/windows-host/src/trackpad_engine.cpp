@@ -237,7 +237,21 @@ TrackpadEngine::TrackpadEngine(TouchInputSink* sink, TrackpadEngineConfig config
       filter_x_(config.one_euro_min_cutoff, config.one_euro_beta,
                 config.one_euro_d_cutoff),
       filter_y_(config.one_euro_min_cutoff, config.one_euro_beta,
-                config.one_euro_d_cutoff) {}
+                config.one_euro_d_cutoff) {
+  sync_multi_finger_router_config();
+}
+
+void TrackpadEngine::sync_multi_finger_router_config() noexcept {
+  MultiFingerGestureConfig cfg = multi_finger_router_.config();
+  cfg.use_physical_mm = true;
+  cfg.invert_horizontal_desktop_swipe = false;
+  cfg.enable_three_finger_drag = config_.three_finger_drag;
+  cfg.three_finger_alt_tab = config_.three_finger_alt_tab;
+  cfg.mm_vertical_threshold = kSwipeVerticalThresholdMm;
+  cfg.mm_horizontal_threshold = kSwipeHorizontalThresholdMm;
+  cfg.mm_drag_start_threshold = kThreeFingerDragStartMm;
+  multi_finger_router_.set_config(cfg);
+}
 
 void TrackpadEngine::set_config(TrackpadEngineConfig config) {
   config_ = config;
@@ -248,6 +262,12 @@ void TrackpadEngine::set_config(TrackpadEngineConfig config) {
                               config.one_euro_d_cutoff);
   filter_y_ = OneEuroFilter1D(config.one_euro_min_cutoff, config.one_euro_beta,
                               config.one_euro_d_cutoff);
+  sync_multi_finger_router_config();
+}
+
+void TrackpadEngine::set_multi_finger_gesture_mode(
+    MultiFingerGestureMode mode) noexcept {
+  multi_finger_router_.set_mode(mode);
 }
 
 double TrackpadEngine::pointer_gain_for_speed_mm_s(double speed_mm_s) noexcept {
@@ -441,12 +461,12 @@ bool TrackpadEngine::evaluate_frame(double client_now_s, double host_now_s) {
       gesture_cooldown_until_zero_ = true;
       return true;
     }
-    if (three_active_) {
+    if (multi_finger_router_.active()) {
+      (void)multi_finger_router_.end_or_drop(1);
       if (three_dragging_) {
         set_left_button(false);
         three_dragging_ = false;
       }
-      three_active_ = false;
       gesture_cooldown_until_zero_ = true;
       return true;
     }
@@ -454,6 +474,15 @@ bool TrackpadEngine::evaluate_frame(double client_now_s, double host_now_s) {
     return true;
   }
   if (count == 2) {
+    if (multi_finger_router_.active() || max_fingers_in_gesture_ >= 3) {
+      (void)multi_finger_router_.end_or_drop(2);
+      if (three_dragging_) {
+        set_left_button(false);
+        three_dragging_ = false;
+      }
+      gesture_cooldown_until_zero_ = true;
+      return true;
+    }
     if (tap_dragging_ || hold_dragging_) {
       set_left_button(false);
       tap_dragging_ = false;
@@ -466,31 +495,20 @@ bool TrackpadEngine::evaluate_frame(double client_now_s, double host_now_s) {
     handle_two_fingers(client_now_s);
     return true;
   }
-  if (count == 3) {
-    if (tap_dragging_ || hold_dragging_) {
-      set_left_button(false);
-      tap_dragging_ = false;
-      hold_dragging_ = false;
-    }
-    hold_drag_eligible_ = false;
-    two_finger_active_ = false;
-    release_pinch_ctrl();
-    has_single_prev_ = false;
-    handle_three_fingers(client_now_s);
-    return true;
-  }
-  // 4+ contacts: end any active drags cleanly and wait for full lift.
-  if (tap_dragging_ || hold_dragging_ || three_dragging_) {
+  // 3+ contacts: route through unified MultiFingerGestureRouter (supports
+  // 3/4-finger system shortcuts, 45ms stabilization window, and 3-finger drag).
+  if (tap_dragging_ || hold_dragging_) {
     set_left_button(false);
+    tap_dragging_ = false;
+    hold_dragging_ = false;
   }
-  tap_dragging_ = false;
-  hold_dragging_ = false;
+  tap_drag_armed_ = false;
   hold_drag_eligible_ = false;
-  three_dragging_ = false;
+  drag_release_pending_ = false;
   two_finger_active_ = false;
-  three_active_ = false;
   release_pinch_ctrl();
-  gesture_cooldown_until_zero_ = true;
+  has_single_prev_ = false;
+  handle_multi_fingers(client_now_s);
   return true;
 }
 
@@ -552,8 +570,8 @@ void TrackpadEngine::handle_zero_contacts(double client_now_s,
   pending_two_finger_tap_ = false;
   pending_two_finger_momentum_ = false;
   scroll_samples_.clear();
-  three_active_ = false;
-  three_triggered_ = false;
+  multi_finger_router_.reset();
+  three_dragging_ = false;
   gesture_cooldown_until_zero_ = false;
   max_fingers_in_gesture_ = 0;
   max_lifted_travel_in_gesture_mm_ = 0.0;
@@ -720,7 +738,10 @@ void TrackpadEngine::handle_two_fingers(double now_s) {
   }
 }
 
-void TrackpadEngine::handle_three_fingers(double now_s) {
+void TrackpadEngine::handle_multi_fingers(double now_s) {
+  if (contacts_.empty()) {
+    return;
+  }
   double sum_x = 0.0;
   double sum_y = 0.0;
   for (const auto& [id, c] : contacts_) {
@@ -733,76 +754,44 @@ void TrackpadEngine::handle_three_fingers(double now_s) {
   const float cy =
       static_cast<float>(sum_y / static_cast<double>(contacts_.size()));
 
-  if (!three_active_) {
-    three_active_ = true;
-    three_dragging_ = false;
-    three_triggered_ = false;
-    three_start_cx_ = cx;
-    three_start_cy_ = cy;
-    three_prev_cx_ = cx;
-    three_prev_cy_ = cy;
-    three_prev_time_s_ = now_s;
-    return;
-  }
+  const MultiFingerFrameResult res = multi_finger_router_.update(
+      static_cast<int>(contacts_.size()), cx, cy, active_width_mm_,
+      active_height_mm_, now_s, suppress_taps_);
 
-  const double dt = std::clamp(now_s - three_prev_time_s_, 0.001, 0.1);
-  const double dx_step_mm =
-      static_cast<double>(cx - three_prev_cx_) * active_width_mm_;
-  const double dy_step_mm =
-      static_cast<double>(cy - three_prev_cy_) * active_height_mm_;
-  three_prev_cx_ = cx;
-  three_prev_cy_ = cy;
-  three_prev_time_s_ = now_s;
-
-  const double total_dx_mm =
-      static_cast<double>(cx - three_start_cx_) * active_width_mm_;
-  const double total_dy_mm =
-      static_cast<double>(cy - three_start_cy_) * active_height_mm_;
-
-  if (suppress_taps_) {
-    three_active_ = true;
-    three_triggered_ = true;
-    return;
-  }
-  if (config_.three_finger_drag) {
-    if (!three_dragging_ &&
-        std::hypot(total_dx_mm, total_dy_mm) >= kThreeFingerDragStartMm) {
+  switch (res.action) {
+    case MultiFingerActionKind::None:
+    case MultiFingerActionKind::CooldownOnly:
+      break;
+    case MultiFingerActionKind::TriggerShortcut:
+      if (sink_ != nullptr) {
+        sink_->post_shortcut(res.shortcut);
+      }
+      break;
+    case MultiFingerActionKind::TriggerAltTab:
+      send_alt_tab(res.alt_tab_reverse);
+      break;
+    case MultiFingerActionKind::ThreeFingerDragBegin:
       three_dragging_ = true;
       set_left_button(true);
-    }
-    if (three_dragging_) {
-      apply_relative_move_mm(dx_step_mm, dy_step_mm, dt);
-    }
-    return;
-  }
-
-  if (three_triggered_ || sink_ == nullptr) {
-    return;
-  }
-  if (std::abs(total_dy_mm) >= std::abs(total_dx_mm)) {
-    if (total_dy_mm < -kSwipeVerticalThresholdMm) {
-      three_triggered_ = true;
-      sink_->post_shortcut(ShortcutKey::TaskView);
-    } else if (total_dy_mm > kSwipeVerticalThresholdMm) {
-      three_triggered_ = true;
-      sink_->post_shortcut(ShortcutKey::ShowDesktop);
-    }
-  } else {
-    if (total_dx_mm < -kSwipeHorizontalThresholdMm) {
-      three_triggered_ = true;
-      if (config_.three_finger_alt_tab) {
-        send_alt_tab(true);
-      } else {
-        sink_->post_shortcut(ShortcutKey::PrevDesktop);
+      if (std::abs(res.drag_dx_mm) > 1.0e-6 ||
+          std::abs(res.drag_dy_mm) > 1.0e-6) {
+        apply_relative_move_mm(res.drag_dx_mm, res.drag_dy_mm, res.dt_s);
       }
-    } else if (total_dx_mm > kSwipeHorizontalThresholdMm) {
-      three_triggered_ = true;
-      if (config_.three_finger_alt_tab) {
-        send_alt_tab(false);
-      } else {
-        sink_->post_shortcut(ShortcutKey::NextDesktop);
+      break;
+    case MultiFingerActionKind::ThreeFingerDragMove:
+      if (three_dragging_) {
+        apply_relative_move_mm(res.drag_dx_mm, res.drag_dy_mm, res.dt_s);
       }
-    }
+      break;
+    case MultiFingerActionKind::ThreeFingerDragEnd:
+      if (three_dragging_) {
+        set_left_button(false);
+        three_dragging_ = false;
+      }
+      break;
+  }
+  if (res.entered_cooldown) {
+    gesture_cooldown_until_zero_ = true;
   }
 }
 
@@ -1050,9 +1039,8 @@ void TrackpadEngine::reset_touch_only() {
   pending_two_finger_tap_ = false;
   pending_two_finger_momentum_ = false;
   scroll_samples_.clear();
-  three_active_ = false;
+  multi_finger_router_.reset();
   three_dragging_ = false;
-  three_triggered_ = false;
   tap_drag_armed_ = false;
   tap_dragging_ = false;
   drag_release_pending_ = false;

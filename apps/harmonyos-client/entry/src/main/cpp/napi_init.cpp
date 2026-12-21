@@ -90,6 +90,7 @@ struct QueuedNativeTouch {
 
 struct NativeTouchTracker {
     bool enabled{false};
+    bool multi_finger_suppressed{false};
     std::uint64_t width{0};
     std::uint64_t height{0};
     std::unordered_map<std::int32_t, std::uint8_t> slots;
@@ -105,6 +106,8 @@ std::atomic<bool> g_pen_active{false};
 std::atomic<bool> g_pen_tip_down{false};
 std::atomic<std::int64_t> g_pen_suppress_touch_until_ns{0};
 std::atomic<bool> g_display_gesture_gate{false};
+std::atomic<bool> g_three_finger_gesture_enabled{true};
+std::atomic<bool> g_four_finger_mission_control_enabled{true};
 
 std::int64_t MonotonicNowNs()
 {
@@ -238,6 +241,7 @@ void OnSurfaceDestroyed(OH_NativeXComponent *, void *window)
     {
         std::lock_guard lock(g_touch_mutex);
         release = BuildReleaseAllTouchesLocked(true);
+        g_touch_tracker.multi_finger_suppressed = false;
         g_touch_tracker.width = 0;
         g_touch_tracker.height = 0;
     }
@@ -334,6 +338,7 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
         }
 
         if (event.type == OH_NATIVEXCOMPONENT_CANCEL) {
+            g_touch_tracker.multi_finger_suppressed = false;
             packets = BuildReleaseAllTouchesLocked(true);
         } else {
             const float inv_w =
@@ -390,7 +395,8 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                                      ClampUnit(pt.y * inv_h)};
                 }
             }
-            if (event.type == OH_NATIVEXCOMPONENT_UP ||
+            if ((raw_count > 0 && event.type == OH_NATIVEXCOMPONENT_DOWN) ||
+                event.type == OH_NATIVEXCOMPONENT_UP ||
                 event.type == OH_NATIVEXCOMPONENT_MOVE) {
                 for (const auto &entry : g_touch_tracker.slots) {
                     if (!present_ids.contains(entry.first) &&
@@ -411,89 +417,114 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                 }
             }
 
+            std::size_t active_after = 0;
             for (const auto &pt : points) {
-                if (lifted.contains(pt.id)) {
-                    continue;
-                }
-                const int slot_int = AllocateNativeSlotLocked(pt.id);
-                if (slot_int < 0) {
-                    continue;
-                }
-                const auto slot = static_cast<std::uint8_t>(slot_int);
-                const float nx = ClampUnit(pt.x * inv_w);
-                const float ny = ClampUnit(pt.y * inv_h);
-                const auto prev = g_touch_tracker.positions.find(slot);
-                if (prev == g_touch_tracker.positions.end()) {
-                    g_touch_tracker.positions[slot] = {nx, ny};
-                    if (g_touch_tracker.primary_slot < 0) {
-                        g_touch_tracker.primary_slot = slot;
-                    }
-                    packets.push_back(QueuedNativeTouch{
-                        static_cast<std::uint8_t>(
-                            deskmate::protocol::InputKind::TouchDown),
-                        slot, 0, nx, ny, 0.0F, 0.0F});
-                } else {
-                    const float dx = nx - prev->second.first;
-                    const float dy = ny - prev->second.second;
-                    g_touch_tracker.positions[slot] = {nx, ny};
-                    packets.push_back(QueuedNativeTouch{
-                        static_cast<std::uint8_t>(
-                            deskmate::protocol::InputKind::TouchMove),
-                        slot, 0, nx, ny, dx, dy});
+                if (!lifted.contains(pt.id)) {
+                    ++active_after;
                 }
             }
-
-            for (const auto &[touch_id, info] : lifted) {
-                const auto slot_it = g_touch_tracker.slots.find(touch_id);
-                if (slot_it == g_touch_tracker.slots.end()) {
-                    continue;
+            const bool three_enabled =
+                g_three_finger_gesture_enabled.load(std::memory_order_acquire);
+            const bool four_enabled =
+                g_four_finger_mission_control_enabled.load(
+                    std::memory_order_acquire);
+            const bool gated_multi_finger =
+                (active_after == 3 && !three_enabled) ||
+                (active_after >= 4 && !four_enabled);
+            if (gated_multi_finger) {
+                if (!g_touch_tracker.multi_finger_suppressed) {
+                    g_touch_tracker.multi_finger_suppressed = true;
+                    packets = BuildReleaseAllTouchesLocked(true);
                 }
-                const std::uint8_t slot = slot_it->second;
-                g_touch_tracker.slots.erase(slot_it);
-                g_touch_tracker.positions.erase(slot);
-                if (g_touch_tracker.primary_slot == slot) {
-                    int next_primary = -1;
-                    for (const auto &pos_entry : g_touch_tracker.positions) {
-                        if (next_primary < 0 || pos_entry.first < next_primary) {
-                            next_primary = pos_entry.first;
+            } else if (g_touch_tracker.multi_finger_suppressed) {
+                if (active_after == 0) {
+                    g_touch_tracker.multi_finger_suppressed = false;
+                }
+            } else {
+                for (const auto &pt : points) {
+                    if (lifted.contains(pt.id)) {
+                        continue;
+                    }
+                    const int slot_int = AllocateNativeSlotLocked(pt.id);
+                    if (slot_int < 0) {
+                        continue;
+                    }
+                    const auto slot = static_cast<std::uint8_t>(slot_int);
+                    const float nx = ClampUnit(pt.x * inv_w);
+                    const float ny = ClampUnit(pt.y * inv_h);
+                    const auto prev = g_touch_tracker.positions.find(slot);
+                    if (prev == g_touch_tracker.positions.end()) {
+                        g_touch_tracker.positions[slot] = {nx, ny};
+                        if (g_touch_tracker.primary_slot < 0) {
+                            g_touch_tracker.primary_slot = slot;
                         }
+                        packets.push_back(QueuedNativeTouch{
+                            static_cast<std::uint8_t>(
+                                deskmate::protocol::InputKind::TouchDown),
+                            slot, 0, nx, ny, 0.0F, 0.0F});
+                    } else {
+                        const float dx = nx - prev->second.first;
+                        const float dy = ny - prev->second.second;
+                        g_touch_tracker.positions[slot] = {nx, ny};
+                        packets.push_back(QueuedNativeTouch{
+                            static_cast<std::uint8_t>(
+                                deskmate::protocol::InputKind::TouchMove),
+                            slot, 0, nx, ny, dx, dy});
                     }
-                    g_touch_tracker.primary_slot = next_primary;
                 }
-                packets.push_back(QueuedNativeTouch{
-                    std::get<0>(info), slot, 0, std::get<1>(info),
-                    std::get<2>(info), 0.0F, 0.0F});
-            }
 
-            if (!packets.empty()) {
-                const std::size_t active_count = std::min<std::size_t>(
-                    OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER,
-                    g_touch_tracker.positions.size());
-                active_contacts_after = active_count;
-                for (std::size_t i = 0; i < packets.size(); ++i) {
-                    const auto up_kind = static_cast<std::uint8_t>(
-                        deskmate::protocol::InputKind::TouchUp);
-                    const auto cancel_kind = static_cast<std::uint8_t>(
-                        deskmate::protocol::InputKind::TouchCancel);
-                    const bool is_up =
-                        packets[i].kind == up_kind ||
-                        packets[i].kind == cancel_kind;
-                    const bool is_primary =
-                        !is_up &&
-                        packets[i].slot == g_touch_tracker.primary_slot;
-                    std::uint16_t flags = static_cast<std::uint16_t>(
-                        deskmate::protocol::kInputFlagMultiTouchFrame |
-                        ((active_count & 0x0FU)
-                         << deskmate::protocol::kInputFlagContactCountShift));
-                    if (is_primary) {
-                        flags = static_cast<std::uint16_t>(
-                            flags | deskmate::protocol::kInputFlagPrimaryButton);
+                for (const auto &[touch_id, info] : lifted) {
+                    const auto slot_it = g_touch_tracker.slots.find(touch_id);
+                    if (slot_it == g_touch_tracker.slots.end()) {
+                        continue;
                     }
-                    if (i + 1 == packets.size()) {
-                        flags = static_cast<std::uint16_t>(
-                            flags | deskmate::protocol::kInputFlagFrameCommit);
+                    const std::uint8_t slot = slot_it->second;
+                    g_touch_tracker.slots.erase(slot_it);
+                    g_touch_tracker.positions.erase(slot);
+                    if (g_touch_tracker.primary_slot == slot) {
+                        int next_primary = -1;
+                        for (const auto &pos_entry : g_touch_tracker.positions) {
+                            if (next_primary < 0 || pos_entry.first < next_primary) {
+                                next_primary = pos_entry.first;
+                            }
+                        }
+                        g_touch_tracker.primary_slot = next_primary;
                     }
-                    packets[i].flags = flags;
+                    packets.push_back(QueuedNativeTouch{
+                        std::get<0>(info), slot, 0, std::get<1>(info),
+                        std::get<2>(info), 0.0F, 0.0F});
+                }
+
+                if (!packets.empty()) {
+                    const std::size_t active_count = std::min<std::size_t>(
+                        OH_NATIVE_XCOMPONENT_MAX_TOUCH_POINTS_NUMBER,
+                        g_touch_tracker.positions.size());
+                    active_contacts_after = active_count;
+                    for (std::size_t i = 0; i < packets.size(); ++i) {
+                        const auto up_kind = static_cast<std::uint8_t>(
+                            deskmate::protocol::InputKind::TouchUp);
+                        const auto cancel_kind = static_cast<std::uint8_t>(
+                            deskmate::protocol::InputKind::TouchCancel);
+                        const bool is_up =
+                            packets[i].kind == up_kind ||
+                            packets[i].kind == cancel_kind;
+                        const bool is_primary =
+                            !is_up &&
+                            packets[i].slot == g_touch_tracker.primary_slot;
+                        std::uint16_t flags = static_cast<std::uint16_t>(
+                            deskmate::protocol::kInputFlagMultiTouchFrame |
+                            ((active_count & 0x0FU)
+                             << deskmate::protocol::kInputFlagContactCountShift));
+                        if (is_primary) {
+                            flags = static_cast<std::uint16_t>(
+                                flags | deskmate::protocol::kInputFlagPrimaryButton);
+                        }
+                        if (i + 1 == packets.size()) {
+                            flags = static_cast<std::uint16_t>(
+                                flags | deskmate::protocol::kInputFlagFrameCommit);
+                        }
+                        packets[i].flags = flags;
+                    }
                 }
             }
         }
@@ -799,12 +830,41 @@ napi_value SetDynamicRangeMode(napi_env env, napi_callback_info info)
                  dynamic_range_mode));
 }
 
+napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool enabled = true;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && argv[0] != nullptr) {
+        (void)napi_get_value_bool(env, argv[0], &enabled);
+    }
+    deskmate::device::DeviceEngine::Instance().SetAudioPlaybackEnabled(enabled);
+    napi_value undef = nullptr;
+    (void)napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value SetMicAecEnabled(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool enabled = true;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &enabled) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetMicAecEnabled(enabled));
+}
+
 napi_value StartMicCapture(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
+    std::size_t argc = 3;
+    napi_value argv[3] = {nullptr, nullptr, nullptr};
     std::uint64_t expected_session_gen = 0;
     std::uint64_t expected_request_gen = 0;
+    std::optional<bool> aec_enabled_override;
     if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
         if (argc >= 1 && argv[0] != nullptr) {
             std::int64_t val = 0;
@@ -818,10 +878,17 @@ napi_value StartMicCapture(napi_env env, napi_callback_info info)
                 expected_request_gen = static_cast<std::uint64_t>(val);
             }
         }
+        if (argc >= 3 && argv[2] != nullptr) {
+            bool aec_val = true;
+            if (napi_get_value_bool(env, argv[2], &aec_val) == napi_ok) {
+                aec_enabled_override = aec_val;
+            }
+        }
     }
     return Boolean(env,
                    deskmate::device::DeviceEngine::Instance().StartMicCapture(
-                       expected_session_gen, expected_request_gen));
+                       expected_session_gen, expected_request_gen,
+                       aec_enabled_override));
 }
 
 napi_value StopMicCapture(napi_env env, napi_callback_info)
@@ -1050,6 +1117,22 @@ napi_value SendClipboardText(napi_env env, napi_callback_info info)
                      text)));
 }
 
+napi_value SendTextInput(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string text;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], text) || text.empty() ||
+        text.size() > deskmate::protocol::kMaxTextInputBytes) {
+        return Int32(env, -1);
+    }
+    return Int32(
+        env, deskmate::device::DeviceEngine::Instance().SendTextInput(text)
+                 ? 0
+                 : -2);
+}
+
 napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1120,6 +1203,226 @@ napi_value TakeClipboardText(napi_env env, napi_callback_info)
         env, deskmate::device::DeviceEngine::Instance().TakeClipboardText());
 }
 
+napi_value StartLan(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string config_json;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], config_json)) {
+        return Boolean(env, false);
+    }
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().StartLan(config_json));
+}
+
+napi_value StopLan(napi_env env, napi_callback_info)
+{
+    return Boolean(env, deskmate::device::DeviceEngine::Instance().StopLan());
+}
+
+napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t timeout_ms = 600;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && argv[0] != nullptr) {
+        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    }
+    return String(env,
+                  deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
+                      timeout_ms));
+}
+
+struct DiscoverLanHostsAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::int32_t timeout_ms = 600;
+    std::string result_json;
+};
+
+void DiscoverLanHostsExecute(napi_env, void *data)
+{
+    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->result_json =
+        deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
+            ctx->timeout_ms);
+}
+
+void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
+{
+    auto *ctx = static_cast<DiscoverLanHostsAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->deferred != nullptr) {
+        if (status == napi_ok) {
+            napi_resolve_deferred(env, ctx->deferred, String(env, ctx->result_json));
+        } else {
+            napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        }
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+    delete ctx;
+}
+
+napi_value DiscoverLanHostsAsync(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::int32_t timeout_ms = 600;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && argv[0] != nullptr) {
+        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    }
+    auto *ctx = new DiscoverLanHostsAsyncCtx();
+    ctx->timeout_ms = timeout_ms;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        delete ctx;
+        return nullptr;
+    }
+    napi_value resource_name = String(env, "DiscoverLanHostsAsync");
+    if (napi_create_async_work(env, nullptr, resource_name,
+                               DiscoverLanHostsExecute,
+                               DiscoverLanHostsComplete, ctx,
+                               &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        delete ctx;
+        return promise;
+    }
+    return promise;
+}
+
+struct ProbeLanHostAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string target_ip;
+    std::int32_t timeout_ms = 1500;
+    std::string result_json;
+};
+
+void ProbeLanHostExecute(napi_env, void *data)
+{
+    auto *ctx = static_cast<ProbeLanHostAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->result_json =
+        deskmate::device::DeviceEngine::Instance().ProbeLanHostJson(
+            ctx->target_ip, ctx->timeout_ms);
+}
+
+void ProbeLanHostComplete(napi_env env, napi_status status, void *data)
+{
+    auto *ctx = static_cast<ProbeLanHostAsyncCtx *>(data);
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->deferred != nullptr) {
+        if (status == napi_ok) {
+            napi_resolve_deferred(env, ctx->deferred, String(env, ctx->result_json));
+        } else {
+            napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        }
+    }
+    if (ctx->work != nullptr) {
+        napi_delete_async_work(env, ctx->work);
+    }
+    delete ctx;
+}
+
+napi_value ProbeLanHostAsync(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::string target_ip;
+    std::int32_t timeout_ms = 1500;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
+        if (argc >= 1 && argv[0] != nullptr) {
+            (void)ReadString(env, argv[0], target_ip);
+        }
+        if (argc >= 2 && argv[1] != nullptr) {
+            (void)napi_get_value_int32(env, argv[1], &timeout_ms);
+        }
+    }
+    auto *ctx = new ProbeLanHostAsyncCtx();
+    ctx->target_ip = std::move(target_ip);
+    ctx->timeout_ms = timeout_ms;
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        delete ctx;
+        return nullptr;
+    }
+    napi_value resource_name = String(env, "ProbeLanHostAsync");
+    if (napi_create_async_work(env, nullptr, resource_name,
+                               ProbeLanHostExecute,
+                               ProbeLanHostComplete, ctx,
+                               &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        napi_resolve_deferred(env, ctx->deferred, String(env, "[]"));
+        if (ctx->work != nullptr) {
+            napi_delete_async_work(env, ctx->work);
+        }
+        delete ctx;
+        return promise;
+    }
+    return promise;
+}
+
+napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string store_path;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], store_path)) {
+        return String(env, "[]");
+    }
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().GetLanTrustedHostsJson(
+                 store_path));
+}
+
+napi_value ForgetLanHost(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::string store_path;
+    std::string fingerprint;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2 || !ReadString(env, argv[0], store_path) ||
+        !ReadString(env, argv[1], fingerprint)) {
+        return Boolean(env, false);
+    }
+    return Boolean(env,
+                   deskmate::device::DeviceEngine::Instance().ForgetLanHost(
+                       store_path, fingerprint));
+}
+
+napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    std::string uri;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || !ReadString(env, argv[0], uri)) {
+        return String(env, "{\"valid\":false,\"error\":\"invalid_arg\"}");
+    }
+    return String(
+        env, deskmate::device::DeviceEngine::Instance().ParseLanPairingUriJson(uri));
+}
+
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
 {
     std::size_t argc = 1;
@@ -1134,6 +1437,7 @@ napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
         std::lock_guard lock(g_touch_mutex);
         g_touch_tracker.enabled = enabled;
         if (!enabled) {
+            g_touch_tracker.multi_finger_suppressed = false;
             release = BuildReleaseAllTouchesLocked(true);
         } else {
             g_touch_tracker.log_budget = 12;
@@ -1142,6 +1446,40 @@ napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
     FlushNativeTouchPackets(release);
     OH_LOG_INFO(LOG_APP, "native touch capture enabled=%{public}d",
                 enabled ? 1 : 0);
+    return Boolean(env, true);
+}
+
+napi_value SetDisplayMultiFingerConfig(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    bool three_enabled = true;
+    bool four_enabled = true;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2 ||
+        napi_get_value_bool(env, argv[0], &three_enabled) != napi_ok ||
+        napi_get_value_bool(env, argv[1], &four_enabled) != napi_ok) {
+        return Boolean(env, false);
+    }
+    g_three_finger_gesture_enabled.store(three_enabled,
+                                         std::memory_order_release);
+    g_four_finger_mission_control_enabled.store(four_enabled,
+                                                std::memory_order_release);
+    std::vector<QueuedNativeTouch> release;
+    {
+        std::lock_guard lock(g_touch_mutex);
+        const std::size_t active_now = g_touch_tracker.positions.size();
+        const bool should_suppress =
+            (active_now == 3 && !three_enabled) ||
+            (active_now >= 4 && !four_enabled);
+        if (should_suppress && !g_touch_tracker.multi_finger_suppressed) {
+            g_touch_tracker.multi_finger_suppressed = true;
+            release = BuildReleaseAllTouchesLocked(true);
+        }
+    }
+    if (!release.empty()) {
+        FlushNativeTouchPackets(release);
+    }
     return Boolean(env, true);
 }
 
@@ -1227,6 +1565,10 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setDynamicRangeMode", nullptr, SetDynamicRangeMode, nullptr, nullptr,
          nullptr, napi_default, nullptr},
+        {"setAudioPlaybackEnabled", nullptr, SetAudioPlaybackEnabled, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"setMicAecEnabled", nullptr, SetMicAecEnabled, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"startMicCapture", nullptr, StartMicCapture, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,
@@ -1247,6 +1589,8 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"setDisplayGestureGate", nullptr, SetDisplayGestureGate, nullptr,
          nullptr, nullptr, napi_default, nullptr},
+        {"setDisplayMultiFingerConfig", nullptr, SetDisplayMultiFingerConfig,
+         nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDisplayTrackpadTuning", nullptr, SetDisplayTrackpadTuning, nullptr,
          nullptr, nullptr, napi_default, nullptr},
         {"snapshotJson", nullptr, SnapshotJson, nullptr, nullptr, nullptr,
@@ -1259,9 +1603,27 @@ napi_value Init(napi_env env, napi_value exports)
          nullptr, napi_default, nullptr},
         {"sendClipboardText", nullptr, SendClipboardText, nullptr, nullptr,
          nullptr, napi_default, nullptr},
+        {"sendTextInput", nullptr, SendTextInput, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
         {"setClipboardCallback", nullptr, SetClipboardCallback, nullptr,
          nullptr, nullptr, napi_default, nullptr},
         {"takeClipboardText", nullptr, TakeClipboardText, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"startLan", nullptr, StartLan, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"stopLan", nullptr, StopLan, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"discoverLanHosts", nullptr, DiscoverLanHosts, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"discoverLanHostsAsync", nullptr, DiscoverLanHostsAsync, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"probeLanHostAsync", nullptr, ProbeLanHostAsync, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"getLanTrustedHosts", nullptr, GetLanTrustedHosts, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"forgetLanHost", nullptr, ForgetLanHost, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"parseLanPairingUri", nullptr, ParseLanPairingUri, nullptr, nullptr,
          nullptr, napi_default, nullptr},
     };
     if (napi_define_properties(env, exports,

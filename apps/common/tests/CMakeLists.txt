@@ -29,3 +29,21 @@ target_link_libraries(deskmate-update-tests PRIVATE
     deskmate_platform_common
 )
 add_test(NAME deskmate-update-tests COMMAND deskmate-update-tests)
+
+add_executable(deskmate-lan-core-tests ../../../core/tests/lan_core_tests.cpp)
+target_link_libraries(deskmate-lan-core-tests PRIVATE
+    deskmate_protocol
+)
+add_test(NAME deskmate-lan-core-tests COMMAND deskmate-lan-core-tests)
+
+add_executable(deskmate-lan-host-service-tests lan_host_service_tests.cpp)
+target_link_libraries(deskmate-lan-host-service-tests PRIVATE
+    deskmate_platform_common
+)
+add_test(NAME deskmate-lan-host-service-tests COMMAND deskmate-lan-host-service-tests)
+
+add_executable(deskmate-lan-client-server-e2e-tests lan_client_server_e2e_tests.cpp)
+target_link_libraries(deskmate-lan-client-server-e2e-tests PRIVATE
+    deskmate_platform_common
+)
+add_test(NAME deskmate-lan-client-server-e2e-tests COMMAND deskmate-lan-client-server-e2e-tests)

@@ -62,7 +62,12 @@ bool is_known_control_opcode(std::uint8_t value) {
   const bool v120_opcode =
       value == static_cast<std::uint8_t>(ControlOpcode::MicControl) ||
       value == static_cast<std::uint8_t>(ControlOpcode::SetColorProfile);
-  return core_opcode || touch_bar_opcode || clipboard_opcode || v120_opcode;
+  const bool v200_lan_opcode =
+      value == static_cast<std::uint8_t>(ControlOpcode::LanVideoConfig) ||
+      value == static_cast<std::uint8_t>(ControlOpcode::LanTransportFeedback) ||
+      value == static_cast<std::uint8_t>(ControlOpcode::TextInput);
+  return core_opcode || touch_bar_opcode || clipboard_opcode || v120_opcode ||
+         v200_lan_opcode;
 }
 
 inline constexpr std::size_t kMaxControlBodyBytes = kMaxNonVideoPayload - 10;
@@ -716,6 +721,227 @@ std::string_view mic_control_command_name(MicControlCommand command) noexcept {
       return "status_report";
   }
   return "unknown";
+}
+
+Result<std::vector<std::uint8_t>> encode_lan_video_config(
+    const LanVideoConfigMessage& message) {
+  if (message.version != kLanVideoConfigEncodingVersion) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "LAN_VIDEO_CONFIG unsupported version"));
+  }
+  const auto fec = static_cast<std::uint8_t>(message.fec_mode);
+  if (fec > static_cast<std::uint8_t>(LanFecMode::High)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "LAN_VIDEO_CONFIG fec_mode out of range"));
+  }
+  const bool fallback_tcp =
+      (message.flags & kLanVideoConfigFlagFallbackTcp) != 0;
+  if (!fallback_tcp) {
+    if (message.udp_port == 0 ||
+        message.max_shard_payload < kLanMinShardPayload ||
+        message.max_shard_payload > kLanMaxShardPayload) {
+      return Result<std::vector<std::uint8_t>>::failure(error(
+          ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+          "LAN_VIDEO_CONFIG requires valid udp_port and max_shard_payload"));
+    }
+  } else if (message.max_shard_payload != 0 &&
+             (message.max_shard_payload < kLanMinShardPayload ||
+              message.max_shard_payload > kLanMaxShardPayload)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "LAN_VIDEO_CONFIG max_shard_payload out of range"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(12);
+  out.push_back(message.version);
+  out.push_back(message.flags);
+  append_u16(out, message.udp_port);
+  append_u16(out, message.max_shard_payload);
+  out.push_back(fec);
+  out.push_back(message.key_epoch);
+  append_u32(out, message.video_stream_id);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<LanVideoConfigMessage> decode_lan_video_config(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 12) {
+    return Result<LanVideoConfigMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_VIDEO_CONFIG body must be 12 bytes"));
+  }
+  if (body[0] != kLanVideoConfigEncodingVersion) {
+    return Result<LanVideoConfigMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_VIDEO_CONFIG unsupported version"));
+  }
+  const std::uint8_t flags = body[1];
+  const std::uint16_t udp_port = read_u16(body, 2);
+  const std::uint16_t max_shard_payload = read_u16(body, 4);
+  const std::uint8_t fec = body[6];
+  const std::uint8_t key_epoch = body[7];
+  const std::uint32_t video_stream_id = read_u32(body, 8);
+  if (fec > static_cast<std::uint8_t>(LanFecMode::High)) {
+    return Result<LanVideoConfigMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_VIDEO_CONFIG unknown fec_mode"));
+  }
+  const bool fallback_tcp = (flags & kLanVideoConfigFlagFallbackTcp) != 0;
+  if (!fallback_tcp) {
+    if (udp_port == 0 || max_shard_payload < kLanMinShardPayload ||
+        max_shard_payload > kLanMaxShardPayload) {
+      return Result<LanVideoConfigMessage>::failure(error(
+          ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+          "LAN_VIDEO_CONFIG invalid udp_port or max_shard_payload"));
+    }
+  } else if (max_shard_payload != 0 &&
+             (max_shard_payload < kLanMinShardPayload ||
+              max_shard_payload > kLanMaxShardPayload)) {
+    return Result<LanVideoConfigMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_VIDEO_CONFIG max_shard_payload out of range"));
+  }
+  LanVideoConfigMessage msg;
+  msg.version = body[0];
+  msg.flags = flags;
+  msg.udp_port = udp_port;
+  msg.max_shard_payload = max_shard_payload;
+  msg.fec_mode = static_cast<LanFecMode>(fec);
+  msg.key_epoch = key_epoch;
+  msg.video_stream_id = video_stream_id;
+  return Result<LanVideoConfigMessage>::success(msg);
+}
+
+std::string_view lan_fec_mode_name(LanFecMode mode) noexcept {
+  switch (mode) {
+    case LanFecMode::Auto:
+      return "auto";
+    case LanFecMode::Off:
+      return "off";
+    case LanFecMode::High:
+      return "high";
+  }
+  return "unknown";
+}
+
+Result<std::vector<std::uint8_t>> encode_lan_transport_feedback(
+    const LanTransportFeedbackMessage& message) {
+  if (message.version != kLanTransportFeedbackEncodingVersion) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "LAN_TRANSPORT_FEEDBACK unsupported version"));
+  }
+  if (message.loss_ppm > kLanMaxLossPpm) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "LAN_TRANSPORT_FEEDBACK loss_ppm exceeds 1,000,000"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(28);
+  out.push_back(message.version);
+  out.push_back(message.flags);
+  append_u16(out, 0);
+  append_u32(out, message.rtt_us);
+  append_u32(out, message.jitter_us);
+  append_u32(out, message.loss_ppm);
+  append_u32(out, message.fec_recovered_frames);
+  append_u32(out, message.unrecoverable_frames);
+  append_u32(out, message.rx_bitrate_kbps);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<LanTransportFeedbackMessage> decode_lan_transport_feedback(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 28) {
+    return Result<LanTransportFeedbackMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_TRANSPORT_FEEDBACK body must be 28 bytes"));
+  }
+  if (body[0] != kLanTransportFeedbackEncodingVersion ||
+      read_u16(body, 2) != 0) {
+    return Result<LanTransportFeedbackMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_TRANSPORT_FEEDBACK invalid version or reserved bytes"));
+  }
+  const std::uint32_t loss_ppm = read_u32(body, 12);
+  if (loss_ppm > kLanMaxLossPpm) {
+    return Result<LanTransportFeedbackMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "LAN_TRANSPORT_FEEDBACK loss_ppm exceeds 1,000,000"));
+  }
+  LanTransportFeedbackMessage msg;
+  msg.version = body[0];
+  msg.flags = body[1];
+  msg.rtt_us = read_u32(body, 4);
+  msg.jitter_us = read_u32(body, 8);
+  msg.loss_ppm = loss_ppm;
+  msg.fec_recovered_frames = read_u32(body, 16);
+  msg.unrecoverable_frames = read_u32(body, 20);
+  msg.rx_bitrate_kbps = read_u32(body, 24);
+  return Result<LanTransportFeedbackMessage>::success(msg);
+}
+
+Result<std::vector<std::uint8_t>> encode_text_input(
+    const TextInputMessage& message) {
+  if (message.text.empty()) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text must not be empty"));
+  }
+  if (message.text.size() > kMaxTextInputBytes) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::PayloadTooLarge, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text exceeds 4000 bytes"));
+  }
+  if (!is_valid_utf8(message.text)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "TEXT_INPUT text is not valid UTF-8"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(kTextInputHeaderSize + message.text.size());
+  out.push_back(kTextInputEncodingVersion);
+  out.push_back(0);
+  append_u16(out, static_cast<std::uint16_t>(message.text.size()));
+  out.insert(out.end(), message.text.begin(), message.text.end());
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<TextInputMessage> decode_text_input(
+    std::span<const std::uint8_t> body) {
+  if (body.size() < kTextInputHeaderSize) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT body shorter than header"));
+  }
+  if (body[0] != kTextInputEncodingVersion || body[1] != 0) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT unsupported version or reserved flags"));
+  }
+  const std::uint16_t text_len = read_u16(body, 2);
+  if (text_len == 0 || text_len > kMaxTextInputBytes) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT text length out of bounds"));
+  }
+  if (body.size() != kTextInputHeaderSize + static_cast<std::size_t>(text_len)) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT body length mismatch"));
+  }
+  const std::string_view text_view(
+      reinterpret_cast<const char*>(body.data() + kTextInputHeaderSize),
+      static_cast<std::size_t>(text_len));
+  if (!is_valid_utf8(text_view)) {
+    return Result<TextInputMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "TEXT_INPUT text is not valid UTF-8"));
+  }
+  return Result<TextInputMessage>::success(
+      TextInputMessage{std::string(text_view)});
 }
 
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(

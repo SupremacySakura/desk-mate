@@ -142,3 +142,53 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
 "$BUILD/android-drawing-tablet-engine-tests"
 
 "$BUILD/android-video-decoder-tests"
+
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -I"$ROOT/core/include" \
+  -I"$ROOT/apps/common/include" \
+  -I"$ROOT/apps/android-client/app/src/main/cpp" \
+  -I"$BUILD/android_stub" \
+  "$ROOT/apps/android-client/app/src/main/cpp/session_reconnect_policy_test.cpp" \
+  -o "$BUILD/android-session-reconnect-policy-tests"
+
+"$BUILD/android-session-reconnect-policy-tests"
+
+JAVA_SRC="$ROOT/apps/android-client/app/src/main/java/dev/deskmate/client"
+TEST_SRC="$ROOT/apps/android-client/tests"
+JDK_HOME="${JAVA_HOME:-}"
+if [[ -z "$JDK_HOME" || ! -x "$JDK_HOME/bin/javac" ]]; then
+  for candidate in "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+                   "$(/usr/libexec/java_home 2>/dev/null || true)"; do
+    if [[ -n "$candidate" && -x "$candidate/bin/javac" ]]; then
+      JDK_HOME="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "$JDK_HOME" || ! -x "$JDK_HOME/bin/javac" ]]; then
+  JAVAC_ON_PATH="$(command -v javac || true)"
+  if [[ -n "$JAVAC_ON_PATH" ]]; then
+    JDK_HOME="$(cd "$(dirname "$JAVAC_ON_PATH")/.." 2>/dev/null && pwd || true)"
+  fi
+fi
+if [[ -n "$JDK_HOME" && -x "$JDK_HOME/bin/javac" ]]; then
+  TMP_JAVA="$BUILD/step3a-java-classes"
+  rm -rf "$TMP_JAVA"
+  mkdir -p "$TMP_JAVA"
+  "$JDK_HOME/bin/javac" --release 17 -Werror -Xlint:all \
+    -d "$TMP_JAVA" \
+    "$JAVA_SRC/DisplayRecoveryWatchdog.java" \
+    "$JAVA_SRC/DisplayAutoReconnectPolicy.java" \
+    "$JAVA_SRC/BackgroundKeepAlivePolicy.java" \
+    "$JAVA_SRC/DefaultConnectModePolicy.java" \
+    "$JAVA_SRC/ConnectionDiagnostics.java" \
+    "$JAVA_SRC/ThemeTokens.java" \
+    "$JAVA_SRC/DisplayKeyboardHelper.java" \
+    "$TEST_SRC/Step3aParityTest.java" \
+    "$TEST_SRC/Step3bUiAndKeyboardTest.java"
+  "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3aParityTest
+  (cd "$ROOT" && "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3bUiAndKeyboardTest)
+else
+  echo "missing JDK for Step3aParityTest" >&2
+  exit 1
+fi

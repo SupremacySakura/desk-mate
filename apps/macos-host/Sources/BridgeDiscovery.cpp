@@ -621,10 +621,7 @@ void attach_accessory_link(DMBridge *bridge, libusb_device *device,
   link->clock = std::make_unique<deskmate::protocol::SteadyClock>();
   start_session(link);
 
-  {
-    std::lock_guard lock(bridge->links_mutex);
-    bridge->links.emplace(link->link_id, link);
-  }
+  register_and_attach_usb_link(bridge, link);
   link->worker = std::thread(link_worker, link);
 }
 
@@ -677,6 +674,9 @@ void discovery_main(DMBridge *bridge) {
       if (bridge->context != nullptr) {
         const auto active_for_wake = snapshot_links(bridge);
         for (const auto &link : active_for_wake) {
+          if (link == nullptr || link->is_lan_link) {
+            continue;
+          }
           std::uint8_t bus = 0;
           std::uint8_t addr = 0;
           bool valid = false;

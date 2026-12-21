@@ -67,6 +67,7 @@ DEFAULT_ICONS = (
     "more",
     "power",
     "touch",
+    "keyboard",
     "check",
     "copy",
     "edit",

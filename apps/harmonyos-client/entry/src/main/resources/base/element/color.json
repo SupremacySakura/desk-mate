@@ -2,11 +2,11 @@
   "color": [
     {
       "name": "start_window_background",
-      "value": "#F3F4F6"
+      "value": "#F4F4F6"
     },
     {
       "name": "dm_canvas",
-      "value": "#F3F4F6"
+      "value": "#F4F4F6"
     },
     {
       "name": "dm_surface",
@@ -14,19 +14,19 @@
     },
     {
       "name": "dm_seg_thumb",
-      "value": "#FFFFFF"
+      "value": "#1B1C22"
     },
     {
       "name": "dm_subtle",
-      "value": "#ECEEF2"
+      "value": "#ECECEF"
     },
     {
       "name": "dm_hairline",
-      "value": "#E6E7EC"
+      "value": "#141B1C22"
     },
     {
       "name": "dm_soft_hairline",
-      "value": "#EFEFF3"
+      "value": "#121B1C22"
     },
     {
       "name": "dm_ink",
@@ -34,71 +34,71 @@
     },
     {
       "name": "dm_ink_secondary",
-      "value": "#5F616B"
+      "value": "#5F606A"
     },
     {
       "name": "dm_ink_muted",
-      "value": "#9194A0"
+      "value": "#9698A2"
     },
     {
       "name": "dm_accent",
-      "value": "#2E7BFF"
+      "value": "#F5B82E"
     },
     {
       "name": "dm_accent_fg",
-      "value": "#FFFFFF"
+      "value": "#1B1C22"
     },
     {
       "name": "dm_accent_fg_muted",
-      "value": "#D4FFFFFF"
+      "value": "#B31B1C22"
     },
     {
       "name": "dm_accent_overlay",
-      "value": "#2EFFFFFF"
+      "value": "#241B1C22"
     },
     {
       "name": "dm_accent_soft",
-      "value": "#EBF3FF"
+      "value": "#33F5B82E"
     },
     {
       "name": "dm_accent_border",
-      "value": "#C7DFFF"
+      "value": "#66F5B82E"
     },
     {
       "name": "dm_positive",
-      "value": "#17804C"
+      "value": "#17794D"
     },
     {
       "name": "dm_positive_soft",
-      "value": "#EAF8F1"
+      "value": "#1F2FBF71"
     },
     {
       "name": "dm_positive_border",
-      "value": "#BCEAD3"
+      "value": "#4D2FBF71"
     },
     {
       "name": "dm_warning",
-      "value": "#B25E09"
+      "value": "#B57908"
     },
     {
       "name": "dm_warning_soft",
-      "value": "#FEF6E7"
+      "value": "#24F5A524"
     },
     {
       "name": "dm_warning_border",
-      "value": "#F9DFA8"
+      "value": "#66F5A524"
     },
     {
       "name": "dm_danger",
-      "value": "#D93848"
+      "value": "#F04452"
     },
     {
       "name": "dm_danger_soft",
-      "value": "#FDEEEF"
+      "value": "#24F04452"
     },
     {
       "name": "dm_danger_border",
-      "value": "#FAC7CC"
+      "value": "#59F04452"
     }
   ]
 }

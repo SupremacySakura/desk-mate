@@ -1,4 +1,5 @@
 #include "client_engine.hpp"
+#include "qr_decoder.hpp"
 
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -146,6 +147,135 @@ Java_dev_deskmate_client_NativeBridge_start(JNIEnv* env, jobject, jlong handle,
   return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+static std::string jstring_to_std_string(JNIEnv* env, jstring jstr) {
+  if (jstr == nullptr) {
+    return {};
+  }
+  const char* raw = env->GetStringUTFChars(jstr, nullptr);
+  if (raw == nullptr) {
+    return {};
+  }
+  std::string out(raw);
+  env->ReleaseStringUTFChars(jstr, raw);
+  return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_startLan(
+    JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
+    jstring pin, jstring qr_uri, jstring expected_fingerprint,
+    jstring trust_store_path, jstring device_name, jint fec_mode,
+    jobject surface, jint width, jint height, jint refresh_hz) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  deskmate::platform::LanConnectRequest req{};
+  req.host_ip = jstring_to_std_string(env, host_ip);
+  if (tcp_port > 0 && tcp_port <= 65535) {
+    req.tcp_port = static_cast<std::uint16_t>(tcp_port);
+  }
+  req.pin = jstring_to_std_string(env, pin);
+  req.qr_uri = jstring_to_std_string(env, qr_uri);
+  req.expected_fingerprint = jstring_to_std_string(env, expected_fingerprint);
+  req.device_name = jstring_to_std_string(env, device_name);
+  req.allow_loopback = false;
+  if (fec_mode == 1) {
+    req.fec_mode = deskmate::protocol::LanFecMode::Off;
+  } else if (fec_mode == 2) {
+    req.fec_mode = deskmate::protocol::LanFecMode::High;
+  } else {
+    req.fec_mode = deskmate::protocol::LanFecMode::Auto;
+  }
+  const std::string trust_path = jstring_to_std_string(env, trust_store_path);
+  ANativeWindow* window = nullptr;
+  if (surface != nullptr) {
+    window = ANativeWindow_fromSurface(env, surface);
+  }
+  std::string error;
+  const bool ok = engine->start_lan(req, trust_path, window, width, height,
+                                    refresh_hz, error);
+  if (!ok) {
+    LOGI("startLan failed: %s", error.c_str());
+  }
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_stopLan(JNIEnv*, jobject, jlong handle) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->stop_lan();
+  }
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
+                                                       jint timeout_ms) {
+  const std::string json =
+      deskmate::android::ClientEngine::discover_lan_hosts_json(timeout_ms);
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_probeLanHost(JNIEnv* env, jobject,
+                                                   jstring target_ip,
+                                                   jint timeout_ms) {
+  const std::string json =
+      deskmate::android::ClientEngine::probe_lan_host_json(
+          jstring_to_std_string(env, target_ip), timeout_ms);
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_getLanTrustedHosts(
+    JNIEnv* env, jobject, jstring trust_store_path) {
+  const std::string json =
+      deskmate::android::ClientEngine::get_lan_trusted_hosts_json(
+          jstring_to_std_string(env, trust_store_path));
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_forgetLanHost(
+    JNIEnv* env, jobject, jstring trust_store_path, jstring fingerprint) {
+  const bool ok = deskmate::android::ClientEngine::forget_lan_host(
+      jstring_to_std_string(env, trust_store_path),
+      jstring_to_std_string(env, fingerprint));
+  return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_parseLanPairingUri(JNIEnv* env, jobject,
+                                                         jstring uri) {
+  const std::string json =
+      deskmate::android::ClientEngine::parse_lan_pairing_uri_json(
+          jstring_to_std_string(env, uri));
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_decodeQrLuma(JNIEnv* env, jobject,
+                                                   jbyteArray y_plane,
+                                                   jint width, jint height,
+                                                   jint row_stride) {
+  if (y_plane == nullptr || width < 21 || height < 21 || row_stride < width) {
+    return env->NewStringUTF("");
+  }
+  const jsize len = env->GetArrayLength(y_plane);
+  const jsize required = (height - 1) * row_stride + width;
+  if (len < required) {
+    return env->NewStringUTF("");
+  }
+  jbyte* ptr = env->GetByteArrayElements(y_plane, nullptr);
+  if (ptr == nullptr) {
+    return env->NewStringUTF("");
+  }
+  const std::string decoded = deskmate::android::qr::decode_qr_luma(
+      reinterpret_cast<const std::uint8_t*>(ptr), width, height, row_stride);
+  env->ReleaseByteArrayElements(y_plane, ptr, JNI_ABORT);
+  return env->NewStringUTF(decoded.c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_isRunning(JNIEnv*, jobject,
                                                 jlong handle) {
@@ -267,6 +397,14 @@ Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
+    JNIEnv*, jobject, jlong handle, jboolean enabled) {
+  if (auto* engine = from_handle(handle); engine != nullptr) {
+    engine->set_audio_playback_enabled(enabled == JNI_TRUE);
+  }
+}
+
+JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
     JNIEnv*, jobject, jlong handle, jfloat pointer_speed, jfloat scroll_speed) {
   if (auto* engine = from_handle(handle); engine != nullptr) {
@@ -348,6 +486,29 @@ Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                             static_cast<std::uint32_t>(keycode))
              ? JNI_TRUE
              : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_sendTextInputUtf8(JNIEnv* env, jobject,
+                                                        jlong handle,
+                                                        jbyteArray utf8_bytes) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr || utf8_bytes == nullptr) {
+    return JNI_FALSE;
+  }
+  const jsize len = env->GetArrayLength(utf8_bytes);
+  if (len <= 0 ||
+      static_cast<std::size_t>(len) > deskmate::protocol::kMaxTextInputBytes) {
+    return JNI_FALSE;
+  }
+  std::string utf8(static_cast<std::size_t>(len), '\0');
+  env->GetByteArrayRegion(utf8_bytes, 0, len,
+                          reinterpret_cast<jbyte*>(utf8.data()));
+  if (env->ExceptionCheck() == JNI_TRUE) {
+    env->ExceptionClear();
+    return JNI_FALSE;
+  }
+  return engine->send_text_input(utf8) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -760,6 +921,23 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
   append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
   append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
+  append_json_u64_field(json, "decoderPushJitter2x",
+                        snapshot.decoder_push_jitter_2x);
+  append_json_u64_field(json, "decoderPushJitter3x",
+                        snapshot.decoder_push_jitter_3x);
+  append_json_u64_field(json, "decoderOutJitter2x",
+                        snapshot.decoder_out_jitter_2x);
+  append_json_u64_field(json, "decoderOutJitter3x",
+                        snapshot.decoder_out_jitter_3x);
+  append_json_u64_field(json, "decoderWinPushJitter2x",
+                        snapshot.decoder_win_push_jitter_2x);
+  append_json_u64_field(json, "decoderWinPushJitter3x",
+                        snapshot.decoder_win_push_jitter_3x);
+  append_json_u64_field(json, "decoderWinOutJitter2x",
+                        snapshot.decoder_win_out_jitter_2x);
+  append_json_u64_field(json, "decoderWinOutJitter3x",
+                        snapshot.decoder_win_out_jitter_3x);
+  append_json_u64_field(json, "decoderRecoveries", snapshot.decoder_recoveries);
   append_json_double_field(json, "decodeAvgMs", snapshot.decode_avg_ms);
   append_json_double_field(json, "linkRttMs", snapshot.link_rtt_ms);
   append_json_u64_field(json, "decoderOpens", snapshot.decoder_opens);
@@ -808,6 +986,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_hdr10);
   append_json_bool_field(json, "hostSupportsClipboardSync",
                          snapshot.host_supports_clipboard_sync);
+  append_json_bool_field(json, "hostSupportsTextInput",
+                         snapshot.host_supports_text_input);
   append_json_bool_field(json, "hostSupportsMicUplink",
                          snapshot.host_supports_mic_uplink);
   append_json_bool_field(json, "micRequested", snapshot.mic_requested);
@@ -821,6 +1001,158 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);
   append_json_bool_field(json, "audioActive", snapshot.audio_active);
+  append_json_str_field(json, "transport", snapshot.transport);
+  append_json_str_field(json, "lanIp", snapshot.lan_ip);
+  append_json_str_field(json, "lanHostName", snapshot.lan_host_name);
+  append_json_str_field(json, "lanFingerprint", snapshot.lan_fingerprint);
+  append_json_double_field(json, "lanRttMs", snapshot.lan_rtt_ms);
+  append_json_double_field(json, "lanLossPct", snapshot.lan_loss_pct);
+  append_json_u64_field(json, "lanFecRecovered", snapshot.lan_fec_recovered);
+  append_json_u64_field(json, "lanUnrecoverable", snapshot.lan_unrecoverable);
+  append_json_u64_field(json, "lanBitrateKbps",
+                        static_cast<std::uint64_t>(snapshot.lan_bitrate_kbps));
+  append_json_str_field(json, "lanError", snapshot.lan_error);
+  append_json_u64_field(json, "streamId", snapshot.stream_id);
+  append_json_u64_field(json, "sessionGeneration", snapshot.session_generation);
+  append_json_u64_field(json, "clientReceiveFrames",
+                        snapshot.client_receive_frames);
+  append_json_u64_field(json, "clientReceiveWindowFrames",
+                        snapshot.client_receive_window_frames);
+  append_json_u64_field(json, "clientReceiveWindowElapsedNs",
+                        snapshot.client_receive_window_elapsed_ns);
+  append_json_double_field(json, "clientReceiveWindowFps",
+                           snapshot.client_receive_window_fps);
+  append_json_u64_field(json, "clientReceiveEpoch",
+                        snapshot.client_receive_epoch);
+  append_json_u64_field(json, "clientReceiveRollbackCount",
+                        snapshot.client_receive_rollback_count);
+  append_json_bool_field(json, "clientReceiveRollbackDetected",
+                         snapshot.client_receive_rollback_detected);
+  append_json_u64_field(json, "clientSubmitFrames",
+                        snapshot.client_submit_frames);
+  append_json_u64_field(json, "clientSubmitWindowFrames",
+                        snapshot.client_submit_window_frames);
+  append_json_u64_field(json, "clientSubmitWindowElapsedNs",
+                        snapshot.client_submit_window_elapsed_ns);
+  append_json_double_field(json, "clientSubmitWindowFps",
+                           snapshot.client_submit_window_fps);
+  append_json_u64_field(json, "clientSubmitEpoch",
+                        snapshot.client_submit_epoch);
+  append_json_u64_field(json, "clientSubmitRollbackCount",
+                        snapshot.client_submit_rollback_count);
+  append_json_bool_field(json, "clientSubmitRollbackDetected",
+                         snapshot.client_submit_rollback_detected);
+  append_json_u64_field(json, "clientRenderFrames",
+                        snapshot.client_render_frames);
+  append_json_u64_field(json, "clientRenderWindowFrames",
+                        snapshot.client_render_window_frames);
+  append_json_u64_field(json, "clientRenderWindowElapsedNs",
+                        snapshot.client_render_window_elapsed_ns);
+  append_json_double_field(json, "clientRenderWindowFps",
+                           snapshot.client_render_window_fps);
+  append_json_u64_field(json, "clientRenderEpoch",
+                        snapshot.client_render_epoch);
+  append_json_u64_field(json, "clientRenderRollbackCount",
+                        snapshot.client_render_rollback_count);
+  append_json_bool_field(json, "clientRenderRollbackDetected",
+                         snapshot.client_render_rollback_detected);
+  append_json_u64_field(json, "keyframeCount", snapshot.keyframe_count);
+  append_json_u64_field(json, "keyframeWindow", snapshot.keyframe_window);
+  append_json_u64_field(json, "keyframeEpoch", snapshot.keyframe_epoch);
+  append_json_u64_field(json, "keyframeRollbackCount",
+                        snapshot.keyframe_rollback_count);
+  append_json_bool_field(json, "keyframeRollbackDetected",
+                         snapshot.keyframe_rollback_detected);
+  append_json_u64_field(json, "mftCongestion", snapshot.mft_congestion);
+  append_json_u64_field(json, "mftCongestionWindow",
+                        snapshot.mft_congestion_window);
+  append_json_u64_field(json, "idrReject", snapshot.idr_reject);
+  append_json_u64_field(json, "idrRejectWindow", snapshot.idr_reject_window);
+  append_json_u64_field(json, "idrRejectEpoch", snapshot.idr_reject_epoch);
+  append_json_u64_field(json, "idrRejectRollbackCount",
+                        snapshot.idr_reject_rollback_count);
+  append_json_bool_field(json, "idrRejectRollbackDetected",
+                         snapshot.idr_reject_rollback_detected);
+  append_json_u64_field(json, "unrecoverable", snapshot.unrecoverable);
+  append_json_u64_field(json, "unrecoverableWindow",
+                        snapshot.unrecoverable_window);
+  append_json_u64_field(json, "unrecoverableEpoch",
+                        snapshot.unrecoverable_epoch);
+  append_json_u64_field(json, "unrecoverableRollbackCount",
+                        snapshot.unrecoverable_rollback_count);
+  append_json_bool_field(json, "unrecoverableRollbackDetected",
+                         snapshot.unrecoverable_rollback_detected);
+  append_json_u64_field(json, "udpBytesReceived",
+                        snapshot.udp_bytes_received);
+  append_json_u64_field(json, "udpDataBytesReceived",
+                        snapshot.udp_data_bytes_received);
+  append_json_u64_field(json, "udpFecBytesReceived",
+                        snapshot.udp_fec_bytes_received);
+  append_json_u64_field(json, "udpBytesWindow", snapshot.udp_bytes_window);
+  append_json_u64_field(json, "udpDataBytesWindow",
+                        snapshot.udp_data_bytes_window);
+  append_json_u64_field(json, "udpFecBytesWindow",
+                        snapshot.udp_fec_bytes_window);
+  append_json_u64_field(json, "tcpBytesReceived",
+                        snapshot.tcp_bytes_received);
+  append_json_u64_field(json, "tcpBytesSent", snapshot.tcp_bytes_sent);
+  append_json_u64_field(json, "tcpBytesWindow", snapshot.tcp_bytes_window);
+  append_json_u64_field(json, "tcpFallbackFrames",
+                        snapshot.tcp_fallback_frames);
+  append_json_u64_field(json, "tcpFallbackFramesWindow",
+                        snapshot.tcp_fallback_frames_window);
+  append_json_u64_field(json, "tcpVideoFrames", snapshot.tcp_video_frames);
+  append_json_u64_field(json, "tcpVideoFramesWindow",
+                        snapshot.tcp_video_frames_window);
+  append_json_double_field(json, "measuredBitrateKbps",
+                           snapshot.measured_bitrate_kbps);
+  append_json_u64_field(json, "targetBitrateKbps",
+                        snapshot.target_bitrate_kbps);
+  append_json_str_field(json, "targetBitrateSource",
+                        snapshot.target_bitrate_source);
+  append_json_u64_field(json, "recoveryRequests",
+                        snapshot.recovery_requests);
+  append_json_u64_field(json, "recoveryPeerRequests",
+                        snapshot.recovery_peer_requests);
+  append_json_u64_field(json, "recoveryCongestionRequests",
+                        snapshot.recovery_congestion_requests);
+  append_json_u64_field(json, "recoveryClientRequests",
+                        snapshot.recovery_client_requests);
+  append_json_u64_field(json, "recoveryCompleted",
+                        snapshot.recovery_completed);
+  append_json_u64_field(json, "recoverySuperseded",
+                        snapshot.recovery_superseded);
+  append_json_u64_field(json, "recoveryPending",
+                        snapshot.recovery_pending);
+  append_json_u64_field(json, "recoveryLastWaitNs",
+                        snapshot.recovery_last_wait_ns);
+  append_json_u64_field(json, "recoveryMaxWaitNs",
+                        snapshot.recovery_max_wait_ns);
+  append_json_u64_field(json, "recoveryEpoch", snapshot.recovery_epoch);
+  append_json_str_field(json, "recoveryLastSource",
+                        snapshot.recovery_last_source);
+  append_json_u64_field(json, "idrCooldownRejects",
+                        snapshot.idr_cooldown_rejects);
+  append_json_bool_field(json, "lastDisconnectValid",
+                         snapshot.last_disconnect_valid);
+  append_json_str_field(json, "lastDisconnectReason",
+                        snapshot.last_disconnect_reason);
+  append_json_u64_field(json, "lastDisconnectGeneration",
+                        snapshot.last_disconnect_generation);
+  append_json_u64_field(json, "lastDisconnectLinkId",
+                        snapshot.last_disconnect_link_id);
+  append_json_u64_field(json, "lastDisconnectAtUnixMs",
+                        snapshot.last_disconnect_at_unix_ms);
+  append_json_u64_field(json, "reconnectAttempts",
+                        snapshot.reconnect_attempts);
+  append_json_u64_field(json, "reconnectCompleted",
+                        snapshot.reconnect_completed);
+  append_json_u64_field(json, "reconnectLastDurationMs",
+                        snapshot.reconnect_last_duration_ms);
+  append_json_u64_field(json, "reconnectMaxDurationMs",
+                        snapshot.reconnect_max_duration_ms);
+  append_json_str_field(json, "reconnectLastSource",
+                        snapshot.reconnect_last_source);
   json.push_back('}');
   return env->NewStringUTF(json.c_str());
 }

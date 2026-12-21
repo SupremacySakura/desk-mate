@@ -55,6 +55,7 @@ import {
   utf8ByteLength
 } from '../deskmate/TouchBarCustomScenes';
 import { StudioGlyph } from './StudioGlyph';
+import { USER_REDUCE_MOTION_STORAGE_KEY } from '../deskmate/ThemeTokens';
 
 interface ActionTypeOption {
   type: TouchBarActionType;
@@ -120,6 +121,11 @@ export struct TouchBarEditorModal {
   @Prop foregroundAppId: string = '';
   @Prop foregroundAppName: string = '';
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   onChangeConfig: (next: TouchBarConfig) => void = () => {};
   onClose: () => void = () => {};
@@ -670,7 +676,7 @@ export struct TouchBarEditorModal {
                 .onClick(() => this.handleSaveRename())
             }
             .width('100%')
-            .transition(panelExpandTransition(this.reduceMotion, -4, 0.24, false))
+            .transition(panelExpandTransition(this.effectiveReduceMotion(), -4, 0.24, false))
           }
 
           if (this.confirmDeleteScene && !this.currentScene().isBuiltIn) {
@@ -1491,7 +1497,7 @@ export struct TouchBarEditorModal {
         .height('100%')
         .backgroundColor('#8C000000')
         .hitTestBehavior(HitTestMode.Block)
-        .transition(backdropScrimTransition(this.reduceMotion))
+        .transition(backdropScrimTransition(this.effectiveReduceMotion()))
         .onClick(() => this.closeModal())
 
       // Dark Translucent Quiet Squircle Modal Card
@@ -1591,7 +1597,7 @@ export struct TouchBarEditorModal {
       })
       .border({ width: 0.7, color: '#1AFFFFFF' })
       .shadow({ radius: 32, color: '#77000000', offsetX: 0, offsetY: 14 })
-      .transition(modalScaleTransition(this.reduceMotion))
+      .transition(modalScaleTransition(this.effectiveReduceMotion()))
       .onClick(() => {
         // Absorb clicks inside modal card.
       })

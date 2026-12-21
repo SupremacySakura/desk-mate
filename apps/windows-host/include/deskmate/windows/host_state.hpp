@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deskmate/lan_policy.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/session.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -67,6 +69,9 @@ struct HostPreferences {
   bool allow_input{true};
   bool clipboard_sync_enabled{true};
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures{false};
   bool auto_start_service{true};
   bool auto_connect_on_plug{true};
   bool auto_check_updates{true};
@@ -74,6 +79,20 @@ struct HostPreferences {
   std::string preferred_monitor_name;
   std::set<std::string> audio_target_device_ids;
   bool audio_mute_host{false};
+  bool lan_service_enabled{true};
+  std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string lan_transport_preference{"usb_first"};
+  std::string ui_theme_mode{"system"};
+  std::string ui_accent_preset{"amber"};
+  std::string ui_accent_custom_hex{"#F5B82E"};
+  bool ui_reduce_motion{false};
+  bool ui_sidebar_collapsed{false};
+  bool perf_window_pinned{true};
+  bool perf_window_compact{false};
+  bool perf_window_details_expanded{false};
+  bool perf_window_has_pos{false};
+  int perf_window_x{0};
+  int perf_window_y{0};
   std::vector<PairedDevice> paired_devices;
 };
 
@@ -199,12 +218,33 @@ struct ActiveSessionView {
   bool fallback_8bit{false};
   bool parsec_vdd_hdr_limited{false};
   int live_fps{};
+  int live_capture_fps{};
+  int live_encode_fps{};
+  int target_refresh_hz{};
   double live_bitrate_mbps{};
+  std::uint64_t session_generation{0};
+  std::uint32_t lan_video_stream_id{0};
+  std::uint8_t lan_key_epoch{0};
+  std::string lan_active_fallback_reason{"none"};
+  std::uint64_t mft_congestion_window_delta{0};
+  std::uint64_t idr_reject_window_delta{0};
+  std::uint64_t lan_unrecoverable_window_delta{0};
+  std::uint64_t frames_dropped_backlog_delta{0};
+  bool is_idle_static{false};
+  bool has_active_anomaly{false};
+  std::string codec_label;
   std::uint64_t input_event_count{};
   std::uint32_t display_id{};
   bool mic_enabled{false};
   bool mic_muted{false};
   float mic_rms_level{0.0F};
+  bool is_lan{false};
+  bool lan_silenced{false};
+  std::string transport_label{"USB"};
+  std::uint32_t lan_rtt_us{0};
+  std::uint32_t lan_loss_ppm{0};
+  std::uint64_t lan_fec_recovered{0};
+  std::uint32_t lan_target_bitrate_kbps{0};
   std::string error;
 };
 
@@ -238,19 +278,19 @@ resolve_extended_native_reconfigure_target(
   if (is_reconfiguring) {
     return std::nullopt;
   }
-  std::uint16_t target_w = extended_native_w;
-  std::uint16_t target_h = extended_native_h;
-  std::uint16_t target_hz = extended_native_refresh_hz;
-  if (target_w == 0 || target_h == 0) {
-    target_w = peer_max_w;
-    target_h = peer_max_h;
-    target_hz = current_refresh_hz;
-  } else if (target_hz == 0) {
-    target_hz = current_refresh_hz;
-  }
-  if (target_w == 0 || target_h == 0) {
+  // Never override the initial negotiated resolution with peer_max_resolution
+  // on first extended entry; only restore a previously recorded extended
+  // baseline (e.g., returning from MirrorDisplay).
+  if (extended_native_w == 0 || extended_native_h == 0) {
     return std::nullopt;
   }
+  (void)peer_max_w;
+  (void)peer_max_h;
+  const std::uint16_t target_w = extended_native_w;
+  const std::uint16_t target_h = extended_native_h;
+  const std::uint16_t target_hz =
+      extended_native_refresh_hz != 0 ? extended_native_refresh_hz
+                                      : current_refresh_hz;
   if (target_w == current_w && target_h == current_h) {
     return std::nullopt;
   }
@@ -396,6 +436,9 @@ struct HostUiState {
   bool audio_active{false};
   std::string audio_error;
   TouchInputMode touch_input_mode{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures{false};
   TouchCapabilityStatus touch_capability;
 
   bool auto_virtual_display{true};
@@ -453,6 +496,29 @@ struct HostUiState {
   bool uipi_relaunch_in_progress{false};
   std::string uipi_relaunch_message;
   bool elevated_restart_requested{false};
+  bool lan_enabled{true};
+  bool lan_running{false};
+  std::string lan_local_ip;
+  std::vector<std::string> lan_local_ips;
+  std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string lan_pin;
+  std::string lan_qr_uri;
+  std::size_t lan_trusted_count{0};
+  std::vector<deskmate::platform::TrustedLanDevice> lan_trusted_devices;
+  std::string lan_mdns_status;
+  std::string lan_error;
+  std::string lan_firewall_hint;
+  std::string ui_theme_mode{"system"};
+  std::string ui_accent_preset{"amber"};
+  std::string ui_accent_custom_hex{"#F5B82E"};
+  bool ui_reduce_motion{false};
+  bool ui_sidebar_collapsed{false};
+  bool perf_window_pinned{true};
+  bool perf_window_compact{false};
+  bool perf_window_details_expanded{false};
+  bool perf_window_has_pos{false};
+  int perf_window_x{0};
+  int perf_window_y{0};
   std::string diagnostic;
   std::vector<std::string> recent_logs;
 };

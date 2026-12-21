@@ -211,6 +211,16 @@ final class QuartzTrackpadSurfaceState {
     var pointerSpeedMultiplier: Double = 1.8
     var scrollSpeedMultiplier: Double = 1.0
     var suppressTapAndSystemGestures: Bool = false
+    var multiFingerRouter: MultiFingerGestureRouter
+
+    var multiFingerGestureMode: MultiFingerGestureMode {
+        get { multiFingerRouter.mode }
+        set { multiFingerRouter.mode = newValue }
+    }
+
+    init(multiFingerRouter: MultiFingerGestureRouter = MultiFingerGestureRouter()) {
+        self.multiFingerRouter = multiFingerRouter
+    }
 
     private var contacts: [Int: TpContact] = [:]
     private var maxFingers = 0
@@ -258,8 +268,7 @@ final class QuartzTrackpadSurfaceState {
     private var momentumStepAccum: TimeInterval = 0
 
     private var threeActive = false
-    private var threeTriggered = false
-    private var threeStartCentroid: (x: Float, y: Float) = (0, 0)
+    private var threeDragActive = false
 
     var hasActiveMomentum: Bool { momentumActive || dragReleasePending }
     var hasActiveTouchOrMomentum: Bool {
@@ -464,8 +473,9 @@ final class QuartzTrackpadSurfaceState {
         pendingTwoTap = false
         pendingTwoMomentum = false
         scrollSamples.removeAll()
+        _ = multiFingerRouter.reset()
         threeActive = false
-        threeTriggered = false
+        threeDragActive = false
         tapDragArmed = false
         tapDragging = false
         dragReleasePending = false
@@ -478,6 +488,11 @@ final class QuartzTrackpadSurfaceState {
         let count = contacts.count
         if count == 0 {
             let cursor = currentCursor(in: displayBounds, sink: sink)
+            let wasRouterDragging = multiFingerRouter.reset()
+            if threeDragActive || wasRouterDragging {
+                threeDragActive = false
+                setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
+            }
             if twoDidScroll {
                 sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
             }
@@ -516,7 +531,7 @@ final class QuartzTrackpadSurfaceState {
             pendingTwoMomentum = false
             scrollSamples.removeAll()
             threeActive = false
-            threeTriggered = false
+            threeDragActive = false
             tapDragArmed = false
             cooldownUntilZero = false
             maxFingers = 0
@@ -536,7 +551,12 @@ final class QuartzTrackpadSurfaceState {
                 cooldownUntilZero = true
                 return true
             }
-            if threeActive {
+            if threeActive || threeDragActive {
+                let wasDragging = multiFingerRouter.reset()
+                if threeDragActive || wasDragging {
+                    threeDragActive = false
+                    setLeftButton(physicalLeftHeld, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
+                }
                 threeActive = false
                 cooldownUntilZero = true
                 return true
@@ -587,6 +607,16 @@ final class QuartzTrackpadSurfaceState {
         }
 
         if count == 2 {
+            if threeActive || threeDragActive {
+                let wasDragging = multiFingerRouter.reset()
+                if threeDragActive || wasDragging {
+                    threeDragActive = false
+                    setLeftButton(physicalLeftHeld, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
+                }
+                threeActive = false
+                cooldownUntilZero = true
+                return true
+            }
             tapDragArmed = false
             if tapDragging {
                 tapDragging = false
@@ -659,42 +689,82 @@ final class QuartzTrackpadSurfaceState {
             return true
         }
 
-        // count >= 3: macOS system gestures (Mission Control, App Exposé, Spaces)
+        // count >= 3: unified MultiFingerGestureRouter (3-finger drag & 3/4-finger Mission Control / Spaces)
+        let cursor = currentCursor(in: displayBounds, sink: sink)
+        if twoDidScroll {
+            sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
+            twoDidScroll = false
+        }
         twoFingerActive = false
+        twoTapEligible = false
+        twoPinchLocked = false
         if tapDragging {
             tapDragging = false
-            setLeftButton(false, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
+            setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
         }
         if suppressTapAndSystemGestures {
+            if multiFingerRouter.reset() || threeDragActive {
+                threeDragActive = false
+                setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
+            }
             threeActive = false
-            threeTriggered = false
             return true
         }
         let sumX = contacts.values.reduce(Float(0)) { $0 + $1.normX }
         let sumY = contacts.values.reduce(Float(0)) { $0 + $1.normY }
-        let cx = sumX / Float(count)
-        let cy = sumY / Float(count)
-        if !threeActive {
-            threeActive = true
-            threeTriggered = false
-            threeStartCentroid = (cx, cy)
-            return true
-        }
-        guard !threeTriggered else { return true }
-        let dxMm = Double(cx - threeStartCentroid.x) * activeWidthMm
-        let dyMm = Double(cy - threeStartCentroid.y) * activeHeightMm
-        if abs(dyMm) >= abs(dxMm) {
-            if dyMm < -18.0 {
-                sink.postShortcut(keyCode: 126, modifiers: .maskControl) // Mission Control
-                threeTriggered = true
-            } else if dyMm > 18.0 {
-                sink.postShortcut(keyCode: 125, modifiers: .maskControl) // App Exposé
-                threeTriggered = true
+        let cx = Double(sumX) / Double(count)
+        let cy = Double(sumY) / Double(count)
+        threeActive = true
+
+        let step = multiFingerRouter.processFrame(
+            contactCount: count,
+            centroidX: cx,
+            centroidY: cy,
+            timestamp: clientNow,
+            allowThreeFingerDrag: true,
+            onBeforeSystemGesture: { [self] in
+                self.stopMomentum(at: cursor, sink: sink)
+                if self.threeDragActive {
+                    self.threeDragActive = false
+                }
+                if self.leftButtonHeld && !self.physicalLeftHeld {
+                    self.setLeftButton(false, at: cursor, sink: sink)
+                }
             }
-        } else if abs(dxMm) > 22.0 {
-            let key: CGKeyCode = dxMm < 0 ? 124 : 123
-            sink.postShortcut(keyCode: key, modifiers: .maskControl) // Spaces Left/Right
-            threeTriggered = true
+        )
+        switch step {
+        case .threeFingerDragBegin:
+            threeDragActive = true
+            setLeftButton(true, at: cursor, sink: sink)
+        case .threeFingerDragMove(let dx, let dy):
+            let dxMm = dx * activeWidthMm
+            let dyMm = dy * activeHeightMm
+            let scale = 6.5 * pointerSpeedMultiplier
+            remX += dxMm * scale
+            remY += dyMm * scale
+            let ix = Int64(remX.rounded(.towardZero))
+            let iy = Int64(remY.rounded(.towardZero))
+            if ix != 0 || iy != 0 {
+                remX -= Double(ix)
+                remY -= Double(iy)
+                let cur = currentCursor(in: displayBounds, sink: sink)
+                let union = unionBounds(fallback: displayBounds, sink: sink, hostNow: hostNow)
+                let nextPt = CGPoint(
+                    x: min(max(cur.x + CGFloat(ix), union.minX), max(union.minX, union.maxX - 1)),
+                    y: min(max(cur.y + CGFloat(iy), union.minY), max(union.minY, union.maxY - 1))
+                )
+                cursorPoint = nextPt
+                sink.postMouse(type: .leftMouseDragged, at: nextPt, button: .left, deltaX: ix, deltaY: iy, clickState: 1)
+            }
+        case .threeFingerDragEnd:
+            threeDragActive = false
+            setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
+            cooldownUntilZero = true
+        case .triggered, .cooldown:
+            threeDragActive = false
+            cooldownUntilZero = true
+        case .pendingStabilization, .ignored:
+            break
         }
         return true
     }

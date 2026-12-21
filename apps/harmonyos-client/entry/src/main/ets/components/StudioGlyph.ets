@@ -1,5 +1,6 @@
 import { display } from '@kit.ArkUI';
 import { STUDIO_GLYPHS, StudioGlyphDefinition } from './StudioGlyphData';
+import { STUDIO_LOCAL_GLYPHS } from './StudioGlyphLocalData';
 
 const DESIGN_VIEWBOX_SIZE: number = 24;
 const SVG_TOKEN_PATTERN: RegExp =
@@ -86,6 +87,11 @@ export struct StudioGlyph {
     if (found !== undefined) {
       return found;
     }
+    const localFound: StudioGlyphDefinition | undefined =
+      STUDIO_LOCAL_GLYPHS.find((glyph: StudioGlyphDefinition) => glyph.name === this.name);
+    if (localFound !== undefined) {
+      return localFound;
+    }
     const fallback: StudioGlyphDefinition | undefined =
       STUDIO_GLYPHS.find((glyph: StudioGlyphDefinition) => glyph.name === 'info');
     return fallback !== undefined ? fallback : STUDIO_GLYPHS[0];
@@ -135,7 +141,7 @@ export struct StudioGlyph {
           .strokeLineCap(LineCapStyle.Round)
           .strokeLineJoin(LineJoinStyle.Round)
           .antiAlias(true)
-      }, (commands: string, index: number) => `stroke:${this.name}:${this.glyphSize}:${index}:${commands}`)
+      }, (commands: string, index: number) => `stroke:${this.name}:${this.glyphSize}:${index}:${commands}:${String(this.color)}`)
 
       ForEach(this.definition().fillPaths, (commands: string, index: number) => {
         Path()
@@ -146,7 +152,7 @@ export struct StudioGlyph {
           .stroke(Color.Transparent)
           .strokeWidth(0)
           .antiAlias(true)
-      }, (commands: string, index: number) => `fill:${this.name}:${this.glyphSize}:${index}:${commands}`)
+      }, (commands: string, index: number) => `fill:${this.name}:${this.glyphSize}:${index}:${commands}:${String(this.color)}`)
     }
     .width(this.glyphSize)
     .height(this.glyphSize)

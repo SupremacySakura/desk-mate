@@ -341,12 +341,18 @@ void test_overflow_preserves_gop_and_requests_idr_with_cooldown() {
   CHECK(!decoder.push(make_au(0x77), 134, false));
   CHECK(decoder.stats().dropped == dropped_before + 1);
   CHECK(wake.drain());
-  CHECK(decoder.consume_keyframe_request());
+  deskmate::android::VideoDecoder::KeyframeRequestReason reason =
+      deskmate::android::VideoDecoder::KeyframeRequestReason::None;
+  CHECK(decoder.consume_keyframe_request_with_reason(reason));
+  CHECK(reason ==
+        deskmate::android::VideoDecoder::KeyframeRequestReason::QueueOverflow);
+  CHECK(decoder.stats().idr_cooldown_rejects == 0);
 
   // Subsequent P-frame within 2s cooldown is dropped without re-requesting IDR.
   CHECK(!decoder.push(make_au(0x78), 135, false));
   CHECK(decoder.stats().dropped == dropped_before + 2);
   CHECK(!decoder.consume_keyframe_request());
+  CHECK(decoder.stats().idr_cooldown_rejects == 1);
 
   // Un-stall and verify all 34 frames of the active GOP (I0 + P1..P33) arrive
   // in intact order with zero front-popping.
@@ -443,7 +449,11 @@ void test_input_error_triggers_keyframe_request_and_close_resets() {
   CHECK(decoder.push(make_au(0x02), 11, false));
   CHECK(wait_until([&] { return decoder.stats().errors == 1; }));
   CHECK(wake.drain());
-  CHECK(decoder.consume_keyframe_request());
+  deskmate::android::VideoDecoder::KeyframeRequestReason reason =
+      deskmate::android::VideoDecoder::KeyframeRequestReason::None;
+  CHECK(decoder.consume_keyframe_request_with_reason(reason));
+  CHECK(reason ==
+        deskmate::android::VideoDecoder::KeyframeRequestReason::DecoderError);
   CHECK(!decoder.push(make_au(0x03), 12, false));
 
   // Reopen resets last_idr_request_ns_ and needs_keyframe_request_, allowing

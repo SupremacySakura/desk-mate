@@ -2,9 +2,12 @@
 
 #include "accessory_io.hpp"
 #include "audio_player.hpp"
+#include "session_reconnect_policy.hpp"
 #include "video_decoder.hpp"
 
 #include "deskmate/platform/input_frames.hpp"
+#include "deskmate/platform/lan_client_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/session.hpp"
 
 #include <atomic>
@@ -34,14 +37,31 @@ class ClientEngine {
 
   bool start(int accessory_fd, ANativeWindow* window, int width, int height,
              int refresh_hz, std::string& error);
+  bool start_lan(const deskmate::platform::LanConnectRequest& req,
+                 const std::string& trust_store_path, ANativeWindow* window,
+                 int width, int height, int refresh_hz, std::string& error);
+  void stop_lan();
   // Non-blocking. Java must close the accessory after this returns to wake
   // poll() with POLLHUP on platforms where the driver blocks reads.
   bool reconnect_session();
   void request_stop();
   void stop();
   [[nodiscard]] bool running() const {
-    return running_.load(std::memory_order_acquire);
+    return running_.load(std::memory_order_acquire) ||
+           lan_running_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] bool lan_running() const {
+    return lan_running_.load(std::memory_order_acquire);
+  }
+
+  static std::string discover_lan_hosts_json(int timeout_ms);
+  static std::string probe_lan_host_json(const std::string& target_ip,
+                                         int timeout_ms);
+  static std::string get_lan_trusted_hosts_json(
+      const std::string& trust_store_path);
+  static bool forget_lan_host(const std::string& trust_store_path,
+                              const std::string& fingerprint);
+  static std::string parse_lan_pairing_uri_json(const std::string& uri);
 
   void set_surface(ANativeWindow* window);
   void set_viewport(int width, int height);
@@ -50,6 +70,7 @@ class ClientEngine {
   void set_preferred_refresh_hz(int encoded_hz);
   void set_preferred_resolution(int width, int height);
   void set_touch_enabled(bool enabled);
+  void set_audio_playback_enabled(bool enabled);
   void set_display_trackpad_tuning(float pointer_speed, float scroll_speed);
   bool set_work_mode(int mode);
   bool set_stream_quality(int preset, int max_bitrate_mbps);
@@ -61,6 +82,7 @@ class ClientEngine {
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
+  bool send_text_input(const std::string& utf8);
   bool send_pen_input(std::uint8_t phase, std::uint16_t flags, float x, float y,
                       float pressure, float tilt_x, float tilt_y, float twist);
   bool send_touchbar_subscribe(std::uint16_t feature_mask, std::uint8_t flags,
@@ -126,6 +148,15 @@ class ClientEngine {
     double decoder_out_avg_gap_ms{};
     double decoder_out_max_gap_ms{};
     std::uint64_t decoder_frames_5s{};
+    std::uint64_t decoder_push_jitter_2x{};
+    std::uint64_t decoder_push_jitter_3x{};
+    std::uint64_t decoder_out_jitter_2x{};
+    std::uint64_t decoder_out_jitter_3x{};
+    std::uint64_t decoder_win_push_jitter_2x{};
+    std::uint64_t decoder_win_push_jitter_3x{};
+    std::uint64_t decoder_win_out_jitter_2x{};
+    std::uint64_t decoder_win_out_jitter_3x{};
+    std::uint64_t decoder_recoveries{};
     double decode_avg_ms{-1.0};
     double link_rtt_ms{-1.0};
     std::uint64_t decoder_opens{};
@@ -153,6 +184,7 @@ class ClientEngine {
     bool host_supports_color_profile{false};
     bool host_supports_hdr10{false};
     bool host_supports_clipboard_sync{false};
+    bool host_supports_text_input{false};
     bool host_supports_mic_uplink{false};
     bool mic_requested{false};
     bool mic_remote_muted{false};
@@ -165,6 +197,95 @@ class ClientEngine {
     std::string trackpad_backend{"unknown"};
     std::uint32_t input_capabilities{0};
     bool audio_active{false};
+    std::string transport{"none"};
+    std::string lan_ip;
+    std::string lan_host_name;
+    std::string lan_fingerprint;
+    double lan_rtt_ms{-1.0};
+    double lan_loss_pct{0.0};
+    std::uint64_t lan_fec_recovered{0};
+    std::uint64_t lan_unrecoverable{0};
+    std::uint32_t lan_bitrate_kbps{0};
+    std::string lan_error;
+
+    std::uint64_t stream_id{0};
+    std::uint64_t session_generation{0};
+    std::uint64_t client_receive_frames{0};
+    std::uint64_t client_receive_window_frames{0};
+    std::uint64_t client_receive_window_elapsed_ns{0};
+    double client_receive_window_fps{0.0};
+    std::uint64_t client_receive_epoch{0};
+    std::uint64_t client_receive_rollback_count{0};
+    bool client_receive_rollback_detected{false};
+    std::uint64_t client_submit_frames{0};
+    std::uint64_t client_submit_window_frames{0};
+    std::uint64_t client_submit_window_elapsed_ns{0};
+    double client_submit_window_fps{0.0};
+    std::uint64_t client_submit_epoch{0};
+    std::uint64_t client_submit_rollback_count{0};
+    bool client_submit_rollback_detected{false};
+    std::uint64_t client_render_frames{0};
+    std::uint64_t client_render_window_frames{0};
+    std::uint64_t client_render_window_elapsed_ns{0};
+    double client_render_window_fps{0.0};
+    std::uint64_t client_render_epoch{0};
+    std::uint64_t client_render_rollback_count{0};
+    bool client_render_rollback_detected{false};
+    std::uint64_t keyframe_count{0};
+    std::uint64_t keyframe_window{0};
+    std::uint64_t keyframe_epoch{0};
+    std::uint64_t keyframe_rollback_count{0};
+    bool keyframe_rollback_detected{false};
+    std::uint64_t mft_congestion{0};
+    std::uint64_t mft_congestion_window{0};
+    std::uint64_t idr_reject{0};
+    std::uint64_t idr_reject_window{0};
+    std::uint64_t idr_reject_epoch{0};
+    std::uint64_t idr_reject_rollback_count{0};
+    bool idr_reject_rollback_detected{false};
+    std::uint64_t unrecoverable{0};
+    std::uint64_t unrecoverable_window{0};
+    std::uint64_t unrecoverable_epoch{0};
+    std::uint64_t unrecoverable_rollback_count{0};
+    bool unrecoverable_rollback_detected{false};
+    std::uint64_t udp_bytes_received{0};
+    std::uint64_t udp_data_bytes_received{0};
+    std::uint64_t udp_fec_bytes_received{0};
+    std::uint64_t udp_bytes_window{0};
+    std::uint64_t udp_data_bytes_window{0};
+    std::uint64_t udp_fec_bytes_window{0};
+    std::uint64_t tcp_bytes_received{0};
+    std::uint64_t tcp_bytes_sent{0};
+    std::uint64_t tcp_bytes_window{0};
+    std::uint64_t tcp_fallback_frames{0};
+    std::uint64_t tcp_fallback_frames_window{0};
+    std::uint64_t tcp_video_frames{0};
+    std::uint64_t tcp_video_frames_window{0};
+    double measured_bitrate_kbps{0.0};
+    std::uint64_t target_bitrate_kbps{0};
+    std::string target_bitrate_source{"client_max_cap"};
+    std::uint64_t recovery_requests{0};
+    std::uint64_t recovery_peer_requests{0};
+    std::uint64_t recovery_congestion_requests{0};
+    std::uint64_t recovery_client_requests{0};
+    std::uint64_t recovery_completed{0};
+    std::uint64_t recovery_superseded{0};
+    std::uint64_t recovery_pending{0};
+    std::uint64_t recovery_last_wait_ns{0};
+    std::uint64_t recovery_max_wait_ns{0};
+    std::uint64_t recovery_epoch{0};
+    std::string recovery_last_source{"none"};
+    std::uint64_t idr_cooldown_rejects{0};
+    bool last_disconnect_valid{false};
+    std::string last_disconnect_reason;
+    std::uint64_t last_disconnect_generation{0};
+    std::uint64_t last_disconnect_link_id{0};
+    std::uint64_t last_disconnect_at_unix_ms{0};
+    std::uint64_t reconnect_attempts{0};
+    std::uint64_t reconnect_completed{0};
+    std::uint64_t reconnect_last_duration_ms{0};
+    std::uint64_t reconnect_max_duration_ms{0};
+    std::string reconnect_last_source;
   };
   [[nodiscard]] Snapshot snapshot() const;
 
@@ -174,20 +295,70 @@ class ClientEngine {
   void wake_worker();
   void pump_session_step();
   void worker_main();
+  void lan_worker_main(deskmate::platform::LanConnectRequest req,
+                       std::string trust_store_path);
+  void reset_lan_state(const deskmate::platform::LanConnectRequest& req);
+  bool run_lan_connection(deskmate::platform::LanConnectRequest& req,
+                          const std::string& trust_store_path);
   void drain_video();
+  void drain_lan_video(deskmate::platform::LanClientSession& lan_session,
+                       std::vector<deskmate::lan::LanReassembledFrame>& frames);
   void drain_audio();
   void drain_touchbar();
   void drain_clipboard();
   void drain_mic_control();
-  void flush_input();
+  void drain_ordered_input_and_text();
   void flush_pen_input();
   void flush_touchbar();
   void flush_clipboard();
   void flush_mic_control();
   void flush_mic_uplink();
+  void clear_queues_and_state_for_teardown(const char* next_state,
+                                           bool clear_codecs);
+  void recover_decoder(const char* reason);
   bool ensure_decoder();
   bool can_use_hardware_main10() const;
   void trigger_runtime_main10_fallback(const char* reason);
+  deskmate::protocol::SessionCommandStatus request_recovery(
+      deskmate::platform::RecoveryRequestSource source);
+  void observe_auto_recovery(
+      deskmate::platform::RecoveryRequestSource source =
+          deskmate::platform::RecoveryRequestSource::Unknown);
+  void observe_recovery_completion(std::uint32_t recovery_id,
+                                   std::uint64_t now_ns);
+  void reset_diagnostics_for_session();
+  void note_diagnostic_stream_change(std::uint32_t stream_id);
+  void note_disconnect(const std::string& reason);
+  void note_reconnect_attempt(const std::string& source);
+  void note_reconnect_completed(const std::string& source);
+
+  struct DiagnosticState {
+    bool needs_rebase{true};
+    std::uint64_t stream_id{0};
+    std::uint64_t generation{0};
+    deskmate::platform::CounterWindow receive_window;
+    deskmate::platform::CounterWindow submit_window;
+    deskmate::platform::CounterWindow render_window;
+    deskmate::platform::CounterWindow keyframe_window;
+    deskmate::platform::CounterWindow idr_reject_window;
+    deskmate::platform::CounterWindow unrecoverable_window;
+    deskmate::platform::CounterWindow udp_bytes_window;
+    deskmate::platform::CounterWindow udp_data_bytes_window;
+    deskmate::platform::CounterWindow udp_fec_bytes_window;
+    deskmate::platform::CounterWindow tcp_rx_window;
+    deskmate::platform::CounterWindow tcp_tx_window;
+    deskmate::platform::CounterWindow tcp_fallback_window;
+    deskmate::platform::CounterWindow tcp_video_window;
+    deskmate::platform::CounterWindow measured_rx_window;
+    deskmate::platform::RecoveryRequestTracker recovery;
+    std::uint64_t last_recovery_id{0};
+    std::uint32_t pending_recovery_id{0};
+    bool has_pending_recovery{false};
+    deskmate::platform::RecentDisconnect last_disconnect;
+    deskmate::platform::ReconnectTiming reconnect;
+    bool reconnect_in_progress{false};
+    std::uint64_t reconnect_started_ns{0};
+  };
 
   std::unique_ptr<Boundary> boundary_;
   std::mutex io_mutex_;
@@ -202,12 +373,18 @@ class ClientEngine {
   ANativeWindow* pending_window_{};
   ANativeWindow* active_window_{};
   std::thread worker_;
+  std::thread lan_worker_;
   std::atomic<int> wake_fd_{-1};
   std::atomic<bool> running_{false};
+  std::atomic<bool> lan_running_{false};
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> lan_stop_requested_{false};
+  std::mutex lan_session_mutex_;
+  deskmate::platform::LanClientSession* active_lan_session_{nullptr};
   std::atomic<bool> reconnect_requested_{false};
   std::atomic<bool> touch_enabled_{false};
   std::atomic<bool> has_pending_input_{false};
+  std::atomic<bool> has_pending_text_input_{false};
   std::atomic<bool> has_pending_pen_input_{false};
   std::atomic<bool> decoder_dirty_{false};
   std::atomic<bool> decoder_release_{false};
@@ -247,10 +424,14 @@ class ClientEngine {
   std::atomic<std::uint64_t> frames_received_{0};
   std::atomic<std::uint64_t> frames_dropped_{0};
   std::atomic<std::uint64_t> decoder_opens_{0};
+  std::atomic<std::uint64_t> decoder_recoveries_{0};
   std::atomic<std::uint64_t> input_events_{0};
   std::atomic<std::uint64_t> input_rejected_{0};
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> tx_bytes_{0};
+  std::atomic<std::uint64_t> session_idr_rejects_{0};
+  mutable std::mutex diagnostics_mutex_;
+  mutable DiagnosticState diagnostics_;
   std::atomic<std::int64_t> link_rtt_us_{-1};
   std::atomic<std::int64_t> clock_offset_us_{0};
   std::atomic<std::uint32_t> display_trackpad_tuning_{0};
@@ -276,7 +457,25 @@ class ClientEngine {
   deskmate::protocol::HostCapabilities host_capabilities_{};
   deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
+  std::atomic<bool> audio_playback_enabled_{true};
   bool audio_active_{false};
+  std::string active_transport_{"none"};
+  std::string lan_ip_;
+  std::string lan_host_name_;
+  std::string lan_fingerprint_;
+  double lan_rtt_ms_{-1.0};
+  double lan_loss_pct_{0.0};
+  std::uint64_t lan_fec_recovered_{0};
+  std::uint64_t lan_unrecoverable_{0};
+  std::uint32_t lan_bitrate_kbps_{0};
+  std::uint64_t lan_udp_bytes_received_{0};
+  std::uint64_t lan_udp_data_bytes_received_{0};
+  std::uint64_t lan_udp_fec_bytes_received_{0};
+  std::uint64_t lan_tcp_total_bytes_received_{0};
+  std::uint64_t lan_tcp_total_bytes_sent_{0};
+  std::uint64_t lan_tcp_fallback_frames_{0};
+  std::uint64_t lan_tcp_video_frames_{0};
+  std::string lan_error_;
 
   std::atomic<bool> has_pending_touchbar_{false};
   std::deque<deskmate::protocol::ReceivedTouchBarMessage>
@@ -314,7 +513,12 @@ class ClientEngine {
   std::uint64_t mic_active_session_gen_{0};
   std::uint64_t mic_active_request_gen_{0};
 
+  RenderStallRecoveryPolicy render_stall_policy_{};
   std::deque<deskmate::protocol::InputEvent> input_queue_;
+  std::deque<std::uint64_t> input_seq_queue_;
+  std::deque<std::string> text_input_outbound_queue_;
+  std::deque<std::uint64_t> text_input_seq_queue_;
+  std::uint64_t next_outbound_input_seq_{0};
   std::deque<deskmate::protocol::PenInputEvent> pen_input_queue_;
   std::mutex input_mutex_;
   deskmate::platform::TouchTracker touches_;

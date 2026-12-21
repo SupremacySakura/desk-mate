@@ -16,6 +16,16 @@ import {
 } from '../deskmate/KeyboardLayout';
 import { REDUCE_MOTION_STORAGE_KEY, uiSpringAnimateParam } from '../deskmate/Motion';
 import {
+  ACCENT_PRESET_STORAGE_KEY,
+  APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_ACCENT_HEX_STORAGE_KEY,
+  hexWithAlpha,
+  OinkPalette,
+  resolveOinkPalette,
+  SYSTEM_DARK_MODE_STORAGE_KEY,
+  USER_REDUCE_MOTION_STORAGE_KEY
+} from '../deskmate/ThemeTokens';
+import {
   createDefaultTouchBarConfig,
   findSceneById,
   formatSlotHint,
@@ -26,7 +36,6 @@ import {
   SCENE_ID_GENERAL,
   TOUCH_BAR_AUTO_PASTE_DELAY_MS,
   TOUCH_BAR_MODIFIER_LOCK_THRESHOLD_MS,
-  TouchBarAccentColor,
   TouchBarConfig,
   TouchBarMatcherStepResult,
   TouchBarRecentApp,
@@ -36,6 +45,21 @@ import {
 } from '../deskmate/TouchBarCustomScenes';
 import { StudioGlyph } from './StudioGlyph';
 import { TouchBarFluidSlider } from './TouchBarFluidSlider';
+import {
+  TouchBarMediaJson,
+  TouchBarSystemJson,
+  TouchBarWireState
+} from '../deskmate/TouchBarWireState';
+import {
+  argbHex,
+  F_KEYS,
+  FKeyDef,
+  formatMs,
+  slotAccentBg,
+  slotAccentBorder,
+  slotAccentDot
+} from '../deskmate/TouchBarPresentation';
+import { DEFAULT_SPECTRUM, TouchBarSpectrumCanvas } from './TouchBarSpectrumCanvas';
 
 export const TB_FEAT_ALL_DEFAULT: number = 0x001F;
 export const TB_SUB_FLAGS_DEFAULT: number = 0x06; // preferSub | preferWords
@@ -70,120 +94,6 @@ interface HeldModifierEntry {
   pressed: boolean;
 }
 
-interface TouchBarSystemJson {
-  appCategory: number;
-  stateFlags: number;
-  volumePct: number;
-  brightnessPct: number;
-  cpuPct: number;
-  memPct: number;
-  batteryPct: number;
-  imeMode: number;
-  hostEpochMs: number;
-  appId: string;
-  appName: string;
-  imeLabel: string;
-}
-
-interface TouchBarMediaJson {
-  version?: number;
-  playbackState: number;
-  mediaFlags: number;
-  trackId: number;
-  durationMs: number;
-  positionMs: number;
-  playbackRateX1000: number;
-  anchorHostUs: number;
-  rxDeviceUs?: number;
-  title: string;
-  artist: string;
-  album: string;
-  sourceApp: string;
-}
-
-interface TouchBarLyricJson {
-  flags: number;
-  trackId: number;
-  lineIndex: number;
-  startMs: number;
-  endMs: number;
-  text: string;
-  sub: string;
-  next: string;
-}
-
-interface TouchBarArtJson {
-  version?: number;
-  trackId: number;
-  r: number;
-  g: number;
-  b: number;
-  dataUri: string;
-}
-
-interface TouchBarSpectrumJson {
-  version?: number;
-  seq?: number;
-  peak: number;
-  silent: boolean;
-  bands: Array<number>;
-}
-
-interface TouchBarWireState {
-  version: number;
-  mediaVersion?: number;
-  artVersion?: number;
-  spectrumVersion?: number;
-  supported: boolean;
-  grantedMask: number;
-  deviceNowUs: number;
-  clockOffsetUs: number;
-  system: TouchBarSystemJson | null;
-  media: TouchBarMediaJson | null;
-  lyric: TouchBarLyricJson | null;
-  art: TouchBarArtJson | null;
-  spectrum: TouchBarSpectrumJson | null;
-}
-
-interface FKeyDef {
-  label: string;
-  usage: number;
-}
-
-const F_KEYS: Array<FKeyDef> = [
-  { label: 'F1', usage: 0x3A },
-  { label: 'F2', usage: 0x3B },
-  { label: 'F3', usage: 0x3C },
-  { label: 'F4', usage: 0x3D },
-  { label: 'F5', usage: 0x3E },
-  { label: 'F6', usage: 0x3F },
-  { label: 'F7', usage: 0x40 },
-  { label: 'F8', usage: 0x41 },
-  { label: 'F9', usage: 0x42 },
-  { label: 'F10', usage: 0x43 },
-  { label: 'F11', usage: 0x44 },
-  { label: 'F12', usage: 0x45 }
-];
-
-const DEFAULT_SPECTRUM: Array<number> = [18, 28, 40, 56, 72, 64, 52, 44, 36, 28, 22, 16];
-const SPECTRUM_PALETTE: Array<string> = [
-  '#00E5FF', '#12D6FF', '#28C0FF', '#3D9FFF',
-  '#4C82FF', '#6675FF', '#806BFF', '#9B63FF',
-  '#B85CFF', '#D458E0', '#EE54BD', '#FF5CA8'
-];
-
-function clampColorByte(v: number): number {
-  return Math.max(0, Math.min(255, Math.round(v)));
-}
-
-function argbHex(alpha: number, r: number, g: number, b: number): string {
-  const aHex: string = clampColorByte(alpha).toString(16).padStart(2, '0');
-  const rHex: string = clampColorByte(r).toString(16).padStart(2, '0');
-  const gHex: string = clampColorByte(g).toString(16).padStart(2, '0');
-  const bHex: string = clampColorByte(b).toString(16).padStart(2, '0');
-  return `#${aHex}${rHex}${gHex}${bHex}`;
-}
-
 function triggerTouchBarHaptic(enabled: boolean, strong: boolean = false): void {
   if (!enabled) {
     return;
@@ -198,207 +108,6 @@ function triggerTouchBarHaptic(enabled: boolean, strong: boolean = false): void 
       // Ignore unsupported devices.
     }
   }, 0);
-}
-
-function formatMs(ms: number): string {
-  const totalSec: number = Math.max(0, Math.floor(ms / 1000));
-  const m: number = Math.floor(totalSec / 60);
-  const s: number = totalSec % 60;
-  const mm: string = m < 10 ? `0${m}` : `${m}`;
-  const ss: string = s < 10 ? `0${s}` : `${s}`;
-  return `${mm}:${ss}`;
-}
-
-function slotAccentBg(accent: TouchBarAccentColor, highlighted: boolean): string {
-  if (highlighted) {
-    switch (accent) {
-      case 'cobalt': return '#663D82FF';
-      case 'amber': return '#66FFB020';
-      case 'emerald': return '#6636CF8E';
-      case 'violet': return '#668C6BFF';
-      case 'coral': return '#66FF5C77';
-      default: return '#5C3D82FF';
-    }
-  }
-  switch (accent) {
-    case 'cobalt': return '#263D82FF';
-    case 'amber': return '#26FFB020';
-    case 'emerald': return '#2636CF8E';
-    case 'violet': return '#268C6BFF';
-    case 'coral': return '#26FF5C77';
-    default: return '#17FFFFFF';
-  }
-}
-
-function slotAccentBorder(accent: TouchBarAccentColor, highlighted: boolean): string {
-  if (highlighted) {
-    switch (accent) {
-      case 'cobalt': return '#CC74A8FF';
-      case 'amber': return '#CCFFD166';
-      case 'emerald': return '#CC6BE5B3';
-      case 'violet': return '#CCB19CFF';
-      case 'coral': return '#CCFF8FA3';
-      default: return '#CC74A8FF';
-    }
-  }
-  switch (accent) {
-    case 'cobalt': return '#5C3D82FF';
-    case 'amber': return '#5CFFB020';
-    case 'emerald': return '#5C36CF8E';
-    case 'violet': return '#5C8C6BFF';
-    case 'coral': return '#5CFF5C77';
-    default: return '#1EFFFFFF';
-  }
-}
-
-function slotAccentDot(accent: TouchBarAccentColor): string {
-  switch (accent) {
-    case 'cobalt': return '#5E9BFF';
-    case 'amber': return '#FFB833';
-    case 'emerald': return '#36CF8E';
-    case 'violet': return '#A285FF';
-    case 'coral': return '#FF6B81';
-    default: return '#D4DCEB';
-  }
-}
-
-/**
- * Isolated hardware-accelerated Canvas equalizer so 30fps bar interpolation
- * never depends on ArkUI ForEach keys and never triggers parent tree diffs.
- */
-@Component
-struct TouchBarSpectrumCanvas {
-  @Prop @Watch('onInputChanged') bands: Array<number> = DEFAULT_SPECTRUM;
-  @Prop @Watch('onInputChanged') spectrumSeq: number = 0;
-  @Prop @Watch('onInputChanged') playing: boolean = false;
-  @Prop barWidth: number = 2.8;
-  @Prop barGap: number = 2.0;
-  @Prop canvasWidth: number = 58;
-  @Prop canvasHeight: number = 32;
-  @Prop @Watch('onInputChanged') reduceMotion: boolean = false;
-
-  private readonly settings: RenderingContextSettings = new RenderingContextSettings(true);
-  private readonly ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
-  private displayLevels: Array<number> = [10, 12, 16, 20, 24, 20, 16, 14, 12, 10, 9, 8];
-  private animTimerId: number = -1;
-  private phase: number = 0;
-  private ready: boolean = false;
-
-  aboutToAppear(): void {
-    this.syncLoop();
-  }
-
-  aboutToDisappear(): void {
-    this.stopLoop();
-  }
-
-  onInputChanged(): void {
-    this.syncLoop();
-    if (this.reduceMotion || this.animTimerId < 0) {
-      for (let i: number = 0; i < 12; i++) {
-        const src: number = i < this.bands.length ? this.bands[i] : 8;
-        this.displayLevels[i] = this.playing ? Math.max(10, src) : 8;
-      }
-      this.drawFrame();
-    }
-  }
-
-  private stopLoop(): void {
-    if (this.animTimerId >= 0) {
-      clearInterval(this.animTimerId);
-      this.animTimerId = -1;
-    }
-  }
-
-  private syncLoop(): void {
-    if (this.reduceMotion) {
-      this.stopLoop();
-      return;
-    }
-    if (this.animTimerId < 0) {
-      this.animTimerId = setInterval(() => {
-        this.stepAndDraw();
-      }, 33);
-    }
-  }
-
-  private stepAndDraw(): void {
-    this.phase += 0.24;
-    let maxDelta: number = 0;
-    for (let i: number = 0; i < 12; i++) {
-      let target: number = 8;
-      if (this.playing) {
-        const raw: number = i < this.bands.length ? this.bands[i] : 16;
-        const breath: number = Math.sin(this.phase * (1.2 + i * 0.14) + i * 0.65) * 6.0;
-        target = Math.max(12, Math.min(255, raw + breath));
-      }
-      const cur: number = this.displayLevels[i];
-      const rate: number = target > cur ? 0.56 : 0.28;
-      const next: number = cur + (target - cur) * rate;
-      this.displayLevels[i] = next;
-      maxDelta = Math.max(maxDelta, Math.abs(target - next));
-    }
-    this.drawFrame();
-    if (!this.playing && maxDelta < 0.6) {
-      this.stopLoop();
-    }
-  }
-
-  private drawCapsule(x: number, y: number, w: number, h: number, r: number): void {
-    const rad: number = Math.min(r, w * 0.5, h * 0.5);
-    this.ctx.beginPath();
-    this.ctx.moveTo(x + rad, y);
-    this.ctx.lineTo(x + w - rad, y);
-    this.ctx.arcTo(x + w, y, x + w, y + rad, rad);
-    this.ctx.lineTo(x + w, y + h - rad);
-    this.ctx.arcTo(x + w, y + h, x + w - rad, y + h, rad);
-    this.ctx.lineTo(x + rad, y + h);
-    this.ctx.arcTo(x, y + h, x, y + h - rad, rad);
-    this.ctx.lineTo(x, y + rad);
-    this.ctx.arcTo(x, y, x + rad, y, rad);
-    this.ctx.closePath();
-    this.ctx.fill();
-  }
-
-  private drawFrame(): void {
-    if (!this.ready) {
-      return;
-    }
-    const w: number = this.ctx.width > 0 ? this.ctx.width : this.canvasWidth;
-    const h: number = this.ctx.height > 0 ? this.ctx.height : this.canvasHeight;
-    this.ctx.clearRect(0, 0, w, h);
-
-    const count: number = 12;
-    const totalW: number = count * this.barWidth + (count - 1) * this.barGap;
-    const startX: number = Math.max(0, (w - totalW) * 0.5);
-
-    for (let i: number = 0; i < count; i++) {
-      const level: number = Math.max(8, Math.min(255, this.displayLevels[i]));
-      const barH: number = Math.max(3, (level / 255.0) * (h - 2));
-      const x: number = startX + i * (this.barWidth + this.barGap);
-      const y: number = h - barH;
-      const color: string = SPECTRUM_PALETTE[i % SPECTRUM_PALETTE.length];
-
-      const grad: CanvasGradient = this.ctx.createLinearGradient(x, y, x, h);
-      grad.addColorStop(0.0, '#FFFFFF');
-      grad.addColorStop(0.28, color);
-      grad.addColorStop(1.0, color);
-      this.ctx.fillStyle = grad;
-      this.drawCapsule(x, y, this.barWidth, barH, this.barWidth * 0.5);
-    }
-  }
-
-  build() {
-    Canvas(this.ctx)
-      .width(this.canvasWidth)
-      .height(this.canvasHeight)
-      .flexShrink(0)
-      .onReady(() => {
-        this.ready = true;
-        this.syncLoop();
-        this.drawFrame();
-      })
-  }
 }
 
 @Component
@@ -422,6 +131,36 @@ export struct TouchBarPanel {
   onForegroundAppChanged: (appId: string, appName: string) => void = () => {};
 
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
+  @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
+  @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
+  @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
+  @StorageProp(ACCENT_PRESET_STORAGE_KEY) private accentPreset: string = 'amber';
+  @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
+
+  private theme(): OinkPalette {
+    return resolveOinkPalette(
+      this.appearanceMode,
+      this.systemDark,
+      this.accentPreset,
+      this.customAccentHex
+    );
+  }
+
+  private effectiveAccentPrimaryGlow(): string {
+    return this.hasArtAccent ? this.accentPrimaryGlow : hexWithAlpha(this.theme().primary, 0x36);
+  }
+
+  private effectiveAccentSecondaryGlow(): string {
+    return this.hasArtAccent ? this.accentSecondaryGlow : hexWithAlpha(this.theme().primary, 0x1A);
+  }
+
+  private effectiveAccentSolidHex(): string {
+    return this.hasArtAccent ? this.accentSolidHex : this.theme().primary;
+  }
+
+  private effectiveReduceMotion(): boolean {
+    return this.reduceMotion || this.userReduceMotion;
+  }
 
   @State private hostSupported: boolean = false;
   @State private centerMode: TouchBarCenterMode = 'scene';
@@ -454,9 +193,10 @@ export struct TouchBarPanel {
   @State private artDataUri: string = '';
   @State private artPixelMap: image.PixelMap | null = null;
   @State private artRenderKeys: Array<string> = [];
-  @State private accentPrimaryGlow: string = '#383D82FF';
-  @State private accentSecondaryGlow: string = '#2E9B63FF';
-  @State private accentSolidHex: string = '#4C82FF';
+  @State private hasArtAccent: boolean = false;
+  @State private accentPrimaryGlow: string = '#36F5B82E';
+  @State private accentSecondaryGlow: string = '#1AF5B82E';
+  @State private accentSolidHex: string = '#F5B82E';
   @State private spectrumBars: Array<number> = DEFAULT_SPECTRUM;
   @State private spectrumSeq: number = 0;
   @State private spectrumPeak: number = 0;
@@ -722,7 +462,7 @@ export struct TouchBarPanel {
   }
 
   private animateLyricLineTransition(): void {
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       this.lyricAnimOpacity = 1.0;
       this.lyricAnimOffsetY = 0;
       return;
@@ -884,11 +624,13 @@ export struct TouchBarPanel {
         this.accentPrimaryGlow = argbHex(0x46, r, g, b);
         this.accentSecondaryGlow = argbHex(0x2C, Math.min(255, b + 55), Math.min(255, r + 35), Math.min(255, g + 70));
         this.accentSolidHex = argbHex(0xFF, Math.max(85, r), Math.max(85, g), Math.max(105, b));
+        this.hasArtAccent = true;
       } else {
         this.clearArtwork();
-        this.accentPrimaryGlow = '#383D82FF';
-        this.accentSecondaryGlow = '#2E9B63FF';
-        this.accentSolidHex = '#4C82FF';
+        this.hasArtAccent = false;
+        this.accentPrimaryGlow = hexWithAlpha(this.theme().primary, 0x36);
+        this.accentSecondaryGlow = hexWithAlpha(this.theme().primary, 0x1A);
+        this.accentSolidHex = this.theme().primary;
       }
 
       if (parsed.spectrum !== null && parsed.spectrum.bands.length > 0) {
@@ -1201,14 +943,14 @@ export struct TouchBarPanel {
   }
 
   private openSlider(kind: TouchBarSliderKind): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.28, 0.88), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 0.88), () => {
       this.sliderKind = kind;
     });
     triggerTouchBarHaptic(this.keyboardHaptics);
   }
 
   private closeSlider(): void {
-    this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion, 0.24, 1.0), () => {
+    this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 1.0), () => {
       this.sliderKind = 'none';
     });
   }
@@ -1223,7 +965,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#FFB020';
     }
-    return '#3D82FF';
+    return this.theme().primary;
   }
 
   private centerModeBgTint(): string {
@@ -1236,7 +978,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#22FFB020';
     }
-    return '#223D82FF';
+    return hexWithAlpha(this.theme().primary, 0x26);
   }
 
   private centerModeBorderTint(): string {
@@ -1249,7 +991,7 @@ export struct TouchBarPanel {
     if (this.config.pinnedSceneId.length > 0 && this.config.pinnedSceneId === this.activeSceneId) {
       return '#48FFB020';
     }
-    return '#483D82FF';
+    return hexWithAlpha(this.theme().primary, 0x52);
   }
 
   private lyricLineProgressPct(): string {
@@ -1276,7 +1018,7 @@ export struct TouchBarPanel {
   }
 
   private sliderTransitionEffect(): TransitionEffect {
-    if (this.reduceMotion) {
+    if (this.effectiveReduceMotion()) {
       return TransitionEffect.OPACITY.animation({ duration: 150, curve: Curve.EaseOut });
     }
     return TransitionEffect.asymmetric(
@@ -1462,7 +1204,7 @@ export struct TouchBarPanel {
           StudioGlyph({
             name: 'music',
             glyphSize: 20,
-            color: '#E8F0FF'
+            color: '#F4F4F6'
           })
         }
       }
@@ -1471,8 +1213,8 @@ export struct TouchBarPanel {
       .borderRadius(9)
       .backgroundColor('#24FFFFFF')
       .border({ width: 0.7, color: '#38FFFFFF' })
-      .shadow(this.mediaPlaying && !this.reduceMotion
-        ? { radius: 8 + Math.round((this.spectrumPeak / 255.0) * 10), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
+      .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
+        ? { radius: 8 + Math.round((this.spectrumPeak / 255.0) * 10), color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 }
         : { radius: 6, color: '#26000000', offsetX: 0, offsetY: 2 })
       .flexShrink(0)
 
@@ -1513,9 +1255,9 @@ export struct TouchBarPanel {
                 .linearGradient({
                   direction: GradientDirection.Right,
                   colors: [
-                    ['#00E5FF', 0.0],
-                    [this.accentSolidHex, 0.55],
-                    ['#FF5CA8', 1.0]
+                    [this.effectiveAccentSolidHex(), 0.0],
+                    [hexWithAlpha(this.effectiveAccentSolidHex(), 0xCC), 0.6],
+                    ['#FF8AA5', 1.0]
                   ]
                 })
 
@@ -1525,7 +1267,7 @@ export struct TouchBarPanel {
                   .height(this.isScrubbingMedia ? 12 : 8)
                   .borderRadius(this.isScrubbingMedia ? 6 : 4)
                   .backgroundColor('#FFFFFF')
-                  .shadow({ radius: this.isScrubbingMedia ? 8 : 4, color: this.accentSolidHex, offsetX: 0, offsetY: 0 })
+                  .shadow({ radius: this.isScrubbingMedia ? 8 : 4, color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 })
                   .offset({
                     x: Math.max(0, Math.min(Math.max(0, this.mediaScrubWidthVp - (this.isScrubbingMedia ? 12 : 8)),
                       this.mediaProgressRatio() * this.mediaScrubWidthVp - (this.isScrubbingMedia ? 6 : 4))),
@@ -1566,7 +1308,7 @@ export struct TouchBarPanel {
         barGap: 2.2,
         canvasWidth: 62,
         canvasHeight: 32,
-        reduceMotion: this.reduceMotion
+        reduceMotion: this.effectiveReduceMotion()
       })
     }
     .width('100%')
@@ -1592,7 +1334,7 @@ export struct TouchBarPanel {
             StudioGlyph({
               name: 'music',
               glyphSize: 14,
-              color: '#E8F0FF'
+              color: '#F4F4F6'
             })
           }
         }
@@ -1601,8 +1343,8 @@ export struct TouchBarPanel {
         .borderRadius(6)
         .backgroundColor('#24FFFFFF')
         .border({ width: 0.6, color: '#30FFFFFF' })
-        .shadow(this.mediaPlaying && !this.reduceMotion
-          ? { radius: 5 + Math.round((this.spectrumPeak / 255.0) * 7), color: this.accentSolidHex, offsetX: 0, offsetY: 0 }
+        .shadow(this.mediaPlaying && !this.effectiveReduceMotion()
+          ? { radius: 5 + Math.round((this.spectrumPeak / 255.0) * 7), color: this.effectiveAccentSolidHex(), offsetX: 0, offsetY: 0 }
           : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
         .flexShrink(0)
 
@@ -1660,7 +1402,7 @@ export struct TouchBarPanel {
             barGap: 1.8,
             canvasWidth: 48,
             canvasHeight: 16,
-            reduceMotion: this.reduceMotion
+            reduceMotion: this.effectiveReduceMotion()
           })
         }
 
@@ -1684,14 +1426,14 @@ export struct TouchBarPanel {
             StudioGlyph({
               name: this.mediaPlaying ? 'pause' : 'play',
               glyphSize: 14,
-              color: '#FFFFFF'
+              color: this.mediaPlaying ? this.theme().onPrimary : '#FFFFFF'
             })
           }
             .width(24)
             .height(24)
             .padding(0)
-            .backgroundColor(this.mediaPlaying ? '#3A3D82FF' : '#22FFFFFF')
-            .border({ width: 0.6, color: this.mediaPlaying ? '#666EA8FF' : '#24FFFFFF' })
+            .backgroundColor(this.mediaPlaying ? this.theme().primary : '#22FFFFFF')
+            .border({ width: 0.6, color: this.mediaPlaying ? this.theme().primary : '#24FFFFFF' })
             .borderRadius(6)
             .accessibilityText(this.mediaPlaying ? '暂停' : '播放')
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
@@ -1726,7 +1468,7 @@ export struct TouchBarPanel {
           .borderRadius(1)
           .linearGradient({
             direction: GradientDirection.Right,
-            colors: [['#00E5FF', 0.0], [this.accentSolidHex, 0.55], ['#FF5CA8', 1.0]]
+            colors: [[this.effectiveAccentSolidHex(), 0.0], [hexWithAlpha(this.effectiveAccentSolidHex(), 0xCC), 0.6], ['#FF8AA5', 1.0]]
           })
       }
     }
@@ -1815,7 +1557,7 @@ export struct TouchBarPanel {
               color: slotAccentBorder(slot.accentColor, this.isSlotHighlighted(slot))
             })
             .shadow(this.isSlotHighlighted(slot)
-              ? { radius: 10, color: '#663D82FF', offsetX: 0, offsetY: 0 }
+              ? { radius: 10, color: hexWithAlpha(this.theme().primary, 0x66), offsetX: 0, offsetY: 0 }
               : { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 })
             .scale(this.isSlotHighlighted(slot) ? { x: 0.93, y: 0.93 } : { x: 1, y: 1 })
             .borderRadius(8)
@@ -1846,8 +1588,8 @@ export struct TouchBarPanel {
           .fontFeature('"tnum" 1')
       }
       .padding({ left: 8, right: 9, top: 5, bottom: 5 })
-      .backgroundColor('#1E3D82FF')
-      .border({ width: 0.6, color: '#383D82FF' })
+      .backgroundColor(hexWithAlpha(this.theme().primary, 0x20))
+      .border({ width: 0.6, color: hexWithAlpha(this.theme().primary, 0x42) })
       .borderRadius(8)
 
       Row({ space: 4 }) {
@@ -2019,14 +1761,14 @@ export struct TouchBarPanel {
                 StudioGlyph({
                   name: 'audio',
                   glyphSize: this.isPhone ? 16 : 17,
-                  color: '#3CE0FF'
+                  color: this.theme().primary
                 })
               }
                 .width(this.isPhone ? 28 : 30)
                 .height(this.isPhone ? 26 : 30)
                 .padding(0)
-                .backgroundColor('#2800C8FF')
-                .border({ width: 0.7, color: '#553D82FF' })
+                .backgroundColor(hexWithAlpha(this.theme().primary, 0x26))
+                .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x55) })
                 .borderRadius(8)
                 .accessibilityText('调节音量')
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -2036,7 +1778,7 @@ export struct TouchBarPanel {
                 StudioGlyph({
                   name: this.isMuted ? 'audio-off' : 'audio-low',
                   glyphSize: this.isPhone ? 16 : 17,
-                  color: this.isMuted ? '#FF6B81' : '#D4E4FF'
+                  color: this.isMuted ? '#FF6B81' : '#E5E3DF'
                 })
               }
                 .width(this.isPhone ? 28 : 30)
@@ -2080,7 +1822,7 @@ export struct TouchBarPanel {
             value: this.sliderKind === 'brightness' ? this.brightnessPct : this.volumePct,
             isMuted: this.isMuted,
             isPhone: this.isPhone,
-            reduceMotion: this.reduceMotion,
+            reduceMotion: this.effectiveReduceMotion(),
             keyboardHaptics: this.keyboardHaptics,
             onValueChange: (pct: number) => {
               this.applyFluidSliderValue(this.sliderKind, pct);
@@ -2099,16 +1841,16 @@ export struct TouchBarPanel {
     }
     .width('100%')
     .padding({ left: 8, right: 8, top: 5, bottom: 5 })
-    .backgroundColor('#0D0F14')
+    .backgroundColor('#151413')
     .linearGradient({
       direction: GradientDirection.Right,
       colors: [
-        [this.accentPrimaryGlow, 0.0],
-        [this.accentSecondaryGlow, 0.45],
-        ['#1800E5FF', 1.0]
+        [this.effectiveAccentPrimaryGlow(), 0.0],
+        [this.effectiveAccentSecondaryGlow(), 0.55],
+        ['#0A151413', 1.0]
       ]
     })
-    .border({ width: 0.85, color: '#2CFFFFFF' })
+    .border({ width: 0.85, color: '#24FFFFFF' })
     .borderRadius(13)
     .shadow({ radius: 16, color: '#38000000', offsetX: 0, offsetY: 4 })
     .flexShrink(0)

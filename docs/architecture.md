@@ -21,6 +21,9 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
                      优先级调度器 · GOP / IDR 恢复门控 · 四时间戳校时
 ```
 
+局域网视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理。移动端收到足够的分片后立即交帧，单独结算分片丢失情况。桌面端将 [UDP 反馈](./lan-protocol-v2.md) 与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
+首帧、切流和按请求恢复的关键帧由 `HostSession` 通过加密 TCP 调度。恢复时 `DeviceSession` 校验请求编号，再继续接收 UDP 差分帧。
+
 ### 核心设计原则
 
 1. **有线直连优先**：基于 USB-C AOA（Android Open Accessory）全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。

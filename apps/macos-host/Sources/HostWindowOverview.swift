@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 extension HostWindow {
-    // MARK: - Home Sidebar (本机 / 在线 / 离线)
+    // MARK: - Home Sidebar (本机 / 在线 N / 待连接 / 离线 N)
 
     private var offlinePairedDevices: [PairedDevice] {
         let pendingIDs = Set(state.pendingConnectDevices.map(\.id))
@@ -13,32 +13,22 @@ extension HostWindow {
 
     var homeSidebarContent: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                // Local host section
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("本机")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(StudioPalette.inkMuted)
-                        .padding(.horizontal, 10)
-
+            VStack(alignment: sidebarCollapsed ? .center : .leading, spacing: 14) {
+                // Local host
+                VStack(alignment: sidebarCollapsed ? .center : .leading, spacing: 4) {
+                    if !sidebarCollapsed {
+                        sectionHeaderLabel("本机")
+                    }
                     localHostDeviceRow
                 }
 
-                // Online client devices section
+                // Online
                 if !state.activeSessions.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("在线")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                            Text("\(state.activeSessions.count)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(StudioPalette.inkMuted)
+                    VStack(alignment: sidebarCollapsed ? .center : .leading, spacing: 4) {
+                        if !sidebarCollapsed {
+                            sectionHeaderLabel("在线", count: state.activeSessions.count)
                         }
-                        .padding(.horizontal, 10)
-
-                        VStack(spacing: 4) {
+                        VStack(spacing: 3) {
                             ForEach(state.activeSessions) { session in
                                 onlineDeviceRow(session)
                             }
@@ -46,21 +36,13 @@ extension HostWindow {
                     }
                 }
 
-                // Pending USB devices awaiting manual connect
+                // Pending
                 if !state.pendingConnectDevices.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("待连接设备")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                            Text("\(state.pendingConnectDevices.count)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(StudioPalette.inkMuted)
+                    VStack(alignment: sidebarCollapsed ? .center : .leading, spacing: 4) {
+                        if !sidebarCollapsed {
+                            sectionHeaderLabel("待连接", count: state.pendingConnectDevices.count)
                         }
-                        .padding(.horizontal, 10)
-
-                        VStack(spacing: 4) {
+                        VStack(spacing: 3) {
                             ForEach(state.pendingConnectDevices) { pending in
                                 pendingDeviceRow(pending)
                             }
@@ -68,21 +50,13 @@ extension HostWindow {
                     }
                 }
 
-                // Offline paired devices section
+                // Offline
                 if !offlinePairedDevices.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("离线")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(StudioPalette.inkMuted)
-                            Text("\(offlinePairedDevices.count)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(StudioPalette.inkMuted)
+                    VStack(alignment: sidebarCollapsed ? .center : .leading, spacing: 4) {
+                        if !sidebarCollapsed {
+                            sectionHeaderLabel("离线", count: offlinePairedDevices.count)
                         }
-                        .padding(.horizontal, 10)
-
-                        VStack(spacing: 4) {
+                        VStack(spacing: 3) {
                             ForEach(offlinePairedDevices) { device in
                                 offlineDeviceRow(device)
                             }
@@ -90,33 +64,64 @@ extension HostWindow {
                     }
                 }
 
-                if state.activeSessions.isEmpty && state.pendingConnectDevices.isEmpty && offlinePairedDevices.isEmpty {
+                if !sidebarCollapsed && state.activeSessions.isEmpty && state.pendingConnectDevices.isEmpty && offlinePairedDevices.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("等待设备连接")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(StudioPalette.inkSecondary)
-                        Text("打开设备上的桌伴副屏，再接上 USB 数据线。")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(StudioPalette.text2)
+                        Text("插入 USB 或点击左下角「+」扫码配对")
                             .font(.system(size: 11))
-                            .foregroundStyle(StudioPalette.inkMuted)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(StudioPalette.text3)
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 4)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
-            .padding(.bottom, 14)
+            .padding(.horizontal, sidebarCollapsed ? 6 : 8)
+            .padding(.top, 4)
+            .padding(.bottom, 12)
         }
     }
 
-    // MARK: - Home Right Canvas Pane (Minimalist Oink-style Topology)
+    private func sectionHeaderLabel(_ title: String, count: Int? = nil) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(StudioPalette.text3)
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(StudioPalette.text3)
+            }
+        }
+        .padding(.horizontal, 10)
+    }
+
+    // MARK: - Home Right Canvas Pane (Oink Well + Simplified Banners)
+
+    private var activeTopologySession: ActiveDisplaySessionState? {
+        if let lid = state.selectedLinkID, let match = state.activeSessions.first(where: { $0.linkID == lid }) {
+            return match
+        }
+        return state.activeSessions.first
+    }
 
     var homeCanvasPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            actionCalloutIfNeeded
+        let rightClickedSession = state.activeSessions.first { "tile:\($0.linkID)" == model.openDeviceMenuKey }
+        let tileMenuBinding = Binding<Bool>(
+            get: { rightClickedSession != nil },
+            set: { open in
+                if !open, let key = model.openDeviceMenuKey, key.hasPrefix("tile:") {
+                    model.openDeviceMenuKey = nil
+                    model.hoveredDropdownRowID = nil
+                }
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            compactBannerIfNeeded
             updateCalloutIfNeeded
-            audioErrorCalloutIfNeeded
 
             SpatialDisplayArrangerView(
                 interaction: model.topologyInteraction,
@@ -135,247 +140,135 @@ extension HostWindow {
                 onSelectPosition: setPosition,
                 onSelectSession: selectLink,
                 onSelectScalePreset: setLinkScalePreset,
+                onToggleMirror: {
+                    if let target = activeTopologySession {
+                        let nextMode: Int32 = (target.workMode == 3) ? 1 : 3
+                        setLinkWorkMode(target.linkID, nextMode)
+                    }
+                },
+                onOpenAddDevice: {
+                    model.navMode = .add
+                },
+                onRightClickSession: { linkID in
+                    selectLink(linkID)
+                    model.hoveredDropdownRowID = nil
+                    model.openDeviceMenuKey = "tile:\(linkID)"
+                },
                 onApplyLayout: applyDisplayLayout,
                 onRefreshDisplays: refreshDisplays
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .popover(isPresented: tileMenuBinding, arrowEdge: .bottom) {
+                if let session = rightClickedSession {
+                    let paired = state.pairedDevices.first { $0.id == session.deviceID }
+                    makeDeviceContextMenuView(
+                        menuKey: "tile:\(session.linkID)",
+                        deviceID: session.deviceID,
+                        displayName: session.deviceName,
+                        platform: session.platform,
+                        allowed: paired?.allowed ?? true,
+                        manualConnectOnly: paired?.manualConnectOnly ?? false,
+                        preferredPosition: paired?.preferredPosition ?? session.position,
+                        activeLinkID: session.linkID,
+                        activeSession: session,
+                        canReconnect: false
+                    )
+                }
+            }
         }
-        .padding(.top, 36)
-        .padding(.leading, 12)
-        .padding(.trailing, 16)
-        .padding(.bottom, 16)
+        .padding(.top, 4)
+        .padding(.leading, 8)
+        .padding(.trailing, 14)
+        .padding(.bottom, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
-    private var audioErrorCalloutIfNeeded: some View {
-        if let audioErr = state.audioError, !audioErr.isEmpty {
-            HStack(spacing: 10) {
-                StudioGlyph(name: "warning", size: 16)
-                    .foregroundStyle(StudioPalette.warning)
-                Text(audioErr)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.warningWash)
-            )
-        }
-    }
+    // MARK: - Simplified One-Line + One-Action Banner
 
     @ViewBuilder
-    private var actionCalloutIfNeeded: some View {
+    private var compactBannerIfNeeded: some View {
         let stopped = !state.serviceRunning
+        let missingScreen = !state.screenPermission
+        let missingInput = state.inputEnabled && !state.inputPermission
         let hasBlocked = (state.blockedDeviceName?.isEmpty == false) && !state.linked
         let hasManualDisconnect = !state.manuallyDisconnectedDeviceNames.isEmpty
         let hasPassiveDisconnect = !state.passivelyDisconnectedDeviceNames.isEmpty
-        let missingScreen = !state.screenPermission
-        let missingInput = state.inputEnabled && !state.inputPermission
 
         if stopped {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("串流服务当前处于停止状态")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("启动服务后将监听 USB 接入并按偏好创建虚拟显示器。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                }
-                Spacer(minLength: 10)
-                Button("启动串流服务") { setServiceRunning(true) }
-                    .buttonStyle(StudioPrimaryButtonStyle())
+            oneLineBanner(
+                tone: .neutral,
+                text: "串流服务已停止",
+                buttonTitle: "启动服务",
+                primary: true
+            ) { setServiceRunning(true) }
+        } else if missingScreen {
+            oneLineBanner(
+                tone: .warning,
+                text: state.needsRestart ? "屏幕录制已授权，请重启应用生效" : "需要屏幕录制权限以发送副屏画面",
+                buttonTitle: "前往授权",
+                primary: true
+            ) { openPermission(true) }
+        } else if missingInput {
+            oneLineBanner(
+                tone: .warning,
+                text: "需要辅助功能权限以接收副屏触控",
+                buttonTitle: "一键授权",
+                primary: true
+            ) { requestAccessibility(false) }
+        } else if let audioErr = state.audioError, !audioErr.isEmpty {
+            oneLineBanner(
+                tone: .warning,
+                text: audioErr,
+                buttonTitle: "音频设置",
+                primary: false
+            ) {
+                model.settingsSection = .audio
+                model.scrollTargetSection = .audio
+                model.navMode = .settings
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.subtleSurface)
-            )
         } else if hasBlocked, let blocked = state.blockedDeviceName {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已阻止连接：\(blocked)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("该设备已在左侧离线列表中设为禁止连接，可通过「更多」重新允许。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                }
-                Spacer(minLength: 10)
-                Button("刷新设备") { refreshDevices() }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.warningWash)
-            )
-        } else if !missingScreen && !missingInput && hasManualDisconnect {
-            let names = state.manuallyDisconnectedDeviceNames.joined(separator: "、")
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已手动断开连接：\(names)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("USB 数据线仍已接入，点击「重新连接」即可恢复投屏，无需拔插数据线。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 10)
-                Button("重新连接") { reconnectDevice(nil) }
-                    .buttonStyle(StudioPrimaryButtonStyle())
-                    .fixedSize()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.cardSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(StudioPalette.hairline, lineWidth: 1.0)
-            )
-        } else if !missingScreen && !missingInput && hasPassiveDisconnect {
-            let names = state.passivelyDisconnectedDeviceNames.joined(separator: "、")
-            let detail = (state.lastPassiveDisconnectError?.isEmpty == false) ? "（\(state.lastPassiveDisconnectError!)）" : ""
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("连接已意外断开：\(names)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text("USB 投屏会话已中断\(detail)，点击「重新连接」重新建立连接。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 10)
-                Button("重新连接") { reconnectDevice(nil) }
-                    .buttonStyle(StudioPrimaryButtonStyle())
-                    .fixedSize()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.warningWash)
-            )
-        } else if !missingScreen && !missingInput && state.faultKind != "none" && !state.faultTitle.isEmpty {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.faultTitle)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-                    Text(state.faultMessage)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 10)
-                HStack(spacing: 8) {
-                    if state.faultAction == "copy_stop_command" && !state.faultStopCommand.isEmpty {
-                        Button(model.copiedFaultStopCommand ? "已复制命令" : (state.faultActionLabel.isEmpty ? "复制停服命令" : state.faultActionLabel)) {
-                            copyText(state.faultStopCommand)
-                            model.copiedFaultStopCommand = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                model.copiedFaultStopCommand = false
-                            }
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                        .fixedSize()
-                        Button("重试") { retry() }
-                            .buttonStyle(StudioSecondaryButtonStyle())
-                            .fixedSize()
-                    } else if state.faultAction == "copy_diagnostic" {
-                        Button(model.copiedFaultSummary ? "已复制摘要" : "复制诊断摘要") {
-                            let summary = state.faultSummary.isEmpty ? state.diagnostic : state.faultSummary
-                            copyText(summary)
-                            model.copiedFaultSummary = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                model.copiedFaultSummary = false
-                            }
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                        .fixedSize()
-                    } else {
-                        Button(state.faultActionLabel.isEmpty ? "重新连接" : state.faultActionLabel) { retry() }
-                            .buttonStyle(StudioPrimaryButtonStyle())
-                            .fixedSize()
+            oneLineBanner(
+                tone: .warning,
+                text: "已屏蔽设备「\(blocked)」（右键离线设备可允许）",
+                buttonTitle: "刷新",
+                primary: false
+            ) { refreshDevices() }
+        } else if hasManualDisconnect {
+            oneLineBanner(
+                tone: .neutral,
+                text: "已断开 \(state.manuallyDisconnectedDeviceNames.joined(separator: "、"))",
+                buttonTitle: "重新连接",
+                primary: true
+            ) { reconnectDevice(nil) }
+        } else if hasPassiveDisconnect {
+            oneLineBanner(
+                tone: .warning,
+                text: "与 \(state.passivelyDisconnectedDeviceNames.joined(separator: "、")) 连接中断",
+                buttonTitle: "重新连接",
+                primary: true
+            ) { reconnectDevice(nil) }
+        } else if state.faultKind != "none" && !state.faultTitle.isEmpty {
+            if state.faultAction == "copy_stop_command" && !state.faultStopCommand.isEmpty {
+                oneLineBanner(
+                    tone: .warning,
+                    text: state.faultTitle,
+                    buttonTitle: model.copiedFaultStopCommand ? "已复制" : "复制停服命令",
+                    primary: true
+                ) {
+                    copyText(state.faultStopCommand)
+                    model.copiedFaultStopCommand = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        model.copiedFaultStopCommand = false
                     }
                 }
+            } else {
+                oneLineBanner(
+                    tone: state.faultIsWarning ? .warning : .neutral,
+                    text: state.faultTitle,
+                    buttonTitle: state.faultActionLabel.isEmpty ? "重新连接" : state.faultActionLabel,
+                    primary: true
+                ) { retry() }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(state.faultIsWarning ? StudioPalette.warningWash : StudioPalette.cardSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke(state.faultIsWarning ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
-            )
-        } else if missingScreen || missingInput || state.canRetry {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(missingScreen ? "需要屏幕录制权限" : (missingInput ? "需要辅助功能权限" : "连接维护"))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(StudioPalette.ink)
-
-                    Text(
-                        missingScreen
-                        ? (state.needsRestart ? "如已在系统设置中勾选，请重新打开桌伴副屏使其生效。" : "桌伴副屏需要截取扩展屏幕并编码传输至平板。")
-                        : (missingInput ? "开启触控回传需要辅助功能权限以注入鼠标与滚轮事件。" : "可手动重新握手 USB 通道并同步虚拟显示器。")
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(StudioPalette.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 10)
-
-                HStack(spacing: 8) {
-                    if missingScreen {
-                        Button("授权屏幕录制") { openPermission(true) }
-                            .buttonStyle(StudioPrimaryButtonStyle())
-                            .fixedSize()
-                    } else if missingInput {
-                        Button("一键获取") { requestAccessibility(false) }
-                            .buttonStyle(StudioPrimaryButtonStyle())
-                            .fixedSize()
-                        Button("重置旧授权") { requestAccessibility(true) }
-                            .buttonStyle(StudioSecondaryButtonStyle())
-                            .fixedSize()
-                    }
-
-                    if state.canRetry {
-                        if !missingScreen && !missingInput {
-                            Button("重新连接") { retry() }
-                                .buttonStyle(StudioPrimaryButtonStyle())
-                        } else {
-                            Button("重试") { retry() }
-                                .buttonStyle(StudioSecondaryButtonStyle())
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill((missingScreen || missingInput) ? StudioPalette.warningWash : StudioPalette.cardSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .stroke((missingScreen || missingInput) ? Color.clear : StudioPalette.hairline, lineWidth: 1.0)
-            )
         }
     }
 
@@ -385,46 +278,65 @@ extension HostWindow {
         let active = (u.phase == .available || u.phase == .downloading ||
                       u.phase == .verifying || u.phase == .installing)
         if active {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(u.availableVersion.map { "发现新版本 v\($0)" } ?? "软件更新")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(StudioPalette.ink)
-                        StudioStatusBadge(text: "v\(u.currentVersion) → v\(u.availableVersion ?? "")", tone: .accent)
-                    }
-                    Text(u.statusText)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(StudioPalette.inkSecondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 10)
-
+            let label = u.phase == .available
+                ? "发现新版本 v\(u.availableVersion ?? "")"
+                : "\(u.statusText) (\(Int((u.progress * 100.0).rounded()))%)"
+            oneLineBanner(
+                tone: .accent,
+                text: label,
+                buttonTitle: u.phase == .available ? "立即更新" : "查看详情",
+                primary: u.phase == .available
+            ) {
                 if u.phase == .available {
-                    Button("前往更新") {
-                        model.settingsSection = .updates
-                        model.rootMode = .settings
-                    }
-                    .buttonStyle(StudioSecondaryButtonStyle())
-
-                    Button("立即更新") {
-                        installUpdate()
-                    }
-                    .buttonStyle(StudioPrimaryButtonStyle())
+                    installUpdate()
                 } else {
-                    Text("\(Int((u.progress * 100.0).rounded()))%")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(StudioPalette.accent)
+                    model.settingsSection = .system
+                    model.scrollTargetSection = .system
+                    model.navMode = .settings
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .background(
-                RoundedRectangle(cornerRadius: StudioPalette.cardRadius, style: .continuous)
-                    .fill(StudioPalette.accentSoft)
-            )
         }
+    }
+
+    private func oneLineBanner(
+        tone: StudioTone,
+        text: String,
+        buttonTitle: String,
+        primary: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(tone.dot)
+                .frame(width: 7, height: 7)
+
+            Text(text)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(StudioPalette.text)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            if primary {
+                Button(buttonTitle, action: action)
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .fixedSize()
+            } else {
+                Button(buttonTitle, action: action)
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(tone.background)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(tone.border, lineWidth: 1.0)
+        )
     }
 }

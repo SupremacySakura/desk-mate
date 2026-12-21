@@ -116,6 +116,17 @@ export const STUDIO_GLYPHS: Array<StudioGlyphDefinition> = [
     fillPaths: []
   },
   {
+    name: 'keyboard',
+    strokePaths: [
+      'M4.5 6H19.5A2.5 2.5 0 0 1 22 8.5V15.5A2.5 2.5 0 0 1 19.5 18H4.5A2.5 2.5 0 0 1 2 15.5V8.5A2.5 2.5 0 0 1 4.5 6Z',
+      'M6.5 10h1',
+      'M11.5 10h1',
+      'M16.5 10h1',
+      'M7.5 14h9',
+    ],
+    fillPaths: []
+  },
+  {
     name: 'audio',
     strokePaths: [
       'M4.5 9.5h3l3.5-3v11l-3.5-3h-3z',

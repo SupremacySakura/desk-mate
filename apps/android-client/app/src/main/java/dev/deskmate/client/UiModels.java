@@ -37,6 +37,7 @@ import java.util.Locale;
 final class UiModels {
     enum Page {
         HOME,
+        PC_MODES,
         SETTINGS,
         DIAGNOSTICS,
         ABOUT,
@@ -47,9 +48,14 @@ final class UiModels {
 
     enum SettingsCategory {
         VIDEO("视频"),
-        DISPLAY("显示"),
-        INPUT("键鼠与触控"),
-        PERF("性能与调试"),
+        DISPLAY("画面"),
+        CONNECT("连接"),
+        TOUCH("触控"),
+        STYLUS("手写笔"),
+        AUDIO("音频"),
+        CLIPBOARD("剪贴板"),
+        APPEARANCE("界面"),
+        DIAGNOSTICS("诊断"),
         ABOUT("关于");
 
         final String title;
@@ -239,6 +245,15 @@ final class UiModels {
         double decoderOutAvgGapMs;
         double decoderOutMaxGapMs;
         long decoderFrames5s;
+        long decoderPushJitter2x;
+        long decoderPushJitter3x;
+        long decoderOutJitter2x;
+        long decoderOutJitter3x;
+        long decoderWinPushJitter2x;
+        long decoderWinPushJitter3x;
+        long decoderWinOutJitter2x;
+        long decoderWinOutJitter3x;
+        long decoderRecoveries;
         double decodeAvgMs = -1.0;
         double linkRttMs = -1.0;
         long decoderOpens;
@@ -264,6 +279,7 @@ final class UiModels {
         boolean hostSupportsHdr10;
         boolean hdrFallback8Bit;
         boolean hostSupportsClipboardSync;
+        boolean hostSupportsTextInput;
         boolean hostSupportsMicUplink;
         boolean micRequested;
         boolean micRemoteMuted;
@@ -276,10 +292,120 @@ final class UiModels {
         String trackpadBackend = "unknown";
         long inputCapabilities;
         boolean audioActive;
+        String transport = "none";
+        String lanIp = "";
+        String lanHostName = "";
+        String lanFingerprint = "";
+        double lanRttMs = -1.0;
+        double lanLossPct = 0.0;
+        long lanFecRecovered;
+        long lanUnrecoverable;
+        long lanBitrateKbps;
+        String lanError = "";
+        long streamId;
+        long sessionGeneration;
+        long clientReceiveFrames;
+        long clientReceiveWindowFrames;
+        long clientReceiveWindowElapsedNs;
+        double clientReceiveWindowFps;
+        long clientReceiveEpoch;
+        long clientReceiveRollbackCount;
+        boolean clientReceiveRollbackDetected;
+        long clientSubmitFrames;
+        long clientSubmitWindowFrames;
+        long clientSubmitWindowElapsedNs;
+        double clientSubmitWindowFps;
+        long clientSubmitEpoch;
+        long clientSubmitRollbackCount;
+        boolean clientSubmitRollbackDetected;
+        long clientRenderFrames;
+        long clientRenderWindowFrames;
+        long clientRenderWindowElapsedNs;
+        double clientRenderWindowFps;
+        long clientRenderEpoch;
+        long clientRenderRollbackCount;
+        boolean clientRenderRollbackDetected;
+        long keyframeCount;
+        long keyframeWindow;
+        long keyframeEpoch;
+        long keyframeRollbackCount;
+        boolean keyframeRollbackDetected;
+        long mftCongestion;
+        long mftCongestionWindow;
+        long idrReject;
+        long idrRejectWindow;
+        long idrRejectEpoch;
+        long idrRejectRollbackCount;
+        boolean idrRejectRollbackDetected;
+        long unrecoverable;
+        long unrecoverableWindow;
+        long unrecoverableEpoch;
+        long unrecoverableRollbackCount;
+        boolean unrecoverableRollbackDetected;
+        long udpBytesReceived;
+        long udpDataBytesReceived;
+        long udpFecBytesReceived;
+        long udpBytesWindow;
+        long udpDataBytesWindow;
+        long udpFecBytesWindow;
+        long tcpBytesReceived;
+        long tcpBytesSent;
+        long tcpBytesWindow;
+        long tcpFallbackFrames;
+        long tcpFallbackFramesWindow;
+        long tcpVideoFrames;
+        long tcpVideoFramesWindow;
+        double measuredBitrateKbps;
+        long targetBitrateKbps;
+        String targetBitrateSource = "client_max_cap";
+        long recoveryRequests;
+        long recoveryPeerRequests;
+        long recoveryCongestionRequests;
+        long recoveryClientRequests;
+        long recoveryCompleted;
+        long recoverySuperseded;
+        long recoveryPending;
+        long recoveryLastWaitNs;
+        long recoveryMaxWaitNs;
+        long recoveryEpoch;
+        String recoveryLastSource = "none";
+        long idrCooldownRejects;
+        boolean lastDisconnectValid;
+        String lastDisconnectReason = "";
+        long lastDisconnectGeneration;
+        long lastDisconnectLinkId;
+        long lastDisconnectAtUnixMs;
+        long reconnectAttempts;
+        long reconnectCompleted;
+        long reconnectLastDurationMs;
+        long reconnectMaxDurationMs;
+        String reconnectLastSource = "";
         String error = "";
     }
 
     private UiModels() {}
+
+    static boolean shouldReturnHomeOnDisconnect(String page,
+                                                boolean linkConnected,
+                                                boolean disconnected,
+                                                boolean lanSessionActive,
+                                                boolean displayReconnectPending) {
+        return ThemeTokens.shouldReturnHomeOnDisconnect(
+            page, linkConnected, disconnected, lanSessionActive, displayReconnectPending);
+    }
+
+    static boolean isDisplayReconnectGraceActive(boolean autoReconnectAttempted,
+                                                 boolean orientationReconnectPending,
+                                                 long reconnectStartedAtMs,
+                                                 long nowMs,
+                                                 long fallbackTimeoutMs) {
+        return ThemeTokens.isDisplayReconnectGraceActive(
+            autoReconnectAttempted,
+            orientationReconnectPending,
+            reconnectStartedAtMs,
+            nowMs,
+            fallbackTimeoutMs);
+    }
 
     static EngineSnapshot parseEngine(String json) {
         if (json == null || json.isEmpty() || "{}".equals(json)) {
@@ -313,6 +439,15 @@ final class UiModels {
             snap.decoderOutAvgGapMs = obj.optDouble("decoderOutAvgGapMs", 0.0);
             snap.decoderOutMaxGapMs = obj.optDouble("decoderOutMaxGapMs", 0.0);
             snap.decoderFrames5s = obj.optLong("decoderFrames5s", 0L);
+            snap.decoderPushJitter2x = obj.optLong("decoderPushJitter2x", 0L);
+            snap.decoderPushJitter3x = obj.optLong("decoderPushJitter3x", 0L);
+            snap.decoderOutJitter2x = obj.optLong("decoderOutJitter2x", 0L);
+            snap.decoderOutJitter3x = obj.optLong("decoderOutJitter3x", 0L);
+            snap.decoderWinPushJitter2x = obj.optLong("decoderWinPushJitter2x", 0L);
+            snap.decoderWinPushJitter3x = obj.optLong("decoderWinPushJitter3x", 0L);
+            snap.decoderWinOutJitter2x = obj.optLong("decoderWinOutJitter2x", 0L);
+            snap.decoderWinOutJitter3x = obj.optLong("decoderWinOutJitter3x", 0L);
+            snap.decoderRecoveries = obj.optLong("decoderRecoveries", 0L);
             snap.decodeAvgMs = obj.optDouble("decodeAvgMs", -1.0);
             snap.linkRttMs = obj.optDouble("linkRttMs", -1.0);
             snap.decoderOpens = obj.optLong("decoderOpens", 0L);
@@ -338,6 +473,7 @@ final class UiModels {
             snap.hostSupportsHdr10 = obj.optBoolean("hostSupportsHdr10", false);
             snap.hdrFallback8Bit = obj.optBoolean("hdrFallback8Bit", false);
             snap.hostSupportsClipboardSync = obj.optBoolean("hostSupportsClipboardSync", false);
+            snap.hostSupportsTextInput = obj.optBoolean("hostSupportsTextInput", false);
             snap.hostSupportsMicUplink = obj.optBoolean("hostSupportsMicUplink", false);
             snap.micRequested = obj.optBoolean("micRequested", false);
             snap.micRemoteMuted = obj.optBoolean("micRemoteMuted", false);
@@ -350,6 +486,94 @@ final class UiModels {
             snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
             snap.audioActive = obj.optBoolean("audioActive", false);
+            snap.transport = obj.optString("transport", "none");
+            snap.lanIp = obj.optString("lanIp", "");
+            snap.lanHostName = obj.optString("lanHostName", "");
+            snap.lanFingerprint = obj.optString("lanFingerprint", "");
+            snap.lanRttMs = obj.optDouble("lanRttMs", -1.0);
+            snap.lanLossPct = obj.optDouble("lanLossPct", 0.0);
+            snap.lanFecRecovered = obj.optLong("lanFecRecovered", 0L);
+            snap.lanUnrecoverable = obj.optLong("lanUnrecoverable", 0L);
+            snap.lanBitrateKbps = obj.optLong("lanBitrateKbps", 0L);
+            snap.lanError = obj.optString("lanError", "");
+            snap.streamId = obj.optLong("streamId", 0L);
+            snap.sessionGeneration = obj.optLong("sessionGeneration", 0L);
+            snap.clientReceiveFrames = obj.optLong("clientReceiveFrames", 0L);
+            snap.clientReceiveWindowFrames = obj.optLong("clientReceiveWindowFrames", 0L);
+            snap.clientReceiveWindowElapsedNs = obj.optLong("clientReceiveWindowElapsedNs", 0L);
+            snap.clientReceiveWindowFps = obj.optDouble("clientReceiveWindowFps", 0.0);
+            snap.clientReceiveEpoch = obj.optLong("clientReceiveEpoch", 0L);
+            snap.clientReceiveRollbackCount = obj.optLong("clientReceiveRollbackCount", 0L);
+            snap.clientReceiveRollbackDetected = obj.optBoolean("clientReceiveRollbackDetected", false);
+            snap.clientSubmitFrames = obj.optLong("clientSubmitFrames", 0L);
+            snap.clientSubmitWindowFrames = obj.optLong("clientSubmitWindowFrames", 0L);
+            snap.clientSubmitWindowElapsedNs = obj.optLong("clientSubmitWindowElapsedNs", 0L);
+            snap.clientSubmitWindowFps = obj.optDouble("clientSubmitWindowFps", 0.0);
+            snap.clientSubmitEpoch = obj.optLong("clientSubmitEpoch", 0L);
+            snap.clientSubmitRollbackCount = obj.optLong("clientSubmitRollbackCount", 0L);
+            snap.clientSubmitRollbackDetected = obj.optBoolean("clientSubmitRollbackDetected", false);
+            snap.clientRenderFrames = obj.optLong("clientRenderFrames", 0L);
+            snap.clientRenderWindowFrames = obj.optLong("clientRenderWindowFrames", 0L);
+            snap.clientRenderWindowElapsedNs = obj.optLong("clientRenderWindowElapsedNs", 0L);
+            snap.clientRenderWindowFps = obj.optDouble("clientRenderWindowFps", 0.0);
+            snap.clientRenderEpoch = obj.optLong("clientRenderEpoch", 0L);
+            snap.clientRenderRollbackCount = obj.optLong("clientRenderRollbackCount", 0L);
+            snap.clientRenderRollbackDetected = obj.optBoolean("clientRenderRollbackDetected", false);
+            snap.keyframeCount = obj.optLong("keyframeCount", 0L);
+            snap.keyframeWindow = obj.optLong("keyframeWindow", 0L);
+            snap.keyframeEpoch = obj.optLong("keyframeEpoch", 0L);
+            snap.keyframeRollbackCount = obj.optLong("keyframeRollbackCount", 0L);
+            snap.keyframeRollbackDetected = obj.optBoolean("keyframeRollbackDetected", false);
+            snap.mftCongestion = obj.optLong("mftCongestion", 0L);
+            snap.mftCongestionWindow = obj.optLong("mftCongestionWindow", 0L);
+            snap.idrReject = obj.optLong("idrReject", 0L);
+            snap.idrRejectWindow = obj.optLong("idrRejectWindow", 0L);
+            snap.idrRejectEpoch = obj.optLong("idrRejectEpoch", 0L);
+            snap.idrRejectRollbackCount = obj.optLong("idrRejectRollbackCount", 0L);
+            snap.idrRejectRollbackDetected = obj.optBoolean("idrRejectRollbackDetected", false);
+            snap.unrecoverable = obj.optLong("unrecoverable", 0L);
+            snap.unrecoverableWindow = obj.optLong("unrecoverableWindow", 0L);
+            snap.unrecoverableEpoch = obj.optLong("unrecoverableEpoch", 0L);
+            snap.unrecoverableRollbackCount = obj.optLong("unrecoverableRollbackCount", 0L);
+            snap.unrecoverableRollbackDetected = obj.optBoolean("unrecoverableRollbackDetected", false);
+            snap.udpBytesReceived = obj.optLong("udpBytesReceived", 0L);
+            snap.udpDataBytesReceived = obj.optLong("udpDataBytesReceived", 0L);
+            snap.udpFecBytesReceived = obj.optLong("udpFecBytesReceived", 0L);
+            snap.udpBytesWindow = obj.optLong("udpBytesWindow", 0L);
+            snap.udpDataBytesWindow = obj.optLong("udpDataBytesWindow", 0L);
+            snap.udpFecBytesWindow = obj.optLong("udpFecBytesWindow", 0L);
+            snap.tcpBytesReceived = obj.optLong("tcpBytesReceived", 0L);
+            snap.tcpBytesSent = obj.optLong("tcpBytesSent", 0L);
+            snap.tcpBytesWindow = obj.optLong("tcpBytesWindow", 0L);
+            snap.tcpFallbackFrames = obj.optLong("tcpFallbackFrames", 0L);
+            snap.tcpFallbackFramesWindow = obj.optLong("tcpFallbackFramesWindow", 0L);
+            snap.tcpVideoFrames = obj.optLong("tcpVideoFrames", 0L);
+            snap.tcpVideoFramesWindow = obj.optLong("tcpVideoFramesWindow", 0L);
+            snap.measuredBitrateKbps = obj.optDouble("measuredBitrateKbps", 0.0);
+            snap.targetBitrateKbps = obj.optLong("targetBitrateKbps", 0L);
+            snap.targetBitrateSource = obj.optString("targetBitrateSource", "client_max_cap");
+            snap.recoveryRequests = obj.optLong("recoveryRequests", 0L);
+            snap.recoveryPeerRequests = obj.optLong("recoveryPeerRequests", 0L);
+            snap.recoveryCongestionRequests = obj.optLong("recoveryCongestionRequests", 0L);
+            snap.recoveryClientRequests = obj.optLong("recoveryClientRequests", 0L);
+            snap.recoveryCompleted = obj.optLong("recoveryCompleted", 0L);
+            snap.recoverySuperseded = obj.optLong("recoverySuperseded", 0L);
+            snap.recoveryPending = obj.optLong("recoveryPending", 0L);
+            snap.recoveryLastWaitNs = obj.optLong("recoveryLastWaitNs", 0L);
+            snap.recoveryMaxWaitNs = obj.optLong("recoveryMaxWaitNs", 0L);
+            snap.recoveryEpoch = obj.optLong("recoveryEpoch", 0L);
+            snap.recoveryLastSource = obj.optString("recoveryLastSource", "none");
+            snap.idrCooldownRejects = obj.optLong("idrCooldownRejects", 0L);
+            snap.lastDisconnectValid = obj.optBoolean("lastDisconnectValid", false);
+            snap.lastDisconnectReason = obj.optString("lastDisconnectReason", "");
+            snap.lastDisconnectGeneration = obj.optLong("lastDisconnectGeneration", 0L);
+            snap.lastDisconnectLinkId = obj.optLong("lastDisconnectLinkId", 0L);
+            snap.lastDisconnectAtUnixMs = obj.optLong("lastDisconnectAtUnixMs", 0L);
+            snap.reconnectAttempts = obj.optLong("reconnectAttempts", 0L);
+            snap.reconnectCompleted = obj.optLong("reconnectCompleted", 0L);
+            snap.reconnectLastDurationMs = obj.optLong("reconnectLastDurationMs", 0L);
+            snap.reconnectMaxDurationMs = obj.optLong("reconnectMaxDurationMs", 0L);
+            snap.reconnectLastSource = obj.optString("reconnectLastSource", "");
             snap.error = obj.optString("error", "");
             return snap;
         } catch (Exception ignored) {
@@ -968,7 +1192,20 @@ final class UiModels {
         return divider;
     }
 
+    private static volatile boolean reduceMotionOverride;
+
+    static void setReduceMotion(boolean enabled) {
+        reduceMotionOverride = enabled;
+    }
+
+    static boolean isReduceMotion() {
+        return reduceMotionOverride;
+    }
+
     static boolean areAnimationsEnabled(Context context) {
+        if (reduceMotionOverride) {
+            return false;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             return ValueAnimator.areAnimatorsEnabled();
         }

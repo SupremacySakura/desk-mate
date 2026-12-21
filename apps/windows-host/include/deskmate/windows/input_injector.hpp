@@ -1,6 +1,8 @@
 #pragma once
 
 #include "deskmate/protocol.hpp"
+#include "deskmate/session.hpp"
+#include "deskmate/windows/multi_finger_gesture.hpp"
 
 #include <array>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -154,14 +157,7 @@ struct SyntheticTouchFrameItem {
 [[nodiscard]] std::vector<SyntheticPenFrameSpec> plan_synthetic_pen_frames(
     bool prev_in_range, bool prev_in_contact, const PenContactSample& sample);
 
-enum class ShortcutKey {
-  ZoomIn,         // Ctrl + '='
-  ZoomOut,        // Ctrl + '-'
-  PrevDesktop,    // Ctrl + Win + Left
-  NextDesktop,    // Ctrl + Win + Right
-  TaskView,       // Win + Tab
-  ShowDesktop,    // Win + D
-};
+// ShortcutKey is defined in multi_finger_gesture.hpp.
 
 struct UipiSignalCallbacks {
   bool self_elevated{false};
@@ -225,6 +221,58 @@ class TouchInputSink {
 };
 
 [[nodiscard]] std::unique_ptr<TouchInputSink> make_win32_touch_sink();
+[[nodiscard]] std::vector<std::uint16_t> utf8_to_utf16_code_units(
+    std::string_view utf8);
+[[nodiscard]] bool inject_text_input(std::string_view utf8);
+
+// Dispatches mixed ordered input/text and pen batches in FIFO order while
+// re-evaluating `can_inject_now()` immediately before every single item.
+template <typename CanInjectFn, typename InjectInputFn, typename InjectTextFn,
+          typename InjectPenFn>
+bool dispatch_ordered_input_and_pen_batch(
+    const std::vector<deskmate::protocol::OrderedHostInputItem>& ordered_batch,
+    const std::vector<deskmate::protocol::PenInputEvent>& pen_batch,
+    CanInjectFn&& can_inject_now, InjectInputFn&& inject_input,
+    InjectTextFn&& inject_text, InjectPenFn&& inject_pen) {
+  bool injected_pointer = false;
+  std::size_t ord_idx = 0;
+  std::size_t pen_idx = 0;
+  while (ord_idx < ordered_batch.size() && pen_idx < pen_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    if (ordered_batch[ord_idx].is_text) {
+      inject_text(ordered_batch[ord_idx++].text.text);
+    } else if (ordered_batch[ord_idx].input.timestamp_us <=
+               pen_batch[pen_idx].timestamp_us) {
+      inject_input(ordered_batch[ord_idx++].input);
+      injected_pointer = true;
+    } else {
+      inject_pen(pen_batch[pen_idx++]);
+      injected_pointer = true;
+    }
+  }
+  while (ord_idx < ordered_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    const auto& item = ordered_batch[ord_idx++];
+    if (item.is_text) {
+      inject_text(item.text.text);
+    } else {
+      inject_input(item.input);
+      injected_pointer = true;
+    }
+  }
+  while (pen_idx < pen_batch.size()) {
+    if (!can_inject_now()) {
+      return injected_pointer;
+    }
+    inject_pen(pen_batch[pen_idx++]);
+    injected_pointer = true;
+  }
+  return injected_pointer;
+}
 
 // Translates normalized client touch/scroll/key events into Windows input via
 // the 4 selectable interaction modes (Compatible Gestures, Single-Touch Only,
@@ -244,6 +292,14 @@ class InputInjector {
 
   void set_mode(TouchInputMode mode);
   [[nodiscard]] TouchInputMode mode() const { return mode_; }
+  void set_multi_finger_gesture_mode(MultiFingerGestureMode mode);
+  [[nodiscard]] MultiFingerGestureMode multi_finger_gesture_mode() const noexcept {
+    return multi_finger_gesture_mode_;
+  }
+  void set_game_touch_multi_finger_gestures(bool enabled);
+  [[nodiscard]] bool game_touch_multi_finger_gestures() const noexcept {
+    return game_touch_multi_finger_gestures_;
+  }
   void set_drawing_tablet_mode(bool enabled);
   [[nodiscard]] bool drawing_tablet_mode() const { return drawing_tablet_mode_; }
   [[nodiscard]] TouchCapabilityStatus capability_status() const;
@@ -299,7 +355,8 @@ class InputInjector {
   bool evaluate_single_touch_only(double now);
   bool evaluate_game_touch(double now);
   bool handle_two_finger_frame(bool use_trackpad_cursor, double now);
-  bool handle_multi_finger_swipe(int count);
+  bool handle_multi_finger_swipe(int count, double now);
+  void end_multi_finger_drag_if_active();
   void commit_single_press_if_needed(double now);
   void commit_game_single_press(double now);
   void flush_pending_game_release();
@@ -322,6 +379,10 @@ class InputInjector {
   TouchInputSink* sink_{};
   std::unique_ptr<TrackpadEngine> trackpad_;
   TouchInputMode mode_{TouchInputMode::CompatibleGestures};
+  MultiFingerGestureMode multi_finger_gesture_mode_{
+      MultiFingerGestureMode::ThreeOrFourFingers};
+  bool game_touch_multi_finger_gestures_{false};
+  MultiFingerGestureRouter multi_finger_router_;
 
   std::map<int, ActiveContact> contacts_;
   std::vector<int> frame_touched_ids_;
@@ -372,10 +433,7 @@ class InputInjector {
   double scroll_rem_y_{0.0};
 
   bool multi_swipe_active_{false};
-  int multi_swipe_finger_count_{0};
-  float multi_swipe_start_cx_{};
-  float multi_swipe_start_cy_{};
-  bool multi_swipe_triggered_{false};
+  bool multi_finger_dragging_{false};
 
   bool native_touch_active_{false};
   bool canvas_touch_active_{false};

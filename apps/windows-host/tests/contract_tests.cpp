@@ -1,4 +1,6 @@
+#include "../src/capture_encoder_async.hpp"
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
@@ -12,6 +14,9 @@
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
+#include "deskmate/windows/qr_encoder.hpp"
+#include "deskmate/windows/studio_ui_model.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/uipi_guard.hpp"
@@ -29,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -36,6 +42,27 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace deskmate::windows {
+
+struct VirtualDisplayManagerTestAccess {
+  using DriverHooks = VirtualDisplayManager::DriverHooks;
+
+  static void use_driver(VirtualDisplayManager& manager, const DriverHooks& hooks) {
+    manager.driver_hooks_ = &hooks;
+  }
+
+  static int mtt_display_count(const VirtualDisplayManager& manager) {
+    std::lock_guard lock(manager.mutex_);
+    return manager.mtt_managed_count_;
+  }
+};
+
+}  // namespace deskmate::windows
 
 namespace {
 
@@ -790,6 +817,8 @@ void test_session_link_oversized_keyframe_requests_local_idr() {
   CHECK(link.stats().frames_sent == 0U);
   CHECK(link.stats().frames_dropped == 1U);
   CHECK(link.consume_local_keyframe_request());
+  CHECK(link.local_keyframe_request_source() ==
+        deskmate::platform::RecoveryRequestSource::QueueOverflow);
   CHECK(!link.consume_local_keyframe_request());
 
   // While drop_until_keyframe_ remains true, consume_local_keyframe_request()
@@ -1127,6 +1156,467 @@ void test_display_path_activation_planner() {
   };
   plan = plan_display_path_activation(extended, true);
   CHECK(!plan.changed);
+
+  // QDC_ALL_PATHS returns the Cartesian product (source x target) for each
+  // adapter. A single inactive virtual target listed on many source rows must
+  // be activated on exactly one row; every other row stays inactive.
+  std::vector<DisplayPathState> cartesian_inactive{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 3, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_inactive, true);
+  CHECK(plan.changed);
+  int active_virtual_rows = 0;
+  for (const auto& p : plan.paths) {
+    if (p.kind == DisplayPathKind::Virtual && p.active) {
+      ++active_virtual_rows;
+    }
+  }
+  CHECK(active_virtual_rows == 1);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(!plan.paths[4].active);
+
+  // An already-active virtual target must not be activated again through its
+  // other (inactive) source rows.
+  std::vector<DisplayPathState> cartesian_already_active{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_already_active, true);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+
+  // Multiple inactive virtual targets plus an inactive physical panel: only
+  // the virtual targets are activated, each exactly once.
+  std::vector<DisplayPathState> multi_virtual{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 11, 0, false, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 1, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(multi_virtual, true);
+  CHECK(plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(plan.paths[4].active);
+  CHECK(!plan.paths[5].active);
+  CHECK(plan.paths[2].source_id != plan.paths[4].source_id);
+
+  // A duplicate inactive virtual target with target_available=false must
+  // never be activated on any row.
+  std::vector<DisplayPathState> unavailable_duplicates{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+  };
+  unavailable_duplicates[1].target_available = false;
+  unavailable_duplicates[2].target_available = false;
+  plan = plan_display_path_activation(unavailable_duplicates, true);
+  CHECK(!plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+}
+
+void test_parsec_failed_display_survives_disconnect_and_reconnects() {
+  using namespace deskmate::windows;
+  constexpr std::uint64_t healthy_link = 100;
+  constexpr std::uint64_t failed_link = 101;
+  int add_calls = 0;
+  bool remove_fails = true;
+  bool update_fails = false;
+  std::vector<std::uint16_t> removed_indices;
+  const auto test_thread = std::this_thread::get_id();
+  std::mutex keepalive_mutex;
+  std::condition_variable keepalive_cv;
+  int keepalive_updates = 0;
+  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
+      .add_parsec = [&] { return ++add_calls; },
+      .remove_parsec = [&](std::uint16_t index, std::uint32_t& error) {
+        removed_indices.push_back(index);
+        error = remove_fails ? 5 : 0;
+        return !remove_fails;
+      },
+      .update_parsec = [&](std::uint32_t& error) {
+        if (std::this_thread::get_id() != test_thread) {
+          {
+            std::lock_guard lock(keepalive_mutex);
+            ++keepalive_updates;
+          }
+          keepalive_cv.notify_one();
+          return true;
+        }
+        error = update_fails ? 31 : 0;
+        return !update_fails;
+      },
+      .mtt_available = [] { return false; },
+      .set_mtt_count = {},
+      .expose_monitor = [&] {
+        MonitorInfo monitor;
+        if (add_calls == 1) {
+          monitor.handle = 42;
+          monitor.is_virtual = true;
+          monitor.name = "Healthy Parsec monitor";
+        }
+        return monitor;
+      },
+  };
+  VirtualDisplayManager manager;
+  VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+  std::string log;
+  CHECK(manager.create_display(healthy_link, 1920, 1080, 60, log) == 42);
+  CHECK(manager.create_display(failed_link, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("回滚失败") != std::string::npos);
+  CHECK(log.find("Win32=5") != std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Retained);
+  CHECK(log.find("VDD_IOCTL_REMOVE 失败，Win32=5") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(removed_indices.size() == 2);
+  CHECK(removed_indices.back() == parsec_vdd_index_wire(2));
+
+  {
+    std::unique_lock lock(keepalive_mutex);
+    const int before = keepalive_updates;
+    CHECK(keepalive_cv.wait_for(lock, std::chrono::seconds(2),
+                               [&] { return keepalive_updates > before; }));
+  }
+  for (const std::uint64_t reconnect_link : {102, 103}) {
+    // Exercise the explicit retry entry point so the blocker must be the
+    // retained instance even after the cooldown is cleared.
+    manager.reset_create_backoff();
+    CHECK(manager.create_display(reconnect_link, 1920, 1080, 60, log) == 0);
+    CHECK(log.find("其他连接遗留") != std::string::npos);
+    CHECK(add_calls == 2);
+    CHECK(manager.has_managed_display(failed_link));
+    CHECK(manager.monitor_for_link(healthy_link) == 42);
+    CHECK(manager.destroy_display(reconnect_link, log) ==
+          VirtualDisplayDestroyResult::NotManaged);
+  }
+
+  log.clear();
+  CHECK(manager.verify_and_recover_after_resume({}, log).empty());
+  CHECK(log.find("resume cleanup failed; retained link=101") != std::string::npos);
+  CHECK(log.find("VDD_IOCTL_REMOVE 失败，Win32=5") != std::string::npos);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(manager.has_managed_display(healthy_link));
+  CHECK(manager.create_display(104, 1920, 1080, 60, log) == 0);
+  CHECK(add_calls == 2);
+
+  remove_fails = false;
+  update_fails = true;
+  const auto removes_before_update_failure = removed_indices.size();
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Retained);
+  CHECK(manager.has_managed_display(failed_link));
+  CHECK(log.find("VDD_IOCTL_UPDATE 失败，Win32=31") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+  CHECK(removed_indices.size() == removes_before_update_failure + 1);
+  update_fails = false;
+  CHECK(manager.destroy_display(failed_link, log) ==
+        VirtualDisplayDestroyResult::Removed);
+  CHECK(removed_indices.size() == removes_before_update_failure + 1);
+  CHECK(!manager.has_managed_display(failed_link));
+  CHECK(manager.destroy_display(healthy_link, log) ==
+        VirtualDisplayDestroyResult::Removed);
+  CHECK(!manager.has_managed_display(healthy_link));
+  CHECK(manager.create_display(105, 1920, 1080, 60, log) == 0);
+  CHECK(add_calls == 3);
+  CHECK(log.find("已回滚") != std::string::npos);
+  CHECK(!manager.has_managed_display(105));
+}
+
+void test_mtt_failed_cleanup_preserves_count_after_resume() {
+  using namespace deskmate::windows;
+  bool command_fails = false;
+  bool expose_monitor = true;
+  std::vector<int> requests;
+  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
+      .add_parsec = [] { return std::nullopt; },
+      .remove_parsec = {},
+      .update_parsec = {},
+      .mtt_available = [] { return true; },
+      .set_mtt_count = [&](int count, std::string& response, std::uint32_t& error) {
+        requests.push_back(count);
+        response = command_fails ? "ERR busy" : "OK";
+        return mtt_vdd_response_succeeded(response, error);
+      },
+      .expose_monitor = [&] {
+        MonitorInfo monitor;
+        if (expose_monitor) {
+          monitor.handle = 42;
+          monitor.is_virtual = true;
+          monitor.name = "Healthy MttVDD monitor";
+        } else {
+          command_fails = true;
+        }
+        return monitor;
+      },
+  };
+  VirtualDisplayManager manager;
+  VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+  std::string log;
+  CHECK(manager.create_display(1, 1920, 1080, 60, log) == 42);
+  expose_monitor = false;
+  CHECK(manager.create_display(2, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("回滚失败") != std::string::npos);
+  CHECK(manager.has_managed_display(2));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(manager.destroy_display(2, log) == VirtualDisplayDestroyResult::Retained);
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(log.find("SETDISPLAYCOUNT 失败，Win32=13") != std::string::npos);
+  CHECK(log.find("ERR busy") != std::string::npos);
+  CHECK(log.find("已移除") == std::string::npos);
+  CHECK(log.find("已回滚") == std::string::npos);
+
+  log.clear();
+  CHECK(manager.verify_and_recover_after_resume({}, log).empty());
+  CHECK(manager.has_managed_display(2));
+  CHECK(manager.has_managed_display(1));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 2);
+  CHECK(log.find("resume cleanup failed; retained link=2") != std::string::npos);
+  CHECK(log.find("ERR busy") != std::string::npos);
+  manager.reset_create_backoff();
+  CHECK(manager.create_display(3, 1920, 1080, 60, log) == 0);
+  CHECK(log.find("其他连接遗留") != std::string::npos);
+  CHECK((requests == std::vector<int>{1, 2, 1, 1, 1, 1}));
+
+  command_fails = false;
+  CHECK(manager.destroy_display(2, log) == VirtualDisplayDestroyResult::Removed);
+  CHECK(!manager.has_managed_display(2));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 1);
+  CHECK(requests.back() == 1);
+  log.clear();
+  CHECK((manager.verify_and_recover_after_resume({}, log) ==
+         std::vector<std::uint64_t>{1}));
+  CHECK(!manager.has_managed_display(1));
+  CHECK(VirtualDisplayManagerTestAccess::mtt_display_count(manager) == 0);
+  CHECK(requests.back() == 0);
+}
+
+void test_virtual_display_rollback_and_backoff_helpers() {
+  CHECK(deskmate::windows::virtual_display_retry_blocked(true, 0));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(true, 42));
+  CHECK(!deskmate::windows::virtual_display_retry_blocked(false, 0));
+  std::uint32_t response_error = 99;
+  CHECK(deskmate::windows::mtt_vdd_response_succeeded("OK\n", response_error));
+  CHECK(response_error == 0);
+  using namespace deskmate::windows;
+  auto command = evaluate_mtt_vdd_command_result(false, 4, 0, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 3, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, false, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "ERR busy\n");
+  CHECK(!command.succeeded && command.error_code == 13);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error, false));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error));
+  CHECK(response_error == 232);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("ERR busy\n", response_error));
+  CHECK(response_error == 13);
+  CHECK(!deskmate::windows::mtt_vdd_response_succeeded("err invalid\n", response_error));
+  CHECK(response_error == 13);
+  using namespace deskmate::windows;
+
+  // Parsec VDD expects the 16-bit instance index in big-endian byte order.
+  CHECK(parsec_vdd_index_wire(0x0000) == 0x0000);
+  CHECK(parsec_vdd_index_wire(0x0001) == 0x0100);
+  CHECK(parsec_vdd_index_wire(0x0102) == 0x0201);
+  CHECK(parsec_vdd_index_wire(0x1234) == 0x3412);
+
+  // Failure attribution: missing driver vs installed driver whose path
+  // activation / new monitor exposure failed must be distinct.
+  const std::string missing_driver = virtual_display_create_failure_text(false);
+  const std::string exposure_failed =
+      virtual_display_create_failure_text(true);
+  CHECK(missing_driver.find("未检测到") != std::string::npos);
+  CHECK(exposure_failed.find("未检测到") == std::string::npos);
+  CHECK(exposure_failed.find("已安装") != std::string::npos);
+  CHECK(exposure_failed.find("回滚") != std::string::npos);
+  CHECK(exposure_failed.find("已回滚") == std::string::npos);
+
+  // Rollback decisions are pure and are called by the real Parsec VDD and
+  // MttVDD failure paths. Only a fully successful cleanup may drop the
+  // managed entry and report success; any failure must preserve tracking.
+  VirtualDisplayRollbackInput parsec_ok;
+  parsec_ok.backend = VirtualDisplayBackend::ParsecVdd;
+  parsec_ok.instance_tracked = true;
+  parsec_ok.handle_available = true;
+  parsec_ok.remove_ok = true;
+  parsec_ok.update_ok = true;
+  parsec_ok.parsec_index = 3;
+  const VirtualDisplayRollbackDecision parsec_ok_decision =
+      decide_virtual_display_rollback(parsec_ok);
+  CHECK(parsec_ok_decision.attempted);
+  CHECK(parsec_ok_decision.erase_managed);
+  CHECK(!parsec_ok_decision.keep_managed);
+  CHECK(parsec_ok_decision.rolled_back);
+  CHECK(parsec_ok_decision.log_suffix.find("已回滚该实例") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_REMOVE") !=
+        std::string::npos);
+  CHECK(parsec_ok_decision.log_suffix.find("VDD_IOCTL_UPDATE") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_remove_failed = parsec_ok;
+  parsec_remove_failed.remove_ok = false;
+  parsec_remove_failed.remove_error_code = 5;
+  const VirtualDisplayRollbackDecision parsec_remove_failed_decision =
+      decide_virtual_display_rollback(parsec_remove_failed);
+  CHECK(parsec_remove_failed_decision.attempted);
+  CHECK(!parsec_remove_failed_decision.erase_managed);
+  CHECK(parsec_remove_failed_decision.keep_managed);
+  CHECK(!parsec_remove_failed_decision.rolled_back);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("保留在托管列表中") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("Win32=5") !=
+        std::string::npos);
+  CHECK(parsec_remove_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+  CHECK((exposure_failed + parsec_remove_failed_decision.log_suffix)
+            .find("已回滚") == std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_update_failed = parsec_ok;
+  parsec_update_failed.update_ok = false;
+  parsec_update_failed.update_error_code = 31;
+  const VirtualDisplayRollbackDecision parsec_update_failed_decision =
+      decide_virtual_display_rollback(parsec_update_failed);
+  CHECK(!parsec_update_failed_decision.erase_managed);
+  CHECK(parsec_update_failed_decision.keep_managed);
+  CHECK(!parsec_update_failed_decision.rolled_back);
+  CHECK(parsec_update_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("Win32=31") !=
+        std::string::npos);
+  CHECK(parsec_update_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_no_handle = parsec_ok;
+  parsec_no_handle.handle_available = false;
+  const VirtualDisplayRollbackDecision parsec_no_handle_decision =
+      decide_virtual_display_rollback(parsec_no_handle);
+  CHECK(!parsec_no_handle_decision.attempted);
+  CHECK(!parsec_no_handle_decision.erase_managed);
+  CHECK(parsec_no_handle_decision.keep_managed);
+  CHECK(!parsec_no_handle_decision.rolled_back);
+  CHECK(parsec_no_handle_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("句柄不可用") !=
+        std::string::npos);
+  CHECK(parsec_no_handle_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput parsec_untracked = parsec_ok;
+  parsec_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision parsec_untracked_decision =
+      decide_virtual_display_rollback(parsec_untracked);
+  CHECK(!parsec_untracked_decision.attempted);
+  CHECK(!parsec_untracked_decision.erase_managed);
+  CHECK(!parsec_untracked_decision.keep_managed);
+  CHECK(!parsec_untracked_decision.rolled_back);
+  CHECK(parsec_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(parsec_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_ok;
+  mtt_ok.backend = VirtualDisplayBackend::MttVdd;
+  mtt_ok.instance_tracked = true;
+  mtt_ok.mtt_command_ok = true;
+  mtt_ok.mtt_count_before = 3;
+  const VirtualDisplayRollbackDecision mtt_ok_decision =
+      decide_virtual_display_rollback(mtt_ok);
+  CHECK(mtt_ok_decision.attempted);
+  CHECK(mtt_ok_decision.erase_managed);
+  CHECK(!mtt_ok_decision.keep_managed);
+  CHECK(mtt_ok_decision.decrement_mtt_count);
+  CHECK(mtt_ok_decision.rolled_back);
+  CHECK(mtt_ok_decision.mtt_count_after == 2);
+  CHECK(mtt_ok_decision.log_suffix.find("已回滚") != std::string::npos);
+  CHECK(mtt_ok_decision.log_suffix.find("SETDISPLAYCOUNT 2") !=
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_failed = mtt_ok;
+  mtt_failed.mtt_command_ok = false;
+  mtt_failed.mtt_error_code = 109;
+  mtt_failed.mtt_response = "ERR busy";
+  const VirtualDisplayRollbackDecision mtt_failed_decision =
+      decide_virtual_display_rollback(mtt_failed);
+  CHECK(mtt_failed_decision.attempted);
+  CHECK(!mtt_failed_decision.erase_managed);
+  CHECK(mtt_failed_decision.keep_managed);
+  CHECK(!mtt_failed_decision.decrement_mtt_count);
+  CHECK(!mtt_failed_decision.rolled_back);
+  CHECK(mtt_failed_decision.mtt_count_after == 3);
+  CHECK(mtt_failed_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("Win32=109") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("ERR busy") !=
+        std::string::npos);
+  CHECK(mtt_failed_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  VirtualDisplayRollbackInput mtt_untracked = mtt_ok;
+  mtt_untracked.instance_tracked = false;
+  const VirtualDisplayRollbackDecision mtt_untracked_decision =
+      decide_virtual_display_rollback(mtt_untracked);
+  CHECK(!mtt_untracked_decision.attempted);
+  CHECK(!mtt_untracked_decision.erase_managed);
+  CHECK(!mtt_untracked_decision.decrement_mtt_count);
+  CHECK(!mtt_untracked_decision.rolled_back);
+  CHECK(mtt_untracked_decision.log_suffix.find("回滚失败") !=
+        std::string::npos);
+  CHECK(mtt_untracked_decision.log_suffix.find("已回滚") ==
+        std::string::npos);
+
+  // Backoff: consecutive failures grow the delay (capped), a fresh failure
+  // blocks immediate retries, and success resets the state.
+  VirtualDisplayCreateBackoff backoff;
+  CHECK(backoff.allows(0));
+  backoff.record_failure(1000, true);
+  CHECK(backoff.consecutive_failures == 1);
+  CHECK(backoff.last_driver_installed);
+  CHECK(!backoff.allows(1000));
+  CHECK(!backoff.allows(10999));
+  CHECK(backoff.allows(11000));
+  const std::int64_t first_delay = backoff.retry_after_ms - 1000;
+  CHECK(first_delay == 10000);
+  backoff.record_failure(11000, true);
+  const std::int64_t second_delay = backoff.retry_after_ms - 11000;
+  CHECK(second_delay > first_delay);
+  for (int i = 0; i < 32; ++i) {
+    backoff.record_failure(100000 + i, true);
+  }
+  CHECK(virtual_display_create_backoff_ms(1) == 10000);
+  CHECK(virtual_display_create_backoff_ms(2) == 20000);
+  CHECK(virtual_display_create_backoff_ms(64) == 120000);
+  backoff.record_success();
+  CHECK(backoff.consecutive_failures == 0);
+  CHECK(backoff.retry_after_ms == 0);
+  CHECK(backoff.allows(0));
+  CHECK(!backoff.last_driver_installed);
 }
 
 void test_monitor_identity_resolution() {
@@ -2907,10 +3397,17 @@ void test_windows_clipboard_sync_session_and_loop_guard() {
       return tx_->write(src);
     }
     [[nodiscard]] bool alive() const override { return true; }
+    void set_lan_silenced(bool silenced) override {
+      silenced_.store(silenced, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_lan_silenced() const override {
+      return silenced_.load(std::memory_order_acquire);
+    }
 
    private:
     std::shared_ptr<Pipe> rx_;
     std::shared_ptr<Pipe> tx_;
+    std::atomic<bool> silenced_{false};
   };
 
   auto h2d = std::make_shared<Pipe>();
@@ -5372,13 +5869,25 @@ void test_windows_extended_native_reconfigure_and_capture_frame_gate() {
   CHECK(restored->height == 1600);
   CHECK(restored->refresh_hz == 120);
 
-  // 2. Device that first connected in mirror mode falls back to peer_max_resolution.
-  const auto fallback = deskmate::windows::resolve_extended_native_reconfigure_target(
-      0, 0, 0, 2800, 1840, 1920, 1080, 60, false);
-  CHECK(fallback.has_value());
-  CHECK(fallback->width == 2800);
-  CHECK(fallback->height == 1840);
-  CHECK(fallback->refresh_hz == 60);
+  // 2a. First extended entry (extended_native == 0) must NOT override initial
+  //     negotiated resolution with peer_max_resolution.
+  const auto first_custom = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 2152, 1080, 60, false);
+  CHECK(!first_custom.has_value());
+
+  // 2b. First extended entry negotiated at 2800x1840 stays 2800x1840.
+  const auto first_native = deskmate::windows::resolve_extended_native_reconfigure_target(
+      0, 0, 0, 2800, 1840, 2800, 1840, 60, false);
+  CHECK(!first_native.has_value());
+
+  // 2c. Extended 2152x1080 -> Mirror 2560x1600 -> returning to Extended
+  //     restores the recorded 2152x1080 baseline.
+  const auto restored_custom = deskmate::windows::resolve_extended_native_reconfigure_target(
+      2152, 1080, 60, 2800, 1840, 2560, 1600, 60, false);
+  CHECK(restored_custom.has_value());
+  CHECK(restored_custom->width == 2152);
+  CHECK(restored_custom->height == 1080);
+  CHECK(restored_custom->refresh_hz == 60);
 
   // 3. No reconfigure when already at target or already reconfiguring.
   CHECK(!deskmate::windows::resolve_extended_native_reconfigure_target(
@@ -5613,9 +6122,3875 @@ void test_windows_peer_max_resolution_selects_real_entry_by_area() {
   client_session.stop();
 }
 
+void test_windows_multifinger_gestures_all_modes_and_stabilization() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  auto make_mt_n = [](InputKind kind, std::uint8_t id, float x, float y,
+                      bool commit, std::uint8_t count) {
+    InputEvent ev{};
+    ev.kind = kind;
+    ev.pointer_id = id;
+    ev.x = x;
+    ev.y = y;
+    ev.flags = static_cast<std::uint16_t>(
+        kInputFlagMultiTouchFrame | kInputFlagPrimaryButton |
+        (commit ? kInputFlagFrameCommit : 0U) |
+        ((static_cast<std::uint16_t>(count) << kInputFlagContactCountShift) &
+         kInputFlagContactCountMask));
+    return ev;
+  };
+
+  // 1. NativeTouch: 3-finger & 4-finger swipe calls reset_native_touch()
+  //    and triggers TaskView / PreviousDesktop with zero ghost touches on lift.
+  {
+    MockTouchSink sink;
+    sink.native_available = true;
+    InputInjector inj({0, 0, 1920, 1080}, &sink, TouchInputMode::NativeTouch);
+
+    // 1 finger lands first (dispatched to native_frames), then 2nd & 3rd land
+    // -> must call reset_native_touch() to clear active PT_TOUCH before TaskView.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, true, 1), 0.99));
+    CHECK(sink.native_frames.size() == 1U);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 1.00));
+    CHECK(sink.native_reset_called);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.35F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.35F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.35F, true, 3), 1.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+
+    const std::size_t native_before_lift = sink.native_frames.size();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.3F, 0.35F, true, 2), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.5F, 0.35F, true, 1), 1.10));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 2, 0.7F, 0.35F, true, 0), 1.12));
+    CHECK(sink.native_frames.size() == native_before_lift);
+    CHECK(sink.mouse_events.empty());
+
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.2F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.35F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.5F, 0.5F, false, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.65F, 0.5F, true, 4), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.45F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.60F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.75F, 0.5F, false, 4), 2.05));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 3, 0.90F, 0.5F, true, 4), 2.05));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::PrevDesktop);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 2.08));
+  }
+
+  // 2. SingleTouchOnly: active single-finger drag is cleanly released when 3
+  //    fingers land, then swipe down triggers ShowDesktop.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink,
+                      TouchInputMode::SingleTouchOnly);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.3F, true, 1), 1.00));
+    CHECK(inj.primary_down());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.3F, false, 3), 1.02));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.3F, true, 3), 1.02));
+    CHECK(!inj.primary_down());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.6F, false, 3), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.6F, false, 3), 1.08));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.6F, true, 3), 1.08));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::ShowDesktop);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.10));
+  }
+
+  // 3. VirtualTrackpad display mode: 4-finger mode triggers TaskView cleanly.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink,
+                      TouchInputMode::VirtualTrackpad);
+    inj.set_multi_finger_gesture_mode(MultiFingerGestureMode::FourFingers);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.2F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.4F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.6F, 0.6F, false, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.8F, 0.6F, true, 4), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.2F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.4F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.6F, 0.35F, false, 4), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 3, 0.8F, 0.35F, true, 4), 1.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.10));
+  }
+
+  // 4. GameTouch: default-off blocks 3/4-finger OS shortcuts; opt-on enables them.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink, TouchInputMode::GameTouch);
+    CHECK(!inj.game_touch_multi_finger_gestures());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 1.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 1.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 1.06));
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 1.08));
+
+    inj.set_game_touch_multi_finger_gestures(true);
+    CHECK(inj.game_touch_multi_finger_gestures());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 2.00));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 2.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 2.06));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 2.06));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 2.08));
+
+    // Pending GameTouch left-click release (< 28ms window) must flush LeftUp
+    // immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.5F, 0.5F, true, 1), 3.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.5F, 0.5F, true, 0), 3.008));
+    CHECK(inj.primary_down());
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftDown);
+    // 15ms later (< 28ms min-hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 3.023));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 3.023));
+    CHECK(!inj.primary_down());
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::LeftUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 3.080));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 3.080));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 3.100));
+
+    // Pending GameTouch two-finger right-click release (< 32ms window) must flush
+    // RightUp immediately before entering 3-finger swipe / TaskView.
+    sink.mouse_events.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.4F, 0.5F, false, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.6F, 0.5F, true, 2), 4.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 0, 0.4F, 0.5F, false, 1), 4.040));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.6F, 0.5F, true, 0), 4.040));
+    CHECK(inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightDown);
+    // 15ms later (< 32ms right-click hold window, no tick() yet): land 3 fingers.
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 0, 0.3F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.5F, 0.6F, false, 3), 4.055));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.7F, 0.6F, true, 3), 4.055));
+    CHECK(!inj.has_pending_release());
+    CHECK(!sink.mouse_events.empty() &&
+          sink.mouse_events.back().first == MouseActionKind::RightUp);
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 0, 0.3F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 1, 0.5F, 0.3F, false, 3), 4.110));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchMove, 2, 0.7F, 0.3F, true, 3), 4.110));
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchCancel, 0, 0.0F, 0.0F, true, 0), 4.130));
+  }
+
+  // 5. TrackpadEngine 45ms stabilization window (3-finger drag + 4-finger TaskView):
+  //    3 fingers land + move at 15ms -> ZERO LeftDown; 4th finger lands at 25ms
+  //    + swipe up -> TaskView with zero drag. Then 3 fingers staying past 50ms
+  //    starts smooth 3-finger drag and releases LeftUp on lift.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink);
+    inj.set_multi_finger_gesture_mode(MultiFingerGestureMode::FourFingers);
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.6F, 1'000'000, false, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.6F, 1'000'000, false, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.6F, 1'000'000, true, 3), 1.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.32F, 0.58F, 1'015'000, false, 3), 1.015));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.52F, 0.58F, 1'015'000, false, 3), 1.015));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.72F, 0.58F, 1'015'000, true, 3), 1.015));
+    CHECK(sink.button_events.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 4, 0.85F, 0.58F, 1'025'000, true, 4), 1.025));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.32F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.52F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.72F, 0.28F, 1'055'000, false, 4), 1.055));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 4, 0.85F, 0.28F, 1'055'000, true, 4), 1.055));
+    CHECK(sink.button_events.empty());
+    CHECK(sink.shortcuts.size() == 1U);
+    CHECK(sink.shortcuts[0] == ShortcutKey::TaskView);
+    CHECK(inj.inject(make_tp(InputKind::TouchCancel, 1, 0.0F, 0.0F, 1'080'000, true, 0), 1.080));
+
+    sink.button_events.clear();
+    sink.relative_moves.clear();
+    sink.shortcuts.clear();
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.5F, 2'000'000, true, 3), 2.000));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.35F, 0.5F, 2'060'000, false, 3), 2.060));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.55F, 0.5F, 2'060'000, false, 3), 2.060));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.75F, 0.5F, 2'060'000, true, 3), 2.060));
+    CHECK(sink.shortcuts.empty());
+    CHECK(sink.button_events.size() == 1U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Left &&
+          sink.button_events[0].second == true);
+    CHECK(!sink.relative_moves.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 1, 0.35F, 0.5F, 2'080'000, false, 2), 2.080));
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 2, 0.55F, 0.5F, 2'080'000, false, 1), 2.080));
+    CHECK(inj.inject(make_tp(InputKind::TouchUp, 3, 0.75F, 0.5F, 2'080'000, true, 0), 2.080));
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(sink.button_events[1].first == MouseButtonKind::Left &&
+          sink.button_events[1].second == false);
+  }
+
+  // 6. DrawingTablet mode suppresses 3/4-finger OS shortcuts on TrackpadSurface.
+  {
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink);
+    inj.set_drawing_tablet_mode(true);
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 1, 0.3F, 0.7F, 3'000'000, false, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 2, 0.5F, 0.7F, 3'000'000, false, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchDown, 3, 0.7F, 0.7F, 3'000'000, true, 3), 3.00));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 1, 0.3F, 0.3F, 3'050'000, false, 3), 3.05));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 2, 0.5F, 0.3F, 3'050'000, false, 3), 3.05));
+    CHECK(inj.inject(make_tp(InputKind::TouchMove, 3, 0.7F, 0.3F, 3'050'000, true, 3), 3.05));
+    CHECK(sink.shortcuts.empty());
+    CHECK(inj.inject(make_tp(InputKind::TouchCancel, 1, 0.0F, 0.0F, 3'060'000, true, 0), 3.06));
+  }
+
+  // 7. SettingsStore JSON round-trip for multi_finger_gesture_mode &
+  //    game_touch_multi_finger_gestures.
+  {
+    const std::string tmp =
+        (std::filesystem::temp_directory_path() /
+         "deskmate_multifinger_prefs_test.json")
+            .string();
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    {
+      SettingsStore store(tmp);
+      CHECK(store.prefs().multi_finger_gesture_mode ==
+            MultiFingerGestureMode::ThreeOrFourFingers);
+      CHECK(!store.prefs().game_touch_multi_finger_gestures);
+      store.prefs().multi_finger_gesture_mode =
+          MultiFingerGestureMode::FourFingers;
+      store.prefs().game_touch_multi_finger_gestures = true;
+      CHECK(store.save());
+    }
+    {
+      SettingsStore reloaded(tmp);
+      CHECK(reloaded.prefs().multi_finger_gesture_mode ==
+            MultiFingerGestureMode::FourFingers);
+      CHECK(reloaded.prefs().game_touch_multi_finger_gestures);
+    }
+    std::filesystem::remove(tmp, ec);
+  }
+}
+
+void test_windows_lan_preferences_and_usb_first_arbiter() {
+  using deskmate::windows::SettingsStore;
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "deskmate_win_lan_test";
+  std::error_code ec;
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto settings_file = (tmp_dir / "settings.json").string();
+  std::filesystem::remove(settings_file, ec);
+
+  {
+    SettingsStore store(settings_file);
+    store.prefs().lan_service_enabled = false;
+    store.prefs().lan_tcp_port = 19920;
+    store.prefs().lan_transport_preference = "lan_only";
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(settings_file);
+    CHECK(reloaded.load());
+    CHECK(!reloaded.prefs().lan_service_enabled);
+    CHECK(reloaded.prefs().lan_tcp_port == 19920);
+    CHECK(reloaded.prefs().lan_transport_preference == "lan_only");
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
+
+  // Verify Windows USB (AoaIdentity) and LAN (LanPeerIdentity) resolve to the
+  // same normalized arbiter_key for the same physical device and trigger
+  // SwitchLanToUsb / SwitchUsbToLan transitions.
+  deskmate::platform::AoaIdentity aoa_id;
+  aoa_id.manufacturer = "Samsung";
+  aoa_id.product = "Galaxy Tab S9";
+  aoa_id.serial = "SN-WIN-ARB-01";
+
+  deskmate::lan::LanPeerIdentity lan_peer;
+  lan_peer.device_name = "galaxy-tab_s9";
+  lan_peer.fingerprint = "0123456789abcdef";
+
+  const std::string usb_key = deskmate::windows::resolve_usb_arbiter_key(aoa_id);
+  const std::string lan_key =
+      deskmate::windows::resolve_lan_arbiter_key(lan_peer, "192.168.1.42");
+  CHECK(!usb_key.empty());
+  CHECK(usb_key == lan_key);
+
+  deskmate::lan::DeviceTransportArbiter arbiter;
+  CHECK(arbiter.on_lan_connected(lan_key) ==
+        deskmate::lan::ArbiterAction::ActivateLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_connected(usb_key) ==
+        deskmate::lan::ArbiterAction::SwitchLanToUsb);
+  CHECK(arbiter.is_lan_silenced(lan_key));
+  CHECK(arbiter.on_usb_disconnected(usb_key, true) ==
+        deskmate::lan::ArbiterAction::SwitchUsbToLan);
+  CHECK(!arbiter.is_lan_silenced(lan_key));
+}
+
+void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
+  using namespace deskmate::windows;
+
+  // 1. Theme mode & accent preset normalization.
+  CHECK(normalize_theme_mode("light") == "light");
+  CHECK(normalize_theme_mode("DARK") == "dark");
+  CHECK(normalize_theme_mode("system") == "system");
+  CHECK(normalize_theme_mode("bogus") == "system");
+
+  CHECK(normalize_accent_preset("amber") == "amber");
+  CHECK(normalize_accent_preset("PINK") == "pink");
+  CHECK(normalize_accent_preset("blue") == "blue");
+  CHECK(normalize_accent_preset("teal") == "teal");
+  CHECK(normalize_accent_preset("violet") == "violet");
+  CHECK(normalize_accent_preset("orange") == "orange");
+  CHECK(normalize_accent_preset("custom") == "custom");
+  CHECK(normalize_accent_preset("unknown") == "amber");
+
+  // 2. 6 Oink accent presets + custom #RRGGBB WCAG luminance.
+  const auto& presets = oink_accent_presets();
+  CHECK(presets.size() == 6U);
+  CHECK(presets[0].id == "amber" && presets[0].hex == "#F5B82E");
+  CHECK(presets[1].id == "pink" && presets[1].hex == "#FF6B8E");
+  CHECK(presets[2].id == "blue" && presets[2].hex == "#2E7BFF");
+  CHECK(presets[3].id == "teal" && presets[3].hex == "#0D9488");
+  CHECK(presets[4].id == "violet" && presets[4].hex == "#8B5CF6");
+  CHECK(presets[5].id == "orange" && presets[5].hex == "#FF7A2F");
+
+  const auto amber = resolve_oink_accent("amber", "#123456");
+  CHECK(amber.preset_id == "amber");
+  CHECK(amber.hex == "#F5B82E");
+  CHECK(amber.on_accent.r < 0.2f);  // dark text on bright amber
+
+  const auto blue = resolve_oink_accent("blue", "#123456");
+  CHECK(blue.preset_id == "blue");
+  CHECK(blue.on_accent.r > 0.9f);   // white text on blue
+
+  uint32_t parsed = 0;
+  CHECK(parse_hex_rgb("#1a2B3c", &parsed) && parsed == 0x1A2B3CU);
+  CHECK(parse_hex_rgb("ff00aa", &parsed) && parsed == 0xFF00AAU);
+  CHECK(!parse_hex_rgb("#12345", &parsed));
+  CHECK(!parse_hex_rgb("#GGGGGG", &parsed));
+  CHECK(normalize_hex_color("  #a1b2c3 ") == "#A1B2C3");
+  CHECK(normalize_hex_color("invalid", "#F5B82E") == "#F5B82E");
+
+  const auto custom_light = resolve_oink_accent("custom", "#FFF2A6");
+  CHECK(custom_light.preset_id == "custom");
+  CHECK(custom_light.hex == "#FFF2A6");
+  CHECK(custom_light.on_accent.r < 0.2f);
+  CHECK(std::abs(custom_light.accent_soft.a - 0.18f) < 0.01f);
+
+  const auto custom_dark = resolve_oink_accent("custom", "#162A5C");
+  CHECK(custom_dark.on_accent.r > 0.9f);
+
+  // 3. Light vs Dark Oink surfaces.
+  const auto light = resolve_oink_theme("light", true, "amber", "#F5B82E");
+  CHECK(!light.dark);
+  CHECK(light.surface.r > 0.99f && light.surface.g > 0.99f && light.surface.b > 0.99f);
+  CHECK(light.text.r < 0.15f);
+
+  const auto dark = resolve_oink_theme("dark", false, "violet", "#F5B82E");
+  CHECK(dark.dark);
+  CHECK(dark.surface.r < 0.15f && dark.surface.b < 0.12f);  // warm charcoal #1B1A18
+  CHECK(dark.text.r > 0.9f);
+  CHECK(dark.accent.preset_id == "violet");
+
+  const auto sys_dark = resolve_oink_theme("system", true, "teal", "#F5B82E");
+  CHECK(sys_dark.dark);
+
+  // 4. SettingsStore persistence for the 7 new Oink UI & perf fields.
+  const auto tmp = (std::filesystem::temp_directory_path() /
+                    "deskmate_oink_ui_prefs_test.json")
+                       .string();
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  {
+    SettingsStore store(tmp);
+    CHECK(store.prefs().ui_theme_mode == "system");
+    CHECK(store.prefs().ui_accent_preset == "amber");
+    CHECK(store.prefs().ui_accent_custom_hex == "#F5B82E");
+    CHECK(!store.prefs().ui_reduce_motion);
+    CHECK(!store.prefs().ui_sidebar_collapsed);
+    CHECK(store.prefs().perf_window_pinned);
+    CHECK(!store.prefs().perf_window_compact);
+    CHECK(!store.prefs().perf_window_details_expanded);
+    CHECK(!store.prefs().perf_window_has_pos);
+
+    store.prefs().ui_theme_mode = "dark";
+    store.prefs().ui_accent_preset = "custom";
+    store.prefs().ui_accent_custom_hex = "#3A86FF";
+    store.prefs().ui_reduce_motion = true;
+    store.prefs().ui_sidebar_collapsed = true;
+    store.prefs().perf_window_pinned = false;
+    store.prefs().perf_window_compact = true;
+    store.prefs().perf_window_details_expanded = true;
+    store.prefs().perf_window_has_pos = true;
+    store.prefs().perf_window_x = 1200;
+    store.prefs().perf_window_y = 64;
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(reloaded.prefs().ui_theme_mode == "dark");
+    CHECK(reloaded.prefs().ui_accent_preset == "custom");
+    CHECK(reloaded.prefs().ui_accent_custom_hex == "#3A86FF");
+    CHECK(reloaded.prefs().ui_reduce_motion);
+    CHECK(reloaded.prefs().ui_sidebar_collapsed);
+    CHECK(!reloaded.prefs().perf_window_pinned);
+    CHECK(reloaded.prefs().perf_window_compact);
+    CHECK(reloaded.prefs().perf_window_details_expanded);
+    CHECK(reloaded.prefs().perf_window_has_pos);
+    CHECK(reloaded.prefs().perf_window_x == 1200);
+    CHECK(reloaded.prefs().perf_window_y == 64);
+  }
+  // Legacy JSON without new keys still loads defaults safely.
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << "{\"allow_input\": true}";
+  }
+  {
+    SettingsStore legacy(tmp);
+    CHECK(legacy.prefs().ui_theme_mode == "system");
+    CHECK(legacy.prefs().ui_accent_preset == "amber");
+    CHECK(legacy.prefs().ui_accent_custom_hex == "#F5B82E");
+    CHECK(legacy.prefs().perf_window_pinned);
+    CHECK(!legacy.prefs().perf_window_details_expanded);
+    CHECK(!legacy.prefs().perf_window_has_pos);
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
+void test_windows_perf_ring_buffer_and_stability_grading() {
+  using namespace deskmate::windows;
+
+  PerfRingBuffer ring;
+  CHECK(ring.empty());
+  CHECK(ring.capacity() == 60U);
+  for (int i = 1; i <= 75; ++i) {
+    PerfSample s;
+    s.connected = true;
+    s.fps = static_cast<double>(i);
+    s.rtt_ms = 4.0;
+    s.mbps = 18.0;
+    ring.push(s);
+  }
+  CHECK(ring.size() == 60U);
+  const auto samples = ring.samples();
+  CHECK(samples.size() == 60U);
+  CHECK(std::abs(samples.front().fps - 16.0) < 1e-6);
+  CHECK(std::abs(samples.back().fps - 75.0) < 1e-6);
+  CHECK(std::abs(ring.latest().fps - 75.0) < 1e-6);
+  CHECK(std::abs(ring.min_fps() - 16.0) < 1e-6);
+  CHECK(std::abs(ring.max_fps() - 75.0) < 1e-6);
+  CHECK(std::abs(ring.average_rtt_ms() - 4.0) < 1e-6);
+  CHECK(std::abs(ring.average_mbps() - 18.0) < 1e-6);
+  ring.clear();
+  CHECK(ring.empty());
+
+  const auto offline = evaluate_perf_stability(false, 0.0, 0.0, 60.0, 0);
+  CHECK(offline.grade == PerfStabilityGrade::Offline);
+  CHECK(offline.label_zh == "离线");
+  CHECK(!offline.headline_zh.empty());
+
+  const auto excellent = evaluate_perf_stability(true, 60.0, 4.0, 60.0, 0);
+  CHECK(excellent.grade == PerfStabilityGrade::Excellent);
+  CHECK(excellent.label_zh == "极佳");
+
+  const auto good = evaluate_perf_stability(true, 50.0, 22.0, 60.0, 1);
+  CHECK(good.grade == PerfStabilityGrade::Good);
+  CHECK(good.label_zh == "良好");
+
+  const auto fluct = evaluate_perf_stability(true, 28.0, 65.0, 60.0, 8);
+  CHECK(fluct.grade == PerfStabilityGrade::Fluctuating);
+  CHECK(fluct.label_zh == "波动");
+
+  // Stream-key reset & disconnect isolation
+  {
+    PerfRingBuffer iso;
+    PerfSample a;
+    a.connected = true;
+    a.streaming = true;
+    a.stream_key = "1:1:1:0:lan";
+    a.fps = 58.0;
+    a.rtt_ms = 5.0;
+    a.loss_pct = 4.2;
+    iso.push(a);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Fluctuating);
+
+    PerfSample b = a;
+    b.stream_key = "1:2:2:1:lan";
+    b.fps = 60.0;
+    b.rtt_ms = 3.0;
+    b.loss_pct = 0.0;
+    iso.push(b);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.latest().stream_key == "1:2:2:1:lan");
+    CHECK(iso.stability().grade == PerfStabilityGrade::Excellent);
+
+    PerfSample off;
+    off.connected = false;
+    iso.push(off);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Offline);
+
+    PerfSample c;
+    c.connected = true;
+    c.streaming = true;
+    c.stream_key = "2:1:1:0:usb";
+    c.fps = 60.0;
+    c.rtt_ms = 0.0;
+    c.loss_pct = 0.0;
+    iso.push(c);
+    CHECK(iso.size() == 1U);
+    CHECK(iso.stability().grade == PerfStabilityGrade::Excellent);
+  }
+
+  // Sample-vector stability: idle static vs stall vs MFT congestion / high loss / high RTT
+  {
+    PerfSample idle_ok;
+    idle_ok.connected = true;
+    idle_ok.streaming = true;
+    idle_ok.fps = 0.0;
+    idle_ok.rtt_ms = 0.0;
+    idle_ok.is_idle_static = true;
+    CHECK(evaluate_perf_stability({idle_ok}).grade == PerfStabilityGrade::Good);
+
+    PerfSample stalled;
+    stalled.connected = true;
+    stalled.streaming = true;
+    stalled.fps = 0.0;
+    stalled.is_idle_static = false;
+    CHECK(evaluate_perf_stability({stalled}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample mft;
+    mft.connected = true;
+    mft.streaming = true;
+    mft.fps = 60.0;
+    mft.rtt_ms = 3.0;
+    mft.mft_congestion_win = 2;
+    CHECK(evaluate_perf_stability({mft}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample idr;
+    idr.connected = true;
+    idr.streaming = true;
+    idr.fps = 60.0;
+    idr.idr_reject_win = 1;
+    CHECK(evaluate_perf_stability({idr}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample high_loss;
+    high_loss.connected = true;
+    high_loss.streaming = true;
+    high_loss.fps = 60.0;
+    high_loss.loss_pct = 3.5;
+    CHECK(evaluate_perf_stability({high_loss}).grade ==
+          PerfStabilityGrade::Fluctuating);
+
+    PerfSample high_rtt;
+    high_rtt.connected = true;
+    high_rtt.streaming = true;
+    high_rtt.fps = 60.0;
+    high_rtt.rtt_ms = 35.0;
+    CHECK(evaluate_perf_stability({high_rtt}).grade ==
+          PerfStabilityGrade::Fluctuating);
+  }
+
+  // Adaptive 60/120 Hz scale cap (including centi-Hz wire encodings 5994 / 11988)
+  CHECK(std::abs(decode_perf_refresh_hz(60) - 60.0) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(5994) - 59.94) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(120) - 120.0) < 1e-6);
+  CHECK(std::abs(decode_perf_refresh_hz(11988) - 119.88) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(59.0, 60) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(59.0, 5994) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(65.0, 60) - 60.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(66.0, 60) - 120.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(30.0, 120) - 120.0) < 1e-6);
+  CHECK(std::abs(compute_perf_fps_scale_max(30.0, 11988) - 120.0) < 1e-6);
+
+  // Mixed-DPI pixel sizing & WM_DPICHANGED / detach clamping (100% <-> 150% <-> 200%)
+  {
+    const auto mini100 = perf_window_pixel_size_for_dpi(PerfWindowMode::Mini, 96.0F);
+    const auto std100 = perf_window_pixel_size_for_dpi(PerfWindowMode::Standard, 96.0F);
+    const auto det150 = perf_window_pixel_size_for_dpi(PerfWindowMode::Details, 144.0F);
+    const auto std200 = perf_window_pixel_size_for_dpi(PerfWindowMode::Standard, 192.0F);
+    CHECK(mini100.width == 248 && mini100.height == 40);
+    CHECK(std100.width == 316 && std100.height == 236);
+    CHECK(det150.width == 474 && det150.height == 474);
+    CHECK(std200.width == 632 && std200.height == 472);
+    // Logical DIP hit coordinates round-trip back to exact mode dimensions
+    CHECK(std::abs(static_cast<double>(det150.width) / (144.0 / 96.0) - 316.0) < 1e-3);
+    CHECK(std::abs(static_cast<double>(std200.height) / (192.0 / 96.0) - 236.0) < 1e-3);
+
+    const std::vector<PerfRect> areas = {PerfRect{0, 0, 1920, 1040}};
+    const auto r150 = resolve_perf_window_rect_on_dpi_change(
+        PerfWindowMode::Standard, 144.0F, PerfRect{1700, 900, 2174, 1254}, areas);
+    CHECK((r150.right - r150.left) == 474 && (r150.bottom - r150.top) == 354);
+    CHECK(r150.right <= 1920 && r150.bottom <= 1040);
+
+    // Detached secondary monitor clamped back into primary work area at 200%
+    const auto r_detached = resolve_perf_window_rect_on_dpi_change(
+        PerfWindowMode::Details, 192.0F, PerfRect{3200, 1200, 3832, 1832}, areas);
+    CHECK((r_detached.right - r_detached.left) == 632 &&
+          (r_detached.bottom - r_detached.top) == 632);
+    CHECK(r_detached.left == 1920 - 632 && r_detached.top == 1040 - 632);
+
+    // Bidirectional initial-create / restore DPI correction (never trust owner_hwnd DPI)
+    const PerfRect mon100{0, 0, 1920, 1040};
+    const PerfRect mon150{1920, 0, 4480, 1400};
+    const PerfRect mon200{4480, 0, 8320, 2120};
+
+    // 1) owner 100% (316x236 initial) -> placed on 200% (192 DPI)
+    const auto c_std_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{4600, 100, 4916, 336}, mon200, 192U);
+    CHECK((c_std_200.right - c_std_200.left) == 632 &&
+          (c_std_200.bottom - c_std_200.top) == 472);
+    CHECK(c_std_200.left >= mon200.left && c_std_200.right <= mon200.right &&
+          c_std_200.top >= mon200.top && c_std_200.bottom <= mon200.bottom);
+    const auto c_det_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{4600, 100, 4916, 416}, mon200, 192U);
+    CHECK((c_det_200.right - c_det_200.left) == 632 &&
+          (c_det_200.bottom - c_det_200.top) == 632);
+    const auto c_mini_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{4600, 100, 4848, 140}, mon200, 192U);
+    CHECK((c_mini_200.right - c_mini_200.left) == 496 &&
+          (c_mini_200.bottom - c_mini_200.top) == 80);
+
+    // 2) Reverse: owner 200% (632x472 initial) -> placed on 100% (96 DPI)
+    const auto c_std_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{100, 100, 732, 572}, mon100, 96U);
+    CHECK((c_std_100.right - c_std_100.left) == 316 &&
+          (c_std_100.bottom - c_std_100.top) == 236);
+    const auto c_det_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{100, 100, 732, 732}, mon100, 96U);
+    CHECK((c_det_100.right - c_det_100.left) == 316 &&
+          (c_det_100.bottom - c_det_100.top) == 316);
+    const auto c_mini_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{100, 100, 596, 180}, mon100, 96U);
+    CHECK((c_mini_100.right - c_mini_100.left) == 248 &&
+          (c_mini_100.bottom - c_mini_100.top) == 40);
+
+    // 3) 150% (144 DPI) combinations: 100% <-> 150% and 200% <-> 150%
+    const auto c_std_100_to_150 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{2000, 80, 2316, 316}, mon150, 144U);
+    CHECK((c_std_100_to_150.right - c_std_100_to_150.left) == 474 &&
+          (c_std_100_to_150.bottom - c_std_100_to_150.top) == 354);
+    const auto c_det_200_to_150 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{2000, 80, 2632, 712}, mon150, 144U);
+    CHECK((c_det_200_to_150.right - c_det_200_to_150.left) == 474 &&
+          (c_det_200_to_150.bottom - c_det_200_to_150.top) == 474);
+    const auto c_mini_150_to_100 = resolve_perf_window_created_rect(
+        PerfWindowMode::Mini, PerfRect{200, 80, 572, 140}, mon100, 96U);
+    CHECK((c_mini_150_to_100.right - c_mini_150_to_100.left) == 248 &&
+          (c_mini_150_to_100.bottom - c_mini_150_to_100.top) == 40);
+    const auto c_std_150_to_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{4600, 80, 5074, 434}, mon200, 192U);
+    CHECK((c_std_150_to_200.right - c_std_150_to_200.left) == 632 &&
+          (c_std_150_to_200.bottom - c_std_150_to_200.top) == 472);
+
+    // 4) Near right/bottom edge expands at 200% and clamps inside mon200
+    const auto c_edge_200 = resolve_perf_window_created_rect(
+        PerfWindowMode::Details, PerfRect{7950, 1850, 8266, 2166}, mon200, 192U);
+    CHECK((c_edge_200.right - c_edge_200.left) == 632 &&
+          (c_edge_200.bottom - c_edge_200.top) == 632);
+    CHECK(c_edge_200.left == mon200.right - 632 &&
+          c_edge_200.top == mon200.bottom - 632);
+
+    // 5) Zero actual_window_dpi safely falls back to 96 DPI
+    const auto c_zero_dpi = resolve_perf_window_created_rect(
+        PerfWindowMode::Standard, PerfRect{100, 100, 732, 572}, mon100, 0U);
+    CHECK((c_zero_dpi.right - c_zero_dpi.left) == 316 &&
+          (c_zero_dpi.bottom - c_zero_dpi.top) == 236);
+  }
+
+  // Honest RTT formatting (USB never shows fake 2.0 ms)
+  CHECK(format_perf_rtt_tile(false, false, 0.0) == "--");
+  CHECK(format_perf_rtt_tile(true, false, 0.0) == "USB");
+  CHECK(format_perf_rtt_tile(true, true, 0.0) == "--");
+  CHECK(format_perf_rtt_tile(true, true, 4.24) == "4.2 ms");
+
+  // Anomaly formatting (including pure high RTT & pure high loss)
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none") == "链路无异常");
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none", 40.0, 0.0) ==
+        "高延迟 40.0ms");
+  CHECK(format_perf_anomaly_summary(0, 0, 0, 0, "none", 0.0, 3.0) ==
+        "高丢包 3.0%");
+  const auto anom_both =
+      format_perf_anomaly_summary(0, 0, 0, 0, "none", 40.0, 3.0);
+  CHECK(anom_both.find("高丢包 3.0%") != std::string::npos &&
+        anom_both.find("高延迟 40.0ms") != std::string::npos &&
+        anom_both != "链路无异常");
+  const auto anom =
+      format_perf_anomaly_summary(2, 1, 3, 4, "client_fallback_tcp_flag");
+  CHECK(anom.find("MFT拥塞 2") != std::string::npos);
+  CHECK(anom.find("IDR拒绝 1") != std::string::npos);
+  CHECK(anom.find("积压/不可恢复 7") != std::string::npos);
+  CHECK(anom.find("回退:client_fallback_tcp_flag") != std::string::npos);
+
+  // Multi-screen work-area clamping (including negative coordinates & detached screen)
+  {
+    const std::vector<PerfRect> screens = {
+        PerfRect{0, 0, 1920, 1040},
+        PerfRect{-1440, 0, 0, 900},
+    };
+    const auto p_ok = clamp_perf_window_origin(1500, 40, 316, 236, screens);
+    CHECK(p_ok.x == 1500 && p_ok.y == 40);
+
+    const auto p_far_right =
+        clamp_perf_window_origin(5000, -100, 316, 236, screens);
+    CHECK(p_far_right.x == 1920 - 316 && p_far_right.y == 0);
+
+    const auto p_neg = clamp_perf_window_origin(-1600, 800, 316, 236, screens);
+    CHECK(p_neg.x == -1440 && p_neg.y == 900 - 236);
+
+    const auto p_small =
+        clamp_perf_window_origin(100, 100, 400, 300, {PerfRect{0, 0, 300, 200}});
+    CHECK(p_small.x == 0 && p_small.y == 0);
+  }
+
+  // Multi-device cycling & fallback
+  CHECK(cycle_perf_link_id({}, 1) == 0U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 10) == 20U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 30) == 10U);
+  CHECK(cycle_perf_link_id({10, 20, 30}, 99) == 10U);
+}
+
+void test_windows_settings_10_groups_and_live_search() {
+  using namespace deskmate::windows;
+
+  const auto& secs = settings_sections();
+  CHECK(secs.size() == 10U);
+  const std::vector<std::string> expected_titles = {
+      "通用", "外观", "连接", "布局", "显示",
+      "触控", "剪贴板", "音频", "诊断", "系统"};
+  for (std::size_t i = 0; i < expected_titles.size(); ++i) {
+    CHECK(secs[i].title_zh == expected_titles[i]);
+    // Each CJK char is 3 UTF-8 bytes -> 2-3 chars = 6..9 bytes.
+    CHECK(secs[i].title_zh.size() >= 6U && secs[i].title_zh.size() <= 9U);
+    CHECK(!secs[i].icon_name.empty());
+  }
+
+  CHECK(filter_settings_sections("").size() == 10U);
+  const auto theme_hits = filter_settings_sections("主题");
+  CHECK(!theme_hits.empty());
+  CHECK(std::find(theme_hits.begin(), theme_hits.end(),
+                  SettingsSectionId::Appearance) != theme_hits.end());
+
+  const auto diag_hits = filter_settings_sections("性能");
+  CHECK(std::find(diag_hits.begin(), diag_hits.end(),
+                  SettingsSectionId::Diagnostics) != diag_hits.end());
+
+  const auto clip_hits = filter_settings_sections("剪贴板");
+  CHECK(std::find(clip_hits.begin(), clip_hits.end(),
+                  SettingsSectionId::Clipboard) != clip_hits.end());
+
+  CHECK(filter_settings_sections("zzzz_no_match_999").empty());
+}
+
+void test_windows_qr_encoder_lan_pair_uri() {
+  using namespace deskmate::windows;
+
+  QrCodeMatrix qr;
+  CHECK(!encode_qr_code("", &qr));
+  CHECK(!encode_qr_code("deskmate://pair?ip=1.2.3.4", nullptr));
+
+  const std::string uri =
+      "deskmate://pair?ip=192.168.1.100&port=48261&pin=123456&name=WorkPC";
+  CHECK(encode_qr_code(uri, &qr));
+  CHECK(qr.version >= 1 && qr.version <= 10);
+  CHECK(qr.size == 21 + 4 * (qr.version - 1));
+  CHECK(qr.modules.size() == static_cast<std::size_t>(qr.size * qr.size));
+
+  // Verify all 3 7x7 finder patterns (top-left, top-right, bottom-left).
+  auto check_finder = [&](int ox, int oy) {
+    for (int dy = 0; dy < 7; ++dy) {
+      for (int dx = 0; dx < 7; ++dx) {
+        const bool on_outer = (dx == 0 || dx == 6 || dy == 0 || dy == 6);
+        const bool in_center = (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4);
+        const bool expected = on_outer || in_center;
+        CHECK(qr.at(ox + dx, oy + dy) == expected);
+      }
+    }
+  };
+  check_finder(0, 0);
+  check_finder(qr.size - 7, 0);
+  check_finder(0, qr.size - 7);
+
+  // Longer URI still encodes cleanly within Versions 1-10.
+  QrCodeMatrix qr_long;
+  const std::string long_uri =
+      "deskmate://pair?ip=192.168.100.200&port=48261&pin=987654&"
+      "name=StudioWorkstation-Windows11-Pro-Edition&ver=2.0.0&proto=udp_fec";
+  CHECK(encode_qr_code(long_uri, &qr_long));
+  CHECK(qr_long.size == 21 + 4 * (qr_long.version - 1));
+}
+
+void test_windows_zero_win32_native_ui_redline() {
+  const std::filesystem::path src_dir =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "src";
+  CHECK(std::filesystem::exists(src_dir));
+
+  const std::vector<std::string> forbidden = {
+      "CreatePopupMenu",
+      "TrackPopupMenu",
+      "MessageBox",
+      "DialogBox",
+      "WS_OVERLAPPEDWINDOW",
+      "L\"EDIT\"",
+  };
+  int scanned_files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(src_dir)) {
+    if (!entry.is_regular_file()) {
+      continue;
+    }
+    const std::string fname = entry.path().filename().string();
+    if (fname.rfind("studio_ui", 0) != 0 ||
+        fname.size() < 4 ||
+        fname.substr(fname.size() - 4) != ".cpp") {
+      continue;
+    }
+    ++scanned_files;
+    std::ifstream in(entry.path(), std::ios::binary);
+    CHECK(in.is_open());
+    const std::string content((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    for (const auto& token : forbidden) {
+      if (content.find(token) != std::string::npos) {
+        std::fprintf(stderr, "Redline violation in %s: found %s\n",
+                     fname.c_str(), token.c_str());
+        CHECK(false);
+      }
+    }
+  }
+  CHECK(scanned_files >= 8);
+
+  const std::filesystem::path iss_path =
+      std::filesystem::path(__FILE__).parent_path().parent_path() /
+      "installer" / "DeskMate.iss";
+  std::ifstream iss_in(iss_path, std::ios::binary);
+  CHECK(iss_in.is_open());
+  const std::string iss_content((std::istreambuf_iterator<char>(iss_in)),
+                                std::istreambuf_iterator<char>());
+  const std::vector<std::string> expected_ports = {
+      "localport=19820", "localport=19821", "localport=19822"};
+  for (const auto& port_tok : expected_ports) {
+    const std::size_t pos = iss_content.find(port_tok);
+    CHECK(pos != std::string::npos);
+    if (pos != std::string::npos) {
+      const std::size_t line_start = iss_content.rfind('\n', pos);
+      const std::size_t line_end = iss_content.find('\n', pos);
+      const std::string line = iss_content.substr(
+          line_start == std::string::npos ? 0 : line_start + 1,
+          line_end == std::string::npos ? std::string::npos
+                                        : line_end - (line_start == std::string::npos ? 0 : line_start + 1));
+      CHECK(line.find("program=\"{app}\\{#MyAppExeName}\"") != std::string::npos);
+      CHECK(line.find("profile=any") != std::string::npos);
+    }
+  }
+}
+
 }  // namespace
 
+void test_windows_send_stats_usb_and_lan_semantics() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+    bool block_host_writes{false};
+    bool partial_then_close{false};
+    std::size_t partial_limit{0};
+    bool alive{true};
+    std::uint64_t tx_bytes{0};
+    std::uint64_t rx_bytes{0};
+  };
+
+  class ControllableHostTransport final : public LinkTransport {
+   public:
+    ControllableHostTransport(
+        std::shared_ptr<DuplexPipe> p, bool is_lan,
+        std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp = nullptr)
+        : pipe_(std::move(p)), is_lan_(is_lan), udp_(std::move(udp)) {}
+
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      pipe_->rx_bytes += n;
+      return {IoStatus::Ok, n};
+    }
+
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->partial_then_close) {
+        const std::size_t n = std::min(src.size(), pipe_->partial_limit);
+        if (n > 0) {
+          pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                       src.begin() +
+                                           static_cast<std::ptrdiff_t>(n));
+          pipe_->tx_bytes += n;
+        }
+        pipe_->partial_limit = 0;
+        pipe_->alive = false;
+        return {IoStatus::Closed, n};
+      }
+      if (pipe_->block_host_writes) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      pipe_->tx_bytes += src.size();
+      return {IoStatus::Ok, src.size()};
+    }
+
+    [[nodiscard]] bool alive() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->alive;
+    }
+    [[nodiscard]] std::uint64_t rx_bytes() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->rx_bytes;
+    }
+    [[nodiscard]] std::uint64_t tx_bytes() const override {
+      std::lock_guard lock(pipe_->mutex);
+      return pipe_->tx_bytes;
+    }
+    [[nodiscard]] bool is_lan_transport() const override { return is_lan_; }
+    [[nodiscard]] deskmate::platform::LanUdpVideoSender* lan_udp_sender()
+        override {
+      return udp_.get();
+    }
+    [[nodiscard]] const deskmate::platform::LanUdpVideoSender* lan_udp_sender()
+        const override {
+      return udp_.get();
+    }
+    [[nodiscard]] deskmate::platform::LanLinkMetrics lan_metrics()
+        const override {
+      return udp_ != nullptr ? udp_->metrics()
+                             : deskmate::platform::LanLinkMetrics{};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+    bool is_lan_{false};
+    std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_;
+  };
+
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  auto handshake_to_streaming = [](SessionLink& host_link,
+                                   DeviceSession& client_session) {
+    for (int i = 0; i < 24 && host_link.state() != SessionState::Streaming;
+         ++i) {
+      host_link.pump();
+      client_session.pump();
+    }
+    CHECK(host_link.state() == SessionState::Streaming);
+  };
+
+  // --- Scenario A: Windows USB SessionLink (submit-accepted != completed,
+  //     WouldBlock & partial-write interrupt do not count as completed) ---
+  {
+    auto pipe = std::make_shared<DuplexPipe>();
+    deskmate::platform::AoaIdentity id;
+    id.product = "UsbTablet";
+    id.port_path = "1:1";
+    SessionLink usb_link(
+        std::make_unique<ControllableHostTransport>(pipe, false), id, 101U,
+        0x1001U, 1U, 1920, 1200, 60, false, false);
+
+    DeviceSessionConfig dev_cfg{};
+    dev_cfg.session_nonce = 201U;
+    dev_cfg.client_platform = ClientPlatform::Android;
+    dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+    dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+    dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+    ClientPipeTransport client_io(pipe);
+    ManualClock clock;
+    DeviceSession client(client_io, clock, dev_cfg, nullptr);
+    client.start();
+    handshake_to_streaming(usb_link, client);
+
+    const std::vector<std::uint8_t> idr_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x10, 0x20, 0x30, 0x40};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = true;
+    }
+    usb_link.submit_video(idr_frame, 1000U, true);
+    usb_link.pump();
+    auto st = usb_link.stats();
+    CHECK(!st.is_lan);
+    CHECK(!st.usb_completion_available);
+    CHECK(st.frames_sent == 1U);  // compat accepted
+    CHECK(st.scheduler_video_frames_enqueued == 1U);
+    CHECK(st.scheduler_video_frames_completed == 0U);  // blocked, not written
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+
+    // Unblock USB write -> submit-accepted increments, completion still unavailable.
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = false;
+    }
+    usb_link.pump();
+    st = usb_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(!st.usb_completion_available);
+    CHECK(st.usb_video_bytes_submit_accepted > 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.udp_frames_sent == 0U);
+    const std::uint64_t usb_accepted_bytes_after_first =
+        st.usb_video_bytes_submit_accepted;
+
+    // Partial write then disconnect -> failed increments, partial bytes recorded,
+    // completed stays 1 and USB completed bytes remains 0.
+    const std::vector<std::uint8_t> p_frame = {0x00, 0x00, 0x00, 0x01, 0x41,
+                                               0x55, 0x66, 0x77, 0x88};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->partial_then_close = true;
+      pipe->partial_limit = 10U;
+    }
+    usb_link.submit_video(p_frame, 2000U, false);
+    usb_link.pump();
+    st = usb_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(st.usb_video_bytes_submit_accepted == usb_accepted_bytes_after_first);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.scheduler_video_frames_failed == 1U);
+    CHECK(st.scheduler_video_bytes_partial == 10U);
+    usb_link.stop();
+  }
+
+  // --- Scenario B: Windows LAN SessionLink (TCP fallback attempt/reject/queue
+  //     and post-enqueue WouldBlock vs TCP written) ---
+  {
+    auto pipe = std::make_shared<DuplexPipe>();
+    std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+    udp_key.fill(0x3CU);
+    auto udp = std::make_unique<deskmate::platform::LanUdpVideoSender>(
+        udp_key, 0x22223333U);
+
+    deskmate::platform::AoaIdentity id;
+    id.product = "LanTablet";
+    id.port_path = "lan:127.0.0.1";
+    SessionLink lan_link(
+        std::make_unique<ControllableHostTransport>(pipe, true, std::move(udp)),
+        id, 102U, 0x2002U, 1U, 1920, 1200, 60, false, false);
+
+    DeviceSessionConfig dev_cfg{};
+    dev_cfg.session_nonce = 202U;
+    dev_cfg.client_platform = ClientPlatform::Android;
+    dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+    dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+    dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+    ClientPipeTransport client_io(pipe);
+    ManualClock clock;
+    DeviceSession client(client_io, clock, dev_cfg, nullptr);
+    client.start();
+    handshake_to_streaming(lan_link, client);
+
+    // 1. P-frame before first IDR -> UDP falls back (no peer bind), TCP rejects
+    //    with IdrRequired -> fallback_attempts == 1, rejected == 1, queued == 0.
+    const std::vector<std::uint8_t> p_frame = {0x00, 0x00, 0x00, 0x01, 0x41,
+                                               0x01, 0x02, 0x03};
+    lan_link.submit_video(p_frame, 1000U, false);
+    lan_link.pump();
+    auto st = lan_link.stats();
+    CHECK(st.is_lan);
+    CHECK(st.udp_frames_sent == 0U);
+    CHECK(st.fallback_attempts == 1U);
+    CHECK(st.fallback_tcp_rejected_frames == 1U);
+    CHECK(st.fallback_tcp_queued_frames == 0U);
+    CHECK(st.fallback_resolved_attempts == 1U);
+    CHECK(st.scheduler_video_frames_enqueued == 0U);
+
+    // 2. IDR with TCP blocked -> fallback_tcp_queued_frames == 1,
+    //    scheduler enqueued == 1, but tcpWritten (completed) == 0.
+    const std::vector<std::uint8_t> idr_frame = {0x00, 0x00, 0x00, 0x01, 0x65,
+                                                 0x0A, 0x0B, 0x0C};
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = true;
+    }
+    lan_link.submit_video(idr_frame, 2000U, true);
+    lan_link.pump();
+    st = lan_link.stats();
+    CHECK(st.fallback_attempts == 2U);
+    CHECK(st.fallback_tcp_queued_frames == 1U);
+    CHECK(st.fallback_tcp_rejected_frames == 1U);
+    CHECK(st.fallback_resolved_attempts == 2U);
+    CHECK(st.scheduler_video_frames_enqueued == 1U);
+    CHECK(st.scheduler_video_frames_completed == 0U);
+    CHECK(st.tcp_video_bytes_written == 0U);
+    CHECK(st.scheduler_video_bytes_completed == 0U);
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+
+    // Unblock TCP -> now tcpWritten (completed) == 1 with matching written bytes.
+    {
+      std::lock_guard lock(pipe->mutex);
+      pipe->block_host_writes = false;
+    }
+    lan_link.pump();
+    st = lan_link.stats();
+    CHECK(st.scheduler_video_frames_completed == 1U);
+    CHECK(st.tcp_video_bytes_written > 0U);
+    CHECK(st.scheduler_video_bytes_completed == st.tcp_video_bytes_written);
+    CHECK(st.usb_video_bytes_submit_accepted == 0U);
+    CHECK(st.udp_frames_sent == 0U);
+    lan_link.stop();
+  }
+}
+
+void test_windows_idr_recovery_diagnostics_and_control_paths() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> h2d;
+    std::vector<std::uint8_t> d2h;
+  };
+  struct HostTransport final : LinkTransport {
+    std::shared_ptr<DuplexPipe> pipe;
+    bool lan{false};
+    HostTransport(std::shared_ptr<DuplexPipe> p, bool is_lan_mode)
+        : pipe(std::move(p)), lan(is_lan_mode) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe->mutex);
+      if (pipe->d2h.empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), pipe->d2h.size());
+      std::memcpy(dst.data(), pipe->d2h.data(), n);
+      pipe->d2h.erase(pipe->d2h.begin(),
+                      pipe->d2h.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe->mutex);
+      pipe->h2d.insert(pipe->h2d.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+    [[nodiscard]] bool is_lan_transport() const override { return lan; }
+  };
+  struct DevIo final : ByteIo {
+    std::shared_ptr<DuplexPipe> pipe;
+    explicit DevIo(std::shared_ptr<DuplexPipe> p) : pipe(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe->mutex);
+      if (pipe->h2d.empty()) return {IoStatus::WouldBlock, 0};
+      const std::size_t n = std::min(dst.size(), pipe->h2d.size());
+      std::memcpy(dst.data(), pipe->h2d.data(), n);
+      pipe->h2d.erase(pipe->h2d.begin(),
+                      pipe->h2d.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe->mutex);
+      pipe->d2h.insert(pipe->d2h.end(), src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+  };
+
+  auto pipe = std::make_shared<DuplexPipe>();
+  deskmate::platform::AoaIdentity id;
+  id.product = "DiagTablet";
+  id.port_path = "1:7";
+  SessionLink link(std::make_unique<HostTransport>(pipe, false), id, 77U,
+                   0x12345678U, 1U, 1920, 1200, 60, false, true);
+  link.set_mirror_available(true);
+
+  DevIo dev_io(pipe);
+  SteadyClock clock;
+  auto dcfg = deskmate::platform::make_device_session_config(
+      0xCAFE1234U, 1920, 1200, 60, false);
+  dcfg.capabilities.resolutions = {{1920, 1200, 60}, {1920, 1080, 60}};
+  DeviceSession dev(dev_io, clock, dcfg, nullptr);
+  dev.start();
+  for (int i = 0; i < 20; ++i) {
+    dev.pump();
+    link.pump();
+    if (link.state() == SessionState::Streaming) break;
+  }
+  CHECK(link.state() == SessionState::Streaming);
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 1U,
+                    true);
+  link.pump();
+  dev.pump();
+  CHECK(dev.state() == SessionState::Streaming);
+
+  // 1. AwaitingFirstIdr config first-frame must NOT impersonate congestion.
+  CHECK(link.request_resolution_reconfigure(1920, 1080, 60));
+  bool saw_awaiting = false;
+  for (int i = 0; i < 30; ++i) {
+    link.pump();
+    dev.pump();
+    if (link.is_awaiting_first_idr()) {
+      saw_awaiting = true;
+      break;
+    }
+  }
+  CHECK(saw_awaiting);
+  const std::uint32_t cfg_req_id = link.take_keyframe_request();
+  CHECK(cfg_req_id != 0U);
+  auto st = link.stats();
+  CHECK(st.config_first_frame_requests == 1U);
+  CHECK(st.idr_recovery_requests == 0U);
+  CHECK(st.idr_recovery_congestion_requests == 0U);
+  // Complete reconfiguration with first IDR.
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 2U,
+                    true);
+  for (int i = 0; i < 10; ++i) {
+    link.pump();
+    dev.pump();
+  }
+  CHECK(link.state() == SessionState::Streaming);
+
+  // 2. LocalModeRecovery must NOT impersonate peer_request.
+  CHECK(link.set_work_mode(WorkMode::MirrorDisplay) == SessionCommandStatus::Ok);
+  st = link.stats();
+  CHECK(st.idr_recovery_requests == 1U);
+  CHECK(st.idr_recovery_local_mode_requests == 1U);
+  CHECK(st.idr_recovery_peer_requests == 0U);
+  CHECK(st.idr_recovery_last_request_source == "local_mode_recovery");
+  CHECK(link.take_keyframe_request() != 0U);
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 3U,
+                    true);
+  link.pump();
+  st = link.stats();
+  CHECK(st.idr_recovery_first_writes == 1U);
+  CHECK(st.idr_recovery_completed == 1U);
+  CHECK(st.idr_recovery_has_last_wait);
+  CHECK(st.idr_recovery_last_wait_source == "local_mode_recovery");
+  CHECK(st.idr_recovery_last_completed_source == "local_mode_recovery");
+  CHECK(st.idr_recovery_last_source == "local_mode_recovery");
+
+  // 3. Peer request + local forced keyframe: local forced keyframe is counted
+  //    separately and must NOT clear or corrupt the pending peer request.
+  CHECK(dev.request_idr() == SessionCommandStatus::Ok);
+  for (int i = 0; i < 10; ++i) {
+    dev.pump();
+    link.pump();
+  }
+  const std::uint32_t peer_id = link.take_keyframe_request();
+  CHECK(peer_id != 0U);
+  // Duplicate poll within 250ms returns 0; once the 250ms retry window expires
+  // while still pending, returns the original ID while stats still count once.
+  CHECK(link.take_keyframe_request() == 0U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(90));
+  CHECK(link.take_keyframe_request() == 0U);
+  std::this_thread::sleep_for(std::chrono::milliseconds(180));
+  CHECK(link.take_keyframe_request() == peer_id);
+  CHECK(link.take_keyframe_request() == 0U);
+  st = link.stats();
+  CHECK(st.idr_recovery_requests == 2U);
+  CHECK(st.idr_recovery_peer_requests == 1U);
+  // Trigger local forced keyframe via oversized frame drop.
+  link.submit_video(std::vector<std::uint8_t>(769U * 1024U, 0x65), 4U, true);
+  link.pump();
+  CHECK(link.consume_local_keyframe_request());
+  st = link.stats();
+  CHECK(st.local_forced_keyframe_requests == 1U);
+  CHECK(st.idr_recovery_peer_requests == 1U);
+  CHECK(st.idr_recovery_completed == 1U);  // peer request still pending
+
+  // Fulfill with normal IDR -> peer request completes, stats stay invariant on re-read.
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 5U,
+                    true);
+  link.pump();
+  const auto st1 = link.stats();
+  const auto st2 = link.stats();
+  CHECK(st1.idr_recovery_requests == 2U);
+  CHECK(st1.idr_recovery_peer_requests == 1U);
+  CHECK(st1.idr_recovery_local_mode_requests == 1U);
+  CHECK(st1.idr_recovery_first_writes == 2U);
+  CHECK(st1.idr_recovery_completed == 2U);
+  CHECK(st1.idr_recovery_last_source == "peer_request");
+  CHECK(st1.idr_recovery_last_wait_source == "peer_request");
+  CHECK(st1.idr_recovery_last_completed_source == "peer_request");
+  CHECK(st2.idr_recovery_requests == st1.idr_recovery_requests);
+  CHECK(st2.idr_recovery_completed == st1.idr_recovery_completed);
+  CHECK(st2.idr_recovery_last_wait_ns == st1.idr_recovery_last_wait_ns);
+
+  link.stop();
+  dev.stop();
+}
+
+void test_capture_pacing_min_interval_coordination_and_virtual_timeline() {
+  using deskmate::windows::CapturePacingWaitDecision;
+  using deskmate::windows::FramePacer;
+  using deskmate::windows::compute_min_frame_interval_us;
+  using deskmate::windows::is_capture_min_interval_satisfied;
+  using deskmate::windows::resolve_capture_wait_deadline_us;
+
+  // 1. Exact 120 Hz counterexample:
+  //    Anchor submit at 1000000 us -> planned 1008333 -> wakes late at 1009333
+  //    (submits) -> next planned 1016666 -> coordinated wait extends to 1016999
+  //    (interval 7666 == min_interval) -> submits -> next planned stays 1024999
+  //    (unshifted absolute grid).
+  {
+    FramePacer pacer(120.0);
+    const std::int64_t period_us = pacer.period_us();
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+    CHECK(period_us == 8333);
+    CHECK(min_interval_us == 7666);
+
+    std::int64_t next_tick_us = 0;
+    std::int64_t last_submit_us = 0;
+
+    // Step 0: initial steady-state anchor at 1000000 us.
+    const auto w0 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w0.wait_deadline_us == 0);
+    CHECK(!w0.extended_for_min_interval);
+    next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(is_capture_min_interval_satisfied(1'000'000, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = 1'000'000;
+
+    // Step 1: planned 1008333, actual 1009333 (+1000 us late) -> submits.
+    const auto w1 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w1.wait_deadline_us == 1'008'333);
+    CHECK(!w1.extended_for_min_interval);
+    const std::int64_t t1 = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(t1);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(is_capture_min_interval_satisfied(t1, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = t1;
+
+    // Step 2: planned 1016666, coordinated wait extends to 1016999 -> submits,
+    // and next planned deadline stays unshifted at 1024999.
+    const auto w2 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w2.wait_deadline_us == 1'016'999);
+    CHECK(w2.extended_for_min_interval);
+    const std::int64_t t2 = w2.wait_deadline_us;
+    next_tick_us = pacer.next_deadline_us(t2);
+    CHECK(next_tick_us == 1'024'999);
+    CHECK((t2 - last_submit_us) == 7666);
+    CHECK(is_capture_min_interval_satisfied(t2, last_submit_us,
+                                            min_interval_us));
+    last_submit_us = t2;
+
+    // Step 3: returns cleanly to the unshifted grid 1024999.
+    const auto w3 = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w3.wait_deadline_us == 1'024'999);
+    CHECK(!w3.extended_for_min_interval);
+    CHECK((w3.wait_deadline_us - last_submit_us) == 8000);
+    CHECK(is_capture_min_interval_satisfied(w3.wait_deadline_us, last_submit_us,
+                                            min_interval_us));
+  }
+
+  // 2. Urgent paths (no prior submit, first frame, forced IDR) never attach
+  //    min-interval blocking.
+  {
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+    // No prior submit (last_submit_us == 0).
+    const auto no_prior = resolve_capture_wait_deadline_us(
+        1'016'666, 0, min_interval_us, false);
+    CHECK(no_prior.wait_deadline_us == 1'016'666);
+    CHECK(!no_prior.extended_for_min_interval);
+    CHECK(is_capture_min_interval_satisfied(1'000'000, 0, min_interval_us));
+
+    // First frame / forced IDR (need_immediate == true) even when
+    // last_submit_us + min_interval_us > next_tick_us.
+    const auto urgent = resolve_capture_wait_deadline_us(
+        1'016'666, 1'009'333, min_interval_us, true);
+    CHECK(urgent.wait_deadline_us == 1'016'666);
+    CHECK(!urgent.extended_for_min_interval);
+  }
+
+  // 3. Multi-refresh-rate matrix: 59.94, 60, 90, 119.88, 120, 144 Hz.
+  //    Covers period/92% interval, on-time, ±1 us boundaries, single and
+  //    repeated late wake-ups, >=1 full-period stall re-anchoring, backpressure
+  //    and recovery, plus long-sequence before/after comparison.
+  struct RateCase {
+    double fps;
+    std::int64_t expected_period_us;
+    std::int64_t expected_min_interval_us;
+  };
+  constexpr RateCase kRates[] = {
+      {59.94, 16683, 15348},
+      {60.0, 16667, 15333},
+      {90.0, 11111, 10222},
+      {119.88, 8342, 7674},
+      {120.0, 8333, 7666},
+      {144.0, 6944, 6388},
+  };
+
+  struct LongSeqResult {
+    int submitted{0};
+    int skipped_min_interval{0};
+    int skipped_backpressure{0};
+    std::int64_t min_interval_us{std::numeric_limits<std::int64_t>::max()};
+    std::int64_t max_interval_us{0};
+    std::int64_t phase_drift_us{0};
+  };
+
+  auto run_virtual_timeline = [](double fps,
+                                 const std::vector<std::int64_t>& wake_jitter_us,
+                                 const std::vector<bool>& backpressure,
+                                 bool use_coordinated_wait) -> LongSeqResult {
+    FramePacer pacer(fps);
+    const std::int64_t period_us = pacer.period_us();
+    const std::int64_t min_interval_us = compute_min_frame_interval_us(fps);
+    LongSeqResult res{};
+    constexpr std::int64_t kAnchorUs = 1'000'000;
+    std::int64_t next_tick_us = 0;
+    std::int64_t last_submit_us = 0;
+
+    for (std::size_t i = 0; i < wake_jitter_us.size(); ++i) {
+      const bool need_immediate = (i == 0);
+      std::int64_t wait_deadline_us = next_tick_us;
+      if (use_coordinated_wait) {
+        wait_deadline_us =
+            resolve_capture_wait_deadline_us(next_tick_us, last_submit_us,
+                                             min_interval_us, need_immediate)
+                .wait_deadline_us;
+      }
+      const std::int64_t actual_us =
+          (wait_deadline_us == 0) ? kAnchorUs
+                                  : (wait_deadline_us + wake_jitter_us[i]);
+      next_tick_us = pacer.next_deadline_us(actual_us);
+
+      const bool spacing_ok = is_capture_min_interval_satisfied(
+          actual_us, last_submit_us, min_interval_us);
+      const bool congested = !need_immediate && backpressure[i];
+      if (congested) {
+        ++res.skipped_backpressure;
+        continue;
+      }
+      if (!need_immediate && !spacing_ok) {
+        ++res.skipped_min_interval;
+        continue;
+      }
+      if (last_submit_us > 0) {
+        const std::int64_t dt = actual_us - last_submit_us;
+        res.min_interval_us = std::min(res.min_interval_us, dt);
+        res.max_interval_us = std::max(res.max_interval_us, dt);
+      }
+      last_submit_us = actual_us;
+      ++res.submitted;
+    }
+    const std::int64_t ideal_next =
+        kAnchorUs + static_cast<std::int64_t>(wake_jitter_us.size()) * period_us;
+    res.phase_drift_us = next_tick_us - ideal_next;
+    return res;
+  };
+
+  for (const auto& tc : kRates) {
+    FramePacer pacer(tc.fps);
+    const std::int64_t period = pacer.period_us();
+    const std::int64_t min_int = compute_min_frame_interval_us(tc.fps);
+    CHECK(period == tc.expected_period_us);
+    CHECK(min_int == tc.expected_min_interval_us);
+
+    // Boundary checks ±1 us around min_int.
+    constexpr std::int64_t kNextTick = 2'000'000;
+    const std::int64_t exact_last = kNextTick - min_int;
+    const auto b_minus1 = resolve_capture_wait_deadline_us(
+        kNextTick, exact_last - 1, min_int, false);
+    CHECK(b_minus1.wait_deadline_us == kNextTick);
+    CHECK(!b_minus1.extended_for_min_interval);
+    const auto b_exact =
+        resolve_capture_wait_deadline_us(kNextTick, exact_last, min_int, false);
+    CHECK(b_exact.wait_deadline_us == kNextTick);
+    CHECK(!b_exact.extended_for_min_interval);
+    const auto b_plus1 = resolve_capture_wait_deadline_us(
+        kNextTick, exact_last + 1, min_int, false);
+    CHECK(b_plus1.wait_deadline_us == kNextTick + 1);
+    CHECK(b_plus1.extended_for_min_interval);
+
+    CHECK(!is_capture_min_interval_satisfied(exact_last + min_int - 1,
+                                             exact_last, min_int));
+    CHECK(is_capture_min_interval_satisfied(exact_last + min_int, exact_last,
+                                            min_int));
+    CHECK(is_capture_min_interval_satisfied(exact_last + min_int + 1,
+                                            exact_last, min_int));
+
+    // Single mild late wake-up (15% of period, > 8% slack so old logic skips)
+    // and repeated mild late wake-ups, followed by recovery to exact grid.
+    const std::int64_t mild_late = (period * 15) / 100;
+    CHECK(mild_late > (period - min_int));
+    CHECK(mild_late < period);
+    {
+      FramePacer rep_pacer(tc.fps);
+      std::int64_t next_tick = rep_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      // 3 repeated mild late wake-ups, then 3 on-time wake-ups.
+      const std::int64_t jitters[] = {mild_late, mild_late, mild_late, 0, 0, 0};
+      for (std::int64_t jitter : jitters) {
+        const auto plan = resolve_capture_wait_deadline_us(
+            next_tick, last_submit, min_int, false);
+        const std::int64_t actual = plan.wait_deadline_us + jitter;
+        next_tick = rep_pacer.next_deadline_us(actual);
+        CHECK(is_capture_min_interval_satisfied(actual, last_submit, min_int));
+        CHECK((actual - last_submit) >= min_int);
+        last_submit = actual;
+      }
+      // Still anchored to exact unshifted grid (1'000'000 + 7 * period).
+      CHECK(next_tick == 1'000'000 + 7 * period);
+    }
+
+    // Falling behind by >= 1 full period re-anchors without catch-up burst.
+    {
+      FramePacer stall_pacer(tc.fps);
+      std::int64_t next_tick = stall_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      const std::int64_t stalled_now = next_tick + period + 500;
+      next_tick = stall_pacer.next_deadline_us(stalled_now);
+      CHECK(next_tick == stalled_now + period);
+      CHECK(is_capture_min_interval_satisfied(stalled_now, last_submit,
+                                              min_int));
+      last_submit = stalled_now;
+      const auto after_stall = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      CHECK(after_stall.wait_deadline_us == stalled_now + period);
+      CHECK(!after_stall.extended_for_min_interval);
+      CHECK((after_stall.wait_deadline_us - last_submit) == period);
+    }
+
+    // Backpressure & recovery: unsubmitted frame must not update last_submit_us.
+    {
+      FramePacer bp_pacer(tc.fps);
+      std::int64_t next_tick = bp_pacer.next_deadline_us(1'000'000);
+      std::int64_t last_submit = 1'000'000;
+      // Cycle 1: wakes mildly late, skipped due to backpressure -> last_submit unchanged.
+      const auto w1 = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      const std::int64_t t1 = w1.wait_deadline_us + mild_late;
+      next_tick = bp_pacer.next_deadline_us(t1);
+      // Backpressure clears on Cycle 2: no extension needed and immediate submit.
+      const auto w2 = resolve_capture_wait_deadline_us(
+          next_tick, last_submit, min_int, false);
+      CHECK(w2.wait_deadline_us == next_tick);
+      CHECK(!w2.extended_for_min_interval);
+      CHECK(is_capture_min_interval_satisfied(w2.wait_deadline_us, last_submit,
+                                              min_int));
+    }
+
+    // Long sequence (600 ticks): identical mild late wake-ups + backpressure.
+    std::vector<std::int64_t> long_jitter(600, 0);
+    std::vector<bool> long_bp(600, false);
+    for (std::size_t i = 1; i < long_jitter.size(); i += 5) {
+      long_jitter[i] = mild_late;
+    }
+    for (std::size_t i = 20; i < long_bp.size(); i += 60) {
+      long_bp[i] = true;
+    }
+    const auto old_res = run_virtual_timeline(tc.fps, long_jitter, long_bp, false);
+    const auto new_res = run_virtual_timeline(tc.fps, long_jitter, long_bp, true);
+
+    CHECK(old_res.skipped_min_interval > 0);
+    CHECK(new_res.skipped_min_interval == 0);
+    CHECK(new_res.skipped_backpressure == old_res.skipped_backpressure);
+    CHECK(new_res.submitted == old_res.submitted + old_res.skipped_min_interval);
+    CHECK(new_res.min_interval_us >= min_int);
+    CHECK(new_res.phase_drift_us == 0);
+
+    // Long sequence with >= 1 full-period stalls proves no catch-up burst.
+    std::vector<std::int64_t> stall_jitter(200, 0);
+    std::vector<bool> no_bp(200, false);
+    stall_jitter[25] = period + 250;
+    stall_jitter[100] = period * 2 + 100;
+    stall_jitter[150] = mild_late;
+    const auto stall_res =
+        run_virtual_timeline(tc.fps, stall_jitter, no_bp, true);
+    CHECK(stall_res.skipped_min_interval == 0);
+    CHECK(stall_res.submitted == 200);
+    CHECK(stall_res.min_interval_us >= min_int);
+  }
+}
+
+void test_capture_submit_result_failure_and_recovery_regression() {
+  using deskmate::windows::FramePacer;
+  using deskmate::windows::LatestFrameQueue;
+  using deskmate::windows::compute_min_frame_interval_us;
+  using deskmate::windows::is_capture_min_interval_satisfied;
+  using deskmate::windows::record_capture_submit_result;
+  using deskmate::windows::resolve_capture_wait_deadline_us;
+
+  const std::int64_t min_interval_us = compute_min_frame_interval_us(120.0);
+  CHECK(min_interval_us == 7666);
+
+  // 1. Late-wake counterexample (1000000 -> 1009333): injected failure vs.
+  //    success through the production shared `record_capture_submit_result`.
+  {
+    // 1a. Failure at 1009333 keeps baseline at 1000000 -> next wait stays 1016666.
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    CHECK(last_submit_us == 1'000'000);
+
+    const std::int64_t late_us = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(late_us);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(!record_capture_submit_result(last_submit_us, late_us, false));
+    CHECK(last_submit_us == 1'000'000);
+
+    const auto next_after_fail = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(next_after_fail.wait_deadline_us == 1'016'666);
+    CHECK(!next_after_fail.extended_for_min_interval);
+    CHECK(is_capture_min_interval_satisfied(
+        next_after_fail.wait_deadline_us, last_submit_us, min_interval_us));
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       next_after_fail.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'016'666);
+  }
+  {
+    // 1b. Success at 1009333 advances baseline to 1009333 -> next wait 1016999.
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(next_tick_us == 1'008'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+
+    const std::int64_t late_us = 1'009'333;
+    next_tick_us = pacer.next_deadline_us(late_us);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(record_capture_submit_result(last_submit_us, late_us, true));
+    CHECK(last_submit_us == 1'009'333);
+
+    const auto next_after_ok = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(next_after_ok.wait_deadline_us == 1'016'999);
+    CHECK(next_after_ok.extended_for_min_interval);
+  }
+
+  // 2. First-frame failure keeps last_submit_us == 0 so retry is not throttled.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000, false));
+    CHECK(last_submit_us == 0);
+    CHECK(is_capture_min_interval_satisfied(1'001'000, last_submit_us,
+                                            min_interval_us));
+    const auto retry_wait = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(retry_wait.wait_deadline_us == 1'008'333);
+    CHECK(!retry_wait.extended_for_min_interval);
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       retry_wait.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'008'333);
+  }
+
+  // 3. Consecutive failures preserve baseline and retry flags until success,
+  //    while keeping received_frames separate from successful enqueue.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    int received_frames = 0;
+    bool vp_frame_unencoded = false;
+    bool cursor_dirty = true;
+
+    ++received_frames;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    cursor_dirty = false;
+
+    const std::int64_t failed_attempts[] = {1'009'333, 1'016'666, 1'024'999};
+    cursor_dirty = true;
+    for (std::int64_t attempt_us : failed_attempts) {
+      ++received_frames;
+      next_tick_us = pacer.next_deadline_us(attempt_us);
+      if (record_capture_submit_result(last_submit_us, attempt_us, false)) {
+        vp_frame_unencoded = false;
+        cursor_dirty = false;
+      } else {
+        vp_frame_unencoded = true;
+      }
+      CHECK(last_submit_us == 1'000'000);
+      CHECK(vp_frame_unencoded);
+      CHECK(cursor_dirty);
+      const auto next_wait = resolve_capture_wait_deadline_us(
+          next_tick_us, last_submit_us, min_interval_us, false);
+      CHECK(next_wait.wait_deadline_us == next_tick_us);
+      CHECK(!next_wait.extended_for_min_interval);
+    }
+    CHECK(received_frames == 4);
+
+    // Recovery succeeds and clears retry state.
+    const std::int64_t recover_us = next_tick_us;
+    CHECK(recover_us == 1'033'332);
+    if (record_capture_submit_result(last_submit_us, recover_us, true)) {
+      vp_frame_unencoded = false;
+      cursor_dirty = false;
+    }
+    CHECK(last_submit_us == 1'033'332);
+    CHECK(!vp_frame_unencoded);
+    CHECK(!cursor_dirty);
+  }
+
+  // 4. Queue rejection (stopped/null) vs. successful replacement in
+  //    LatestFrameQueue<..., 1> (evicting an older unconsumed sample still
+  //    counts as the new sample being enqueued).
+  {
+    LatestFrameQueue<std::uint64_t, 1> pending_frames;
+    bool running = false;
+    int dropped_frames = 0;
+    std::int64_t last_submit_us = 0;
+
+    auto try_queue_frame = [&](bool has_sample, std::uint64_t ts_us) -> bool {
+      if (!has_sample || !running) {
+        return false;
+      }
+      auto evicted = pending_frames.replace(ts_us);
+      if (evicted.has_value()) {
+        ++dropped_frames;
+      }
+      return true;
+    };
+
+    // Queue rejects when stopped or sample is null.
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000,
+                                        try_queue_frame(true, 1'000'000)));
+    CHECK(last_submit_us == 0);
+    CHECK(pending_frames.empty());
+
+    running = true;
+    CHECK(!record_capture_submit_result(last_submit_us, 1'000'000,
+                                        try_queue_frame(false, 1'000'000)));
+    CHECK(last_submit_us == 0);
+    CHECK(pending_frames.empty());
+
+    // First accepted enqueue.
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000,
+                                       try_queue_frame(true, 1'000'000)));
+    CHECK(last_submit_us == 1'000'000);
+    CHECK(dropped_frames == 0);
+    CHECK(pending_frames.peek().value_or(0) == 1'000'000);
+
+    // Replacement while MFT has not drained yet counts as new sample enqueued.
+    FramePacer pacer(120.0);
+    (void)pacer.next_deadline_us(1'000'000);
+    const std::int64_t next_after_replace = pacer.next_deadline_us(1'009'333);
+    CHECK(next_after_replace == 1'016'666);
+    CHECK(record_capture_submit_result(last_submit_us, 1'009'333,
+                                       try_queue_frame(true, 1'009'333)));
+    CHECK(last_submit_us == 1'009'333);
+    CHECK(dropped_frames == 1);
+    CHECK(pending_frames.peek().value_or(0) == 1'009'333);
+    const auto wait_after_replace = resolve_capture_wait_deadline_us(
+        next_after_replace, last_submit_us, min_interval_us, false);
+    CHECK(wait_after_replace.wait_deadline_us == 1'016'999);
+    CHECK(wait_after_replace.extended_for_min_interval);
+  }
+
+  // 5. Backpressure release followed by submit failure then recovery.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    std::int64_t next_tick_us = pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+
+    // Backpressure active at late wake 1009333 -> skipped without submitting.
+    next_tick_us = pacer.next_deadline_us(1'009'333);
+    CHECK(next_tick_us == 1'016'666);
+    CHECK(last_submit_us == 1'000'000);
+
+    // Backpressure clears at 1016666, but submit fails -> baseline still 1000000.
+    const auto w_clear = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w_clear.wait_deadline_us == 1'016'666);
+    CHECK(!w_clear.extended_for_min_interval);
+    next_tick_us = pacer.next_deadline_us(w_clear.wait_deadline_us);
+    CHECK(!record_capture_submit_result(last_submit_us,
+                                        w_clear.wait_deadline_us, false));
+    CHECK(last_submit_us == 1'000'000);
+
+    // Next tick 1024999 succeeds.
+    const auto w_recover = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, false);
+    CHECK(w_recover.wait_deadline_us == 1'024'999);
+    CHECK(!w_recover.extended_for_min_interval);
+    CHECK(record_capture_submit_result(last_submit_us,
+                                       w_recover.wait_deadline_us, true));
+    CHECK(last_submit_us == 1'024'999);
+  }
+
+  // 6. Urgent IDR bypasses min-interval wait; failure keeps prior baseline,
+  //    and subsequent success advances baseline.
+  {
+    FramePacer pacer(120.0);
+    std::int64_t last_submit_us = 0;
+    (void)pacer.next_deadline_us(1'000'000);
+    CHECK(record_capture_submit_result(last_submit_us, 1'000'000, true));
+    const std::int64_t next_tick_us = pacer.next_deadline_us(1'009'333);
+    CHECK(record_capture_submit_result(last_submit_us, 1'009'333, true));
+    CHECK(last_submit_us == 1'009'333);
+
+    const auto urgent_wait = resolve_capture_wait_deadline_us(
+        next_tick_us, last_submit_us, min_interval_us, true);
+    CHECK(urgent_wait.wait_deadline_us == 1'016'666);
+    CHECK(!urgent_wait.extended_for_min_interval);
+
+    // Urgent IDR submit fails -> baseline remains 1009333.
+    CHECK(!record_capture_submit_result(last_submit_us,
+                                        urgent_wait.wait_deadline_us, false));
+    CHECK(last_submit_us == 1'009'333);
+
+    // Urgent IDR retry succeeds -> baseline advances.
+    CHECK(record_capture_submit_result(last_submit_us, 1'016'900, true));
+    CHECK(last_submit_us == 1'016'900);
+  }
+}
+
+void test_capture_color_request_and_lan_equiv_reuse_matrix() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  // 1. Single-source resolve_capture_color_request().
+  {
+    const auto r0_p010 = resolve_capture_color_request(
+        0U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(r0_p010.initial_p010_default_applied);
+    CHECK(r0_p010.dynamic_range_mode == DynamicRangeMode::Sdr10Bit);
+    CHECK(r0_p010.requested_dynamic_range_raw ==
+          static_cast<std::uint8_t>(DynamicRangeMode::Sdr10Bit));
+    CHECK(!r0_p010.unknown_dynamic_range);
+
+    const auto r0_nv12 = resolve_capture_color_request(
+        0U, PixelFormat::Nv12, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(!r0_nv12.initial_p010_default_applied);
+    CHECK(r0_nv12.dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+
+    const auto r1_explicit_sdr8 = resolve_capture_color_request(
+        1U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 0U, false);
+    CHECK(!r1_explicit_sdr8.initial_p010_default_applied);
+    CHECK(r1_explicit_sdr8.dynamic_range_mode == DynamicRangeMode::Sdr8Bit);
+
+    const auto r1_unknown = resolve_capture_color_request(
+        1U, PixelFormat::P010, DynamicRangeMode::Sdr8Bit, 99U, true);
+    CHECK(!r1_unknown.initial_p010_default_applied);
+    CHECK(r1_unknown.unknown_dynamic_range);
+    CHECK(r1_unknown.requested_dynamic_range_raw == 99U);
+  }
+
+  StreamProfile p010_profile{};
+  p010_profile.encoder = VideoEncoder::Hevc;
+  p010_profile.pixel_format = PixelFormat::P010;
+  p010_profile.resolution = {1920, 1200, 60};
+
+  auto make_base_effective = [&](bool is_lan) {
+    EffectiveCaptureConfig cfg{};
+    cfg.valid = true;
+    cfg.is_lan = is_lan;
+    cfg.work_mode = WorkMode::ExtendedDisplay;
+    cfg.profile = p010_profile;
+    cfg.refresh_hz = 60.0;
+    cfg.quality_preset = StreamQualityPreset::Standard;
+    cfg.max_bitrate_mbps = 0;
+    cfg.usb_high_speed_cap = false;
+    cfg.monitor_handle = 0x1001;
+    cfg.monitor_device_name = "\\\\.\\DISPLAY2";
+    cfg.monitor_adapter_low = 11;
+    cfg.monitor_adapter_high = 0;
+    cfg.monitor_target_id = 22;
+    cfg.is_virtual_display = true;
+    cfg.vdd_backend = VirtualDisplayBackend::ParsecVdd;
+    cfg.requested_color_mode = ColorProfileMode::Auto;
+    cfg.effective_color_mode = ColorProfileMode::StandardSrgb;
+    cfg.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Sdr10Bit);
+    cfg.requested_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    cfg.effective_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    cfg.pixel_format = PixelFormat::P010;
+    cfg.fallback_8bit = false;
+    cfg.unknown_dynamic_range = false;
+    cfg.peer_supports_hdr10 = true;
+    cfg.hardware_main10_available = true;
+    return cfg;
+  };
+
+  auto make_base_eval = [&](bool is_lan) {
+    CaptureReuseEvalInput in{};
+    in.is_lan = is_lan;
+    in.capture_running = true;
+    in.has_effective_config = true;
+    in.prev_quality_revision = 0;
+    in.cur_quality_revision = 0;
+    in.prev_color_profile_revision = 0;
+    in.cur_color_profile_revision = 1;
+    in.has_prev_profile = true;
+    in.prev_work_mode = WorkMode::ExtendedDisplay;
+    in.prev_profile = p010_profile;
+    in.prev_refresh_hz = 60.0;
+    in.prev_active_pixel_format = PixelFormat::P010;
+    in.active_config = make_base_effective(is_lan);
+    in.desired_config = make_base_effective(is_lan);
+    return in;
+  };
+
+  // 2. LAN P010 initial (color_rev=0) -> equivalent SetColorProfile (color_rev=1)
+  //    -> duplicate notification (color_rev=2) -> reuse, starts stays 1, ACK kept.
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 1'000'000'000ULL;
+    diag.reset(t0);
+
+    // Initial start at +100ms, completes at +350ms (startDur=250ms), first frame at +420ms.
+    diag.record_decision(t0 + 100'000'000ULL, CaptureRestartDecision::InitialStart,
+                         CaptureRestartReason::InitialStart, 0U, 0U);
+    diag.record_start_begin(t0 + 100'000'000ULL, CaptureRestartReason::InitialStart,
+                            0U, false, 0U);
+    diag.record_start_finish(t0 + 350'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    diag.record_first_frame_after_start(t0 + 420'000'000ULL);
+    CHECK(diag.initial_starts == 1U);
+    CHECK(diag.start_succeeded == 1U);
+    CHECK(diag.restart_count == 0U);
+    CHECK(diag.last_start_duration_ns == 250'000'000ULL);
+    CHECK(!diag.has_last_frame_gap);  // Initial start has no prior frame gap.
+
+    // Equivalent rev 0 -> 1 arrives at +4500ms.
+    auto in1 = make_base_eval(true);
+    const auto d1 = evaluate_capture_reuse(in1);
+    CHECK(d1.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d1.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d1.send_color_profile_ack);
+    CHECK(d1.update_color_profile_revision);
+    diag.record_decision(t0 + 4'500'000'000ULL, d1.decision, d1.reason, 1U, 0U);
+
+    // Duplicate equivalent rev 1 -> 2 arrives at +4600ms.
+    auto in2 = make_base_eval(true);
+    in2.prev_color_profile_revision = 1;
+    in2.cur_color_profile_revision = 2;
+    const auto d2 = evaluate_capture_reuse(in2);
+    CHECK(d2.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d2.send_color_profile_ack);
+    CHECK(d2.update_color_profile_revision);
+    diag.record_decision(t0 + 4'600'000'000ULL, d2.decision, d2.reason, 2U, 0U);
+
+    // Same rev 2 -> 2 -> ReuseSameConfig (no extra ACK spam).
+    auto in_same = make_base_eval(true);
+    in_same.prev_color_profile_revision = 2;
+    in_same.cur_color_profile_revision = 2;
+    const auto d_same = evaluate_capture_reuse(in_same);
+    CHECK(d_same.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d_same.reason == CaptureRestartReason::SameConfig);
+    CHECK(!d_same.send_color_profile_ack);
+    CHECK(!d_same.update_color_profile_revision);
+    diag.record_decision(t0 + 4'700'000'000ULL, d_same.decision, d_same.reason,
+                         2U, 0U);
+
+    CHECK(diag.initial_starts == 1U);
+    CHECK(diag.restart_count == 0U);
+    CHECK(diag.reuse_equiv_color_count == 2U);
+    CHECK(diag.reuse_same_config_count == 1U);
+
+    const std::string text_after_reuse = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 4'690'000'000ULL);
+    CHECK(text_after_reuse.find(
+              "captureDiag[starts=1 ok=1 fail=0 reuseSame=1 reuseEquiv=2 restarts=0") !=
+          std::string::npos);
+    CHECK(text_after_reuse.find("startDurMs=250.0") != std::string::npos);
+    CHECK(text_after_reuse.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_after_reuse.find("equiv_lan_color_rev") != std::string::npos);
+
+    std::printf(
+        "[AFTER] P010 LAN rev 0->1->2: starts=%llu restarts=%llu reuseEquiv=%llu reason=%s colorRev=%llu\n",
+        static_cast<unsigned long long>(diag.initial_starts),
+        static_cast<unsigned long long>(diag.restart_count),
+        static_cast<unsigned long long>(diag.reuse_equiv_color_count),
+        capture_restart_reason_name(d2.reason),
+        static_cast<unsigned long long>(diag.last_color_rev));
+
+    // Real restart with prior frame at +4800ms, restart begins +4850ms,
+    // finishes +5050ms (startDur=200ms), first frame after restart at +5180ms
+    // (actual no-frame gap = 380ms, distinct from 200ms startDur).
+    diag.record_start_begin(t0 + 4'850'000'000ULL,
+                            CaptureRestartReason::ColorModeChanged, 3U, true,
+                            t0 + 4'800'000'000ULL);
+    diag.record_start_finish(t0 + 5'050'000'000ULL, true,
+                             CaptureRestartReason::ColorModeChanged, 3U);
+    diag.record_first_frame_after_start(t0 + 5'180'000'000ULL);
+    CHECK(diag.restart_count == 1U);
+    CHECK(diag.last_start_duration_ns == 200'000'000ULL);
+    CHECK(diag.has_last_frame_gap);
+    CHECK(diag.last_frame_gap_ns == 380'000'000ULL);
+    CHECK(diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_after_restart = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    CHECK(text_after_restart.find("startDurMs=200.0") != std::string::npos);
+    CHECK(text_after_restart.find("frameGapMs=380.0") != std::string::npos);
+    CHECK(text_after_restart.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Next restart begins (waiting): current-round done/dur/firstFrame/gap MUST
+    // clear to none while historical maxFrameGapMs stays 380.0.
+    diag.record_start_begin(t0 + 5'300'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 3U, true,
+                            t0 + 5'200'000'000ULL);
+    CHECK(!diag.has_last_start_done);
+    CHECK(diag.last_start_duration_ns == 0U);
+    CHECK(!diag.has_last_first_frame_after_start);
+    CHECK(!diag.has_last_frame_gap);
+    CHECK(diag.has_max_frame_gap);
+    CHECK(diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_waiting = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    std::printf("[R1-DIAG] capture-waiting: %s\n", text_waiting.c_str());
+    CHECK(text_waiting.find("startDoneMs=none") != std::string::npos);
+    CHECK(text_waiting.find("startDurMs=none") != std::string::npos);
+    CHECK(text_waiting.find("firstFrameAfterMs=none") != std::string::npos);
+    CHECK(text_waiting.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_waiting.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Failed restart records this round's done/dur and start_failed, clears
+    // awaiting_first_frame_after_start, keeps frameGapMs=none and maxFrameGapMs=380.0.
+    diag.record_start_finish(t0 + 5'420'000'000ULL, false,
+                             CaptureRestartReason::ForceRestart, 3U);
+    CHECK(diag.start_failed == 1U);
+    CHECK(!diag.awaiting_first_frame_after_start);
+    CHECK(diag.last_start_duration_ns == 120'000'000ULL);
+    CHECK(!diag.has_last_frame_gap);
+    CHECK(diag.has_max_frame_gap && diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_failed = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'200'000'000ULL);
+    std::printf("[R1-DIAG] capture-failed: %s\n", text_failed.c_str());
+    CHECK(text_failed.find("startDurMs=120.0") != std::string::npos);
+    CHECK(text_failed.find("firstFrameAfterMs=none") != std::string::npos);
+    CHECK(text_failed.find("frameGapMs=none") != std::string::npos);
+    CHECK(text_failed.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Recovery restart succeeds with smaller gap (150ms): frameGapMs=150.0,
+    // maxFrameGapMs stays 380.0.
+    diag.record_start_begin(t0 + 5'500'000'000ULL,
+                            CaptureRestartReason::CaptureNotRunning, 3U, true,
+                            t0 + 5'450'000'000ULL);
+    diag.record_start_finish(t0 + 5'560'000'000ULL, true,
+                             CaptureRestartReason::CaptureNotRunning, 3U);
+    diag.record_first_frame_after_start(t0 + 5'600'000'000ULL);
+    CHECK(diag.has_last_frame_gap);
+    CHECK(diag.last_frame_gap_ns == 150'000'000ULL);
+    CHECK(diag.has_max_frame_gap && diag.max_frame_gap_ns == 380'000'000ULL);
+    const std::string text_recovered = format_capture_lifecycle_diagnostic(
+        diag, true, t0 + 5'610'000'000ULL);
+    std::printf("[R1-DIAG] capture-recovered: %s\n", text_recovered.c_str());
+    CHECK(text_recovered.find("startDurMs=60.0") != std::string::npos);
+    CHECK(text_recovered.find("frameGapMs=150.0") != std::string::npos);
+    CHECK(text_recovered.find("maxFrameGapMs=380.0") != std::string::npos);
+
+    // Bounded ring buffer: push more than kMaxCaptureDiagEvents events.
+    for (std::uint64_t i = 0; i < 20; ++i) {
+      diag.record_decision(t0 + (6'000'000'000ULL + i * 100'000'000ULL),
+                           CaptureRestartDecision::ReuseEquivalentLanColorProfile,
+                           CaptureRestartReason::EquivalentLanColorRev, 4U + i,
+                           0U);
+    }
+    CHECK(diag.event_count == kMaxCaptureDiagEvents);
+  }
+
+  // 3. Real changes must still restart with exact reason.
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_color_mode = ColorProfileMode::DisplayP3;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_color_mode = ColorProfileMode::StandardSrgb;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.effective_color_mode = ColorProfileMode::DisplayP3;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.requested_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    in.desired_config.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Hdr10Pq);
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::DynamicRangeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.effective_dynamic_range = DynamicRangeMode::Hdr10Pq;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::DynamicRangeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.fallback_8bit = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::FallbackStateChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.pixel_format = PixelFormat::Nv12;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::PixelFormatChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.cur_quality_revision = 1;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(d.update_quality_revision);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(!d.update_quality_revision);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.max_bitrate_mbps = 40;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.send_color_profile_ack);
+    CHECK(d.update_color_profile_revision);
+    CHECK(!d.update_quality_revision);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.profile.resolution.width = 2560;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ProfileChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.refresh_hz = 120.0;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.monitor_device_name = "\\\\.\\DISPLAY3";
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MonitorSourceChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.vdd_backend = VirtualDisplayBackend::MttVdd;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::VddBackendChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.work_mode = WorkMode::MirrorDisplay;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::WorkModeChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.mirror_source_changed = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MirrorSourceChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.force_restart = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ForceRestart);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.stopping_or_failed = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::CaptureStartFailed);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.capture_running = false;
+    in.has_prev_profile = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::InitialStart);
+    CHECK(d.reason == CaptureRestartReason::InitialStart);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.has_effective_config = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ColorProfileRevChanged);
+  }
+  {
+    auto in = make_base_eval(true);
+    in.desired_config.hardware_main10_available = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::CapabilityChanged);
+  }
+
+  // 4. USB control: equivalent color_rev 0 -> 1 MUST keep legacy restart behavior.
+  {
+    auto in_usb = make_base_eval(false);
+    const auto d_usb = evaluate_capture_reuse(in_usb);
+    CHECK(d_usb.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb.reason == CaptureRestartReason::ColorProfileRevChanged);
+    CHECK(!d_usb.send_color_profile_ack);
+    CHECK(!d_usb.update_color_profile_revision);
+    std::printf(
+        "[AFTER] P010 USB control rev 0->1: decision=%s reason=%s (unchanged)\n",
+        capture_restart_decision_name(d_usb.decision),
+        capture_restart_reason_name(d_usb.reason));
+  }
+
+  // 5. AwaitingFirstIdr keeps KeepCurrent behavior intact so IDR requests are
+  //    never swallowed on equivalent reuse.
+  {
+    PixelFormatSyncInput sync_in{};
+    sync_in.requested_dynamic_range = DynamicRangeMode::Sdr10Bit;
+    sync_in.peer_supports_hdr10 = true;
+    sync_in.hevc_active = true;
+    sync_in.hardware_main10_available = true;
+    sync_in.negotiated_pixel_format = PixelFormat::P010;
+    sync_in.active_capture_pixel_format = PixelFormat::P010;
+    sync_in.capture_running = true;
+    sync_in.is_reconfiguring = true;
+    sync_in.awaiting_first_idr = true;
+    sync_in.color_profile_received = true;
+    const auto sp = plan_pixel_format_sync(sync_in);
+    CHECK(sp.kind == PixelFormatSyncKind::KeepCurrent);
+    CHECK(sp.target_pixel_format == PixelFormat::P010);
+  }
+}
+
+void test_quality_hot_update_and_startup_timing_diagnostics() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  auto make_nv12_eval = [](bool is_lan, double hz) {
+    StreamProfile prof{};
+    prof.encoder = VideoEncoder::Hevc;
+    prof.pixel_format = PixelFormat::Nv12;
+    prof.resolution = {2848, 1320, static_cast<std::uint16_t>(hz)};
+
+    EffectiveCaptureConfig cfg{};
+    cfg.valid = true;
+    cfg.is_lan = is_lan;
+    cfg.work_mode = WorkMode::ExtendedDisplay;
+    cfg.profile = prof;
+    cfg.refresh_hz = hz;
+    cfg.quality_preset = StreamQualityPreset::Standard;
+    cfg.max_bitrate_mbps = 0;
+    cfg.usb_high_speed_cap = false;
+    cfg.monitor_handle = 0x2001;
+    cfg.monitor_device_name = "\\\\.\\DISPLAY2";
+    cfg.monitor_adapter_low = 7;
+    cfg.monitor_adapter_high = 0;
+    cfg.monitor_target_id = 33;
+    cfg.is_virtual_display = true;
+    cfg.vdd_backend = VirtualDisplayBackend::ParsecVdd;
+    cfg.requested_color_mode = ColorProfileMode::Auto;
+    cfg.effective_color_mode = ColorProfileMode::StandardSrgb;
+    cfg.requested_dynamic_range_raw =
+        static_cast<std::uint8_t>(DynamicRangeMode::Sdr8Bit);
+    cfg.requested_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    cfg.effective_dynamic_range = DynamicRangeMode::Sdr8Bit;
+    cfg.pixel_format = PixelFormat::Nv12;
+    cfg.fallback_8bit = false;
+    cfg.unknown_dynamic_range = false;
+    cfg.peer_supports_hdr10 = true;
+    cfg.hardware_main10_available = false;
+
+    CaptureReuseEvalInput in{};
+    in.is_lan = is_lan;
+    in.capture_running = true;
+    in.has_effective_config = true;
+    in.prev_quality_revision = 0;
+    in.cur_quality_revision = 0;
+    in.prev_color_profile_revision = 0;
+    in.cur_color_profile_revision = 0;
+    in.has_prev_profile = true;
+    in.prev_work_mode = WorkMode::ExtendedDisplay;
+    in.prev_profile = prof;
+    in.prev_refresh_hz = hz;
+    in.prev_active_pixel_format = PixelFormat::Nv12;
+    in.active_config = cfg;
+    in.desired_config = cfg;
+    return in;
+  };
+
+  // 1. Live incident scenario: 120 Hz & 90 Hz HEVC NV12 running, client sends
+  //    TextSharp + 30 Mbps (quality_rev 0 -> 1) -> HotUpdateQuality, no restart.
+  for (double hz : {120.0, 90.0}) {
+    auto in = make_nv12_eval(true, hz);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.max_bitrate_mbps = 30;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d.update_quality_revision);
+    CHECK(!d.update_color_profile_revision);
+    CHECK(!d.send_color_profile_ack);
+    CHECK(std::string(capture_restart_decision_name(d.decision)) ==
+          "hot_update_quality");
+  }
+
+  // 2. quality_rev bumped but effective quality_preset & max_bitrate_mbps
+  //    unchanged -> direct ReuseSameConfig with update_quality_revision=true.
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 2;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d.reason == CaptureRestartReason::SameConfig);
+    CHECK(d.update_quality_revision);
+    CHECK(!d.update_color_profile_revision);
+    CHECK(!d.send_color_profile_ack);
+  }
+
+  // 3. quality_rev + equivalent LAN color_profile_rev bumped together.
+  {
+    // 3a. Preset/bitrate unchanged -> ReuseEquivalentLanColorProfile with ack.
+    auto in_equiv = make_nv12_eval(true, 120.0);
+    in_equiv.cur_quality_revision = 1;
+    in_equiv.cur_color_profile_revision = 1;
+    const auto d_equiv = evaluate_capture_reuse(in_equiv);
+    CHECK(d_equiv.decision ==
+          CaptureRestartDecision::ReuseEquivalentLanColorProfile);
+    CHECK(d_equiv.reason == CaptureRestartReason::EquivalentLanColorRev);
+    CHECK(d_equiv.send_color_profile_ack);
+    CHECK(d_equiv.update_color_profile_revision);
+    CHECK(d_equiv.update_quality_revision);
+
+    // 3b. Preset/bitrate changed + equiv LAN color_rev -> HotUpdateQuality with ack.
+    auto in_hot = make_nv12_eval(true, 120.0);
+    in_hot.cur_quality_revision = 1;
+    in_hot.cur_color_profile_revision = 1;
+    in_hot.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_hot.desired_config.max_bitrate_mbps = 30;
+    const auto d_hot = evaluate_capture_reuse(in_hot);
+    CHECK(d_hot.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d_hot.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d_hot.send_color_profile_ack);
+    CHECK(d_hot.update_color_profile_revision);
+    CHECK(d_hot.update_quality_revision);
+  }
+
+  // 4. Structural changes combined with quality_rev bump MUST still Restart.
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.profile.resolution.width = 1920;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ProfileChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.refresh_hz = 60.0;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.pixel_format = PixelFormat::P010;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::PixelFormatChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.work_mode = WorkMode::MirrorDisplay;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::WorkModeChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.desired_config.monitor_device_name = "\\\\.\\DISPLAY3";
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::MonitorSourceChanged);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in.force_restart = true;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::ForceRestart);
+  }
+  {
+    auto in = make_nv12_eval(true, 120.0);
+    in.cur_quality_revision = 1;
+    in.has_effective_config = false;
+    const auto d = evaluate_capture_reuse(in);
+    CHECK(d.decision == CaptureRestartDecision::Restart);
+    CHECK(d.reason == CaptureRestartReason::QualityChanged);
+  }
+
+  // 5. Hot-update failure fallback & diagnostics counters (plus default
+  //    CaptureEncoder::apply_quality_live returning false for unsupported impl).
+  {
+    auto dummy_cap = make_capture_encoder();
+    CHECK(!dummy_cap->apply_quality_live(StreamQualityPreset::TextSharp, 30));
+    CHECK(!dummy_cap->startup_timings().valid);
+
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 10'000'000'000ULL;
+    diag.reset(t0);
+    diag.record_decision(t0 + 100'000'000ULL,
+                         CaptureRestartDecision::HotUpdateQuality,
+                         CaptureRestartReason::QualityChanged, 1U, 1U);
+    CHECK(diag.quality_hot_update_ok_count == 0U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    diag.record_quality_hot_update(t0 + 110'000'000ULL, true, 1U, 1U);
+    CHECK(diag.quality_hot_update_ok_count == 1U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    CHECK(diag.last_decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(diag.last_reason == CaptureRestartReason::QualityChanged);
+
+    diag.record_quality_hot_update(t0 + 210'000'000ULL, false, 1U, 2U);
+    CHECK(diag.quality_hot_update_ok_count == 1U);
+    CHECK(diag.quality_hot_update_fail_count == 1U);
+    CHECK(diag.last_reason == CaptureRestartReason::QualityHotUpdateFallback);
+    CHECK(std::string(capture_restart_reason_name(diag.last_reason)) ==
+          "quality_hot_update_fallback");
+    diag.record_start_begin(t0 + 215'000'000ULL,
+                            CaptureRestartReason::QualityHotUpdateFallback, 1U,
+                            true, t0 + 200'000'000ULL);
+    diag.record_start_finish(t0 + 415'000'000ULL, true,
+                             CaptureRestartReason::QualityHotUpdateFallback,
+                             1U);
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("hotOk=1 hotFail=1") != std::string::npos);
+    CHECK(text.find("quality_hot_update_fallback") != std::string::npos);
+  }
+
+  // 6. USB channel: quality hot-update & equiv reuse work, while color_rev bump
+  //    and structural changes still Restart.
+  {
+    auto in_usb_hot = make_nv12_eval(false, 120.0);
+    in_usb_hot.cur_quality_revision = 1;
+    in_usb_hot.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_usb_hot.desired_config.max_bitrate_mbps = 30;
+    const auto d_usb_hot = evaluate_capture_reuse(in_usb_hot);
+    CHECK(d_usb_hot.decision == CaptureRestartDecision::HotUpdateQuality);
+    CHECK(d_usb_hot.reason == CaptureRestartReason::QualityChanged);
+    CHECK(d_usb_hot.update_quality_revision);
+    CHECK(!d_usb_hot.send_color_profile_ack);
+
+    auto in_usb_same = make_nv12_eval(false, 120.0);
+    in_usb_same.cur_quality_revision = 2;
+    const auto d_usb_same = evaluate_capture_reuse(in_usb_same);
+    CHECK(d_usb_same.decision == CaptureRestartDecision::ReuseSameConfig);
+    CHECK(d_usb_same.update_quality_revision);
+
+    auto in_usb_color = make_nv12_eval(false, 120.0);
+    in_usb_color.cur_quality_revision = 1;
+    in_usb_color.cur_color_profile_revision = 1;
+    in_usb_color.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    const auto d_usb_color = evaluate_capture_reuse(in_usb_color);
+    CHECK(d_usb_color.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb_color.reason == CaptureRestartReason::ColorProfileRevChanged);
+
+    auto in_usb_struct = make_nv12_eval(false, 120.0);
+    in_usb_struct.cur_quality_revision = 1;
+    in_usb_struct.desired_config.quality_preset = StreamQualityPreset::TextSharp;
+    in_usb_struct.desired_config.refresh_hz = 90.0;
+    const auto d_usb_struct = evaluate_capture_reuse(in_usb_struct);
+    CHECK(d_usb_struct.decision == CaptureRestartDecision::Restart);
+    CHECK(d_usb_struct.reason == CaptureRestartReason::RefreshRateChanged);
+  }
+
+  // 7. Startup stage timings: first start preserved across restarts, cleared on
+  //    reset, first capture/encoded frame delays recorded and formatted.
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 5'000'000'000ULL;
+    diag.reset(t0);
+
+    diag.record_start_begin(t0 + 100'000'000ULL,
+                            CaptureRestartReason::InitialStart, 0U, false, 0U);
+    diag.record_start_finish(t0 + 4'550'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    CaptureStartupTimings first_t{};
+    first_t.valid = true;
+    first_t.stop_prev_ns = 1'000'000ULL;
+    first_t.vdd_topology_ns = 120'000'000ULL;
+    first_t.vdd_create_ns = 2'100'000'000ULL;
+    first_t.monitor_setup_ns = 850'000'000ULL;
+    first_t.mf_startup_ns = 15'000'000ULL;
+    first_t.d3d_duplication_ns = 620'000'000ULL;
+    first_t.p010_probe_ns = 0ULL;
+    first_t.encoder_create_ns = 740'000'000ULL;
+    first_t.mft_enum_ns = 180'000'000ULL;
+    first_t.mft_activate_ns = 400'000'000ULL;
+    first_t.mft_type_config_ns = 160'000'000ULL;
+    first_t.capture_start_total_ns = 1'375'000'000ULL;
+    diag.record_startup_timings(first_t);
+    diag.record_first_capture_frame_delay(45'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 4'680'000'000ULL);
+
+    CHECK(diag.has_first_startup_timings);
+    CHECK(diag.has_last_startup_timings);
+    CHECK(diag.first_startup_timings.vdd_create_ns == 2'100'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_capture_frame);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 45'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_encoded_frame);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          130'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'680'000'000ULL);
+
+    // Subsequent restart updates lastStartup but MUST keep firstStartup intact.
+    diag.record_start_begin(t0 + 6'000'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 1U, true,
+                            t0 + 5'990'000'000ULL);
+    diag.record_start_finish(t0 + 6'300'000'000ULL, true,
+                             CaptureRestartReason::ForceRestart, 1U);
+    CaptureStartupTimings second_t{};
+    second_t.valid = true;
+    second_t.stop_prev_ns = 25'000'000ULL;
+    second_t.encoder_create_ns = 150'000'000ULL;
+    second_t.capture_start_total_ns = 275'000'000ULL;
+    diag.record_startup_timings(second_t);
+    diag.record_first_capture_frame_delay(20'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 6'360'000'000ULL);
+
+    CHECK(diag.first_startup_timings.vdd_create_ns == 2'100'000'000ULL);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 45'000'000ULL);
+    CHECK(diag.last_startup_timings.vdd_create_ns == 0ULL);
+    CHECK(diag.last_startup_timings.stop_prev_ns == 25'000'000ULL);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 20'000'000ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns ==
+          60'000'000ULL);
+
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("firstStartup={") != std::string::npos);
+    CHECK(text.find("vddCreateMs=2100.0") != std::string::npos);
+    CHECK(text.find("mftEnumMs=180.0") != std::string::npos);
+    CHECK(text.find("mftActMs=400.0") != std::string::npos);
+    CHECK(text.find("mftTypeMs=160.0") != std::string::npos);
+    CHECK(text.find("firstCapMs=45.0") != std::string::npos);
+    CHECK(text.find("firstEncMs=130.0") != std::string::npos);
+    CHECK(text.find("firstEncRelMs=4680.0") != std::string::npos);
+    CHECK(text.find("lastStartup={") != std::string::npos);
+    CHECK(text.find("stopPrevMs=25.0") != std::string::npos);
+    CHECK(text.find("firstEncMs=60.0") != std::string::npos);
+
+    // Reset clears all hot-update counters and startup timings.
+    diag.reset(t0 + 9'000'000'000ULL);
+    CHECK(diag.quality_hot_update_ok_count == 0U);
+    CHECK(diag.quality_hot_update_fail_count == 0U);
+    CHECK(!diag.has_first_startup_timings);
+    CHECK(!diag.has_last_startup_timings);
+    CHECK(!diag.first_startup_timings.valid);
+    CHECK(!diag.last_startup_timings.valid);
+    CHECK(!diag.current_start_timings_recorded);
+    CHECK(!diag.current_start_first_encoded_early);
+  }
+
+  // 8. Early first-frame race: on_frame fires BEFORE start_finish and
+  //    record_startup_timings (both initial start and subsequent restart).
+  {
+    CaptureLifecycleDiagnostics diag{};
+    const std::uint64_t t0 = 20'000'000'000ULL;
+    diag.reset(t0);
+
+    // 8a. Initial start: begin -> early first encoded frame -> finish -> timings.
+    diag.record_start_begin(t0 + 100'000'000ULL,
+                            CaptureRestartReason::InitialStart, 0U, false, 0U);
+    diag.record_first_frame_after_start(t0 + 4'620'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    CHECK(!diag.has_first_startup_timings);
+    CHECK(!diag.has_last_startup_timings);
+
+    diag.record_start_finish(t0 + 4'550'000'000ULL, true,
+                             CaptureRestartReason::InitialStart, 0U);
+    CaptureStartupTimings first_t{};
+    first_t.valid = true;
+    first_t.vdd_create_ns = 1'900'000'000ULL;
+    first_t.capture_start_total_ns = 1'200'000'000ULL;
+    first_t.has_first_capture_frame = true;
+    first_t.first_capture_frame_ns = 32'000'000ULL;
+    diag.record_startup_timings(first_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.has_first_startup_timings);
+    CHECK(diag.has_last_startup_timings);
+    CHECK(diag.first_startup_timings.has_first_capture_frame);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.has_first_encoded_frame);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+
+    // 8b. Restart: begin -> early first encoded frame (before finish & timings)
+    //     MUST NOT overwrite firstStartup or stale lastStartup; finish -> timings
+    //     backfills lastStartup while preserving firstStartup and new firstCapMs.
+    diag.record_start_begin(t0 + 6'000'000'000ULL,
+                            CaptureRestartReason::ForceRestart, 1U, true,
+                            t0 + 5'950'000'000ULL);
+    diag.record_first_frame_after_start(t0 + 6'290'000'000ULL);
+    CHECK(diag.current_start_first_encoded_early);
+    // Stale lastStartup MUST stay untouched until record_startup_timings runs.
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    // Premature capture-frame delay update before timings commit is ignored.
+    diag.record_first_capture_frame_delay(999'000'000ULL);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+
+    // Simulate frame arriving slightly before start_done_ns (clamped to 0ms).
+    diag.record_start_finish(t0 + 6'300'000'000ULL, true,
+                             CaptureRestartReason::ForceRestart, 1U);
+    CaptureStartupTimings second_t{};
+    second_t.valid = true;
+    second_t.stop_prev_ns = 18'000'000ULL;
+    second_t.capture_start_total_ns = 250'000'000ULL;
+    second_t.has_first_capture_frame = true;
+    second_t.first_capture_frame_ns = 14'000'000ULL;
+    diag.record_startup_timings(second_t);
+
+    CHECK(!diag.current_start_first_encoded_early);
+    CHECK(diag.current_start_timings_recorded);
+    CHECK(diag.first_startup_timings.vdd_create_ns == 1'900'000'000ULL);
+    CHECK(diag.first_startup_timings.first_capture_frame_ns == 32'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_from_start_ns ==
+          70'000'000ULL);
+    CHECK(diag.first_startup_timings.first_encoded_frame_rel_ns ==
+          4'620'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_capture_frame);
+    CHECK(diag.last_startup_timings.first_capture_frame_ns == 14'000'000ULL);
+    CHECK(diag.last_startup_timings.has_first_encoded_frame);
+    CHECK(diag.last_startup_timings.first_encoded_frame_from_start_ns == 0ULL);
+    CHECK(diag.last_startup_timings.first_encoded_frame_rel_ns ==
+          6'290'000'000ULL);
+    CHECK(diag.last_frame_gap_ns == 340'000'000ULL);
+
+    const std::string text = format_capture_lifecycle_diagnostic(diag);
+    CHECK(text.find("firstCapMs=32.0 firstEncMs=70.0 firstEncRelMs=4620.0") !=
+          std::string::npos);
+    CHECK(text.find("firstCapMs=14.0 firstEncMs=0.0 firstEncRelMs=6290.0") !=
+          std::string::npos);
+  }
+}
+
+void test_windows_text_input_utf16_conversion() {
+  using deskmate::windows::utf8_to_utf16_code_units;
+  CHECK(deskmate::protocol::kInputCapTextInput == 0x2000U);
+  CHECK(utf8_to_utf16_code_units("").empty());
+
+  const auto ascii = utf8_to_utf16_code_units("Hello!");
+  const std::vector<std::uint16_t> expected_ascii{'H', 'e', 'l', 'l', 'o', '!'};
+  CHECK(ascii == expected_ascii);
+
+  const auto zh = utf8_to_utf16_code_units("你好桌伴");
+  const std::vector<std::uint16_t> expected_zh{0x4F60, 0x597D, 0x684C, 0x4F34};
+  CHECK(zh == expected_zh);
+
+  // 🚀 (U+1F680) -> surrogate pair (0xD83D, 0xDE80).
+  const auto emoji = utf8_to_utf16_code_units("🚀");
+  const std::vector<std::uint16_t> expected_emoji{0xD83D, 0xDE80};
+  CHECK(emoji == expected_emoji);
+
+  const auto mixed = utf8_to_utf16_code_units("A中🚀B");
+  const std::vector<std::uint16_t> expected_mixed{0x0041, 0x4E2D, 0xD83D,
+                                                  0xDE80, 0x0042};
+  CHECK(mixed == expected_mixed);
+
+  // Invalid UTF-8 sequences must return empty vector.
+  CHECK(utf8_to_utf16_code_units(std::string_view("\x80", 1)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xE4\xB8", 2)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xED\xA0\x80", 3)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xC0\xAF", 2)).empty());
+  CHECK(utf8_to_utf16_code_units(std::string_view("\xF4\x90\x80\x80", 4))
+            .empty());
+}
+
+void test_windows_text_input_lan_silence_and_ordered_fifo() {
+  using namespace deskmate::platform;
+  using namespace deskmate::windows;
+
+  struct Pipe {
+    std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t offset{0};
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) {
+      std::lock_guard lock(mu);
+      if (offset == bytes.size()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), bytes.size() - offset);
+      std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset), n,
+                  dst.begin());
+      offset += n;
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+    deskmate::protocol::IoResult write(std::span<const std::uint8_t> src) {
+      std::lock_guard lock(mu);
+      bytes.insert(bytes.end(), src.begin(), src.end());
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+  };
+  class PipeTransport final : public LinkTransport {
+   public:
+    PipeTransport(std::shared_ptr<Pipe> rx, std::shared_ptr<Pipe> tx)
+        : rx_(std::move(rx)), tx_(std::move(tx)) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      return rx_->read(dst);
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      return tx_->write(src);
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+    void set_lan_silenced(bool silenced) override {
+      silenced_.store(silenced, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_lan_silenced() const override {
+      return silenced_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::shared_ptr<Pipe> rx_;
+    std::shared_ptr<Pipe> tx_;
+    std::atomic<bool> silenced_{false};
+  };
+
+  auto h2d = std::make_shared<Pipe>();
+  auto d2h = std::make_shared<Pipe>();
+  AoaIdentity id;
+  id.product = "Pad-WinText";
+  id.port_path = "lan:win-text";
+  SessionLink link(std::make_unique<PipeTransport>(d2h, h2d), id, 77U,
+                   0x22334455U, 1U, 1920, 1200, 60, false, true);
+  deskmate::protocol::SteadyClock clock;
+  PipeTransport dev_io(h2d, d2h);
+  deskmate::protocol::DeviceSession device(
+      dev_io, clock,
+      make_device_session_config(0x66778899U, 1920, 1200, 60, false),
+      nullptr);
+  device.start();
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  link.submit_video(std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 1U,
+                    true);
+  link.pump();
+  device.pump();
+  CHECK(device.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(device.peer_supports_text_input());
+  CHECK(link.input_requested());
+
+  // 1. Non-silenced: ordered FIFO preserves "中" -> Backspace(0x2A) -> "文".
+  CHECK(device.send_text_input("中").has_value());
+  deskmate::protocol::InputEvent bs{};
+  bs.kind = deskmate::protocol::InputKind::Key;
+  bs.flags = deskmate::protocol::kKeyFlagDown;
+  bs.keycode = 0x2AU;
+  CHECK(device.send_input(bs) == deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(device.send_text_input("文").has_value());
+  for (int i = 0; i < 8; ++i) {
+    device.pump();
+    link.pump();
+  }
+  const auto items = link.take_ordered_input_and_text();
+  CHECK(items.size() == 3U);
+  CHECK(items[0].is_text && items[0].text.text == "中");
+  CHECK(!items[1].is_text && items[1].input.keycode == 0x2AU);
+  CHECK(items[2].is_text && items[2].text.text == "文");
+
+  // 2. Silenced LAN link must deny input_requested and drop text/ordered batches
+  // immediately inside pump() so nothing replays after un-silencing.
+  link.set_lan_silenced(true);
+  CHECK(!link.input_requested());
+  CHECK(device.send_text_input("silenced-win").has_value());
+  CHECK(device.send_input(bs) == deskmate::protocol::SessionCommandStatus::Ok);
+  for (int i = 0; i < 8; ++i) {
+    device.pump();
+    link.pump();
+  }
+  // Un-silence BEFORE calling take_* — proves pump() itself discarded them!
+  link.set_lan_silenced(false);
+  CHECK(link.input_requested());
+  CHECK(link.take_text_input_messages().empty());
+  CHECK(link.take_ordered_input_and_text().empty());
+
+  // 3. Mid-batch silence transition: injecting item 1 flips lan_silenced=true,
+  // item 2 must be aborted immediately without being injected.
+  std::vector<deskmate::protocol::OrderedHostInputItem> two_texts;
+  {
+    deskmate::protocol::OrderedHostInputItem t1{};
+    t1.seq = 1;
+    t1.is_text = true;
+    t1.text.text = "first";
+    two_texts.push_back(t1);
+    deskmate::protocol::OrderedHostInputItem t2{};
+    t2.seq = 2;
+    t2.is_text = true;
+    t2.text.text = "second";
+    two_texts.push_back(t2);
+  }
+  std::vector<std::string> delivered;
+  (void)dispatch_ordered_input_and_pen_batch(
+      two_texts, {},
+      [&]() { return !link.is_lan_silenced() && link.input_requested(); },
+      [&](const deskmate::protocol::InputEvent&) {},
+      [&](std::string_view text) {
+        delivered.emplace_back(text);
+        link.set_lan_silenced(true);
+      },
+      [&](const deskmate::protocol::PenInputEvent&) {});
+  CHECK(delivered.size() == 1U && delivered[0] == "first");
+  link.set_lan_silenced(false);
+
+  // 4. Mid-batch true->false silence flap inside item 1 callback must still
+  // reject item 2 via lan_silence_generation mismatch.
+  delivered.clear();
+  const std::uint64_t batch_gen = link.lan_silence_generation();
+  (void)dispatch_ordered_input_and_pen_batch(
+      two_texts, {},
+      [&]() {
+        return !link.is_lan_silenced() &&
+               link.lan_silence_generation() == batch_gen &&
+               link.input_requested();
+      },
+      [&](const deskmate::protocol::InputEvent&) {},
+      [&](std::string_view text) {
+        delivered.emplace_back(text);
+        link.set_lan_silenced(true);
+        link.set_lan_silenced(false);
+      },
+      [&](const deskmate::protocol::PenInputEvent&) {});
+  CHECK(delivered.size() == 1U && delivered[0] == "first");
+  CHECK(link.lan_silence_generation() == batch_gen + 2U);
+}
+
+void test_topology_pointer_up_commit_and_capture_changed() {
+  using namespace deskmate::windows;
+
+  TopologyDisplayItem primary;
+  primary.id = 1;
+  primary.handle = 0x101;
+  primary.device_name = R"(\\.\DISPLAY1)";
+  primary.name = "Primary";
+  primary.x = 0.0;
+  primary.y = 0.0;
+  primary.width = 1920.0;
+  primary.height = 1080.0;
+  primary.is_primary = true;
+
+  TopologyDisplayItem ext;
+  ext.id = 2;
+  ext.handle = 0x202;
+  ext.device_name = R"(\\.\DISPLAY2)";
+  ext.name = "Tablet";
+  ext.x = 1920.0;
+  ext.y = 0.0;
+  ext.width = 1600.0;
+  ext.height = 1000.0;
+  ext.is_virtual = true;
+  ext.is_deskmate_virtual = true;
+
+  TopologyDisplayItem ghost;
+  ghost.id = kGhostPreviewDisplayId;
+  ghost.name = "Ghost";
+  ghost.x = -1400.0;
+  ghost.y = 40.0;
+  ghost.width = 1400.0;
+  ghost.height = 900.0;
+  ghost.is_virtual = true;
+  ghost.is_deskmate_virtual = true;
+  ghost.is_ghost_preview = true;
+
+  // 1. Normal drag pointer-up where ReleaseCapture() synchronously fires
+  //    WM_CAPTURECHANGED: layout snapshot must still commit once AFTER release,
+  //    ghost entries must be omitted, and state must be fully reset.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = ext.id;
+    state.drag_start = {primary, ext};
+    TopologyDisplayItem moved_ext = ext;
+    moved_ext.x = -1600.0;
+    moved_ext.y = 80.0;
+    state.preview = {primary, moved_ext, ghost};
+    state.guides = {{true, 0.0, -1600.0, 1920.0}};
+
+    bool capture_held = true;
+    int release_calls = 0;
+    int capture_changed_calls = 0;
+    int commit_calls = 0;
+    bool commit_saw_capture_released = false;
+    TopologyDragCommitSnapshot committed;
+
+    const auto snap = finish_topology_pointer_up(
+        state,
+        [&]() {
+          ++release_calls;
+          capture_held = false;
+          // Simulate synchronous Win32 WM_CAPTURECHANGED callback.
+          ++capture_changed_calls;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          commit_saw_capture_released = !capture_held;
+          committed = s;
+        });
+
+    CHECK(release_calls == 1);
+    CHECK(capture_changed_calls == 1);
+    CHECK(commit_calls == 1);
+    CHECK(commit_saw_capture_released);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.layout_items.size() == 2U);
+    CHECK(committed.layout_items[0].device_name == R"(\\.\DISPLAY1)");
+    CHECK(committed.layout_items[1].device_name == R"(\\.\DISPLAY2)");
+    CHECK(std::abs(committed.layout_items[1].x - (-1600.0)) < 0.5);
+    CHECK(std::abs(committed.layout_items[1].y - 80.0) < 0.5);
+    CHECK(!state.dragging && !state.dragging_group && !state.swap_preview);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.drag_group_ids.empty());
+    CHECK(state.drag_start.empty());
+    CHECK(state.preview.empty());
+    CHECK(state.guides.empty());
+  }
+
+  // 1b. Group drag pointer-up with synchronous WM_CAPTURECHANGED commits all
+  //     non-ghost screens in the preview.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = true;
+    state.drag_candidate_id = 0;
+    state.drag_group_ids = {primary.id, ext.id};
+    TopologyDisplayItem shifted_ext = ext;
+    shifted_ext.x = 0.0;
+    shifted_ext.y = 1080.0;
+    state.preview = {primary, shifted_ext};
+
+    int commit_calls = 0;
+    TopologyDragCommitSnapshot committed;
+    finish_topology_pointer_up(
+        state, [&]() { cancel_topology_interaction(state); },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          committed = s;
+        });
+    CHECK(commit_calls == 1);
+    CHECK(committed.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(committed.layout_items.size() == 2U);
+    CHECK(std::abs(committed.layout_items[1].y - 1080.0) < 0.5);
+    CHECK(!state.dragging && !state.dragging_group && state.preview.empty());
+  }
+
+  // 2. Ghost preview drag pointer-up with synchronous WM_CAPTURECHANGED still
+  //    commits default position (Left = 1).
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = kGhostPreviewDisplayId;
+    state.drag_start = {primary, ghost};
+    state.preview = {primary, ghost};
+
+    bool capture_held = true;
+    int commit_calls = 0;
+    bool commit_after_release = false;
+    TopologyDragCommitSnapshot committed;
+    finish_topology_pointer_up(
+        state,
+        [&]() {
+          capture_held = false;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot& s) {
+          ++commit_calls;
+          commit_after_release = !capture_held;
+          committed = s;
+        });
+
+    CHECK(commit_calls == 1);
+    CHECK(commit_after_release);
+    CHECK(committed.kind == TopologyCommitKind::SetDefaultPosition);
+    CHECK(committed.default_position_code == 1);  // Left
+    CHECK(!state.dragging && state.drag_candidate_id == 0U &&
+          state.preview.empty());
+  }
+
+  // 3. External WM_CAPTURECHANGED (e.g., Alt-Tab / popup stealing capture)
+  //    cancels drag completely and never commits.
+  {
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = false;
+    state.swap_preview = true;
+    state.drag_candidate_id = ext.id;
+    state.drag_group_ids = {ext.id};
+    state.drag_start = {primary, ext};
+    state.preview = {primary, ext};
+    state.guides = {{false, 0.0, 0.0, 1080.0}};
+
+    cancel_topology_interaction(state);
+
+    CHECK(!state.dragging);
+    CHECK(!state.dragging_group);
+    CHECK(!state.swap_preview);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.drag_group_ids.empty());
+    CHECK(state.drag_start.empty());
+    CHECK(state.preview.empty());
+    CHECK(state.guides.empty());
+
+    int commit_calls = 0;
+    const auto snap = finish_topology_pointer_up(
+        state, [&]() {},
+        [&](const TopologyDragCommitSnapshot&) { ++commit_calls; });
+    CHECK(commit_calls == 0);
+    CHECK(snap.kind == TopologyCommitKind::None);
+  }
+
+  // 4. Click without exceeding drag threshold releases capture and never commits.
+  {
+    TopologyInteractionState state;
+    state.dragging = false;
+    state.drag_candidate_id = ext.id;
+    state.drag_start = {primary, ext};
+    state.preview = {primary, ext};
+
+    int release_calls = 0;
+    int commit_calls = 0;
+    const auto snap = finish_topology_pointer_up(
+        state,
+        [&]() {
+          ++release_calls;
+          cancel_topology_interaction(state);
+        },
+        [&](const TopologyDragCommitSnapshot&) { ++commit_calls; });
+    CHECK(release_calls == 1);
+    CHECK(commit_calls == 0);
+    CHECK(snap.kind == TopologyCommitKind::None);
+    CHECK(state.drag_candidate_id == 0U);
+    CHECK(state.preview.empty());
+  }
+}
+
+void test_monitor_layout_apply_result_semantics() {
+  using namespace deskmate::windows;
+
+  // Empty placements is a successful no-op.
+  {
+    MonitorLayoutApplyResult out;
+    CHECK(apply_monitor_layout({}, &out));
+    CHECK(out.ok);
+    CHECK(out.unchanged_count == 0U);
+    CHECK(out.staged_count == 0U);
+    CHECK(out.failed_count == 0U);
+    CHECK(!out.global_apply_attempted);
+  }
+
+  // Non-empty placements on non-Windows host cannot resolve and must fail.
+  {
+    MonitorLayoutApplyResult out;
+    MonitorPlacement mp{};
+    mp.handle = 0x202;
+    mp.device_name = R"(\\.\DISPLAY2)";
+    mp.left = -1600;
+    mp.top = 0;
+    CHECK(!apply_monitor_layout({mp}, &out));
+    CHECK(!out.ok);
+    CHECK(out.failed_count == 1U);
+    CHECK(out.summary.find(R"(\\.\DISPLAY2)") != std::string::npos);
+    CHECK(out.summary.find("(-1600,0)") != std::string::npos);
+  }
+
+  // 1a. All resolve failures must return false (never misreport success).
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {"", 0xBEEF, 1920, 0, MonitorPlacementStageStatus::ResolveFailed, 0},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.staged_count == 0U);
+    CHECK(res.summary.find("handle=0xbeef") != std::string::npos);
+    CHECK(res.summary.find("(1920,0)") != std::string::npos);
+    CHECK(res.summary.find("resolve_failed") != std::string::npos);
+  }
+
+  // 1b. All EnumDisplaySettings failures must return false with error code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1200, 0,
+             MonitorPlacementStageStatus::QuerySettingsFailed, 5},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find("enum_settings_failed code=5") != std::string::npos);
+  }
+
+  // 1c. All staging failures must return false with Win32 LONG code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, 1920, 120,
+             MonitorPlacementStageStatus::StageFailed, -2},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find(R"(\\.\DISPLAY2)") != std::string::npos);
+    CHECK(res.summary.find("(1920,120)") != std::string::npos);
+    CHECK(res.summary.find("stage_failed code=-2") != std::string::npos);
+  }
+
+  // 2. Partial staged + partial failed must return false even if global apply
+  //    reported DISP_CHANGE_SUCCESSFUL (0).
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::StageFailed, -1},
+        },
+        true, 0);
+    CHECK(!res.ok);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 1U);
+    CHECK(res.summary.find("failed=1") != std::string::npos);
+    CHECK(res.summary.find("stage_failed code=-1") != std::string::npos);
+  }
+
+  // 3. All unchanged (no-op with zero failures) returns true.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, 1920, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+        },
+        false, 0);
+    CHECK(res.ok);
+    CHECK(res.unchanged_count == 2U);
+    CHECK(res.staged_count == 0U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.empty());
+  }
+
+  // 4a. All staged (plus optional unchanged) and global apply == 0 succeeds.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY1)", 0x101, 0, 0,
+             MonitorPlacementStageStatus::Unchanged, 0},
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        true, 0);
+    CHECK(res.ok);
+    CHECK(res.unchanged_count == 1U);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.empty());
+  }
+
+  // 4b. Global apply failure must return false with Win32 code.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        true, -1);
+    CHECK(!res.ok);
+    CHECK(res.staged_count == 1U);
+    CHECK(res.failed_count == 0U);
+    CHECK(res.summary.find("global_apply_failed code=-1") != std::string::npos);
+  }
+
+  // 4c. Staged changes without global apply must return false.
+  {
+    const auto res = summarize_monitor_layout_apply(
+        {
+            {R"(\\.\DISPLAY2)", 0x202, -1600, 0,
+             MonitorPlacementStageStatus::Staged, 0},
+        },
+        false, 0);
+    CHECK(!res.ok);
+    CHECK(res.summary.find("global_apply_skipped") != std::string::npos);
+  }
+}
+
+void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
+  using namespace deskmate::windows;
+
+  // Capture metric snapshot under mutex must only ever observe either an
+  //    inactive (null) slot or a single coherent CaptureEncoder instance across
+  //    concurrent detach/publish churn.
+  {
+    struct FakeCapture final : public CaptureEncoder {
+      std::uint64_t base{};
+      explicit FakeCapture(std::uint64_t id) : base(id * 100U) {}
+      bool start(const CaptureOptions&, FrameCallback, FailureCallback,
+                 std::string&) override {
+        return true;
+      }
+      void request_keyframe() override {}
+      void stop() override {}
+      [[nodiscard]] bool running() const override { return true; }
+      [[nodiscard]] std::uint64_t received_frame_count() const override {
+        return base + 1U;
+      }
+      [[nodiscard]] std::uint64_t encoded_frame_count() const override {
+        return base + 2U;
+      }
+      [[nodiscard]] std::uint64_t keyframe_count() const override {
+        return base + 3U;
+      }
+      [[nodiscard]] std::uint64_t mft_congestion_skips() const override {
+        return base + 4U;
+      }
+      [[nodiscard]] std::uint64_t usb_congestion_skips() const override {
+        return base + 5U;
+      }
+    };
+
+    std::mutex mu;
+    std::unique_ptr<CaptureEncoder> slot;
+    std::atomic<bool> done{false};
+    std::atomic<int> active_reads{0};
+    std::atomic<int> inactive_reads{0};
+
+    std::thread reader([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        const CaptureMetricSnapshot snap =
+            snapshot_capture_metrics_locked(slot, mu);
+        if (!snap.active) {
+          CHECK(snap.received_frames == 0U && snap.encoded_frames == 0U &&
+                snap.keyframes == 0U && snap.mft_congestion_skips == 0U &&
+                snap.usb_congestion_skips == 0U);
+          inactive_reads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          const std::uint64_t base = snap.received_frames - 1U;
+          CHECK(base >= 100U && (base % 100U) == 0U);
+          CHECK(snap.encoded_frames == base + 2U);
+          CHECK(snap.keyframes == base + 3U);
+          CHECK(snap.mft_congestion_skips == base + 4U);
+          CHECK(snap.usb_congestion_skips == base + 5U);
+          active_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+
+    for (std::uint64_t gen = 1; gen <= 2000; ++gen) {
+      std::unique_ptr<CaptureEncoder> old_cap;
+      {
+        std::lock_guard lock(mu);
+        old_cap = std::move(slot);
+      }
+      // Simulate out-of-lock stop/destroy before publishing replacement.
+      old_cap.reset();
+      auto next_cap = std::make_unique<FakeCapture>(gen);
+      {
+        std::lock_guard lock(mu);
+        slot = std::move(next_cap);
+      }
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(active_reads.load(std::memory_order_acquire) > 0);
+    CHECK(inactive_reads.load(std::memory_order_acquire) >= 0);
+  }
+}
+
+const std::vector<std::string> kExpectedMftShutdown{
+    "EndStreaming", "ReleaseSubInterfaces", "Shutdown", "ReleaseEncoder",
+    "ReleaseCallback", "ReleaseEventState", "ShutdownObject",
+    "ReleaseActivation",
+};
+
+struct MockMftShutdown {
+  struct Reference {
+    std::vector<std::string>& steps;
+    const char* reset_step;
+
+    explicit operator bool() const { return true; }
+    Reference* operator->() { return this; }
+    void Reset() { steps.emplace_back(reset_step); }
+    void ShutdownObject() { steps.emplace_back("ShutdownObject"); }
+  };
+
+  void Shutdown() { steps.emplace_back("Shutdown"); }
+
+  void run() {
+    deskmate::windows::capture_detail::shutdown_mft_resources(
+        encoder, callback, activation,
+        [&] { steps.emplace_back("EndStreaming"); },
+        [&] { steps.emplace_back("ReleaseSubInterfaces"); },
+        [&] { return this; },
+        [&] { steps.emplace_back("ReleaseEventState"); });
+  }
+
+  std::vector<std::string> steps;
+  Reference encoder{steps, "ReleaseEncoder"};
+  Reference callback{steps, "ReleaseCallback"};
+  Reference activation{steps, "ReleaseActivation"};
+};
+
+void test_mft_events_wake_encoder_wait() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+
+#ifdef _WIN32
+  const auto close_handle = [](void* handle) { (void)CloseHandle(handle); };
+  const std::unique_ptr<void, decltype(close_handle)> work_handle(
+      CreateEventW(nullptr, FALSE, FALSE, nullptr), close_handle);
+  const std::unique_ptr<void, decltype(close_handle)> wake_handle(
+      CreateEventW(nullptr, FALSE, FALSE, nullptr), close_handle);
+  CHECK(work_handle && wake_handle);
+  const auto work = work_handle.get();
+  const auto wake = wake_handle.get();
+  const auto wait_backend = wait_for_win32_encoder_events;
+  const auto signal = [&] { signal_win32_encoder_event(wake); };
+#else
+  // Adapt only the OS primitives. The production helper selects the handles
+  // and the production Invoke path sends the wake after handling the event.
+  const int work = 1;
+  const int wake = 2;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool wake_signaled = false;
+  const auto wait_backend = [&](std::span<const int> handles,
+                                std::uint32_t timeout_ms) {
+    std::unique_lock lock(mutex);
+    if (!cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+          return wake_signaled &&
+                 std::find(handles.begin(), handles.end(), wake) != handles.end();
+        })) {
+      return false;
+    }
+    wake_signaled = false;
+    return true;
+  };
+  const auto signal = [&] {
+    {
+      std::lock_guard lock(mutex);
+      wake_signaled = true;
+    }
+    cv.notify_one();
+  };
+#endif
+
+  enum class Event { NeedInput, HaveOutput };
+  const std::atomic<bool> running{true};
+  for (const auto event : {Event::NeedInput, Event::HaveOutput}) {
+    MftEventLifecycle life;
+    std::optional<Event> handled_event;
+    CHECK(life.begin([] { return true; }) ==
+          MftEventLifecycle::BeginResult::Started);
+    std::promise<void> waiter_started;
+    auto waiter = std::async(std::launch::async, [&] {
+      waiter_started.set_value();
+      return wait_for_encoder_events(running, work, wake, 500, wait_backend);
+    });
+    waiter_started.get_future().wait();
+    const bool invoked = invoke_mft_event_callback<Event>(
+        life, [event] { return std::optional{event}; },
+        [&](Event& kind) { handled_event = kind; return true; },
+        [] { return true; }, signal);
+    CHECK(waiter.get());
+    CHECK(invoked);
+    CHECK(handled_event == event);
+    CHECK(!wait_for_encoder_events(running, work, wake, 0, wait_backend));
+  }
+}
+
+void test_mft_shutdown_with_idle_subscription() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  MftEventLifecycle life;
+  int begins = 0;
+  const auto begin = [&] { ++begins; return true; };
+  CHECK(life.begin(begin) == MftEventLifecycle::BeginResult::Started);
+  CHECK(invoke_mft_event_callback<int>(
+      life, [] { return std::optional{1}; },
+      [](int&) { return true; }, begin));
+  CHECK(begins == 2);
+  CHECK(life.has_pending_request());
+
+  MockMftShutdown resources;
+  CHECK(finish_retired_mft_resources(&life, 2ms, [&] { resources.run(); }));
+  CHECK(resources.steps == kExpectedMftShutdown);
+  CHECK(life.drained());
+  CHECK(life.has_pending_request());
+
+  // Simulate the shutdown completion arriving after the owner's bridge refs
+  // have been released. MF_E_SHUTDOWN still consumes the outstanding request.
+  int ended = 0;
+  int handled = 0;
+  const auto late_end = [&]() -> std::optional<int> {
+    ++ended;
+    return std::nullopt;
+  };
+  const auto handle = [&](int&) { ++handled; return true; };
+  CHECK(!invoke_mft_event_callback<int>(life, late_end, handle, begin));
+  CHECK(!invoke_mft_event_callback<int>(life, late_end, handle, begin));
+  CHECK(ended == 2);
+  CHECK(handled == 0);
+  CHECK(begins == 2);
+  CHECK(!life.has_pending_request());
+  CHECK(life.drained());
+}
+
+void test_mft_reaper_retries_late_callback() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  auto life = std::make_shared<MftEventLifecycle>();
+  CHECK(life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  std::promise<void> callback_entered;
+  std::promise<void> allow_callback_exit;
+  auto callback = std::async(std::launch::async, [&] {
+    return invoke_mft_event_callback<int>(
+        *life, [&]() -> std::optional<int> {
+          callback_entered.set_value();
+          allow_callback_exit.get_future().wait();
+          return std::nullopt;
+        }, [](int&) { return true; }, [] { return true; });
+  });
+  callback_entered.get_future().wait();
+
+  std::atomic<int> shutdown_calls{0};
+  auto resources = std::make_shared<MockMftShutdown>();
+  const std::weak_ptr<MockMftShutdown> retained = resources;
+  const MftShutdownAction shutdown = [&] {
+    ++shutdown_calls;
+    resources->run();
+  };
+  std::vector<std::string> steps;
+  MftReaper reaper(30ms, 2ms);
+  const bool closed_in_foreground = finish_retired_mft_resources(
+      life.get(), 2ms, shutdown);
+  reaper.retire(life, [resources = std::move(resources), &steps,
+                       &shutdown_calls] {
+    ++shutdown_calls;
+    resources->run();
+    steps = resources->steps;
+  });
+  const bool retired_before_callback = reaper.wait_until_idle(75ms);
+  const bool retained_during_timeout = !retained.expired();
+  const bool shutdown_during_timeout = shutdown_calls.load() != 0;
+  allow_callback_exit.set_value();
+  CHECK(!callback.get());
+
+  CHECK(!closed_in_foreground);
+  CHECK(!retired_before_callback);
+  CHECK(retained_during_timeout);
+  CHECK(!shutdown_during_timeout);
+  CHECK(reaper.wait_until_idle(1s));
+  CHECK(retained.expired());
+  CHECK(steps == kExpectedMftShutdown);
+  CHECK(shutdown_calls.load() == 1);
+}
+
+void test_mft_reaper_interrupts_exit_drain() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  auto life = std::make_shared<MftEventLifecycle>();
+  CHECK(life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  CHECK(life->enter_callback() == MftEventLifecycle::CallbackEntry::Claimed);
+  std::atomic<bool> shutdown{false};
+  auto reaper = std::make_unique<MftReaper>(5s, 250ms);
+  reaper->retire(life, [&] { shutdown = true; });
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (!life->closing() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  CHECK(life->closing());
+  const auto start = std::chrono::steady_clock::now();
+  reaper.reset();
+  CHECK(std::chrono::steady_clock::now() - start < 1s);
+  CHECK(!shutdown.load());
+  life->exit_callback();
+}
+
+void test_mft_shutdown_protocol_and_topology_primary_normalization() {
+  using namespace deskmate::windows;
+
+  // Exercise the production lifecycle state machine used by Invoke(). The
+  // fake EndGetEvent records its thread and ordering just like the COM bridge.
+  {
+    MftEventLifecycle life;
+    int begins = 0;
+    CHECK(life.begin([&] { ++begins; return true; }) ==
+          MftEventLifecycle::BeginResult::Started);
+    std::vector<int> order;
+    const auto callback_thread = std::this_thread::get_id();
+    CHECK(invoke_mft_event_callback<int>(life,
+        [&]() -> std::optional<int> {
+          if (std::this_thread::get_id() != callback_thread) ++failures;
+          order.push_back(1);
+          return 7;
+        },
+        [&](int& value) { if (value != 7) ++failures; order.push_back(2); return true; },
+        [&] { order.push_back(3); ++begins; return true; }));
+    CHECK((order == std::vector<int>{1, 2, 3}));
+    CHECK(begins == 2);
+    CHECK(life.pending_count() == 1);
+    CHECK(life.begin([&] { ++begins; return true; }) ==
+          MftEventLifecycle::BeginResult::AlreadyPending);
+    // The next notification consumes the re-armed subscription exactly once.
+    CHECK(invoke_mft_event_callback<int>(life,
+        [&]() -> std::optional<int> { order.push_back(4); return 8; },
+        [&](int&) { order.push_back(5); return true; },
+        [&] { order.push_back(6); ++begins; return true; }));
+    CHECK(begins == 3);
+    CHECK((order == std::vector<int>{1, 2, 3, 4, 5, 6}));
+    CHECK(!invoke_mft_event_callback<int>(life,
+        []() -> std::optional<int> { return std::nullopt; },
+        [](int&) { return true; }, [&] { ++begins; return true; }));
+    CHECK(begins == 3);
+    CHECK(life.close_and_wait(std::chrono::milliseconds(20)));
+  }
+
+  // A callback that fires synchronously from BeginGetEvent is deferred by the
+  // production lifecycle until the outer BeginGetEvent has returned. This
+  // verifies the re-entry path and that the subscription is not duplicated.
+  {
+    MftEventLifecycle life;
+    int begins = 0;
+    int handled = 0;
+    bool inside_begin = false;
+    const auto result = life.begin([&] {
+      ++begins;
+      if (begins > 1) return true;
+      inside_begin = true;
+      if (!invoke_mft_event_callback<int>(
+              life, [] { return std::optional<int>{1}; },
+              [&](int&) { ++handled; return true; },
+              [&] { ++begins; return true; })) {
+        ++failures;
+      }
+      inside_begin = false;
+      return true;
+    });
+    CHECK(result == MftEventLifecycle::BeginResult::Started);
+    CHECK(!inside_begin);
+    CHECK(handled == 1);
+    CHECK(begins == 2);
+    CHECK(life.pending_count() == 1);
+    life.request_close();
+    CHECK(!invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; },
+        [] { return true; }));
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+  }
+
+  // If close races an in-flight BeginGetEvent, the successful begin must not
+  // re-arm and the close barrier must finish once BeginGetEvent returns.
+  {
+    MftEventLifecycle life;
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool entered = false;
+    bool proceed = false;
+    MftEventLifecycle::BeginResult begin_result{};
+    std::thread begin_thread([&] {
+      begin_result = life.begin([&] {
+        std::unique_lock lock(gate_mutex);
+        entered = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [&] { return proceed; });
+        return true;
+      });
+    });
+    {
+      std::unique_lock lock(gate_mutex);
+      gate_cv.wait(lock, [&] { return entered; });
+    }
+    life.request_close();
+    const bool drained_during_begin = life.wait_drained(std::chrono::milliseconds(1));
+    {
+      std::lock_guard lock(gate_mutex);
+      proceed = true;
+    }
+    gate_cv.notify_all();
+    begin_thread.join();
+    CHECK(!drained_during_begin);
+    CHECK(begin_result == MftEventLifecycle::BeginResult::Closed);
+    CHECK(life.has_pending_request());
+    CHECK(life.wait_drained(std::chrono::milliseconds(1)));
+    CHECK(!invoke_mft_event_callback<int>(life,
+        [] { return std::optional<int>{}; }, [](int&) { return true; },
+        [] { return true; }));
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+    CHECK(life.drained());
+  }
+
+  {
+    // Contract check against production source files: no runtime MFShutdown()
+    // calls remain, and the full async MFT teardown symbols are present.
+    const std::filesystem::path src_dir =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "src";
+    auto read_file_text = [&](const char* fname) -> std::string {
+      std::ifstream in(src_dir / fname, std::ios::binary);
+      if (!in.is_open()) {
+        return {};
+      }
+      return std::string((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+    };
+    const std::string enc_src = read_file_text("capture_encoder.cpp");
+    const std::string mft_src = read_file_text("capture_encoder_mft.cpp");
+    CHECK(!enc_src.empty());
+    CHECK(!mft_src.empty());
+    CHECK(enc_src.find("MFShutdown(") == std::string::npos);
+    CHECK(mft_src.find("MFShutdown(") == std::string::npos);
+    CHECK(enc_src.find("ensure_media_foundation_started()") !=
+          std::string::npos);
+    CHECK(mft_src.find("ensure_media_foundation_started()") !=
+          std::string::npos);
+    CHECK(enc_src.find("MFT_MESSAGE_NOTIFY_END_STREAMING") !=
+          std::string::npos);
+    CHECK(enc_src.find("IMFShutdown") != std::string::npos);
+    CHECK(enc_src.find("shutdown_mft_resources(") != std::string::npos);
+  }
+
+  // 2. Topology commit normalization ensures primary always lands at (0, 0).
+  TopologyDisplayItem primary;
+  primary.id = 1;
+  primary.handle = 0x101;
+  primary.device_name = R"(\\.\DISPLAY1)";
+  primary.name = "Primary";
+  primary.x = 0.0;
+  primary.y = 0.0;
+  primary.width = 2560.0;
+  primary.height = 1440.0;
+  primary.is_primary = true;
+
+  TopologyDisplayItem ext_left;
+  ext_left.id = 2;
+  ext_left.handle = 0x202;
+  ext_left.device_name = R"(\\.\DISPLAY2)";
+  ext_left.name = "Pad";
+  ext_left.x = -1920.0;
+  ext_left.y = 260.0;
+  ext_left.width = 1920.0;
+  ext_left.height = 1080.0;
+  ext_left.is_virtual = true;
+  ext_left.is_deskmate_virtual = true;
+
+  // 2a. Swap: drag left secondary (-1920, 260) across primary (0, 0) center.
+  //     snap_dragged_display moves primary to (-1920, 0) and secondary to
+  //     (+640, 260); extract_topology_drag_commit must re-origin primary to
+  //     (0, 0) and secondary to (+2560, 260).
+  {
+    const std::vector<TopologyDisplayItem> start = {primary, ext_left};
+    const auto snapped = snap_dragged_display(
+        start, ext_left.id,
+        primary.x + primary.width * 0.5 - ext_left.width * 0.5,
+        primary.y + primary.height * 0.5 - ext_left.height * 0.5);
+    CHECK(snapped.is_swap);
+    CHECK(std::abs(snapped.items[0].x - (-1920.0)) < 0.5);
+
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = ext_left.id;
+    state.drag_start = start;
+    state.preview = snapped.items;
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(snap.layout_items.size() == 2U);
+    CHECK(snap.layout_items[0].is_primary);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].x - 2560.0) < 0.5);
+    const double raw_dy = snapped.items[1].y - snapped.items[0].y;
+    CHECK(std::abs(snap.layout_items[1].y - raw_dy) < 0.5);
+  }
+
+  // 2b. Dragging primary itself to the right of secondary -> primary becomes
+  //     (0, 0) and secondary moves cleanly to the left (-1920, y).
+  {
+    const std::vector<TopologyDisplayItem> start = {primary, ext_left};
+    const auto snapped = snap_dragged_display(start, primary.id, 1000.0, 0.0);
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = primary.id;
+    state.drag_start = start;
+    state.preview = snapped.items;
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(snap.layout_items.size() == 2U);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    const double rel_dx = snap.layout_items[1].x - snap.layout_items[0].x;
+    const double raw_dx = snapped.items[1].x - snapped.items[0].x;
+    const double rel_dy = snap.layout_items[1].y - snap.layout_items[0].y;
+    const double raw_dy = snapped.items[1].y - snapped.items[0].y;
+    CHECK(std::abs(rel_dx - raw_dx) < 0.5);
+    CHECK(std::abs(rel_dy - raw_dy) < 0.5);
+  }
+
+  // 2c. Dragging a multi-display group containing primary preserves relative
+  //     offsets and normalizes primary back to (0, 0).
+  {
+    TopologyDisplayItem p_shifted = primary;
+    p_shifted.x = -500.0;
+    p_shifted.y = 300.0;
+    TopologyDisplayItem s_shifted = ext_left;
+    s_shifted.x = -2420.0;
+    s_shifted.y = 560.0;
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = true;
+    state.drag_group_ids = {primary.id, ext_left.id};
+    state.preview = {p_shifted, s_shifted};
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].x - (-1920.0)) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].y - 260.0) < 0.5);
+  }
+
+  // 2d. Defensive backend normalization in monitor_layout.cpp.
+  {
+    MonitorPlacement p1{0x101, R"(\\.\DISPLAY1)", -1920, 40, true};
+    MonitorPlacement p2{0x202, R"(\\.\DISPLAY2)", 640, 300, false};
+    const auto norm = normalize_monitor_placements_primary_origin({p1, p2});
+    CHECK(norm.size() == 2U);
+    CHECK(norm[0].left == 0 && norm[0].top == 0);
+    CHECK(norm[1].left == 2560 && norm[1].top == 260);
+
+    MonitorPlacement np1{0x202, R"(\\.\DISPLAY2)", 300, 50, false};
+    MonitorPlacement np2{0x303, R"(\\.\DISPLAY3)", -1200, 0, false};
+    const auto unchanged =
+        normalize_monitor_placements_primary_origin({np1, np2});
+    CHECK(unchanged[0].left == 300 && unchanged[0].top == 50);
+    CHECK(unchanged[1].left == -1200 && unchanged[1].top == 0);
+  }
+}
+
 int main() {
+  test_windows_send_stats_usb_and_lan_semantics();
+  test_windows_idr_recovery_diagnostics_and_control_paths();
   test_12k_budget_is_shared();
   test_injector_rejects_non_finite_input();
   test_injector_target_can_be_updated();
@@ -5630,6 +10005,8 @@ int main() {
   test_legacy_update_artifact_scan_and_cleanup();
   test_frame_rate_and_bitrate_policy();
   test_high_fps_pacing_uses_absolute_deadlines();
+  test_capture_pacing_min_interval_coordination_and_virtual_timeline();
+  test_capture_submit_result_failure_and_recovery_regression();
   test_encoder_queue_retries_and_counts_only_replaced_frames();
   test_session_link_oversized_keyframe_requests_local_idr();
   test_bulk_out_chunking_avoids_usb_packet_multiples();
@@ -5639,6 +10016,9 @@ int main() {
   test_session_link_video_congestion_probe();
   test_bt709_limited_bgra_to_nv12();
   test_display_path_activation_planner();
+  test_virtual_display_rollback_and_backoff_helpers();
+  test_parsec_failed_display_survives_disconnect_and_reconnects();
+  test_mtt_failed_cleanup_preserves_count_after_resume();
   test_monitor_identity_resolution();
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();
@@ -5681,6 +10061,26 @@ int main() {
   test_windows_extended_native_reconfigure_and_capture_frame_gate();
   test_windows_resolution_reconfigure_guard_bounds_retries_and_resets();
   test_windows_peer_max_resolution_selects_real_entry_by_area();
+  test_windows_multifinger_gestures_all_modes_and_stabilization();
+  test_windows_lan_preferences_and_usb_first_arbiter();
+  test_windows_oink_palette_accents_and_ui_prefs_roundtrip();
+  test_windows_perf_ring_buffer_and_stability_grading();
+  test_windows_settings_10_groups_and_live_search();
+  test_windows_qr_encoder_lan_pair_uri();
+  test_windows_zero_win32_native_ui_redline();
+  test_capture_color_request_and_lan_equiv_reuse_matrix();
+  test_quality_hot_update_and_startup_timing_diagnostics();
+  test_windows_text_input_utf16_conversion();
+  test_windows_text_input_lan_silence_and_ordered_fifo();
+  test_topology_pointer_up_commit_and_capture_changed();
+  test_monitor_layout_apply_result_semantics();
+  test_async_event_bridge_revoke_and_capture_metrics_concurrency();
+  test_mft_events_wake_encoder_wait();
+  test_mft_shutdown_with_idle_subscription();
+  test_mft_reaper_retries_late_callback();
+  test_mft_reaper_interrupts_exit_drain();
+  test_mft_shutdown_protocol_and_topology_primary_normalization();
+
   if (failures != 0) {
     return 1;
   }

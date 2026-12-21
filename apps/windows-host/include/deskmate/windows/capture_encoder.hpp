@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -91,6 +94,14 @@ class CaptureEncoder {
   virtual bool start(const CaptureOptions& options, FrameCallback on_frame,
                      FailureCallback on_failure, std::string& error) = 0;
   virtual void request_keyframe() = 0;
+  virtual void set_dynamic_bitrate_kbps(std::uint32_t kbps) { (void)kbps; }
+  virtual bool apply_quality_live(
+      deskmate::protocol::StreamQualityPreset preset,
+      std::uint16_t max_bitrate_mbps) {
+    (void)preset;
+    (void)max_bitrate_mbps;
+    return false;
+  }
   virtual void notify_desktop_resumed() { request_keyframe(); }
   virtual void stop() = 0;
   virtual void set_congestion_probe(std::function<bool()> is_congested) {
@@ -103,8 +114,14 @@ class CaptureEncoder {
   [[nodiscard]] virtual std::uint64_t encoded_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t received_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t dropped_frame_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t keyframe_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t mft_congestion_skips() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t usb_congestion_skips() const { return 0; }
   [[nodiscard]] virtual std::string status_summary() const { return {}; }
   [[nodiscard]] virtual std::string jitter_summary() const { return {}; }
+  [[nodiscard]] virtual CaptureStartupTimings startup_timings() const {
+    return {};
+  }
   [[nodiscard]] virtual EffectiveColorSpace effective_color_space() const {
     return EffectiveColorSpace::Bt709;
   }
@@ -125,6 +142,328 @@ class CaptureEncoder {
         active_pixel_format(), fallback_8bit(), parsec_vdd_hdr_limited());
   }
 };
+
+struct CaptureMetricSnapshot {
+  bool active{false};
+  std::uint64_t received_frames{0};
+  std::uint64_t encoded_frames{0};
+  std::uint64_t keyframes{0};
+  std::uint64_t mft_congestion_skips{0};
+  std::uint64_t usb_congestion_skips{0};
+};
+
+// Reads a consistent metric snapshot; caller MUST hold the mutex that guards
+// `capture` publishing and detachment (e.g., HostController::mutex_).
+[[nodiscard]] inline CaptureMetricSnapshot read_capture_metrics_guarded(
+    const CaptureEncoder* capture) {
+  if (capture == nullptr) {
+    return {};
+  }
+  return CaptureMetricSnapshot{
+      true,
+      capture->received_frame_count(),
+      capture->encoded_frame_count(),
+      capture->keyframe_count(),
+      capture->mft_congestion_skips(),
+      capture->usb_congestion_skips(),
+  };
+}
+
+// Acquires `mutex` and returns a consistent snapshot of `capture` metrics so
+// detach/publish cannot race with dereferencing the unique_ptr.
+[[nodiscard]] inline CaptureMetricSnapshot snapshot_capture_metrics_locked(
+    const std::unique_ptr<CaptureEncoder>& capture, std::mutex& mutex) {
+  std::lock_guard lock(mutex);
+  return read_capture_metrics_guarded(capture.get());
+}
+
+// Cross-platform lifecycle state machine for an asynchronous MFT event
+// subscription. It deliberately never stores or owns an IMFAsyncResult:
+// MftEventCallback::Invoke() calls EndGetEvent() on the callback thread and
+// only then asks this state machine whether to re-arm BeginGetEvent().
+//
+// A pending request is counted from immediately before BeginGetEvent() until
+// EndGetEvent() and the callback's event handling have completed. Closing is
+// serialized against BeginGetEvent() so a callback cannot re-arm after close.
+// Once active work has drained, shutdown can complete an idle request.
+class MftEventLifecycle {
+ public:
+  enum class BeginResult {
+    Started,
+    AlreadyPending,
+    Closed,
+    BeginFailed,
+  };
+
+  enum class RearmResult {
+    Rearmed,
+    Deferred,
+    Stopped,
+    BeginFailed,
+  };
+
+  enum class CallbackEntry {
+    Claimed,
+    Duplicate,
+    Unowned,
+  };
+
+  template <typename BeginFn>
+  BeginResult begin(BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    if (!accepting_ || closing_) {
+      return BeginResult::Closed;
+    }
+    if (pending_ != 0 || begin_running_) {
+      return BeginResult::AlreadyPending;
+    }
+    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+  }
+
+  // Claims the outstanding BeginGetEvent request. Every invocation is counted
+  // as active until exit_callback(), including duplicates and late callbacks,
+  // so the shutdown barrier cannot destroy callback state while Invoke() is
+  // still on the stack.
+  [[nodiscard]] CallbackEntry enter_callback() {
+    std::lock_guard lock(mutex_);
+    ++active_callbacks_;
+    if (pending_ == 0) {
+      return CallbackEntry::Unowned;
+    }
+    if (pending_claimed_) {
+      return CallbackEntry::Duplicate;
+    }
+    pending_claimed_ = true;
+    return CallbackEntry::Claimed;
+  }
+
+  template <typename BeginFn>
+  RearmResult finish_callback(bool had_pending, bool event_ok, bool allow_rearm,
+                              BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    if (!event_ok || !allow_rearm) {
+      accepting_ = false;
+    }
+    const bool should_rearm =
+        had_pending && event_ok && allow_rearm && accepting_ && !closing_ &&
+        pending_ != 0 && pending_claimed_;
+    if (had_pending) {
+      pending_claimed_ = false;
+      pending_ = 0;
+    }
+    if (!should_rearm) {
+      cv_.notify_all();
+      return RearmResult::Stopped;
+    }
+    if (begin_running_) {
+      // A synchronous callback can run inside BeginGetEvent(). Defer the
+      // next arm until the outer call returns; never issue overlapping
+      // BeginGetEvent requests.
+      deferred_rearm_ = true;
+      cv_.notify_all();
+      return RearmResult::Deferred;
+    }
+    begin_running_ = true;
+    lock.unlock();
+    const BeginResult result =
+        run_begin_after_unlock(std::forward<BeginFn>(begin_fn));
+    switch (result) {
+      case BeginResult::Started:
+        return RearmResult::Rearmed;
+      case BeginResult::AlreadyPending:
+        return RearmResult::Deferred;
+      case BeginResult::Closed:
+        return RearmResult::Stopped;
+      case BeginResult::BeginFailed:
+        return RearmResult::BeginFailed;
+    }
+    return RearmResult::Stopped;
+  }
+
+  void exit_callback() {
+    std::lock_guard lock(mutex_);
+    if (active_callbacks_ > 0) {
+      --active_callbacks_;
+    }
+    cv_.notify_all();
+  }
+
+  // Stops new BeginGetEvent calls. Any already-running BeginGetEvent or
+  // callback is allowed to finish and is tracked by wait_drained().
+  void request_close() {
+    std::lock_guard lock(mutex_);
+    accepting_ = false;
+    closing_ = true;
+    deferred_rearm_ = false;
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] bool wait_drained(std::chrono::milliseconds timeout,
+                                  const std::atomic<bool>* stopping = nullptr) {
+    std::unique_lock lock(mutex_);
+    const auto stop_requested = [stopping] {
+      return stopping != nullptr && stopping->load();
+    };
+    return cv_.wait_for(lock, timeout, [&] {
+      return is_drained_locked() || stop_requested();
+    }) && !stop_requested();
+  }
+
+  void wake_drain_waiters() {
+    // Synchronize with the wait predicate after the reaper has set its stop flag.
+    std::lock_guard lock(mutex_);
+    cv_.notify_all();
+  }
+
+  void wait_drained_forever() {
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [this] { return is_drained_locked(); });
+  }
+
+  [[nodiscard]] bool close_and_wait(std::chrono::milliseconds timeout) {
+    request_close();
+    return wait_drained(timeout);
+  }
+
+  [[nodiscard]] bool alive() const {
+    std::lock_guard lock(mutex_);
+    return accepting_ && !closing_;
+  }
+
+  [[nodiscard]] bool closing() const {
+    std::lock_guard lock(mutex_);
+    return closing_;
+  }
+
+  [[nodiscard]] bool has_pending_request() const {
+    std::lock_guard lock(mutex_);
+    return pending_ != 0;
+  }
+
+  [[nodiscard]] std::size_t pending_count() const {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::size_t>(pending_);
+  }
+
+  [[nodiscard]] int active_callbacks() const {
+    std::lock_guard lock(mutex_);
+    return active_callbacks_;
+  }
+
+  [[nodiscard]] bool drained() const {
+    std::lock_guard lock(mutex_);
+    return is_drained_locked();
+  }
+
+ private:
+  [[nodiscard]] bool is_drained_locked() const {
+    return (closing_ || pending_ == 0) &&
+           active_callbacks_ == 0 && !begin_running_ &&
+           !pending_claimed_ && !deferred_rearm_;
+  }
+
+  template <typename BeginFn>
+  BeginResult run_begin_locked(std::unique_lock<std::mutex>& lock,
+                               BeginFn&& begin_fn) {
+    for (;;) {
+      if (!accepting_ || closing_) {
+        pending_ = 0;
+        pending_claimed_ = false;
+        deferred_rearm_ = false;
+        begin_running_ = false;
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      pending_ = 1;
+      pending_claimed_ = false;
+      deferred_rearm_ = false;
+      begin_running_ = true;
+      lock.unlock();
+      const bool ok = begin_fn();
+      lock.lock();
+      begin_running_ = false;
+      if (!ok) {
+        accepting_ = false;
+        pending_ = 0;
+        pending_claimed_ = false;
+        deferred_rearm_ = false;
+        cv_.notify_all();
+        return BeginResult::BeginFailed;
+      }
+      if (deferred_rearm_) {
+        deferred_rearm_ = false;
+        if (accepting_ && !closing_) {
+          pending_ = 1;
+          pending_claimed_ = false;
+          continue;
+        }
+        pending_ = 0;
+        pending_claimed_ = false;
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      if (!accepting_ || closing_) {
+        // Keep an idle request claimable through Shutdown. The callback owns
+        // its COM state and can acknowledge the request even after the barrier.
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      cv_.notify_all();
+      return BeginResult::Started;
+    }
+  }
+
+  template <typename BeginFn>
+  BeginResult run_begin_after_unlock(BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+  }
+
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  bool accepting_{true};
+  bool closing_{false};
+  bool deferred_rearm_{false};
+  bool pending_claimed_{false};
+  bool begin_running_{false};
+  int pending_{0};
+  int active_callbacks_{0};
+};
+
+// Runs one IMFAsyncCallback invocation. The callback must obtain the event via
+// EndGetEvent() synchronously before handle_event() and only then let the
+// lifecycle decide whether BeginGetEvent() may be re-issued. Any EndGetEvent()
+// failure (including MF_E_SHUTDOWN) clears the pending request and never
+// re-arms.
+template <typename Event, typename EndGetEventFn, typename HandleEventFn,
+          typename RearmFn, typename WakeFn = void (*)()>
+bool invoke_mft_event_callback(MftEventLifecycle& lifecycle,
+                               EndGetEventFn&& end_get_event,
+                               HandleEventFn&& handle_event,
+                               RearmFn&& rearm_fn,
+                               WakeFn&& wake = +[] {}) {
+  const auto entry = lifecycle.enter_callback();
+  struct CallbackExitGuard {
+    MftEventLifecycle* lifecycle;
+    ~CallbackExitGuard() { lifecycle->exit_callback(); }
+  } exit_guard{&lifecycle};
+
+  if (entry != MftEventLifecycle::CallbackEntry::Claimed) {
+    // Every callback must complete EndGetEvent on this thread. Duplicate or
+    // late invocations must never process an event or re-arm.
+    (void)end_get_event();
+    return false;
+  }
+  std::optional<Event> event = end_get_event();
+  const bool event_ok = event.has_value();
+  bool allow_rearm = false;
+  if (event_ok && !lifecycle.closing()) {
+    allow_rearm = handle_event(*event);
+    wake();
+  }
+  (void)lifecycle.finish_callback(true, event_ok, allow_rearm, rearm_fn);
+  return event_ok;
+}
 
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();
 
@@ -154,9 +493,54 @@ struct MonitorPlacement {
   bool primary{false};
 };
 
+enum class MonitorPlacementStageStatus {
+  Unchanged = 0,
+  Staged = 1,
+  ResolveFailed = 2,
+  QuerySettingsFailed = 3,
+  StageFailed = 4,
+};
+
+struct MonitorPlacementItemResult {
+  std::string device_name;
+  std::uintptr_t handle{};
+  int left{};
+  int top{};
+  MonitorPlacementStageStatus status{MonitorPlacementStageStatus::Unchanged};
+  std::int32_t win32_code{0};
+};
+
+struct MonitorLayoutApplyResult {
+  bool ok{false};
+  std::size_t unchanged_count{0};
+  std::size_t staged_count{0};
+  std::size_t failed_count{0};
+  bool global_apply_attempted{false};
+  std::int32_t global_apply_code{0};
+  std::vector<std::string> errors;
+  std::string summary;
+};
+
+// Pure result aggregator for apply_monitor_layout().
+// Succeeds only when failed_count == 0 and either no display required staging
+// (no-op / all unchanged) or the final global apply succeeded
+// (global_apply_code == 0, i.e., DISP_CHANGE_SUCCESSFUL).
+[[nodiscard]] MonitorLayoutApplyResult summarize_monitor_layout_apply(
+    const std::vector<MonitorPlacementItemResult>& item_results,
+    bool global_apply_attempted, std::int32_t global_apply_code);
+
+// Translates all placements so the first primary display sits at (0, 0) while
+// preserving relative monitor geometry. Returns placements unchanged if no
+// entry has primary == true.
+[[nodiscard]] std::vector<MonitorPlacement>
+normalize_monitor_placements_primary_origin(
+    std::vector<MonitorPlacement> placements);
+
 // Atomically applies custom multi-monitor desktop positions normalized to the
-// primary display at (0, 0).
-bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
+// primary display at (0, 0). When `out_result` is non-null, populates counts
+// and a human-readable error summary (device name, coordinates, Win32 code).
+bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
+                          MonitorLayoutApplyResult* out_result = nullptr);
 
 // Resolves the active capture refresh rate directly from the client's
 // negotiated refresh rate (with fractional Hz support), falling back to
@@ -183,6 +567,7 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements);
 class FramePacer {
  public:
   explicit FramePacer(double fps);
+  [[nodiscard]] std::int64_t period_us() const noexcept { return period_us_; }
   [[nodiscard]] std::int64_t next_deadline_us(
       std::int64_t submitted_at_us) noexcept;
 
@@ -190,6 +575,37 @@ class FramePacer {
   std::int64_t period_us_;
   std::int64_t next_deadline_us_{-1};
 };
+
+// Computes the 92% minimum inter-submission interval for the paced refresh
+// rate (`(round(1e6 / clamp(fps, 1, 240)) * 92) / 100`) to prevent bursts.
+[[nodiscard]] std::int64_t compute_min_frame_interval_us(double fps) noexcept;
+
+struct CapturePacingWaitDecision {
+  std::int64_t wait_deadline_us{0};
+  bool extended_for_min_interval{false};
+};
+
+// Coordinates the planned FramePacer tick with the 92% minimum submission
+// interval before capture so a slight late wake-up waits only the small delta
+// needed to stay eligible instead of skipping the next whole frame. Preserves
+// the urgent path when there is no prior submit, on the first frame, or when
+// an IDR is forced.
+[[nodiscard]] CapturePacingWaitDecision resolve_capture_wait_deadline_us(
+    std::int64_t next_tick_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us, bool need_immediate) noexcept;
+
+// Returns whether `now_us` satisfies the 92% minimum interval since
+// `last_submit_us` (always true when no prior successful submit exists).
+[[nodiscard]] bool is_capture_min_interval_satisfied(
+    std::int64_t now_us, std::int64_t last_submit_us,
+    std::int64_t min_frame_interval_us) noexcept;
+
+// Advances `last_submit_us` to `attempt_us` only when the frame submission
+// actually succeeded (sample accepted by `pending_frames_`), preserving the
+// previous pacing baseline on failure.
+[[nodiscard]] bool record_capture_submit_result(
+    std::int64_t& last_submit_us, std::int64_t attempt_us,
+    bool submitted) noexcept;
 
 // A transient not-ready result leaves the newest sample queued. Only replacing
 // an unsubmitted sample counts as a capture-side drop.

@@ -18,7 +18,10 @@ CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(CORE_OBJ_DIR)/%.o,$(CORE_SOU
 APP_COMMON_SOURCES := \
 	$(REPO)/apps/common/src/aoa.cpp \
 	$(REPO)/apps/common/src/clipboard_sync.cpp \
-	$(REPO)/apps/common/src/connection_diagnostics.cpp
+	$(REPO)/apps/common/src/connection_diagnostics.cpp \
+	$(REPO)/apps/common/src/lan_socket.cpp \
+	$(REPO)/apps/common/src/lan_host_service.cpp \
+	$(REPO)/apps/common/src/performance_diagnostics.cpp
 APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))
@@ -34,6 +37,7 @@ VIRTUAL_MIC_PLIST := $(ROOT)/AudioDriver/Info.plist
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
+MULTI_FINGER_GESTURE_TEST := $(OBJ_DIR)/multi-finger-gesture-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
@@ -42,8 +46,19 @@ HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
 DOCK_POWER_POLICY_TEST := $(OBJ_DIR)/dock-power-policy-test
 TOUCH_BAR_ACTION_ROUTER_TEST := $(OBJ_DIR)/touch-bar-action-router-test
 WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
+LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
+OINK_UI_TEST := $(OBJ_DIR)/oink-ui-test
+TEXT_INPUT_TEST := $(OBJ_DIR)/text-input-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
+INPUT_TEST_SOURCES := \
+	$(ROOT)/Sources/TouchInputMode.swift \
+	$(ROOT)/Sources/MultiFingerGestureRouter.swift \
+	$(ROOT)/Sources/TrackpadKeyboardInjector.swift \
+	$(ROOT)/Sources/InputEventValues.swift \
+	$(ROOT)/Sources/TouchInputSink.swift \
+	$(ROOT)/Sources/LiveTouchInputSink.swift \
+	$(ROOT)/Sources/InputInjector.swift
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
 GLYPH_SOURCES := $(wildcard $(REPO)/shared/icons/svg/*.svg)
 
@@ -61,6 +76,7 @@ FRAMEWORKS := \
 	-framework AudioToolbox \
 	-framework CoreAudio \
 	-framework CoreGraphics \
+	-framework CoreImage \
 	-framework CoreMedia \
 	-framework CoreVideo \
 	-framework IOKit \
@@ -101,16 +117,17 @@ $(CORE_OBJ_DIR):
 	@mkdir -p "$@"
 
 CORE_HEADERS := $(wildcard $(REPO)/core/include/deskmate/*.hpp)
+APP_COMMON_HEADERS := $(wildcard $(REPO)/apps/common/include/deskmate/platform/*.hpp)
 
 $(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp $(CORE_HEADERS) | $(CORE_OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp | $(OBJ_DIR)
+$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
-$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) | $(OBJ_DIR)
+$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
 
@@ -230,16 +247,17 @@ $(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(APP_
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
-$(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift | $(OBJ_DIR) $(MODULE_CACHE)
+$(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
 		-module-cache-path "$(MODULE_CACHE)/swift" -O \
-		-framework CoreGraphics -framework Foundation \
+		-framework AppKit -framework CoreGraphics -framework Foundation \
 		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/MultiFingerGestureRouter.swift" \
 		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" "$<"
 
-$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjector.swift $(ROOT)/Sources/TouchInputMode.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+$(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
@@ -248,9 +266,19 @@ $(PEN_INPUT_TEST): $(ROOT)/tests/pen_input_test.swift $(ROOT)/Sources/InputInjec
 		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
 		-Xcc -I$(ROOT)/include \
 		-parse-as-library -o "$@" \
-		"$(ROOT)/Sources/TouchInputMode.swift" \
-		"$(ROOT)/Sources/TrackpadKeyboardInjector.swift" \
-		"$(ROOT)/Sources/InputInjector.swift" \
+		$(INPUT_TEST_SOURCES) \
+		"$(HID_OBJC_OBJECT)" "$<"
+
+$(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		$(INPUT_TEST_SOURCES) \
 		"$(HID_OBJC_OBJECT)" "$<"
 
 $(MAIN_MENU_TEST): $(ROOT)/tests/main_menu_test.swift $(ROOT)/Sources/MainMenu.swift | $(OBJ_DIR)
@@ -293,7 +321,7 @@ $(HDR10_PIPELINE_TEST): $(ROOT)/tests/hdr10_pipeline_test.swift $(ROOT)/Sources/
 		"$(ROOT)/Sources/CapturePipeline.swift" \
 		"$(OBJC_OBJECT)" "$<"
 
-$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift | $(OBJ_DIR)
+$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift $(ROOT)/Sources/LanDiscoveryPublisher.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
 $(TOUCH_BAR_ACTION_ROUTER_TEST): $(ROOT)/tests/touch_bar_action_router_test.swift $(ROOT)/Sources/TouchBarActionRouter.swift | $(OBJ_DIR)
@@ -308,11 +336,39 @@ $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Source
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/WindowSnapbackPlanner.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST)
+$(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
+
+$(OINK_UI_TEST): $(ROOT)/tests/oink_ui_test.swift $(ROOT)/Sources/OinkTheme.swift $(ROOT)/Sources/PerformanceMetrics.swift | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" -O \
+		-framework AppKit -framework Foundation -framework SwiftUI \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/OinkTheme.swift" \
+		"$(ROOT)/Sources/PerformanceMetrics.swift" "$<"
+
+$(TEXT_INPUT_TEST): $(ROOT)/tests/text_input_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" \
+		-import-objc-header "$(BRIDGE_HEADER)" -O \
+		-framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit \
+		-Xcc -I$(ROOT)/include \
+		-parse-as-library -o "$@" \
+		$(INPUT_TEST_SOURCES) \
+		"$(HID_OBJC_OBJECT)" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
+	@"$(LAN_BRIDGE_TEST)"
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
+	@"$(MULTI_FINGER_GESTURE_TEST)"
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
@@ -321,6 +377,8 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MAIN
 	@"$(DOCK_POWER_POLICY_TEST)"
 	@"$(TOUCH_BAR_ACTION_ROUTER_TEST)"
 	@"$(WINDOW_SNAPBACK_TEST)"
+	@"$(OINK_UI_TEST)"
+	@"$(TEXT_INPUT_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

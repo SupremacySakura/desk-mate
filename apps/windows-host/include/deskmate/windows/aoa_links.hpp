@@ -2,6 +2,8 @@
 
 #include "deskmate/byte_io.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -37,6 +39,41 @@ struct LinkStats {
   std::uint64_t usb_urb_max_us{};
   std::uint64_t usb_gap_max_us{};
   std::uint64_t usb_blocked_count{};
+  std::uint64_t idr_recovery_generation{1};
+  std::uint64_t idr_recovery_requests{};
+  std::uint64_t idr_recovery_peer_requests{};
+  std::uint64_t idr_recovery_congestion_requests{};
+  std::uint64_t idr_recovery_local_mode_requests{};
+  std::uint64_t idr_recovery_first_writes{};
+  std::uint64_t idr_recovery_completed{};
+  std::uint64_t idr_recovery_active_records{};
+  bool idr_recovery_has_last_wait{false};
+  std::uint64_t idr_recovery_last_wait_ns{};
+  std::uint64_t idr_recovery_max_wait_ns{};
+  std::string idr_recovery_last_source{"none"};
+  std::string idr_recovery_last_wait_source{"none"};
+  std::string idr_recovery_last_completed_source{"none"};
+  std::string idr_recovery_last_request_source{"none"};
+  std::uint64_t local_forced_keyframe_requests{};
+  std::uint64_t config_first_frame_requests{};
+  bool is_lan{false};
+  bool usb_completion_available{false};
+  std::uint64_t udp_frames_sent{};
+  std::uint64_t fallback_attempts{};
+  std::uint64_t fallback_tcp_queued_frames{};
+  std::uint64_t fallback_tcp_rejected_frames{};
+  std::uint64_t fallback_resolved_attempts{};
+  std::uint64_t scheduler_video_frames_enqueued{};
+  std::uint64_t scheduler_video_frames_submitted{};
+  std::uint64_t scheduler_video_frames_completed{};
+  std::uint64_t scheduler_video_frames_failed{};
+  std::uint64_t scheduler_video_frames_dropped{};
+  std::uint64_t scheduler_video_bytes_enqueued{};
+  std::uint64_t scheduler_video_bytes_submitted{};
+  std::uint64_t scheduler_video_bytes_completed{};
+  std::uint64_t tcp_video_bytes_written{};
+  std::uint64_t usb_video_bytes_submit_accepted{};
+  std::uint64_t scheduler_video_bytes_partial{};
 };
 
 // One independent AOA link. The transport is injected so the session pump,
@@ -66,6 +103,23 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   // Hint the transport about the active video stream frame rate so write
   // timeout and back-off can scale with the per-frame budget. Default no-op.
   virtual void set_stream_fps(int fps) { (void)fps; }
+  [[nodiscard]] virtual bool is_lan_transport() const { return false; }
+  [[nodiscard]] virtual deskmate::platform::LanUdpVideoSender* lan_udp_sender() {
+    return nullptr;
+  }
+  [[nodiscard]] virtual const deskmate::platform::LanUdpVideoSender*
+  lan_udp_sender() const {
+    return nullptr;
+  }
+  [[nodiscard]] virtual deskmate::platform::LanLinkMetrics lan_metrics()
+      const {
+    return {};
+  }
+  virtual void set_lan_silenced(bool silenced) { (void)silenced; }
+  [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
+  [[nodiscard]] virtual std::uint64_t lan_silence_generation() const {
+    return 0;
+  }
 };
 
 struct PendingVideo {
@@ -133,10 +187,22 @@ class LinkSession {
   take_clipboard_texts() {
     return {};
   }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::TextInputMessage>
+  take_text_input_messages() {
+    return {};
+  }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::OrderedHostInputItem>
+  take_ordered_input_and_text() {
+    return {};
+  }
   [[nodiscard]] virtual std::uint32_t take_keyframe_request() = 0;
   // True when a frame was dropped mid-GOP and the capture side must emit a
   // fresh IDR before any further P-frame can be decoded by the device.
   [[nodiscard]] virtual bool consume_local_keyframe_request() { return false; }
+  [[nodiscard]] virtual deskmate::platform::RecoveryRequestSource
+  local_keyframe_request_source() const {
+    return deskmate::platform::RecoveryRequestSource::Unknown;
+  }
   // True once the session negotiated STREAM_COMMITTED and the Host state
   // permits capture/encoding. The capture pipeline starts only then, so it
   // encodes at the negotiated codec and resolution instead of the CLI default.
@@ -234,6 +300,7 @@ class LinkSession {
   [[nodiscard]] virtual std::uint16_t bulk_out_max_packet() const { return 0; }
   [[nodiscard]] virtual bool is_usb_high_speed_or_slower() const { return false; }
   [[nodiscard]] virtual std::uint64_t reconnect_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t session_generation() const { return 0; }
   [[nodiscard]] virtual std::uint64_t rx_bytes() const { return stats().rx_bytes; }
   [[nodiscard]] virtual std::uint64_t tx_bytes() const { return stats().tx_bytes; }
   [[nodiscard]] virtual bool transport_alive() const { return true; }
@@ -252,6 +319,17 @@ class LinkSession {
   [[nodiscard]] virtual deskmate::protocol::SessionCommandStatus
   handle_host_event(deskmate::protocol::HostEvent) {
     return deskmate::protocol::SessionCommandStatus::InvalidState;
+  }
+
+  [[nodiscard]] virtual bool is_lan() const { return false; }
+  [[nodiscard]] virtual deskmate::platform::LanLinkMetrics lan_metrics()
+      const {
+    return {};
+  }
+  virtual void set_lan_silenced(bool silenced) { (void)silenced; }
+  [[nodiscard]] virtual bool is_lan_silenced() const { return false; }
+  [[nodiscard]] virtual std::uint64_t lan_silence_generation() const {
+    return 0;
   }
 
   virtual void pump() = 0;

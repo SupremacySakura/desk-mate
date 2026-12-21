@@ -4,8 +4,11 @@
 #include "DeskMateMicShm.hpp"
 
 #include "deskmate/clock.hpp"
+#include "deskmate/lan_transport.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
+#include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/performance_diagnostics.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session.hpp"
 
@@ -266,9 +269,18 @@ std::shared_ptr<DeviceLink> find_link(DMBridge *bridge, std::uint64_t link_id);
 std::shared_ptr<DeviceLink> first_link(DMBridge *bridge);
 void dispatch_intent(DMBridge *bridge, std::uint64_t link_id, int32_t capture,
                      int32_t input);
+void publish_authoritative_link_intent(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    bool force_disable = false);
 void dispatch_input(DMBridge *bridge, std::uint64_t link_id);
 void dispatch_clipboard(DMBridge *bridge, std::uint64_t link_id,
                         const std::string &text);
+void dispatch_text_input(DMBridge *bridge, std::uint64_t link_id,
+                         const std::string &text, std::uint64_t arbiter_gen);
+bool gate_and_dispatch_text_inputs(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &link,
+    const std::vector<deskmate::protocol::TextInputMessage> &batch,
+    bool silenced_before_pump, std::uint64_t gen_before_pump);
 void recreate_link_io(const std::shared_ptr<DeviceLink> &link);
 void start_session(const std::shared_ptr<DeviceLink> &link);
 void wait_stop_or_link(const std::shared_ptr<DeviceLink> &link,
@@ -281,6 +293,41 @@ bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
 void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);
+bool request_bridge_keyframe(const std::shared_ptr<DeviceLink> &link,
+                             std::uint64_t now_ns,
+                             std::uint64_t min_interval_ns = 0);
+void signal_link_tx_wakeup(const std::shared_ptr<DeviceLink> &link);
+bool should_backoff_lan_tcp_write(bool has_pending_output,
+                                  std::uint64_t before_tx_bytes,
+                                  std::uint64_t after_tx_bytes,
+                                  std::uint64_t before_rx_bytes,
+                                  std::uint64_t after_rx_bytes,
+                                  bool made_progress) noexcept;
+
+// BridgeLan.cpp
+std::string default_lan_trust_store_path();
+void start_lan_services(DMBridge *bridge);
+void stop_lan_services(DMBridge *bridge);
+void update_lan_host_name(DMBridge *bridge, const std::string &host_name);
+void register_and_attach_lan_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &lan_link,
+                                  const deskmate::lan::LanPeerIdentity &peer,
+                                  bool *start_silenced_out = nullptr);
+void register_and_attach_usb_link(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link);
+void bind_arbiter_device_identity(DMBridge *bridge,
+                                  const std::string &usb_stable_key,
+                                  const std::string &lan_fingerprint);
+void update_arbiter_usb_link_id(DMBridge *bridge,
+                                const std::shared_ptr<DeviceLink> &usb_link,
+                                std::uint64_t old_link_id,
+                                std::uint64_t new_link_id);
+void notify_arbiter_usb_connected(DMBridge *bridge,
+                                  const std::shared_ptr<DeviceLink> &usb_link);
+void notify_arbiter_usb_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link);
+void notify_arbiter_lan_disconnected(
+    DMBridge *bridge, const std::shared_ptr<DeviceLink> &lan_link);
 
 }  // namespace deskmate::macos_bridge
 
@@ -296,6 +343,24 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
     std::uint64_t pts_us{};
   };
 
+  struct QueuedInputItem {
+    deskmate::protocol::InputEvent event{};
+    std::uint64_t arbiter_gen{0};
+    bool is_text{false};
+    std::string text{};
+  };
+
+  struct QueuedPenInputItem {
+    deskmate::protocol::PenInputEvent event{};
+    std::uint64_t arbiter_gen{0};
+  };
+
+  enum class PendingLanIdrChannel : std::uint8_t {
+    None = 0,
+    Tcp = 1,
+    Udp = 2,
+  };
+
   DMBridge *bridge = nullptr;
   std::uint64_t link_id = 0;
 
@@ -305,10 +370,102 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::uint8_t endpoint_out = 0;
   bool interface_claimed = false;
 
+  bool is_lan_link{false};
   std::unique_ptr<HostBoundaryImpl> boundary;
   std::unique_ptr<deskmate::macos_bridge::UsbByteIo> io;
+  std::unique_ptr<deskmate::platform::TcpByteIo> lan_tcp_io;
+  std::unique_ptr<deskmate::lan::EncryptedByteIo> lan_encrypted_io;
+  std::unique_ptr<deskmate::platform::LanUdpVideoSender> lan_udp_video;
+  std::string lan_peer_ip;
+  std::string lan_fingerprint;
+  // Guarded by bridge->lan_mutex.
+  std::string arbiter_stable_key;
+  std::string arbiter_device_key;
+  std::atomic<bool> lan_silenced{false};
+  std::atomic<std::uint64_t> arbiter_generation{0};
+  std::atomic<std::uint8_t> pending_lan_idr_channel{0};
+  std::atomic<bool> lan_last_udp_bound{false};
+  // Written exclusively by link_worker thread.
+  std::uint64_t lan_udp_bytes_prev_streams{0};
+  // Single authoritative monotonic UDP bytes total (prev streams + current stream).
+  std::atomic<std::uint64_t> lan_udp_bytes_total{0};
+  std::atomic<bool> lan_udp_bound{false};
+  std::atomic<bool> lan_fallback_tcp{false};
+  std::atomic<std::uint32_t> lan_rtt_us{0};
+  std::atomic<std::uint32_t> lan_jitter_us{0};
+  std::atomic<std::uint32_t> lan_loss_ppm{0};
+  std::atomic<std::uint32_t> lan_fec_recovered_frames{0};
+  std::atomic<std::uint32_t> lan_unrecoverable_frames{0};
+  std::atomic<std::uint32_t> lan_target_bitrate_kbps{0};
+  std::atomic<std::uint64_t> lan_udp_frames_sent{0};
+  std::atomic<std::uint64_t> lan_tcp_fallback_frames{0};
+  std::atomic<std::uint64_t> lan_udp_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_data_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_fec_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_udp_datagrams_sent{0};
+  std::atomic<std::uint64_t> lan_udp_frames_failed{0};
+  std::atomic<std::uint64_t> lan_udp_partial_bytes_sent{0};
+  std::atomic<std::uint64_t> lan_fallback_no_bind_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_config_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_frame_too_large_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_session_gate_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_stream_mismatch_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_send_error_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_attempts{0};
+  std::atomic<std::uint64_t> lan_fallback_tcp_queued_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_tcp_rejected_frames{0};
+  std::atomic<std::uint64_t> lan_fallback_resolved_attempts{0};
+  std::atomic<bool> lan_udp_open{false};
+  std::atomic<std::uint8_t> lan_udp_state{0};
+  std::atomic<std::uint8_t> lan_first_fallback_reason{0};
+  std::atomic<std::uint8_t> lan_active_fallback_reason{0};
+  std::atomic<std::uint8_t> lan_latest_fallback_reason{0};
+  std::atomic<std::uint64_t> lan_tcp_bytes_sent{0};
+  std::atomic<bool> lan_has_diag_origin_ns{false};
+  std::atomic<std::uint64_t> lan_diag_origin_ns{0};
+  std::atomic<std::uint32_t> lan_diag_video_stream_id{0};
+  std::atomic<std::uint8_t> lan_diag_key_epoch{0};
+  std::atomic<std::uint64_t> lan_write_backpressure_waits{0};
+  std::atomic<std::uint64_t> idr_required_recovery_requests{0};
+  std::atomic<std::uint64_t> transport_switch_keyframe_requests{0};
+  std::atomic<std::uint64_t> backlog_drop_keyframe_requests{0};
+  std::atomic<bool> force_keyframe_pending{false};
+  std::atomic<std::uint32_t> force_keyframe_seq{0};
+  std::atomic<std::uint64_t> last_force_keyframe_ns{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_enqueued{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_submitted{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_completed{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_failed{0};
+  std::atomic<std::uint64_t> scheduler_video_frames_dropped{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_enqueued{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_submitted{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_completed{0};
+  std::atomic<std::uint64_t> scheduler_video_bytes_partial{0};
+  std::atomic<std::uint64_t> session_generation{0};
+  std::mutex idr_diag_mutex;
+  deskmate::protocol::SchedulerRecoveryStats idr_recovery_stats{};
+  std::atomic<std::uint64_t> config_first_frame_requests{0};
+  std::uint32_t last_config_first_frame_id{0};
+  std::chrono::steady_clock::time_point reconnect_started_at{};
+  mutable std::mutex performance_window_mutex;
+  deskmate::platform::CounterWindow send_window;
+  deskmate::platform::CounterWindow lan_udp_frames_window;
+  deskmate::platform::CounterWindow tcp_frames_written_window;
+  deskmate::platform::CounterWindow usb_submit_accepted_window;
+  deskmate::platform::CounterWindow scheduler_enqueued_window;
+  deskmate::platform::CounterWindow lan_udp_bytes_window;
+  deskmate::platform::CounterWindow lan_tcp_bytes_window;
+  deskmate::platform::CounterWindow lan_fec_window;
+  deskmate::platform::CounterWindow lan_unrecoverable_window;
+  deskmate::platform::CounterWindow idr_reject_window;
   std::unique_ptr<deskmate::protocol::SteadyClock> clock;
   std::unique_ptr<deskmate::protocol::HostSession> session;
+
+  deskmate::protocol::ByteIo *active_byte_io() noexcept {
+    return is_lan_link
+               ? static_cast<deskmate::protocol::ByteIo *>(lan_encrypted_io.get())
+               : static_cast<deskmate::protocol::ByteIo *>(io.get());
+  }
 
   std::mutex session_mutex;
   std::mutex video_mutex;
@@ -320,8 +477,15 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> frames_dropped_backlog{0};
 
   std::mutex input_mutex;
-  std::deque<deskmate::protocol::InputEvent> pending_inputs;
-  std::deque<deskmate::protocol::PenInputEvent> pending_pen_inputs;
+  std::deque<QueuedInputItem> pending_inputs;
+  std::deque<QueuedPenInputItem> pending_pen_inputs;
+
+  // Lock order invariant: intent_dispatch_mutex is ALWAYS outermost relative to
+  // bridge->lan_mutex and link->session_mutex. Serializes all intent callbacks
+  // for a link so an older silence can never land after a newer resume.
+  std::mutex intent_dispatch_mutex;
+  std::uint64_t last_dispatched_intent_gen{0};
+  bool has_dispatched_intent{false};
 
   std::mutex touch_bar_mutex;
   std::deque<deskmate::protocol::ReceivedTouchBarMessage> pending_touch_bar_tx;
@@ -354,12 +518,14 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::int32_t> negotiated_pixel_format{0};
   std::atomic<std::int32_t> max_supported_refresh_hz{0};
   std::atomic<std::int32_t> cached_work_mode{1};
-  std::atomic<std::int32_t> cached_quality_preset{0};
-  std::atomic<std::int32_t> cached_max_bitrate_mbps{0};
-  std::atomic<std::uint64_t> cached_quality_revision{0};
-  std::atomic<std::int32_t> cached_color_profile_mode{0};
-  std::atomic<std::int32_t> cached_dynamic_range_mode{0};
-  std::atomic<std::uint64_t> cached_color_profile_revision{0};
+  // Guarded by snapshot_mutex so (preset, max_bitrate_mbps, revision) and
+  // (color_mode, dynamic_range_mode, revision) are read/written atomically.
+  std::int32_t cached_quality_preset{0};
+  std::int32_t cached_max_bitrate_mbps{0};
+  std::uint64_t cached_quality_revision{0};
+  std::int32_t cached_color_profile_mode{0};
+  std::int32_t cached_dynamic_range_mode{0};
+  std::uint64_t cached_color_profile_revision{0};
   std::atomic<bool> mic_enabled{false};
   std::atomic<bool> mic_muted{false};
   std::atomic<bool> mic_permission_denied{false};
@@ -369,6 +535,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
+  std::atomic<int32_t> last_dispatched_input_intent{0};
   int32_t pending_capture_intent = -1;
   int32_t pending_input_intent = -1;
 
@@ -377,6 +544,8 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<std::uint64_t> frames_rejected{0};
   std::atomic<std::uint64_t> input_events{0};
   std::atomic<std::uint64_t> reconnects{0};
+  std::atomic<std::uint64_t> last_reconnect_duration_ms{0};
+  std::atomic<std::uint64_t> last_reconnect_attempts{0};
   std::atomic<std::uint64_t> rx_bytes{0};
   std::atomic<std::uint64_t> tx_bytes{0};
   std::atomic<std::uint64_t> bulk_errors{0};
@@ -435,6 +604,8 @@ struct DMBridge {
   std::vector<std::shared_ptr<DeviceLink>> standby_links;
   std::vector<std::shared_ptr<DeviceLink>> finished_links;
   std::uint64_t next_link_id{1};
+  std::atomic<std::uint64_t> next_session_generation{1};
+  std::uint64_t last_reconnect_attempts{0};
 
   std::thread discovery_worker;
   std::mutex discovery_mutex;
@@ -482,6 +653,8 @@ struct DMBridge {
   std::vector<std::string> passively_disconnected_device_ids;
   std::vector<std::string> passively_disconnected_device_names;
   std::string last_passive_disconnect_error;
+  deskmate::platform::RecentDisconnect last_recent_disconnect{};
+  std::string last_reconnect_source;
   std::string last_standby_status;
   std::chrono::steady_clock::time_point waiting_since{};
   bool has_enumerated_mobile_or_accessory{false};
@@ -509,7 +682,50 @@ struct DMBridge {
           deskmate::protocol::kInputCapClipboardSync |
           deskmate::protocol::kInputCapCanvasNativeTouch |
           deskmate::protocol::kInputCapColorProfile |
-          deskmate::protocol::kInputCapMicUplink};
+          deskmate::protocol::kInputCapMicUplink |
+          deskmate::protocol::kInputCapLanUdpFec |
+          deskmate::protocol::kInputCapTextInput};
+
+  std::atomic<bool> lan_enabled{true};
+  std::atomic<bool> lan_stop_requested{false};
+  std::thread lan_worker;
+  std::mutex lan_mutex;
+  deskmate::protocol::SteadyClock lan_clock;
+  deskmate::platform::LanIdentityStore lan_identity_store;
+  std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing;
+  std::unique_ptr<deskmate::platform::LanHostServer> lan_server;
+  deskmate::platform::LanDiscoveryResponder lan_discovery;
+  // Lock order invariant: lan_mutex -> links_mutex -> input_mutex (never reverse).
+  struct ArbiterLinkRecord {
+    std::uint64_t link_id{0};
+    bool is_lan{false};
+    std::string stable_key;
+    std::string arbiter_key;
+    std::string canonical_name;
+    std::string raw_id_token;
+  };
+  deskmate::lan::DeviceTransportArbiter transport_arbiter;
+  std::unordered_map<std::string, std::string> arbiter_usb_to_lan_bindings;
+  std::unordered_map<std::string, std::string> arbiter_lan_to_usb_bindings;
+  std::unordered_map<std::uint64_t, ArbiterLinkRecord>
+      arbiter_records_by_link_id;
+  std::unordered_map<std::string, std::unordered_set<std::uint64_t>>
+      arbiter_usb_links_by_key;
+  std::unordered_map<std::string, std::unordered_set<std::uint64_t>>
+      arbiter_lan_links_by_key;
+  std::string lan_trust_store_path_override;
+  std::uint16_t lan_tcp_port_override{deskmate::lan::kDefaultLanControlPort};
+  std::uint16_t lan_udp_video_port_override{
+      deskmate::lan::kDefaultLanVideoUdpPort};
+  std::uint16_t lan_discovery_udp_port_override{
+      deskmate::lan::kDefaultLanDiscoveryUdpPort};
+  bool lan_allow_loopback_override{false};
+  std::uint32_t lan_pbkdf2_iterations_override{
+      deskmate::lan::kDefaultPinPbkdf2Iterations};
+  std::string lan_last_error;
+  std::string lan_cached_local_ip;
+  std::vector<std::string> lan_cached_local_ips;
+  std::string lan_selected_local_ip;
 
   std::mutex virtual_mic_mutex;
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;
@@ -530,6 +746,8 @@ struct DMBridge {
   void *link_input_context = nullptr;
   DMLinkClipboardCallback link_clipboard_callback = nullptr;
   void *link_clipboard_context = nullptr;
+  DMLinkTextInputCallback link_text_input_callback = nullptr;
+  void *link_text_input_context = nullptr;
 
   const bool perf_trace = std::getenv("DESKMATE_PERF_TRACE") != nullptr;
 

@@ -7,11 +7,18 @@ add_library(deskmate_windows_link STATIC
     src/color_convert.cpp
     src/display_path_planner.cpp
     src/display_topology.cpp
+    src/host_settings_persistence.cpp
     src/host_state.cpp
+    src/lan_link_transport.cpp
     src/libusb_aoa.cpp
     src/libusb_transport.cpp
+    src/multi_finger_gesture.cpp
+    src/qr_encoder.cpp
+    src/studio_ui_model.cpp
     src/usb_onboarding.cpp
     src/virtual_display.cpp
+    src/virtual_display_planner.cpp
+    src/window_snapback_planner.cpp
 )
 
 target_include_directories(deskmate_windows_link PUBLIC
@@ -64,11 +71,16 @@ if(WIN32)
         src/capture_encoder_mft.cpp
         src/monitor_layout.cpp
         src/host_controller.cpp
+        src/host_controller_lan.cpp
         src/host_controller_usb.cpp
         src/host_controller_media.cpp
         src/host_controller_actions.cpp
         src/input_injector.cpp
+        src/input_synthetic_planner.cpp
+        src/input_touch_sink.cpp
         src/touchbar_coordinator.cpp
+        src/touchbar_lyrics.cpp
+        src/touchbar_spectrum.cpp
         src/trackpad_engine.cpp
         src/window_snapback.cpp
         src/studio_ui.cpp
@@ -79,6 +91,8 @@ if(WIN32)
         src/studio_ui_devices.cpp
         src/studio_ui_settings.cpp
         src/studio_ui_popover.cpp
+        src/studio_ui_popup_menu.cpp
+        src/studio_ui_perf.cpp
         src/updater.cpp
         resources/DeskMateHost.rc
     )

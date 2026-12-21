@@ -24,6 +24,11 @@ if(NOT TARGET deskmate_protocol)
         ${DESKMATE_CORE_DIR}/src/session.cpp
         ${DESKMATE_CORE_DIR}/src/host_session.cpp
         ${DESKMATE_CORE_DIR}/src/device_session.cpp
+        ${DESKMATE_CORE_DIR}/src/lan_crypto.cpp
+        ${DESKMATE_CORE_DIR}/src/lan_policy.cpp
+        ${DESKMATE_CORE_DIR}/src/lan_fec.cpp
+        ${DESKMATE_CORE_DIR}/src/lan_transport.cpp
+        ${DESKMATE_CORE_DIR}/src/lan_video.cpp
     )
     target_include_directories(deskmate_protocol PUBLIC
         ${DESKMATE_CORE_DIR}/include)
@@ -34,6 +39,10 @@ if(NOT TARGET deskmate_platform_common)
         ${DESKMATE_COMMON_DIR}/src/annex_b.cpp
         ${DESKMATE_COMMON_DIR}/src/aoa.cpp
         ${DESKMATE_COMMON_DIR}/src/input_frames.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_client_service.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_host_service.cpp
+        ${DESKMATE_COMMON_DIR}/src/lan_socket.cpp
+        ${DESKMATE_COMMON_DIR}/src/performance_diagnostics.cpp
         ${DESKMATE_COMMON_DIR}/src/session_profile.cpp
     )
     target_include_directories(deskmate_platform_common PUBLIC
@@ -46,6 +55,7 @@ add_library(deskmate_client SHARED
     accessory_io.cpp
     audio_player.cpp
     client_engine.cpp
+    qr_decoder.cpp
     video_decoder.cpp
 )
 

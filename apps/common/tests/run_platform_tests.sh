@@ -45,6 +45,7 @@ build "$BUILD/windows-contract-tests" \
   -I"$ROOT/apps/windows-host/include" \
   "$ROOT/apps/windows-host/tests/contract_tests.cpp" \
   "$ROOT/apps/windows-host/src/aoa_links.cpp" \
+  "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
   "$ROOT/apps/windows-host/src/color_convert.cpp" \
   "$ROOT/apps/windows-host/src/display_path_planner.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
@@ -52,14 +53,24 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
   "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
+  "$ROOT/apps/windows-host/src/host_settings_persistence.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
+  "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
+  "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/input_synthetic_planner.cpp" \
+  "$ROOT/apps/windows-host/src/input_touch_sink.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_lyrics.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_spectrum.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
   "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 # The AOA link/session library and the Windows entry point must also compile as
@@ -77,12 +88,22 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_controller.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_lan.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
+  "$ROOT/apps/windows-host/src/host_settings_persistence.cpp" \
   "$ROOT/apps/windows-host/src/host_state.cpp" \
+  "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
+  "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
+  "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
+  "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
   "$ROOT/apps/windows-host/src/input_injector.cpp" \
+  "$ROOT/apps/windows-host/src/input_synthetic_planner.cpp" \
+  "$ROOT/apps/windows-host/src/input_touch_sink.cpp" \
   "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_lyrics.cpp" \
+  "$ROOT/apps/windows-host/src/touchbar_spectrum.cpp" \
   "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
   "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
   "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
@@ -90,12 +111,44 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
   "$ROOT/apps/windows-host/src/virtual_display.cpp" \
+  "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
+build "$BUILD/lan-host-service-tests" \
+  "$ROOT/apps/common/tests/lan_host_service_tests.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
+build "$BUILD/lan-client-server-e2e-tests" \
+  "$ROOT/apps/common/tests/lan_client_server_e2e_tests.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 build "$BUILD/harmonyos-mic-lifecycle-tests" \
   -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
   "$ROOT/apps/harmonyos-client/tests/mic_capture_lifecycle_test.cpp"
+
+build "$BUILD/harmonyos-session-reconnect-policy-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/session_reconnect_policy_test.cpp"
+
+build "$BUILD/harmonyos-performance-diagnostics-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/harmony_performance_diagnostics_test.cpp" \
+  "$ROOT/apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp" \
+  "$ROOT/apps/common/src/performance_diagnostics.cpp"
+
+build "$BUILD/harmonyos-lan-video-recovery-tests" \
+  -I"$ROOT/apps/harmonyos-client/entry/src/main/cpp" \
+  "$ROOT/apps/harmonyos-client/tests/lan_video_recovery_test.cpp" \
+  "$ROOT/apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp" \
+  "$ROOT/apps/common/src/performance_diagnostics.cpp" \
+  "${CORE_SOURCES[@]}"
+
+build "$BUILD/android-qr-decoder-tests" \
+  -I"$ROOT/apps/android-client/app/src/main/cpp" \
+  "$ROOT/apps/android-client/app/src/main/cpp/qr_decoder.cpp" \
+  "$ROOT/apps/android-client/app/src/main/cpp/qr_decoder_test.cpp"
 
 echo "==> Android accessory fd contract"
 bash "$ROOT/apps/common/tests/run_android_io_test.sh"
@@ -105,6 +158,14 @@ bash "$ROOT/apps/common/tests/run_android_io_test.sh"
 "$BUILD/update-tests"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
+"$BUILD/lan-host-service-tests"
+"$BUILD/lan-client-server-e2e-tests"
 "$BUILD/harmonyos-mic-lifecycle-tests"
+"$BUILD/harmonyos-session-reconnect-policy-tests"
+"$BUILD/harmonyos-performance-diagnostics-tests"
+"$BUILD/harmonyos-lan-video-recovery-tests"
+echo "==> HarmonyOS real ArkTS DisplayRecoveryWatchdog.ets tests"
+python3 "$ROOT/apps/harmonyos-client/tests/run_display_recovery_watchdog_arkts_test.py"
+"$BUILD/android-qr-decoder-tests"
 
 echo "all platform test suites passed"

@@ -15,6 +15,7 @@ add_library(deskmate_device SHARED
     mic_capturer.cpp
     device_engine.cpp
     fd_byte_io.cpp
+    harmony_performance_diagnostics.cpp
     video_decoder.cpp
     ${DESKMATE_CORE}/src/lifecycle.cpp
     ${DESKMATE_CORE}/src/message_stream.cpp
@@ -24,6 +25,15 @@ add_library(deskmate_device SHARED
     ${DESKMATE_CORE}/src/session.cpp
     ${DESKMATE_CORE}/src/host_session.cpp
     ${DESKMATE_CORE}/src/device_session.cpp
+    ${DESKMATE_CORE}/src/lan_crypto.cpp
+    ${DESKMATE_CORE}/src/lan_policy.cpp
+    ${DESKMATE_CORE}/src/lan_fec.cpp
+    ${DESKMATE_CORE}/src/lan_transport.cpp
+    ${DESKMATE_CORE}/src/lan_video.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_socket.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_host_service.cpp
+    ${DESKMATE_ROOT}/apps/common/src/lan_client_service.cpp
+    ${DESKMATE_ROOT}/apps/common/src/performance_diagnostics.cpp
 )
 
 target_include_directories(deskmate_device PRIVATE

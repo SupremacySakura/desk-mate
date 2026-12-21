@@ -357,6 +357,241 @@ extension AppController {
         syncWindow()
     }
 
+    func setMultiFingerGestureMode(_ mode: MultiFingerGestureMode) {
+        multiFingerGestureMode = mode
+        mode.save()
+        InputInjector.multiFingerGestureMode = mode
+        for channel in allActiveChannelsSorted() {
+            channel.inputEngine.multiFingerGestureMode = mode
+        }
+        syncWindow()
+    }
+
+    func setPointerSpeedGain(_ gain: Double) {
+        let clamped = max(0.5, min(2.0, (gain * 20.0).rounded() / 20.0))
+        guard abs(pointerSpeedGain - clamped) > 0.001 else { return }
+        pointerSpeedGain = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.pointerSpeedGainPreference)
+        syncWindow()
+    }
+
+    func togglePerformanceMonitor() {
+        performanceMonitorController?.toggle()
+        syncWindow()
+    }
+
+    func currentPerformanceSample() -> (PerformanceSample, String) {
+        let payload = currentPerformanceSamplePayload(preferredLinkID: nil)
+        return (payload.sample, payload.deviceName)
+    }
+
+    func currentPerformanceSamplePayload(preferredLinkID: UInt64?) -> PerformanceMonitorSamplePayload {
+        let sorted = channels.values.sorted { $0.linkID < $1.linkID }
+        let availableDevices: [(linkID: UInt64, name: String)] = sorted.map { channel in
+            (linkID: channel.linkID, name: channel.deviceName.isEmpty ? "桌伴副屏设备 #\(channel.linkID)" : channel.deviceName)
+        }
+        let availableIDs = sorted.map(\.linkID)
+        let resolvedID = PerformanceMonitorMetrics.resolveTargetLinkID(
+            availableLinkIDs: availableIDs,
+            preferredLinkID: preferredLinkID,
+            fallbackLinkID: selectedLinkID
+        )
+        let target = resolvedID.flatMap { channels[$0] } ?? sorted.first ?? dryRunChannel
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard let target else {
+            return PerformanceMonitorSamplePayload(
+                sample: PerformanceSample(
+                    timestamp: nowUptime,
+                    fps: 0,
+                    rttMs: 0,
+                    bitrateMbps: 0,
+                    lossPercent: 0,
+                    fecRecovered: 0,
+                    transportLabel: "离线",
+                    connected: false
+                ),
+                deviceName: "未连接设备",
+                activeLinkID: nil,
+                availableDevices: []
+            )
+        }
+        let snap = target.lastBridgeLinkSnapshot
+        let isLan = snap?.isLan ?? false
+        let transport = isLan ? (snap?.transport ?? "LAN TCP") : "USB"
+        let rttMs = isLan ? (Double(snap?.lanRttUs ?? 0) / 1000.0) : 0.0
+        let lossPct = isLan ? (Double(snap?.lanLossPpm ?? 0) / 10000.0) : 0.0
+        let fecRec = UInt64(snap?.lanFecRecovered ?? 0)
+        let targetBitrateKbps = isLan ? (snap?.lanTargetBitrateKbps ?? 0) : 0
+        let fallbackReason = isLan ? (snap?.lanActiveFallbackReason ?? "none") : "none"
+        let connected = (target.bridgeState != "idle" && target.bridgeState != "stopped") || (target.capture != nil)
+        let streaming = (target.bridgeState == "streaming") || (target.capture != nil)
+        let capStats = target.capture?.statsSnapshot()
+        let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
+
+        // Monotonic differential calculation for capture / encode / idle FPS
+        let receivedFrames = capStats?.receivedFrames ?? 0
+        let encodedFrames = capStats?.encodedFrames ?? 0
+        let idleFrames = capStats?.idlePacedFrames ?? 0
+        let resetDelta = target.lastPerfStreamKey != streamKey ||
+            target.lastPerfSampleUptime <= 0 ||
+            receivedFrames < target.lastPerfReceivedFrames ||
+            encodedFrames < target.lastPerfEncodedFrames ||
+            idleFrames < target.lastPerfIdleFrames
+        if resetDelta {
+            target.lastPerfStreamKey = streamKey
+            target.lastPerfSampleUptime = nowUptime
+            target.lastPerfReceivedFrames = receivedFrames
+            target.lastPerfEncodedFrames = encodedFrames
+            target.lastPerfIdleFrames = idleFrames
+            target.lastPerfCaptureFps = 0
+            target.lastPerfEncodeFps = 0
+            target.lastPerfIdleFps = 0
+        } else {
+            let dt = nowUptime - target.lastPerfSampleUptime
+            if dt >= 0.45 {
+                target.lastPerfCaptureFps = PerformanceMonitorMetrics.rateDelta(
+                    current: receivedFrames,
+                    previous: target.lastPerfReceivedFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfEncodeFps = PerformanceMonitorMetrics.rateDelta(
+                    current: encodedFrames,
+                    previous: target.lastPerfEncodedFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfIdleFps = PerformanceMonitorMetrics.rateDelta(
+                    current: idleFrames,
+                    previous: target.lastPerfIdleFrames,
+                    elapsedSeconds: dt
+                )
+                target.lastPerfSampleUptime = nowUptime
+                target.lastPerfReceivedFrames = receivedFrames
+                target.lastPerfEncodedFrames = encodedFrames
+                target.lastPerfIdleFrames = idleFrames
+            }
+        }
+
+        let backlogDrops = snap?.framesDroppedBacklog ?? 0
+        let backlogDropDelta: UInt64 = backlogDrops >= target.lastObservedBacklogDrops
+            ? (backlogDrops - target.lastObservedBacklogDrops)
+            : 0
+        target.lastObservedBacklogDrops = backlogDrops
+        let backpressureWaits = snap?.lanWriteBackpressureWaits ?? 0
+        let backpressureDelta: UInt64 = backpressureWaits >= target.lastObservedBackpressureWaits
+            ? (backpressureWaits - target.lastObservedBackpressureWaits)
+            : 0
+        target.lastObservedBackpressureWaits = backpressureWaits
+        let idrRejectWindow = UInt64(snap?.idrRejectWindow ?? 0)
+        let unrecoverableWindow = UInt64(snap?.lanUnrecoverableWindow ?? 0)
+
+        let rawNegHz: Double = {
+            if target.linkID > 0, let bridge {
+                let raw = dm_bridge_negotiated_refresh_hz_for_link(bridge, target.linkID)
+                let decoded = Self.decodeRefreshHz(raw)
+                if decoded > 0.5 { return decoded }
+            }
+            if let capTarget = capStats?.targetFrameRate, capTarget > 0.5 {
+                return capTarget
+            }
+            return target.activeCaptureFrameRate
+        }()
+        let targetRefreshHz = rawNegHz > 0.5 ? Int(rawNegHz.rounded()) : 0
+
+        let specSummary: String = {
+            let colorCfg = target.capture?.activeColorConfig ?? target.resolvedColorConfig
+            let is10Bit = (target.activeCapturePixelFormat == .p010)
+            let codecLabel: String
+            let negUpper = target.negotiated.uppercased()
+            if negUpper.contains("H264") || negUpper.contains("H.264") {
+                codecLabel = "H.264"
+            } else {
+                codecLabel = is10Bit ? "HEVC 10-bit" : "HEVC"
+            }
+            let detailPart: String
+            if target.negotiated != "none" && !target.negotiated.isEmpty {
+                let parts = target.negotiated.split(separator: " ", maxSplits: 1)
+                detailPart = parts.count > 1 ? String(parts[1]).uppercased() : target.negotiated.uppercased()
+            } else if targetRefreshHz > 0 {
+                detailPart = "\(targetRefreshHz)Hz"
+            } else {
+                detailPart = ""
+            }
+            let pixTag = colorCfg.effectiveDynamicRange == .hdr10Pq ? "HDR10" : (is10Bit ? "P010" : "NV12")
+            var items = [codecLabel]
+            if !codecLabel.contains("10-bit") || pixTag == "HDR10" {
+                items.append(pixTag)
+            }
+            if !detailPart.isEmpty {
+                items.append(detailPart)
+            }
+            return items.joined(separator: " · ")
+        }()
+
+        let idlePacingEnabled = (idleFrameRatePolicy != .off)
+        let hasRecentIdleOutput = PerformanceSampleRingBuffer.hasRecentIdleOutput(
+            lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
+            lastIdleSubmittedUptime: capStats?.lastIdleSubmittedUptime ?? 0,
+            nowUptime: nowUptime
+        )
+        let hasActiveAnomaly =
+            (backlogDropDelta > 0) ||
+            (backpressureDelta > 0) ||
+            (idrRejectWindow > 0) ||
+            (unrecoverableWindow > 0) ||
+            ((snap?.pendingVideoBytes ?? 0) > 0) ||
+            (lossPct > 2.5) ||
+            (rttMs > 30.0)
+        let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
+            streaming: streaming,
+            hasEncodedAnyFrame: encodedFrames > 0,
+            idlePacingEnabled: idlePacingEnabled,
+            hasRecentIdleFrame: hasRecentIdleOutput,
+            hasActiveAnomaly: hasActiveAnomaly
+        )
+        let anomalySummary = PerformanceMonitorMetrics.formatAnomalySummary(
+            backlogDropDelta: backlogDropDelta,
+            backpressureDelta: backpressureDelta,
+            idrRejectWindow: idrRejectWindow,
+            unrecoverableWindow: unrecoverableWindow,
+            fallbackReason: fallbackReason,
+            rttMs: rttMs,
+            lossPercent: lossPct
+        )
+        let name = target.deviceName.isEmpty ? "桌伴副屏设备" : target.deviceName
+        let sample = PerformanceSample(
+            timestamp: nowUptime,
+            fps: Double(target.liveFps),
+            rttMs: rttMs,
+            bitrateMbps: target.liveBitrateMbps,
+            lossPercent: lossPct,
+            fecRecovered: fecRec,
+            transportLabel: transport,
+            connected: connected,
+            streamKey: streamKey,
+            targetBitrateKbps: targetBitrateKbps,
+            fallbackReason: fallbackReason,
+            isIdleStatic: isIdleStatic,
+            streaming: streaming,
+            hasActiveAnomaly: hasActiveAnomaly,
+            captureFps: target.lastPerfCaptureFps,
+            encodeFps: target.lastPerfEncodeFps,
+            idleFps: target.lastPerfIdleFps,
+            targetRefreshHz: targetRefreshHz,
+            specSummary: specSummary,
+            backlogDropDelta: backlogDropDelta,
+            backpressureDelta: backpressureDelta,
+            idrRejectWindow: idrRejectWindow,
+            unrecoverableWindow: unrecoverableWindow,
+            anomalySummary: anomalySummary
+        )
+        return PerformanceMonitorSamplePayload(
+            sample: sample,
+            deviceName: name,
+            activeLinkID: target.linkID > 0 ? target.linkID : nil,
+            availableDevices: availableDevices
+        )
+    }
+
     func openTrackpadSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Trackpad-Settings.extension") {
             NSWorkspace.shared.open(url)
@@ -655,6 +890,7 @@ extension AppController {
             guard serviceRunning else { return }
             serviceTransitioning = true
             serviceRunning = false
+            lanDiscoveryPublisher.stop()
             syncPowerKeepAlive()
             stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()
@@ -799,5 +1035,41 @@ extension AppController {
     func copyText(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func setLanEnabled(_ enabled: Bool) {
+        lanEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.lanEnabledPreference)
+        if let bridge {
+            _ = dm_bridge_set_lan_enabled(bridge, enabled ? 1 : 0)
+            refreshLanStatusFromBridge()
+        } else {
+            lanDiscoveryPublisher.stop()
+            latestLanState.enabled = enabled
+            latestLanState.running = false
+        }
+        syncWindow()
+    }
+
+    func selectLanIp(_ ip: String) {
+        guard let bridge else { return }
+        _ = dm_bridge_select_lan_ip(bridge, ip)
+        refreshLanStatusFromBridge()
+        syncWindow()
+    }
+
+    func refreshLanPairing() {
+        guard let bridge else { return }
+        _ = dm_bridge_lan_refresh_pairing(bridge)
+        refreshLanStatusFromBridge()
+        syncWindow()
+    }
+
+    func clearLanTrustedDevices() {
+        guard let bridge else { return }
+        _ = dm_bridge_lan_clear_trusted_devices(bridge)
+        refreshLanStatusFromBridge()
+        showClipboardToast("已清除全部局域网信任设备", isWarning: false)
+        syncWindow()
     }
 }

@@ -112,7 +112,12 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
     }
     const ssize_t n = ::read(fd_, destination.data(), destination.size());
     if (n > 0) {
-      return {deskmate::protocol::IoStatus::Ok, static_cast<std::size_t>(n)};
+      const std::size_t count = static_cast<std::size_t>(n);
+      if (capture_rx_) {
+        captured_rx_.insert(captured_rx_.end(), destination.data(),
+                            destination.data() + count);
+      }
+      return {deskmate::protocol::IoStatus::Ok, count};
     }
     if (n == 0) {
       return {deskmate::protocol::IoStatus::Closed, 0};
@@ -122,6 +127,13 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
     }
     return {deskmate::protocol::IoStatus::Error, 0};
   }
+
+  void start_capture_rx() {
+    captured_rx_.clear();
+    capture_rx_ = true;
+  }
+
+  const std::vector<std::uint8_t>& captured_rx() const { return captured_rx_; }
 
   deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override {
@@ -143,6 +155,8 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
  private:
   int fd_{-1};
   std::atomic<bool> cancelled_{false};
+  bool capture_rx_{false};
+  std::vector<std::uint8_t> captured_rx_;
 };
 
 bool approx(float a, float b, float eps = 1e-4F) {
@@ -190,6 +204,21 @@ void test_pen_queue_overflow_accounting() {
   CHECK(snap.input_events == 0ULL);
 }
 
+void test_diagnostic_bitrate_separation_and_reset() {
+  deskmate::android::ClientEngine engine;
+  engine.set_stream_quality(0, 25);
+  auto snap = engine.snapshot();
+  CHECK(snap.target_bitrate_kbps == 25000ULL);
+  CHECK(snap.target_bitrate_source == "client_max_cap");
+  CHECK(snap.measured_bitrate_kbps == 0.0);
+  CHECK(snap.mft_congestion == 0ULL);
+  CHECK(snap.mft_congestion_window == 0ULL);
+
+  engine.set_stream_quality(0, 0);
+  snap = engine.snapshot();
+  CHECK(snap.target_bitrate_kbps == 0ULL);
+}
+
 void test_live_engine_drawing_tablet_and_pen_flow() {
   int sv[2]{-1, -1};
   CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -214,7 +243,8 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
           deskmate::protocol::kInputCapMirrorDisplay |
           deskmate::protocol::kInputCapStylusPen |
           deskmate::protocol::kInputCapCanvasNativeTouch |
-          deskmate::protocol::kInputCapClipboardSync)};
+          deskmate::protocol::kInputCapClipboardSync |
+          deskmate::protocol::kInputCapTextInput)};
 
   deskmate::protocol::HostSession host(host_io, clock, host_cfg);
   host.set_mirror_available(true);
@@ -252,11 +282,19 @@ void test_live_engine_drawing_tablet_and_pen_flow() {
   CHECK(initial_snap.host_supports_canvas_native_touch);
   CHECK(initial_snap.host_supports_mirror_display);
   CHECK(initial_snap.host_supports_clipboard_sync);
+  CHECK(initial_snap.host_supports_text_input);
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapStylusPen) != 0U);
   CHECK((initial_snap.input_capabilities &
          deskmate::protocol::kInputCapCanvasNativeTouch) != 0U);
   CHECK(initial_snap.host_os == "macos");
+  CHECK(initial_snap.session_generation > 0ULL);
+  CHECK(initial_snap.client_receive_frames >= 1ULL);
+  CHECK(initial_snap.client_submit_frames >= 1ULL);
+  CHECK(initial_snap.client_render_frames >= 1ULL);
+  CHECK(initial_snap.recovery_requests == 0ULL);
+  CHECK(initial_snap.recovery_completed == 0ULL);
+  CHECK(!initial_snap.last_disconnect_valid);
 
   // Verify ClientEngine touch_snapshot canvas_touch flag passthrough & legacy omission.
   engine.set_viewport(1200, 800);
@@ -618,13 +656,176 @@ void test_live_engine_mic_uplink_generation_gate() {
                                     1, deskmate::protocol::kAudioFlagUplinkMic));
 }
 
+void test_live_engine_text_input_fifo_and_teardown() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::NativeVirtualHid,
+      static_cast<std::uint16_t>(deskmate::protocol::kInputCapHidKeyboard |
+                                 deskmate::protocol::kInputCapTextInput)};
+
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.start();
+
+  ANativeWindow fake_window;
+  deskmate::android::ClientEngine engine;
+  std::string start_err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
+
+  bool sent_idr = false;
+  const bool streaming = pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  });
+  CHECK(streaming);
+  CHECK(engine.snapshot().host_supports_text_input);
+
+  // Validation rejects empty, invalid UTF-8, and oversized payloads.
+  CHECK(!engine.send_text_input(""));
+  CHECK(!engine.send_text_input("bad\xED\xA0\x80"));
+  CHECK(!engine.send_text_input(
+      std::string(deskmate::protocol::kMaxTextInputBytes + 1U, 'x')));
+
+  // Interleave HID key1 -> TextInput("你好") -> HID key2 and assert strict
+  // wire frame ordering directly from captured socket bytes AND HostSession.
+  struct WireEvent {
+    bool is_text{false};
+    deskmate::protocol::InputKind kind{deskmate::protocol::InputKind::TouchMove};
+    std::uint32_t keycode{0};
+    std::uint16_t flags{0};
+    std::string text;
+  };
+  auto decode_wire_events = [](const std::vector<std::uint8_t>& bytes) {
+    std::vector<WireEvent> events;
+    std::size_t offset = 0;
+    while (bytes.size() - offset >= deskmate::protocol::kWireHeaderSize) {
+      const auto hdr = deskmate::protocol::decode_header(
+          std::span<const std::uint8_t>(bytes.data() + offset,
+                                        deskmate::protocol::kWireHeaderSize));
+      if (!hdr.has_value()) {
+        break;
+      }
+      const std::size_t frame_len =
+          deskmate::protocol::kWireHeaderSize + hdr.value().payload_len;
+      if (bytes.size() - offset < frame_len) {
+        break;
+      }
+      const std::span<const std::uint8_t> payload(
+          bytes.data() + offset + deskmate::protocol::kWireHeaderSize,
+          hdr.value().payload_len);
+      if (hdr.value().type ==
+          static_cast<std::uint8_t>(deskmate::protocol::MessageType::Input)) {
+        const auto ev = deskmate::protocol::decode_input_payload(payload);
+        if (ev.has_value()) {
+          events.push_back(
+              {false, ev.value().kind, ev.value().keycode, ev.value().flags, {}});
+        }
+      } else if (hdr.value().type ==
+                 static_cast<std::uint8_t>(
+                     deskmate::protocol::MessageType::Control)) {
+        const auto ctrl = deskmate::protocol::decode_control_payload(payload);
+        if (ctrl.has_value() &&
+            ctrl.value().opcode == deskmate::protocol::ControlOpcode::TextInput) {
+          const auto txt =
+              deskmate::protocol::decode_text_input(ctrl.value().body);
+          if (txt.has_value()) {
+            events.push_back({true, deskmate::protocol::InputKind::TouchMove,
+                              0U, 0U, txt.value().text});
+          }
+        }
+      }
+      offset += frame_len;
+    }
+    return events;
+  };
+
+  host_io.start_capture_rx();
+  CHECK(engine.send_input(
+      static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 1,
+      0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
+  CHECK(engine.send_text_input("你好"));
+  CHECK(engine.send_input(
+      static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 0,
+      0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
+
+  std::vector<deskmate::protocol::OrderedHostInputItem> ordered;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_ordered_input_and_text();
+    ordered.insert(ordered.end(), batch.begin(), batch.end());
+    return ordered.size() >= 3U;
+  }));
+  CHECK(ordered.size() == 3U);
+  CHECK(!ordered[0].is_text &&
+        ordered[0].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[0].input.keycode == 0x04U && ordered[0].input.flags == 1U);
+  CHECK(ordered[1].is_text && ordered[1].text.text == "你好");
+  CHECK(!ordered[2].is_text &&
+        ordered[2].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[2].input.keycode == 0x04U && ordered[2].input.flags == 0U);
+
+  const auto wire_events = decode_wire_events(host_io.captured_rx());
+  CHECK(wire_events.size() == 3U);
+  CHECK(!wire_events[0].is_text &&
+        wire_events[0].kind == deskmate::protocol::InputKind::Key &&
+        wire_events[0].keycode == 0x04U && wire_events[0].flags == 1U);
+  CHECK(wire_events[1].is_text && wire_events[1].text == "你好");
+  CHECK(!wire_events[2].is_text &&
+        wire_events[2].kind == deskmate::protocol::InputKind::Key &&
+        wire_events[2].keycode == 0x04U && wire_events[2].flags == 0U);
+
+  // Also confirm 4-byte emoji UTF-8 TextInput delivery.
+  CHECK(engine.send_text_input("你好🚀"));
+  std::vector<deskmate::protocol::TextInputMessage> emoji_texts;
+  CHECK(pump_until(host, [&]() {
+    auto tb = host.take_text_input_messages();
+    emoji_texts.insert(emoji_texts.end(), tb.begin(), tb.end());
+    return !emoji_texts.empty();
+  }));
+  CHECK(emoji_texts[0].text == "你好🚀");
+
+  // Teardown must clear host capabilities and reject subsequent text input.
+  engine.request_stop();
+  host_io.cancel();
+  ::shutdown(sv[0], SHUT_RDWR);
+  ::shutdown(sv[1], SHUT_RDWR);
+  engine.stop();
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+
+  CHECK(!engine.snapshot().host_supports_text_input);
+  CHECK(!engine.send_text_input("after_stop"));
+}
+
 }  // namespace
 
 int main() {
   test_work_mode_validation();
   test_pen_queue_overflow_accounting();
+  test_diagnostic_bitrate_separation_and_reset();
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();
+  test_live_engine_text_input_fifo_and_teardown();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android drawing tablet engine test(s) failed\n",
                  failures);

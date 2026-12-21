@@ -31,9 +31,39 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let liveBitrateMbps: Double
     let inputEventCount: Int
     let displayID: UInt32?
+    let isLan: Bool
+    let transportLabel: String
+    let lanRttMs: Double
+    let lanLossPercent: Double
+    let lanFecRecovered: UInt64
+    let lanSilenced: Bool
+    let lanActiveFallbackReason: String
+    let lanTargetBitrateKbps: UInt32
+    let lanDiagVideoStreamId: UInt32
+    let lanDiagKeyEpoch: UInt8
+    let isIdleStatic: Bool
+    let hasActiveAnomaly: Bool
     let error: String?
 
     var id: UInt64 { linkID }
+
+    var latencyPillLabel: String {
+        if isLan {
+            if lanRttMs > 0.05 {
+                return "\(Int(lanRttMs.rounded())) ms"
+            }
+            return "LAN"
+        }
+        return "USB"
+    }
+
+    var signalBars: Int {
+        if !linked { return 0 }
+        if !isLan { return 3 }
+        if lanLossPercent > 2.5 || lanRttMs > 30.0 { return 1 }
+        if lanLossPercent > 0.5 || lanRttMs > 12.0 { return 2 }
+        return 3
+    }
 }
 
 struct PendingConnectDeviceState: Identifiable, Equatable {
@@ -43,6 +73,22 @@ struct PendingConnectDeviceState: Identifiable, Equatable {
     let serial: String
     let platform: ClientPlatformKind
     let inAccessoryMode: Bool
+}
+
+struct LanServiceState: Equatable {
+    var enabled = true
+    var running = false
+    var tcpPort: Int = 19820
+    var localIp = ""
+    var localIps: [String] = []
+    var hostFingerprint = ""
+    var pin = ""
+    var pinLocked = false
+    var qrRemainingSeconds: Int = 0
+    var qrUri = ""
+    var trustedCount = 0
+    var bonjourStatus = "未发布"
+    var error = ""
 }
 
 struct HostWindowState: Equatable {
@@ -91,6 +137,10 @@ struct HostWindowState: Equatable {
     var virtualMicBusy = false
     var virtualMicStatusMessage: String? = nil
     var touchInputMode: TouchInputMode = .compatibleGestures
+    var multiFingerGestureMode: MultiFingerGestureMode = .auto
+    var resolvedMultiFingerPolicySummary = ""
+    var pointerSpeedGain: Double = 1.0
+    var hardwareHdr10Supported = false
     var touchCapability = TouchCapabilityStatus(
         virtualHIDAvailable: false,
         fallbackActive: false,
@@ -105,6 +155,7 @@ struct HostWindowState: Equatable {
     var liveFps = 0
     var liveBitrateMbps = 0.0
     var inputEventCount = 0
+    var performanceMonitorVisible = false
     var choices: [DisplayChoice] = []
     var physicalDisplays: [PhysicalDisplayChoice] = []
     var selected: UInt32?
@@ -119,18 +170,24 @@ struct HostWindowState: Equatable {
     var faultStopCommand = ""
     var faultIsWarning = false
     var faultSummary = ""
+    var lan = LanServiceState()
     var update = UpdateStateSnapshot()
     var diagnostic = ""
 }
 
 final class HostWindowModel: ObservableObject {
     @Published var state = HostWindowState()
-    @Published var rootMode: HostWindow.RootMode = .home
-    @Published var settingsSection: HostWindow.SettingsSection = .general
+    @Published var navMode: HostWindow.NavMode = .devices
+    @Published var settingsSection: OinkSettingsSection = .general
+    @Published var settingsSearchQuery: String = ""
+    @Published var scrollTargetSection: OinkSettingsSection? = nil
+    @Published var customHexDraft: String = OinkThemeStore.shared.customAccentHex
     @Published var showDiagnostics = false
     @Published var copiedDiagnostics = false
     @Published var copiedFaultStopCommand = false
     @Published var copiedFaultSummary = false
+    @Published var copiedPairingPin = false
+    @Published var copiedPairingUri = false
     @Published var renamingDeviceID: String? = nil
     @Published var renameDraft: String = ""
     @Published var mirrorDraft: String = ""

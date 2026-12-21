@@ -34,6 +34,15 @@ extension AppController {
         openItem.isEnabled = true
         menu.addItem(openItem)
 
+        let perfMonitorItem = NSMenuItem(
+            title: "独立性能监测窗",
+            action: #selector(togglePerformanceMonitorFromStatusBar(_:)),
+            keyEquivalent: ""
+        )
+        perfMonitorItem.target = self
+        perfMonitorItem.isEnabled = true
+        menu.addItem(perfMonitorItem)
+
         menu.addItem(.separator())
 
         let toggleServiceItem = NSMenuItem(
@@ -71,6 +80,7 @@ extension AppController {
         self.statusItem = item
         self.statusSummaryMenuItem = summaryItem
         self.statusServiceToggleMenuItem = toggleServiceItem
+        self.statusPerfMonitorMenuItem = perfMonitorItem
         self.lastStatusSummaryTitle = summaryItem.title
         syncStatusBarMenu()
     }
@@ -118,6 +128,11 @@ extension AppController {
                 toggleItem.isEnabled = desiredEnabled
             }
         }
+
+        if let perfItem = statusPerfMonitorMenuItem {
+            let visible = performanceMonitorController?.isVisible ?? false
+            perfItem.state = visible ? .on : .off
+        }
     }
 
     func removeStatusItem() {
@@ -126,12 +141,17 @@ extension AppController {
         statusItem = nil
         statusSummaryMenuItem = nil
         statusServiceToggleMenuItem = nil
+        statusPerfMonitorMenuItem = nil
         lastStatusSummaryTitle = ""
     }
 
     @objc func toggleServiceFromStatusBar(_ sender: Any?) {
         guard !serviceTransitioning, !options.dryRun else { return }
         setServiceRunning(!serviceRunning)
+    }
+
+    @objc func togglePerformanceMonitorFromStatusBar(_ sender: Any?) {
+        togglePerformanceMonitor()
     }
 
     func syncDockVisibility() {
@@ -183,13 +203,14 @@ extension AppController {
     }
 
     @objc func showSettings(_ sender: Any?) {
-        windowModel.rootMode = .settings
+        windowModel.navMode = .settings
         showWindow()
     }
 
     @objc func checkForUpdates(_ sender: Any?) {
-        windowModel.rootMode = .settings
-        windowModel.settingsSection = .updates
+        windowModel.navMode = .settings
+        windowModel.settingsSection = .system
+        windowModel.scrollTargetSection = .system
         showWindow()
         updateManager.checkForUpdates(manual: true)
     }
@@ -206,12 +227,7 @@ extension AppController {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
-        window.backgroundColor = NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return isDark
-                ? NSColor(srgbRed: 0.106, green: 0.110, blue: 0.125, alpha: 1.0) // #1B1C20
-                : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.984, alpha: 1.0) // #F9FAFB
-        }
+        window.backgroundColor = StudioPalette.windowBackgroundNSColor
         window.contentMinSize = NSSize(width: 900, height: 560)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -248,6 +264,8 @@ extension AppController {
             installVirtualMicDriver: { [weak self] in self?.installVirtualMicDriver(autoEnableLinkID: nil) },
             uninstallVirtualMicDriver: { [weak self] in self?.uninstallVirtualMicDriver() },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
+            setMultiFingerGestureMode: { [weak self] mode in self?.setMultiFingerGestureMode(mode) },
+            setPointerSpeedGain: { [weak self] gain in self?.setPointerSpeedGain(gain) },
             openTrackpadSettings: { [weak self] in self?.openTrackpadSettings() },
             openPermission: { [weak self] screen in self?.openPermission(screen: screen) },
             requestAccessibility: { [weak self] resetStale in self?.requestAccessibilityPermission(resetStale: resetStale) },
@@ -255,6 +273,10 @@ extension AppController {
             openLoginItemsSettings: { [weak self] in self?.startupManager.openSystemLoginItemsSettings() },
             setAutoStartService: { [weak self] enabled in self?.setAutoStartService(enabled) },
             setAutoConnectOnPlug: { [weak self] enabled in self?.setAutoConnectOnPlug(enabled) },
+            setLanEnabled: { [weak self] enabled in self?.setLanEnabled(enabled) },
+            selectLanIp: { [weak self] ip in self?.selectLanIp(ip) },
+            refreshLanPairing: { [weak self] in self?.refreshLanPairing() },
+            clearLanTrustedDevices: { [weak self] in self?.clearLanTrustedDevices() },
             setIdleFrameRatePolicy: { [weak self] policy in self?.setIdleFrameRatePolicy(policy) },
             setServiceRunning: { [weak self] enabled in self?.setServiceRunning(enabled) },
             refreshDevices: { [weak self] in self?.refreshPairedDevices() },
@@ -271,6 +293,7 @@ extension AppController {
             setAutoCheckUpdates: { [weak self] enabled in self?.updateManager.setAutoCheckEnabled(enabled) },
             setUpdateMirrorPrefix: { [weak self] prefix in self?.updateManager.setMirrorPrefix(prefix) },
             openReleasesPage: { [weak self] in self?.updateManager.openReleasesPage() },
+            togglePerformanceMonitor: { [weak self] in self?.togglePerformanceMonitor() },
             retry: { [weak self] in self?.retry() },
             copy: { [weak self] in self?.copyStatus() }
         ))
@@ -289,6 +312,7 @@ extension AppController {
             self.preparedForAppUpdateExit = true
             self.terminationPending = true
             self.powerKeepAlive.release()
+            self.performanceMonitorController?.shutdown()
             self.removeStatusItem()
             self.stopAudioCapture()
             ClipboardSyncCoordinator.shared.stop()

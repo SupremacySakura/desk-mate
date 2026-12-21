@@ -113,8 +113,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem?
     var statusSummaryMenuItem: NSMenuItem?
     var statusServiceToggleMenuItem: NSMenuItem?
+    var statusPerfMonitorMenuItem: NSMenuItem?
     var lastStatusSummaryTitle = ""
     var window: NSWindow?
+    var performanceMonitorController: PerformanceMonitorPanelController?
     let windowModel = HostWindowModel()
     var selectedSource: UInt32?
     var autoVirtualDisplay = true
@@ -133,6 +135,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let audioRoutingLock = NSLock()
     var activeAudioLinkIDs: [UInt64] = []
     var touchInputMode: TouchInputMode = .compatibleGestures
+    var multiFingerGestureMode: MultiFingerGestureMode = .auto
+    var pointerSpeedGain: Double = 1.0
     var touchCapability = InputInjector.capabilityStatus()
     let startupManager = StartupServiceManager()
     var startupStatus = StartupStatus()
@@ -141,6 +145,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updateManager = UpdateManager()
     var autoStartService = true
     var autoConnectOnPlug = true
+    var lanEnabled = true
+    let lanDiscoveryPublisher = LanDiscoveryPublisher()
+    var latestLanState = LanServiceState()
     var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
     var serviceRunning = false
     var serviceTransitioning = false
@@ -157,6 +164,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
     static let autoConnectOnPlugPreference = "autoConnectOnPlug"
+    static let lanEnabledPreference = "lanServiceEnabled"
+    static let pointerSpeedGainPreference = "pointerSpeedGain"
     static let idleFrameRatePolicyPreference = IdleFrameRatePolicy.userDefaultsKey
 
     let inputDrainLock = NSLock()
@@ -238,7 +247,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
            let parsedMode = TouchInputMode(rawValue: rawMode) {
             self.touchInputMode = parsedMode
         }
+        self.multiFingerGestureMode = MultiFingerGestureMode.load()
         InputInjector.mode = self.touchInputMode
+        InputInjector.multiFingerGestureMode = self.multiFingerGestureMode
         self.touchCapability = InputInjector.refreshCapability()
         if UserDefaults.standard.object(forKey: Self.autoStartPreference) != nil {
             self.autoStartService = UserDefaults.standard.bool(forKey: Self.autoStartPreference)
@@ -249,6 +260,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.autoConnectOnPlug = UserDefaults.standard.bool(forKey: Self.autoConnectOnPlugPreference)
         } else {
             self.autoConnectOnPlug = true
+        }
+        if UserDefaults.standard.object(forKey: Self.lanEnabledPreference) != nil {
+            self.lanEnabled = UserDefaults.standard.bool(forKey: Self.lanEnabledPreference)
+        } else {
+            self.lanEnabled = true
+        }
+        if UserDefaults.standard.object(forKey: Self.pointerSpeedGainPreference) != nil {
+            let savedGain = UserDefaults.standard.double(forKey: Self.pointerSpeedGainPreference)
+            self.pointerSpeedGain = max(0.5, min(2.0, savedGain))
         }
         self.idleFrameRatePolicy = IdleFrameRatePolicy.load(
             from: .standard,
@@ -265,8 +285,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
+        OinkThemeStore.shared.applyAppAppearance()
         MainMenu.install()
         startupStatus = startupManager.currentStatus()
+        let perfController = PerformanceMonitorPanelController { [weak self] preferredLinkID in
+            guard let self else {
+                return PerformanceMonitorSamplePayload(
+                    sample: PerformanceSample(
+                        timestamp: ProcessInfo.processInfo.systemUptime,
+                        fps: 0,
+                        rttMs: 0,
+                        bitrateMbps: 0,
+                        lossPercent: 0,
+                        fecRecovered: 0,
+                        transportLabel: "离线",
+                        connected: false
+                    ),
+                    deviceName: "未连接设备",
+                    activeLinkID: nil,
+                    availableDevices: []
+                )
+            }
+            return self.currentPerformanceSamplePayload(preferredLinkID: preferredLinkID)
+        }
+        perfController.onVisibilityChange = { [weak self] _ in
+            self?.syncWindow()
+        }
+        self.performanceMonitorController = perfController
         installStatusItem()
         installWindow()
         NSApp.activate(ignoringOtherApps: true)
@@ -296,6 +341,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !options.dryRun { observeSystemEvents() }
         updateManager.onChange = { [weak self] _ in
             self?.syncWindow()
+        }
+        lanDiscoveryPublisher.onStateChange = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.syncWindow()
+            }
         }
         ClipboardSyncCoordinator.shared.onToast = { [weak self] message, isWarning in
             self?.showClipboardToast(message, isWarning: isWarning)
@@ -365,7 +415,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let channel = dryRunChannel ?? DeviceChannel(
                 linkID: 0,
                 position: displayPosition,
-                inputEngine: InputInjector.makeEngine(mode: touchInputMode)
+                inputEngine: InputInjector.makeEngine(mode: touchInputMode, multiFingerGestureMode: multiFingerGestureMode)
             )
             channel.deviceName = "本机采集测试"
             channel.captureWanted = true
@@ -700,6 +750,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
+        performanceMonitorController?.shutdown()
         syncPowerKeepAlive()
         powerKeepAlive.release()
         wakeDebounceWorkItem?.cancel()
@@ -718,6 +769,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         keyframeTimer = nil
         momentumTimer?.cancel()
         momentumTimer = nil
+        lanDiscoveryPublisher.stop()
         if let bridge {
             dm_bridge_stop(bridge)
         }
@@ -756,6 +808,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        performanceMonitorController?.shutdown()
         powerKeepAlive.release()
         removeStatusItem()
         ClipboardSyncCoordinator.shared.stop()
@@ -773,6 +826,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         manualPreviewSession = nil
         channels.removeAll()
         dryRunChannel = nil
+        lanDiscoveryPublisher.stop()
         if let bridge {
             dm_bridge_destroy(bridge)
             self.bridge = nil
