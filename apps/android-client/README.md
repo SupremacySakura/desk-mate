@@ -152,7 +152,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 
 ## 已知边界
 
-- **USB 自动唤起开关、10-bit / HDR10、Display P3 与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解与 `Display.HdrCapabilities`、驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` 请求通信采集模式（`VOICE_COMMUNICATION` 并尝试挂载 `AcousticEchoCanceler`/`NoiseSuppressor`，实际 AEC/NS 效果取决于设备与系统，仅两者均生效时上报 `bit1`）上行 48 kHz 单声道 PCM，切至真正后台时显式停止采集并清空待发队列，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。本期 `v1.21.0` 零新增系统权限。
+- **USB 自动唤起开关、10-bit / HDR10、Display P3 与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解与 `Display.HdrCapabilities`、驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` 请求通信采集模式（`VOICE_COMMUNICATION` 并尝试挂载 `AcousticEchoCanceler`/`NoiseSuppressor`，实际 AEC/NS 效果取决于设备与系统，仅两者均生效时上报 `bit1`）上行 48 kHz 单声道 PCM，切至真正后台时显式停止采集并清空待发队列，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。
 - 已在 Android 真机上跑通 USB-C AOA 授权、分辨率协商、MediaCodec 硬解画面输出与多点触控。
 - 离线脚本已用 NDK r27c 实际编译、签名并校验（`aapt2 dump badging`、`apksigner verify`、`zipalign -c -P 16`、`ELF max-page-size=16384`）；Gradle 路径需本机配置 AGP 依赖后执行。
 - 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期、二期自定义压感曲线与笔手并行双指画布手势均已与鸿蒙端完全对齐并在纯 Java 单测中验证通过，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。

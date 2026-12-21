@@ -104,7 +104,7 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 
 ## 已知限制
 
-- **10-bit / HDR10、Display P3 色彩模式与纯 USB 麦克风（前台收音）**：「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `OH_AVCapability` 探测 `HEVC Main10` 硬解并设置 `OH_COLORSPACE_BT2020_PQ_LIMIT` / `OH_COLORSPACE_DISPLAY_P3_LIMIT` 渲染 Surface，旧主机或硬件不支持时自动无感回退 8-bit）；纯 USB 麦克风仅声明普通权限 `ohos.permission.MICROPHONE`（首次开启时动态申请、不含 `audioRecording` 后台模式），通过 `OH_AudioCapturer` 请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统）采集 48 kHz 单声道 PCM 上行，切至后台时显式停止采集并清空待发队列，首页与全屏 HUD 显示「麦克风收音中」指示并支持一键本地静音。本期 `v1.21.0` 零新增系统权限。
+- **10-bit / HDR10、Display P3 色彩模式与纯 USB 麦克风（前台收音）**：「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `OH_AVCapability` 探测 `HEVC Main10` 硬解并设置 `OH_COLORSPACE_BT2020_PQ_LIMIT` / `OH_COLORSPACE_DISPLAY_P3_LIMIT` 渲染 Surface，旧主机或硬件不支持时自动无感回退 8-bit）；纯 USB 麦克风仅声明普通权限 `ohos.permission.MICROPHONE`（首次开启时动态申请、不含 `audioRecording` 后台模式），通过 `OH_AudioCapturer` 请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统）采集 48 kHz 单声道 PCM 上行，切至后台时显式停止采集并清空待发队列，首页与全屏 HUD 显示「麦克风收音中」指示并支持一键本地静音。
 - 副屏触控（手指）侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用。手写笔已完整支持数位屏直画、纯数位板模式、自定义压感曲线试笔（数位板顶栏「压感」入口及「设置 → 键鼠与触控 → 数位笔与手写笔」），以及 **450 ms 抬笔防误触保护窗（悬停自动续期）、持久化掌压屏蔽、HUD「仅笔防误触」锁与笔手并行双指画布手势**（双指缩放/平移/旋转透传 `kInputFlagCanvasTouch`、双指轻点撤销 `⌘Z / Ctrl+Z`、三指轻点重做 `⇧⌘Z / Ctrl+Y`；扩展/镜像屏默认仅在用笔后 10 秒内激活撤销/重做以避免日常浏览误触，可在设置切为「始终启用」或在纯数位板顶栏快捷开关）。
 - 退出 Host 不会把平板送回 HDC 模式，恢复方式是拔插 USB。
 
