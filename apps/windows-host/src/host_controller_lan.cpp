@@ -428,14 +428,7 @@ void HostController::stop_lan_services() {
     }
     ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
-    if (ch->owns_virtual_display) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      ch->snapback_restored_for_display = false;
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      ch->owns_virtual_display = false;
-    }
+    release_virtual_display_for_channel(ch);
     if (ch->session != nullptr) {
       ch->session->close_transport();
     }

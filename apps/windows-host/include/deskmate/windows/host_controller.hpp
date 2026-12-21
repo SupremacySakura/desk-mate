@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -295,6 +296,9 @@ class HostController {
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
   static void signal_channel(const std::shared_ptr<LinkChannel>& ch);
+  void release_virtual_display_for_channel(
+      const std::shared_ptr<LinkChannel>& ch,
+      std::string_view removed_message = {});
   void capture_snapback_before_destroy_unlocked(
       const std::shared_ptr<LinkChannel>& ch);
   void show_clipboard_toast(std::string text, bool is_warning = false);

@@ -41,15 +41,7 @@ void HostController::reap_finished_channels() {
     }
     ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
-    if (ch->owns_virtual_display) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      ch->snapback_restored_for_display = false;
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      ch->owns_virtual_display = false;
-      append_log("[link " + std::to_string(ch->link_id) + "] 已移除虚拟扩展屏");
-    }
+    release_virtual_display_for_channel(ch, "已移除虚拟扩展屏");
     if (ch->session != nullptr) {
       ch->session->close_transport();
     }
@@ -732,16 +724,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                  "] 保持 USB 轻量待机监听以支持设备端单边重连");
       ch->capture_sync.suspend_and_wait();
       stop_capture_for_channel(ch);
-      if (ch->owns_virtual_display) {
-        capture_snapback_before_destroy_unlocked(ch);
-        window_snapback_.cancel_for_link(ch->link_id);
-        ch->snapback_restored_for_display = false;
-        vdd_.destroy_display(ch->link_id);
-        invalidate_vdd_status();
-        ch->owns_virtual_display = false;
-        append_log("[link " + std::to_string(ch->link_id) +
-                   "] 已移除虚拟扩展屏");
-      }
+      release_virtual_display_for_channel(ch, "已移除虚拟扩展屏");
       if (ch->injector != nullptr) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->reset();

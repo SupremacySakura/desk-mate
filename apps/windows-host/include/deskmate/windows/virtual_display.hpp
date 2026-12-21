@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -97,7 +98,13 @@ struct VirtualDisplayRollbackDecision {
 };
 
 [[nodiscard]] VirtualDisplayRollbackDecision decide_virtual_display_rollback(
-    const VirtualDisplayRollbackInput& input);
+    const VirtualDisplayRollbackInput& input, bool rolling_back = true);
+
+enum class VirtualDisplayDestroyResult {
+  NotManaged,
+  Removed,
+  Retained,
+};
 
 struct DisplayModeCandidate {
   int width{};
@@ -242,8 +249,9 @@ class VirtualDisplayManager {
   bool apply_dpi_scale_percent(std::uintptr_t monitor_handle,
                                int target_percent, std::string& log_out);
 
-  void destroy_display(std::uint64_t link_id);
-  void destroy_all();
+  [[nodiscard]] VirtualDisplayDestroyResult destroy_display(
+      std::uint64_t link_id, std::string& log_out);
+  void destroy_all(std::string& log_out);
   // Clears the consecutive-creation-failure backoff after an explicit user
   // retry. Normal reconnect/retry loops stay throttled until it expires.
   void reset_create_backoff();
@@ -263,10 +271,25 @@ class VirtualDisplayManager {
       const std::vector<MonitorInfo>& monitors, std::string& log_out);
 
  private:
+  friend struct VirtualDisplayManagerTestAccess;
+
+  // Overrides only the driver and monitor operations in the lifecycle tests.
+  struct DriverHooks {
+    // No value means the driver is unavailable. A negative index means ADD failed.
+    std::function<std::optional<int>()> add_parsec;
+    std::function<bool(std::uint16_t, std::uint32_t&)> remove_parsec;
+    std::function<bool(std::uint32_t&)> update_parsec;
+    std::function<bool()> mtt_available;
+    std::function<bool(int, std::string&, std::uint32_t&)> set_mtt_count;
+    std::function<MonitorInfo()> expose_monitor;
+  };
+
   struct ManagedDisplay {
     VirtualDisplayBackend backend{VirtualDisplayBackend::None};
     int parsec_index{-1};
     int parsec_mode_slot{-1};
+    bool cleanup_pending{false};
+    bool parsec_remove_confirmed{false};
     // The cached identity is refreshed lazily by const lookups; the map
     // itself stays guarded by mutex_.
     mutable std::uintptr_t monitor_handle{0};
@@ -278,20 +301,33 @@ class VirtualDisplayManager {
     mutable std::string device_name;
   };
 
+  using ManagedDisplays = std::unordered_map<std::uint64_t, ManagedDisplay>;
+  VirtualDisplayDestroyResult cleanup_display_locked(
+      ManagedDisplays::iterator it, std::string& log_out, bool rolling_back);
+  std::optional<int> add_parsec_display_locked(int width, int height,
+                                               int refresh_hz, int& mode_slot,
+                                               std::string& log_out);
+  bool set_mtt_display_count(int count, std::string& response,
+                             std::uint32_t& error);
+  bool update_parsec_locked(std::uint32_t& error);
+  [[nodiscard]] bool has_parsec_displays_locked() const;
+  void close_parsec_handle_locked();
+
   mutable std::mutex mutex_;
-  std::unordered_map<std::uint64_t, ManagedDisplay> managed_;
+  ManagedDisplays managed_;
   int mtt_managed_count_{0};
   VirtualDisplayCreateBackoff create_backoff_;
+  const DriverHooks* driver_hooks_{nullptr};
 
-#ifdef _WIN32
   void ensure_keepalive_started_locked();
   void stop_keepalive();
   void keepalive_loop();
 
+#ifdef _WIN32
   void* parsec_handle_{nullptr};
+#endif
   std::atomic<bool> keepalive_stop_{false};
   std::thread keepalive_thread_;
-#endif
 };
 
 }  // namespace deskmate::windows

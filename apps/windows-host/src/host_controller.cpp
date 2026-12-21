@@ -370,14 +370,7 @@ void HostController::stop_service_internal() {
     }
     ch->capture_sync.stop_and_join();
     stop_capture_for_channel(ch);
-    if (ch->owns_virtual_display) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      ch->snapback_restored_for_display = false;
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      ch->owns_virtual_display = false;
-    }
+    release_virtual_display_for_channel(ch);
     if (ch->session != nullptr) {
       ch->session->close_transport();
     }
@@ -387,11 +380,45 @@ void HostController::stop_service_internal() {
     touch_bar_.on_link_disconnected(ch->link_id);
   }
   window_snapback_.cancel_all();
-  vdd_.destroy_all();
+  std::string vdd_log;
+  vdd_.destroy_all(vdd_log);
+  if (!vdd_log.empty()) {
+    append_log(vdd_log);
+  }
   invalidate_vdd_status();
   discovery_.reset();
   update_power_assertion();
   append_log("[service] USB AOA 服务已停止");
+}
+
+void HostController::release_virtual_display_for_channel(
+    const std::shared_ptr<LinkChannel>& ch, std::string_view removed_message) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!ch->owns_virtual_display) {
+      return;
+    }
+  }
+  capture_snapback_before_destroy_unlocked(ch);
+  window_snapback_.cancel_for_link(ch->link_id);
+
+  std::string cleanup_log;
+  const auto result = vdd_.destroy_display(ch->link_id, cleanup_log);
+  invalidate_vdd_status();
+  {
+    std::lock_guard lock(mutex_);
+    ch->snapback_restored_for_display = false;
+    if (result != VirtualDisplayDestroyResult::Retained) {
+      ch->owns_virtual_display = false;
+    }
+  }
+  const std::string prefix = "[link " + std::to_string(ch->link_id) + "] ";
+  if (result == VirtualDisplayDestroyResult::Retained) {
+    append_log(prefix + cleanup_log);
+  } else if (result == VirtualDisplayDestroyResult::Removed &&
+             !removed_message.empty()) {
+    append_log(prefix + std::string(removed_message));
+  }
 }
 
 void HostController::capture_snapback_before_destroy_unlocked(

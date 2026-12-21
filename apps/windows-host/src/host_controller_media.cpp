@@ -42,22 +42,13 @@ void HostController::ensure_capture_for_channel(
 
   if (work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
     stop_capture_for_channel_locked(ch);
-    bool had_vdd = false;
     {
       std::lock_guard lock(mutex_);
-      had_vdd = ch->owns_virtual_display;
-      ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
     }
-    if (had_vdd) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      append_log("[link " + std::to_string(ch->link_id) +
-                 "] 切换至数位板模式，已移除独立虚拟扩展屏");
-    }
+    release_virtual_display_for_channel(
+        ch, "切换至数位板模式，已移除独立虚拟扩展屏");
     std::uint32_t target_w = 0;
     std::uint32_t target_h = 0;
     bool has_physical = false;
@@ -257,22 +248,13 @@ void HostController::ensure_capture_for_channel(
   if (is_mirror) {
     // MirrorDisplay destroys this device's virtual extended display
     // immediately so open windows return to the physical desktop.
-    bool had_vdd = false;
     {
       std::lock_guard lock(mutex_);
-      had_vdd = ch->owns_virtual_display;
-      ch->owns_virtual_display = false;
       ch->dpi_scale_applied = false;
       ch->snapback_restored_for_display = false;
     }
-    if (had_vdd) {
-      capture_snapback_before_destroy_unlocked(ch);
-      window_snapback_.cancel_for_link(ch->link_id);
-      vdd_.destroy_display(ch->link_id);
-      invalidate_vdd_status();
-      append_log("[link " + std::to_string(ch->link_id) +
-                 "] 切换至镜像主屏模式，已移除独立虚拟扩展屏");
-    }
+    release_virtual_display_for_channel(
+        ch, "切换至镜像主屏模式，已移除独立虚拟扩展屏");
 
     int phys_w = 0;
     int phys_h = 0;

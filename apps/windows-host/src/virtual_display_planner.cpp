@@ -117,20 +117,22 @@ void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
 }
 
 VirtualDisplayRollbackDecision decide_virtual_display_rollback(
-    const VirtualDisplayRollbackInput& input) {
+    const VirtualDisplayRollbackInput& input, bool rolling_back) {
   VirtualDisplayRollbackDecision decision;
   decision.mtt_count_after = std::max(0, input.mtt_count_before);
+
+  const std::string failure = rolling_back ? "；回滚失败" : "清理失败";
 
   if (input.backend == VirtualDisplayBackend::ParsecVdd) {
     if (!input.instance_tracked) {
       decision.log_suffix =
-          "；回滚失败，未找到对应的托管实例，无法执行回滚";
+          failure + "，未找到对应的托管实例，无法执行回滚";
       return decision;
     }
     if (!input.handle_available) {
       decision.keep_managed = true;
       decision.log_suffix =
-          "；回滚失败，实例保留在托管列表中待后续清理"
+          failure + "，实例保留在托管列表中待后续清理"
           "（Parsec VDD 句柄不可用）";
       return decision;
     }
@@ -138,7 +140,7 @@ VirtualDisplayRollbackDecision decide_virtual_display_rollback(
     if (!input.remove_ok) {
       decision.keep_managed = true;
       decision.log_suffix =
-          "；回滚失败，实例保留在托管列表中待后续清理"
+          failure + "，实例保留在托管列表中待后续清理"
           "（VDD_IOCTL_REMOVE 失败，Win32=" +
           std::to_string(input.remove_error_code) + "）";
       return decision;
@@ -146,29 +148,31 @@ VirtualDisplayRollbackDecision decide_virtual_display_rollback(
     if (!input.update_ok) {
       decision.keep_managed = true;
       decision.log_suffix =
-          "；回滚失败，实例保留在托管列表中待后续清理"
+          failure + "，实例保留在托管列表中待后续清理"
           "（VDD_IOCTL_UPDATE 失败，Win32=" +
           std::to_string(input.update_error_code) + "）";
       return decision;
     }
     decision.erase_managed = true;
     decision.rolled_back = true;
-    decision.log_suffix =
-        "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+    if (rolling_back) {
+      decision.log_suffix =
+          "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+    }
     return decision;
   }
 
   if (input.backend == VirtualDisplayBackend::MttVdd) {
     if (!input.instance_tracked) {
       decision.log_suffix =
-          "；回滚失败，未找到对应的托管实例，无法执行回滚";
+          failure + "，未找到对应的托管实例，无法执行回滚";
       return decision;
     }
     decision.attempted = true;
     if (!input.mtt_command_ok) {
       decision.keep_managed = true;
       decision.log_suffix =
-          "；回滚失败，实例保留在托管列表中待后续清理"
+          failure + "，实例保留在托管列表中待后续清理"
           "（SETDISPLAYCOUNT 失败，Win32=" +
           std::to_string(input.mtt_error_code) + "）";
       if (!input.mtt_response.empty()) {
@@ -180,12 +184,14 @@ VirtualDisplayRollbackDecision decide_virtual_display_rollback(
     decision.decrement_mtt_count = true;
     decision.mtt_count_after = std::max(0, input.mtt_count_before - 1);
     decision.rolled_back = true;
-    decision.log_suffix = "；已回滚 (SETDISPLAYCOUNT " +
-                          std::to_string(decision.mtt_count_after) + ")";
+    if (rolling_back) {
+      decision.log_suffix = "；已回滚 (SETDISPLAYCOUNT " +
+                            std::to_string(decision.mtt_count_after) + ")";
+    }
     return decision;
   }
 
-  decision.log_suffix = "；回滚失败，未知虚拟屏后端";
+  decision.log_suffix = failure + "，未知虚拟屏后端";
   return decision;
 }
 
