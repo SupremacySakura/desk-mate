@@ -527,5 +527,15 @@ struct OinkUITestRunner {
 
         let noMatches = OinkSettingsSection.filtered(by: "不存在的关键词xyz")
         expect(noMatches.isEmpty, "unknown keyword should return empty array")
+
+        // Verify SpatialDisplayArrangerView removed meaningless "macOS 主" toolbar pill
+        let arrangerPath = "Sources/SpatialDisplayArrangerView.swift"
+        let altArrangerPath = "apps/macos-host/Sources/SpatialDisplayArrangerView.swift"
+        let resolvedPath = FileManager.default.fileExists(atPath: arrangerPath) ? arrangerPath : altArrangerPath
+        if let src = try? String(contentsOfFile: resolvedPath, encoding: .utf8) {
+            expect(!src.contains("\"macOS 主\""), "SpatialDisplayArrangerView must not contain \"macOS 主\" label")
+        } else {
+            expect(false, "could not read SpatialDisplayArrangerView.swift at \(resolvedPath)")
+        }
     }
 }

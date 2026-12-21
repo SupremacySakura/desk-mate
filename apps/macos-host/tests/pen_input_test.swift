@@ -43,12 +43,16 @@ final class MockPenSink: TouchInputSink {
         let modifiers: CGEventFlags
     }
     enum EventTag: Equatable {
+        case warp(point: CGPoint)
         case proximity(entering: Bool, isEraser: Bool)
         case point(phase: DMPenPhase, isEraser: Bool, pressure: Double)
         case mouse(type: CGEventType)
+        case scroll
+        case shortcut
     }
 
     var cursor: CGPoint? = nil
+    var warpCalls: [CGPoint] = []
     var proximityCalls: [ProximityCall] = []
     var tabletPointCalls: [TabletPointCall] = []
     var mouseCalls: [MouseCall] = []
@@ -60,7 +64,11 @@ final class MockPenSink: TouchInputSink {
     var virtualHIDEnabled = false
     var timeline: [EventTag] = []
 
-    func warpCursor(to point: CGPoint) { cursor = point }
+    func warpCursor(to point: CGPoint) {
+        cursor = point
+        warpCalls.append(point)
+        timeline.append(.warp(point: point))
+    }
     func currentCursorLocation() -> CGPoint? { cursor }
     func postMouse(
         type: CGEventType,
@@ -82,6 +90,7 @@ final class MockPenSink: TouchInputSink {
         momentumPhase: TouchMomentumPhase
     ) {
         scrollCalls.append(ScrollCall(dx: deltaX, dy: deltaY, phase: phase))
+        timeline.append(.scroll)
     }
     func postMagnify(
         at point: CGPoint,
@@ -92,6 +101,7 @@ final class MockPenSink: TouchInputSink {
     }
     func postShortcut(keyCode: CGKeyCode, modifiers: CGEventFlags) {
         shortcutCalls.append(ShortcutCall(keyCode: keyCode, modifiers: modifiers))
+        timeline.append(.shortcut)
     }
     func postKey(keyCode: CGKeyCode, down: Bool, modifiers: CGEventFlags, isRepeat: Bool) {
         keyCalls.append((keyCode, down, modifiers))
@@ -532,6 +542,124 @@ struct PenInputTestMain {
             assertTrue(sink.magnifyCalls.contains { $0.phase == .began } && sink.magnifyCalls.contains { $0.phase == .changed }, "Magnify active")
             assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.5, y: 0.5, pressure: 0.5), displayBounds: bounds, now: 4.03), "Pen down mid-magnify")
             assertTrue(sink.magnifyCalls.last?.phase == .ended, "Pen down settles active magnify with .ended")
+        }
+
+        // 9. Cross-display cursor warp regression tests (physical mouse moved to another screen)
+        do {
+            let otherScreenCursor = CGPoint(x: -800, y: 300)
+            func mtEvent(_ kind: DMInputEventValue.Kind, _ id: Int, _ x: Float, _ y: Float, commit: Bool, count: Int, canvas: Bool = false) -> DMInputEventValue {
+                var flags: Int = 0x0002 | ((count & 0x0F) << 8)
+                if commit { flags |= 0x0004 }
+                if canvas { flags |= 0x0020 }
+                return DMInputEventValue(kind: kind, pointerID: id, flags: flags, x: x, y: y, dx: 0, dy: 0, keycode: 0, timestampUs: 0)
+            }
+            func warmUpSecondaryCursor(engine: TouchInputEngine, sink: MockPenSink) {
+                assertTrue(engine.process(mtEvent(.touchDown, 1, 0.5, 0.5, commit: true, count: 1), displayBounds: bounds, now: 10.0), "warmup down")
+                assertTrue(engine.process(mtEvent(.touchUp, 1, 0.5, 0.5, commit: true, count: 0), displayBounds: bounds, now: 10.05), "warmup up")
+                assertTrue(bounds.contains(sink.cursor ?? .zero), "warmup places cursor inside displayBounds")
+                sink.cursor = otherScreenCursor
+                sink.warpCalls.removeAll()
+                sink.scrollCalls.removeAll()
+                sink.shortcutCalls.removeAll()
+                sink.mouseCalls.removeAll()
+                sink.tabletPointCalls.removeAll()
+                sink.timeline.removeAll()
+            }
+
+            // 9a. Two-finger scroll warps back before postScroll
+            do {
+                let sink = MockPenSink()
+                let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+                warmUpSecondaryCursor(engine: engine, sink: sink)
+                assertTrue(engine.process(mtEvent(.touchDown, 1, 0.45, 0.50, commit: false, count: 2), displayBounds: bounds, now: 11.0), "2f down 1")
+                assertTrue(engine.process(mtEvent(.touchDown, 2, 0.55, 0.50, commit: true, count: 2), displayBounds: bounds, now: 11.0), "2f down 2")
+                assertTrue(engine.process(mtEvent(.touchMove, 1, 0.45, 0.42, commit: false, count: 2), displayBounds: bounds, now: 11.02), "2f move 1")
+                assertTrue(engine.process(mtEvent(.touchMove, 2, 0.55, 0.42, commit: true, count: 2), displayBounds: bounds, now: 11.02), "2f move 2")
+                assertTrue(!sink.warpCalls.isEmpty && bounds.contains(sink.warpCalls[0]), "2f scroll must warp cursor back into displayBounds")
+                let warpIdx = sink.timeline.firstIndex { if case .warp = $0 { return true } else { return false } }
+                let scrollIdx = sink.timeline.firstIndex { $0 == .scroll }
+                assertTrue(warpIdx != nil && scrollIdx != nil && warpIdx! < scrollIdx!, "2f scroll warps before postScroll")
+            }
+
+            // 9b. Canvas two-finger scroll & legacy scroll warp back before postScroll
+            do {
+                let sink = MockPenSink()
+                let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+                warmUpSecondaryCursor(engine: engine, sink: sink)
+                // Canvas two-finger scroll: begin sets cursor, then user moves physical mouse away mid-gesture
+                assertTrue(engine.process(mtEvent(.touchDown, 1, 0.45, 0.50, commit: false, count: 2, canvas: true), displayBounds: bounds, now: 12.0), "canvas down 1")
+                assertTrue(engine.process(mtEvent(.touchDown, 2, 0.55, 0.50, commit: true, count: 2, canvas: true), displayBounds: bounds, now: 12.0), "canvas down 2")
+                sink.cursor = otherScreenCursor
+                sink.warpCalls.removeAll()
+                sink.timeline.removeAll()
+                assertTrue(engine.process(mtEvent(.touchMove, 1, 0.45, 0.42, commit: false, count: 2, canvas: true), displayBounds: bounds, now: 12.02), "canvas move 1")
+                assertTrue(engine.process(mtEvent(.touchMove, 2, 0.55, 0.42, commit: true, count: 2, canvas: true), displayBounds: bounds, now: 12.02), "canvas move 2")
+                assertTrue(!sink.warpCalls.isEmpty && bounds.contains(sink.warpCalls[0]), "canvas 2f scroll must warp back when live cursor leaves display")
+                let cWarpIdx = sink.timeline.firstIndex { if case .warp = $0 { return true } else { return false } }
+                let cScrollIdx = sink.timeline.firstIndex { $0 == .scroll }
+                assertTrue(cWarpIdx != nil && cScrollIdx != nil && cWarpIdx! < cScrollIdx!, "canvas scroll warps before postScroll")
+
+                // Legacy scroll
+                let legacySink = MockPenSink()
+                let legacyEngine = TouchInputEngine(sink: legacySink, mode: .compatibleGestures)
+                assertTrue(legacyEngine.process(DMInputEventValue(kind: .touchDown, pointerID: 0, flags: 0, x: 0.5, y: 0.5), displayBounds: bounds, now: 12.5), "legacy down")
+                assertTrue(legacyEngine.process(DMInputEventValue(kind: .touchUp, pointerID: 0, flags: 0, x: 0.5, y: 0.5), displayBounds: bounds, now: 12.52), "legacy up")
+                legacySink.cursor = otherScreenCursor
+                legacySink.warpCalls.removeAll()
+                legacySink.timeline.removeAll()
+                assertTrue(legacyEngine.process(DMInputEventValue(kind: .scroll, pointerID: 0, flags: 0, x: 0.5, y: 0.5, dx: 0, dy: -0.05), displayBounds: bounds, now: 12.55), "legacy scroll")
+                assertTrue(!legacySink.warpCalls.isEmpty && bounds.contains(legacySink.warpCalls[0]), "legacy scroll must warp back into displayBounds")
+                let lWarpIdx = legacySink.timeline.firstIndex { if case .warp = $0 { return true } else { return false } }
+                let lScrollIdx = legacySink.timeline.firstIndex { $0 == .scroll }
+                assertTrue(lWarpIdx != nil && lScrollIdx != nil && lWarpIdx! < lScrollIdx!, "legacy scroll warps before postScroll")
+            }
+
+            // 9c. Two-finger pinch zoom warps back before shortcut
+            do {
+                let sink = MockPenSink()
+                let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+                warmUpSecondaryCursor(engine: engine, sink: sink)
+                assertTrue(engine.process(mtEvent(.touchDown, 1, 0.45, 0.50, commit: false, count: 2), displayBounds: bounds, now: 13.0), "pinch down 1")
+                assertTrue(engine.process(mtEvent(.touchDown, 2, 0.55, 0.50, commit: true, count: 2), displayBounds: bounds, now: 13.0), "pinch down 2")
+                assertTrue(engine.process(mtEvent(.touchMove, 1, 0.35, 0.50, commit: false, count: 2), displayBounds: bounds, now: 13.02), "pinch move 1")
+                assertTrue(engine.process(mtEvent(.touchMove, 2, 0.65, 0.50, commit: true, count: 2), displayBounds: bounds, now: 13.02), "pinch move 2")
+                assertTrue(!sink.warpCalls.isEmpty && bounds.contains(sink.warpCalls[0]), "2f pinch must warp back into displayBounds")
+                let pWarpIdx = sink.timeline.firstIndex { if case .warp = $0 { return true } else { return false } }
+                let pShortcutIdx = sink.timeline.firstIndex { $0 == .shortcut }
+                assertTrue(pWarpIdx != nil && pShortcutIdx != nil && pWarpIdx! < pShortcutIdx!, "pinch warps before Cmd+/- shortcut")
+            }
+
+            // 9d. Stylus pen hover/down warps back before postTabletPoint
+            do {
+                let sink = MockPenSink()
+                let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+                warmUpSecondaryCursor(engine: engine, sink: sink)
+                assertTrue(engine.processPen(DMPenInputEventValue(phase: .down, flags: 0x0003, x: 0.4, y: 0.5, pressure: 0.6), displayBounds: bounds, now: 14.0), "pen down cross-display")
+                assertTrue(!sink.warpCalls.isEmpty && bounds.contains(sink.warpCalls[0]), "pen down must warp back into displayBounds")
+                let penWarpIdx = sink.timeline.firstIndex { if case .warp = $0 { return true } else { return false } }
+                let penPtIdx = sink.timeline.firstIndex { if case .point = $0 { return true } else { return false } }
+                assertTrue(penWarpIdx != nil && penPtIdx != nil && penWarpIdx! < penPtIdx!, "pen down warps before postTabletPoint")
+            }
+
+            // 9e. Single-finger click & drag warp back; virtualTrackpad relative move stays on other screen
+            do {
+                let sink = MockPenSink()
+                let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+                warmUpSecondaryCursor(engine: engine, sink: sink)
+                assertTrue(engine.process(mtEvent(.touchDown, 1, 0.3, 0.4, commit: true, count: 1), displayBounds: bounds, now: 15.0), "drag down")
+                assertTrue(engine.process(mtEvent(.touchMove, 1, 0.4, 0.4, commit: true, count: 1), displayBounds: bounds, now: 15.06), "drag move")
+                assertTrue(!sink.warpCalls.isEmpty && bounds.contains(sink.warpCalls[0]), "single drag must warp back into displayBounds")
+                assertTrue(engine.process(mtEvent(.touchUp, 1, 0.4, 0.4, commit: true, count: 0), displayBounds: bounds, now: 15.08), "drag up")
+
+                // virtualTrackpad relative mode keeps cursor moving freely on the other screen without warping back
+                let vtSink = MockPenSink()
+                let vtEngine = TouchInputEngine(sink: vtSink, mode: .virtualTrackpad)
+                vtSink.cursor = otherScreenCursor
+                vtSink.warpCalls.removeAll()
+                assertTrue(vtEngine.process(mtEvent(.touchDown, 1, 0.5, 0.5, commit: true, count: 1), displayBounds: bounds, now: 16.0), "vt down")
+                assertTrue(vtEngine.process(mtEvent(.touchMove, 1, 0.55, 0.5, commit: true, count: 1), displayBounds: bounds, now: 16.02), "vt move")
+                assertTrue(vtSink.warpCalls.isEmpty, "virtualTrackpad relative move must not forcibly warp back into displayBounds")
+            }
         }
 
         print("PASS macOS stylus pen input unit tests")

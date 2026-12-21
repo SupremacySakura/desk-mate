@@ -385,15 +385,6 @@ struct SpatialDisplayArrangerView: View {
         let hasActiveSession = (activeSessionForToolbar != nil)
 
         return HStack(spacing: 2) {
-            HStack(spacing: 4) {
-                Text("macOS 主")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.accentDeepColor)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(theme.accentSoftColor))
-
             if let onOpenAddDevice {
                 Button {
                     onOpenAddDevice()
@@ -401,17 +392,19 @@ struct SpatialDisplayArrangerView: View {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(StudioPalette.text)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 26)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("添加设备")
-            }
 
-            Rectangle()
-                .fill(StudioPalette.line2)
-                .frame(width: 1, height: 14)
-                .padding(.horizontal, 3)
+                if hasActiveSession && onToggleMirror != nil {
+                    Rectangle()
+                        .fill(StudioPalette.line2)
+                        .frame(width: 1, height: 14)
+                        .padding(.horizontal, 2)
+                }
+            }
 
             if let onToggleMirror, hasActiveSession {
                 Button {

@@ -405,7 +405,7 @@ private struct PerformanceMonitorPanelView: View {
         let flagText = hasFallback ? " · 回退" : (hasWarning ? " · !" : "")
         let displayText = connected ? "\(fpsText) · \(rttText) · \(channelText)\(flagText)" : "离线 · 待连接"
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 4) {
             Circle()
                 .fill(hasWarning ? StudioPalette.warning : stabilityColor)
                 .frame(width: 7, height: 7)
@@ -415,6 +415,7 @@ private struct PerformanceMonitorPanelView: View {
                 .monospacedDigit()
                 .foregroundStyle(hasWarning ? StudioPalette.warning : StudioPalette.text)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .truncationMode(.tail)
 
             Spacer(minLength: 2)
@@ -423,7 +424,7 @@ private struct PerformanceMonitorPanelView: View {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(StudioPalette.text2)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -433,13 +434,13 @@ private struct PerformanceMonitorPanelView: View {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(StudioPalette.text2)
-                    .frame(width: 20, height: 20)
+                    .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("关闭监测窗")
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .frame(
             width: PerformanceMonitorMetrics.miniSize.width,
             height: PerformanceMonitorMetrics.miniSize.height
