@@ -184,9 +184,8 @@ struct CaptureMetricSnapshot {
 //
 // A pending request is counted from immediately before BeginGetEvent() until
 // EndGetEvent() and the callback's event handling have completed. Closing is
-// serialized against BeginGetEvent() so a callback cannot re-arm after the
-// shutdown barrier has begun, while a request already in flight is still
-// completed and counted until it exits.
+// serialized against BeginGetEvent() so a callback cannot re-arm after close.
+// Once active work has drained, shutdown can complete an idle request.
 class MftEventLifecycle {
  public:
   enum class BeginResult {
@@ -299,10 +298,21 @@ class MftEventLifecycle {
     cv_.notify_all();
   }
 
-  [[nodiscard]] bool wait_drained(std::chrono::milliseconds timeout) {
+  [[nodiscard]] bool wait_drained(std::chrono::milliseconds timeout,
+                                  const std::atomic<bool>* stopping = nullptr) {
     std::unique_lock lock(mutex_);
-    return cv_.wait_for(lock, timeout,
-                        [this] { return is_drained_locked(); });
+    const auto stop_requested = [stopping] {
+      return stopping != nullptr && stopping->load();
+    };
+    return cv_.wait_for(lock, timeout, [&] {
+      return is_drained_locked() || stop_requested();
+    }) && !stop_requested();
+  }
+
+  void wake_drain_waiters() {
+    // Synchronize with the wait predicate after the reaper has set its stop flag.
+    std::lock_guard lock(mutex_);
+    cv_.notify_all();
   }
 
   void wait_drained_forever() {
@@ -347,7 +357,8 @@ class MftEventLifecycle {
 
  private:
   [[nodiscard]] bool is_drained_locked() const {
-    return pending_ == 0 && active_callbacks_ == 0 && !begin_running_ &&
+    return (closing_ || pending_ == 0) &&
+           active_callbacks_ == 0 && !begin_running_ &&
            !pending_claimed_ && !deferred_rearm_;
   }
 
@@ -392,15 +403,8 @@ class MftEventLifecycle {
         return BeginResult::Closed;
       }
       if (!accepting_ || closing_) {
-        // BeginGetEvent succeeded before close raced in. Keep pending_ set
-        // when the callback has not consumed the request yet, so the close
-        // barrier waits for that callback instead of tearing down the MFT
-        // underneath it.
-        if (pending_ == 0) {
-          pending_claimed_ = false;
-          cv_.notify_all();
-          return BeginResult::Closed;
-        }
+        // Keep an idle request claimable through Shutdown. The callback owns
+        // its COM state and can acknowledge the request even after the barrier.
         cv_.notify_all();
         return BeginResult::Closed;
       }
@@ -432,11 +436,12 @@ class MftEventLifecycle {
 // failure (including MF_E_SHUTDOWN) clears the pending request and never
 // re-arms.
 template <typename Event, typename EndGetEventFn, typename HandleEventFn,
-          typename RearmFn>
+          typename RearmFn, typename WakeFn = void (*)()>
 bool invoke_mft_event_callback(MftEventLifecycle& lifecycle,
                                EndGetEventFn&& end_get_event,
                                HandleEventFn&& handle_event,
-                               RearmFn&& rearm_fn) {
+                               RearmFn&& rearm_fn,
+                               WakeFn&& wake = +[] {}) {
   const auto entry = lifecycle.enter_callback();
   struct CallbackExitGuard {
     MftEventLifecycle* lifecycle;
@@ -452,12 +457,11 @@ bool invoke_mft_event_callback(MftEventLifecycle& lifecycle,
   std::optional<Event> event = end_get_event();
   const bool event_ok = event.has_value();
   bool allow_rearm = false;
-  if (event_ok) {
+  if (event_ok && !lifecycle.closing()) {
     allow_rearm = handle_event(*event);
+    wake();
   }
-  if (entry == MftEventLifecycle::CallbackEntry::Claimed) {
-    (void)lifecycle.finish_callback(true, event_ok, allow_rearm, rearm_fn);
-  }
+  (void)lifecycle.finish_callback(true, event_ok, allow_rearm, rearm_fn);
   return event_ok;
 }
 
@@ -516,25 +520,6 @@ struct MonitorLayoutApplyResult {
   std::vector<std::string> errors;
   std::string summary;
 };
-
-enum class MftShutdownStep {
-  StopAsyncEvents = 0,
-  DrainAsyncEvents = 1,
-  EndOfStream = 2,
-  EndStreaming = 3,
-  Flush = 4,
-  ReleaseSubInterfaces = 5,
-  ImfShutdown = 6,
-  ReleaseEncoder = 7,
-  ActivateShutdownObject = 8,
-  ReleaseBridge = 9,
-};
-
-// Returns the ordered Media Foundation transform shutdown steps required to
-// tear down synchronous/asynchronous hardware MFTs cleanly without leaking
-// RTWorkQ threads.
-[[nodiscard]] std::vector<MftShutdownStep> plan_mft_shutdown_steps(
-    bool has_encoder, bool supports_imf_shutdown, bool has_activate);
 
 // Pure result aggregator for apply_monitor_layout().
 // Succeeds only when failed_count == 0 and either no display required staging

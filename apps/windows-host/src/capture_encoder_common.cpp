@@ -1,10 +1,132 @@
-#include "deskmate/windows/capture_encoder.hpp"
+#include "capture_encoder_async.hpp"
 #include "deskmate/platform/annex_b.hpp"
 
 #include <algorithm>
 #include <cmath>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <objbase.h>
+#endif
+
 namespace deskmate::windows {
+
+namespace capture_detail {
+
+#ifdef _WIN32
+void signal_win32_encoder_event(void* handle) {
+  (void)SetEvent(handle);
+}
+
+bool wait_for_win32_encoder_events(std::span<void* const> handles,
+                                   std::uint32_t timeout_ms) {
+  const auto count = static_cast<DWORD>(handles.size());
+  const DWORD result =
+      WaitForMultipleObjects(count, handles.data(), FALSE, timeout_ms);
+  return result - WAIT_OBJECT_0 < count;
+}
+#endif
+
+bool finish_retired_mft_resources(MftEventLifecycle* lifecycle,
+                                  std::chrono::milliseconds drain_timeout,
+                                  const MftShutdownAction& action,
+                                  const std::atomic<bool>* stopping) {
+  if (lifecycle != nullptr) {
+    lifecycle->request_close();
+    if (!lifecycle->wait_drained(drain_timeout, stopping)) {
+      return false;
+    }
+  }
+  if (stopping != nullptr && stopping->load()) {
+    return false;
+  }
+  action();
+  return true;
+}
+
+MftReaper::MftReaper(std::chrono::milliseconds drain_timeout,
+                     std::chrono::milliseconds retry_delay)
+    : drain_timeout_(drain_timeout), retry_delay_(retry_delay) {}
+
+MftReaper::~MftReaper() {
+  {
+    std::lock_guard lock(mutex_);
+    stopping_.store(true);
+    if (active_) {
+      active_->wake_drain_waiters();
+    }
+  }
+  cv_.notify_all();
+  if (thread_.joinable()) {
+    thread_.join();
+  }
+}
+
+void MftReaper::retire(std::shared_ptr<MftEventLifecycle> lifecycle,
+                        MftShutdownAction action) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!thread_.joinable()) {
+      thread_ = std::thread([this] { run(); });
+    }
+    queue_.push_back({std::move(lifecycle), std::move(action)});
+  }
+  cv_.notify_all();
+}
+
+bool MftReaper::wait_until_idle(std::chrono::milliseconds timeout) {
+  std::unique_lock lock(mutex_);
+  return cv_.wait_for(lock, timeout, [this] {
+    return queue_.empty() && !active_;
+  });
+}
+
+void MftReaper::run() {
+#ifdef _WIN32
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
+  {
+    std::unique_lock lock(mutex_);
+    while (!stopping_.load()) {
+      cv_.wait(lock, [this] { return stopping_.load() || !queue_.empty(); });
+      if (stopping_.load()) {
+        break;
+      }
+      auto item = std::move(queue_.front());
+      queue_.pop_front();
+      active_ = item.lifecycle;
+      lock.unlock();
+      const bool finished = finish_retired_mft_resources(
+          item.lifecycle.get(), drain_timeout_, item.action, &stopping_);
+      if (finished) {
+        item = {};
+      }
+      lock.lock();
+      auto active = std::move(active_);
+      if (!finished) {
+        queue_.push_back(std::move(item));
+        cv_.wait_for(lock, retry_delay_, [this] { return stopping_.load(); });
+      }
+      cv_.notify_all();
+      // Destroy any last COM-state reference outside the queue mutex.
+      lock.unlock();
+      active.reset();
+      lock.lock();
+    }
+    std::deque<Item> remaining;
+    remaining.swap(queue_);
+    lock.unlock();
+    // Stop waiting at process exit. RTWorkQ still owns any running callback,
+    // whose state pins the generator, transform and DXGI device manager.
+  }
+#ifdef _WIN32
+  if (SUCCEEDED(com_hr)) {
+    CoUninitialize();
+  }
+#endif
+}
+
+}  // namespace capture_detail
 
 double resolve_effective_refresh_hz(double negotiated_hz,
                                     double fallback_hz) noexcept {

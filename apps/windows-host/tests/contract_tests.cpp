@@ -1,3 +1,4 @@
+#include "../src/capture_encoder_async.hpp"
 #include "deskmate/clock.hpp"
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -40,6 +42,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -9028,6 +9034,224 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
   }
 }
 
+const std::vector<std::string> kExpectedMftShutdown{
+    "EndStreaming", "ReleaseSubInterfaces", "Shutdown", "ReleaseEncoder",
+    "ReleaseCallback", "ReleaseEventState", "ShutdownObject",
+    "ReleaseActivation",
+};
+
+struct MockMftShutdown {
+  struct Reference {
+    std::vector<std::string>& steps;
+    const char* reset_step;
+
+    explicit operator bool() const { return true; }
+    Reference* operator->() { return this; }
+    void Reset() { steps.emplace_back(reset_step); }
+    void ShutdownObject() { steps.emplace_back("ShutdownObject"); }
+  };
+
+  void Shutdown() { steps.emplace_back("Shutdown"); }
+
+  void run() {
+    deskmate::windows::capture_detail::shutdown_mft_resources(
+        encoder, callback, activation,
+        [&] { steps.emplace_back("EndStreaming"); },
+        [&] { steps.emplace_back("ReleaseSubInterfaces"); },
+        [&] { return this; },
+        [&] { steps.emplace_back("ReleaseEventState"); });
+  }
+
+  std::vector<std::string> steps;
+  Reference encoder{steps, "ReleaseEncoder"};
+  Reference callback{steps, "ReleaseCallback"};
+  Reference activation{steps, "ReleaseActivation"};
+};
+
+void test_mft_events_wake_encoder_wait() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+
+#ifdef _WIN32
+  const auto close_handle = [](void* handle) { (void)CloseHandle(handle); };
+  const std::unique_ptr<void, decltype(close_handle)> work_handle(
+      CreateEventW(nullptr, FALSE, FALSE, nullptr), close_handle);
+  const std::unique_ptr<void, decltype(close_handle)> wake_handle(
+      CreateEventW(nullptr, FALSE, FALSE, nullptr), close_handle);
+  CHECK(work_handle && wake_handle);
+  const auto work = work_handle.get();
+  const auto wake = wake_handle.get();
+  const auto wait_backend = wait_for_win32_encoder_events;
+  const auto signal = [&] { signal_win32_encoder_event(wake); };
+#else
+  // Adapt only the OS primitives. The production helper selects the handles
+  // and the production Invoke path sends the wake after handling the event.
+  const int work = 1;
+  const int wake = 2;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool wake_signaled = false;
+  const auto wait_backend = [&](std::span<const int> handles,
+                                std::uint32_t timeout_ms) {
+    std::unique_lock lock(mutex);
+    if (!cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+          return wake_signaled &&
+                 std::find(handles.begin(), handles.end(), wake) != handles.end();
+        })) {
+      return false;
+    }
+    wake_signaled = false;
+    return true;
+  };
+  const auto signal = [&] {
+    {
+      std::lock_guard lock(mutex);
+      wake_signaled = true;
+    }
+    cv.notify_one();
+  };
+#endif
+
+  enum class Event { NeedInput, HaveOutput };
+  const std::atomic<bool> running{true};
+  for (const auto event : {Event::NeedInput, Event::HaveOutput}) {
+    MftEventLifecycle life;
+    std::optional<Event> handled_event;
+    CHECK(life.begin([] { return true; }) ==
+          MftEventLifecycle::BeginResult::Started);
+    std::promise<void> waiter_started;
+    auto waiter = std::async(std::launch::async, [&] {
+      waiter_started.set_value();
+      return wait_for_encoder_events(running, work, wake, 500, wait_backend);
+    });
+    waiter_started.get_future().wait();
+    const bool invoked = invoke_mft_event_callback<Event>(
+        life, [event] { return std::optional{event}; },
+        [&](Event& kind) { handled_event = kind; return true; },
+        [] { return true; }, signal);
+    CHECK(waiter.get());
+    CHECK(invoked);
+    CHECK(handled_event == event);
+    CHECK(!wait_for_encoder_events(running, work, wake, 0, wait_backend));
+  }
+}
+
+void test_mft_shutdown_with_idle_subscription() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  MftEventLifecycle life;
+  int begins = 0;
+  const auto begin = [&] { ++begins; return true; };
+  CHECK(life.begin(begin) == MftEventLifecycle::BeginResult::Started);
+  CHECK(invoke_mft_event_callback<int>(
+      life, [] { return std::optional{1}; },
+      [](int&) { return true; }, begin));
+  CHECK(begins == 2);
+  CHECK(life.has_pending_request());
+
+  MockMftShutdown resources;
+  CHECK(finish_retired_mft_resources(&life, 2ms, [&] { resources.run(); }));
+  CHECK(resources.steps == kExpectedMftShutdown);
+  CHECK(life.drained());
+  CHECK(life.has_pending_request());
+
+  // Simulate the shutdown completion arriving after the owner's bridge refs
+  // have been released. MF_E_SHUTDOWN still consumes the outstanding request.
+  int ended = 0;
+  int handled = 0;
+  const auto late_end = [&]() -> std::optional<int> {
+    ++ended;
+    return std::nullopt;
+  };
+  const auto handle = [&](int&) { ++handled; return true; };
+  CHECK(!invoke_mft_event_callback<int>(life, late_end, handle, begin));
+  CHECK(!invoke_mft_event_callback<int>(life, late_end, handle, begin));
+  CHECK(ended == 2);
+  CHECK(handled == 0);
+  CHECK(begins == 2);
+  CHECK(!life.has_pending_request());
+  CHECK(life.drained());
+}
+
+void test_mft_reaper_retries_late_callback() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  auto life = std::make_shared<MftEventLifecycle>();
+  CHECK(life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  std::promise<void> callback_entered;
+  std::promise<void> allow_callback_exit;
+  auto callback = std::async(std::launch::async, [&] {
+    return invoke_mft_event_callback<int>(
+        *life, [&]() -> std::optional<int> {
+          callback_entered.set_value();
+          allow_callback_exit.get_future().wait();
+          return std::nullopt;
+        }, [](int&) { return true; }, [] { return true; });
+  });
+  callback_entered.get_future().wait();
+
+  std::atomic<int> shutdown_calls{0};
+  auto resources = std::make_shared<MockMftShutdown>();
+  const std::weak_ptr<MockMftShutdown> retained = resources;
+  const MftShutdownAction shutdown = [&] {
+    ++shutdown_calls;
+    resources->run();
+  };
+  std::vector<std::string> steps;
+  MftReaper reaper(30ms, 2ms);
+  const bool closed_in_foreground = finish_retired_mft_resources(
+      life.get(), 2ms, shutdown);
+  reaper.retire(life, [resources = std::move(resources), &steps,
+                       &shutdown_calls] {
+    ++shutdown_calls;
+    resources->run();
+    steps = resources->steps;
+  });
+  const bool retired_before_callback = reaper.wait_until_idle(75ms);
+  const bool retained_during_timeout = !retained.expired();
+  const bool shutdown_during_timeout = shutdown_calls.load() != 0;
+  allow_callback_exit.set_value();
+  CHECK(!callback.get());
+
+  CHECK(!closed_in_foreground);
+  CHECK(!retired_before_callback);
+  CHECK(retained_during_timeout);
+  CHECK(!shutdown_during_timeout);
+  CHECK(reaper.wait_until_idle(1s));
+  CHECK(retained.expired());
+  CHECK(steps == kExpectedMftShutdown);
+  CHECK(shutdown_calls.load() == 1);
+}
+
+void test_mft_reaper_interrupts_exit_drain() {
+  using namespace deskmate::windows;
+  using namespace deskmate::windows::capture_detail;
+  using namespace std::chrono_literals;
+
+  auto life = std::make_shared<MftEventLifecycle>();
+  CHECK(life->begin([] { return true; }) ==
+        MftEventLifecycle::BeginResult::Started);
+  CHECK(life->enter_callback() == MftEventLifecycle::CallbackEntry::Claimed);
+  std::atomic<bool> shutdown{false};
+  auto reaper = std::make_unique<MftReaper>(5s, 250ms);
+  reaper->retire(life, [&] { shutdown = true; });
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (!life->closing() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  CHECK(life->closing());
+  const auto start = std::chrono::steady_clock::now();
+  reaper.reset();
+  CHECK(std::chrono::steady_clock::now() - start < 1s);
+  CHECK(!shutdown.load());
+  life->exit_callback();
+}
+
 void test_mft_shutdown_protocol_and_topology_primary_normalization() {
   using namespace deskmate::windows;
 
@@ -9067,25 +9291,6 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     CHECK(life.close_and_wait(std::chrono::milliseconds(20)));
   }
 
-  // Closing waits for an outstanding callback to finish EndGetEvent and its
-  // handler. A shutdown result also closes idempotently and cannot re-arm.
-  {
-    MftEventLifecycle life;
-    CHECK(life.begin([] { return true; }) ==
-          MftEventLifecycle::BeginResult::Started);
-    life.request_close();
-    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
-    std::atomic<bool> handler_done{false};
-    CHECK(!invoke_mft_event_callback<int>(life,
-        []() -> std::optional<int> { return std::nullopt; },
-        [&](int&) { handler_done = true; return true; },
-        [] { return true; }));
-    CHECK(!handler_done.load());
-    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
-    CHECK(life.close_and_wait(std::chrono::milliseconds(20)));
-    CHECK(life.drained());
-  }
-
   // A callback that fires synchronously from BeginGetEvent is deferred by the
   // production lifecycle until the outer BeginGetEvent has returned. This
   // verifies the re-entry path and that the subscription is not duplicated.
@@ -9119,64 +9324,8 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     CHECK(life.wait_drained(std::chrono::milliseconds(20)));
   }
 
-  // Exercise the production callback path as the encoder's wake notification:
-  // the waiter is parked until NeedInput/HaveOutput is handled, with no timer
-  // poll required to release it.
-  for (const int event_kind : {1, 2}) {
-    MftEventLifecycle life;
-    std::mutex wake_mutex;
-    std::condition_variable wake_cv;
-    bool woke = false;
-    int handled_kind = 0;
-    CHECK(life.begin([] { return true; }) == MftEventLifecycle::BeginResult::Started);
-    std::thread waiter([&] {
-      std::unique_lock lock(wake_mutex);
-      woke = wake_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return woke; });
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    CHECK(invoke_mft_event_callback<int>(life,
-        [event_kind] { return std::optional<int>{event_kind}; },
-        [&](int& kind) {
-          handled_kind = kind;
-          { std::lock_guard lock(wake_mutex); woke = true; }
-          wake_cv.notify_one();
-          return true;
-        }, [] { return true; }));
-    waiter.join();
-    CHECK(woke);
-    CHECK(handled_kind == event_kind);
-    life.request_close();
-    (void)invoke_mft_event_callback<int>(life,
-        [] { return std::optional<int>{}; }, [](int&) { return true; }, [] { return true; });
-    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
-  }
-
-  // A timed-out retirement remains tracked; once the late callback exits, the
-  // same lifecycle barrier permits the shutdown/cleanup action and queue erase.
-  {
-    MftEventLifecycle life;
-    CHECK(life.begin([] { return true; }) == MftEventLifecycle::BeginResult::Started);
-    life.request_close();
-    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
-    std::atomic<bool> retained{true};
-    std::atomic<bool> shutdown{false};
-    std::thread reaper([&] {
-      while (!life.wait_drained(std::chrono::milliseconds(2))) {}
-      shutdown.store(true, std::memory_order_release);
-      retained.store(false, std::memory_order_release);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(retained.load(std::memory_order_acquire));
-    CHECK(!shutdown.load(std::memory_order_acquire));
-    CHECK(!invoke_mft_event_callback<int>(life,
-        [] { return std::optional<int>{}; }, [](int&) { return true; }, [] { return true; }));
-    reaper.join();
-    CHECK(shutdown.load(std::memory_order_acquire));
-    CHECK(!retained.load(std::memory_order_acquire));
-  }
-
   // If close races an in-flight BeginGetEvent, the successful begin must not
-  // re-arm and the close barrier must finish after that callback is delivered.
+  // re-arm and the close barrier must finish once BeginGetEvent returns.
   {
     MftEventLifecycle life;
     std::mutex gate_mutex;
@@ -9195,18 +9344,20 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     });
     {
       std::unique_lock lock(gate_mutex);
-      CHECK(gate_cv.wait_for(lock, std::chrono::seconds(1), [&] { return entered; }));
+      gate_cv.wait(lock, [&] { return entered; });
     }
     life.request_close();
-    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
+    const bool drained_during_begin = life.wait_drained(std::chrono::milliseconds(1));
     {
       std::lock_guard lock(gate_mutex);
       proceed = true;
     }
     gate_cv.notify_all();
     begin_thread.join();
+    CHECK(!drained_during_begin);
     CHECK(begin_result == MftEventLifecycle::BeginResult::Closed);
     CHECK(life.has_pending_request());
+    CHECK(life.wait_drained(std::chrono::milliseconds(1)));
     CHECK(!invoke_mft_event_callback<int>(life,
         [] { return std::optional<int>{}; }, [](int&) { return true; },
         [] { return true; }));
@@ -9214,47 +9365,7 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     CHECK(life.drained());
   }
 
-  // 1. MFT shutdown sequence strictly follows Microsoft Media Foundation order
-  //    with no duplicate ActivateShutdownObject and no per-session MFShutdown.
   {
-    const auto full = plan_mft_shutdown_steps(true, true, true);
-    const std::vector<MftShutdownStep> expected = {
-        MftShutdownStep::StopAsyncEvents,
-        MftShutdownStep::DrainAsyncEvents,
-        MftShutdownStep::EndOfStream,
-        MftShutdownStep::EndStreaming,
-        MftShutdownStep::Flush,
-        MftShutdownStep::ReleaseSubInterfaces,
-        MftShutdownStep::ImfShutdown,
-        MftShutdownStep::ReleaseEncoder,
-        MftShutdownStep::ActivateShutdownObject,
-        MftShutdownStep::ReleaseBridge,
-    };
-    CHECK(full == expected);
-
-    const auto no_shutdown_iface = plan_mft_shutdown_steps(true, false, true);
-    const std::vector<MftShutdownStep> expected_no_if = {
-        MftShutdownStep::StopAsyncEvents,
-        MftShutdownStep::DrainAsyncEvents,
-        MftShutdownStep::EndOfStream,
-        MftShutdownStep::EndStreaming,
-        MftShutdownStep::Flush,
-        MftShutdownStep::ReleaseSubInterfaces,
-        MftShutdownStep::ReleaseEncoder,
-        MftShutdownStep::ActivateShutdownObject,
-        MftShutdownStep::ReleaseBridge,
-    };
-    CHECK(no_shutdown_iface == expected_no_if);
-
-    const auto no_encoder = plan_mft_shutdown_steps(false, false, false);
-    const std::vector<MftShutdownStep> expected_empty = {
-        MftShutdownStep::StopAsyncEvents,
-        MftShutdownStep::DrainAsyncEvents,
-        MftShutdownStep::ReleaseSubInterfaces,
-        MftShutdownStep::ReleaseBridge,
-    };
-    CHECK(no_encoder == expected_empty);
-
     // Contract check against production source files: no runtime MFShutdown()
     // calls remain, and the full async MFT teardown symbols are present.
     const std::filesystem::path src_dir =
@@ -9280,7 +9391,7 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
     CHECK(enc_src.find("MFT_MESSAGE_NOTIFY_END_STREAMING") !=
           std::string::npos);
     CHECK(enc_src.find("IMFShutdown") != std::string::npos);
-    CHECK(enc_src.find("ShutdownObject") != std::string::npos);
+    CHECK(enc_src.find("shutdown_mft_resources(") != std::string::npos);
   }
 
   // 2. Topology commit normalization ensures primary always lands at (0, 0).
@@ -9483,6 +9594,10 @@ int main() {
   test_topology_pointer_up_commit_and_capture_changed();
   test_monitor_layout_apply_result_semantics();
   test_async_event_bridge_revoke_and_capture_metrics_concurrency();
+  test_mft_events_wake_encoder_wait();
+  test_mft_shutdown_with_idle_subscription();
+  test_mft_reaper_retries_late_callback();
+  test_mft_reaper_interrupts_exit_drain();
   test_mft_shutdown_protocol_and_topology_primary_normalization();
 
   if (failures != 0) {

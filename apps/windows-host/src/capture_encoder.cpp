@@ -1,4 +1,5 @@
 #include "capture_encoder_internal.hpp"
+#include "capture_encoder_async.hpp"
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/virtual_display.hpp"
@@ -8,7 +9,6 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -305,15 +305,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                 state->error_events.fetch_add(1, std::memory_order_acq_rel);
               }
             }
-            if (state->wake_event != nullptr) {
-              (void)SetEvent(state->wake_event);
-            }
             return true;
           },
           [&]() {
             return state->event_gen != nullptr &&
                    SUCCEEDED(state->event_gen->BeginGetEvent(this, nullptr));
-          });
+          },
+          [&]() { signal_win32_encoder_event(state->wake_event); });
       return S_OK;
     }
 
@@ -324,9 +322,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     std::shared_ptr<MftEventState> state_;
   };
 
-  // Everything that must stay alive until the MFT event callback has drained.
-  // On a bounded-wait timeout this bundle is handed to a detached reaper; it
-  // never captures `this`, so destroying the encoder cannot invalidate it.
+  // The reaper owns this bundle independently of the capture session.
   struct RetiredMftResources {
     std::shared_ptr<MftEventState> event_state;
     ComPtr<IMFAsyncCallback> event_callback;
@@ -337,82 +333,35 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     ComPtr<IMFDXGIDeviceManager> dxgi_manager;
   };
 
-  static void stash_retired_mft_resources(
-      const std::shared_ptr<RetiredMftResources>& resources) {
-    struct Reaper {
-      std::mutex mutex;
-      std::condition_variable cv;
-      std::deque<std::shared_ptr<RetiredMftResources>> queue;
-      Reaper() {
-        std::thread([this] {
-          const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-          for (;;) {
-            std::shared_ptr<RetiredMftResources> item;
-            {
-              std::unique_lock lock(mutex);
-              cv.wait(lock, [&] { return !queue.empty(); });
-              item = std::move(queue.front());
-              queue.pop_front();
-            }
-            if (item->event_state != nullptr &&
-                !item->event_state->lifecycle.wait_drained(
-                    std::chrono::milliseconds(250))) {
-              std::lock_guard lock(mutex);
-              queue.push_back(std::move(item));
-              cv.notify_one();
-              std::this_thread::sleep_for(std::chrono::milliseconds(250));
-              continue;
-            }
-            finish_retired_mft_resources(item);
-          }
-          if (SUCCEEDED(com_hr)) CoUninitialize();
-        }).detach();
-      }
-    };
-    static Reaper reaper;
-    { std::lock_guard lock(reaper.mutex); reaper.queue.push_back(resources); }
-    reaper.cv.notify_one();
-  }
-
-  static void finish_retired_mft_resources(
-      const std::shared_ptr<RetiredMftResources>& resources) {
-    if (resources == nullptr) {
-      return;
-    }
-    if (resources->event_state != nullptr) {
-      // The normal path already closed and waited for this barrier. Calling
-      // request_close() here also covers the timeout/reaper path.
-      resources->event_state->lifecycle.request_close();
-      if (!resources->event_state->lifecycle.wait_drained(
-              std::chrono::seconds(30))) return;
-    }
-    if (resources->encoder != nullptr) {
-      (void)resources->encoder->ProcessMessage(
-          MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-      (void)resources->encoder->ProcessMessage(
-          MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-      (void)resources->encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    }
-    resources->event_gen.Reset();
-    resources->codec_api.Reset();
-    if (resources->encoder != nullptr) {
-      ComPtr<IMFShutdown> mf_shutdown;
-      if (SUCCEEDED(resources->encoder.As(&mf_shutdown)) &&
-          mf_shutdown != nullptr) {
-        (void)mf_shutdown->Shutdown();
-      }
-    }
-    resources->encoder.Reset();
-    resources->event_callback.Reset();
-    resources->event_state.reset();
-    if (resources->encoder_activate != nullptr) {
-      (void)resources->encoder_activate->ShutdownObject();
-      resources->encoder_activate.Reset();
-    }
-    resources->dxgi_manager.Reset();
+  template <typename ReleaseCodec, typename ReleaseEventState>
+  static void shutdown_encoder_resources(
+      ComPtr<IMFTransform>& encoder, ComPtr<IMFAsyncCallback>& event_callback,
+      ComPtr<IMFActivate>& encoder_activate,
+      ComPtr<IMFMediaEventGenerator>& event_gen,
+      ReleaseCodec&& release_codec, ReleaseEventState&& release_event_state) {
+    shutdown_mft_resources(
+        encoder, event_callback, encoder_activate,
+        [&] {
+          (void)encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+          (void)encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+          (void)encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        },
+        [&] {
+          event_gen.Reset();
+          release_codec();
+        },
+        [&] {
+          ComPtr<IMFShutdown> shutdown;
+          (void)encoder.As(&shutdown);
+          return shutdown;
+        },
+        release_event_state);
   }
 
  public:
+  explicit DxgiCaptureEncoder(std::shared_ptr<MftReaper> reaper)
+      : reaper_(std::move(reaper)) {}
+
   ~DxgiCaptureEncoder() override { stop(); }
 
   bool start(const CaptureOptions& options, FrameCallback on_frame,
@@ -1408,35 +1357,23 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   }
 
   bool shutdown_encoder_only() {
-    // Two-phase close: first stop new BeginGetEvent calls and wait for every
-    // outstanding callback to finish EndGetEvent; only after the barrier is
-    // drained may IMFShutdown/Reset/Activate::ShutdownObject run.
-    if (!release_async_event_bridge()) {
+    auto* lifecycle = event_state_ ? &event_state_->lifecycle : nullptr;
+    if (!finish_retired_mft_resources(
+            lifecycle, kForegroundMftDrainTimeout, [&] {
+              shutdown_encoder_resources(
+                  encoder_, event_callback_, encoder_activate_, event_gen_,
+                  [&] {
+                    std::lock_guard lock(codec_api_mutex_);
+                    codec_api_.Reset();
+                    last_applied_dynamic_bitrate_kbps_ = 0;
+                  },
+                  [&] {
+                    std::lock_guard lock(event_state_mutex_);
+                    event_state_.reset();
+                  });
+            })) {
+      retire_async_event_bridge();
       return false;
-    }
-    if (encoder_ != nullptr) {
-      (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-      (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-      (void)encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    }
-    event_gen_.Reset();
-    {
-      std::lock_guard lock(codec_api_mutex_);
-      codec_api_.Reset();
-      last_applied_dynamic_bitrate_kbps_ = 0;
-    }
-    if (encoder_ != nullptr) {
-      ComPtr<IMFShutdown> mf_shutdown;
-      if (SUCCEEDED(encoder_.As(&mf_shutdown)) && mf_shutdown != nullptr) {
-        (void)mf_shutdown->Shutdown();
-      }
-    }
-    encoder_.Reset();
-    { std::lock_guard lock(event_state_mutex_); event_state_.reset(); }
-    event_callback_.Reset();
-    if (encoder_activate_ != nullptr) {
-      (void)encoder_activate_->ShutdownObject();
-      encoder_activate_.Reset();
     }
     is_async_mft_.store(false, std::memory_order_release);
     d3d11_encoder_aware_.store(false, std::memory_order_release);
@@ -2191,11 +2128,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     std::shared_ptr<MftEventState> state;
     { std::lock_guard lock(event_state_mutex_); state = event_state_; }
-    HANDLE handles[2] = {work_event_.get(), state ? state->wake_event : nullptr};
-    const DWORD count = handles[1] != nullptr ? 2U : 1U;
-    const DWORD result = WaitForMultipleObjects(count, handles, FALSE, timeout_ms);
-    return result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + count &&
-           running_.load(std::memory_order_acquire);
+    return wait_for_encoder_events(
+        running_, work_event_.get(), state ? state->wake_event : nullptr,
+        timeout_ms, wait_for_win32_encoder_events);
   }
 
   bool wait_for_capture(DWORD timeout_ms) {
@@ -4843,54 +4778,50 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     return processed;
   }
 
-  bool release_async_event_bridge() {
-    if (event_state_ == nullptr) {
-      event_callback_.Reset();
-      return true;
-    }
-    constexpr auto kDrainTimeout = std::chrono::milliseconds(2000);
-    const bool closed =
-        event_state_->lifecycle.close_and_wait(kDrainTimeout);
-    if (!closed) {
-      // Do not block the UI/capture thread forever and never destroy a COM
-      // object RTWorkQ may still call. Hand every MFT-related reference to a
-      // self-contained reaper that finishes the shutdown after the callback
-      // actually exits.
-      auto retired = std::make_shared<RetiredMftResources>();
+  void retire_async_event_bridge() {
+    // A callback or BeginGetEvent is still running. Transfer ownership and
+    // let the reaper finish the same shutdown sequence after the drain.
+    auto retired = std::make_shared<RetiredMftResources>();
+    {
+      std::lock_guard lock(event_state_mutex_);
       retired->event_state = std::move(event_state_);
-      retired->event_callback = std::move(event_callback_);
-      retired->encoder = std::move(encoder_);
-      retired->encoder_activate = std::move(encoder_activate_);
-      retired->event_gen = std::move(event_gen_);
-      retired->dxgi_manager = std::move(dxgi_manager_);
-      {
-        std::lock_guard lock(codec_api_mutex_);
-        retired->codec_api = std::move(codec_api_);
-        last_applied_dynamic_bitrate_kbps_ = 0;
-      }
-      dxgi_reset_token_ = 0;
-      {
-        std::lock_guard lock(pool_mutex_);
-        submitted_slots_.clear();
-        unretired_outputs_ = 0;
-        cached_slot_ = -1;
-        pool_starved_since_ = {};
-        pool_ready_ = false;
-      }
-      is_async_mft_.store(false, std::memory_order_release);
-      d3d11_encoder_aware_.store(false, std::memory_order_release);
-      capture_gpu_enabled_.store(false, std::memory_order_release);
-      need_input_count_.store(0, std::memory_order_release);
-      encode_pts_index_ = 0;
-      submitted_timestamps_us_.clear();
-      awaiting_forced_idr_ = false;
-      forced_idr_submitted_at_ = {};
-      stash_retired_mft_resources(retired);
-      return false;
     }
-    { std::lock_guard lock(event_state_mutex_); event_state_.reset(); }
-    event_callback_.Reset();
-    return true;
+    retired->event_callback = std::move(event_callback_);
+    retired->encoder = std::move(encoder_);
+    retired->encoder_activate = std::move(encoder_activate_);
+    retired->event_gen = std::move(event_gen_);
+    retired->dxgi_manager = std::move(dxgi_manager_);
+    {
+      std::lock_guard lock(codec_api_mutex_);
+      retired->codec_api = std::move(codec_api_);
+      last_applied_dynamic_bitrate_kbps_ = 0;
+    }
+    dxgi_reset_token_ = 0;
+    {
+      std::lock_guard lock(pool_mutex_);
+      submitted_slots_.clear();
+      unretired_outputs_ = 0;
+      cached_slot_ = -1;
+      pool_starved_since_ = {};
+      pool_ready_ = false;
+    }
+    is_async_mft_.store(false, std::memory_order_release);
+    d3d11_encoder_aware_.store(false, std::memory_order_release);
+    capture_gpu_enabled_.store(false, std::memory_order_release);
+    need_input_count_.store(0, std::memory_order_release);
+    encode_pts_index_ = 0;
+    submitted_timestamps_us_.clear();
+    awaiting_forced_idr_ = false;
+    forced_idr_submitted_at_ = {};
+    auto lifecycle = std::shared_ptr<MftEventLifecycle>(
+        retired->event_state, &retired->event_state->lifecycle);
+    reaper_->retire(std::move(lifecycle), [retired] {
+      shutdown_encoder_resources(
+          retired->encoder, retired->event_callback,
+          retired->encoder_activate, retired->event_gen,
+          [&] { retired->codec_api.Reset(); },
+          [&] { retired->event_state.reset(); });
+    });
   }
 
   bool fallback_to_sync_encoder() {
@@ -5497,6 +5428,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::unique_ptr<void, EventHandleDeleter> work_event_;
   std::unique_ptr<void, EventHandleDeleter> capture_wait_event_;
   std::unique_ptr<void, EventHandleDeleter> pacing_timer_;
+  const std::shared_ptr<MftReaper> reaper_;
   std::mutex event_state_mutex_;
   std::shared_ptr<MftEventState> event_state_;
   ComPtr<IMFAsyncCallback> event_callback_;
@@ -5630,7 +5562,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 }  // namespace
 
 std::unique_ptr<CaptureEncoder> make_capture_encoder() {
-  return std::make_unique<DxgiCaptureEncoder>();
+  // Each capture owns the reaper through its destructor, even if the static
+  // owner has already been destroyed during process teardown.
+  static const auto reaper = std::make_shared<capture_detail::MftReaper>();
+  return std::make_unique<DxgiCaptureEncoder>(reaper);
 }
 
 }  // namespace deskmate::windows

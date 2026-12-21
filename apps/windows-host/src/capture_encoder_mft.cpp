@@ -598,32 +598,3 @@ bool probe_hevc_main10_hardware_available() { return false; }
 }  // namespace deskmate::windows
 
 #endif
-
-namespace deskmate::windows {
-
-std::vector<MftShutdownStep> plan_mft_shutdown_steps(
-    bool has_encoder, bool supports_imf_shutdown, bool has_activate) {
-  std::vector<MftShutdownStep> steps;
-  steps.reserve(10);
-  steps.push_back(MftShutdownStep::StopAsyncEvents);
-  steps.push_back(MftShutdownStep::DrainAsyncEvents);
-  if (has_encoder) {
-    steps.push_back(MftShutdownStep::EndOfStream);
-    steps.push_back(MftShutdownStep::EndStreaming);
-    steps.push_back(MftShutdownStep::Flush);
-  }
-  steps.push_back(MftShutdownStep::ReleaseSubInterfaces);
-  if (has_encoder) {
-    if (supports_imf_shutdown) {
-      steps.push_back(MftShutdownStep::ImfShutdown);
-    }
-    steps.push_back(MftShutdownStep::ReleaseEncoder);
-  }
-  if (has_activate) {
-    steps.push_back(MftShutdownStep::ActivateShutdownObject);
-  }
-  steps.push_back(MftShutdownStep::ReleaseBridge);
-  return steps;
-}
-
-}  // namespace deskmate::windows
