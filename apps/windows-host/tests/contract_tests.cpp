@@ -8948,99 +8948,7 @@ void test_monitor_layout_apply_result_semantics() {
 void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
   using namespace deskmate::windows;
 
-  // 1. AsyncEventBridgeState revoke barrier: callbacks interleaving with
-  //    revoke() must never signal the handle after revoke() completes, and
-  //    every item must be released once (either on drain/revoke or rejected).
-  {
-    std::atomic<bool> handle_closed{false};
-    std::atomic<int> signals_before_revoke{0};
-    std::atomic<int> signals_after_close{0};
-    std::atomic<int> released_count{0};
-    std::atomic<int> accepted_count{0};
-    std::atomic<int> rejected_count{0};
-    std::atomic<bool> stop_producers{false};
-    int dummy_event_token = 1;
-
-    AsyncEventBridgeState<int, int*> bridge(&dummy_event_token);
-
-    // Enqueue one item prior to revoke so revoke drains it cleanly.
-    CHECK(bridge.try_enqueue_and_signal(100, [&](int* h) {
-      CHECK(h == &dummy_event_token);
-      signals_before_revoke.fetch_add(1, std::memory_order_relaxed);
-    }));
-    accepted_count.fetch_add(1, std::memory_order_relaxed);
-
-    std::vector<std::thread> producers;
-    for (int t = 0; t < 4; ++t) {
-      producers.emplace_back([&, t]() {
-        for (int i = 0; i < 4000; ++i) {
-          if (stop_producers.load(std::memory_order_acquire)) {
-            break;
-          }
-          const int item = (t + 1) * 10000 + i;
-          const bool ok = bridge.try_enqueue_and_signal(item, [&](int* h) {
-            CHECK(h == &dummy_event_token);
-            if (handle_closed.load(std::memory_order_acquire)) {
-              signals_after_close.fetch_add(1, std::memory_order_relaxed);
-            } else {
-              signals_before_revoke.fetch_add(1, std::memory_order_relaxed);
-            }
-          });
-          if (ok) {
-            accepted_count.fetch_add(1, std::memory_order_relaxed);
-          } else {
-            rejected_count.fetch_add(1, std::memory_order_relaxed);
-            released_count.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-      });
-    }
-
-    // Pop a few items while active, then revoke and mark handle closed.
-    int popped_count = 0;
-    for (int i = 0; i < 200; ++i) {
-      if (auto item = bridge.pop_front(); item.has_value()) {
-        ++popped_count;
-        released_count.fetch_add(1, std::memory_order_relaxed);
-      }
-      std::this_thread::yield();
-    }
-
-    int revoke_wake_calls = 0;
-    bridge.revoke(
-        [&](int* h) {
-          CHECK(h == &dummy_event_token);
-          ++revoke_wake_calls;
-        },
-        [&](int) { released_count.fetch_add(1, std::memory_order_relaxed); });
-    handle_closed.store(true, std::memory_order_release);
-
-    CHECK(revoke_wake_calls == 1);
-    CHECK(!bridge.alive());
-    CHECK(bridge.event_handle() == nullptr);
-    CHECK(bridge.pending_count() == 0U);
-
-    // Late enqueue after revoke must fail without signaling.
-    const bool late_ok = bridge.try_enqueue_and_signal(999999, [&](int*) {
-      signals_after_close.fetch_add(1, std::memory_order_relaxed);
-    });
-    CHECK(!late_ok);
-
-    stop_producers.store(false, std::memory_order_release);
-    for (auto& th : producers) {
-      th.join();
-    }
-
-    CHECK(signals_after_close.load(std::memory_order_acquire) == 0);
-    CHECK(signals_before_revoke.load(std::memory_order_acquire) ==
-          accepted_count.load(std::memory_order_acquire));
-    CHECK(released_count.load(std::memory_order_acquire) ==
-          accepted_count.load(std::memory_order_acquire) +
-              rejected_count.load(std::memory_order_acquire));
-    (void)popped_count;
-  }
-
-  // 2. Capture metric snapshot under mutex must only ever observe either an
+  // Capture metric snapshot under mutex must only ever observe either an
   //    inactive (null) slot or a single coherent CaptureEncoder instance across
   //    concurrent detach/publish churn.
   {
@@ -9123,12 +9031,68 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
 void test_mft_shutdown_protocol_and_topology_primary_normalization() {
   using namespace deskmate::windows;
 
+  // Exercise the production lifecycle state machine used by Invoke(). The
+  // fake EndGetEvent records its thread and ordering just like the COM bridge.
+  {
+    MftEventLifecycle life;
+    int begins = 0;
+    CHECK(life.begin([&] { ++begins; return true; }) ==
+          MftEventLifecycle::BeginResult::Started);
+    std::vector<int> order;
+    const auto callback_thread = std::this_thread::get_id();
+    CHECK(invoke_mft_event_callback<int>(life,
+        [&]() -> std::optional<int> {
+          if (std::this_thread::get_id() != callback_thread) ++failures;
+          order.push_back(1);
+          return 7;
+        },
+        [&](int& value) { if (value != 7) ++failures; order.push_back(2); return true; },
+        [&] { order.push_back(3); ++begins; return true; }));
+    CHECK((order == std::vector<int>{1, 2, 3}));
+    CHECK(begins == 2);
+    CHECK(life.pending_count() == 1);
+    CHECK(life.begin([&] { ++begins; return true; }) ==
+          MftEventLifecycle::BeginResult::AlreadyPending);
+    // The next notification consumes the re-armed subscription exactly once.
+    CHECK(invoke_mft_event_callback<int>(life,
+        [&]() -> std::optional<int> { order.push_back(4); return 8; },
+        [&](int&) { order.push_back(5); return true; },
+        [&] { order.push_back(6); ++begins; return true; }));
+    CHECK(begins == 3);
+    CHECK((order == std::vector<int>{1, 2, 3, 4, 5, 6}));
+    CHECK(!invoke_mft_event_callback<int>(life,
+        []() -> std::optional<int> { return std::nullopt; },
+        [](int&) { return true; }, [&] { ++begins; return true; }));
+    CHECK(begins == 3);
+    CHECK(life.close_and_wait(std::chrono::milliseconds(20)));
+  }
+
+  // Closing waits for an outstanding callback to finish EndGetEvent and its
+  // handler. A shutdown result also closes idempotently and cannot re-arm.
+  {
+    MftEventLifecycle life;
+    CHECK(life.begin([] { return true; }) ==
+          MftEventLifecycle::BeginResult::Started);
+    life.request_close();
+    CHECK(!life.wait_drained(std::chrono::milliseconds(1)));
+    std::atomic<bool> handler_done{false};
+    CHECK(!invoke_mft_event_callback<int>(life,
+        []() -> std::optional<int> { return std::nullopt; },
+        [&](int&) { handler_done = true; return true; },
+        [] { return true; }));
+    CHECK(!handler_done.load());
+    CHECK(life.wait_drained(std::chrono::milliseconds(20)));
+    CHECK(life.close_and_wait(std::chrono::milliseconds(20)));
+    CHECK(life.drained());
+  }
+
   // 1. MFT shutdown sequence strictly follows Microsoft Media Foundation order
   //    with no duplicate ActivateShutdownObject and no per-session MFShutdown.
   {
     const auto full = plan_mft_shutdown_steps(true, true, true);
     const std::vector<MftShutdownStep> expected = {
-        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::StopAsyncEvents,
+        MftShutdownStep::DrainAsyncEvents,
         MftShutdownStep::EndOfStream,
         MftShutdownStep::EndStreaming,
         MftShutdownStep::Flush,
@@ -9136,25 +9100,30 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
         MftShutdownStep::ImfShutdown,
         MftShutdownStep::ReleaseEncoder,
         MftShutdownStep::ActivateShutdownObject,
+        MftShutdownStep::ReleaseBridge,
     };
     CHECK(full == expected);
 
     const auto no_shutdown_iface = plan_mft_shutdown_steps(true, false, true);
     const std::vector<MftShutdownStep> expected_no_if = {
-        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::StopAsyncEvents,
+        MftShutdownStep::DrainAsyncEvents,
         MftShutdownStep::EndOfStream,
         MftShutdownStep::EndStreaming,
         MftShutdownStep::Flush,
         MftShutdownStep::ReleaseSubInterfaces,
         MftShutdownStep::ReleaseEncoder,
         MftShutdownStep::ActivateShutdownObject,
+        MftShutdownStep::ReleaseBridge,
     };
     CHECK(no_shutdown_iface == expected_no_if);
 
     const auto no_encoder = plan_mft_shutdown_steps(false, false, false);
     const std::vector<MftShutdownStep> expected_empty = {
-        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::StopAsyncEvents,
+        MftShutdownStep::DrainAsyncEvents,
         MftShutdownStep::ReleaseSubInterfaces,
+        MftShutdownStep::ReleaseBridge,
     };
     CHECK(no_encoder == expected_empty);
 

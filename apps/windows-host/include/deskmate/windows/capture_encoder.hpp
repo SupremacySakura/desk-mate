@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -174,85 +177,289 @@ struct CaptureMetricSnapshot {
   return read_capture_metrics_guarded(capture.get());
 }
 
-// Cross-platform event-bridge revoke coordinator used by MftEventCallback and
-// release_async_event_bridge(). The alive check, enqueue, and event signal all
-// execute inside the same mutex lock, and revoke() clears alive and nulls the
-// non-owning event handle under that lock so a late callback can never signal
-// a closed or reused OS handle.
-template <typename Item, typename Handle>
-class AsyncEventBridgeState {
+// Cross-platform lifecycle state machine for an asynchronous MFT event
+// subscription. It deliberately never stores or owns an IMFAsyncResult:
+// MftEventCallback::Invoke() calls EndGetEvent() on the callback thread and
+// only then asks this state machine whether to re-arm BeginGetEvent().
+//
+// A pending request is counted from immediately before BeginGetEvent() until
+// EndGetEvent() and the callback's event handling have completed. Closing is
+// serialized against BeginGetEvent() so a callback cannot re-arm after the
+// shutdown barrier has begun, while a request already in flight is still
+// completed and counted until it exits.
+class MftEventLifecycle {
  public:
-  explicit AsyncEventBridgeState(Handle event_handle = Handle{})
-      : event_(event_handle) {}
+  enum class BeginResult {
+    Started,
+    AlreadyPending,
+    Closed,
+    BeginFailed,
+  };
 
-  template <typename SignalFn>
-  bool try_enqueue_and_signal(Item item, SignalFn&& signal_fn) {
-    std::lock_guard lock(mutex_);
-    if (!alive_) {
-      return false;
+  enum class RearmResult {
+    Rearmed,
+    Deferred,
+    Stopped,
+    BeginFailed,
+  };
+
+  enum class CallbackEntry {
+    Claimed,
+    Duplicate,
+    Unowned,
+  };
+
+  template <typename BeginFn>
+  BeginResult begin(BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    if (!accepting_ || closing_) {
+      return BeginResult::Closed;
     }
-    results_.push_back(std::move(item));
-    if (event_ != Handle{}) {
-      signal_fn(event_);
+    if (pending_ != 0 || begin_running_) {
+      return BeginResult::AlreadyPending;
     }
-    return true;
+    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
   }
 
-  [[nodiscard]] std::optional<Item> pop_front() {
+  // Claims the outstanding BeginGetEvent request. Every invocation is counted
+  // as active until exit_callback(), including duplicates and late callbacks,
+  // so the shutdown barrier cannot destroy callback state while Invoke() is
+  // still on the stack.
+  [[nodiscard]] CallbackEntry enter_callback() {
     std::lock_guard lock(mutex_);
-    if (results_.empty()) {
-      return std::nullopt;
+    ++active_callbacks_;
+    if (pending_ == 0) {
+      return CallbackEntry::Unowned;
     }
-    Item item = std::move(results_.front());
-    results_.pop_front();
-    return item;
+    if (pending_claimed_) {
+      return CallbackEntry::Duplicate;
+    }
+    pending_claimed_ = true;
+    return CallbackEntry::Claimed;
   }
 
-  template <typename SignalFn, typename ReleaseItemFn>
-  void revoke(SignalFn&& signal_fn, ReleaseItemFn&& release_item) {
-    std::lock_guard lock(mutex_);
-    alive_ = false;
-    const Handle wake_handle = event_;
-    event_ = Handle{};
-    if (wake_handle != Handle{}) {
-      signal_fn(wake_handle);
+  template <typename BeginFn>
+  RearmResult finish_callback(bool had_pending, bool event_ok, bool allow_rearm,
+                              BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    if (!event_ok || !allow_rearm) {
+      accepting_ = false;
     }
-    for (auto& item : results_) {
-      release_item(item);
+    const bool should_rearm =
+        had_pending && event_ok && allow_rearm && accepting_ && !closing_ &&
+        pending_ != 0 && pending_claimed_;
+    if (had_pending) {
+      pending_claimed_ = false;
+      pending_ = 0;
     }
-    results_.clear();
+    if (!should_rearm) {
+      cv_.notify_all();
+      return RearmResult::Stopped;
+    }
+    if (begin_running_) {
+      // A synchronous callback can run inside BeginGetEvent(). Defer the
+      // next arm until the outer call returns; never issue overlapping
+      // BeginGetEvent requests.
+      deferred_rearm_ = true;
+      cv_.notify_all();
+      return RearmResult::Deferred;
+    }
+    begin_running_ = true;
+    lock.unlock();
+    const BeginResult result =
+        run_begin_after_unlock(std::forward<BeginFn>(begin_fn));
+    switch (result) {
+      case BeginResult::Started:
+        return RearmResult::Rearmed;
+      case BeginResult::AlreadyPending:
+        return RearmResult::Deferred;
+      case BeginResult::Closed:
+        return RearmResult::Stopped;
+      case BeginResult::BeginFailed:
+        return RearmResult::BeginFailed;
+    }
+    return RearmResult::Stopped;
   }
 
-  template <typename ReleaseItemFn>
-  void drain_all(ReleaseItemFn&& release_item) {
+  void exit_callback() {
     std::lock_guard lock(mutex_);
-    for (auto& item : results_) {
-      release_item(item);
+    if (active_callbacks_ > 0) {
+      --active_callbacks_;
     }
-    results_.clear();
+    cv_.notify_all();
+  }
+
+  // Stops new BeginGetEvent calls. Any already-running BeginGetEvent or
+  // callback is allowed to finish and is tracked by wait_drained().
+  void request_close() {
+    std::lock_guard lock(mutex_);
+    accepting_ = false;
+    closing_ = true;
+    deferred_rearm_ = false;
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] bool wait_drained(std::chrono::milliseconds timeout) {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, timeout,
+                        [this] { return is_drained_locked(); });
+  }
+
+  void wait_drained_forever() {
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [this] { return is_drained_locked(); });
+  }
+
+  [[nodiscard]] bool close_and_wait(std::chrono::milliseconds timeout) {
+    request_close();
+    return wait_drained(timeout);
   }
 
   [[nodiscard]] bool alive() const {
     std::lock_guard lock(mutex_);
-    return alive_;
+    return accepting_ && !closing_;
+  }
+
+  [[nodiscard]] bool closing() const {
+    std::lock_guard lock(mutex_);
+    return closing_;
+  }
+
+  [[nodiscard]] bool has_pending_request() const {
+    std::lock_guard lock(mutex_);
+    return pending_ != 0;
   }
 
   [[nodiscard]] std::size_t pending_count() const {
     std::lock_guard lock(mutex_);
-    return results_.size();
+    return static_cast<std::size_t>(pending_);
   }
 
-  [[nodiscard]] Handle event_handle() const {
+  [[nodiscard]] int active_callbacks() const {
     std::lock_guard lock(mutex_);
-    return event_;
+    return active_callbacks_;
+  }
+
+  [[nodiscard]] bool drained() const {
+    std::lock_guard lock(mutex_);
+    return is_drained_locked();
   }
 
  private:
+  [[nodiscard]] bool is_drained_locked() const {
+    return pending_ == 0 && active_callbacks_ == 0 && !begin_running_ &&
+           !pending_claimed_ && !deferred_rearm_;
+  }
+
+  template <typename BeginFn>
+  BeginResult run_begin_locked(std::unique_lock<std::mutex>& lock,
+                               BeginFn&& begin_fn) {
+    for (;;) {
+      if (!accepting_ || closing_) {
+        pending_ = 0;
+        pending_claimed_ = false;
+        deferred_rearm_ = false;
+        begin_running_ = false;
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      pending_ = 1;
+      pending_claimed_ = false;
+      deferred_rearm_ = false;
+      begin_running_ = true;
+      lock.unlock();
+      const bool ok = begin_fn();
+      lock.lock();
+      begin_running_ = false;
+      if (!ok) {
+        accepting_ = false;
+        pending_ = 0;
+        pending_claimed_ = false;
+        deferred_rearm_ = false;
+        cv_.notify_all();
+        return BeginResult::BeginFailed;
+      }
+      if (deferred_rearm_) {
+        deferred_rearm_ = false;
+        if (accepting_ && !closing_) {
+          pending_ = 1;
+          pending_claimed_ = false;
+          continue;
+        }
+        pending_ = 0;
+        pending_claimed_ = false;
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      if (!accepting_ || closing_) {
+        // BeginGetEvent succeeded before close raced in. Keep pending_ set
+        // when the callback has not consumed the request yet, so the close
+        // barrier waits for that callback instead of tearing down the MFT
+        // underneath it.
+        if (pending_ == 0) {
+          pending_claimed_ = false;
+          cv_.notify_all();
+          return BeginResult::Closed;
+        }
+        cv_.notify_all();
+        return BeginResult::Closed;
+      }
+      cv_.notify_all();
+      return BeginResult::Started;
+    }
+  }
+
+  template <typename BeginFn>
+  BeginResult run_begin_after_unlock(BeginFn&& begin_fn) {
+    std::unique_lock lock(mutex_);
+    return run_begin_locked(lock, std::forward<BeginFn>(begin_fn));
+  }
+
   mutable std::mutex mutex_;
-  bool alive_{true};
-  Handle event_{};
-  std::deque<Item> results_;
+  mutable std::condition_variable cv_;
+  bool accepting_{true};
+  bool closing_{false};
+  bool deferred_rearm_{false};
+  bool pending_claimed_{false};
+  bool begin_running_{false};
+  int pending_{0};
+  int active_callbacks_{0};
 };
+
+// Runs one IMFAsyncCallback invocation. The callback must obtain the event via
+// EndGetEvent() synchronously before handle_event() and only then let the
+// lifecycle decide whether BeginGetEvent() may be re-issued. Any EndGetEvent()
+// failure (including MF_E_SHUTDOWN) clears the pending request and never
+// re-arms.
+template <typename Event, typename EndGetEventFn, typename HandleEventFn,
+          typename RearmFn>
+bool invoke_mft_event_callback(MftEventLifecycle& lifecycle,
+                               EndGetEventFn&& end_get_event,
+                               HandleEventFn&& handle_event,
+                               RearmFn&& rearm_fn) {
+  const auto entry = lifecycle.enter_callback();
+  struct CallbackExitGuard {
+    MftEventLifecycle* lifecycle;
+    ~CallbackExitGuard() { lifecycle->exit_callback(); }
+  } exit_guard{&lifecycle};
+
+  if (entry != MftEventLifecycle::CallbackEntry::Claimed) {
+    // Every callback must complete EndGetEvent on this thread. Duplicate or
+    // late invocations must never process an event or re-arm.
+    (void)end_get_event();
+    return false;
+  }
+  std::optional<Event> event = end_get_event();
+  const bool event_ok = event.has_value();
+  bool allow_rearm = false;
+  if (event_ok) {
+    allow_rearm = handle_event(*event);
+  }
+  if (entry == MftEventLifecycle::CallbackEntry::Claimed) {
+    (void)lifecycle.finish_callback(true, event_ok, allow_rearm, rearm_fn);
+  }
+  return event_ok;
+}
 
 [[nodiscard]] std::unique_ptr<CaptureEncoder> make_capture_encoder();
 
@@ -311,14 +518,16 @@ struct MonitorLayoutApplyResult {
 };
 
 enum class MftShutdownStep {
-  ReleaseBridge = 0,
-  EndOfStream = 1,
-  EndStreaming = 2,
-  Flush = 3,
-  ReleaseSubInterfaces = 4,
-  ImfShutdown = 5,
-  ReleaseEncoder = 6,
-  ActivateShutdownObject = 7,
+  StopAsyncEvents = 0,
+  DrainAsyncEvents = 1,
+  EndOfStream = 2,
+  EndStreaming = 3,
+  Flush = 4,
+  ReleaseSubInterfaces = 5,
+  ImfShutdown = 6,
+  ReleaseEncoder = 7,
+  ActivateShutdownObject = 8,
+  ReleaseBridge = 9,
 };
 
 // Returns the ordered Media Foundation transform shutdown steps required to

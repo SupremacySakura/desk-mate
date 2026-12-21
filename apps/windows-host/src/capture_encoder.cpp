@@ -8,12 +8,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 
@@ -197,27 +199,40 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     int pool_slot{-1};
   };
 
-  // The MFT invokes IMFAsyncCallback on its own worker thread. The bridge is
-  // shared with the callback so a late notification can never dereference a
-  // destroyed encoder or signal a closed/reused work_event_ handle.
-  struct EventBridge {
-    AsyncEventBridgeState<IMFAsyncResult*, HANDLE> state;
-
-    explicit EventBridge(HANDLE event_handle) : state(event_handle) {}
-
-    ~EventBridge() {
-      state.drain_all([](IMFAsyncResult* result) {
-        if (result != nullptr) {
-          result->Release();
-        }
-      });
+  // One self-owned lifetime for the async MFT event subscription. Both COM
+  // interfaces are held by the callback state until every Invoke() has exited
+  // and the lifecycle barrier has drained; EndGetEvent() is always completed
+  // on the RTWorkQ callback thread. Processed event counts are the only data
+  // handed to the encoder thread; raw IMFAsyncResult pointers never cross
+  // threads.
+  struct MftEventState {
+    MftEventState(IMFMediaEventGenerator* generator, IMFTransform* transform,
+                  IMFDXGIDeviceManager* manager)
+        : event_gen(generator), transform(transform), dxgi_manager(manager) {
+      wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+
+    ~MftEventState() {
+      if (wake_event != nullptr) {
+        (void)CloseHandle(wake_event);
+      }
+    }
+
+    ComPtr<IMFMediaEventGenerator> event_gen;
+    ComPtr<IMFTransform> transform;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager;
+    MftEventLifecycle lifecycle;
+    std::atomic<int> need_input_events{0};
+    std::atomic<int> have_output_events{0};
+    std::atomic<int> error_events{0};
+    std::atomic<long> last_error_hr{0};
+    HANDLE wake_event{nullptr};
   };
 
   class MftEventCallback final : public IMFAsyncCallback {
    public:
-    explicit MftEventCallback(std::shared_ptr<EventBridge> bridge)
-        : bridge_(std::move(bridge)) {}
+    explicit MftEventCallback(std::shared_ptr<MftEventState> state)
+        : state_(std::move(state)) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
                                              void** object) override {
@@ -256,15 +271,49 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* result) override {
-      if (result == nullptr) {
+      auto state = state_;
+      if (result == nullptr || state == nullptr) {
         return S_OK;
       }
-      result->AddRef();
-      const bool enqueued = bridge_->state.try_enqueue_and_signal(
-          result, [](HANDLE h) { (void)SetEvent(h); });
-      if (!enqueued) {
-        result->Release();
-      }
+      (void)invoke_mft_event_callback<ComPtr<IMFMediaEvent>>(
+          state->lifecycle,
+          [&]() -> std::optional<ComPtr<IMFMediaEvent>> {
+            ComPtr<IMFMediaEvent> event;
+            const HRESULT hr =
+                state->event_gen != nullptr
+                    ? state->event_gen->EndGetEvent(result, &event)
+                    : MF_E_SHUTDOWN;
+            if (FAILED(hr) || event == nullptr) {
+              return std::nullopt;
+            }
+            return event;
+          },
+          [&](ComPtr<IMFMediaEvent>& event) {
+            MediaEventType type = MEUnknown;
+            if (SUCCEEDED(event->GetType(&type))) {
+              if (type == METransformNeedInput) {
+                state->need_input_events.fetch_add(1,
+                                                   std::memory_order_acq_rel);
+              } else if (type == METransformHaveOutput) {
+                state->have_output_events.fetch_add(1,
+                                                    std::memory_order_acq_rel);
+              } else if (type == MEError) {
+                HRESULT ev_hr = E_FAIL;
+                (void)event->GetStatus(&ev_hr);
+                state->last_error_hr.store(static_cast<long>(ev_hr),
+                                           std::memory_order_release);
+                state->error_events.fetch_add(1, std::memory_order_acq_rel);
+              }
+            }
+            if (state->wake_event != nullptr) {
+              (void)SetEvent(state->wake_event);
+            }
+            return true;
+          },
+          [&]() {
+            return state->event_gen != nullptr &&
+                   SUCCEEDED(state->event_gen->BeginGetEvent(this, nullptr));
+          });
       return S_OK;
     }
 
@@ -272,8 +321,70 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     ~MftEventCallback() = default;
 
     std::atomic<long> refs_{1};
-    std::shared_ptr<EventBridge> bridge_;
+    std::shared_ptr<MftEventState> state_;
   };
+
+  // Everything that must stay alive until the MFT event callback has drained.
+  // On a bounded-wait timeout this bundle is handed to a detached reaper; it
+  // never captures `this`, so destroying the encoder cannot invalidate it.
+  struct RetiredMftResources {
+    std::shared_ptr<MftEventState> event_state;
+    ComPtr<IMFAsyncCallback> event_callback;
+    ComPtr<IMFTransform> encoder;
+    ComPtr<IMFActivate> encoder_activate;
+    ComPtr<IMFMediaEventGenerator> event_gen;
+    ComPtr<ICodecAPI> codec_api;
+    ComPtr<IMFDXGIDeviceManager> dxgi_manager;
+  };
+
+  static void stash_retired_mft_resources(
+      const std::shared_ptr<RetiredMftResources>& resources) {
+    static std::mutex retired_mutex;
+    static std::vector<std::shared_ptr<RetiredMftResources>> retired_resources;
+    std::lock_guard lock(retired_mutex);
+    retired_resources.push_back(resources);
+  }
+
+  static void finish_retired_mft_resources(
+      const std::shared_ptr<RetiredMftResources>& resources) {
+    if (resources == nullptr) {
+      return;
+    }
+    if (resources->event_state != nullptr) {
+      // The normal path already closed and waited for this barrier. Calling
+      // request_close() here also covers the timeout/reaper path.
+      resources->event_state->lifecycle.request_close();
+      if (!resources->event_state->lifecycle.wait_drained(
+              std::chrono::seconds(30))) {
+        stash_retired_mft_resources(resources);
+        return;
+      }
+    }
+    if (resources->encoder != nullptr) {
+      (void)resources->encoder->ProcessMessage(
+          MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+      (void)resources->encoder->ProcessMessage(
+          MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+      (void)resources->encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    resources->event_gen.Reset();
+    resources->codec_api.Reset();
+    if (resources->encoder != nullptr) {
+      ComPtr<IMFShutdown> mf_shutdown;
+      if (SUCCEEDED(resources->encoder.As(&mf_shutdown)) &&
+          mf_shutdown != nullptr) {
+        (void)mf_shutdown->Shutdown();
+      }
+    }
+    resources->encoder.Reset();
+    resources->event_callback.Reset();
+    resources->event_state.reset();
+    if (resources->encoder_activate != nullptr) {
+      (void)resources->encoder_activate->ShutdownObject();
+      resources->encoder_activate.Reset();
+    }
+    resources->dxgi_manager.Reset();
+  }
 
  public:
   ~DxgiCaptureEncoder() override { stop(); }
@@ -720,7 +831,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
  private:
   void cleanup_resources() {
-    shutdown_encoder_only();
+    (void)shutdown_encoder_only();
     duplication_.Reset();
     output_.Reset();
     factory_.Reset();
@@ -1270,8 +1381,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return false;
   }
 
-  void shutdown_encoder_only() {
-    release_async_event_bridge();
+  bool shutdown_encoder_only() {
+    // Two-phase close: first stop new BeginGetEvent calls and wait for every
+    // outstanding callback to finish EndGetEvent; only after the barrier is
+    // drained may IMFShutdown/Reset/Activate::ShutdownObject run.
+    if (!release_async_event_bridge()) {
+      return false;
+    }
     if (encoder_ != nullptr) {
       (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
       (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -1290,6 +1406,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
     }
     encoder_.Reset();
+    event_state_.reset();
+    event_callback_.Reset();
     if (encoder_activate_ != nullptr) {
       (void)encoder_activate_->ShutdownObject();
       encoder_activate_.Reset();
@@ -1302,10 +1420,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     submitted_timestamps_us_.clear();
     awaiting_forced_idr_ = false;
     forced_idr_submitted_at_ = {};
+    return true;
   }
 
   bool try_activate_encoder(IMFActivate* activate, std::string& error) {
-    shutdown_encoder_only();
+    if (!shutdown_encoder_only()) {
+      error = "previous async MFT callback still draining";
+      return false;
+    }
 
     std::string mft_name = "MF-MFT";
     wchar_t* fname = nullptr;
@@ -1339,7 +1461,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     auto abort_activate = [&](std::string msg) {
       error = std::move(msg);
       const bool activate_owned = (encoder_activate_.Get() == activate);
-      shutdown_encoder_only();
+      (void)shutdown_encoder_only();
       if (!activate_owned && activate != nullptr) {
         (void)activate->ShutdownObject();
       }
@@ -4639,88 +4761,116 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         event_gen_ == nullptr) {
       return false;
     }
-    if (event_bridge_ == nullptr) {
-      event_bridge_ = std::make_shared<EventBridge>(work_event_.get());
-    }
-    if (!async_event_armed_) {
-      if (event_callback_ == nullptr) {
-        event_callback_.Attach(new MftEventCallback(event_bridge_));
-      }
-      const HRESULT arm_hr =
-          event_gen_->BeginGetEvent(event_callback_.Get(), nullptr);
-      if (FAILED(arm_hr)) {
+    if (event_state_ == nullptr) {
+      auto state = std::make_shared<MftEventState>(
+          event_gen_.Get(), encoder_.Get(), dxgi_manager_.Get());
+      if (state->wake_event == nullptr) {
         return false;
       }
-      async_event_armed_ = true;
+      event_state_ = std::move(state);
+    }
+    if (event_callback_ == nullptr) {
+      event_callback_.Attach(new MftEventCallback(event_state_));
+    }
+    const auto begin_result = event_state_->lifecycle.begin([&]() {
+      return SUCCEEDED(event_gen_->BeginGetEvent(event_callback_.Get(), nullptr));
+    });
+    if (begin_result == MftEventLifecycle::BeginResult::Closed ||
+        begin_result == MftEventLifecycle::BeginResult::BeginFailed) {
+      return false;
     }
     bool processed = false;
-    while (running_.load(std::memory_order_acquire)) {
-      const auto popped = event_bridge_->state.pop_front();
-      if (!popped.has_value()) {
-        break;
-      }
-      IMFAsyncResult* pending_result = *popped;
-      ComPtr<IMFAsyncResult> result;
-      result.Attach(pending_result);
-      ComPtr<IMFMediaEvent> event;
-      const HRESULT hr = event_gen_->EndGetEvent(result.Get(), &event);
-      async_event_armed_ = false;
-      // Re-arm immediately: the MFT stops posting notifications (and the
-      // stream stalls) until BeginGetEvent is called again.
-      if (running_.load(std::memory_order_acquire) &&
-          SUCCEEDED(event_gen_->BeginGetEvent(event_callback_.Get(), nullptr))) {
-        async_event_armed_ = true;
-      }
-      if (!running_.load(std::memory_order_acquire)) {
-        // stop() is waiting for this thread: hand the async result back so the
-        // callback object can be released cleanly.
-        break;
-      }
-      if (FAILED(hr) || event == nullptr) {
-        break;
+    int need = event_state_->need_input_events.exchange(
+        0, std::memory_order_acq_rel);
+    if (need > 0) {
+      need_input_count_.fetch_add(need, std::memory_order_acq_rel);
+      processed = true;
+    }
+    int outputs = event_state_->have_output_events.exchange(
+        0, std::memory_order_acq_rel);
+    while (outputs-- > 0 && running_.load(std::memory_order_acquire)) {
+      // Drain first, retire second: the input texture is only guaranteed to
+      // be free once ProcessOutput has handed the encoded sample back.
+      if (drain_output(timestamp_us)) {
+        release_inflight_slot();
       }
       processed = true;
-      MediaEventType type = MEUnknown;
-      if (SUCCEEDED(event->GetType(&type))) {
-        if (type == METransformNeedInput) {
-          need_input_count_.fetch_add(1, std::memory_order_acq_rel);
-        } else if (type == METransformHaveOutput) {
-          // Drain first, retire second: the input texture is only guaranteed
-          // to be free once ProcessOutput has handed the encoded sample back.
-          // Retiring before the drain let the capture thread reuse a texture
-          // the GPU was still reading.
-          if (drain_output(timestamp_us)) {
-            release_inflight_slot();
-          }
-        } else if (type == MEError) {
-          HRESULT ev_hr = E_FAIL;
-          (void)event->GetStatus(&ev_hr);
-          last_encode_error_ = "async MFT MEError: " + hex_hr(ev_hr);
-          ++consecutive_process_input_errors_;
-          if (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
-              consecutive_process_input_errors_ >= 5) {
-            (void)fallback_to_sync_encoder();
-          }
-          return processed;
-        }
+    }
+    const int errors =
+        event_state_->error_events.exchange(0, std::memory_order_acq_rel);
+    if (errors > 0) {
+      const HRESULT ev_hr = static_cast<HRESULT>(
+          event_state_->last_error_hr.load(std::memory_order_acquire));
+      last_encode_error_ = "async MFT MEError: " + hex_hr(ev_hr);
+      consecutive_process_input_errors_ += errors;
+      if (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
+          consecutive_process_input_errors_ >= 5) {
+        (void)fallback_to_sync_encoder();
       }
+      processed = true;
     }
     return processed;
   }
 
-  void release_async_event_bridge() {
-    if (event_bridge_ != nullptr) {
-      event_bridge_->state.revoke(
-          [](HANDLE h) { (void)SetEvent(h); },
-          [](IMFAsyncResult* result) {
-            if (result != nullptr) {
-              result->Release();
-            }
-          });
+  bool release_async_event_bridge() {
+    if (event_state_ == nullptr) {
+      event_callback_.Reset();
+      return true;
     }
-    async_event_armed_ = false;
+    constexpr auto kDrainTimeout = std::chrono::milliseconds(2000);
+    const bool closed =
+        event_state_->lifecycle.close_and_wait(kDrainTimeout);
+    if (!closed) {
+      // Do not block the UI/capture thread forever and never destroy a COM
+      // object RTWorkQ may still call. Hand every MFT-related reference to a
+      // self-contained reaper that finishes the shutdown after the callback
+      // actually exits.
+      auto retired = std::make_shared<RetiredMftResources>();
+      retired->event_state = std::move(event_state_);
+      retired->event_callback = std::move(event_callback_);
+      retired->encoder = std::move(encoder_);
+      retired->encoder_activate = std::move(encoder_activate_);
+      retired->event_gen = std::move(event_gen_);
+      retired->dxgi_manager = std::move(dxgi_manager_);
+      {
+        std::lock_guard lock(codec_api_mutex_);
+        retired->codec_api = std::move(codec_api_);
+        last_applied_dynamic_bitrate_kbps_ = 0;
+      }
+      dxgi_reset_token_ = 0;
+      {
+        std::lock_guard lock(pool_mutex_);
+        submitted_slots_.clear();
+        unretired_outputs_ = 0;
+        cached_slot_ = -1;
+        pool_starved_since_ = {};
+        pool_ready_ = false;
+      }
+      is_async_mft_.store(false, std::memory_order_release);
+      d3d11_encoder_aware_.store(false, std::memory_order_release);
+      capture_gpu_enabled_.store(false, std::memory_order_release);
+      need_input_count_.store(0, std::memory_order_release);
+      encode_pts_index_ = 0;
+      submitted_timestamps_us_.clear();
+      awaiting_forced_idr_ = false;
+      forced_idr_submitted_at_ = {};
+      try {
+        std::thread([retired]() {
+          const HRESULT com_hr =
+              CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+          finish_retired_mft_resources(retired);
+          if (SUCCEEDED(com_hr)) {
+            CoUninitialize();
+          }
+        }).detach();
+      } catch (...) {
+        stash_retired_mft_resources(retired);
+      }
+      return false;
+    }
+    event_state_.reset();
     event_callback_.Reset();
-    event_bridge_.reset();
+    return true;
   }
 
   bool fallback_to_sync_encoder() {
@@ -5327,9 +5477,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::unique_ptr<void, EventHandleDeleter> work_event_;
   std::unique_ptr<void, EventHandleDeleter> capture_wait_event_;
   std::unique_ptr<void, EventHandleDeleter> pacing_timer_;
-  std::shared_ptr<EventBridge> event_bridge_;
+  std::shared_ptr<MftEventState> event_state_;
   ComPtr<IMFAsyncCallback> event_callback_;
-  bool async_event_armed_{false};
   std::chrono::steady_clock::time_point last_duplication_retry_{};
   std::atomic<bool> reopen_now_{false};
   int access_denied_streak_{0};
