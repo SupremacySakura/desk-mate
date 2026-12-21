@@ -274,6 +274,10 @@ export struct HomeView {
   @State private addProbing: boolean = false;
   @State private addProbeStatus: string = '';
   @State private addProbeSuccess: boolean = false;
+  private addSheetGen: number = 0;
+  private addProbeGen: number = 0;
+  private addProbedIp: string = '';
+  private componentAlive: boolean = true;
 
   @State private pickerCard: ComputerCardModel | undefined = undefined;
 
@@ -291,7 +295,17 @@ export struct HomeView {
   onRemoveRecentHost: (host: HostDeviceItem) => void = () => {};
 
   aboutToAppear(): void {
+    this.componentAlive = true;
     this.syncCards();
+  }
+
+  aboutToDisappear(): void {
+    this.componentAlive = false;
+    this.addSheetOpen = false;
+    this.addSheetGen += 1;
+    this.addProbeGen += 1;
+    this.addProbing = false;
+    this.addProbedIp = '';
   }
 
   private onCardInputsChanged(): void {
@@ -493,19 +507,53 @@ export struct HomeView {
   }
 
   private openAddSheet(ip: string = '', port: number = 19820, fingerprint: string = '', title: string = ''): void {
+    this.addSheetGen += 1;
+    this.addProbeGen += 1;
+    const trimmedIp: string = ip.trim();
+    const trimmedFp: string = fingerprint.trim();
+    const trimmedTitle: string = title.trim();
     this.addIpDraft = ip;
     this.addPortDraft = port > 0 ? `${port}` : '19820';
     this.addPinDraft = '';
-    this.addExpectedFingerprint = fingerprint;
-    this.addHostTitle = title;
+    this.addExpectedFingerprint = trimmedFp;
+    this.addHostTitle = trimmedTitle;
+    this.addProbedIp = (trimmedIp.length > 0 && (trimmedFp.length > 0 || trimmedTitle.length > 0)) ? trimmedIp : '';
     this.addProbing = false;
     this.addProbeStatus = '';
     this.addProbeSuccess = false;
     this.addSheetOpen = true;
   }
 
+  private closeAddSheet(): void {
+    this.addSheetOpen = false;
+    this.addSheetGen += 1;
+    this.addProbeGen += 1;
+    this.addProbing = false;
+    this.addProbeStatus = '';
+    this.addProbeSuccess = false;
+    this.addProbedIp = '';
+    this.addExpectedFingerprint = '';
+    this.addHostTitle = '';
+  }
+
+  private handleAddIpChange(val: string): void {
+    const prevTrimmed: string = this.addIpDraft.trim();
+    const nextTrimmed: string = val.trim();
+    this.addIpDraft = val;
+    if (nextTrimmed !== prevTrimmed) {
+      this.addPortDraft = '19820';
+      this.addExpectedFingerprint = '';
+      this.addHostTitle = '';
+      this.addProbedIp = '';
+      this.addProbeStatus = '';
+      this.addProbeSuccess = false;
+      this.addProbeGen += 1;
+      this.addProbing = false;
+    }
+  }
+
   private async runManualProbe(): Promise<void> {
-    if (this.addProbing) {
+    if (this.addProbing || !this.addSheetOpen || !this.componentAlive) {
       return;
     }
     const targetIp: string = this.addIpDraft.trim();
@@ -514,34 +562,48 @@ export struct HomeView {
       this.addProbeStatus = '请先输入私有局域网或 Tailscale IP';
       return;
     }
+    const sheetGen: number = this.addSheetGen;
+    this.addProbeGen += 1;
+    const probeGen: number = this.addProbeGen;
+    const isCurrent = (): boolean =>
+      this.componentAlive &&
+      this.addSheetOpen &&
+      sheetGen === this.addSheetGen &&
+      probeGen === this.addProbeGen &&
+      this.addIpDraft.trim() === targetIp;
     this.addProbing = true;
     this.addProbeSuccess = false;
     this.addProbeStatus = `正在向 ${targetIp} 发送单播探测 (UDP 19822)…`;
     try {
       const hosts: Array<DiscoveredLanHost> = await this.onProbeLanHost(targetIp);
-      if (this.addIpDraft.trim() !== targetIp) {
+      if (!isCurrent()) {
         return;
       }
       if (hosts.length > 0) {
         const hit: DiscoveredLanHost = hosts[0];
         this.addPortDraft = `${hit.tcpPort}`;
-        if (hit.fingerprint.length > 0) {
-          this.addExpectedFingerprint = hit.fingerprint;
-        }
-        if (hit.hostName.length > 0) {
-          this.addHostTitle = hit.hostName;
-        }
+        this.addProbedIp = hit.ip.trim();
+        this.addExpectedFingerprint = hit.fingerprint.trim();
+        this.addHostTitle = hit.hostName.trim();
         this.addProbeSuccess = true;
         this.addProbeStatus = `已探测到 ${hit.hostName}（${hit.ip}:${hit.tcpPort} · ${hit.trusted ? '已配对' : '待配对'}）`;
       } else {
+        this.addProbedIp = '';
+        this.addExpectedFingerprint = '';
+        this.addHostTitle = '';
         this.addProbeSuccess = false;
         this.addProbeStatus = '未收到该 IP 的探测响应，仍可直接尝试连接';
       }
     } catch (_err) {
+      if (!isCurrent()) {
+        return;
+      }
       this.addProbeSuccess = false;
       this.addProbeStatus = '探测失败，请检查网络或直接尝试连接';
     } finally {
-      this.addProbing = false;
+      if (isCurrent()) {
+        this.addProbing = false;
+      }
     }
   }
 
@@ -550,8 +612,8 @@ export struct HomeView {
     const portNum: number = parseInt(this.addPortDraft.trim(), 10);
     const port: number = Number.isFinite(portNum) && portNum > 0 && portNum <= 65535 ? portNum : 19820;
     const pin: string = this.addPinDraft.trim();
-    const fp: string = this.addExpectedFingerprint.trim();
-    this.addSheetOpen = false;
+    const fp: string = ip === this.addProbedIp ? this.addExpectedFingerprint.trim() : '';
+    this.closeAddSheet();
     this.onConnectLanHost(ip, port, pin, fp);
   }
 
@@ -655,7 +717,7 @@ export struct HomeView {
         .height('100%')
         .backgroundColor('#66000000')
         .onClick(() => {
-          this.addSheetOpen = false;
+          this.closeAddSheet();
         })
 
       Column({ space: 14 }) {
@@ -672,7 +734,7 @@ export struct HomeView {
           .height(32)
           .backgroundColor(this.theme().well)
           .onClick(() => {
-            this.addSheetOpen = false;
+            this.closeAddSheet();
           })
         }
         .width('100%')
@@ -692,7 +754,7 @@ export struct HomeView {
               .borderRadius(12)
               .padding({ left: 12, right: 12 })
               .onChange((val: string) => {
-                this.addIpDraft = val;
+                this.handleAddIpChange(val);
               })
 
             TextInput({ placeholder: '端口', text: this.addPortDraft })
@@ -776,7 +838,7 @@ export struct HomeView {
           .backgroundColor(this.theme().well)
           .borderRadius(12)
           .onClick(() => {
-            this.addSheetOpen = false;
+            this.closeAddSheet();
             this.onScanLanQr();
           })
 

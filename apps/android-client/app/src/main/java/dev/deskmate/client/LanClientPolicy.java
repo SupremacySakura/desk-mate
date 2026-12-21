@@ -73,6 +73,134 @@ final class LanClientPolicy {
         }
     }
 
+    /**
+     * Pure-Java state machine guarding manual LAN unicast probes against stale
+     * callbacks, dialog close/reopen races, Activity teardown, and IP edits.
+     */
+    static final class ManualLanProbeState {
+        private long requestGen;
+        private boolean dialogOpen;
+        private boolean probing;
+        private long activeProbeGen;
+        private String activeProbeIp = "";
+        private String boundIp = "";
+        private int boundPort = DEFAULT_TCP_PORT;
+        private String boundFingerprint = "";
+        private String boundHostName = "";
+
+        private static String norm(String raw) {
+            return raw != null ? raw.trim() : "";
+        }
+
+        void onDialogOpened(String prefillIp, int prefillPort, String prefillTitle) {
+            requestGen++;
+            dialogOpen = true;
+            probing = false;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            final String ip = norm(prefillIp);
+            final String title = norm(prefillTitle);
+            if (!ip.isEmpty() && !title.isEmpty()) {
+                boundIp = ip;
+                boundPort = prefillPort > 0 && prefillPort <= 65535 ? prefillPort : DEFAULT_TCP_PORT;
+                boundFingerprint = "";
+                boundHostName = title;
+            } else {
+                clearBoundMetadata();
+            }
+        }
+
+        void onDialogClosed() {
+            dialogOpen = false;
+            probing = false;
+            requestGen++;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            clearBoundMetadata();
+        }
+
+        boolean onIpChanged(String newRawIp) {
+            final String nextIp = norm(newRawIp);
+            final boolean changedFromBound = !boundIp.isEmpty() && !boundIp.equals(nextIp);
+            final boolean changedFromActive = probing && !activeProbeIp.equals(nextIp);
+            if (changedFromBound || changedFromActive) {
+                clearBoundMetadata();
+                probing = false;
+                requestGen++;
+                activeProbeGen = 0L;
+                activeProbeIp = "";
+                return true;
+            }
+            return false;
+        }
+
+        long beginProbe(String rawIp) {
+            final String ip = norm(rawIp);
+            if (!dialogOpen || ip.isEmpty()) {
+                return 0L;
+            }
+            requestGen++;
+            probing = true;
+            activeProbeGen = requestGen;
+            activeProbeIp = ip;
+            return activeProbeGen;
+        }
+
+        boolean canApplyProbeResult(long token, String currentRawIp) {
+            if (!dialogOpen || token <= 0L || token != requestGen || token != activeProbeGen) {
+                return false;
+            }
+            return activeProbeIp.equals(norm(currentRawIp));
+        }
+
+        boolean applyProbeResult(long token, String currentRawIp, LanHostEntry hit) {
+            if (!canApplyProbeResult(token, currentRawIp)) {
+                return false;
+            }
+            probing = false;
+            activeProbeGen = 0L;
+            activeProbeIp = "";
+            if (hit != null) {
+                boundIp = norm(hit.ip);
+                boundPort = hit.port > 0 && hit.port <= 65535 ? hit.port : DEFAULT_TCP_PORT;
+                boundFingerprint = norm(hit.fingerprint);
+                boundHostName = norm(hit.hostName);
+            } else {
+                clearBoundMetadata();
+            }
+            return true;
+        }
+
+        boolean isProbing() {
+            return probing;
+        }
+
+        String getBoundIp() {
+            return boundIp;
+        }
+
+        int getBoundPort() {
+            return boundPort;
+        }
+
+        String getBoundFingerprintFor(String submittedRawIp) {
+            final String ip = norm(submittedRawIp);
+            return (!boundIp.isEmpty() && boundIp.equals(ip)) ? boundFingerprint : "";
+        }
+
+        String getBoundHostNameFor(String submittedRawIp) {
+            final String ip = norm(submittedRawIp);
+            return (!boundIp.isEmpty() && boundIp.equals(ip)) ? boundHostName : "";
+        }
+
+        private void clearBoundMetadata() {
+            boundIp = "";
+            boundPort = DEFAULT_TCP_PORT;
+            boundFingerprint = "";
+            boundHostName = "";
+        }
+    }
+
     private LanClientPolicy() {}
 
     static String normalizeOsTag(String raw) {

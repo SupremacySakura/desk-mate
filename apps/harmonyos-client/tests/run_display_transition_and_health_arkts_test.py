@@ -1490,6 +1490,10 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
     lan_mgr_src = (ETS_ROOT / "deskmate" / "LanConnectionManager.ets").read_text(encoding="utf-8")
     if "this.activeTransport === 'lan_connecting'" not in home_view_src or "'正在连接…'" not in home_view_src:
         raise AssertionError("HomeView.ets must show '正在连接…' during lan_connecting")
+    if "aboutToDisappear()" not in home_view_src or "this.componentAlive = false" not in home_view_src:
+        raise AssertionError("HomeView.ets missing aboutToDisappear lifecycle guard")
+    if "if (this.isDisappeared) {\n      return [];\n    }" not in index_src:
+        raise AssertionError("Index.ets handleProbeLanHost missing isDisappeared early return")
     if "ProbeLanHostJson" not in DEVICE_ENGINE_HPP.read_text(encoding="utf-8"):
         raise AssertionError("device_engine.hpp missing ProbeLanHostJson")
     if "ProbeLanHostJson" not in DEVICE_ENGINE_CPP.read_text(encoding="utf-8"):
@@ -1509,6 +1513,28 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
     lan_tailscale_js = re.sub(r"\bexport\s+", "", lan_tailscale_js)
     lan_tailscale_js = re.sub(r"\)\s*:\s*(?:boolean|string)\s*\{", ") {", lan_tailscale_js)
     lan_tailscale_js = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:\s*(?:Array<string>|Array<number>|(?:string|number|boolean)\b)", r"\1", lan_tailscale_js)
+
+    # Extract real HomeView.ets manual probe lifecycle methods and test async races.
+    hv_methods = []
+    for method_pat in [
+        r"(  aboutToDisappear\(\): void \{\n.*?\n  \})",
+        r"(  private openAddSheet\(.*?  \})",
+        r"(  private closeAddSheet\(\): void \{\n.*?\n  \})",
+        r"(  private handleAddIpChange\(val: string\): void \{\n.*?\n  \})",
+        r"(  private async runManualProbe\(\): Promise<void> \{\n.*?\n  \})",
+        r"(  private submitAddLanHost\(\): void \{\n.*?\n  \})",
+    ]:
+        m = re.search(method_pat, home_view_src, re.DOTALL)
+        if not m:
+            raise AssertionError(f"Could not extract HomeView method matching {method_pat}")
+        m_js = m.group(1)
+        m_js = re.sub(r"\bprivate\s+", "", m_js)
+        m_js = re.sub(r"\)\s*:\s*(?:Promise<void>|void|boolean|string)\s*\{", ") {", m_js)
+        m_js = re.sub(r"([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:\s*(?:Array<DiscoveredLanHost>|(?:DiscoveredLanHost|string|number|boolean)\b)", r"\1", m_js)
+        m_js = re.sub(r"\)\s*:\s*boolean\s*=>", ") =>", m_js)
+        hv_methods.append(m_js)
+    home_view_probe_js = "class HomeViewProbeHarness {\n" + "\n".join(hv_methods) + "\n}\n"
+
     lan_tailscale_test_js = r"""
 {
   check(isCgnatTailscaleIpv4('100.64.0.0') === true, 'ts_cgnat_lo', 'expected true');
@@ -1524,6 +1550,147 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
   check(lanErrorDisplayMessage('connect_failed', 'connect_refused', '192.168.1.2').indexOf('拒绝连接') >= 0, 'lan_err_refused', 'expected refused hint');
   check(lanErrorDisplayMessage('connect_failed', 'connect_permission_denied', '192.168.1.2').indexOf('受限') >= 0, 'lan_err_perm', 'expected permission hint');
 }
+
+function makeDeferred() {
+  let resolveFn = null;
+  let rejectFn = null;
+  const promise = new Promise(function(res, rej) {
+    resolveFn = res;
+    rejectFn = rej;
+  });
+  return { promise: promise, resolve: resolveFn, reject: rejectFn };
+}
+
+function makeHomeViewHarness(probeImpl) {
+  const h = new HomeViewProbeHarness();
+  h.componentAlive = true;
+  h.addSheetOpen = false;
+  h.addIpDraft = '';
+  h.addPortDraft = '19820';
+  h.addPinDraft = '';
+  h.addExpectedFingerprint = '';
+  h.addHostTitle = '';
+  h.addProbing = false;
+  h.addProbeStatus = '';
+  h.addProbeSuccess = false;
+  h.addSheetGen = 0;
+  h.addProbeGen = 0;
+  h.addProbedIp = '';
+  h.submitted = [];
+  h.onConnectLanHost = function(ip, port, pin, fp) {
+    h.submitted.push({ ip: ip, port: port, pin: pin, fp: fp });
+  };
+  h.onProbeLanHost = probeImpl;
+  return h;
+}
+
+const flushMicrotasks = async function() {
+  for (let i = 0; i < 6; i++) {
+    await Promise.resolve();
+  }
+};
+
+const runHomeViewAsyncProbeTests = async function() {
+  // 1. Close & reopen same IP: new probe resolves first, old probe resolves second -> old must NOT overwrite.
+  {
+    const dOld = makeDeferred();
+    const dNew = makeDeferred();
+    let callIdx = 0;
+    const h = makeHomeViewHarness(function() {
+      callIdx += 1;
+      return callIdx === 1 ? dOld.promise : dNew.promise;
+    });
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    const pOld = h.runManualProbe();
+    h.closeAddSheet();
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    const pNew = h.runManualProbe();
+    dNew.resolve([{ ip: '100.88.1.1', tcpPort: 19901, hostName: 'NewHost', fingerprint: 'fp-new', trusted: true }]);
+    await pNew;
+    dOld.resolve([{ ip: '100.88.1.1', tcpPort: 19999, hostName: 'OldHost', fingerprint: 'fp-old', trusted: false }]);
+    await pOld;
+    check(h.addPortDraft === '19901', 'hv_reopen_port_kept', h.addPortDraft);
+    check(h.addExpectedFingerprint === 'fp-new', 'hv_reopen_fp_kept', h.addExpectedFingerprint);
+    check(h.addHostTitle === 'NewHost', 'hv_reopen_title_kept', h.addHostTitle);
+    check(h.addProbeStatus.indexOf('NewHost') >= 0, 'hv_reopen_status_kept', h.addProbeStatus);
+    check(h.addProbing === false, 'hv_reopen_probing_done', String(h.addProbing));
+  }
+
+  // 2. Old probe finally returns while new probe is still pending -> addProbing MUST remain true.
+  {
+    const dOld = makeDeferred();
+    const dNew = makeDeferred();
+    let callIdx = 0;
+    const h = makeHomeViewHarness(function() {
+      callIdx += 1;
+      return callIdx === 1 ? dOld.promise : dNew.promise;
+    });
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    const pOld = h.runManualProbe();
+    h.closeAddSheet();
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    const pNew = h.runManualProbe();
+    dOld.resolve([{ ip: '100.88.1.1', tcpPort: 19999, hostName: 'OldHost', fingerprint: 'fp-old', trusted: false }]);
+    await pOld;
+    await flushMicrotasks();
+    check(h.addProbing === true, 'hv_old_finally_keeps_new_probing', String(h.addProbing));
+    check(h.addExpectedFingerprint === '', 'hv_old_result_blocked_during_new', h.addExpectedFingerprint);
+    dNew.resolve([{ ip: '100.88.1.1', tcpPort: 19902, hostName: 'LiveHost', fingerprint: 'fp-live', trusted: true }]);
+    await pNew;
+    check(h.addProbing === false, 'hv_new_finally_clears_probing', String(h.addProbing));
+    check(h.addExpectedFingerprint === 'fp-live', 'hv_new_result_applied', h.addExpectedFingerprint);
+  }
+
+  // 3. Component aboutToDisappear before old probe resolves -> zero state writes.
+  {
+    const d = makeDeferred();
+    const h = makeHomeViewHarness(function() { return d.promise; });
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    const p = h.runManualProbe();
+    h.aboutToDisappear();
+    const statusBefore = h.addProbeStatus;
+    const portBefore = h.addPortDraft;
+    d.resolve([{ ip: '100.88.1.1', tcpPort: 20001, hostName: 'GhostHost', fingerprint: 'fp-ghost', trusted: true }]);
+    await p;
+    check(h.addPortDraft === portBefore, 'hv_disappear_no_port_write', h.addPortDraft);
+    check(h.addExpectedFingerprint === '', 'hv_disappear_no_fp_write', h.addExpectedFingerprint);
+    check(h.addHostTitle === '', 'hv_disappear_no_title_write', h.addHostTitle);
+    check(h.addProbeStatus === statusBefore, 'hv_disappear_no_status_write', h.addProbeStatus);
+    check(h.addProbedIp === '', 'hv_disappear_no_probed_ip_write', h.addProbedIp);
+  }
+
+  // 4. Probe A succeeds, edit IP to B -> port/fp/title/status cleared & submit B carries empty fp.
+  {
+    const h = makeHomeViewHarness(function() {
+      return Promise.resolve([{ ip: '100.88.1.1', tcpPort: 19888, hostName: 'HostA', fingerprint: 'fp-aaa', trusted: true }]);
+    });
+    h.openAddSheet('100.88.1.1', 19820, '', '');
+    await h.runManualProbe();
+    check(h.addPortDraft === '19888', 'hv_edit_a_port_set', h.addPortDraft);
+    check(h.addExpectedFingerprint === 'fp-aaa', 'hv_edit_a_fp_set', h.addExpectedFingerprint);
+    h.handleAddIpChange('100.88.2.2');
+    check(h.addPortDraft === '19820', 'hv_edit_b_port_reset', h.addPortDraft);
+    check(h.addExpectedFingerprint === '', 'hv_edit_b_fp_cleared', h.addExpectedFingerprint);
+    check(h.addHostTitle === '', 'hv_edit_b_title_cleared', h.addHostTitle);
+    check(h.addProbeStatus === '', 'hv_edit_b_status_cleared', h.addProbeStatus);
+    check(h.addProbedIp === '', 'hv_edit_b_probed_ip_cleared', h.addProbedIp);
+    h.submitAddLanHost();
+    check(h.submitted.length === 1 && h.submitted[0].ip === '100.88.2.2' && h.submitted[0].fp === '', 'hv_edit_b_submit_empty_fp', JSON.stringify(h.submitted));
+  }
+};
+runHomeViewAsyncProbeTests().then(function() {
+  if (failures > 0) {
+    print("FAIL async: " + failures + " assertion(s) failed");
+    if (typeof process !== "undefined") process.exit(1);
+    if (typeof quit === "function") quit(1);
+  } else {
+    print("PASS: HomeView async probe lifecycle & stale callback tests passed");
+  }
+}, function(err) {
+  print("FAIL async exception: " + String(err));
+  if (typeof process !== "undefined") process.exit(1);
+  if (typeof quit === "function") quit(1);
+});
 """
 
     full_js = (
@@ -1541,6 +1708,8 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         + display_keyboard_helper_js
         + "\n"
         + lan_tailscale_js
+        + "\n"
+        + home_view_probe_js
         + "\n"
         + JS_TEST_BODY
         + "\n"

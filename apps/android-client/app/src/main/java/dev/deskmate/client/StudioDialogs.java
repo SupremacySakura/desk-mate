@@ -47,8 +47,13 @@ final class StudioDialogs {
         void onResult(LanClientPolicy.LanHostEntry host);
     }
 
+    interface ProbeGate {
+        boolean isDialogShowing();
+        String getCurrentIp();
+    }
+
     interface ProbeHostCallback {
-        void onProbe(String ip, ProbeResultListener listener);
+        void onProbe(long token, String ip, ProbeGate gate, ProbeResultListener listener);
     }
 
     interface ResolutionCallback {
@@ -626,7 +631,8 @@ final class StudioDialogs {
                                     String prefillTitle,
                                     ManualConnectCallback onSubmit,
                                     Runnable onScanQr) {
-        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle, onSubmit, onScanQr, null);
+        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle,
+            onSubmit, onScanQr, null, null);
     }
 
     static void showLanManualDialog(Activity activity,
@@ -637,9 +643,26 @@ final class StudioDialogs {
                                     ManualConnectCallback onSubmit,
                                     Runnable onScanQr,
                                     ProbeHostCallback onProbe) {
+        showLanManualDialog(activity, palette, prefillIp, prefillPort, prefillTitle,
+            onSubmit, onScanQr, onProbe, null);
+    }
+
+    static void showLanManualDialog(Activity activity,
+                                    StudioDrawables.Palette palette,
+                                    String prefillIp,
+                                    int prefillPort,
+                                    String prefillTitle,
+                                    ManualConnectCallback onSubmit,
+                                    Runnable onScanQr,
+                                    ProbeHostCallback onProbe,
+                                    LanClientPolicy.ManualLanProbeState externalProbeState) {
+        final LanClientPolicy.ManualLanProbeState probeState =
+            externalProbeState != null ? externalProbeState : new LanClientPolicy.ManualLanProbeState();
+        probeState.onDialogOpened(prefillIp, prefillPort, prefillTitle);
         final Dialog dialog = new Dialog(activity);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
+        dialog.setOnDismissListener(d -> probeState.onDialogClosed());
 
         final LinearLayout sheet = new LinearLayout(activity);
         sheet.setOrientation(LinearLayout.VERTICAL);
@@ -711,6 +734,32 @@ final class StudioDialogs {
             UiModels.dp(activity, 96f), UiModels.dp(activity, 44f)));
         sheet.addView(addrRow, UiModels.bottomMarginLp(activity, onProbe != null ? 8f : 14f));
 
+        final TextView[] probeBtnRef = new TextView[1];
+        final TextView[] probeStatusRef = new TextView[1];
+        ipEdit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                final String nextText = s != null ? s.toString() : "";
+                if (probeState.onIpChanged(nextText)) {
+                    titleTv.setText("添加局域网电脑");
+                    portEdit.setText(String.valueOf(LanClientPolicy.DEFAULT_TCP_PORT));
+                    if (probeBtnRef[0] != null) {
+                        probeBtnRef[0].setEnabled(true);
+                        probeBtnRef[0].setText("探测");
+                    }
+                    if (probeStatusRef[0] != null) {
+                        probeStatusRef[0].setText("");
+                    }
+                }
+            }
+        });
+
         if (onProbe != null) {
             final LinearLayout probeRow = new LinearLayout(activity);
             probeRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -733,6 +782,7 @@ final class StudioDialogs {
                 ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 30f));
             probeBtnLp.rightMargin = UiModels.dp(activity, 8f);
             probeRow.addView(probeBtn, probeBtnLp);
+            probeBtnRef[0] = probeBtn;
 
             final TextView probeStatusTv = new TextView(activity);
             probeStatusTv.setText("");
@@ -741,41 +791,55 @@ final class StudioDialogs {
             probeStatusTv.setMaxLines(2);
             probeRow.addView(probeStatusTv, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            probeStatusRef[0] = probeStatusTv;
 
-            final boolean[] probing = new boolean[] { false };
+            final ProbeGate gate = new ProbeGate() {
+                @Override
+                public boolean isDialogShowing() {
+                    return dialog.isShowing();
+                }
+
+                @Override
+                public String getCurrentIp() {
+                    return ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+                }
+            };
+
             probeBtn.setOnClickListener(v -> {
-                if (probing[0]) {
+                if (probeState.isProbing()) {
                     return;
                 }
-                final String targetIp = ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
+                final String targetIp = gate.getCurrentIp();
                 if (targetIp.isEmpty()) {
                     probeStatusTv.setTextColor(palette.inkSecondary);
                     probeStatusTv.setText("请先输入私有局域网或 Tailscale IP");
                     return;
                 }
-                probing[0] = true;
+                final long token = probeState.beginProbe(targetIp);
+                if (token <= 0L) {
+                    return;
+                }
                 probeBtn.setEnabled(false);
                 probeBtn.setText("探测中…");
                 probeStatusTv.setTextColor(palette.inkSecondary);
                 probeStatusTv.setText("正在向 " + targetIp + " 发送单播探测 (UDP 19822)…");
-                onProbe.onProbe(targetIp, host -> {
+                onProbe.onProbe(token, targetIp, gate, host -> {
                     if (!dialog.isShowing()) {
                         return;
                     }
-                    probing[0] = false;
-                    probeBtn.setEnabled(true);
-                    probeBtn.setText("探测");
-                    final String currentIp = ipEdit.getText() != null ? ipEdit.getText().toString().trim() : "";
-                    if (!targetIp.equals(currentIp)) {
+                    final String currentIp = gate.getCurrentIp();
+                    if (!probeState.canApplyProbeResult(token, currentIp) && probeState.isProbing()) {
                         return;
                     }
-                    if (host != null) {
+                    probeBtn.setEnabled(true);
+                    probeBtn.setText("探测");
+                    if (host != null && targetIp.equals(currentIp)) {
                         portEdit.setText(String.valueOf(host.port));
                         titleTv.setText("配对 " + host.hostName);
                         probeStatusTv.setTextColor(palette.positive);
                         probeStatusTv.setText("已探测到 " + host.hostName + "（" + host.ip + ":" + host.port
                             + " · " + (host.trusted ? "已配对" : "待配对") + "）");
-                    } else {
+                    } else if (targetIp.equals(currentIp)) {
                         probeStatusTv.setTextColor(palette.inkSecondary);
                         probeStatusTv.setText("未收到该 IP 的探测响应，仍可直接尝试连接");
                     }
@@ -870,10 +934,10 @@ final class StudioDialogs {
                 Toast.makeText(activity, "配对码需为 6 位数字或留空", Toast.LENGTH_SHORT).show();
                 return;
             }
-            dialog.dismiss();
             if (onSubmit != null) {
                 onSubmit.onSubmit(ip, port, pin);
             }
+            dialog.dismiss();
         };
 
         final TextView connectBtn = makeDialogButton(

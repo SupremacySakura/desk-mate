@@ -1884,18 +1884,21 @@ void test_tailscale_adaptive_params_and_connect_errors() {
   CHECK(link_local.connect_timeout_ms == 3000);
   CHECK(link_local.max_shard_payload == 1200);
 
-  // Tailscale/CGNAT (100.64.0.0/10) lifts default timeout to 6000ms and caps payload to 1120B.
-  const auto ts_def = resolve_lan_connect_params("100.64.0.1", 3000, 1200);
+  // Tailscale/CGNAT (100.64.0.0/10) lifts default/non-positive timeout to 6000ms and caps payload to 1120B.
+  const auto ts_def = resolve_lan_connect_params("100.88.1.2", 3000, 1200);
   CHECK(ts_def.connect_timeout_ms == kTailscaleConnectTimeoutMs);
   CHECK(ts_def.connect_timeout_ms == 6000);
   CHECK(ts_def.max_shard_payload == kTailscaleLanShardPayload);
   CHECK(ts_def.max_shard_payload == 1120);
-  const auto ts_zero = resolve_lan_connect_params("100.127.255.254", 1500, 0);
+  const auto ts_zero = resolve_lan_connect_params("100.88.1.2", 0, 0);
   CHECK(ts_zero.connect_timeout_ms == 6000);
   CHECK(ts_zero.max_shard_payload == 1120);
 
-  // Explicit caller overrides are respected for Tailscale too.
-  const auto ts_override = resolve_lan_connect_params("100.100.1.2", 9000, 960);
+  // Explicit caller overrides (both shorter and longer) are respected for Tailscale too.
+  const auto ts_short = resolve_lan_connect_params("100.88.1.2", 1500, 960);
+  CHECK(ts_short.connect_timeout_ms == 1500);
+  CHECK(ts_short.max_shard_payload == 960);
+  const auto ts_override = resolve_lan_connect_params("100.88.1.2", 9000, 960);
   CHECK(ts_override.connect_timeout_ms == 9000);
   CHECK(ts_override.max_shard_payload == 960);
 

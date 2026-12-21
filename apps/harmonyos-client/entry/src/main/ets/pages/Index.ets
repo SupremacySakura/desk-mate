@@ -2708,9 +2708,15 @@ struct Index {
   }
 
   private async handleProbeLanHost(ip: string): Promise<Array<DiscoveredLanHost>> {
+    if (this.isDisappeared) {
+      return [];
+    }
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     const probed: Array<DiscoveredLanHost> = await this.lanManager.probeHostAsync(ctx, ip, 1500);
-    if (probed.length > 0 && !this.isDisappeared) {
+    if (this.isDisappeared) {
+      return [];
+    }
+    if (probed.length > 0) {
       const merged: Array<DiscoveredLanHost> = this.lanDiscoveredHosts.slice();
       for (let i: number = 0; i < probed.length; i++) {
         const hit: DiscoveredLanHost = probed[i];

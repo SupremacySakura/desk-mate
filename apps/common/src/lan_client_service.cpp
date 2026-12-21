@@ -271,7 +271,8 @@ ResolvedLanConnectParams resolve_lan_connect_params(
           : requested_max_shard_payload;
 
   if (deskmate::lan::is_cgnat_lan_ipv4(target_ip)) {
-    if (params.connect_timeout_ms <= kDefaultLanConnectTimeoutMs) {
+    if (params.connect_timeout_ms <= 0 ||
+        params.connect_timeout_ms == kDefaultLanConnectTimeoutMs) {
       params.connect_timeout_ms = kTailscaleConnectTimeoutMs;
     }
     if (requested_max_shard_payload == 0 ||

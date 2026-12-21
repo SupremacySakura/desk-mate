@@ -4821,8 +4821,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void showLanManualDialog(String prefillIp, int prefillPort, String prefillTitle) {
-        final String[] probedFp = new String[] { "" };
-        final String[] probedName = new String[] { prefillTitle != null ? prefillTitle.trim() : "" };
+        final LanClientPolicy.ManualLanProbeState probeState = new LanClientPolicy.ManualLanProbeState();
         StudioDialogs.showLanManualDialog(
             this, palette, prefillIp, prefillPort, prefillTitle,
             (ipText, portVal, pinText) -> {
@@ -4838,18 +4837,23 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     showToast("配对码须为 6 位数字");
                     return;
                 }
-                final String displayHost = !probedName[0].isEmpty() ? probedName[0] : ip;
-                startLanConnection(ip, port, pin, "", probedFp[0], displayHost);
+                final String expectedFp = probeState.getBoundFingerprintFor(ip);
+                final String boundName = probeState.getBoundHostNameFor(ip);
+                final String displayHost = !boundName.isEmpty() ? boundName : ip;
+                startLanConnection(ip, port, pin, "", expectedFp, displayHost);
             },
             this::requestScanLanQr,
-            (targetIp, listener) -> {
+            (token, targetIp, gate, listener) -> {
                 final String ip = targetIp != null ? targetIp.trim() : "";
                 if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
                     handler.post(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
-                            showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
-                            listener.onResult(null);
+                        if (isFinishing() || isDestroyed() || !gate.isDialogShowing()
+                                || !probeState.canApplyProbeResult(token, gate.getCurrentIp())) {
+                            return;
                         }
+                        probeState.applyProbeResult(token, gate.getCurrentIp(), null);
+                        showToast(LanClientPolicy.formatLanError("non_private_address", "", ip));
+                        listener.onResult(null);
                     });
                     return;
                 }
@@ -4858,9 +4862,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     final List<LanClientPolicy.LanHostEntry> parsed = parseLanHostsJson(rawJson, true, false);
                     final LanClientPolicy.LanHostEntry hit = parsed.isEmpty() ? null : parsed.get(0);
                     handler.post(() -> {
-                        if (isFinishing() || isDestroyed()) {
+                        if (isFinishing() || isDestroyed() || !gate.isDialogShowing()
+                                || !probeState.canApplyProbeResult(token, gate.getCurrentIp())) {
                             return;
                         }
+                        LanClientPolicy.LanHostEntry mergedHit = null;
                         if (hit != null) {
                             boolean trusted = false;
                             for (int i = 0; i < lanTrustedHosts.size(); i++) {
@@ -4871,11 +4877,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                     break;
                                 }
                             }
-                            final LanClientPolicy.LanHostEntry mergedHit = new LanClientPolicy.LanHostEntry(
+                            mergedHit = new LanClientPolicy.LanHostEntry(
                                 hit.ip, hit.port, hit.hostName, hit.osTag, hit.fingerprint,
                                 true, trusted, hit.lastSeenMs);
-                            probedFp[0] = mergedHit.fingerprint;
-                            probedName[0] = mergedHit.hostName;
+                        }
+                        if (!probeState.applyProbeResult(token, gate.getCurrentIp(), mergedHit)) {
+                            return;
+                        }
+                        if (mergedHit != null) {
                             boolean replaced = false;
                             for (int i = 0; i < lanUdpHosts.size(); i++) {
                                 final LanClientPolicy.LanHostEntry cur = lanUdpHosts.get(i);
@@ -4891,13 +4900,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                 lanUdpHosts.add(mergedHit);
                             }
                             rebuildMergedLanHosts();
-                            listener.onResult(mergedHit);
-                        } else {
-                            listener.onResult(null);
                         }
+                        listener.onResult(mergedHit);
                     });
                 }, "deskmate-lan-probe").start();
-            });
+            },
+            probeState);
     }
 
     private void requestScanLanQr() {
