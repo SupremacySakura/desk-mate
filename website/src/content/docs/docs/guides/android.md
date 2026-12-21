@@ -73,7 +73,7 @@ bash apps/common/tests/run_android_io_test.sh
 
 - **统一顶栏导航**：4 页（首页 / 设置 / 诊断 / 关于）。
 - **首页**：连接就绪后展示活跃主机主卡与工作模式选择卡（平板提供扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板四模式，手机隐藏纯数位板卡片），不自动跳转全屏副屏；等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
-- **输出分辨率、10-bit / HDR、色彩模式与 USB 自启动**：分辨率提供自适应、6 档预设与自定义宽高；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解并驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持关闭「USB 连接时自动唤起应用」避免纯充电或传文件被打断。本期 `v1.21.0` 零新增系统权限。
+- **输出分辨率、10-bit / HDR、色彩模式与 USB 自启动**：分辨率提供自适应、6 档预设与自定义宽高；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解并驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持关闭「USB 连接时自动唤起应用」避免纯充电或传文件被打断。
 - **画面安全区**：自动避让 / 对称居中 / 全屏铺满三档；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边。
 - **全屏 HUD 与诊断**：HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端** 与 **本机电量（%）**。
 
