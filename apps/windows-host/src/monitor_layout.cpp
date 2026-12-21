@@ -25,6 +25,27 @@ std::string format_placement_target(const MonitorPlacementItemResult& item) {
 
 }  // namespace
 
+std::vector<MonitorPlacement> normalize_monitor_placements_primary_origin(
+    std::vector<MonitorPlacement> placements) {
+  const MonitorPlacement* primary = nullptr;
+  for (const auto& p : placements) {
+    if (p.primary) {
+      primary = &p;
+      break;
+    }
+  }
+  if (primary == nullptr || (primary->left == 0 && primary->top == 0)) {
+    return placements;
+  }
+  const int dx = primary->left;
+  const int dy = primary->top;
+  for (auto& p : placements) {
+    p.left -= dx;
+    p.top -= dy;
+  }
+  return placements;
+}
+
 MonitorLayoutApplyResult summarize_monitor_layout_apply(
     const std::vector<MonitorPlacementItemResult>& item_results,
     bool global_apply_attempted, std::int32_t global_apply_code) {
@@ -360,13 +381,15 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
     }
     return summary.ok;
   }
+  const auto normalized =
+      normalize_monitor_placements_primary_origin(placements);
   const auto monitors = enumerate_monitors();
   std::vector<MonitorPlacementItemResult> item_results;
-  item_results.reserve(placements.size());
+  item_results.reserve(normalized.size());
   bool has_staged = false;
   bool has_failed = false;
 
-  for (const auto& p : placements) {
+  for (const auto& p : normalized) {
     std::wstring dev_name_w;
     if (!p.device_name.empty()) {
       dev_name_w = capture_detail::utf8_to_wide(p.device_name);
@@ -472,9 +495,11 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
     }
     return summary.ok;
   }
+  const auto normalized =
+      normalize_monitor_placements_primary_origin(placements);
   std::vector<MonitorPlacementItemResult> item_results;
-  item_results.reserve(placements.size());
-  for (const auto& p : placements) {
+  item_results.reserve(normalized.size());
+  for (const auto& p : normalized) {
     item_results.push_back(MonitorPlacementItemResult{
         p.device_name, p.handle, p.left, p.top,
         MonitorPlacementStageStatus::ResolveFailed, 0});

@@ -102,6 +102,26 @@ std::vector<TopologyDisplayItem> resolve_any_overlaps(
 
 }  // namespace
 
+void normalize_topology_primary_origin(
+    std::vector<TopologyDisplayItem>& items) {
+  const TopologyDisplayItem* primary = nullptr;
+  for (const auto& item : items) {
+    if (item.is_primary) {
+      primary = &item;
+      break;
+    }
+  }
+  if (primary == nullptr || (primary->x == 0.0 && primary->y == 0.0)) {
+    return;
+  }
+  const double dx = primary->x;
+  const double dy = primary->y;
+  for (auto& item : items) {
+    item.x = std::round(item.x - dx);
+    item.y = std::round(item.y - dy);
+  }
+}
+
 TopologyDragCommitSnapshot extract_topology_drag_commit(
     const TopologyInteractionState& state) {
   TopologyDragCommitSnapshot snapshot;
@@ -137,6 +157,7 @@ TopologyDragCommitSnapshot extract_topology_drag_commit(
     snapshot.layout_items.push_back(item);
   }
   if (!snapshot.layout_items.empty()) {
+    normalize_topology_primary_origin(snapshot.layout_items);
     snapshot.kind = TopologyCommitKind::ApplyLayout;
   }
   return snapshot;

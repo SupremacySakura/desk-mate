@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <mutex>
 
 namespace deskmate::windows {
 
@@ -426,12 +427,26 @@ void build_fallback_arrow_premul(std::vector<std::uint32_t>& premul, int size,
   }
 }
 
+bool ensure_media_foundation_started() {
+  static std::mutex s_mf_mutex;
+  static bool s_mf_started = false;
+  std::lock_guard<std::mutex> lock(s_mf_mutex);
+  if (s_mf_started) {
+    return true;
+  }
+  const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+  if (FAILED(hr)) {
+    return false;
+  }
+  s_mf_started = true;
+  return true;
+}
+
 }  // namespace capture_detail
 
 bool probe_hevc_encoder_available() {
   using Microsoft::WRL::ComPtr;
-  const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-  if (FAILED(mf_hr)) {
+  if (!capture_detail::ensure_media_foundation_started()) {
     return false;
   }
   MFT_REGISTER_TYPE_INFO input_type{MFMediaType_Video, MFVideoFormat_NV12};
@@ -474,14 +489,12 @@ bool probe_hevc_encoder_available() {
     }
     CoTaskMemFree(activates);
   }
-  MFShutdown();
   return available;
 }
 
 bool probe_hevc_main10_hardware_available() {
   using Microsoft::WRL::ComPtr;
-  const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
-  if (FAILED(mf_hr)) {
+  if (!capture_detail::ensure_media_foundation_started()) {
     return false;
   }
   bool available = false;
@@ -570,7 +583,6 @@ bool probe_hevc_main10_hardware_available() {
       CoTaskMemFree(activates);
     }
   }
-  MFShutdown();
   return available;
 }
 
@@ -586,3 +598,30 @@ bool probe_hevc_main10_hardware_available() { return false; }
 }  // namespace deskmate::windows
 
 #endif
+
+namespace deskmate::windows {
+
+std::vector<MftShutdownStep> plan_mft_shutdown_steps(
+    bool has_encoder, bool supports_imf_shutdown, bool has_activate) {
+  std::vector<MftShutdownStep> steps;
+  steps.reserve(8);
+  steps.push_back(MftShutdownStep::ReleaseBridge);
+  if (has_encoder) {
+    steps.push_back(MftShutdownStep::EndOfStream);
+    steps.push_back(MftShutdownStep::EndStreaming);
+    steps.push_back(MftShutdownStep::Flush);
+  }
+  steps.push_back(MftShutdownStep::ReleaseSubInterfaces);
+  if (has_encoder) {
+    if (supports_imf_shutdown) {
+      steps.push_back(MftShutdownStep::ImfShutdown);
+    }
+    steps.push_back(MftShutdownStep::ReleaseEncoder);
+  }
+  if (has_activate) {
+    steps.push_back(MftShutdownStep::ActivateShutdownObject);
+  }
+  return steps;
+}
+
+}  // namespace deskmate::windows

@@ -9120,6 +9120,188 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
   }
 }
 
+void test_mft_shutdown_protocol_and_topology_primary_normalization() {
+  using namespace deskmate::windows;
+
+  // 1. MFT shutdown sequence strictly follows Microsoft Media Foundation order
+  //    with no duplicate ActivateShutdownObject and no per-session MFShutdown.
+  {
+    const auto full = plan_mft_shutdown_steps(true, true, true);
+    const std::vector<MftShutdownStep> expected = {
+        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::EndOfStream,
+        MftShutdownStep::EndStreaming,
+        MftShutdownStep::Flush,
+        MftShutdownStep::ReleaseSubInterfaces,
+        MftShutdownStep::ImfShutdown,
+        MftShutdownStep::ReleaseEncoder,
+        MftShutdownStep::ActivateShutdownObject,
+    };
+    CHECK(full == expected);
+
+    const auto no_shutdown_iface = plan_mft_shutdown_steps(true, false, true);
+    const std::vector<MftShutdownStep> expected_no_if = {
+        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::EndOfStream,
+        MftShutdownStep::EndStreaming,
+        MftShutdownStep::Flush,
+        MftShutdownStep::ReleaseSubInterfaces,
+        MftShutdownStep::ReleaseEncoder,
+        MftShutdownStep::ActivateShutdownObject,
+    };
+    CHECK(no_shutdown_iface == expected_no_if);
+
+    const auto no_encoder = plan_mft_shutdown_steps(false, false, false);
+    const std::vector<MftShutdownStep> expected_empty = {
+        MftShutdownStep::ReleaseBridge,
+        MftShutdownStep::ReleaseSubInterfaces,
+    };
+    CHECK(no_encoder == expected_empty);
+
+    // Contract check against production source files: no runtime MFShutdown()
+    // calls remain, and the full async MFT teardown symbols are present.
+    const std::filesystem::path src_dir =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "src";
+    auto read_file_text = [&](const char* fname) -> std::string {
+      std::ifstream in(src_dir / fname, std::ios::binary);
+      if (!in.is_open()) {
+        return {};
+      }
+      return std::string((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+    };
+    const std::string enc_src = read_file_text("capture_encoder.cpp");
+    const std::string mft_src = read_file_text("capture_encoder_mft.cpp");
+    CHECK(!enc_src.empty());
+    CHECK(!mft_src.empty());
+    CHECK(enc_src.find("MFShutdown(") == std::string::npos);
+    CHECK(mft_src.find("MFShutdown(") == std::string::npos);
+    CHECK(enc_src.find("ensure_media_foundation_started()") !=
+          std::string::npos);
+    CHECK(mft_src.find("ensure_media_foundation_started()") !=
+          std::string::npos);
+    CHECK(enc_src.find("MFT_MESSAGE_NOTIFY_END_STREAMING") !=
+          std::string::npos);
+    CHECK(enc_src.find("IMFShutdown") != std::string::npos);
+    CHECK(enc_src.find("ShutdownObject") != std::string::npos);
+  }
+
+  // 2. Topology commit normalization ensures primary always lands at (0, 0).
+  TopologyDisplayItem primary;
+  primary.id = 1;
+  primary.handle = 0x101;
+  primary.device_name = R"(\\.\DISPLAY1)";
+  primary.name = "Primary";
+  primary.x = 0.0;
+  primary.y = 0.0;
+  primary.width = 2560.0;
+  primary.height = 1440.0;
+  primary.is_primary = true;
+
+  TopologyDisplayItem ext_left;
+  ext_left.id = 2;
+  ext_left.handle = 0x202;
+  ext_left.device_name = R"(\\.\DISPLAY2)";
+  ext_left.name = "Pad";
+  ext_left.x = -1920.0;
+  ext_left.y = 260.0;
+  ext_left.width = 1920.0;
+  ext_left.height = 1080.0;
+  ext_left.is_virtual = true;
+  ext_left.is_deskmate_virtual = true;
+
+  // 2a. Swap: drag left secondary (-1920, 260) across primary (0, 0) center.
+  //     snap_dragged_display moves primary to (-1920, 0) and secondary to
+  //     (+640, 260); extract_topology_drag_commit must re-origin primary to
+  //     (0, 0) and secondary to (+2560, 260).
+  {
+    const std::vector<TopologyDisplayItem> start = {primary, ext_left};
+    const auto snapped = snap_dragged_display(
+        start, ext_left.id,
+        primary.x + primary.width * 0.5 - ext_left.width * 0.5,
+        primary.y + primary.height * 0.5 - ext_left.height * 0.5);
+    CHECK(snapped.is_swap);
+    CHECK(std::abs(snapped.items[0].x - (-1920.0)) < 0.5);
+
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = ext_left.id;
+    state.drag_start = start;
+    state.preview = snapped.items;
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(snap.layout_items.size() == 2U);
+    CHECK(snap.layout_items[0].is_primary);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].x - 2560.0) < 0.5);
+    const double raw_dy = snapped.items[1].y - snapped.items[0].y;
+    CHECK(std::abs(snap.layout_items[1].y - raw_dy) < 0.5);
+  }
+
+  // 2b. Dragging primary itself to the right of secondary -> primary becomes
+  //     (0, 0) and secondary moves cleanly to the left (-1920, y).
+  {
+    const std::vector<TopologyDisplayItem> start = {primary, ext_left};
+    const auto snapped = snap_dragged_display(start, primary.id, 1000.0, 0.0);
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.drag_candidate_id = primary.id;
+    state.drag_start = start;
+    state.preview = snapped.items;
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(snap.layout_items.size() == 2U);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    const double rel_dx = snap.layout_items[1].x - snap.layout_items[0].x;
+    const double raw_dx = snapped.items[1].x - snapped.items[0].x;
+    const double rel_dy = snap.layout_items[1].y - snap.layout_items[0].y;
+    const double raw_dy = snapped.items[1].y - snapped.items[0].y;
+    CHECK(std::abs(rel_dx - raw_dx) < 0.5);
+    CHECK(std::abs(rel_dy - raw_dy) < 0.5);
+  }
+
+  // 2c. Dragging a multi-display group containing primary preserves relative
+  //     offsets and normalizes primary back to (0, 0).
+  {
+    TopologyDisplayItem p_shifted = primary;
+    p_shifted.x = -500.0;
+    p_shifted.y = 300.0;
+    TopologyDisplayItem s_shifted = ext_left;
+    s_shifted.x = -2420.0;
+    s_shifted.y = 560.0;
+    TopologyInteractionState state;
+    state.dragging = true;
+    state.dragging_group = true;
+    state.drag_group_ids = {primary.id, ext_left.id};
+    state.preview = {p_shifted, s_shifted};
+    const auto snap = extract_topology_drag_commit(state);
+    CHECK(snap.kind == TopologyCommitKind::ApplyLayout);
+    CHECK(std::abs(snap.layout_items[0].x) < 0.5);
+    CHECK(std::abs(snap.layout_items[0].y) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].x - (-1920.0)) < 0.5);
+    CHECK(std::abs(snap.layout_items[1].y - 260.0) < 0.5);
+  }
+
+  // 2d. Defensive backend normalization in monitor_layout.cpp.
+  {
+    MonitorPlacement p1{0x101, R"(\\.\DISPLAY1)", -1920, 40, true};
+    MonitorPlacement p2{0x202, R"(\\.\DISPLAY2)", 640, 300, false};
+    const auto norm = normalize_monitor_placements_primary_origin({p1, p2});
+    CHECK(norm.size() == 2U);
+    CHECK(norm[0].left == 0 && norm[0].top == 0);
+    CHECK(norm[1].left == 2560 && norm[1].top == 260);
+
+    MonitorPlacement np1{0x202, R"(\\.\DISPLAY2)", 300, 50, false};
+    MonitorPlacement np2{0x303, R"(\\.\DISPLAY3)", -1200, 0, false};
+    const auto unchanged =
+        normalize_monitor_placements_primary_origin({np1, np2});
+    CHECK(unchanged[0].left == 300 && unchanged[0].top == 50);
+    CHECK(unchanged[1].left == -1200 && unchanged[1].top == 0);
+  }
+}
+
 int main() {
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
@@ -9204,6 +9386,7 @@ int main() {
   test_topology_pointer_up_commit_and_capture_changed();
   test_monitor_layout_apply_result_semantics();
   test_async_event_bridge_revoke_and_capture_metrics_concurrency();
+  test_mft_shutdown_protocol_and_topology_primary_normalization();
 
   if (failures != 0) {
     return 1;

@@ -388,19 +388,18 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     };
 
     const std::uint64_t mf_begin_ns = steady_now_ns();
-    const HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    const bool mf_ok = capture_detail::ensure_media_foundation_started();
     const std::uint64_t mf_end_ns = steady_now_ns();
     {
       std::lock_guard lock(startup_timings_mutex_);
       startup_timings_.mf_startup_ns =
           mf_end_ns >= mf_begin_ns ? (mf_end_ns - mf_begin_ns) : 0U;
     }
-    if (FAILED(mf_hr)) {
+    if (!mf_ok) {
       finalize_startup_timings(false);
       error = "MFStartup failed";
       return false;
     }
-    mf_started_ = true;
     const std::uint64_t d3d_begin_ns = steady_now_ns();
     const bool d3d_ok = create_device_and_duplication(error);
     const std::uint64_t d3d_end_ns = steady_now_ns();
@@ -802,10 +801,6 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     vp_verified_ = false;
     vp_zero_frames_ = 0;
     disable_d3d11_encoder_ = false;
-    if (mf_started_) {
-      MFShutdown();
-      mf_started_ = false;
-    }
   }
 
   bool create_device_and_duplication(std::string& error) {
@@ -1278,8 +1273,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   void shutdown_encoder_only() {
     release_async_event_bridge();
     if (encoder_ != nullptr) {
-      encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-      encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+      (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+      (void)encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+      (void)encoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
     event_gen_.Reset();
     {
@@ -1287,7 +1283,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       codec_api_.Reset();
       last_applied_dynamic_bitrate_kbps_ = 0;
     }
+    if (encoder_ != nullptr) {
+      ComPtr<IMFShutdown> mf_shutdown;
+      if (SUCCEEDED(encoder_.As(&mf_shutdown)) && mf_shutdown != nullptr) {
+        (void)mf_shutdown->Shutdown();
+      }
+    }
     encoder_.Reset();
+    if (encoder_activate_ != nullptr) {
+      (void)encoder_activate_->ShutdownObject();
+      encoder_activate_.Reset();
+    }
     is_async_mft_.store(false, std::memory_order_release);
     d3d11_encoder_aware_.store(false, std::memory_order_release);
     capture_gpu_enabled_.store(false, std::memory_order_release);
@@ -1328,11 +1334,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       error = mft_name + " activation failed: " + hex_hr(hr);
       return false;
     }
+    encoder_activate_ = activate;
 
     auto abort_activate = [&](std::string msg) {
       error = std::move(msg);
+      const bool activate_owned = (encoder_activate_.Get() == activate);
       shutdown_encoder_only();
-      activate->ShutdownObject();
+      if (!activate_owned && activate != nullptr) {
+        (void)activate->ShutdownObject();
+      }
       return false;
     };
 
@@ -5276,7 +5286,6 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::uint64_t enc_win_start_us_{0};
   std::uint64_t enc_win_gap_max_us_{0};
   std::uint64_t enc_win_max_bytes_{0};
-  bool mf_started_{false};
   std::atomic<bool> is_async_mft_{false};
   std::atomic<bool> d3d11_encoder_aware_{false};
   std::atomic<bool> capture_gpu_enabled_{false};
@@ -5435,6 +5444,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   DXGI_FORMAT bgra_format_{DXGI_FORMAT_UNKNOWN};
 
   ComPtr<IMFTransform> encoder_;
+  ComPtr<IMFActivate> encoder_activate_;
   ComPtr<IMFMediaEventGenerator> event_gen_;
   mutable std::mutex codec_api_mutex_;
   mutable std::mutex startup_timings_mutex_;

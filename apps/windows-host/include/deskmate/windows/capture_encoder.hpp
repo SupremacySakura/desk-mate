@@ -310,6 +310,23 @@ struct MonitorLayoutApplyResult {
   std::string summary;
 };
 
+enum class MftShutdownStep {
+  ReleaseBridge = 0,
+  EndOfStream = 1,
+  EndStreaming = 2,
+  Flush = 3,
+  ReleaseSubInterfaces = 4,
+  ImfShutdown = 5,
+  ReleaseEncoder = 6,
+  ActivateShutdownObject = 7,
+};
+
+// Returns the ordered Media Foundation transform shutdown steps required to
+// tear down synchronous/asynchronous hardware MFTs cleanly without leaking
+// RTWorkQ threads.
+[[nodiscard]] std::vector<MftShutdownStep> plan_mft_shutdown_steps(
+    bool has_encoder, bool supports_imf_shutdown, bool has_activate);
+
 // Pure result aggregator for apply_monitor_layout().
 // Succeeds only when failed_count == 0 and either no display required staging
 // (no-op / all unchanged) or the final global apply succeeded
@@ -317,6 +334,13 @@ struct MonitorLayoutApplyResult {
 [[nodiscard]] MonitorLayoutApplyResult summarize_monitor_layout_apply(
     const std::vector<MonitorPlacementItemResult>& item_results,
     bool global_apply_attempted, std::int32_t global_apply_code);
+
+// Translates all placements so the first primary display sits at (0, 0) while
+// preserving relative monitor geometry. Returns placements unchanged if no
+// entry has primary == true.
+[[nodiscard]] std::vector<MonitorPlacement>
+normalize_monitor_placements_primary_origin(
+    std::vector<MonitorPlacement> placements);
 
 // Atomically applies custom multi-monitor desktop positions normalized to the
 // primary display at (0, 0). When `out_result` is non-null, populates counts

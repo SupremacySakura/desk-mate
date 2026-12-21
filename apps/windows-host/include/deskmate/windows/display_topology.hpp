@@ -142,6 +142,10 @@ struct TopologyInteractionState {
   }
 };
 
+// Translates all items so the first primary display sits at (0, 0) while
+// preserving relative geometry. No-op when no item has is_primary == true.
+void normalize_topology_primary_origin(std::vector<TopologyDisplayItem>& items);
+
 // Extracts the commit snapshot for a normal pointer-up release.
 [[nodiscard]] TopologyDragCommitSnapshot extract_topology_drag_commit(
     const TopologyInteractionState& state);
