@@ -836,12 +836,12 @@ final class HomeSection {
             pill.setText("需更新主机");
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 10f : 11f);
             pill.setTypeface(Typeface.DEFAULT_BOLD);
-            pill.setTextColor(0xFFFDE68A);
+            pill.setTextColor(palette.warning);
             pill.setPadding(
                 UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f),
                 UiModels.dp(activity, compact ? 8f : 10f), UiModels.dp(activity, compact ? 3f : 4f));
             pill.setBackground(StudioDrawables.pill(
-                activity, 0xD91B1A18, 0x33FDE68A, 0.8f));
+                activity, 0xD91B1A18, palette.warningBorder, 0.8f));
             final FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);

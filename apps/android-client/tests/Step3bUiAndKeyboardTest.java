@@ -39,6 +39,66 @@ public final class Step3bUiAndKeyboardTest {
         }
     }
 
+    private static void testDisplayReconnectGraceTimeout() {
+        final long startMs = 10_000L;
+        final long timeoutMs = 5_000L;
+
+        // USB display soft-reconnect followed by terminal disconnected state:
+        // stays within grace under 5000ms, expires and returns home at/after 5000ms.
+        final boolean graceStart = ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs, timeoutMs);
+        check(graceStart, "grace active at start");
+        check(!ThemeTokens.shouldReturnHomeOnDisconnect(
+            "display", false, true, false, graceStart),
+            "display stays in grace at t=0ms");
+
+        final boolean graceAlmost = ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs + 4_999L, timeoutMs);
+        check(graceAlmost, "grace active at 4999ms");
+        check(!ThemeTokens.shouldReturnHomeOnDisconnect(
+            "display", false, true, false, graceAlmost),
+            "display stays in grace at t=4999ms");
+
+        final boolean graceAtLimit = ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs + 5_000L, timeoutMs);
+        check(!graceAtLimit, "grace expired at 5000ms");
+        check(ThemeTokens.shouldReturnHomeOnDisconnect(
+            "display", false, true, false, graceAtLimit),
+            "display returns home at t=5000ms");
+
+        final boolean graceAfter = ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs + 6_500L, timeoutMs);
+        check(!graceAfter, "grace expired after 5000ms");
+        check(ThemeTokens.shouldReturnHomeOnDisconnect(
+            "display", false, true, false, graceAfter),
+            "display returns home after 5000ms");
+
+        // Orientation reconnect pending behaves identically.
+        check(ThemeTokens.isDisplayReconnectGraceActive(
+            false, true, startMs, startMs + 1_000L, timeoutMs),
+            "orientation reconnect keeps grace under 5000ms");
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            false, true, startMs, startMs + 5_000L, timeoutMs),
+            "orientation reconnect expires at 5000ms");
+
+        // Edge guards: no pending flags, missing start timestamp, clock rollback, zero timeout.
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            false, false, startMs, startMs + 100L, timeoutMs),
+            "no pending flag means no grace");
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, 0L, startMs + 100L, timeoutMs),
+            "zero start timestamp means no grace");
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, -5L, startMs + 100L, timeoutMs),
+            "negative start timestamp means no grace");
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs - 1L, timeoutMs),
+            "clock rollback fails safe to expired");
+        check(!ThemeTokens.isDisplayReconnectGraceActive(
+            true, false, startMs, startMs + 100L, 0L),
+            "non-positive timeout fails safe to expired");
+    }
+
     private static void testDisplayKeyboardHelper() {
         check(!DisplayKeyboardHelper.resolveDefaultOsLayoutIsMac("desktop", "windows"),
             "handshake windows chooses Win layout");
@@ -123,12 +183,18 @@ public final class Step3bUiAndKeyboardTest {
             "SettingsRows pill segment selected state uses p.accent");
         check(!rows.contains("StudioDrawables.pill(activity, p.inv"),
             "SettingsRows pill segment no longer uses p.inv");
+        check(!rows.contains("Color.WHITE"),
+            "SettingsRows has no hardcoded Color.WHITE thumb");
 
         final String home = readSource(base + "HomeSection.java");
         check(home.contains("final int cols = 2;"),
             "HomeSection mode grid uses 2x2 on all screen widths");
         check(home.contains("onSendClipboardFromModes"),
             "HomeSection bottom bar wires clipboard paste action");
+        check(!home.contains("0xFFFDE68A") && !home.contains("0x33FDE68A"),
+            "HomeSection has no hardcoded amber pill color");
+        check(home.contains("palette.warningBorder"),
+            "HomeSection update pill uses palette.warningBorder");
 
         final String hud = readSource(base + "DisplayHudController.java");
         check(hud.contains("R.drawable.ic_quiet_keyboard"),
@@ -168,10 +234,32 @@ public final class Step3bUiAndKeyboardTest {
         final int setWmIdx = main.indexOf("NativeBridge.setWorkMode(nativeHandle, nextMode);", mirrorFnIdx);
         check(closeIdx > mirrorFnIdx && setWmIdx > closeIdx,
             "toggleMirrorModeInSession calls closeDisplayKeyboard(true) before setWorkMode");
+
+        final String uiModels = readSource(base + "UiModels.java");
+        check(uiModels.contains("ThemeTokens.isDisplayReconnectGraceActive("),
+            "UiModels delegates isDisplayReconnectGraceActive to ThemeTokens");
+
+        final int termIdx = main.indexOf("if (\"disconnected\".equals(engine.session)");
+        check(termIdx >= 0, "terminal disconnect branch exists");
+        final int termGraceIdx = main.indexOf("UiModels.isDisplayReconnectGraceActive(", termIdx);
+        final int termReturnIdx = main.indexOf("UiModels.shouldReturnHomeOnDisconnect(", termIdx);
+        check(termGraceIdx > termIdx && termReturnIdx > termGraceIdx,
+            "terminal disconnect branch evaluates isDisplayReconnectGraceActive before shouldReturnHomeOnDisconnect");
+
+        final int dispPollIdx = main.indexOf("syncDisplayTransitionUi();", termReturnIdx);
+        final int noSurfIdx = main.indexOf("if (!activityResumed || !surfaceAttached || sessionPaused)", dispPollIdx);
+        check(dispPollIdx > termReturnIdx && noSurfIdx > dispPollIdx,
+            "display polling branch exists");
+        final int preNoSurfGraceIdx = main.indexOf("if (reconnectPending && !reconnectGrace)", dispPollIdx);
+        final int preNoSurfCloseIdx = main.indexOf("closeDisplayKeyboard(true);", preNoSurfGraceIdx);
+        check(preNoSurfGraceIdx > dispPollIdx && preNoSurfGraceIdx < noSurfIdx
+                && preNoSurfCloseIdx > preNoSurfGraceIdx && preNoSurfCloseIdx < noSurfIdx,
+            "display polling branch enforces reconnect grace expiry and closes keyboard before !surfaceAttached guard");
     }
 
     public static void main(String[] args) throws IOException {
         testShouldReturnHomeOnDisconnect();
+        testDisplayReconnectGraceTimeout();
         testDisplayKeyboardHelper();
         testThemePresetHexAndContrast();
         testSourceContracts();

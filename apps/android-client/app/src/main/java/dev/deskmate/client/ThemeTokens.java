@@ -111,6 +111,20 @@ final class ThemeTokens {
         return disconnected || (!linkConnected && !lanSessionActive);
     }
 
+    static boolean isDisplayReconnectGraceActive(boolean autoReconnectAttempted,
+                                                 boolean orientationReconnectPending,
+                                                 long reconnectStartedAtMs,
+                                                 long nowMs,
+                                                 long fallbackTimeoutMs) {
+        if ((!autoReconnectAttempted && !orientationReconnectPending)
+                || reconnectStartedAtMs <= 0L
+                || fallbackTimeoutMs <= 0L
+                || nowMs < reconnectStartedAtMs) {
+            return false;
+        }
+        return (nowMs - reconnectStartedAtMs) < fallbackTimeoutMs;
+    }
+
     static final class AccentSpec {
         final String key;
         final String label;

@@ -112,7 +112,12 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
     }
     const ssize_t n = ::read(fd_, destination.data(), destination.size());
     if (n > 0) {
-      return {deskmate::protocol::IoStatus::Ok, static_cast<std::size_t>(n)};
+      const std::size_t count = static_cast<std::size_t>(n);
+      if (capture_rx_) {
+        captured_rx_.insert(captured_rx_.end(), destination.data(),
+                            destination.data() + count);
+      }
+      return {deskmate::protocol::IoStatus::Ok, count};
     }
     if (n == 0) {
       return {deskmate::protocol::IoStatus::Closed, 0};
@@ -122,6 +127,13 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
     }
     return {deskmate::protocol::IoStatus::Error, 0};
   }
+
+  void start_capture_rx() {
+    captured_rx_.clear();
+    capture_rx_ = true;
+  }
+
+  const std::vector<std::uint8_t>& captured_rx() const { return captured_rx_; }
 
   deskmate::protocol::IoResult write(
       std::span<const std::uint8_t> source) override {
@@ -143,6 +155,8 @@ class NonBlockingSocketIo final : public deskmate::protocol::ByteIo {
  private:
   int fd_{-1};
   std::atomic<bool> cancelled_{false};
+  bool capture_rx_{false};
+  std::vector<std::uint8_t> captured_rx_;
 };
 
 bool approx(float a, float b, float eps = 1e-4F) {
@@ -692,25 +706,102 @@ void test_live_engine_text_input_fifo_and_teardown() {
   CHECK(!engine.send_text_input(
       std::string(deskmate::protocol::kMaxTextInputBytes + 1U, 'x')));
 
-  // Interleave HID key input with TextInput (0x1D) and verify delivery.
+  // Interleave HID key1 -> TextInput("你好") -> HID key2 and assert strict
+  // wire frame ordering directly from captured socket bytes AND HostSession.
+  struct WireEvent {
+    bool is_text{false};
+    deskmate::protocol::InputKind kind{deskmate::protocol::InputKind::TouchMove};
+    std::uint32_t keycode{0};
+    std::uint16_t flags{0};
+    std::string text;
+  };
+  auto decode_wire_events = [](const std::vector<std::uint8_t>& bytes) {
+    std::vector<WireEvent> events;
+    std::size_t offset = 0;
+    while (bytes.size() - offset >= deskmate::protocol::kWireHeaderSize) {
+      const auto hdr = deskmate::protocol::decode_header(
+          std::span<const std::uint8_t>(bytes.data() + offset,
+                                        deskmate::protocol::kWireHeaderSize));
+      if (!hdr.has_value()) {
+        break;
+      }
+      const std::size_t frame_len =
+          deskmate::protocol::kWireHeaderSize + hdr.value().payload_len;
+      if (bytes.size() - offset < frame_len) {
+        break;
+      }
+      const std::span<const std::uint8_t> payload(
+          bytes.data() + offset + deskmate::protocol::kWireHeaderSize,
+          hdr.value().payload_len);
+      if (hdr.value().type ==
+          static_cast<std::uint8_t>(deskmate::protocol::MessageType::Input)) {
+        const auto ev = deskmate::protocol::decode_input_payload(payload);
+        if (ev.has_value()) {
+          events.push_back(
+              {false, ev.value().kind, ev.value().keycode, ev.value().flags, {}});
+        }
+      } else if (hdr.value().type ==
+                 static_cast<std::uint8_t>(
+                     deskmate::protocol::MessageType::Control)) {
+        const auto ctrl = deskmate::protocol::decode_control_payload(payload);
+        if (ctrl.has_value() &&
+            ctrl.value().opcode == deskmate::protocol::ControlOpcode::TextInput) {
+          const auto txt =
+              deskmate::protocol::decode_text_input(ctrl.value().body);
+          if (txt.has_value()) {
+            events.push_back({true, deskmate::protocol::InputKind::TouchMove,
+                              0U, 0U, txt.value().text});
+          }
+        }
+      }
+      offset += frame_len;
+    }
+    return events;
+  };
+
+  host_io.start_capture_rx();
   CHECK(engine.send_input(
       static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 1,
       0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
-  CHECK(engine.send_text_input("你好🚀"));
+  CHECK(engine.send_text_input("你好"));
   CHECK(engine.send_input(
       static_cast<std::uint8_t>(deskmate::protocol::InputKind::Key), 0, 0,
       0.0F, 0.0F, 0.0F, 0.0F, 0x04U));
 
-  std::vector<deskmate::protocol::InputEvent> host_keys;
-  std::vector<deskmate::protocol::TextInputMessage> host_texts;
+  std::vector<deskmate::protocol::OrderedHostInputItem> ordered;
   CHECK(pump_until(host, [&]() {
-    auto kb = host.take_input_events();
-    host_keys.insert(host_keys.end(), kb.begin(), kb.end());
-    auto tb = host.take_text_input_messages();
-    host_texts.insert(host_texts.end(), tb.begin(), tb.end());
-    return host_keys.size() >= 2 && host_texts.size() >= 1;
+    auto batch = host.take_ordered_input_and_text();
+    ordered.insert(ordered.end(), batch.begin(), batch.end());
+    return ordered.size() >= 3U;
   }));
-  CHECK(host_texts[0].text == "你好🚀");
+  CHECK(ordered.size() == 3U);
+  CHECK(!ordered[0].is_text &&
+        ordered[0].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[0].input.keycode == 0x04U && ordered[0].input.flags == 1U);
+  CHECK(ordered[1].is_text && ordered[1].text.text == "你好");
+  CHECK(!ordered[2].is_text &&
+        ordered[2].input.kind == deskmate::protocol::InputKind::Key &&
+        ordered[2].input.keycode == 0x04U && ordered[2].input.flags == 0U);
+
+  const auto wire_events = decode_wire_events(host_io.captured_rx());
+  CHECK(wire_events.size() == 3U);
+  CHECK(!wire_events[0].is_text &&
+        wire_events[0].kind == deskmate::protocol::InputKind::Key &&
+        wire_events[0].keycode == 0x04U && wire_events[0].flags == 1U);
+  CHECK(wire_events[1].is_text && wire_events[1].text == "你好");
+  CHECK(!wire_events[2].is_text &&
+        wire_events[2].kind == deskmate::protocol::InputKind::Key &&
+        wire_events[2].keycode == 0x04U && wire_events[2].flags == 0U);
+
+  // Also confirm 4-byte emoji UTF-8 TextInput delivery.
+  CHECK(engine.send_text_input("你好🚀"));
+  std::vector<deskmate::protocol::TextInputMessage> emoji_texts;
+  CHECK(pump_until(host, [&]() {
+    auto tb = host.take_text_input_messages();
+    emoji_texts.insert(emoji_texts.end(), tb.begin(), tb.end());
+    return !emoji_texts.empty();
+  }));
+  CHECK(emoji_texts[0].text == "你好🚀");
 
   // Teardown must clear host capabilities and reject subsequent text input.
   engine.request_stop();

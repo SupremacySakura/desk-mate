@@ -1854,8 +1854,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 decodeAvgMs = -1.0;
                 linkRttMs = -1.0;
                 applyWindowPreferredRefreshRate(0.0f);
-                final boolean reconnectGrace =
+                final long nowMs = System.currentTimeMillis();
+                final boolean reconnectPending =
                     displayAutoReconnectAttempted || displayOrientationReconnectPending;
+                final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                    displayAutoReconnectAttempted,
+                    displayOrientationReconnectPending,
+                    displayAutoReconnectAt,
+                    nowMs,
+                    DISPLAY_RECONNECT_FALLBACK_MS);
+                if (reconnectPending && !reconnectGrace) {
+                    displayAutoReconnectAttempted = false;
+                    displayOrientationReconnectPending = false;
+                    displayAutoReconnectAt = 0L;
+                    displayReconnectSawTransition = false;
+                }
                 if (UiModels.shouldReturnHomeOnDisconnect(
                         keepAlivePageKey(), false, true, false, reconnectGrace)) {
                     if (page == UiModels.Page.DISPLAY) {
@@ -1931,11 +1944,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     nowMs
                 );
                 syncDisplayTransitionUi();
+                final boolean reconnectPending =
+                    displayAutoReconnectAttempted || displayOrientationReconnectPending;
+                final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                    displayAutoReconnectAttempted,
+                    displayOrientationReconnectPending,
+                    displayAutoReconnectAt,
+                    nowMs,
+                    DISPLAY_RECONNECT_FALLBACK_MS);
+                if (reconnectPending && !reconnectGrace) {
+                    closeDisplayKeyboard(true);
+                    resetDisplayStallWatchdog();
+                    frameReady = false;
+                    applyWindowPreferredRefreshRate(0.0f);
+                    syncTouchCapture();
+                    navigate(UiModels.Page.HOME);
+                    return;
+                }
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
                     displayStallSince = 0L;
                     displayRecoveryWatchdog.reset(nowMs);
                     displayAutoReconnectPolicy.clearHealthyWindow();
-                } else if (displayAutoReconnectAttempted || displayOrientationReconnectPending) {
+                } else if (reconnectPending) {
                     if (!sessionStreaming || renderedNow < displayReconnectBaselineRendered) {
                         displayReconnectSawTransition = true;
                     }
@@ -1950,7 +1980,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         displayOrientationReconnectPending = false;
                         displayAutoReconnectAt = 0L;
                         displayReconnectSawTransition = false;
-                    } else if (nowMs - displayAutoReconnectAt >= DISPLAY_RECONNECT_FALLBACK_MS) {
+                    } else if (!reconnectGrace) {
+                        closeDisplayKeyboard(true);
                         resetDisplayStallWatchdog();
                         frameReady = false;
                         applyWindowPreferredRefreshRate(0.0f);
@@ -2027,8 +2058,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             syncTouchCapture();
         } else {
             syncBackgroundAudioKeepAlive(false);
-            final boolean reconnectGrace =
+            final long nowMs = System.currentTimeMillis();
+            final boolean reconnectPending =
                 displayAutoReconnectAttempted || displayOrientationReconnectPending;
+            final boolean reconnectGrace = UiModels.isDisplayReconnectGraceActive(
+                displayAutoReconnectAttempted,
+                displayOrientationReconnectPending,
+                displayAutoReconnectAt,
+                nowMs,
+                DISPLAY_RECONNECT_FALLBACK_MS);
+            if (reconnectPending && !reconnectGrace) {
+                displayAutoReconnectAttempted = false;
+                displayOrientationReconnectPending = false;
+                displayAutoReconnectAt = 0L;
+                displayReconnectSawTransition = false;
+            }
             if (UiModels.shouldReturnHomeOnDisconnect(
                     keepAlivePageKey(), false, false, false, reconnectGrace)) {
                 if (page == UiModels.Page.DISPLAY) {

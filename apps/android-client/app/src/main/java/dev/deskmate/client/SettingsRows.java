@@ -435,8 +435,8 @@ final class SettingsRows {
         final int thumbSize = UiModels.dp(activity, 18f);
         final GradientDrawable thumb = new GradientDrawable();
         thumb.setShape(GradientDrawable.OVAL);
-        thumb.setColor(Color.WHITE);
-        thumb.setStroke(Math.max(1, UiModels.dp(activity, 1.5f)), p.accent);
+        thumb.setColor(p.accent);
+        thumb.setStroke(Math.max(1, UiModels.dp(activity, 1.5f)), ThemeTokens.withAlpha(p.accentFg, 0x55));
         thumb.setSize(thumbSize, thumbSize);
         bar.setThumb(thumb);
         bar.setThumbOffset(thumbSize / 2);
@@ -453,8 +453,8 @@ final class SettingsRows {
             p.subtle
         }));
         sw.setThumbTintList(new ColorStateList(states, new int[] {
-            Color.WHITE,
-            Color.WHITE
+            p.accentFg,
+            p.surface
         }));
     }
 

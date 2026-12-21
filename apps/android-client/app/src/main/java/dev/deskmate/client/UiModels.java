@@ -394,6 +394,19 @@ final class UiModels {
             page, linkConnected, disconnected, lanSessionActive, displayReconnectPending);
     }
 
+    static boolean isDisplayReconnectGraceActive(boolean autoReconnectAttempted,
+                                                 boolean orientationReconnectPending,
+                                                 long reconnectStartedAtMs,
+                                                 long nowMs,
+                                                 long fallbackTimeoutMs) {
+        return ThemeTokens.isDisplayReconnectGraceActive(
+            autoReconnectAttempted,
+            orientationReconnectPending,
+            reconnectStartedAtMs,
+            nowMs,
+            fallbackTimeoutMs);
+    }
+
     static EngineSnapshot parseEngine(String json) {
         if (json == null || json.isEmpty() || "{}".equals(json)) {
             return null;
