@@ -498,6 +498,10 @@ void HostController::ensure_capture_for_channel(
         refresh_monitors_locked();
         (void)vdd_.refresh_link_monitor(ch->link_id, monitors_);
       } else {
+        // A failed create may still be tracked when driver rollback failed;
+        // teardown must get a chance to clean that instance.
+        std::lock_guard lock(mutex_);
+        ch->owns_virtual_display = vdd_.has_managed_display(ch->link_id);
         virtual_create_error = vdd_log;
       }
     }

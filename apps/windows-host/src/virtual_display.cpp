@@ -330,20 +330,10 @@ bool send_mtt_vdd_command(const std::string& command, std::string& response,
     }
   }
   CloseHandle(pipe);
-  if (!w_ok || written != payload.size()) {
-    return false;
-  }
-  if (!read_ok) {
-    return false;
-  }
-  std::uint32_t response_error = ERROR_SUCCESS;
-  if (!mtt_vdd_response_succeeded(response, response_error)) {
-    if (out_error != nullptr) {
-      *out_error = response_error;
-    }
-    return false;
-  }
-  return true;
+  const auto result = evaluate_mtt_vdd_command_result(
+      w_ok != FALSE, payload.size(), written, read_ok, response);
+  if (out_error != nullptr) *out_error = result.error_code;
+  return result.succeeded;
 }
 
 bool mtt_vdd_pipe_available() {
@@ -890,6 +880,12 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
   }
   std::unique_lock lock(mutex_);
   auto existing_it = managed_.find(link_id);
+  for (const auto& [tracked_id, tracked] : managed_) {
+    if (tracked_id != link_id && tracked.monitor_handle == 0) {
+      log_out = "存在其他连接遗留的未解决虚拟屏实例，阻止重复分配";
+      return 0;
+    }
+  }
   if (existing_it != managed_.end()) {
     if (existing_it->second.monitor_handle != 0) {
       return existing_it->second.monitor_handle;
@@ -1689,6 +1685,11 @@ bool VirtualDisplayManager::has_created_display(std::uint64_t link_id) const {
   return it != managed_.end() && it->second.monitor_handle != 0;
 }
 
+bool VirtualDisplayManager::has_managed_display(std::uint64_t link_id) const {
+  std::lock_guard lock(mutex_);
+  return managed_.find(link_id) != managed_.end();
+}
+
 std::vector<std::uint64_t>
 VirtualDisplayManager::verify_and_recover_after_resume(
     const std::vector<MonitorInfo>& monitors, std::string& log_out) {
@@ -1717,12 +1718,28 @@ VirtualDisplayManager::verify_and_recover_after_resume(
         !(md.backend == VirtualDisplayBackend::ParsecVdd &&
           parsec_handle_reopened);
     if (!still_valid) {
-      if (md.backend == VirtualDisplayBackend::MttVdd) {
-        mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
+      bool cleaned = false;
+      if (md.backend == VirtualDisplayBackend::ParsecVdd &&
+          parsec_handle_ != nullptr && md.parsec_index >= 0) {
+        const auto wire = parsec_vdd_index_wire(static_cast<std::uint16_t>(md.parsec_index));
+        cleaned = parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_), kVddIoctlRemove,
+                                   &wire, sizeof(wire), nullptr) &&
+                  parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_), kVddIoctlUpdate,
+                                   nullptr, 0, nullptr);
+      } else if (md.backend == VirtualDisplayBackend::MttVdd) {
+        std::string response;
+        cleaned = send_mtt_vdd_command("SETDISPLAYCOUNT " +
+            std::to_string(std::max(0, mtt_managed_count_ - 1)), response);
+        if (cleaned) mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
       }
-      dropped.push_back(it->first);
-      log_out += "dropped link=" + std::to_string(it->first) + "; ";
-      it = managed_.erase(it);
+      if (cleaned) {
+        dropped.push_back(it->first);
+        log_out += "cleaned link=" + std::to_string(it->first) + "; ";
+        it = managed_.erase(it);
+      } else {
+        log_out += "resume cleanup failed; retained link=" + std::to_string(it->first) + "; ";
+        ++it;
+      }
     } else {
       md.monitor_handle = matched->handle;
       md.adapter_low = matched->adapter_low;

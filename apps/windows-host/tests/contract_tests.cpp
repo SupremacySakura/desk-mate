@@ -1211,6 +1211,17 @@ void test_virtual_display_rollback_and_backoff_helpers() {
   std::uint32_t response_error = 99;
   CHECK(deskmate::windows::mtt_vdd_response_succeeded("OK\n", response_error));
   CHECK(response_error == 0);
+  using namespace deskmate::windows;
+  auto command = evaluate_mtt_vdd_command_result(false, 4, 0, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 3, false, "");
+  CHECK(!command.succeeded);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, false, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "");
+  CHECK(!command.succeeded && command.error_code == 232);
+  command = evaluate_mtt_vdd_command_result(true, 4, 4, true, "ERR busy\n");
+  CHECK(!command.succeeded && command.error_code == 13);
   CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error, false));
   CHECK(response_error == 232);
   CHECK(!deskmate::windows::mtt_vdd_response_succeeded("", response_error));

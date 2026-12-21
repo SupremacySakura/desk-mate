@@ -80,6 +80,19 @@ bool mtt_vdd_response_succeeded(const std::string& response,
   return true;
 }
 
+MttVddCommandResult evaluate_mtt_vdd_command_result(
+    bool write_succeeded, std::size_t expected_bytes, std::size_t written_bytes,
+    bool read_succeeded, const std::string& response) {
+  MttVddCommandResult result;
+  if (!write_succeeded || written_bytes != expected_bytes) {
+    result.error_code = 29; // ERROR_WRITE_FAULT
+    return result;
+  }
+  result.succeeded = mtt_vdd_response_succeeded(response, result.error_code,
+                                                read_succeeded);
+  return result;
+}
+
 bool virtual_display_retry_blocked(bool managed_entry_exists,
                                    std::uintptr_t monitor_handle) noexcept {
   return managed_entry_exists && monitor_handle == 0;

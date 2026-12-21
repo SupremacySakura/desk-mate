@@ -60,6 +60,10 @@ struct VirtualDisplayCreateBackoff {
 [[nodiscard]] bool mtt_vdd_response_succeeded(const std::string& response,
                                                std::uint32_t& error_code,
                                                bool read_succeeded = true);
+struct MttVddCommandResult { bool succeeded{false}; std::uint32_t error_code{0}; };
+[[nodiscard]] MttVddCommandResult evaluate_mtt_vdd_command_result(
+    bool write_succeeded, std::size_t expected_bytes, std::size_t written_bytes,
+    bool read_succeeded, const std::string& response);
 [[nodiscard]] bool virtual_display_retry_blocked(bool managed_entry_exists,
                                                  std::uintptr_t monitor_handle) noexcept;
 
@@ -246,6 +250,7 @@ class VirtualDisplayManager {
 
   [[nodiscard]] std::uintptr_t monitor_for_link(std::uint64_t link_id) const;
   [[nodiscard]] bool has_created_display(std::uint64_t link_id) const;
+  [[nodiscard]] bool has_managed_display(std::uint64_t link_id) const;
 
   // Re-resolves the HMONITOR and GDI name of a managed virtual display from
   // stable DisplayConfig identity, so a topology or mode change cannot leave
