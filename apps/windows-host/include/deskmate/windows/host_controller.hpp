@@ -113,6 +113,7 @@ class HostController {
   void handle_system_resume();
 
   void set_lan_service_enabled(bool enabled);
+  void set_lan_preferred_ip(const std::string& ip);
   void refresh_lan_pairing();
   void revoke_lan_device(const std::string& fingerprint);
   void clear_lan_trusted_devices();
@@ -312,6 +313,7 @@ class HostController {
   void notify_arbiter_usb_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void notify_arbiter_lan_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void sync_lan_silence_states();
+  void refresh_lan_local_ips_locked();
   void populate_lan_ui_state(HostUiState& view) const;
   void discovery_loop();
   void link_worker_loop(const std::shared_ptr<LinkChannel>& ch);
@@ -505,6 +507,8 @@ class HostController {
   std::thread lan_worker_;
   std::atomic<bool> lan_stop_{false};
   std::string lan_local_ip_;
+  std::vector<std::string> lan_local_ips_;
+  std::string lan_selected_ip_;
   std::string lan_mdns_status_{"未启动"};
   std::string lan_error_;
   std::string lan_firewall_hint_;

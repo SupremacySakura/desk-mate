@@ -53,6 +53,11 @@ struct LanPairingEndpoint {
     std::string_view ip, bool allow_loopback = false,
     ValidatedLanAddress* out = nullptr) noexcept;
 
+// Returns true iff `ip` is a strict dotted-quad IPv4 literal in RFC 6598
+// CGNAT / Tailscale mesh range (100.64.0.0/10, rejecting leading zeros,
+// malformed strings, IPv6, and non-CGNAT addresses).
+[[nodiscard]] bool is_cgnat_lan_ipv4(std::string_view ip) noexcept;
+
 // Encodes an offline LAN pairing QR URI:
 // deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<encoded>
 // Returns empty string if `endpoint` fails validation (or invalid fields).

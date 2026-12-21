@@ -724,6 +724,8 @@ struct DMBridge {
       deskmate::lan::kDefaultPinPbkdf2Iterations};
   std::string lan_last_error;
   std::string lan_cached_local_ip;
+  std::vector<std::string> lan_cached_local_ips;
+  std::string lan_selected_local_ip;
 
   std::mutex virtual_mic_mutex;
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;

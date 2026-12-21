@@ -1051,6 +1051,13 @@ extension AppController {
         syncWindow()
     }
 
+    func selectLanIp(_ ip: String) {
+        guard let bridge else { return }
+        _ = dm_bridge_select_lan_ip(bridge, ip)
+        refreshLanStatusFromBridge()
+        syncWindow()
+    }
+
     func refreshLanPairing() {
         guard let bridge else { return }
         _ = dm_bridge_lan_refresh_pairing(bridge)

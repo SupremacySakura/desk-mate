@@ -8,6 +8,7 @@ private struct BridgeLanStatusSnapshot: Decodable {
     let tcpPort: Int
     let discoveryPort: Int?
     let localIp: String
+    let localIps: [String]?
     let hostName: String?
     let hostFingerprint: String
     let pin: String
@@ -250,6 +251,8 @@ extension AppController {
         state.running = decoded.running
         state.tcpPort = decoded.tcpPort
         state.localIp = decoded.localIp
+        let candidateIps = decoded.localIps ?? []
+        state.localIps = candidateIps.isEmpty ? (decoded.localIp.isEmpty ? [] : [decoded.localIp]) : candidateIps
         state.hostFingerprint = decoded.hostFingerprint
         state.pin = decoded.pin
         state.pinLocked = decoded.pinLocked

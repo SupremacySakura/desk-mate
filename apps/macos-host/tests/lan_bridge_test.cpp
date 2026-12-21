@@ -1170,6 +1170,39 @@ int main() {
   status = take_cstr(dm_bridge_lan_status_json(bridge));
   const std::string active_pin = extract_json_string(status, "pin");
   CHECK(active_pin.size() == 6);
+  CHECK(status.find("\"localIps\":[") != std::string::npos);
+
+  // 2b. Multi-IP selection: switch to Tailscale IP, reject invalid/unknown, auto-fallback.
+  {
+    {
+      std::lock_guard lock(bridge->lan_mutex);
+      bridge->lan_cached_local_ips = {"192.168.10.20", "100.88.12.34"};
+      bridge->lan_selected_local_ip.clear();
+    }
+    CHECK(dm_bridge_select_lan_ip(bridge, "8.8.8.8") == -1);
+    CHECK(dm_bridge_select_lan_ip(bridge, "10.99.99.99") == -1);
+    CHECK(dm_bridge_select_lan_ip(bridge, "100.88.12.34") == 0);
+    std::string ts_status = take_cstr(dm_bridge_lan_status_json(bridge));
+    CHECK(extract_json_string(ts_status, "localIp") == "100.88.12.34");
+    CHECK(extract_json_string(ts_status, "qrUri").find("ip=100.88.12.34&") !=
+          std::string::npos);
+    CHECK(ts_status.find("\"192.168.10.20\",\"100.88.12.34\"") !=
+          std::string::npos);
+    // Simulate selected Tailscale IP disappearing -> auto fallback to preferred RFC1918 IP.
+    {
+      std::lock_guard lock(bridge->lan_mutex);
+      bridge->lan_cached_local_ips = {"192.168.10.20"};
+    }
+    std::string fb_status = take_cstr(dm_bridge_lan_status_json(bridge));
+    CHECK(extract_json_string(fb_status, "localIp") == "192.168.10.20");
+    CHECK(extract_json_string(fb_status, "qrUri").find("ip=192.168.10.20&") !=
+          std::string::npos);
+    CHECK(dm_bridge_select_lan_ip(bridge, "") == 0);
+    {
+      std::lock_guard lock(bridge->lan_mutex);
+      bridge->lan_cached_local_ips.clear();
+    }
+  }
 
   // 3. First-pair via 6-digit PIN over loopback TCP.
   std::array<std::uint8_t, deskmate::lan::kEd25519SeedSize> client_seed{};

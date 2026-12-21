@@ -409,6 +409,29 @@ void test_lan_policy_and_qr_uri() {
   CHECK_EQ(validate_lan_address("192.168.1.1:19820", true),
            LanPolicyError::InvalidAddress);
 
+  // RFC 6598 CGNAT / Tailscale classification and MTU constant.
+  CHECK(is_cgnat_lan_ipv4("100.64.0.0"));
+  CHECK(is_cgnat_lan_ipv4("100.64.0.1"));
+  CHECK(is_cgnat_lan_ipv4("100.100.100.100"));
+  CHECK(is_cgnat_lan_ipv4("100.127.255.255"));
+  CHECK(!is_cgnat_lan_ipv4("100.63.255.255"));
+  CHECK(!is_cgnat_lan_ipv4("100.128.0.0"));
+  CHECK(!is_cgnat_lan_ipv4("192.168.1.10"));
+  CHECK(!is_cgnat_lan_ipv4("10.0.0.1"));
+  CHECK(!is_cgnat_lan_ipv4("172.16.0.1"));
+  CHECK(!is_cgnat_lan_ipv4("169.254.1.1"));
+  CHECK(!is_cgnat_lan_ipv4("8.8.8.8"));
+  CHECK(!is_cgnat_lan_ipv4("100.064.0.1"));
+  CHECK(!is_cgnat_lan_ipv4("100.64.0.01"));
+  CHECK(!is_cgnat_lan_ipv4("100.64.0.1:19820"));
+  CHECK(!is_cgnat_lan_ipv4("::ffff:100.64.0.1"));
+  CHECK(!is_cgnat_lan_ipv4(""));
+  CHECK(!is_cgnat_lan_ipv4("node.ts.net"));
+  static_assert(kTailscaleLanShardPayload == 1120);
+  static_assert(kTailscaleLanShardPayload + kLanVideoShardHeaderSize +
+                    kLanVideoShardTagSize + 8 + 20 <
+                1280);
+
   // Offline QR URI roundtrip (including UTF-8 + spaces).
   LanPairingEndpoint ep;
   ep.ip = "192.168.50.12";

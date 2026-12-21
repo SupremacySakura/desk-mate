@@ -6485,6 +6485,30 @@ void test_windows_zero_win32_native_ui_redline() {
     }
   }
   CHECK(scanned_files >= 8);
+
+  const std::filesystem::path iss_path =
+      std::filesystem::path(__FILE__).parent_path().parent_path() /
+      "installer" / "DeskMate.iss";
+  std::ifstream iss_in(iss_path, std::ios::binary);
+  CHECK(iss_in.is_open());
+  const std::string iss_content((std::istreambuf_iterator<char>(iss_in)),
+                                std::istreambuf_iterator<char>());
+  const std::vector<std::string> expected_ports = {
+      "localport=19820", "localport=19821", "localport=19822"};
+  for (const auto& port_tok : expected_ports) {
+    const std::size_t pos = iss_content.find(port_tok);
+    CHECK(pos != std::string::npos);
+    if (pos != std::string::npos) {
+      const std::size_t line_start = iss_content.rfind('\n', pos);
+      const std::size_t line_end = iss_content.find('\n', pos);
+      const std::string line = iss_content.substr(
+          line_start == std::string::npos ? 0 : line_start + 1,
+          line_end == std::string::npos ? std::string::npos
+                                        : line_end - (line_start == std::string::npos ? 0 : line_start + 1));
+      CHECK(line.find("program=\"{app}\\{#MyAppExeName}\"") != std::string::npos);
+      CHECK(line.find("profile=any") != std::string::npos);
+    }
+  }
 }
 
 }  // namespace

@@ -260,6 +260,30 @@ LanClientError map_policy_error(deskmate::lan::LanPolicyError err) noexcept {
 
 }  // namespace
 
+ResolvedLanConnectParams resolve_lan_connect_params(
+    std::string_view target_ip, int requested_timeout_ms,
+    std::uint16_t requested_max_shard_payload) noexcept {
+  ResolvedLanConnectParams params;
+  params.connect_timeout_ms = requested_timeout_ms;
+  params.max_shard_payload =
+      requested_max_shard_payload == 0
+          ? static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)
+          : requested_max_shard_payload;
+
+  if (deskmate::lan::is_cgnat_lan_ipv4(target_ip)) {
+    if (params.connect_timeout_ms <= kDefaultLanConnectTimeoutMs) {
+      params.connect_timeout_ms = kTailscaleConnectTimeoutMs;
+    }
+    if (requested_max_shard_payload == 0 ||
+        requested_max_shard_payload ==
+            static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)) {
+      params.max_shard_payload =
+          static_cast<std::uint16_t>(deskmate::lan::kTailscaleLanShardPayload);
+    }
+  }
+  return params;
+}
+
 std::string_view lan_client_error_name(LanClientError error) noexcept {
   switch (error) {
     case LanClientError::None:
@@ -635,14 +659,21 @@ LanClientError LanClientSession::connect(
     return LanClientError::Cancelled;
   }
 
+  const ResolvedLanConnectParams connect_params = resolve_lan_connect_params(
+      target_ip, req.connect_timeout_ms, req.max_shard_payload);
+
   auto tcp = std::make_unique<TcpByteIo>();
+  std::string connect_error_detail;
   if (!TcpByteIo::connect(target_ip, target_port, *tcp, req.allow_loopback,
-                          req.connect_timeout_ms, cancel_flag, &interrupted_)) {
-    if (is_cancelled()) {
+                          connect_params.connect_timeout_ms, cancel_flag,
+                          &interrupted_, &connect_error_detail)) {
+    if (is_cancelled() || connect_error_detail == "cancelled") {
       set_error(LanClientError::Cancelled, "cancelled");
       return LanClientError::Cancelled;
     }
-    set_error(LanClientError::ConnectFailed, "tcp_connect_failed");
+    set_error(LanClientError::ConnectFailed,
+              connect_error_detail.empty() ? "tcp_connect_failed"
+                                           : connect_error_detail);
     return LanClientError::ConnectFailed;
   }
   {
@@ -780,9 +811,7 @@ LanClientError LanClientSession::connect(
   host_udp_port_ = 0;
   fec_mode_ = req.fec_mode;
   max_shard_payload_ = std::clamp<std::uint16_t>(
-      req.max_shard_payload == 0
-          ? static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)
-          : req.max_shard_payload,
+      connect_params.max_shard_payload,
       deskmate::protocol::kLanMinShardPayload,
       deskmate::protocol::kLanMaxShardPayload);
   allow_loopback_ = req.allow_loopback;

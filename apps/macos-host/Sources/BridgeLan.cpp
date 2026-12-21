@@ -306,6 +306,47 @@ std::string resolve_local_lan_ip(bool allow_loopback) {
   return "";
 }
 
+std::string effective_local_lan_ip_locked(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return "";
+  }
+  if (!bridge->lan_selected_local_ip.empty()) {
+    const auto &ips = bridge->lan_cached_local_ips;
+    if (std::find(ips.begin(), ips.end(), bridge->lan_selected_local_ip) !=
+        ips.end()) {
+      bridge->lan_cached_local_ip = bridge->lan_selected_local_ip;
+      return bridge->lan_cached_local_ip;
+    }
+    bridge->lan_selected_local_ip.clear();
+  }
+  if (!bridge->lan_cached_local_ips.empty()) {
+    bridge->lan_cached_local_ip = bridge->lan_cached_local_ips.front();
+    return bridge->lan_cached_local_ip;
+  }
+  bridge->lan_cached_local_ip =
+      resolve_local_lan_ip(bridge->lan_allow_loopback_override);
+  return bridge->lan_cached_local_ip;
+}
+
+void refresh_local_lan_ips_locked(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  const auto interfaces = deskmate::platform::enumerate_local_lan_ipv4();
+  bridge->lan_cached_local_ips.clear();
+  bridge->lan_cached_local_ips.reserve(interfaces.candidates.size());
+  for (const auto &cand : interfaces.candidates) {
+    if (!cand.ipv4.empty()) {
+      bridge->lan_cached_local_ips.push_back(cand.ipv4);
+    }
+  }
+  if (bridge->lan_cached_local_ips.empty() &&
+      bridge->lan_allow_loopback_override) {
+    bridge->lan_cached_local_ips.push_back("127.0.0.1");
+  }
+  (void)effective_local_lan_ip_locked(bridge);
+}
+
 void ensure_lan_identity_and_pairing_locked(DMBridge *bridge) {
   if (!bridge->lan_identity_store.is_loaded()) {
     const std::string path = bridge->lan_trust_store_path_override.empty()
@@ -431,8 +472,7 @@ void lan_worker_main(DMBridge *bridge) {
       const auto now = std::chrono::steady_clock::now();
       if (now >= next_ip_refresh) {
         next_ip_refresh = now + std::chrono::seconds(3);
-        bridge->lan_cached_local_ip =
-            resolve_local_lan_ip(bridge->lan_allow_loopback_override);
+        refresh_local_lan_ips_locked(bridge);
       }
     }
     for (auto &peer : accepted) {
@@ -499,8 +539,7 @@ void start_lan_services(DMBridge *bridge) {
                   std::to_string(bridge->lan_discovery_udp_port_override));
     }
 
-    bridge->lan_cached_local_ip =
-        resolve_local_lan_ip(bridge->lan_allow_loopback_override);
+    refresh_local_lan_ips_locked(bridge);
     bridge->log("[lan] server started on tcp=" + std::to_string(bound_tcp_port) +
                 " discovery_udp=" +
                 std::to_string(bridge->lan_discovery.local_port()) + " ip=" +
@@ -821,11 +860,15 @@ char *dm_bridge_lan_status_json(DMBridge *bridge) {
         bridge->lan_discovery.is_running()
             ? bridge->lan_discovery.local_port()
             : bridge->lan_discovery_udp_port_override;
+    if (bridge->lan_cached_local_ips.empty()) {
+      deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+    }
     const std::string local_ip =
-        bridge->lan_cached_local_ip.empty()
-            ? deskmate::macos_bridge::resolve_local_lan_ip(
-                  bridge->lan_allow_loopback_override)
-            : bridge->lan_cached_local_ip;
+        deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
+    std::vector<std::string> local_ips = bridge->lan_cached_local_ips;
+    if (local_ips.empty() && !local_ip.empty()) {
+      local_ips.push_back(local_ip);
+    }
     const std::string host_fp = bridge->lan_identity_store.host_fingerprint();
     const std::string pin =
         bridge->lan_pairing != nullptr ? bridge->lan_pairing->current_pin() : "";
@@ -849,6 +892,14 @@ char *dm_bridge_lan_status_json(DMBridge *bridge) {
          << ",\"discoveryPort\":" << discovery_port
          << ",\"localIp\":\"" << deskmate::macos_bridge::json_escape(local_ip)
          << "\""
+         << ",\"localIps\":[";
+    for (std::size_t i = 0; i < local_ips.size(); ++i) {
+      if (i > 0) {
+        json << ",";
+      }
+      json << "\"" << deskmate::macos_bridge::json_escape(local_ips[i]) << "\"";
+    }
+    json << "]"
          << ",\"hostName\":\""
          << deskmate::macos_bridge::json_escape(host_name) << "\""
          << ",\"hostFingerprint\":\""
@@ -882,6 +933,34 @@ char *dm_bridge_lan_status_json(DMBridge *bridge) {
   }
   std::memcpy(buffer, text.c_str(), text.size() + 1);
   return buffer;
+}
+
+int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip) {
+  if (bridge == nullptr) {
+    return -1;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  if (ip == nullptr || ip[0] == '\0') {
+    bridge->lan_selected_local_ip.clear();
+    (void)deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
+    return 0;
+  }
+  const std::string candidate(ip);
+  if (deskmate::lan::validate_lan_address(
+          candidate, bridge->lan_allow_loopback_override) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return -1;
+  }
+  if (bridge->lan_cached_local_ips.empty()) {
+    deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+  }
+  const auto &ips = bridge->lan_cached_local_ips;
+  if (std::find(ips.begin(), ips.end(), candidate) == ips.end()) {
+    return -1;
+  }
+  bridge->lan_selected_local_ip = candidate;
+  bridge->lan_cached_local_ip = candidate;
+  return 0;
 }
 
 int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge) {

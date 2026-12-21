@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -1868,6 +1869,95 @@ void test_udp_drain_first_renegotiation_and_budget_reset() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_tailscale_adaptive_params_and_connect_errors() {
+  using namespace deskmate::platform;
+  using namespace deskmate::lan;
+
+  // RFC 1918 & link-local keep default timeout (3000ms) and shard payload (1200B).
+  const auto rfc1918 = resolve_lan_connect_params("192.168.1.10", 3000, 1200);
+  CHECK(rfc1918.connect_timeout_ms == 3000);
+  CHECK(rfc1918.max_shard_payload == 1200);
+  const auto rfc1918_zero = resolve_lan_connect_params("10.0.0.5", 3000, 0);
+  CHECK(rfc1918_zero.connect_timeout_ms == 3000);
+  CHECK(rfc1918_zero.max_shard_payload == 1200);
+  const auto link_local = resolve_lan_connect_params("169.254.12.34", 3000, 1200);
+  CHECK(link_local.connect_timeout_ms == 3000);
+  CHECK(link_local.max_shard_payload == 1200);
+
+  // Tailscale/CGNAT (100.64.0.0/10) lifts default timeout to 6000ms and caps payload to 1120B.
+  const auto ts_def = resolve_lan_connect_params("100.64.0.1", 3000, 1200);
+  CHECK(ts_def.connect_timeout_ms == kTailscaleConnectTimeoutMs);
+  CHECK(ts_def.connect_timeout_ms == 6000);
+  CHECK(ts_def.max_shard_payload == kTailscaleLanShardPayload);
+  CHECK(ts_def.max_shard_payload == 1120);
+  const auto ts_zero = resolve_lan_connect_params("100.127.255.254", 1500, 0);
+  CHECK(ts_zero.connect_timeout_ms == 6000);
+  CHECK(ts_zero.max_shard_payload == 1120);
+
+  // Explicit caller overrides are respected for Tailscale too.
+  const auto ts_override = resolve_lan_connect_params("100.100.1.2", 9000, 960);
+  CHECK(ts_override.connect_timeout_ms == 9000);
+  CHECK(ts_override.max_shard_payload == 960);
+
+  // Boundary outside CGNAT keeps defaults.
+  const auto non_ts = resolve_lan_connect_params("100.63.255.255", 3000, 1200);
+  CHECK(non_ts.connect_timeout_ms == 3000);
+  CHECK(non_ts.max_shard_payload == 1200);
+
+  // Error code mapping coverage.
+  CHECK(format_tcp_connect_error(0) == "tcp_connect_failed");
+  CHECK(format_tcp_connect_error(ECONNREFUSED) == "connect_refused");
+  CHECK(format_tcp_connect_error(ENETUNREACH) == "connect_unreachable");
+  CHECK(format_tcp_connect_error(EHOSTUNREACH) == "connect_unreachable");
+  CHECK(format_tcp_connect_error(EACCES) == "connect_permission_denied");
+  CHECK(format_tcp_connect_error(EPERM) == "connect_permission_denied");
+  CHECK(format_tcp_connect_error(999) == "connect_error_999");
+
+  // Real loopback refused port produces connect_refused from both TcpByteIo and LanClientSession.
+  std::uint16_t closed_port = 0;
+  {
+    TcpListener probe;
+    CHECK(probe.listen(0, "127.0.0.1"));
+    closed_port = probe.local_port();
+    probe.close();
+  }
+  CHECK(closed_port > 0);
+  {
+    TcpByteIo tcp;
+    std::string detail;
+    const bool ok = TcpByteIo::connect("127.0.0.1", closed_port, tcp, true,
+                                       1000, nullptr, nullptr, &detail);
+    CHECK(!ok);
+    CHECK(detail == "connect_refused");
+  }
+  {
+    std::atomic<bool> cancel_now{true};
+    TcpByteIo tcp;
+    std::string detail;
+    const bool ok = TcpByteIo::connect("127.0.0.1", closed_port, tcp, true,
+                                       1000, &cancel_now, nullptr, &detail);
+    CHECK(!ok);
+    CHECK(detail == "cancelled");
+  }
+  {
+    const std::string store_path = make_temp_store_path("connect_err_client");
+    std::error_code ec;
+    std::filesystem::remove(store_path, ec);
+    LanIdentityStore client_store;
+    CHECK(client_store.load_or_create(store_path));
+    LanClientSession session(client_store);
+    LanConnectRequest req;
+    req.host_ip = "127.0.0.1";
+    req.tcp_port = closed_port;
+    req.pin = "123456";
+    req.allow_loopback = true;
+    req.connect_timeout_ms = 1000;
+    CHECK(session.connect(req) == LanClientError::ConnectFailed);
+    CHECK(session.stats().last_error_detail == "connect_refused");
+    std::filesystem::remove(store_path, ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1878,6 +1968,7 @@ int main() {
   test_udp_bind_retries_exhausted_auto_fallback_tcp();
   test_client_1200ms_fallback_vs_udp_received_diagnostics();
   test_udp_drain_first_renegotiation_and_budget_reset();
+  test_tailscale_adaptive_params_and_connect_errors();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

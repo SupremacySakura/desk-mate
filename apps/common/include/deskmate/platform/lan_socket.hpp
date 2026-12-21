@@ -70,6 +70,11 @@ struct LocalLanInterfaces {
 // Computes priority tier for an IPv4 address string (0 if not private LAN).
 [[nodiscard]] int lan_ipv4_priority(std::string_view ipv4) noexcept;
 
+// Maps a platform socket errno / WSA error code from TCP connect into a
+// normalized short diagnostic token (e.g. connect_refused, connect_unreachable,
+// connect_permission_denied, connect_error_<n>, tcp_connect_failed).
+[[nodiscard]] std::string format_tcp_connect_error(int os_error) noexcept;
+
 // Non-blocking TCP ByteIo adapter with TCP_NODELAY, SO_KEEPALIVE, and SIGPIPE suppression.
 class TcpByteIo final : public deskmate::protocol::ByteIo {
  public:
@@ -93,7 +98,8 @@ class TcpByteIo final : public deskmate::protocol::ByteIo {
       bool allow_loopback = false,
       int timeout_ms = 3000,
       const std::atomic<bool>* cancel_flag = nullptr,
-      const std::atomic<bool>* secondary_cancel_flag = nullptr) noexcept;
+      const std::atomic<bool>* secondary_cancel_flag = nullptr,
+      std::string* out_error_detail = nullptr) noexcept;
 
   [[nodiscard]] deskmate::protocol::IoResult read(
       std::span<std::uint8_t> destination) override;

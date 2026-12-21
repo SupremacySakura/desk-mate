@@ -80,6 +80,7 @@ struct LanServiceState: Equatable {
     var running = false
     var tcpPort: Int = 19820
     var localIp = ""
+    var localIps: [String] = []
     var hostFingerprint = ""
     var pin = ""
     var pinLocked = false

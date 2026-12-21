@@ -348,6 +348,14 @@ std::string_view lan_policy_error_name(LanPolicyError error) noexcept {
   return "unknown";
 }
 
+bool is_cgnat_lan_ipv4(std::string_view ip) noexcept {
+  std::array<std::uint8_t, 4> v4{};
+  if (!parse_ipv4_literal(ip, v4)) {
+    return false;
+  }
+  return v4[0] == 100u && v4[1] >= 64u && v4[1] <= 127u;
+}
+
 LanPolicyError validate_lan_address(std::string_view ip, bool allow_loopback,
                                     ValidatedLanAddress* out) noexcept {
   if (ip.empty()) {

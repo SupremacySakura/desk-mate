@@ -446,8 +446,13 @@ float StudioWindowController::draw_add_sidebar(const RenderTarget& t, float x,
               f_ui_11_.Get(), p.text_2);
   cur_y += 40.0F;
 
-  // Network info card (IP / Port / mDNS)
-  const D2D1_RECT_F info_card = D2D1::RectF(x, cur_y, x + w, cur_y + 126.0F);
+  // Network info card (IP / optional multi-IP switcher / Port / mDNS)
+  const bool multi_ip = (state_.lan_local_ips.size() > 1);
+  const float pills_h =
+      multi_ip ? (static_cast<float>(state_.lan_local_ips.size()) * 26.0F + 6.0F)
+               : 0.0F;
+  const float info_card_h = 126.0F + pills_h;
+  const D2D1_RECT_F info_card = D2D1::RectF(x, cur_y, x + w, cur_y + info_card_h);
   t.fill_round(info_card, 14.0F, p.well);
   t.stroke_round(info_card, 14.0F, p.line, 1.0F);
 
@@ -471,10 +476,45 @@ float StudioWindowController::draw_add_sidebar(const RenderTarget& t, float x,
     iy += 22.0F;
   };
   draw_kv("本机 IP", ip_val, f_mono_11_b_.Get(), p.text);
+  if (multi_ip) {
+    for (const auto& ip : state_.lan_local_ips) {
+      const bool selected = (ip == state_.lan_local_ip);
+      const D2D1_RECT_F pill = D2D1::RectF(x + 12.0F, iy, x + w - 12.0F, iy + 22.0F);
+      const bool hov = t.is_hovered(pill);
+      t.fill_round(pill, 7.0F,
+                   selected ? p.card : (hov ? p.hover : p.surface));
+      t.stroke_round(pill, 7.0F, selected ? p.accent : p.line,
+                     selected ? 1.2F : 0.8F);
+      const bool is_ts = deskmate::lan::is_cgnat_lan_ipv4(ip);
+      const bool is_ll = (ip.rfind("169.254.", 0) == 0);
+      const std::string tag = is_ts ? "Tailscale" : (is_ll ? "链路" : "局域网");
+      const float tag_w = is_ts ? 56.0F : 42.0F;
+      const D2D1_RECT_F tag_r = D2D1::RectF(pill.left + 4.0F, pill.top + 3.0F,
+                                            pill.left + 4.0F + tag_w, pill.bottom - 3.0F);
+      t.fill_round(tag_r, 4.0F, selected ? p.accent_soft : p.well);
+      t.draw_text(tag, tag_r, selected ? f_ui_10_b_.Get() : f_ui_10_.Get(),
+                  selected ? p.accent_deep : p.text_3,
+                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      t.draw_text(ip,
+                  D2D1::RectF(tag_r.right + 6.0F, pill.top, pill.right - 6.0F,
+                              pill.bottom),
+                  f_mono_10_.Get(), selected ? p.text : p.text_2,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      const std::string target_ip = ip;
+      t.add_hit(pill, [this, target_ip]() {
+        controller_.set_lan_preferred_ip(target_ip);
+        refresh_now();
+      });
+      iy += 26.0F;
+    }
+    iy += 6.0F;
+  }
   draw_kv("监听端口", port_val, f_mono_11_b_.Get(), p.text);
   draw_kv("局域网发现", mdns_val, f_ui_11_.Get(),
           state_.lan_running ? p.success_text : p.text_2);
-  cur_y += 138.0F;
+  cur_y += info_card_h + 12.0F;
 
   // Separate white card for 6-digit PIN + full-width Secondary "刷新配对码"
   const std::string pin_val =

@@ -499,6 +499,7 @@ struct HostUiState {
   bool lan_enabled{true};
   bool lan_running{false};
   std::string lan_local_ip;
+  std::vector<std::string> lan_local_ips;
   std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
   std::string lan_pin;
   std::string lan_qr_uri;

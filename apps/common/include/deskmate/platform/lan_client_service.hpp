@@ -26,6 +26,21 @@ inline constexpr std::uint64_t kLanUdpBindRetryDelayUs = 300'000ULL;
 inline constexpr std::uint8_t kLanUdpBindMaxRetries = 3U;
 inline constexpr std::uint8_t kLanUdpRenegotiateMaxAttempts = 2U;
 inline constexpr std::uint64_t kLanUdpRenegotiateBaseDelayUs = 600'000ULL;
+inline constexpr int kDefaultLanConnectTimeoutMs = 3000;
+inline constexpr int kTailscaleConnectTimeoutMs = 6000;
+
+struct ResolvedLanConnectParams {
+  int connect_timeout_ms{kDefaultLanConnectTimeoutMs};
+  std::uint16_t max_shard_payload{
+      static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)};
+};
+
+// Adapts default TCP connect timeout and UDP shard payload for CGNAT/Tailscale
+// (100.64.0.0/10) while keeping RFC 1918 / link-local defaults untouched and
+// respecting explicit caller overrides.
+[[nodiscard]] ResolvedLanConnectParams resolve_lan_connect_params(
+    std::string_view target_ip, int requested_timeout_ms,
+    std::uint16_t requested_max_shard_payload) noexcept;
 
 struct DiscoveredLanHost {
   std::string ip;

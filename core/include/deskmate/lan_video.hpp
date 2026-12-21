@@ -17,6 +17,9 @@ namespace deskmate::lan {
 inline constexpr std::size_t kLanVideoShardHeaderSize = 32;
 inline constexpr std::size_t kLanVideoShardTagSize = 16;
 inline constexpr std::size_t kDefaultLanShardPayload = 1200;
+// Safe payload for WireGuard/Tailscale 1280 B MTU:
+// 1120 + 32 (header) + 16 (tag) + 8 (UDP) + 20 (IPv4) = 1196 B < 1280 B.
+inline constexpr std::size_t kTailscaleLanShardPayload = 1120;
 inline constexpr std::uint8_t kMaxLanDataShards = 200;
 inline constexpr std::uint8_t kMaxLanParityShards = 55;
 inline constexpr std::uint8_t kLanVideoShardVersion = 1;
