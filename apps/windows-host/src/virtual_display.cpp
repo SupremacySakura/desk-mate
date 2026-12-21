@@ -847,6 +847,18 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     return existing_it->second.monitor_handle;
   }
 
+  const auto now_ms = [] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  if (!create_backoff_.allows(now_ms())) {
+    log_out =
+        virtual_display_create_failure_text(create_backoff_.last_driver_installed);
+    log_out += "（退避冷却中，暂不重复创建虚拟屏实例）";
+    return 0;
+  }
+
   std::unordered_set<std::string> before_names;
   for (const auto& m : enumerate_monitors()) {
     if (!m.name.empty()) {
@@ -882,6 +894,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     int vdd_index = -1;
     if (!parsec_vdd_ioctl(parsec, kVddIoctlAdd, nullptr, 0, &vdd_index) ||
         vdd_index < 0) {
+      create_backoff_.record_failure(now_ms(), true);
       log_out = "Parsec VDD VDD_IOCTL_ADD 失败";
       if (managed_.empty()) {
         CloseHandle(parsec);
@@ -913,7 +926,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       if (const auto found = find_newly_created_virtual_monitor(
               enumerate_monitors(), before_names);
-          found.has_value()) {
+          found.has_value() && found->handle != 0) {
         new_handle = found->handle;
         new_name = found->name;
         created_info = *found;
@@ -928,12 +941,54 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       }
     }
 
+    if (new_handle == 0) {
+      lock.lock();
+      auto it = managed_.find(link_id);
+      const bool still_managed =
+          it != managed_.end() &&
+          it->second.backend == VirtualDisplayBackend::ParsecVdd &&
+          it->second.parsec_index == vdd_index;
+      if (still_managed) {
+        managed_.erase(it);
+        HANDLE live_parsec = static_cast<HANDLE>(parsec_handle_);
+        if (live_parsec != nullptr && live_parsec != INVALID_HANDLE_VALUE) {
+          const std::uint16_t wire = parsec_vdd_index_wire(
+              static_cast<std::uint16_t>(vdd_index));
+          (void)parsec_vdd_ioctl(live_parsec, kVddIoctlRemove, &wire,
+                                 sizeof(wire), nullptr);
+          (void)parsec_vdd_ioctl(live_parsec, kVddIoctlUpdate, nullptr, 0,
+                                 nullptr);
+        }
+      }
+      bool any_parsec = false;
+      for (const auto& [id, item] : managed_) {
+        (void)id;
+        if (item.backend == VirtualDisplayBackend::ParsecVdd) {
+          any_parsec = true;
+          break;
+        }
+      }
+      if (!any_parsec) {
+        keepalive_stop_.store(true, std::memory_order_release);
+      }
+      create_backoff_.record_failure(now_ms(), true);
+
+      log_out = "Parsec VDD 已添加实例 (idx=" +
+                std::to_string(vdd_index) + ")，但显示路径激活/新显示器暴露失败";
+      if (!topology_error.empty()) {
+        log_out += "；" + topology_error;
+      }
+      log_out += "；" + virtual_display_create_failure_text(true) +
+                 "；已回滚该实例 (VDD_IOCTL_REMOVE + VDD_IOCTL_UPDATE)";
+      return 0;
+    }
+
     log_out += "已通过 Parsec VDD 创建虚拟显示器 (idx=" +
                std::to_string(vdd_index) + ")";
     if (!topology_error.empty()) {
       log_out += "；" + topology_error;
     }
-    if (new_handle != 0) {
+    {
       if (enumerate_monitors().size() > 1) {
         std::string topo_post;
         if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
@@ -970,8 +1025,6 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
           created_info = *resolved;
         }
       }
-    } else {
-      log_out += "，但系统暂未暴露新的扩展 HMONITOR";
     }
 
     lock.lock();
@@ -983,6 +1036,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       it->second.target_id = created_info.target_id;
       it->second.device_name = created_info.name;
     }
+    create_backoff_.record_success();
     return new_handle;
   }
 
@@ -991,6 +1045,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
     std::string resp;
     if (!send_mtt_vdd_command(
             "SETDISPLAYCOUNT " + std::to_string(target_count), resp)) {
+      create_backoff_.record_failure(now_ms(), true);
       log_out = "MttVDD 管道指令发送失败";
       return 0;
     }
@@ -1009,7 +1064,7 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       std::this_thread::sleep_for(std::chrono::milliseconds(150));
       if (const auto found = find_newly_created_virtual_monitor(
               enumerate_monitors(), before_names);
-          found.has_value()) {
+          found.has_value() && found->handle != 0) {
         new_handle = found->handle;
         new_name = found->name;
         created_info = *found;
@@ -1024,12 +1079,40 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       }
     }
 
+    if (new_handle == 0) {
+      lock.lock();
+      auto it = managed_.find(link_id);
+      const bool still_managed =
+          it != managed_.end() &&
+          it->second.backend == VirtualDisplayBackend::MttVdd;
+      if (still_managed) {
+        managed_.erase(it);
+        mtt_managed_count_ = std::max(0, mtt_managed_count_ - 1);
+        std::string rollback_resp;
+        (void)send_mtt_vdd_command(
+            "SETDISPLAYCOUNT " + std::to_string(mtt_managed_count_),
+            rollback_resp);
+      }
+      create_backoff_.record_failure(now_ms(), true);
+
+      log_out = "MttVDD 已请求显示数 (count=" +
+                std::to_string(target_count) +
+                ")，但显示路径激活/新显示器暴露失败";
+      if (!topology_error.empty()) {
+        log_out += "；" + topology_error;
+      }
+      log_out += "；" + virtual_display_create_failure_text(true) +
+                 "；已回滚 (SETDISPLAYCOUNT " +
+                 std::to_string(mtt_managed_count_) + ")";
+      return 0;
+    }
+
     log_out = "已通过 MttVDD 创建虚拟显示器 (count=" +
               std::to_string(target_count) + ")";
     if (!topology_error.empty()) {
       log_out += "；" + topology_error;
     }
-    if (new_handle != 0) {
+    {
       if (enumerate_monitors().size() > 1) {
         std::string topo_post;
         if (ensure_extended_topology(topo_post, false) && !topo_post.empty()) {
@@ -1073,12 +1156,14 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
       it->second.target_id = created_info.target_id;
       it->second.device_name = created_info.name;
     }
+    create_backoff_.record_success();
     return new_handle;
   }
 
   (void)width;
   (void)height;
   (void)refresh_hz;
+  create_backoff_.record_failure(now_ms(), false);
   log_out = "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动";
   return 0;
 #else
@@ -1089,6 +1174,11 @@ std::uintptr_t VirtualDisplayManager::create_display(std::uint64_t link_id,
   log_out = "non-Windows stub";
   return 0;
 #endif
+}
+
+void VirtualDisplayManager::reset_create_backoff() {
+  std::lock_guard lock(mutex_);
+  create_backoff_.record_success();
 }
 
 bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
@@ -1420,9 +1510,8 @@ void VirtualDisplayManager::destroy_display(std::uint64_t link_id) {
 
   if (md.backend == VirtualDisplayBackend::ParsecVdd &&
       parsec_handle_ != nullptr && md.parsec_index >= 0) {
-    const std::uint16_t idx_val = static_cast<std::uint16_t>(md.parsec_index);
-    const std::uint16_t be = static_cast<std::uint16_t>(
-        ((idx_val & 0x00FFU) << 8U) | ((idx_val >> 8U) & 0x00FFU));
+    const std::uint16_t be = parsec_vdd_index_wire(
+        static_cast<std::uint16_t>(md.parsec_index));
     (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
                            kVddIoctlRemove, &be, sizeof(be), nullptr);
     (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),

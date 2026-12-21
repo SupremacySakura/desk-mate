@@ -1744,6 +1744,7 @@ void HostController::remove_device(const std::string& device_id) {
 
 void HostController::retry() {
   invalidate_vdd_status();
+  vdd_.reset_create_backoff();
   bool running_now = false;
   std::vector<std::shared_ptr<LinkChannel>> to_wake;
   {

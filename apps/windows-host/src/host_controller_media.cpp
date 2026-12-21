@@ -252,6 +252,7 @@ void HostController::ensure_capture_for_channel(
   int active_monitor_h = 0;
   int active_monitor_hz = 0;
   bool need_virtual_display = false;
+  std::string virtual_create_error;
 
   if (is_mirror) {
     // MirrorDisplay destroys this device's virtual extended display
@@ -496,6 +497,8 @@ void HostController::ensure_capture_for_channel(
         // HMONITOR from the cold-start topology transition.
         refresh_monitors_locked();
         (void)vdd_.refresh_link_monitor(ch->link_id, monitors_);
+      } else {
+        virtual_create_error = vdd_log;
       }
     }
 
@@ -548,9 +551,15 @@ void HostController::ensure_capture_for_channel(
         ch->monitor_target_id = 0;
         if (auto_virtual_display_) {
           missing_virtual_display = true;
-          ch->capture_error =
-              "无法创建独立虚拟扩展屏：未检测到 Parsec VDD 或 MttVDD "
-              "虚拟屏驱动。请安装驱动后点击「重试」，或切换到手动选择已有物理显示器。";
+          // Distinguish "driver not installed" from "driver installed but
+          // path activation / new monitor exposure failed"; never blame a
+          // missing driver for the latter.
+          const std::string failure_detail =
+              !virtual_create_error.empty()
+                  ? virtual_create_error
+                  : "未能创建或暴露新的虚拟显示器，请点击「重试」，或切换到"
+                    "手动选择已有物理显示器。";
+          ch->capture_error = "无法创建独立虚拟扩展屏：" + failure_detail;
           ch->retry_after =
               std::chrono::steady_clock::now() + std::chrono::seconds(5);
           ch->retry_after_ns.store(
@@ -569,8 +578,8 @@ void HostController::ensure_capture_for_channel(
     ch->session->set_mirror_available(has_physical);
     if (missing_virtual_display) {
       append_log("[link " + std::to_string(ch->link_id) +
-                 "] 未检测到虚拟屏驱动，已拒绝占用真实物理显示器，等待安装 "
-                 "Parsec VDD / MttVDD 或切换模式");
+                 "] 无法创建独立虚拟扩展屏，已拒绝占用真实物理显示器: " +
+                 ch->capture_error);
       return;
     }
 

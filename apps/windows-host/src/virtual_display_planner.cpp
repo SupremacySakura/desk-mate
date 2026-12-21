@@ -28,6 +28,51 @@ constexpr int kWindowsDpiScaleCount =
 
 }  // namespace
 
+std::uint16_t parsec_vdd_index_wire(std::uint16_t index) noexcept {
+  return static_cast<std::uint16_t>(((index & 0x00FFU) << 8U) |
+                                    ((index >> 8U) & 0x00FFU));
+}
+
+std::string virtual_display_create_failure_text(bool driver_installed) {
+  if (!driver_installed) {
+    return "未检测到 Parsec VDD 或 MttVDD 虚拟屏驱动。请安装驱动后点击"
+           "「重试」，或切换到手动选择已有物理显示器。";
+  }
+  return "虚拟屏驱动已安装，但显示路径激活或新显示器暴露失败（未获得新的"
+         "扩展 HMONITOR）。已回滚创建失败的虚拟屏实例，请点击「重试」，"
+         "或切换到手动选择已有物理显示器。";
+}
+
+std::int64_t virtual_display_create_backoff_ms(
+    int consecutive_failures) noexcept {
+  if (consecutive_failures <= 0) {
+    return 0;
+  }
+  // The base delay intentionally exceeds the controller's 5s auto-retry so a
+  // broken attach cannot re-issue VDD_IOCTL_ADD on every automatic retry.
+  const int shift = std::min(consecutive_failures - 1, 4);
+  const std::int64_t delay = std::int64_t{10000} << shift;
+  return std::min<std::int64_t>(delay, 120000);
+}
+
+bool VirtualDisplayCreateBackoff::allows(std::int64_t now_ms) const noexcept {
+  return retry_after_ms <= 0 || now_ms >= retry_after_ms;
+}
+
+void VirtualDisplayCreateBackoff::record_success() noexcept {
+  consecutive_failures = 0;
+  retry_after_ms = 0;
+  last_driver_installed = false;
+}
+
+void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
+                                                 bool driver_installed) noexcept {
+  ++consecutive_failures;
+  retry_after_ms =
+      now_ms + virtual_display_create_backoff_ms(consecutive_failures);
+  last_driver_installed = driver_installed;
+}
+
 const char* display_scale_preset_id(DisplayScalePreset preset) noexcept {
   switch (preset) {
     case DisplayScalePreset::LargerText:

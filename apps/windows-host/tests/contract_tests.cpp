@@ -1131,6 +1131,124 @@ void test_display_path_activation_planner() {
   };
   plan = plan_display_path_activation(extended, true);
   CHECK(!plan.changed);
+
+  // QDC_ALL_PATHS returns the Cartesian product (source x target) for each
+  // adapter. A single inactive virtual target listed on many source rows must
+  // be activated on exactly one row; every other row stays inactive.
+  std::vector<DisplayPathState> cartesian_inactive{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 3, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_inactive, true);
+  CHECK(plan.changed);
+  int active_virtual_rows = 0;
+  for (const auto& p : plan.paths) {
+    if (p.kind == DisplayPathKind::Virtual && p.active) {
+      ++active_virtual_rows;
+    }
+  }
+  CHECK(active_virtual_rows == 1);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(!plan.paths[4].active);
+
+  // An already-active virtual target must not be activated again through its
+  // other (inactive) source rows.
+  std::vector<DisplayPathState> cartesian_already_active{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, true, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 2, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(cartesian_already_active, true);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+
+  // Multiple inactive virtual targets plus an inactive physical panel: only
+  // the virtual targets are activated, each exactly once.
+  std::vector<DisplayPathState> multi_virtual{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 11, 0, false, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 21, 1, false, DisplayPathKind::Virtual),
+  };
+  plan = plan_display_path_activation(multi_virtual, true);
+  CHECK(plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(plan.paths[2].active);
+  CHECK(!plan.paths[3].active);
+  CHECK(plan.paths[4].active);
+  CHECK(!plan.paths[5].active);
+  CHECK(plan.paths[2].source_id != plan.paths[4].source_id);
+
+  // A duplicate inactive virtual target with target_available=false must
+  // never be activated on any row.
+  std::vector<DisplayPathState> unavailable_duplicates{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(2, 20, 0, false, DisplayPathKind::Virtual),
+      make_path(2, 20, 1, false, DisplayPathKind::Virtual),
+  };
+  unavailable_duplicates[1].target_available = false;
+  unavailable_duplicates[2].target_available = false;
+  plan = plan_display_path_activation(unavailable_duplicates, true);
+  CHECK(!plan.changed);
+  CHECK(!plan.paths[1].active);
+  CHECK(!plan.paths[2].active);
+}
+
+void test_virtual_display_rollback_and_backoff_helpers() {
+  using namespace deskmate::windows;
+
+  // Parsec VDD expects the 16-bit instance index in big-endian byte order.
+  CHECK(parsec_vdd_index_wire(0x0000) == 0x0000);
+  CHECK(parsec_vdd_index_wire(0x0001) == 0x0100);
+  CHECK(parsec_vdd_index_wire(0x0102) == 0x0201);
+  CHECK(parsec_vdd_index_wire(0x1234) == 0x3412);
+
+  // Failure attribution: missing driver vs installed driver whose path
+  // activation / new monitor exposure failed must be distinct.
+  const std::string missing_driver = virtual_display_create_failure_text(false);
+  const std::string exposure_failed =
+      virtual_display_create_failure_text(true);
+  CHECK(missing_driver.find("未检测到") != std::string::npos);
+  CHECK(exposure_failed.find("未检测到") == std::string::npos);
+  CHECK(exposure_failed.find("已安装") != std::string::npos);
+  CHECK(exposure_failed.find("回滚") != std::string::npos);
+
+  // Backoff: consecutive failures grow the delay (capped), a fresh failure
+  // blocks immediate retries, and success resets the state.
+  VirtualDisplayCreateBackoff backoff;
+  CHECK(backoff.allows(0));
+  backoff.record_failure(1000, true);
+  CHECK(backoff.consecutive_failures == 1);
+  CHECK(backoff.last_driver_installed);
+  CHECK(!backoff.allows(1000));
+  CHECK(!backoff.allows(10999));
+  CHECK(backoff.allows(11000));
+  const std::int64_t first_delay = backoff.retry_after_ms - 1000;
+  CHECK(first_delay == 10000);
+  backoff.record_failure(11000, true);
+  const std::int64_t second_delay = backoff.retry_after_ms - 11000;
+  CHECK(second_delay > first_delay);
+  for (int i = 0; i < 32; ++i) {
+    backoff.record_failure(100000 + i, true);
+  }
+  CHECK(virtual_display_create_backoff_ms(1) == 10000);
+  CHECK(virtual_display_create_backoff_ms(2) == 20000);
+  CHECK(virtual_display_create_backoff_ms(64) == 120000);
+  backoff.record_success();
+  CHECK(backoff.consecutive_failures == 0);
+  CHECK(backoff.retry_after_ms == 0);
+  CHECK(backoff.allows(0));
+  CHECK(!backoff.last_driver_installed);
 }
 
 void test_monitor_identity_resolution() {
@@ -6240,6 +6358,7 @@ int main() {
   test_session_link_video_congestion_probe();
   test_bt709_limited_bgra_to_nv12();
   test_display_path_activation_planner();
+  test_virtual_display_rollback_and_backoff_helpers();
   test_monitor_identity_resolution();
   test_virtual_display_selection_and_mode_change_guard();
   test_windows_trackpad_engine_physics_and_hid_keyboard();

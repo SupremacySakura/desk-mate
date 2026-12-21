@@ -29,6 +29,32 @@ struct VirtualDisplayStatus {
   std::string detail;
 };
 
+// Encodes a Parsec VDD instance index for VDD_IOCTL_REMOVE. The driver expects
+// the 16-bit index in big-endian byte order.
+[[nodiscard]] std::uint16_t parsec_vdd_index_wire(std::uint16_t index) noexcept;
+
+// Pure failure-attribution text shared by VirtualDisplayManager logs and
+// HostController capture_error messages. Never blames a missing driver when
+// the driver is installed but display-path activation / exposure failed.
+[[nodiscard]] std::string virtual_display_create_failure_text(
+    bool driver_installed);
+
+// Exponential backoff for consecutive virtual display creation failures on one
+// link, preventing a broken attach from re-issuing VDD_IOCTL_ADD on every
+// retry/reconnect.
+struct VirtualDisplayCreateBackoff {
+  int consecutive_failures{0};
+  std::int64_t retry_after_ms{0};
+  bool last_driver_installed{false};
+
+  [[nodiscard]] bool allows(std::int64_t now_ms) const noexcept;
+  void record_success() noexcept;
+  void record_failure(std::int64_t now_ms, bool driver_installed) noexcept;
+};
+
+[[nodiscard]] std::int64_t virtual_display_create_backoff_ms(
+    int consecutive_failures) noexcept;
+
 struct DisplayModeCandidate {
   int width{};
   int height{};
@@ -174,6 +200,9 @@ class VirtualDisplayManager {
 
   void destroy_display(std::uint64_t link_id);
   void destroy_all();
+  // Clears the consecutive-creation-failure backoff after an explicit user
+  // retry. Normal reconnect/retry loops stay throttled until it expires.
+  void reset_create_backoff();
 
   [[nodiscard]] std::uintptr_t monitor_for_link(std::uint64_t link_id) const;
   [[nodiscard]] bool has_created_display(std::uint64_t link_id) const;
@@ -207,6 +236,7 @@ class VirtualDisplayManager {
   mutable std::mutex mutex_;
   std::unordered_map<std::uint64_t, ManagedDisplay> managed_;
   int mtt_managed_count_{0};
+  VirtualDisplayCreateBackoff create_backoff_;
 
 #ifdef _WIN32
   void ensure_keepalive_started_locked();
