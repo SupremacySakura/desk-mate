@@ -1,6 +1,6 @@
 # 桌伴副屏（DeskMate HarmonyOS 客户端）
 
-产品端设备应用（华为应用市场上架名称：**桌伴副屏**）：以 USB Accessory（AOA）接收 Mac / Windows 主机发来的视频分片，解码到
+产品端设备应用（华为应用市场上架名称：**桌伴副屏**）：通过 USB Accessory（AOA）或私有局域网（含 Tailscale 私网地址）直连接收 Mac / Windows 主机发来的视频分片，解码到
 `XComponent` Surface 显示，并把触控事件回传给 Host。
 
 > **✅ `v1.16.0` 已上架华为应用市场**：日常使用推荐直接在 **华为应用市场** 搜索 **「桌伴副屏」** 安装（支持 HarmonyOS NEXT 平板与手机）。下文的 `hvigorw` / `hdc install` / DevEco Studio 仅用于本地开发、调试与自定义构建。
@@ -62,12 +62,12 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 - **已连接 / 断开 / 异常态主机主卡**：基于桌面端 AOA 透传的 `serialNumber`（`dm:v1:<os>:<hash16>`）与主机名精准识别不同电脑，集中展示当前 USB 主机名称/系统标签、实时规格性能摘要（编码格式、分辨率、FPS、码率、音频就绪）与快捷「断开连接 / 重新连接 / 重试连接」操作；下方采用数据驱动的 `WorkModeItem` 模式卡片区，支持「扩展副屏」「镜像主屏」与「键盘与触控板」三种真实模式；主机未回报镜像能力（`kInputCapMirrorDisplay`）时「镜像主屏」卡片置灰（`available=false`，标签改为「需更新主机」），点击仅提示升级电脑端而不切换模式。
 - **键盘与触控板模式（`< 300 ms` 不断连热切换）**：依据主控端 `StreamPrepare` 回报的 `hostOs` 自动切换 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘 + 顶部快捷功能键，手机端进入自动横屏（支持与副屏一致的退出恢复竖屏）；顶栏提供「键鼠 / 键盘 / 触控」三态布局分段切换器与统一「调校」抽屉（内含 Mac/Win 键位切换、指针/滚动倍率滑块与「自定义 Touch Bar 场景」入口），顶部深色 OLED Touch Bar 支持最多 12 套自定义场景与 4–8 槽位可视化编辑（内置 4 套预设、支持组合快捷键/系统动作/≤256B 短文本/修饰键锁定，并按电脑前台应用 `350 ms` 防抖自动切换或手动钉选）；键盘区与多点触控板区相互独立上报事件以支持跨区和弦操作（如 `Cmd+点击`），并内置修饰键锁定、75 ms 击键掌压抑制、9 vp 边缘死区、设置页「按键轻振反馈」开关（`ohos.permission.VIBRATE`）及全屏 HUD「键鼠」热切换入口。
 - **全屏触控与手写笔直画（`DisplayHudOverlay`）**：全屏悬浮栏保持空白穿透且移除外层 `zIndex` 拦截，确保扩展屏与镜像模式下的手指触控与 `M-Pencil` 手写笔输入完整透传。
-- **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板，下方附带紧凑「电脑端下载」提示卡（纯文本展示官网与 GitHub Releases 下载地址，支持免权限 `pasteboard.setData()` 本地复制，不申请网络权限也不拉起浏览器）；随后按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，并在「系统设置 → 关于」与关于页常驻保留桌面端下载信息。平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
+- **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板，下方附带紧凑「电脑端下载」提示卡（纯文本展示官网与 GitHub Releases 下载地址，支持免权限 `pasteboard.setData()` 本地复制，复制链接时不发起网络请求，也不拉起浏览器）；随后按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，并在「系统设置 → 关于」与关于页常驻保留桌面端下载信息。平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
 
 ## 结构
 
 ```text
-entry/src/main/ets/deskmate/DesktopDownload.ets 电脑端官方下载地址常量与纯写入剪贴板工具（无网络/读剪贴板权限）
+entry/src/main/ets/deskmate/DesktopDownload.ets 电脑端官方下载地址常量与纯写入剪贴板工具（不发起网络请求、不读剪贴板）
 entry/src/main/ets/deskmate/ClipboardSync.ets   纯 USB 剪贴板 UTF-8 字节计数、FNV-1a 32-bit 哈希与 1500 ms 防回环守卫
 entry/src/main/ets/deskmate/AccessoryLink.ets   ArkTS 侧 USB 授权、handle 所有权与主动断开/重连控制
 entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安全区视口与异比例等比适配计算
@@ -99,12 +99,12 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 - **人性化故障归因与零权限诊断摘要**：首页状态卡与连接诊断页自动将链路/会话阶段映射为待授权（≥ 8 s 提示）、端口占用、Windows 缺 WinUSB、桌面端休眠恢复或仅充电线/桌面端未就绪（≥ 6 s 提示）等人话指引，诊断页支持免权限 `pasteboard.setData()` 一键 **「复制诊断摘要」**。
 - **纯 USB 零权限跨端文本剪贴板同步**：
   - **电脑 → 平板/手机（自动、零权限）**：`DeviceEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `napi_threadsafe_function` 低延迟推送到 ArkTS 主线程；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），直接调用 `pasteboard.getSystemPasteboard().setData()` 写入系统剪贴板并弹出 1.5 秒轻提示（全页面有效），同时记录 `content_hash32` 与 `1500 ms` 防回环窗口。
-  - **平板/手机 → 电脑（`PasteButton` 安全控件、零权限）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条自动展示系统 **`PasteButton`** 安全控件；点击临时授权后读取纯文本，经 `util.TextEncoder` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后通过 USB 发送给电脑，全程不申请 `ohos.permission.READ_PASTEBOARD` 或网络权限（旧版电脑端自动隐藏不报错）。
+  - **平板/手机 → 电脑（`PasteButton` 安全控件、零权限）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条自动展示系统 **`PasteButton`** 安全控件；点击临时授权后读取纯文本，经 `util.TextEncoder` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后通过 USB 发送给电脑，全程不申请 `ohos.permission.READ_PASTEBOARD` （旧版电脑端自动隐藏不报错）。
 - **连接后默认进入模式（用户自选）**：系统默认行为保持**停留在首页**，不按手机/平板形态预设；用户可在「系统设置 → 性能与调试 → 连接后默认进入模式」自由切换 **停留在首页（默认）/ 扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板 / 恢复上次模式**（通过 `PersistentStorage` 持久化 `deskMateDefaultConnectMode` 与 `deskMateLastWorkMode`）。核心逻辑模块 `DefaultConnectModePolicy.ets` 保证单次会话仅触发一次（从工作模式返回首页后不再弹回）、仅在首页触发不打断设置/诊断等页面，并在电脑端不支持镜像或数位板时优雅降级停留在首页并给出轻提示；当前配置与上次工作模式同步展示在连接诊断页与复制的诊断摘要中。
 
 ## 已知限制
 
-- **10-bit / HDR10、Display P3 色彩模式与纯 USB 麦克风（前台收音）**：「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `OH_AVCapability` 探测 `HEVC Main10` 硬解并设置 `OH_COLORSPACE_BT2020_PQ_LIMIT` / `OH_COLORSPACE_DISPLAY_P3_LIMIT` 渲染 Surface，旧主机或硬件不支持时自动无感回退 8-bit）；纯 USB 麦克风仅声明普通权限 `ohos.permission.MICROPHONE`（首次开启时动态申请、不含 `audioRecording` 后台模式），通过 `OH_AudioCapturer` 请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统）采集 48 kHz 单声道 PCM 上行，切至后台时显式停止采集并清空待发队列，首页与全屏 HUD 显示「麦克风收音中」指示并支持一键本地静音。
+- **10-bit / HDR10、Display P3 色彩模式与麦克风（前台收音）**：「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `OH_AVCapability` 探测 `HEVC Main10` 硬解并设置 `OH_COLORSPACE_BT2020_PQ_LIMIT` / `OH_COLORSPACE_DISPLAY_P3_LIMIT` 渲染 Surface，旧主机或硬件不支持时自动无感回退 8-bit）；麦克风音频经 USB 或私有局域网直连传至用户电脑，使用权限 `ohos.permission.MICROPHONE`（首次开启时动态申请、不含 `audioRecording` 后台模式），通过 `OH_AudioCapturer` 请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统）采集 48 kHz 单声道 PCM 上行，切至后台时显式停止采集并清空待发队列，首页与全屏 HUD 显示「麦克风收音中」指示并支持一键本地静音。
 - 副屏触控（手指）侧重单指鼠标等价输入与双指滚动；独立多指妙控板手势、键盘与快捷功能键请通过「键盘与触控板」模式使用。手写笔已完整支持数位屏直画、纯数位板模式、自定义压感曲线试笔（数位板顶栏「压感」入口及「设置 → 键鼠与触控 → 数位笔与手写笔」），以及 **450 ms 抬笔防误触保护窗（悬停自动续期）、持久化掌压屏蔽、HUD「仅笔防误触」锁与笔手并行双指画布手势**（双指缩放/平移/旋转透传 `kInputFlagCanvasTouch`、双指轻点撤销 `⌘Z / Ctrl+Z`、三指轻点重做 `⇧⌘Z / Ctrl+Y`；扩展/镜像屏默认仅在用笔后 10 秒内激活撤销/重做以避免日常浏览误触，可在设置切为「始终启用」或在纯数位板顶栏快捷开关）。
 - 退出 Host 不会把平板送回 HDC 模式，恢复方式是拔插 USB。
 
