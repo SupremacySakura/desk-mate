@@ -18,22 +18,22 @@ import android.widget.TextView;
 final class AboutSection {
     static final String APP_DISPLAY_NAME = "桌伴副屏";
     static final String CONTACT_EMAIL = "3118654731@qq.com";
-    static final String PRIVACY_UPDATED_DATE = "2026-12-13";
+    static final String PRIVACY_UPDATED_DATE = "2026-12-22";
     static final String PRIVACY_ONE_LINE_COMMITMENT =
-        "画面与触控仅在本地 USB 连接中实时处理，不联网、不上传、不存储。";
+        "画面、触控与音频仅在设备与您自己的电脑之间经 USB 或私有局域网（含 Tailscale 私网地址）点对点实时传输，不经过云端、不上传公网、不存储。";
 
     private static final String[][] PRIVACY_SECTIONS = {
         {
             "1. 我们收集的信息",
-            "桌伴副屏不收集、不上传、不存储您的个人信息。应用不申请网络权限，不接入广告、统计分析或第三方 SDK。"
+            "桌伴副屏不收集、不上传、不存储您的个人信息。应用不接入广告、统计分析或第三方 SDK。网络权限仅用于与您自己的电脑在私有局域网或 Tailscale 私网内直连（配对、加密控制与视频传输），不访问公网服务。"
         },
         {
             "2. 本地处理的数据",
-            "为实现有线扩展屏与键盘触控板功能，应用会通过 USB 配件连接接收电脑端传输的画面与媒体状态，并将您在手机或平板上的触控与按键输入回传给电脑端。上述数据仅在本地内存中实时处理，不写入本地存储，不通过互联网传输，不与我们或任何第三方共享。"
+            "为实现 USB 或局域网扩展屏、键鼠触控、音频同步与数位板功能，应用会通过 USB 配件接口或私有局域网直连通道（TCP 控制与 UDP/FEC 视频）接收电脑端传输的画面与媒体状态，并将设备上的触控、按键与音频回传给电脑端。上述数据仅在您的设备与您自己的电脑之间、在本地内存中实时处理，不写入外部存储，不向公网或任何第三方上传、共享。"
         },
         {
             "3. 设备与权限",
-            "应用仅在用户确认系统弹窗后访问 USB 配件接口用于建立本地有线连接，并按需使用振动反馈权限。麦克风权限（RECORD_AUDIO）仅在您主动开启「平板变电脑麦克风」功能时按需动态申请，仅限应用前台活跃会话期间使用（不做后台录音），采集的音频仅通过本地 USB 直连实时传输至电脑，不存储、不联网上传。应用不申请网络、位置、通讯录、相册、摄像头等权限。"
+            "USB 配件访问仅在您确认系统弹窗后启用。网络权限（INTERNET、ACCESS_NETWORK_STATE、ACCESS_WIFI_STATE、CHANGE_WIFI_MULTICAST_STATE）仅用于私有局域网（含 Tailscale 私网）发现、配对与直连；摄像头权限（CAMERA）仅在您主动点击扫码配对时按需申请，用于本地离线识别二维码；麦克风权限（RECORD_AUDIO）仅在您主动开启「平板 / 手机变电脑麦克风」时前台按需申请，无后台录音，音频仅经 USB 或局域网直连传输至您自己的电脑，不存储、不上传公网。振动、唤醒锁、通知与前台服务权限（VIBRATE、WAKE_LOCK、POST_NOTIFICATIONS、FOREGROUND_SERVICE、FOREGROUND_SERVICE_CONNECTED_DEVICE、FOREGROUND_SERVICE_MEDIA_PLAYBACK）用于触控反馈、会话保活与前台服务通知。应用不申请位置、通讯录、相册等权限。"
         },
         {
             "4. 数据共享与跨境传输",
@@ -45,7 +45,7 @@ final class AboutSection {
         },
         {
             "6. 您的权利",
-            "您可以随时断开 USB 或卸载应用以停止数据处理；如有疑问，请联系 " + CONTACT_EMAIL + "。"
+            "您可以随时断开 USB 或退出局域网连接，或卸载应用以停止数据处理；如有疑问，请联系 " + CONTACT_EMAIL + "。"
         },
         {
             "7. 政策更新",
@@ -210,7 +210,7 @@ final class AboutSection {
         final String[][] rows = {
             { "当前版本", "v" + versionName + " (" + versionCode + ")" },
             { "联系邮箱", CONTACT_EMAIL },
-            { "联网与权限", "无网络权限 · 仅使用本地 USB 配件接口" }
+            { "联网与权限", "私有局域网 / USB 直连 · 仅必要权限" }
         };
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
