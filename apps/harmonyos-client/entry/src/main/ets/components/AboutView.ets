@@ -16,7 +16,7 @@ function buildAboutInfoRows(
   return [
     { label: '当前版本', value: `v${appVersionName} (${appVersionCode})` },
     { label: '联系邮箱', value: CONTACT_EMAIL },
-    { label: '联网与权限', value: '无网络权限 · 仅使用本地 USB 配件接口' }
+    { label: '联网与权限', value: '私有局域网 / USB 直连 · 仅 4 项必要权限' }
   ];
 }
 
