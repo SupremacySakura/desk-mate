@@ -12,6 +12,16 @@ target_sources(deskmate-windows-contract-tests PRIVATE
     ../src/trackpad_engine.cpp
     ../src/updater.cpp
     ../src/virtual_mic.cpp
+    ../src/audio_capture.cpp
+    ../src/host_controller.cpp
+    ../src/host_controller_lan.cpp
+    ../src/host_controller_usb.cpp
+    ../src/host_controller_media.cpp
+    ../src/host_controller_actions.cpp
+    ../src/touchbar_coordinator.cpp
+    ../src/touchbar_lyrics.cpp
+    ../src/touchbar_spectrum.cpp
+    ../src/window_snapback.cpp
 )
 target_link_libraries(deskmate-windows-contract-tests PRIVATE
     deskmate_windows_link

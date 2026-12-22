@@ -24,7 +24,7 @@ struct ApplyUpdateArgs {
 };
 
 struct LegacyUpdateArtifact {
-  std::string path;
+  std::filesystem::path path;
   std::uint64_t size_bytes{0};
   bool is_directory{false};
 };
@@ -93,15 +93,25 @@ class UpdateManager {
   std::string pending_signature_;
 };
 
+enum class UpdateProcessState {
+  Exited = 0,
+  Alive = 1,
+  Unknown = 2,
+};
+
+using ProcessStateQueryFn = std::function<UpdateProcessState(std::uint32_t pid)>;
+
 [[nodiscard]] std::vector<LegacyUpdateArtifact> scan_legacy_update_files_in_dirs(
     const std::filesystem::path& app_dir,
     const std::filesystem::path& current_exe_path,
-    const std::filesystem::path& temp_dir, std::uint32_t current_pid = 0);
+    const std::filesystem::path& temp_dir, std::uint32_t current_pid = 0,
+    const ProcessStateQueryFn& process_state_query = {});
 
 LegacyCleanupSummary cleanup_legacy_update_files_in_dirs(
     const std::filesystem::path& app_dir,
     const std::filesystem::path& current_exe_path,
-    const std::filesystem::path& temp_dir, std::uint32_t current_pid = 0);
+    const std::filesystem::path& temp_dir, std::uint32_t current_pid = 0,
+    const ProcessStateQueryFn& process_state_query = {});
 
 void cleanup_old_executable_if_present(const std::string& explicit_old_path = {},
                                        std::uint32_t wait_pid = 0,

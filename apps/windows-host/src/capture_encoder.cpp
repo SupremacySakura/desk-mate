@@ -385,6 +385,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     usb_cong_skips_.store(0, std::memory_order_relaxed);
     mft_cong_skips_.store(0, std::memory_order_relaxed);
     dupl_lost_count_.store(0, std::memory_order_relaxed);
+    duplication_attempts_.store(0, std::memory_order_relaxed);
     cache_fail_count_.store(0, std::memory_order_relaxed);
     dupl_null_.store(false, std::memory_order_relaxed);
     gdi_active_.store(false, std::memory_order_relaxed);
@@ -404,6 +405,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     last_duplication_retry_ = {};
     reopen_now_.store(false, std::memory_order_release);
     access_denied_streak_ = 0;
+    strict_reopen_attempts_ = 0;
     last_idr_retry_ = {};
     last_encode_error_.clear();
     force_keyframe_.store(true, std::memory_order_release);
@@ -690,6 +692,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return received_frames_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] std::uint64_t duplication_attempt_count() const override {
+    return duplication_attempts_.load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] std::uint64_t dropped_frame_count() const override {
     return dropped_frames_.load(std::memory_order_relaxed);
   }
@@ -889,6 +895,71 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     disable_d3d11_encoder_ = false;
   }
 
+  bool matches_strict_output(const MonitorInfo& source,
+                             const DXGI_OUTPUT_DESC& desc) const {
+    return desc.AttachedToDesktop != FALSE &&
+           reinterpret_cast<std::uintptr_t>(desc.Monitor) == source.handle &&
+           _wcsicmp(desc.DeviceName, utf8_to_wide(source.name).c_str()) == 0;
+  }
+
+  bool strict_output_is_current(IDXGIOutput* output) const {
+    if (output == nullptr || factory_ == nullptr || !factory_->IsCurrent()) {
+      return false;
+    }
+    const auto monitors = enumerate_monitors();
+    const auto* source = resolve_strict_virtual_capture_source(
+        monitors, *options_.strict_virtual_target);
+    DXGI_OUTPUT_DESC desc{};
+    return source != nullptr && SUCCEEDED(output->GetDesc(&desc)) &&
+           matches_strict_output(*source, desc) && factory_->IsCurrent();
+  }
+
+  bool find_strict_output(IDXGIFactory1* factory,
+                          ComPtr<IDXGIAdapter1>& matched_adapter,
+                          ComPtr<IDXGIOutput>& matched_output,
+                          DXGI_OUTPUT_DESC& matched_desc) const {
+    const auto monitors = enumerate_monitors();
+    const auto* source = resolve_strict_virtual_capture_source(
+        monitors, *options_.strict_virtual_target);
+    if (source == nullptr || !factory->IsCurrent()) {
+      return false;
+    }
+    // IddCx can expose the verified desktop source on a different render
+    // adapter in DXGI. Match both current GDI name and HMONITOR across all
+    // adapters, then use the adapter owning the unique matching output.
+    for (UINT ai = 0;; ++ai) {
+      ComPtr<IDXGIAdapter1> adapter;
+      const HRESULT adapter_hr = factory->EnumAdapters1(ai, &adapter);
+      if (adapter_hr == DXGI_ERROR_NOT_FOUND) {
+        break;
+      }
+      if (FAILED(adapter_hr)) {
+        return false;
+      }
+      for (UINT oi = 0;; ++oi) {
+        ComPtr<IDXGIOutput> output;
+        const HRESULT output_hr = adapter->EnumOutputs(oi, &output);
+        if (output_hr == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        if (FAILED(output_hr)) {
+          return false;
+        }
+        DXGI_OUTPUT_DESC desc{};
+        if (SUCCEEDED(output->GetDesc(&desc)) &&
+            matches_strict_output(*source, desc)) {
+          if (matched_output != nullptr) {
+            return false;
+          }
+          matched_adapter = adapter;
+          matched_output = output;
+          matched_desc = desc;
+        }
+      }
+    }
+    return matched_output != nullptr && factory->IsCurrent();
+  }
+
   bool create_device_and_duplication(std::string& error) {
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
@@ -983,7 +1054,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     // before touching DXGI means a display that was renumbered by the just
     // applied topology still matches by target id.
     resolved_device_name_w_.clear();
-    if (options_.monitor_target_id != 0) {
+    if (!options_.strict_virtual_target && options_.monitor_target_id != 0) {
       auto monitors = enumerate_monitors();
       if (const MonitorInfo* resolved = find_monitor_by_identity(
               monitors, options_.monitor_adapter_low,
@@ -998,14 +1069,19 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
 
     bool found = false;
-    for (int strategy = 0; strategy < 4 && !found; ++strategy) {
-      if (strategy == 3 && options_.monitor_target_id == 0) {
-        break;
+    if (options_.strict_virtual_target) {
+      found = find_strict_output(factory.Get(), matched_adapter, matched_output,
+                                 matched_desc);
+    } else {
+      for (int strategy = 0; strategy < 4 && !found; ++strategy) {
+        if (strategy == 3 && options_.monitor_target_id == 0) {
+          break;
+        }
+        found = search_output(strategy);
       }
-      found = search_output(strategy);
     }
 
-    if (matched_adapter == nullptr || matched_output == nullptr) {
+    if (!found) {
       error = "target monitor is not exposed by DXGI (name=" +
               std::string(target_device_name_w_.empty()
                               ? "<unknown>"
@@ -1066,10 +1142,16 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     hr = duplicate_output_for_capture(matched_output.Get(), duplication_);
     output_rotation_ = matched_desc.Rotation;
     if (FAILED(hr)) {
-      // Hybrid GPUs / remote desktop / certain IddCx drivers return
-      // DXGI_ERROR_UNSUPPORTED or E_ACCESSDENIED for DXGI duplication; fall
-      // back to GDI BitBlt capture instead of failing stream startup.
       duplication_.Reset();
+      if (options_.strict_virtual_target) {
+        gdi_fallback_mode_ = false;
+        gdi_active_.store(false, std::memory_order_relaxed);
+        dupl_null_.store(true, std::memory_order_relaxed);
+        error = "strict virtual output duplication failed: " + hex_hr(hr);
+        return false;
+      }
+      // Hybrid GPUs, Remote Desktop and IddCx can reject duplication.
+      // Explicitly selected monitors can use the legacy GDI fallback.
       gdi_fallback_mode_ = true;
       gdi_active_.store(true, std::memory_order_relaxed);
     } else if (duplication_ != nullptr) {
@@ -1105,19 +1187,38 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           DXGI_FORMAT_R10G10B10A2_UNORM,
           DXGI_FORMAT_B8G8R8A8_UNORM,
       };
+      if (options_.strict_virtual_target && !strict_output_is_current(out)) {
+        return DXGI_ERROR_ACCESS_LOST;
+      }
+      duplication_attempts_.fetch_add(1, std::memory_order_relaxed);
       const HRESULT hr1 = output5->DuplicateOutput1(
           device_.Get(), 0U, static_cast<UINT>(std::size(kFormats)), kFormats,
           &dup_out);
       if (SUCCEEDED(hr1) && dup_out != nullptr) {
+        if (options_.strict_virtual_target && !strict_output_is_current(out)) {
+          dup_out.Reset();
+          return DXGI_ERROR_ACCESS_LOST;
+        }
         return hr1;
       }
+      dup_out.Reset();
     }
     ComPtr<IDXGIOutput1> output1;
     HRESULT hr = out->QueryInterface(IID_PPV_ARGS(&output1));
     if (FAILED(hr) || output1 == nullptr) {
       return FAILED(hr) ? hr : E_NOINTERFACE;
     }
-    return output1->DuplicateOutput(device_.Get(), &dup_out);
+    if (options_.strict_virtual_target && !strict_output_is_current(out)) {
+      return DXGI_ERROR_ACCESS_LOST;
+    }
+    duplication_attempts_.fetch_add(1, std::memory_order_relaxed);
+    hr = output1->DuplicateOutput(device_.Get(), &dup_out);
+    if (SUCCEEDED(hr) && options_.strict_virtual_target &&
+        !strict_output_is_current(out)) {
+      dup_out.Reset();
+      return DXGI_ERROR_ACCESS_LOST;
+    }
+    return hr;
   }
 
   void refresh_output_color_state(IDXGIOutput* out) {
@@ -1172,6 +1273,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         reopen_now_.exchange(false, std::memory_order_acq_rel);
     if (force_now) {
       access_denied_streak_ = 0;
+      strict_reopen_attempts_ = 0;
     }
     const auto now = std::chrono::steady_clock::now();
     const auto retry_interval = access_denied_streak_ >= 3
@@ -1195,6 +1297,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         monitor_rect_ = desc.DesktopCoordinates;
         if (desc.Monitor != nullptr) {
           target_monitor_ = desc.Monitor;
+          monitor_dpi_ = query_monitor_effective_dpi(target_monitor_);
         }
       }
       ComPtr<IDXGIOutputDuplication> next_dup;
@@ -1220,6 +1323,40 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       signal_work();
       return true;
     };
+
+    if (options_.strict_virtual_target) {
+      duplication_.Reset();
+      output_.Reset();
+      dupl_null_.store(true, std::memory_order_relaxed);
+      ComPtr<IDXGIFactory1> factory;
+      ComPtr<IDXGIAdapter1> adapter;
+      ComPtr<IDXGIOutput> output;
+      DXGI_OUTPUT_DESC desc{};
+      HRESULT hr = E_FAIL;
+      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+          find_strict_output(factory.Get(), adapter, output, desc)) {
+        factory_ = std::move(factory);
+        output_ = std::move(output);
+        target_device_name_w_ = desc.DeviceName;
+        if (try_dup(output_.Get(), hr)) {
+          strict_reopen_attempts_ = 0;
+          return;
+        }
+        output_.Reset();
+      }
+      if (hr == E_ACCESSDENIED && access_denied_streak_ < 3) {
+        ++access_denied_streak_;
+      }
+      constexpr unsigned kMaxStrictReopenAttempts = 8;
+      if (++strict_reopen_attempts_ >= kMaxStrictReopenAttempts) {
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_(std::string(kStrictVirtualOutputUnavailable));
+        }
+      }
+      return;
+    }
 
     // Refresh the factory/output first if DXGI marked the topology stale (e.g.
     // mid-stream HDR toggle), so GetDesc1() reflects the new ColorSpace.
@@ -1285,6 +1422,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     last_color_poll_ = now;
 
     const bool factory_stale = (factory_ != nullptr && !factory_->IsCurrent());
+    if (options_.strict_virtual_target &&
+        (factory_stale || !strict_output_is_current(output_.Get()))) {
+      duplication_.Reset();
+      dupl_null_.store(true, std::memory_order_relaxed);
+      reopen_duplication();
+      return;
+    }
+
     if (factory_stale) {
       ComPtr<IDXGIFactory1> fresh_factory;
       if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fresh_factory))) &&
@@ -1908,7 +2053,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       if (duplication_ == nullptr) {
         (void)reopen_duplication();
         if (duplication_ == nullptr) {
-          if (!congested && (need_immediate || spacing_ok)) {
+          if (!options_.strict_virtual_target && !congested &&
+              (need_immediate || spacing_ok)) {
             if (!record_capture_submit_result(last_submit_us, now_i64,
                                               submit_cached_frame(now_us))) {
               cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
@@ -1916,6 +2062,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           }
           continue;
         }
+      }
+      if (options_.strict_virtual_target && !factory_->IsCurrent()) {
+        duplication_.Reset();
+        dupl_null_.store(true, std::memory_order_relaxed);
+        continue;
       }
       poll_display_color_changed();
       if (duplication_ == nullptr) {
@@ -1971,7 +2122,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         duplication_.Reset();
         dupl_null_.store(true, std::memory_order_relaxed);
         (void)reopen_duplication();
-        if (!congested && (need_immediate || spacing_ok)) {
+        if (!options_.strict_virtual_target && !congested &&
+            (need_immediate || spacing_ok)) {
           if (!record_capture_submit_result(last_submit_us, now_i64,
                                             submit_cached_frame(now_us))) {
             cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
@@ -2233,6 +2385,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   }
 
   void capture_gdi_fallback() {
+    if (options_.strict_virtual_target) {
+      return;
+    }
     if (target_monitor_ != nullptr) {
       MONITORINFOEXW mi{};
       mi.cbSize = sizeof(mi);
@@ -3025,42 +3180,57 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         (now - last_monitor_rect_check_) >= std::chrono::milliseconds(250)) {
       last_monitor_rect_check_ = now;
       bool rect_ok = false;
-      if (target_monitor_ != nullptr) {
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(target_monitor_, &mi) != FALSE &&
-            (target_device_name_w_.empty() ||
-             _wcsicmp(mi.szDevice, target_device_name_w_.c_str()) == 0)) {
-          monitor_rect_ = mi.rcMonitor;
+      if (options_.strict_virtual_target) {
+        const auto monitors = enumerate_monitors();
+        if (const auto* source = resolve_strict_virtual_capture_source(
+                monitors, *options_.strict_virtual_target);
+            source != nullptr &&
+            reinterpret_cast<HMONITOR>(source->handle) == target_monitor_ &&
+            _wcsicmp(utf8_to_wide(source->name).c_str(),
+                     target_device_name_w_.c_str()) == 0) {
+          monitor_rect_ = RECT{source->left, source->top,
+                               source->left + source->width,
+                               source->top + source->height};
           rect_ok = true;
         }
-      }
-      if (!rect_ok && !target_device_name_w_.empty()) {
-        struct SearchCtx {
-          const wchar_t* name;
-          HMONITOR handle{};
-          RECT rect{};
-          bool found{false};
-        } ctx{target_device_name_w_.c_str()};
-        EnumDisplayMonitors(
-            nullptr, nullptr,
-            [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
-              auto* s = reinterpret_cast<SearchCtx*>(lp);
-              MONITORINFOEXW mi{};
-              mi.cbSize = sizeof(mi);
-              if (GetMonitorInfoW(mon, &mi) != FALSE &&
-                  _wcsicmp(mi.szDevice, s->name) == 0) {
-                s->handle = mon;
-                s->rect = mi.rcMonitor;
-                s->found = true;
-                return FALSE;
-              }
-              return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&ctx));
-        if (ctx.found) {
-          target_monitor_ = ctx.handle;
-          monitor_rect_ = ctx.rect;
+      } else {
+        if (target_monitor_ != nullptr) {
+          MONITORINFOEXW mi{};
+          mi.cbSize = sizeof(mi);
+          if (GetMonitorInfoW(target_monitor_, &mi) != FALSE &&
+              (target_device_name_w_.empty() ||
+               _wcsicmp(mi.szDevice, target_device_name_w_.c_str()) == 0)) {
+            monitor_rect_ = mi.rcMonitor;
+            rect_ok = true;
+          }
+        }
+        if (!rect_ok && !target_device_name_w_.empty()) {
+          struct SearchCtx {
+            const wchar_t* name;
+            HMONITOR handle{};
+            RECT rect{};
+            bool found{false};
+          } ctx{target_device_name_w_.c_str()};
+          EnumDisplayMonitors(
+              nullptr, nullptr,
+              [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+                auto* s = reinterpret_cast<SearchCtx*>(lp);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi) != FALSE &&
+                    _wcsicmp(mi.szDevice, s->name) == 0) {
+                  s->handle = mon;
+                  s->rect = mi.rcMonitor;
+                  s->found = true;
+                  return FALSE;
+                }
+                return TRUE;
+              },
+              reinterpret_cast<LPARAM>(&ctx));
+          if (ctx.found) {
+            target_monitor_ = ctx.handle;
+            monitor_rect_ = ctx.rect;
+          }
         }
       }
       const UINT next_dpi = query_monitor_effective_dpi(target_monitor_);
@@ -4926,7 +5096,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         !gpu_processor_failed_ && transient_gpu_texture_ != nullptr) {
       return submit_gpu_nv12(transient_gpu_texture_.Get(), now_us);
     }
-    if (last_nv12_.empty()) {
+    if (last_nv12_.empty() && !options_.strict_virtual_target) {
       capture_gdi_fallback();
     }
     if (!last_nv12_.empty()) {
@@ -5367,6 +5537,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::atomic<std::uint64_t> pool_forced_reuse_{0};
   std::atomic<std::uint64_t> usb_cong_skips_{0};
   std::atomic<std::uint64_t> mft_cong_skips_{0};
+  std::atomic<std::uint64_t> duplication_attempts_{0};
   std::atomic<std::uint64_t> dupl_lost_count_{0};
   std::atomic<std::uint64_t> cache_fail_count_{0};
   std::atomic<bool> dupl_null_{false};
@@ -5435,6 +5606,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::chrono::steady_clock::time_point last_duplication_retry_{};
   std::atomic<bool> reopen_now_{false};
   int access_denied_streak_{0};
+  unsigned strict_reopen_attempts_{0};
   std::chrono::steady_clock::time_point last_idr_retry_{};
   bool awaiting_forced_idr_{false};
   std::chrono::steady_clock::time_point forced_idr_submitted_at_{};

@@ -160,6 +160,12 @@ HostController::HostController(HostOptions options, std::string settings_path)
         selected_monitor_ = monitors_.front().handle;
       }
     }
+    for (const auto& monitor : monitors_) {
+      if (monitor.handle == selected_monitor_) {
+        manual_monitor_selection_ = monitor;
+        break;
+      }
+    }
   }
   touch_bar_.set_spectrum_interest_callback([this] { sync_audio_capture(); });
 }
@@ -397,11 +403,11 @@ void HostController::stop_service_internal() {
 
 void HostController::release_virtual_display_for_channel(
     const std::shared_ptr<LinkChannel>& ch, std::string_view removed_message) {
-  {
+  vdd_.release_borrowed_target(ch->link_id);
+  if (!vdd_.has_managed_display(ch->link_id)) {
     std::lock_guard lock(mutex_);
-    if (!ch->owns_virtual_display) {
-      return;
-    }
+    ch->owns_virtual_display = false;
+    return;
   }
   capture_snapback_before_destroy_unlocked(ch);
   window_snapback_.cancel_for_link(ch->link_id);
@@ -411,6 +417,7 @@ void HostController::release_virtual_display_for_channel(
   invalidate_vdd_status();
   {
     std::lock_guard lock(mutex_);
+    ch->display_binding_ready = false;
     ch->snapback_restored_for_display = false;
     if (result != VirtualDisplayDestroyResult::Retained) {
       ch->owns_virtual_display = false;

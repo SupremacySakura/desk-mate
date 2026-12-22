@@ -30,7 +30,6 @@ namespace deskmate::windows {
 namespace {
 
 constexpr unsigned kControlTimeoutMs = 3000;
-constexpr auto kAoaSwitchCooldown = std::chrono::seconds(8);
 constexpr auto kExpectedIdentityTtl = std::chrono::seconds(20);
 constexpr auto kPnpSettleGrace = std::chrono::seconds(3);
 
@@ -122,66 +121,6 @@ bool is_generic_name(const std::string& name) {
          t == "DeskMate" || t == "DeskMate Extended Display" ||
          t == "DeskMate accessory" || t == "DeskMate device" ||
          t == "HarmonyOS 设备" || t == "DeskMate 设备";
-}
-
-bool is_known_mobile_vendor(std::uint16_t vid) noexcept {
-  return deskmate::platform::is_known_mobile_vendor(vid);
-}
-
-bool has_adb_or_hdc_interface(libusb_device* device) {
-  libusb_config_descriptor* config = nullptr;
-  int rc = libusb_get_active_config_descriptor(device, &config);
-  if (rc != LIBUSB_SUCCESS) {
-    rc = libusb_get_config_descriptor(device, 0, &config);
-  }
-  if (rc != LIBUSB_SUCCESS || config == nullptr) {
-    return false;
-  }
-  bool matched = false;
-  for (std::uint8_t i = 0; i < config->bNumInterfaces && !matched; ++i) {
-    const auto& iface = config->interface[i];
-    for (int alt = 0; alt < iface.num_altsetting; ++alt) {
-      const auto& d = iface.altsetting[alt];
-      // ADB: FF/42/01, HDC: FF/50/01, Fastboot: FF/42/03
-      if (d.bInterfaceClass == 0xFF &&
-          ((d.bInterfaceSubClass == 0x42 &&
-            (d.bInterfaceProtocol == 0x01 || d.bInterfaceProtocol == 0x03)) ||
-           (d.bInterfaceSubClass == 0x50 && d.bInterfaceProtocol == 0x01))) {
-        matched = true;
-        break;
-      }
-    }
-  }
-  libusb_free_config_descriptor(config);
-  return matched;
-}
-
-bool is_hid_or_hub_only(libusb_device* device,
-                        const libusb_device_descriptor& desc) {
-  if (desc.bDeviceClass == LIBUSB_CLASS_HUB) {
-    return true;
-  }
-  libusb_config_descriptor* config = nullptr;
-  int rc = libusb_get_active_config_descriptor(device, &config);
-  if (rc != LIBUSB_SUCCESS) {
-    rc = libusb_get_config_descriptor(device, 0, &config);
-  }
-  if (rc != LIBUSB_SUCCESS || config == nullptr) {
-    return false;
-  }
-  bool any_non_hid = false;
-  for (std::uint8_t i = 0; i < config->bNumInterfaces; ++i) {
-    const auto& iface = config->interface[i];
-    for (int alt = 0; alt < iface.num_altsetting; ++alt) {
-      const auto cls = iface.altsetting[alt].bInterfaceClass;
-      if (cls != LIBUSB_CLASS_HID && cls != LIBUSB_CLASS_HUB) {
-        any_non_hid = true;
-        break;
-      }
-    }
-  }
-  libusb_free_config_descriptor(config);
-  return !any_non_hid;
 }
 
 bool has_aoa_bulk_interface(libusb_device* device) {
@@ -340,25 +279,42 @@ bool select_aoa_bulk_endpoints(libusb_device_handle* handle,
   return true;
 }
 
-bool is_aoa_switch_candidate(libusb_device* device,
-                             const libusb_device_descriptor& desc) {
-  if (deskmate::platform::is_aoa_accessory(desc.idVendor, desc.idProduct)) {
-    return false;
+AoaCandidateDescriptor build_aoa_candidate_descriptor(
+    libusb_device* device, const libusb_device_descriptor& desc) {
+  AoaCandidateDescriptor out;
+  out.vendor_id = desc.idVendor;
+  out.product_id = desc.idProduct;
+  out.device_class = desc.bDeviceClass;
+  out.device_subclass = desc.bDeviceSubClass;
+  out.device_protocol = desc.bDeviceProtocol;
+  out.has_aoa_bulk_interface =
+      (desc.idVendor == deskmate::platform::kHdcVendorId) &&
+      has_aoa_bulk_interface(device);
+
+  libusb_config_descriptor* config = nullptr;
+  int rc = libusb_get_active_config_descriptor(device, &config);
+  if (rc != LIBUSB_SUCCESS) {
+    rc = libusb_get_config_descriptor(device, 0, &config);
   }
-  if (desc.idVendor == deskmate::platform::kHdcVendorId &&
-      has_aoa_bulk_interface(device)) {
-    return false;
+  if (rc == LIBUSB_SUCCESS && config != nullptr) {
+    out.config_descriptor_available = true;
+    for (std::uint8_t i = 0; i < config->bNumInterfaces; ++i) {
+      const auto& iface = config->interface[i];
+      for (int alt = 0; alt < iface.num_altsetting; ++alt) {
+        const auto& d = iface.altsetting[alt];
+        out.interfaces.push_back(UsbInterfaceDescriptorSummary{
+            d.bInterfaceClass, d.bInterfaceSubClass, d.bInterfaceProtocol});
+      }
+    }
+    libusb_free_config_descriptor(config);
   }
-  if (deskmate::platform::is_aoa_hdc_candidate(desc.idVendor, desc.idProduct)) {
-    return true;
-  }
-  if (is_hid_or_hub_only(device, desc)) {
-    return false;
-  }
-  if (has_adb_or_hdc_interface(device)) {
-    return true;
-  }
-  return is_known_mobile_vendor(desc.idVendor);
+  return out;
+}
+
+AoaCandidateDecision classify_aoa_switch_candidate(
+    libusb_device* device, const libusb_device_descriptor& desc) {
+  return evaluate_aoa_switch_candidate(
+      build_aoa_candidate_descriptor(device, desc));
 }
 
 bool send_aoa_string(libusb_device_handle* handle, std::uint16_t index,
@@ -549,11 +505,18 @@ bool switch_to_aoa_control(libusb_device_handle* handle, std::string& error,
   return true;
 }
 
+std::int64_t monotonic_now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 std::string cooldown_key_for(const ScannedUsbDevice& candidate) {
-  if (!candidate.identity.port_path.empty()) {
-    return "port:" + candidate.identity.port_path;
-  }
-  return deskmate::platform::aoa_device_id(candidate.identity);
+  return make_aoa_cooldown_key(candidate.vendor_id, candidate.product_id,
+                               candidate.identity.serial,
+                               candidate.identity.port_path,
+                               candidate.identity.bus,
+                               candidate.identity.address);
 }
 
 #ifdef _WIN32
@@ -717,20 +680,20 @@ void LibusbAoaDiscovery::emit_log(const std::string& message) const {
 }
 
 void LibusbAoaDiscovery::remember_pre_switch_identity(
-    const deskmate::platform::AoaIdentity& identity,
-    const std::string& cooldown_key) {
+    const deskmate::platform::AoaIdentity& identity, std::uint16_t vendor_id,
+    std::uint16_t product_id) {
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard lock(cache_mutex_);
   if (!identity.serial.empty()) {
     hdc_identity_by_serial_[identity.serial] = identity;
   }
   if (!identity.port_path.empty()) {
-    hdc_identity_by_port_[identity.port_path] = identity;
+    hdc_identity_by_port_[identity.port_path] =
+        CachedPortIdentity{identity, vendor_id, product_id};
   }
   last_switched_identity_ = {identity, now + kExpectedIdentityTtl};
   has_last_switched_ = true;
   last_aoa_start_at_ = now;
-  aoa_switch_cooldown_[cooldown_key] = now + kAoaSwitchCooldown;
 }
 
 void LibusbAoaDiscovery::resolve_accessory_identity(
@@ -754,14 +717,14 @@ void LibusbAoaDiscovery::resolve_accessory_identity(
     const auto it = hdc_identity_by_port_.find(identity.port_path);
     if (it != hdc_identity_by_port_.end()) {
       if (identity.serial.empty()) {
-        identity.serial = it->second.serial;
+        identity.serial = it->second.identity.serial;
       }
       if (is_generic_name(identity.product) &&
-          !is_generic_name(it->second.product)) {
-        identity.product = it->second.product;
+          !is_generic_name(it->second.identity.product)) {
+        identity.product = it->second.identity.product;
       }
       if (identity.manufacturer.empty()) {
-        identity.manufacturer = it->second.manufacturer;
+        identity.manufacturer = it->second.identity.manufacturer;
       }
       return;
     }
@@ -782,15 +745,12 @@ void LibusbAoaDiscovery::resolve_accessory_identity(
 
 bool LibusbAoaDiscovery::is_in_switch_cooldown(
     const ScannedUsbDevice& candidate) const {
-  const auto now = std::chrono::steady_clock::now();
+  if (candidate.in_accessory_mode) {
+    return false;
+  }
   const std::string key = cooldown_key_for(candidate);
   std::lock_guard lock(cache_mutex_);
-  const auto it = aoa_switch_cooldown_.find(key);
-  if (it != aoa_switch_cooldown_.end() && now < it->second) {
-    return true;
-  }
-  const auto uit = aoa_unsupported_until_.find(key);
-  return uit != aoa_unsupported_until_.end() && now < uit->second;
+  return cooldown_tracker_.is_in_cooldown(key, monotonic_now_ms());
 }
 
 void LibusbAoaDiscovery::prune_protocol_failures(
@@ -803,41 +763,18 @@ void LibusbAoaDiscovery::prune_protocol_failures(
     }
   }
   std::lock_guard lock(cache_mutex_);
-  for (auto it = aoa_protocol_failure_counts_.begin();
-       it != aoa_protocol_failure_counts_.end();) {
-    if (active_keys.count(it->first) == 0) {
-      aoa_unsupported_until_.erase(it->first);
-      aoa_suspected_labels_.erase(it->first);
-      it = aoa_protocol_failure_counts_.erase(it);
-    } else {
-      ++it;
-    }
-  }
+  cooldown_tracker_.prune(active_keys, monotonic_now_ms());
 }
 
 std::pair<std::uint32_t, std::string>
 LibusbAoaDiscovery::max_protocol_failure_info() const {
   std::lock_guard lock(cache_mutex_);
-  std::uint32_t best_count = 0;
-  std::string best_label;
-  for (const auto& [key, count] : aoa_protocol_failure_counts_) {
-    if (count > best_count) {
-      best_count = count;
-      const auto lit = aoa_suspected_labels_.find(key);
-      if (lit != aoa_suspected_labels_.end()) {
-        best_label = lit->second;
-      }
-    }
-  }
-  return {best_count, best_label};
+  return cooldown_tracker_.max_protocol_failure_info();
 }
 
 void LibusbAoaDiscovery::clear_cooldowns() {
   std::lock_guard lock(cache_mutex_);
-  aoa_switch_cooldown_.clear();
-  aoa_unsupported_until_.clear();
-  aoa_protocol_failure_counts_.clear();
-  aoa_suspected_labels_.clear();
+  cooldown_tracker_.clear();
 }
 
 std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
@@ -862,8 +799,11 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
                                              descriptor.idProduct) ||
         (descriptor.idVendor == deskmate::platform::kHdcVendorId &&
          has_aoa_bulk_interface(device));
-    const bool candidate =
-        !accessory && is_aoa_switch_candidate(device, descriptor);
+    AoaCandidateDecision decision;
+    if (!accessory) {
+      decision = classify_aoa_switch_candidate(device, descriptor);
+    }
+    const bool candidate = !accessory && decision.allow_probe;
     if (!accessory && !candidate) {
       continue;
     }
@@ -871,6 +811,7 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
     entry.vendor_id = descriptor.idVendor;
     entry.product_id = descriptor.idProduct;
     entry.in_accessory_mode = accessory;
+    entry.allow_usbdk_takeover = !accessory && decision.allow_usbdk_takeover;
     entry.identity.bus = libusb_get_bus_number(device);
     entry.identity.address = libusb_get_device_address(device);
     entry.identity.port_path = port_path_for(device, entry.identity.bus);
@@ -908,7 +849,8 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
         std::lock_guard lock(cache_mutex_);
         hdc_identity_by_serial_[entry.identity.serial] = entry.identity;
         if (!entry.identity.port_path.empty()) {
-          hdc_identity_by_port_[entry.identity.port_path] = entry.identity;
+          hdc_identity_by_port_[entry.identity.port_path] = CachedPortIdentity{
+              entry.identity, entry.vendor_id, entry.product_id};
         }
       }
     } else {
@@ -916,13 +858,21 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
         std::lock_guard lock(cache_mutex_);
         const auto it = hdc_identity_by_port_.find(entry.identity.port_path);
         if (it != hdc_identity_by_port_.end()) {
-          entry.identity.serial = it->second.serial;
-          if (entry.identity.manufacturer.empty()) {
-            entry.identity.manufacturer = it->second.manufacturer;
-          }
-          if (is_generic_name(entry.identity.product) &&
-              !is_generic_name(it->second.product)) {
-            entry.identity.product = it->second.product;
+          // Only borrow cached identity when VID:PID still matches; a
+          // different device plugged into the same port must never inherit the
+          // previous device's serial number.
+          if (it->second.vendor_id == entry.vendor_id &&
+              it->second.product_id == entry.product_id) {
+            entry.identity.serial = it->second.identity.serial;
+            if (entry.identity.manufacturer.empty()) {
+              entry.identity.manufacturer = it->second.identity.manufacturer;
+            }
+            if (is_generic_name(entry.identity.product) &&
+                !is_generic_name(it->second.identity.product)) {
+              entry.identity.product = it->second.identity.product;
+            }
+          } else {
+            hdc_identity_by_port_.erase(it);
           }
         }
       }
@@ -936,7 +886,8 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
         std::lock_guard lock(cache_mutex_);
         hdc_identity_by_serial_[entry.identity.serial] = entry.identity;
         if (!entry.identity.port_path.empty()) {
-          hdc_identity_by_port_[entry.identity.port_path] = entry.identity;
+          hdc_identity_by_port_[entry.identity.port_path] = CachedPortIdentity{
+              entry.identity, entry.vendor_id, entry.product_id};
         }
       }
     }
@@ -990,33 +941,24 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(
 
   auto try_switch_with_ctx =
       [&](libusb_context* ctx, const char* backend_tag,
-          bool allow_vidpid_fallback, int& open_rc_out, bool& found_out,
-          bool& unsupported_out, bool& busy_out,
-          std::string& err_out) -> bool {
-    open_rc_out = LIBUSB_SUCCESS;
-    found_out = false;
-    unsupported_out = false;
-    busy_out = false;
-    err_out.clear();
-
+          bool allow_vidpid_fallback,
+          bool is_usbdk_backend) -> AoaSwitchBackendAttempt {
+    AoaSwitchBackendAttempt attempt;
     libusb_device** devices = nullptr;
     const ssize_t count = libusb_get_device_list(ctx, &devices);
     if (count < 0) {
-      err_out = "libusb_get_device_list failed";
-      return false;
+      attempt.error = "libusb_get_device_list failed";
+      return attempt;
     }
-    auto port_suffix = [](const std::string& p) -> std::string {
-      const auto pos = p.find(':');
-      return (pos != std::string::npos) ? p.substr(pos + 1) : std::string{};
-    };
-    const std::string cand_suffix = port_suffix(candidate.identity.port_path);
 
-    libusb_device* target = nullptr;
-    libusb_device_descriptor target_desc{};
-    libusb_device* suffix_fallback = nullptr;
-    libusb_device_descriptor suffix_desc{};
-    libusb_device* vidpid_fallback = nullptr;
-    libusb_device_descriptor vidpid_desc{};
+    std::vector<AoaTargetMatchCandidate> match_candidates;
+    std::vector<AoaCandidateDescriptor> match_descriptors;
+    std::vector<libusb_device*> match_devices;
+    std::vector<libusb_device_descriptor> match_descs;
+    match_candidates.reserve(static_cast<std::size_t>(count));
+    match_descriptors.reserve(static_cast<std::size_t>(count));
+    match_devices.reserve(static_cast<std::size_t>(count));
+    match_descs.reserve(static_cast<std::size_t>(count));
 
     for (ssize_t index = 0; index < count; ++index) {
       libusb_device* device = devices[index];
@@ -1028,51 +970,43 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(
       }
       const std::uint8_t bus = libusb_get_bus_number(device);
       const std::uint8_t addr = libusb_get_device_address(device);
-      const std::string path = port_path_for(device, bus);
-      const bool match_addr =
-          (bus == candidate.identity.bus && addr == candidate.identity.address);
-      const bool match_port = (!candidate.identity.port_path.empty() &&
-                               path == candidate.identity.port_path);
-      if (match_addr || match_port) {
-        target = device;
-        target_desc = desc;
-        break;
-      }
-      if (allow_vidpid_fallback) {
-        if (suffix_fallback == nullptr && !cand_suffix.empty() &&
-            port_suffix(path) == cand_suffix) {
-          suffix_fallback = device;
-          suffix_desc = desc;
-        }
-        if (vidpid_fallback == nullptr) {
-          vidpid_fallback = device;
-          vidpid_desc = desc;
-        }
-      }
+      match_candidates.push_back(AoaTargetMatchCandidate{
+          desc.idVendor, desc.idProduct, bus, addr, port_path_for(device, bus)});
+      match_descriptors.push_back(build_aoa_candidate_descriptor(device, desc));
+      match_devices.push_back(device);
+      match_descs.push_back(desc);
     }
-    if (target == nullptr && allow_vidpid_fallback) {
-      if (suffix_fallback != nullptr) {
-        target = suffix_fallback;
-        target_desc = suffix_desc;
-      } else if (vidpid_fallback != nullptr) {
-        target = vidpid_fallback;
-        target_desc = vidpid_desc;
-      }
-    }
-    if (target == nullptr) {
-      libusb_free_device_list(devices, 1);
-      err_out = "device disappeared before AOA switch";
-      return false;
-    }
-    found_out = true;
 
     libusb_device_handle* handle = nullptr;
-    open_rc_out = libusb_open(target, &handle);
+    std::size_t selected_idx = 0;
+    std::string gate_reason;
+    const bool opened = try_open_aoa_switch_target(
+        match_candidates, match_descriptors, candidate.vendor_id,
+        candidate.product_id, candidate.identity.bus,
+        candidate.identity.address, candidate.identity.port_path,
+        candidate.allow_usbdk_takeover, is_usbdk_backend, allow_vidpid_fallback,
+        [&](std::size_t idx) {
+          selected_idx = idx;
+          attempt.found = true;
+          attempt.open_rc = libusb_open(match_devices[idx], &handle);
+          return true;
+        },
+        gate_reason);
+    if (!opened) {
+      libusb_free_device_list(devices, 1);
+      attempt.error = std::string("blocked/skipped AOA open via ") +
+                      backend_tag + " (" + gate_reason + ")";
+      emit_log("[discovery] skip " + key + ": " + attempt.error);
+      return attempt;
+    }
+    const libusb_device_descriptor target_desc = match_descs[selected_idx];
     libusb_free_device_list(devices, 1);
-    if (open_rc_out != LIBUSB_SUCCESS || handle == nullptr) {
-      busy_out = (open_rc_out == LIBUSB_ERROR_BUSY);
-      err_out = "libusb_open failed: " + detail::libusb_text(open_rc_out);
-      return false;
+    if (attempt.open_rc != LIBUSB_SUCCESS || handle == nullptr) {
+      attempt.busy = (attempt.open_rc == LIBUSB_ERROR_BUSY);
+      attempt.driver_open_error = is_driver_open_error(attempt.open_rc);
+      attempt.error =
+          "libusb_open failed: " + detail::libusb_text(attempt.open_rc);
+      return attempt;
     }
 
     deskmate::platform::AoaIdentity enriched = candidate.identity;
@@ -1092,127 +1026,110 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(
       }
     }
 
-    const bool ok =
-        switch_to_aoa_control(handle, err_out, unsupported_out, &busy_out);
+    const bool ok = switch_to_aoa_control(handle, attempt.error,
+                                          attempt.unsupported, &attempt.busy);
     libusb_close(handle);
     if (ok) {
-      remember_pre_switch_identity(enriched, key);
+      attempt.switched = true;
+      attempt.enriched_serial = enriched.serial;
+      remember_pre_switch_identity(enriched, candidate.vendor_id,
+                                   candidate.product_id);
       char vid_pid[32]{};
       std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x", candidate.vendor_id,
                     candidate.product_id);
       emit_log("[discovery] sent AOA START to " + enriched.product + " (" +
                vid_pid + ", port=" + enriched.port_path + ", via=" +
                backend_tag + ")");
-      return true;
+      return attempt;
     }
-    return false;
+    return attempt;
   };
 
-  // 1. Always try native WinUSB first (no UsbDk redirect/reset for HarmonyOS
-  //    HDC or Android with USB debugging).
-  int open_rc = LIBUSB_SUCCESS;
-  bool found = false;
-  bool unsupported = false;
-  bool busy = false;
-  if (try_switch_with_ctx(context_, "WinUSB", /*allow_vidpid_fallback=*/false,
-                          open_rc, found, unsupported, busy, error)) {
-    std::lock_guard lock(cache_mutex_);
-    aoa_unsupported_until_.erase(key);
-    aoa_protocol_failure_counts_.erase(key);
-    aoa_suspected_labels_.erase(key);
-    return true;
-  }
-  if (!found) {
-    std::lock_guard lock(cache_mutex_);
-    aoa_switch_cooldown_[key] =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    return false;
-  }
+  char vid_pid[24]{};
+  std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x", candidate.vendor_id,
+                candidate.product_id);
+  const std::string dev_name =
+      deskmate::platform::aoa_display_name(candidate.identity);
+  AoaSwitchCandidateMeta meta;
+  meta.vendor_id = candidate.vendor_id;
+  meta.product_id = candidate.product_id;
+  meta.bus = candidate.identity.bus;
+  meta.address = candidate.identity.address;
+  meta.serial = candidate.identity.serial;
+  meta.port_path = candidate.identity.port_path;
+  meta.display_label =
+      (dev_name.empty() ? std::string("USB 移动设备") : dev_name) + " (" +
+      vid_pid + ")";
+  meta.in_accessory_mode = candidate.in_accessory_mode;
+  meta.allow_usbdk_takeover = candidate.allow_usbdk_takeover;
 
+  auto try_winusb = [&]() -> AoaSwitchBackendAttempt {
+    return try_switch_with_ctx(context_, "WinUSB",
+                               /*allow_vidpid_fallback=*/false,
+                               /*is_usbdk_backend=*/false);
+  };
+
+  std::function<AoaSwitchBackendAttempt()> try_usbdk;
+  bool usbdk_available = false;
 #ifdef _WIN32
-  // 2. Fall back to a one-shot UsbDk context ONLY when WinUSB could not open
-  //    or send EP0 control transfers (e.g. Android in MTP/MIDI/Charging mode
-  //    without USB debugging, whose Windows function driver is active/prob=0).
-  //    UsbDk assigns different bus numbers than WinUSB, so allow matching by
-  //    VID:PID (+ port suffix) across backends.
-  if (!busy && (is_driver_open_error(open_rc) || unsupported) && using_usbdk_) {
+  usbdk_available = using_usbdk_;
+  try_usbdk = [&]() -> AoaSwitchBackendAttempt {
+    AoaSwitchBackendAttempt usbdk_attempt;
     libusb_context* usbdk_ctx = nullptr;
     if (libusb_init(&usbdk_ctx) == LIBUSB_SUCCESS && usbdk_ctx != nullptr) {
       if (libusb_set_option(usbdk_ctx, LIBUSB_OPTION_USE_USBDK) ==
           LIBUSB_SUCCESS) {
-        int usbdk_open_rc = LIBUSB_SUCCESS;
-        bool usbdk_found = false;
-        bool usbdk_unsupported = false;
-        bool usbdk_busy = false;
-        std::string usbdk_err;
-        const bool ok = try_switch_with_ctx(
-            usbdk_ctx, "UsbDk", /*allow_vidpid_fallback=*/true, usbdk_open_rc,
-            usbdk_found, usbdk_unsupported, usbdk_busy, usbdk_err);
-        libusb_exit(usbdk_ctx);
-        if (ok) {
-          std::lock_guard lock(cache_mutex_);
-          aoa_unsupported_until_.erase(key);
-          aoa_protocol_failure_counts_.erase(key);
-          aoa_suspected_labels_.erase(key);
-          return true;
-        }
-        if (!usbdk_err.empty()) {
-          error = usbdk_err;
-        }
-        open_rc = usbdk_open_rc;
-        unsupported = usbdk_unsupported;
-        busy = busy || usbdk_busy;
-      } else {
-        libusb_exit(usbdk_ctx);
+        usbdk_attempt = try_switch_with_ctx(
+            usbdk_ctx, "UsbDk", /*allow_vidpid_fallback=*/true,
+            /*is_usbdk_backend=*/true);
       }
+      libusb_exit(usbdk_ctx);
     }
-  }
+    return usbdk_attempt;
+  };
 #endif
 
-  if (busy) {
+  const AoaSwitchOutcome outcome = execute_aoa_switch_flow(
+      meta, cooldown_tracker_, MonotonicClockMsFn(monotonic_now_ms),
+      usbdk_available, try_winusb, try_usbdk, &cache_mutex_);
+  if (outcome.switched) {
+    return true;
+  }
+  if (outcome.skipped_cooldown) {
+    return false;
+  }
+  error = outcome.error;
+  if (outcome.port_busy) {
     if (port_busy_out != nullptr) {
       *port_busy_out = true;
     }
-    std::lock_guard lock(cache_mutex_);
-    aoa_switch_cooldown_[key] =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    emit_log("[discovery] switch backoff branch=busy key=" + outcome.pre_key +
+             " cooldown_ms=" + std::to_string(outcome.backoff_ms));
     return false;
   }
-
-  if (is_driver_open_error(open_rc)) {
+  if (outcome.driver_missing) {
     driver_missing_out = true;
-    error = "无法打开待切换 USB 设备（" + detail::libusb_text(open_rc) +
+    error = "无法打开待切换 USB 设备（" +
+            detail::libusb_text(outcome.final_open_rc) +
             "）：请在手机上开启「USB 调试」并切回传输文件/仅充电，或一键安装 UsbDk 驱动实现免调试连接";
-    std::lock_guard lock(cache_mutex_);
-    aoa_switch_cooldown_[key] =
-        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    emit_log("[discovery] switch backoff branch=driver_open_error key=" +
+             outcome.pre_key + " rc=" + std::to_string(outcome.final_open_rc) +
+             " cooldown_ms=" + std::to_string(outcome.backoff_ms));
     return false;
   }
-
-  if (unsupported) {
+  if (outcome.protocol_unsupported) {
     if (protocol_unsupported_out != nullptr) {
       *protocol_unsupported_out = true;
     }
-    char vid_pid[24]{};
-    std::snprintf(vid_pid, sizeof(vid_pid), "%04x:%04x", candidate.vendor_id,
-                  candidate.product_id);
-    const std::string dev_name =
-        deskmate::platform::aoa_display_name(candidate.identity);
-    const std::string label =
-        (dev_name.empty() ? std::string("USB 移动设备") : dev_name) + " (" +
-        vid_pid + ")";
-    std::lock_guard lock(cache_mutex_);
-    const std::uint32_t failures = ++aoa_protocol_failure_counts_[key];
-    aoa_suspected_labels_[key] = label;
-    const auto backoff = (failures < 2) ? std::chrono::milliseconds(1500)
-                                        : std::chrono::seconds(30);
-    aoa_unsupported_until_[key] = std::chrono::steady_clock::now() + backoff;
+    emit_log("[discovery] switch backoff branch=protocol_unsupported key=" +
+             outcome.pre_key + " vid_pid=" + vid_pid +
+             " failures=" + std::to_string(outcome.protocol_failures) +
+             " cooldown_ms=" + std::to_string(outcome.backoff_ms));
     return false;
   }
-
-  std::lock_guard lock(cache_mutex_);
-  aoa_switch_cooldown_[key] =
-      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  emit_log("[discovery] switch backoff branch=" + outcome.backoff_branch +
+           " key=" + outcome.pre_key +
+           " cooldown_ms=" + std::to_string(outcome.backoff_ms));
   return false;
 }
 
@@ -1352,7 +1269,8 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     std::lock_guard lock(cache_mutex_);
     hdc_identity_by_serial_[enriched.serial] = enriched;
     if (!enriched.port_path.empty()) {
-      hdc_identity_by_port_[enriched.port_path] = enriched;
+      hdc_identity_by_port_[enriched.port_path] =
+          CachedPortIdentity{enriched, found_vid, found_pid};
     }
   }
   if (resolved_identity != nullptr) {
@@ -1650,7 +1568,7 @@ void LibusbAoaDiscovery::probe_pnp_aoa_status(
 
 void LibusbAoaDiscovery::emit_log(const std::string&) const {}
 void LibusbAoaDiscovery::remember_pre_switch_identity(
-    const deskmate::platform::AoaIdentity&, const std::string&) {}
+    const deskmate::platform::AoaIdentity&, std::uint16_t, std::uint16_t) {}
 void LibusbAoaDiscovery::resolve_accessory_identity(
     deskmate::platform::AoaIdentity&) const {}
 

@@ -71,6 +71,15 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
   "$ROOT/apps/windows-host/src/updater.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
+  "$ROOT/apps/windows-host/src/audio_capture.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_lan.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
+  "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
+  "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
+  "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
+  "$ROOT/apps/windows-host/src/window_snapback.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
 # The AOA link/session library and the Windows entry point must also compile as
@@ -86,6 +95,7 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
   "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
   "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
+  "$ROOT/apps/windows-host/src/display_path_planner.cpp" \
   "$ROOT/apps/windows-host/src/display_topology.cpp" \
   "$ROOT/apps/windows-host/src/host_controller.cpp" \
   "$ROOT/apps/windows-host/src/host_controller_lan.cpp" \
@@ -152,6 +162,35 @@ build "$BUILD/android-qr-decoder-tests" \
 
 echo "==> Android accessory fd contract"
 bash "$ROOT/apps/common/tests/run_android_io_test.sh"
+
+# Syntax-check the real libusb branch of Windows Host whenever real libusb-1.0
+# headers are present (either via LIBUSB_INCLUDE_ROOT or system/Homebrew).
+LIBUSB_INC="${LIBUSB_INCLUDE_ROOT:-}"
+if [[ -z "$LIBUSB_INC" ]] && command -v pkg-config >/dev/null 2>&1; then
+  LIBUSB_INC="$(pkg-config --variable=includedir libusb-1.0 2>/dev/null || true)"
+fi
+if [[ -z "$LIBUSB_INC" ]]; then
+  for candidate in /opt/homebrew/opt/libusb/include /usr/local/opt/libusb/include /usr/local/include /usr/include; do
+    if [[ -f "$candidate/libusb-1.0/libusb.h" ]]; then
+      LIBUSB_INC="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -n "$LIBUSB_INC" && -f "$LIBUSB_INC/libusb-1.0/libusb.h" ]]; then
+  echo "==> windows-host real-libusb syntax check ($LIBUSB_INC)"
+  for src in "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
+             "$ROOT/apps/windows-host/src/libusb_transport.cpp"; do
+    "$CXX" "${FLAGS[@]}" -fsyntax-only -DDESKMATE_HAVE_LIBUSB=1 \
+      -isystem "$LIBUSB_INC" \
+      -I"$ROOT/apps/windows-host/include" \
+      "${INCLUDES[@]}" \
+      "$src"
+  done
+elif [[ -n "${LIBUSB_INCLUDE_ROOT:-}" ]]; then
+  echo "LIBUSB_INCLUDE_ROOT='$LIBUSB_INCLUDE_ROOT' does not contain libusb-1.0/libusb.h" >&2
+  exit 1
+fi
 
 "$BUILD/platform-tests"
 "$BUILD/wire-compat-tests"

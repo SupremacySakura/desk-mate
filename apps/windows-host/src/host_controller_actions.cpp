@@ -532,8 +532,14 @@ void HostController::choose_monitor(std::uintptr_t handle) {
   {
     std::lock_guard lock(mutex_);
     selected_monitor_ = handle;
+    manual_monitor_selection_ = {};
     for (const auto& m : monitors_) {
       if (m.handle == handle) {
+        manual_monitor_selection_ = m;
+        for (const auto& [id, ch] : channels_) {
+          (void)id;
+          ch->dpi_scale_applied = false;
+        }
         store_.prefs().preferred_monitor_name = m.name;
         store_.save();
         break;
@@ -897,15 +903,13 @@ void HostController::apply_display_layout(
 
     for (auto& [id, ch] : channels_) {
       (void)id;
-      if (ch->capture_work_mode ==
-              deskmate::protocol::WorkMode::MirrorDisplay ||
-          ch->capture_work_mode ==
-              deskmate::protocol::WorkMode::DrawingTablet) {
+      if (!ch->display_binding_ready ||
+          ch->capture_work_mode != ch->session->work_mode() ||
+          ch->capture_work_mode == deskmate::protocol::WorkMode::MirrorDisplay ||
+          ch->capture_work_mode == deskmate::protocol::WorkMode::DrawingTablet) {
         continue;
       }
-      const MonitorInfo* matched = find_monitor_by_identity(
-          monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
-          ch->monitor_target_id, ch->monitor_device_name, ch->monitor_handle);
+      const MonitorInfo* matched = resolve_bound_extended_monitor_locked(*ch);
       if (matched != nullptr) {
         ch->monitor_handle = matched->handle;
         ch->monitor_device_name = matched->name;
@@ -1007,19 +1011,23 @@ void HostController::refresh_displays() {
       }
       ch->session->set_mirror_available(has_phys);
       const auto wm = ch->session->work_mode();
+      if (!ch->display_binding_ready || wm != ch->capture_work_mode) {
+        continue;
+      }
       const bool mirror_or_tablet =
           wm == deskmate::protocol::WorkMode::DrawingTablet ||
           wm == deskmate::protocol::WorkMode::MirrorDisplay;
       const MonitorInfo* matched =
-          mirror_or_tablet
-              ? pick_physical_mirror_monitor_locked(ch)
-              : find_monitor_by_identity(
-                    monitors_, ch->monitor_adapter_low, ch->monitor_adapter_high,
-                    ch->monitor_target_id, ch->monitor_device_name,
-                    ch->monitor_handle);
+          mirror_or_tablet ? pick_physical_mirror_monitor_locked(ch)
+                           : resolve_bound_extended_monitor_locked(*ch);
       if (matched == nullptr) {
+        if (!mirror_or_tablet && auto_virtual_display_) {
+          ch->monitor_handle = 0;
+        }
         if (ch->injector != nullptr) {
           std::lock_guard ilock(ch->injector_mutex);
+          ch->input_target_mode.reset();
+          ch->injector->reset();
           ch->injector->notify_display_topology_changed();
         }
         continue;
@@ -1040,6 +1048,7 @@ void HostController::refresh_displays() {
           ch->injector->set_target(next_target);
         }
         ch->injector->notify_display_topology_changed();
+        ch->input_target_mode = wm;
       }
       if (ch->monitor_handle != matched->handle ||
           ch->monitor_device_name != matched->name || bounds_changed) {
@@ -1768,6 +1777,11 @@ void HostController::remove_device(const std::string& device_id) {
 void HostController::retry() {
   invalidate_vdd_status();
   vdd_.reset_create_backoff();
+  std::string cleanup_log;
+  vdd_.retry_pending_cleanup(cleanup_log);
+  if (!cleanup_log.empty()) {
+    append_log(cleanup_log);
+  }
   bool running_now = false;
   std::vector<std::shared_ptr<LinkChannel>> to_wake;
   {

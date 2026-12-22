@@ -28,11 +28,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install clang (Ubuntu)
+      - name: Install clang and libusb headers (Ubuntu)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libusb-1.0-0-dev
           clang++ --version
 
       - name: Run shared C++20 core tests
@@ -67,6 +67,14 @@ jobs:
 
       - name: Run macOS host tests
         run: make -C apps/macos-host test LIBUSB_PREFIX="$LIBUSB_PREFIX"
+
+      - name: Syntax-check Windows Host real libusb branch
+        run: |
+          for src in apps/windows-host/src/libusb_aoa.cpp apps/windows-host/src/libusb_transport.cpp; do
+            clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsyntax-only \
+              -DDESKMATE_HAVE_LIBUSB=1 -isystem "$LIBUSB_PREFIX/include" \
+              -Iapps/windows-host/include -Iapps/common/include -Icore/include "$src"
+          done
 
       # `make test` already builds the .app as a prerequisite; rebuild it
       # explicitly so the full bundle is compile-checked on its own.

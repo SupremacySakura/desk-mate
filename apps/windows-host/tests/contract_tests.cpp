@@ -11,6 +11,9 @@
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/display_topology.hpp"
+#ifndef _WIN32
+#include "deskmate/windows/host_controller.hpp"
+#endif
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -45,6 +48,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <dxgi.h>
+#include <wrl/client.h>
 #endif
 
 namespace deskmate::windows {
@@ -61,6 +66,50 @@ struct VirtualDisplayManagerTestAccess {
     return manager.mtt_managed_count_;
   }
 };
+
+#ifndef _WIN32
+struct HostControllerDisplayTestAccess {
+  using Channel = HostController::LinkChannel;
+  using Operations = HostController::DisplayOperations;
+
+  static void setup(HostController& controller, Operations ops,
+                    const VirtualDisplayManagerTestAccess::DriverHooks& driver) {
+    controller.display_operations_ = std::move(ops);
+    controller.auto_virtual_display_ = true;
+    VirtualDisplayManagerTestAccess::use_driver(controller.vdd_, driver);
+  }
+
+  static void add(HostController& controller, const std::shared_ptr<Channel>& ch) {
+    controller.channels_.emplace(ch->link_id, ch);
+  }
+
+  static void sync(HostController& controller, const std::shared_ptr<Channel>& ch) {
+    ch->capture_force_restart.store(true);
+    controller.ensure_capture_for_channel(ch);
+  }
+
+  static void sync_natural(HostController& controller,
+                           const std::shared_ptr<Channel>& ch) {
+    controller.ensure_capture_for_channel(ch);
+  }
+
+  static void clear_retry_after(const std::shared_ptr<Channel>& ch) {
+    ch->retry_after = {};
+    ch->retry_after_ns.store(0, std::memory_order_release);
+  }
+
+  static VirtualDisplayManager& vdd(HostController& controller) {
+    return controller.vdd_;
+  }
+
+  static void set_manual_selection(HostController& controller,
+                                   const MonitorInfo& monitor) {
+    controller.auto_virtual_display_ = false;
+    controller.selected_monitor_ = monitor.handle;
+    controller.manual_monitor_selection_ = monitor;
+  }
+};
+#endif
 
 }  // namespace deskmate::windows
 
@@ -88,6 +137,7 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
   std::vector<deskmate::windows::PenContactSample> pen_samples;
   bool pen_reset_called{false};
   int topology_notify_count{0};
+  std::function<void()> on_topology_notify;
   std::vector<std::pair<deskmate::windows::MouseActionKind, std::pair<int, int>>>
       mouse_events;
   std::vector<std::pair<int, int>> scrolls;
@@ -183,7 +233,12 @@ class MockTouchSink final : public deskmate::windows::TouchInputSink {
     return true;
   }
   void reset_pen_input() override { pen_reset_called = true; }
-  void notify_display_topology_changed() override { ++topology_notify_count; }
+  void notify_display_topology_changed() override {
+    ++topology_notify_count;
+    if (on_topology_notify) {
+      on_topology_notify();
+    }
+  }
 
   int cursor_x{500};
   int cursor_y{500};
@@ -529,7 +584,16 @@ void test_virtual_display_adapter_matching_and_mode_selection() {
 
   VirtualDisplayManager mgr;
   const auto status = mgr.probe_status();
+#ifndef _WIN32
   CHECK(!status.driver_installed);
+#else
+  if (status.driver_installed) {
+    CHECK(status.backend != VirtualDisplayBackend::None &&
+          !status.backend_name.empty());
+  } else {
+    CHECK(status.backend == VirtualDisplayBackend::None);
+  }
+#endif
 }
 
 void test_display_topology_snap_swap_and_normalize() {
@@ -609,38 +673,109 @@ void test_display_topology_snap_swap_and_normalize() {
 
 void test_legacy_update_artifact_scan_and_cleanup() {
   using namespace deskmate::windows;
-  const auto root =
-      std::filesystem::temp_directory_path() / "deskmate_legacy_cleanup_test";
+  const auto root = std::filesystem::temp_directory_path() /
+                    std::filesystem::path(u8"deskmate_legacy_中文_😀_test");
   std::error_code ec;
   std::filesystem::remove_all(root, ec);
-  const auto app_dir = root / "app";
-  const auto tmp_dir = root / "tmp";
+  const auto app_dir = root / std::filesystem::path(u8"app_测试");
+  const auto tmp_dir = root / std::filesystem::path(u8"tmp_目录");
   std::filesystem::create_directories(app_dir, ec);
-  std::filesystem::create_directories(tmp_dir / "DeskMateUpdate-999999", ec);
-  std::filesystem::create_directories(tmp_dir / "UnrelatedTemp", ec);
+
+  const std::filesystem::path dir_empty = tmp_dir / "DeskMateUpdate-";
+  const std::filesystem::path dir_notes = tmp_dir / "DeskMateUpdate-notes";
+  const std::filesystem::path dir_zero = tmp_dir / "DeskMateUpdate-0";
+  const std::filesystem::path dir_u32_ovf =
+      tmp_dir / "DeskMateUpdate-4294967296";
+  const std::filesystem::path dir_huge_ovf =
+      tmp_dir / "DeskMateUpdate-999999999999999999999";
+  const std::filesystem::path dir_self = tmp_dir / "DeskMateUpdate-123456";
+  const std::filesystem::path dir_alive = tmp_dir / "DeskMateUpdate-222222";
+  const std::filesystem::path dir_unknown = tmp_dir / "DeskMateUpdate-333333";
+  const std::filesystem::path dir_exited = tmp_dir / "DeskMateUpdate-999999";
+  const std::filesystem::path dir_emoji =
+      tmp_dir / std::filesystem::path(u8"_test_😀");
+  const std::filesystem::path dir_mojibake =
+      tmp_dir / std::filesystem::path(u8"Battlefieldâ„¢ 6 Open Beta");
+
+  for (const auto& d : {dir_empty, dir_notes, dir_zero, dir_u32_ovf,
+                        dir_huge_ovf, dir_self, dir_alive, dir_unknown,
+                        dir_exited, tmp_dir / "UnrelatedTemp", dir_emoji,
+                        dir_mojibake}) {
+    std::filesystem::create_directories(d, ec);
+  }
+  // Broken symlink inside an exited dir must not crash or throw during scan.
+  std::filesystem::create_directory_symlink(
+      tmp_dir / "does_not_exist_target", dir_exited / "dangling_link", ec);
 
   auto write_dummy = [](const std::filesystem::path& p, const std::string& s) {
     std::ofstream out(p, std::ios::binary);
     out << s;
   };
+  auto read_dummy = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+  };
 
   const auto cur_exe = app_dir / "DeskMateHost.exe";
   write_dummy(cur_exe, "current");
   write_dummy(app_dir / "DeskMateHost.exe.old", "old-exe-backup");
-  write_dummy(app_dir / "桌伴副屏.exe.old", "cn-old-exe-backup");
+  write_dummy(app_dir / std::filesystem::path(u8"桌伴副屏.exe.old"),
+              "cn-old-exe-backup");
   write_dummy(app_dir / "DeskMateHost.exe.bak", "bak-exe-backup");
   write_dummy(app_dir / "DeskMateHost-v1.2.0.exe", "old-version-exe");
   write_dummy(app_dir / "DeskMate-v1.2.0-windows-x64.zip", "old-zip");
   write_dummy(app_dir / "settings.json", "{}");
   write_dummy(app_dir / "README.txt", "keep");
-  write_dummy(tmp_dir / "DeskMateUpdate-999999" / "update.zip", "stale-zip");
+
+  write_dummy(dir_empty / "sentinel.txt", "keep-empty");
+  write_dummy(dir_notes / "sentinel.txt", "keep-notes");
+  write_dummy(dir_zero / "sentinel.txt", "keep-zero");
+  write_dummy(dir_u32_ovf / "sentinel.txt", "keep-u32-ovf");
+  write_dummy(dir_huge_ovf / "sentinel.txt", "keep-huge-ovf");
+  write_dummy(dir_self / "active.zip", "keep-self");
+  write_dummy(dir_alive / "alive.zip", "keep-alive");
+  write_dummy(dir_unknown / "unknown.zip", "keep-unknown");
+  write_dummy(dir_exited / "update.zip", "stale-zip");
+  write_dummy(dir_emoji / "user.txt", "keep-emoji");
+  write_dummy(dir_mojibake / "cache.bin", "keep-mojibake");
+
+  // Deterministic process state query covering Exited, Alive, and Unknown.
+  const ProcessStateQueryFn fake_proc_query = [](std::uint32_t pid) {
+    if (pid == 222222U) return UpdateProcessState::Alive;
+    if (pid == 333333U) return UpdateProcessState::Unknown;
+    if (pid == 999999U) return UpdateProcessState::Exited;
+    return UpdateProcessState::Unknown;
+  };
+
+  // Missing directories must return empty cleanly without throwing.
+  CHECK(scan_legacy_update_files_in_dirs(
+            root / "missing_app", cur_exe, root / "missing_tmp", 123456,
+            fake_proc_query)
+            .empty());
 
   const auto scanned = scan_legacy_update_files_in_dirs(
-      app_dir, cur_exe, tmp_dir, 123456);
+      app_dir, cur_exe, tmp_dir, 123456, fake_proc_query);
+  // Only the 5 legacy app files + DeskMateUpdate-999999 (confirmed Exited).
   CHECK(scanned.size() == 6U);
+  auto has_scanned = [&](const std::filesystem::path& p) {
+    return std::any_of(scanned.begin(), scanned.end(),
+                       [&](const LegacyUpdateArtifact& a) {
+                         return a.path == p;
+                       });
+  };
+  CHECK(has_scanned(dir_exited));
+  CHECK(!has_scanned(dir_empty));
+  CHECK(!has_scanned(dir_notes));
+  CHECK(!has_scanned(dir_zero));
+  CHECK(!has_scanned(dir_u32_ovf));
+  CHECK(!has_scanned(dir_huge_ovf));
+  CHECK(!has_scanned(dir_self));
+  CHECK(!has_scanned(dir_alive));
+  CHECK(!has_scanned(dir_unknown));
 
   const auto summary = cleanup_legacy_update_files_in_dirs(
-      app_dir, cur_exe, tmp_dir, 123456);
+      app_dir, cur_exe, tmp_dir, 123456, fake_proc_query);
   CHECK(summary.scanned_count == 6U);
   CHECK(summary.deleted_count == 6U);
   CHECK(summary.failed_count == 0U);
@@ -648,14 +783,251 @@ void test_legacy_update_artifact_scan_and_cleanup() {
   CHECK(std::filesystem::exists(app_dir / "settings.json"));
   CHECK(std::filesystem::exists(app_dir / "README.txt"));
   CHECK(std::filesystem::exists(tmp_dir / "UnrelatedTemp"));
+  CHECK(read_dummy(dir_empty / "sentinel.txt") == "keep-empty");
+  CHECK(read_dummy(dir_notes / "sentinel.txt") == "keep-notes");
+  CHECK(read_dummy(dir_zero / "sentinel.txt") == "keep-zero");
+  CHECK(read_dummy(dir_u32_ovf / "sentinel.txt") == "keep-u32-ovf");
+  CHECK(read_dummy(dir_huge_ovf / "sentinel.txt") == "keep-huge-ovf");
+  CHECK(read_dummy(dir_self / "active.zip") == "keep-self");
+  CHECK(read_dummy(dir_alive / "alive.zip") == "keep-alive");
+  CHECK(read_dummy(dir_unknown / "unknown.zip") == "keep-unknown");
+  CHECK(read_dummy(dir_emoji / "user.txt") == "keep-emoji");
+  CHECK(read_dummy(dir_mojibake / "cache.bin") == "keep-mojibake");
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost.exe.old"));
-  CHECK(!std::filesystem::exists(app_dir / "桌伴副屏.exe.old"));
+  CHECK(!std::filesystem::exists(app_dir /
+                                 std::filesystem::path(u8"桌伴副屏.exe.old")));
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost.exe.bak"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMateHost-v1.2.0.exe"));
   CHECK(!std::filesystem::exists(app_dir / "DeskMate-v1.2.0-windows-x64.zip"));
-  CHECK(!std::filesystem::exists(tmp_dir / "DeskMateUpdate-999999"));
+  CHECK(!std::filesystem::exists(dir_exited));
 
   std::filesystem::remove_all(root, ec);
+}
+
+void test_aoa_switch_candidate_policy_and_target_matching() {
+  using namespace deskmate::windows;
+
+  struct Case {
+    const char* name;
+    AoaCandidateDescriptor desc;
+    bool expect_probe;
+    bool expect_usbdk;
+    bool expect_wireless;
+  };
+
+  const std::vector<Case> cases{
+      {"MediaTek RZ616 BT (0E8D:0616, class 0xE0)",
+       {0x0E8D, 0x0616, 0xEF, 0x02, 0x01, true, false,
+        {{0xE0, 0x01, 0x01}, {0xE0, 0x01, 0x01}}},
+       false, false, true},
+      {"MediaTek RZ616 BT (0E8D:0616, missing descriptor)",
+       {0x0E8D, 0x0616, 0x00, 0x00, 0x00, false, false, {}},
+       false, false, true},
+      {"Composite BT with device_class=0 and interface E0/01/01",
+       {0x0E8D, 0x9999, 0x00, 0x00, 0x00, true, false,
+        {{0xFF, 0xFF, 0xFF}, {0xE0, 0x01, 0x01}}},
+       false, false, true},
+      {"Generic wireless class E0/00/00 on mobile VID without ADB/MTP/RNDIS",
+       {0x0E8D, 0x0617, 0x00, 0x00, 0x00, true, false, {{0xE0, 0x00, 0x00}}},
+       false, false, true},
+      {"Device-level Bluetooth controller (E0/01/01)",
+       {0x8087, 0x0032, 0xE0, 0x01, 0x01, false, false, {}},
+       false, false, true},
+      {"Pure USB Hub",
+       {0x1D6B, 0x0003, 0x09, 0x00, 0x03, true, false, {{0x09, 0x00, 0x00}}},
+       false, false, false},
+      {"HID-only peripheral on known mobile VID",
+       {0x0B05, 0x19B6, 0x00, 0x00, 0x00, true, false, {{0x03, 0x01, 0x01}}},
+       false, false, false},
+      {"Known mobile VID with missing config descriptor (no UsbDk takeover)",
+       {0x0E8D, 0x2008, 0x00, 0x00, 0x00, false, false, {}},
+       true, false, false},
+      {"Legitimate MediaTek phone in MTP mode",
+       {0x0E8D, 0x2008, 0x00, 0x00, 0x00, true, false, {{0x06, 0x01, 0x01}}},
+       true, true, false},
+      {"Legitimate MediaTek phone with ADB",
+       {0x0E8D, 0x201D, 0x00, 0x00, 0x00, true, false,
+        {{0x06, 0x01, 0x01}, {0xFF, 0x42, 0x01}}},
+       true, true, false},
+      {"Android USB tethering RNDIS (E0/01/03) remains allowed",
+       {0x0E8D, 0x2004, 0x00, 0x00, 0x00, true, false,
+        {{0xE0, 0x01, 0x03}, {0x0A, 0x00, 0x00}}},
+       true, true, false},
+      {"Standard AOA accessory is never re-switched",
+       {0x18D1, 0x2D01, 0x00, 0x00, 0x00, true, true, {{0xFF, 0xFF, 0x00}}},
+       false, false, false},
+      {"Huawei HDC candidate remains allowed",
+       {0x12D1, 0x107E, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x50, 0x01}}},
+       true, true, false},
+      {"Huawei already switched with AOA bulk interface",
+       {0x12D1, 0x107E, 0x00, 0x00, 0x00, true, true, {{0xFF, 0xFF, 0x00}}},
+       false, false, false},
+      {"Unknown vendor without ADB/HDC",
+       {0x1234, 0x5678, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x00, 0x00}}},
+       false, false, false},
+  };
+
+  for (const auto& tc : cases) {
+    const auto d = evaluate_aoa_switch_candidate(tc.desc);
+    CHECK(d.allow_probe == tc.expect_probe);
+    CHECK(d.allow_usbdk_takeover == tc.expect_usbdk);
+    CHECK(d.is_wireless_or_bt == tc.expect_wireless);
+    if (!d.allow_probe) {
+      CHECK(!d.allow_usbdk_takeover);
+    }
+  }
+
+  // Target matching across WinUSB/UsbDk re-enumeration and multi-device ambiguity.
+  const std::vector<AoaTargetMatchCandidate> single_phone{
+      {0x2717, 0xFF40, 2, 7, "2:1.4"},
+  };
+  auto m = select_aoa_switch_target_index(single_phone, 0x2717, 0xFF40, 1, 5,
+                                          "1:1.4", /*allow_vidpid_fallback=*/true);
+  CHECK(m.index.has_value() && *m.index == 0U && !m.ambiguous);
+
+  const std::vector<AoaTargetMatchCandidate> two_same_phones{
+      {0x2717, 0xFF40, 2, 7, "2:1.4"},
+      {0x2717, 0xFF40, 2, 8, "2:1.5"},
+  };
+  m = select_aoa_switch_target_index(two_same_phones, 0x2717, 0xFF40, 1, 5,
+                                     "1:2.1", /*allow_vidpid_fallback=*/true);
+  CHECK(!m.index.has_value() && m.ambiguous);
+
+  m = select_aoa_switch_target_index(two_same_phones, 0x2717, 0xFF40, 2, 8,
+                                     "2:1.5", /*allow_vidpid_fallback=*/true);
+  CHECK(m.index.has_value() && *m.index == 1U && !m.ambiguous);
+
+  m = select_aoa_switch_target_index(two_same_phones, 0x2717, 0xFF40, 1, 5,
+                                     "1:1.4", /*allow_vidpid_fallback=*/true);
+  CHECK(m.index.has_value() && *m.index == 0U && !m.ambiguous);
+
+  // Rework P2-1: enumeration order must never let an address match with a
+  // conflicting port override an exact physical port match.
+  const AoaTargetMatchCandidate conflict_a{0x2717, 0xFF40, 2, 7, "2:1.5"};
+  const AoaTargetMatchCandidate port_b{0x2717, 0xFF40, 2, 8, "2:1.4"};
+  const auto order_ab = select_aoa_switch_target_index(
+      {conflict_a, port_b}, 0x2717, 0xFF40, 2, 7, "2:1.4", true);
+  const auto order_ba = select_aoa_switch_target_index(
+      {port_b, conflict_a}, 0x2717, 0xFF40, 2, 7, "2:1.4", true);
+  CHECK(order_ab.index.has_value() && *order_ab.index == 1U &&
+        !order_ab.ambiguous);
+  CHECK(order_ba.index.has_value() && *order_ba.index == 0U &&
+        !order_ba.ambiguous);
+
+  // Duplicate port suffixes and same-VID/PID devices without ports are ambiguous.
+  const auto dup_suffix = select_aoa_switch_target_index(
+      {{0x2717, 0xFF40, 1, 3, "1:1.4"}, {0x2717, 0xFF40, 2, 4, "2:1.4"}},
+      0x2717, 0xFF40, 3, 9, "3:1.4", true);
+  CHECK(!dup_suffix.index.has_value() && dup_suffix.ambiguous);
+
+  const auto no_port_dup = select_aoa_switch_target_index(
+      {{0x2717, 0xFF40, 1, 3, ""}, {0x2717, 0xFF40, 2, 4, ""}},
+      0x2717, 0xFF40, 3, 9, "", true);
+  CHECK(!no_port_dup.index.has_value() && no_port_dup.ambiguous);
+
+  // Verify UsbDk open count is strictly 0 for ambiguous targets, RZ616,
+  // explicit Bluetooth interfaces, and missing-descriptor candidates.
+  int usbdk_open_count = 0;
+  std::string gate_reason;
+  const AoaCandidateDescriptor valid_phone_desc{
+      0x2717, 0xFF40, 0x00, 0x00, 0x00, true, false, {{0x06, 0x01, 0x01}}};
+  CHECK(!try_open_aoa_switch_target(
+      {{0x2717, 0xFF40, 1, 3, "1:1.4"}, {0x2717, 0xFF40, 2, 4, "2:1.4"}},
+      {valid_phone_desc, valid_phone_desc}, 0x2717, 0xFF40, 3, 9, "3:1.4",
+      true, true, true,
+      [&](std::size_t) {
+        ++usbdk_open_count;
+        return true;
+      },
+      gate_reason));
+  CHECK(usbdk_open_count == 0);
+
+  const AoaCandidateDescriptor rz616_desc{
+      0x0E8D, 0x0616, 0xEF, 0x02, 0x01, true, false, {{0xE0, 0x01, 0x01}}};
+  CHECK(!try_open_aoa_switch_target(
+      {{0x0E8D, 0x0616, 1, 2, "1:2.1"}}, {rz616_desc}, 0x0E8D, 0x0616, 1, 2,
+      "1:2.1", true, true, true,
+      [&](std::size_t) {
+        ++usbdk_open_count;
+        return true;
+      },
+      gate_reason));
+  CHECK(usbdk_open_count == 0);
+
+  const AoaCandidateDescriptor bt_iface_desc{
+      0x0E8D, 0x9999, 0x00, 0x00, 0x00, true, false, {{0xE0, 0x01, 0x01}}};
+  CHECK(!try_open_aoa_switch_target(
+      {{0x0E8D, 0x9999, 1, 2, "1:2.2"}}, {bt_iface_desc}, 0x0E8D, 0x9999, 1, 2,
+      "1:2.2", true, true, true,
+      [&](std::size_t) {
+        ++usbdk_open_count;
+        return true;
+      },
+      gate_reason));
+  CHECK(usbdk_open_count == 0);
+
+  const AoaCandidateDescriptor missing_cfg_desc{
+      0x0E8D, 0x2008, 0x00, 0x00, 0x00, false, false, {}};
+  CHECK(!try_open_aoa_switch_target(
+      {{0x0E8D, 0x2008, 1, 2, "1:2.3"}}, {missing_cfg_desc}, 0x0E8D, 0x2008, 1,
+      2, "1:2.3", false, true, true,
+      [&](std::size_t) {
+        ++usbdk_open_count;
+        return true;
+      },
+      gate_reason));
+  CHECK(usbdk_open_count == 0);
+}
+
+void test_aoa_cooldown_tracker_and_port_swap() {
+  using namespace deskmate::windows;
+  AoaCooldownTracker tracker;
+  std::int64_t backoff_ms = 0;
+
+  // Device A fails protocol twice on port 1:1.4 (no serial) -> 30s backoff.
+  const std::string key_a =
+      make_aoa_cooldown_key(0x0E8D, 0x2008, "", "1:1.4", 1, 5);
+  CHECK(tracker.record_protocol_failure(key_a, "DevA", 1000, backoff_ms) == 1U);
+  CHECK(backoff_ms == AoaCooldownTracker::kFirstUnsupportedBackoffMs);
+  CHECK(tracker.record_protocol_failure(key_a, "DevA", 3000, backoff_ms) == 2U);
+  CHECK(backoff_ms == AoaCooldownTracker::kRepeatedUnsupportedBackoffMs);
+  CHECK(tracker.is_in_cooldown(key_a, 4000));
+
+  // Unplug A; 1s later plug Device B (different VID:PID) on the same port.
+  const std::string key_b =
+      make_aoa_cooldown_key(0x2717, 0xFF40, "", "1:1.4", 1, 6);
+  CHECK(key_b != key_a);
+  tracker.prune({key_b}, 4000);
+  CHECK(!tracker.is_in_cooldown(key_b, 4000));
+  // Device A keeps its backoff across transient 1s absence / address change.
+  const std::string key_a_new_addr =
+      make_aoa_cooldown_key(0x0E8D, 0x2008, "", "1:1.4", 1, 9);
+  CHECK(key_a_new_addr == key_a);
+  CHECK(tracker.is_in_cooldown(key_a_new_addr, 4000));
+
+  // Same VID/PID on same port with different reliable serials get distinct keys.
+  const std::string sn1 =
+      make_aoa_cooldown_key(0x2717, 0xFF40, "SN-001", "1:1.4", 1, 6);
+  const std::string sn2 =
+      make_aoa_cooldown_key(0x2717, 0xFF40, "SN-002", "1:1.4", 1, 7);
+  CHECK(sn1 != sn2);
+  tracker.record_protocol_failure(sn1, "Phone1", 4000, backoff_ms);
+  CHECK(tracker.is_in_cooldown(sn1, 4500));
+  CHECK(!tracker.is_in_cooldown(sn2, 4500));
+
+  // After backoff expires and absence exceeds grace window, prune evicts all maps.
+  tracker.prune({}, 40000);
+  CHECK(tracker.tracked_last_seen_count() == 0U);
+  CHECK(tracker.tracked_label_count() == 0U);
+  CHECK(tracker.tracked_switch_cooldown_count() == 0U);
+
+  // Success and manual clear immediately drop active cooldowns.
+  tracker.record_protocol_failure(key_a, "DevA", 50000, backoff_ms);
+  tracker.record_success(key_a);
+  CHECK(!tracker.is_in_cooldown(key_a, 50100));
+  tracker.record_switch_cooldown(key_b, 50000, 8000);
+  tracker.clear();
+  CHECK(!tracker.is_in_cooldown(key_b, 50100));
 }
 
 void test_frame_rate_and_bitrate_policy() {
@@ -1194,6 +1566,319 @@ void test_display_path_activation_planner() {
   CHECK(plan.paths[1].active);
   CHECK(!plan.paths[2].active);
   CHECK(!plan.paths[3].active);
+
+  // Pre-existing physical-physical clone group must never be broken.
+  std::vector<DisplayPathState> phys_clone{
+      make_path(1, 10, 0, true, DisplayPathKind::Physical),
+      make_path(1, 11, 0, true, DisplayPathKind::Physical),
+  };
+  plan = plan_display_path_activation(phys_clone, false);
+  CHECK(!plan.changed);
+  CHECK(plan.paths[0].active && plan.paths[0].source_id == 0);
+  CHECK(plan.paths[1].active && plan.paths[1].source_id == 0);
+
+  // Issue #73 / P1-1 rework matrix: A=external active (71518:17043201),
+  // B=internal closed before ADD (71518:17043204), V=virtual (71518:83886336).
+  {
+    const std::vector<DisplayPathState> before{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 0, false, DisplayPathKind::Physical),
+    };
+    const auto snapshot = build_display_path_snapshot(before);
+    CHECK(snapshot.valid);
+
+    auto make_opts = [&](const std::vector<DisplayPathAddress>& wl,
+                         bool activate_inactive) {
+      DisplayPathPlanOptions o;
+      o.activate_inactive_virtuals = activate_inactive;
+      o.restore_transient_physicals = true;
+      o.target_whitelist = wl;
+      o.protected_targets = snapshot.active_targets;
+      o.protected_physical_bindings = snapshot.active_physical_bindings;
+      o.inactive_physical_to_restore = snapshot.inactive_physical_targets;
+      return o;
+    };
+
+    auto find_path = [](const std::vector<DisplayPathState>& list,
+                        std::uint32_t target) -> const DisplayPathState* {
+      for (const auto& p : list) {
+        if (p.address.target_id == target) return &p;
+      }
+      return nullptr;
+    };
+
+    // Row 1: 0 / 0 / 0 -> A=0, B=off, V independent.
+    const std::vector<DisplayPathState> row1{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 0, true, DisplayPathKind::Virtual),
+    };
+    const auto added_virtuals = find_new_virtual_targets(snapshot, row1);
+    CHECK(added_virtuals.size() == 1U &&
+          added_virtuals[0].target_id == 83886336U);
+    const auto scoped1 =
+        plan_display_path_activation(row1, make_opts(added_virtuals, true));
+    CHECK(scoped1.changed);
+    CHECK(find_path(scoped1.paths, 17043201)->active &&
+          find_path(scoped1.paths, 17043201)->source_id == 0);
+    CHECK(!find_path(scoped1.paths, 17043204)->active);
+    CHECK(find_path(scoped1.paths, 83886336)->active &&
+          find_path(scoped1.paths, 83886336)->source_id != 0);
+
+    // Same Row 1 with reversed path order [V, B, A].
+    const std::vector<DisplayPathState> row1_rev{row1[2], row1[1], row1[0]};
+    const auto scoped1_rev =
+        plan_display_path_activation(row1_rev, make_opts(added_virtuals, true));
+    CHECK(find_path(scoped1_rev.paths, 17043201)->active &&
+          find_path(scoped1_rev.paths, 17043201)->source_id == 0);
+    CHECK(!find_path(scoped1_rev.paths, 17043204)->active);
+    CHECK(find_path(scoped1_rev.paths, 83886336)->active &&
+          find_path(scoped1_rev.paths, 83886336)->source_id != 0);
+
+    // Row 2: V already independent (1), A & B transiently cloned (0 / 0 / 1)
+    // -> A=0, B=off, V=1.
+    const std::vector<DisplayPathState> row2{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 1, true, DisplayPathKind::Virtual),
+    };
+    const auto scoped2 =
+        plan_display_path_activation(row2, make_opts(added_virtuals, false));
+    CHECK(scoped2.changed);
+    CHECK(find_path(scoped2.paths, 17043201)->active &&
+          find_path(scoped2.paths, 17043201)->source_id == 0);
+    CHECK(!find_path(scoped2.paths, 17043204)->active);
+    CHECK(find_path(scoped2.paths, 83886336)->active &&
+          find_path(scoped2.paths, 83886336)->source_id == 1);
+
+    // Row 3: V inactive (pending activation), A & B transiently cloned
+    // (0 / 0 / off) -> A=0, B=off, V independent.
+    const std::vector<DisplayPathState> row3{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 0, false, DisplayPathKind::Virtual),
+    };
+    const auto scoped3 =
+        plan_display_path_activation(row3, make_opts(added_virtuals, true));
+    CHECK(scoped3.changed);
+    CHECK(find_path(scoped3.paths, 17043201)->active &&
+          find_path(scoped3.paths, 17043201)->source_id == 0);
+    CHECK(!find_path(scoped3.paths, 17043204)->active);
+    CHECK(find_path(scoped3.paths, 83886336)->active &&
+          find_path(scoped3.paths, 83886336)->source_id != 0);
+
+    // Row 4: Reusing existing V without whitelist while user intentionally
+    // cloned A & B -> keep A & B sharing source 0, move ONLY V!
+    const std::vector<DisplayPathState> row4{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 0, true, DisplayPathKind::Virtual),
+    };
+    const auto reuse_plan = plan_display_path_activation(row4, false);
+    CHECK(reuse_plan.changed);
+    CHECK(find_path(reuse_plan.paths, 17043201)->active &&
+          find_path(reuse_plan.paths, 17043201)->source_id == 0);
+    CHECK(find_path(reuse_plan.paths, 17043204)->active &&
+          find_path(reuse_plan.paths, 17043204)->source_id == 0);
+    CHECK(find_path(reuse_plan.paths, 83886336)->active &&
+          find_path(reuse_plan.paths, 83886336)->source_id != 0);
+
+    // Concurrent user layout change (AOC unplugged, B sole physical): keep B ON!
+    const std::vector<DisplayPathState> after_unplug{
+        make_path(71518, 17043204, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 0, true, DisplayPathKind::Virtual),
+    };
+    const auto scoped_unplug = plan_display_path_activation(
+        after_unplug, make_opts(added_virtuals, true));
+    CHECK(scoped_unplug.changed);
+    CHECK(find_path(scoped_unplug.paths, 17043204)->active);
+    CHECK(find_path(scoped_unplug.paths, 83886336)->active &&
+          find_path(scoped_unplug.paths, 83886336)->source_id != 0);
+
+    // Concurrent user layout change (A source ID changed 0 -> 2): keep B ON!
+    const std::vector<DisplayPathState> after_rearrange{
+        make_path(71518, 17043201, 2, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 2, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 2, true, DisplayPathKind::Virtual),
+    };
+    const auto scoped_rearrange = plan_display_path_activation(
+        after_rearrange, make_opts(added_virtuals, true));
+    CHECK(find_path(scoped_rearrange.paths, 17043204)->active);
+    CHECK(find_path(scoped_rearrange.paths, 83886336)->active &&
+          find_path(scoped_rearrange.paths, 83886336)->source_id != 2);
+
+    // Invalid baseline snapshot must never classify existing virtuals as new.
+    const DisplayPathSnapshot invalid_snap;
+    CHECK(!invalid_snap.valid);
+    CHECK(find_new_virtual_targets(invalid_snap, row1).empty());
+    const auto inv_res = resolve_new_virtual_target(invalid_snap, row1);
+    CHECK(!inv_res.target.has_value() && inv_res.reason == "snapshot_invalid");
+
+    // Multiple newly exposed virtual targets are flagged ambiguous.
+    const std::vector<DisplayPathState> two_new_virtuals{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(2, 500, 0, false, DisplayPathKind::Virtual),
+        make_path(2, 501, 0, false, DisplayPathKind::Virtual),
+    };
+    const auto amb = resolve_new_virtual_target(snapshot, two_new_virtuals);
+    CHECK(!amb.target.has_value() && amb.ambiguous);
+
+    // Two tablets / existing session virtual target: scoped plan leaves the
+    // existing virtual target untouched and only activates the new target.
+    const std::vector<DisplayPathState> two_tablets_before{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(2, 500, 0, true, DisplayPathKind::Virtual),
+    };
+    const auto two_snap = build_display_path_snapshot(two_tablets_before);
+    const std::vector<DisplayPathState> two_tablets_after{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(2, 500, 0, true, DisplayPathKind::Virtual),
+        make_path(2, 501, 0, false, DisplayPathKind::Virtual),
+    };
+    const auto second_added =
+        find_new_virtual_targets(two_snap, two_tablets_after);
+    CHECK(second_added.size() == 1U && second_added[0].target_id == 501U);
+    DisplayPathPlanOptions two_opts;
+    two_opts.activate_inactive_virtuals = true;
+    two_opts.target_whitelist = second_added;
+    two_opts.protected_targets = two_snap.active_targets;
+    const auto two_plan =
+        plan_display_path_activation(two_tablets_after, two_opts);
+    CHECK(two_plan.changed);
+    CHECK(two_plan.paths[0].active && two_plan.paths[0].source_id == 0);
+    CHECK(two_plan.paths[1].active && two_plan.paths[1].source_id == 0);
+    CHECK(two_plan.paths[2].active && two_plan.paths[2].source_id != 0);
+
+    // verify_extended_topology_result checks target independence & physical integrity.
+    CHECK(verify_extended_topology_result(
+              snapshot, scoped1.paths, DisplayPathAddress{71518, 0, 83886336})
+              .ok);
+    CHECK(!verify_extended_topology_result(
+               snapshot, row1, DisplayPathAddress{71518, 0, 83886336})
+               .ok);
+    CHECK(!verify_extended_topology_result(
+               snapshot, after_unplug, DisplayPathAddress{71518, 0, 83886336})
+               .ok);
+  }
+
+  // Issue #73 writeback regression: verify apply_display_path_state preserves
+  // the full 32-bit modeInfoIdx (both non-zero valid index 3 and 0xFFFFFFFF)
+  // without corrupting the low 16 bits via cloneGroupId.
+  {
+    struct MockLuid {
+      std::uint32_t LowPart{};
+      std::int32_t HighPart{};
+    };
+    struct MockSourceInfo {
+      MockLuid adapterId{};
+      std::uint32_t id{};
+      struct CloneGroupBits {
+        std::uint32_t cloneGroupId : 16;
+        std::uint32_t sourceModeInfoIdx : 16;
+      };
+      union {
+        std::uint32_t modeInfoIdx;
+        CloneGroupBits bits;
+      };
+    };
+    struct MockTargetInfo {
+      MockLuid adapterId{};
+      std::uint32_t id{};
+      std::uint32_t modeInfoIdx{};
+    };
+    struct MockPathInfo {
+      MockSourceInfo sourceInfo{};
+      MockTargetInfo targetInfo{};
+      std::uint32_t flags{};
+    };
+
+    MockPathInfo p_valid{};
+    p_valid.flags = 0x00000002U;  // BOOT_PERSISTENT
+    DisplayPathState s_valid =
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical);
+    s_valid.source_mode_index = 3U;
+    s_valid.target_mode_index = 7U;
+    apply_display_path_state(s_valid, p_valid);
+    CHECK(p_valid.sourceInfo.modeInfoIdx == 3U);
+    CHECK(p_valid.targetInfo.modeInfoIdx == 7U);
+    CHECK((p_valid.flags & 0x00000003U) == 0x00000003U);
+
+    MockPathInfo p_invalid{};
+    DisplayPathState s_invalid =
+        make_path(71518, 83886336, 1, true, DisplayPathKind::Virtual);
+    s_invalid.source_mode_index = kDisplayPathModeIndexInvalid;
+    s_invalid.target_mode_index = kDisplayPathModeIndexInvalid;
+    apply_display_path_state(s_invalid, p_invalid);
+    CHECK(p_invalid.sourceInfo.modeInfoIdx == 0xFFFFFFFFU);
+    CHECK(p_invalid.targetInfo.modeInfoIdx == 0xFFFFFFFFU);
+
+#ifdef _WIN32
+    DISPLAYCONFIG_PATH_INFO win_valid{};
+    win_valid.flags = 0x00000002U;
+    apply_display_path_state(s_valid, win_valid, DISPLAYCONFIG_PATH_ACTIVE);
+    CHECK(win_valid.sourceInfo.modeInfoIdx == 3U);
+    CHECK(win_valid.targetInfo.modeInfoIdx == 7U);
+    CHECK((win_valid.flags & (DISPLAYCONFIG_PATH_ACTIVE | 0x2U)) ==
+          (DISPLAYCONFIG_PATH_ACTIVE | 0x2U));
+
+    DISPLAYCONFIG_PATH_INFO win_invalid{};
+    apply_display_path_state(s_invalid, win_invalid, DISPLAYCONFIG_PATH_ACTIVE);
+    CHECK(win_invalid.sourceInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+    CHECK(win_invalid.targetInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+#endif
+  }
+
+  // P2-2: Scoped deterministic configuration failure backoff retries once
+  // after backoff, pauses only the matching (physical topology, request scope,
+  // stage, error code) after 2 consecutive identical failures, never blocks
+  // unrelated devices/specs, ignores VDD-only churn, and resets on manual
+  // retry or genuine external physical topology change.
+  {
+    const std::vector<DisplayPathState> topo_a{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+    };
+    const std::vector<DisplayPathState> topo_a_with_vdd{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 83886336, 1, true, DisplayPathKind::Virtual),
+    };
+    const std::vector<DisplayPathState> topo_b{
+        make_path(71518, 17043201, 0, true, DisplayPathKind::Physical),
+        make_path(71518, 17043204, 1, true, DisplayPathKind::Physical),
+    };
+    const std::string fp_a = build_physical_topology_fingerprint(topo_a);
+    const std::string fp_a_vdd =
+        build_physical_topology_fingerprint(topo_a_with_vdd);
+    const std::string fp_b = build_physical_topology_fingerprint(topo_b);
+    CHECK(fp_a == fp_a_vdd);
+    CHECK(fp_a != fp_b);
+
+    VirtualDisplayCreateBackoff backoff;
+    // First failure: exponential backoff only, NOT paused!
+    backoff.record_deterministic_failure_scoped(1000, true, fp_a, "1280x720@60",
+                                                "validate", 87);
+    CHECK(!backoff.allows_scoped(1500, fp_a, "1280x720@60"));
+    CHECK(backoff.allows_scoped(20000, fp_a, "1280x720@60"));
+    // Unrelated device/spec on the same topology is NOT blocked.
+    CHECK(backoff.allows_scoped(1500, fp_a, "2560x1600@120"));
+
+    // Second identical failure: pauses ONLY this scope on fp_a.
+    backoff.record_deterministic_failure_scoped(20000, true, fp_a,
+                                                "1280x720@60", "validate", 87);
+    CHECK(!backoff.allows_scoped(999999, fp_a, "1280x720@60"));
+    CHECK(!backoff.allows_scoped(999999, fp_a_vdd, "1280x720@60"));
+    CHECK(backoff.allows_scoped(999999, fp_a, "2560x1600@120"));
+    // External physical change clears the pause automatically.
+    CHECK(backoff.allows_scoped(999999, fp_b, "1280x720@60"));
+
+    // Manual retry clears pause immediately.
+    backoff.record_deterministic_failure_scoped(1000, true, fp_a, "1280x720@60",
+                                                "validate", 87);
+    backoff.record_deterministic_failure_scoped(2000, true, fp_a, "1280x720@60",
+                                                "validate", 87);
+    CHECK(!backoff.allows_scoped(999999, fp_a, "1280x720@60"));
+    backoff.record_success();
+    CHECK(backoff.allows_scoped(2001, fp_a, "1280x720@60"));
+  }
 
   // Multiple inactive virtual targets plus an inactive physical panel: only
   // the virtual targets are activated, each exactly once.
@@ -9468,8 +10153,11 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
     std::atomic<bool> done{false};
     std::atomic<int> active_reads{0};
     std::atomic<int> inactive_reads{0};
+    std::promise<void> reader_started;
+    auto reader_started_future = reader_started.get_future();
 
     std::thread reader([&]() {
+      reader_started.set_value();
       while (!done.load(std::memory_order_acquire)) {
         const CaptureMetricSnapshot snap =
             snapshot_capture_metrics_locked(slot, mu);
@@ -9490,6 +10178,7 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
       }
     });
 
+    reader_started_future.wait();
     for (std::uint64_t gen = 1; gen <= 2000; ++gen) {
       std::unique_ptr<CaptureEncoder> old_cap;
       {
@@ -9503,6 +10192,15 @@ void test_async_event_bridge_revoke_and_capture_metrics_concurrency() {
         std::lock_guard lock(mu);
         slot = std::move(next_cap);
       }
+      if ((gen % 64U) == 0U && active_reads.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+      }
+    }
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (active_reads.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     done.store(true, std::memory_order_release);
     reader.join();
@@ -9988,7 +10686,2824 @@ void test_mft_shutdown_protocol_and_topology_primary_normalization() {
   }
 }
 
-int main() {
+void test_virtual_display_snapshot_ambiguity_and_verify() {
+  using namespace deskmate::windows;
+
+  // 1. Invalid pre-ADD snapshot must abort BEFORE calling add_parsec().
+  {
+    int adds = 0;
+    VirtualDisplayManager manager;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [&] {
+      ++adds;
+      return std::optional<int>{0};
+    };
+    hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [] { return DisplayPathSnapshot{}; };  // invalid
+    hooks.expose_monitor = [] { return MonitorInfo{}; };
+    VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+
+    std::string log;
+    CHECK(manager.create_display(1, 1280, 720, 60, log) == 0);
+    CHECK(adds == 0);
+    CHECK(!manager.has_managed_display(1));
+  }
+
+  // 2. Ambiguous new virtual targets trigger rollback and never return success.
+  {
+    int removes = 0;
+    VirtualDisplayManager manager;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{2}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++removes;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [] { return build_display_path_snapshot({}); };
+    hooks.expose_monitor = [] {
+      MonitorInfo m;
+      m.handle = 101;
+      m.is_virtual = true;
+      m.name = R"(\\.\DISPLAY5)";
+      return m;
+    };
+    hooks.ensure_topology = [](const DisplayPathSnapshot&, bool,
+                               std::optional<DisplayPathAddress>&,
+                               std::string& log, std::uint32_t&) {
+      log = "ambiguous";
+      return TopologyEnsureOutcome::AmbiguousTarget;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+
+    std::string log;
+    CHECK(manager.create_display(2, 1280, 720, 60, log) == 0);
+    CHECK(removes == 1);
+    CHECK(!manager.has_managed_display(2));
+  }
+
+  // 3. HMONITOR exposed first, then post-exposure validation fails -> rollback.
+  {
+    int removes = 0;
+    VirtualDisplayManager manager;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{3}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++removes;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [] { return build_display_path_snapshot({}); };
+    hooks.expose_monitor = [] {
+      MonitorInfo m;
+      m.handle = 202;
+      m.is_virtual = true;
+      m.name = R"(\\.\DISPLAY6)";
+      return m;
+    };
+    hooks.ensure_topology = [](const DisplayPathSnapshot&, bool,
+                               std::optional<DisplayPathAddress>&,
+                               std::string& log, std::uint32_t& err) {
+      log = "validate failed";
+      err = 87;
+      return TopologyEnsureOutcome::ValidateFailed;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+
+    std::string log;
+    CHECK(manager.create_display(3, 1280, 720, 60, log) == 0);
+    CHECK(removes == 1);
+    CHECK(!manager.has_managed_display(3));
+  }
+
+  // 4. Apply succeeds but final verify fails + rollback fails -> retain tracking.
+  {
+    int removes = 0;
+    VirtualDisplayManager manager;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{4}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+      ++removes;
+      err = 5;
+      return false;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [] { return build_display_path_snapshot({}); };
+    hooks.expose_monitor = [] {
+      MonitorInfo m;
+      m.handle = 303;
+      m.is_virtual = true;
+      m.name = R"(\\.\DISPLAY7)";
+      return m;
+    };
+    hooks.verify_topology = [](const DisplayPathSnapshot&,
+                               std::optional<DisplayPathAddress>,
+                               std::string& reason) {
+      reason = "target_not_active";
+      return false;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
+
+    std::string log;
+    CHECK(manager.create_display(4, 1280, 720, 60, log) == 0);
+    CHECK(removes == 1);
+    CHECK(manager.has_managed_display(4));
+  }
+
+  // 5. find_newly_created_virtual_monitor refuses to guess between 2 ambiguous
+  //    new virtual monitors when an expected target is specified.
+  {
+    MonitorInfo v1;
+    v1.handle = 1;
+    v1.is_virtual = true;
+    v1.name = R"(\\.\DISPLAY8)";
+    v1.adapter_low = 2;
+    v1.target_id = 100;
+    MonitorInfo v2;
+    v2.handle = 2;
+    v2.is_virtual = true;
+    v2.name = R"(\\.\DISPLAY9)";
+    v2.adapter_low = 2;
+    v2.target_id = 101;
+    CHECK(!find_newly_created_virtual_monitor(
+               {v1, v2}, {}, DisplayPathAddress{2, 0, 999})
+               .has_value());
+    const auto matched = find_newly_created_virtual_monitor(
+        {v1, v2}, {}, DisplayPathAddress{2, 0, 101});
+    CHECK(matched.has_value() && matched->handle == 2);
+  }
+}
+
+void test_round3_aoa_switch_cooldown_and_port_conflict() {
+  using namespace deskmate::windows;
+
+  // --- P1-3: Minimal counterexample: record_success must NOT erase the 8 s
+  //     post-START switch protection, while manual clear() still resets it.
+  {
+    AoaCooldownTracker tracker;
+    std::int64_t backoff_ms = 0;
+    CHECK(tracker.record_protocol_failure("A", "Phone A", 0, backoff_ms) == 1U);
+    CHECK(tracker.max_protocol_failure_info().first == 1U);
+    tracker.record_switch_cooldown("A", 0, 8000);
+    tracker.record_success("A");
+    // Prior protocol failure hint is cleared, but 8 s switch protection stays.
+    CHECK(tracker.max_protocol_failure_info().first == 0U);
+    CHECK(tracker.is_in_cooldown("A", 400));
+    CHECK(tracker.is_in_cooldown("A", 7999));
+    CHECK(!tracker.is_in_cooldown("A", 8000));
+    tracker.record_switch_cooldown("A", 10000, 8000);
+    tracker.clear();
+    CHECK(!tracker.is_in_cooldown("A", 10400));
+  }
+
+  // --- P1-3: Production execute_aoa_switch_flow() with WinUSB direct success,
+  //     controllable clock, AOA accessory non-blocking, and manual retry.
+  {
+    AoaCooldownTracker tracker;
+    AoaSwitchCandidateMeta cand;
+    cand.vendor_id = 0x2717;
+    cand.product_id = 0xFF40;
+    cand.bus = 2;
+    cand.address = 7;
+    cand.serial = "SN-WINUSB";
+    cand.port_path = "2:1.4";
+    cand.display_label = "Phone (2717:ff40)";
+    cand.allow_usbdk_takeover = true;
+
+    // Seed a prior protocol failure to confirm success clears the old hint.
+    std::int64_t backoff_ms = 0;
+    const std::string pre_key = make_aoa_cooldown_key(
+        cand.vendor_id, cand.product_id, cand.serial, cand.port_path, cand.bus,
+        cand.address);
+    (void)tracker.record_protocol_failure(pre_key, cand.display_label, -5000,
+                                          backoff_ms);
+    CHECK(tracker.max_protocol_failure_info().first == 1U);
+
+    int start_calls = 0;
+    auto winusb_ok = [&]() -> AoaSwitchBackendAttempt {
+      ++start_calls;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.switched = true;
+      return a;
+    };
+
+    const auto r0 = execute_aoa_switch_flow(cand, tracker, 0, true, winusb_ok);
+    CHECK(r0.switched && !r0.used_usbdk);
+    CHECK(start_calls == 1);
+    CHECK(tracker.max_protocol_failure_info().first == 0U);
+
+    // Old non-AOA node still visible at 400 ms and 7999 ms -> skipped!
+    const auto r400 =
+        execute_aoa_switch_flow(cand, tracker, 400, true, winusb_ok);
+    CHECK(!r400.switched && r400.skipped_cooldown);
+    CHECK(start_calls == 1);
+
+    const auto r7999 =
+        execute_aoa_switch_flow(cand, tracker, 7999, true, winusb_ok);
+    CHECK(!r7999.switched && r7999.skipped_cooldown);
+    CHECK(start_calls == 1);
+
+    // Already-switched AOA accessory (18d1:2d01 / in_accessory_mode=true) is
+    // NEVER blocked by the 8 s protection at 400 ms.
+    const std::string aoa_key =
+        make_aoa_cooldown_key(0x18D1, 0x2D01, cand.serial, cand.port_path, 2, 9);
+    CHECK(!tracker.is_in_cooldown(aoa_key, 400));
+    AoaSwitchCandidateMeta acc = cand;
+    acc.vendor_id = 0x18D1;
+    acc.product_id = 0x2D01;
+    acc.in_accessory_mode = true;
+    const auto r_acc =
+        execute_aoa_switch_flow(acc, tracker, 400, true, winusb_ok);
+    CHECK(!r_acc.skipped_cooldown);
+
+    // At 8000 ms, old non-AOA node can retry START.
+    const auto r8000 =
+        execute_aoa_switch_flow(cand, tracker, 8000, true, winusb_ok);
+    CHECK(r8000.switched);
+    CHECK(start_calls == 2);
+  }
+
+  // --- P1-3: UsbDk fallback success + serial transitioning from missing to
+  //     readable + same-port device swap.
+  {
+    AoaCooldownTracker tracker;
+    AoaSwitchCandidateMeta cand;
+    cand.vendor_id = 0x2717;
+    cand.product_id = 0xFF40;
+    cand.bus = 2;
+    cand.address = 7;
+    cand.serial = "";  // Serial missing before open!
+    cand.port_path = "2:1.4";
+    cand.display_label = "Phone (2717:ff40)";
+    cand.allow_usbdk_takeover = true;
+
+    std::int64_t backoff_ms = 0;
+    const std::string pre_key = make_aoa_cooldown_key(
+        cand.vendor_id, cand.product_id, "", cand.port_path, cand.bus,
+        cand.address);
+    (void)tracker.record_protocol_failure(pre_key, cand.display_label, -5000,
+                                          backoff_ms);
+
+    int usbdk_starts = 0;
+    auto winusb_open_err = [&]() -> AoaSwitchBackendAttempt {
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.driver_open_error = true;
+      a.open_rc = -12;
+      a.error = "LIBUSB_ERROR_NOT_SUPPORTED";
+      return a;
+    };
+    auto usbdk_ok = [&]() -> AoaSwitchBackendAttempt {
+      ++usbdk_starts;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.switched = true;
+      a.enriched_serial = "SN-NOW-READABLE";
+      return a;
+    };
+
+    const auto r0 = execute_aoa_switch_flow(cand, tracker, 0, true,
+                                            winusb_open_err, usbdk_ok);
+    CHECK(r0.switched && r0.used_usbdk);
+    CHECK(usbdk_starts == 1);
+    CHECK(tracker.max_protocol_failure_info().first == 0U);
+
+    // Next scan still missing serial -> blocked at 400 ms and 7999 ms.
+    const auto r_nosn = execute_aoa_switch_flow(cand, tracker, 400, true,
+                                                winusb_open_err, usbdk_ok);
+    CHECK(r_nosn.skipped_cooldown && usbdk_starts == 1);
+
+    // Next scan now exposes the readable serial -> ALSO blocked until 8000 ms!
+    AoaSwitchCandidateMeta cand_with_sn = cand;
+    cand_with_sn.serial = "SN-NOW-READABLE";
+    const auto r_sn400 = execute_aoa_switch_flow(
+        cand_with_sn, tracker, 400, true, winusb_open_err, usbdk_ok);
+    CHECK(r_sn400.skipped_cooldown && usbdk_starts == 1);
+    const auto r_sn7999 = execute_aoa_switch_flow(
+        cand_with_sn, tracker, 7999, true, winusb_open_err, usbdk_ok);
+    CHECK(r_sn7999.skipped_cooldown && usbdk_starts == 1);
+
+    // Same-port swap with a genuinely different device (different serial or
+    // different VID:PID) must NOT inherit the 8 s protection!
+    AoaSwitchCandidateMeta other_sn = cand;
+    other_sn.serial = "SN-DIFFERENT-PHONE";
+    int other_starts = 0;
+    const auto r_other_sn = execute_aoa_switch_flow(
+        other_sn, tracker, 400, true,
+        [&]() {
+          ++other_starts;
+          AoaSwitchBackendAttempt a;
+          a.found = true;
+          a.switched = true;
+          return a;
+        });
+    CHECK(r_other_sn.switched && other_starts == 1);
+
+    AoaSwitchCandidateMeta other_vidpid = cand;
+    other_vidpid.vendor_id = 0x12D1;
+    other_vidpid.product_id = 0x107E;
+    other_vidpid.serial = "";
+    const auto r_other_vp = execute_aoa_switch_flow(
+        other_vidpid, tracker, 400, true,
+        [&]() {
+          ++other_starts;
+          AoaSwitchBackendAttempt a;
+          a.found = true;
+          a.switched = true;
+          return a;
+        });
+    CHECK(r_other_vp.switched && other_starts == 2);
+
+    // Original device allowed again at 8000 ms.
+    const auto r8000 = execute_aoa_switch_flow(
+        cand_with_sn, tracker, 8000, true, winusb_open_err, usbdk_ok);
+    CHECK(r8000.switched && usbdk_starts == 2);
+  }
+
+  // --- P1-4: Sole remaining same-VID/PID candidate with conflicting port
+  //     (different address AND different port) must NEVER match unique_vid_pid
+  //     and simulated open count must be 0.
+  {
+    const AoaCandidateDescriptor mtp_desc{
+        0x2717, 0xFF40, 0x00, 0x00, 0x00, true, false, {{0x06, 0x01, 0x01}}};
+    const std::vector<AoaTargetMatchCandidate> sole_conflict{
+        {0x2717, 0xFF40, 2, 8, "2:1.5"},
+    };
+    const auto sel = select_aoa_switch_target_index(
+        sole_conflict, 0x2717, 0xFF40, 2, 7, "2:1.4",
+        /*allow_vidpid_fallback=*/true);
+    CHECK(!sel.index.has_value());
+    CHECK(sel.reason == "port_conflict");
+
+    int open_calls = 0;
+    std::string reason;
+    CHECK(!try_open_aoa_switch_target(
+        sole_conflict, {mtp_desc}, 0x2717, 0xFF40, 2, 7, "2:1.4",
+        /*candidate_allow_usbdk=*/true, /*is_usbdk_backend=*/true,
+        /*allow_vidpid_fallback=*/true,
+        [&](std::size_t) {
+          ++open_calls;
+          return true;
+        },
+        reason));
+    CHECK(open_calls == 0);
+    CHECK(reason == "port_conflict");
+
+    // Cross-backend bus change with DIFFERENT suffix (1:1.4 vs 2:1.5) is also
+    // a port conflict -> open_calls stays 0.
+    const auto cross_conflict = select_aoa_switch_target_index(
+        sole_conflict, 0x2717, 0xFF40, 1, 7, "1:1.4", true);
+    CHECK(!cross_conflict.index.has_value() &&
+          cross_conflict.reason == "port_conflict");
+    CHECK(!try_open_aoa_switch_target(
+        sole_conflict, {mtp_desc}, 0x2717, 0xFF40, 1, 7, "1:1.4", true, true,
+        true,
+        [&](std::size_t) {
+          ++open_calls;
+          return true;
+        },
+        reason));
+    CHECK(open_calls == 0);
+
+    // Non-colon incomparable port paths must NOT be downgraded to "no info".
+    const auto non_colon_conflict = select_aoa_switch_target_index(
+        {{0x2717, 0xFF40, 2, 8, "portB"}}, 0x2717, 0xFF40, 2, 7, "portA", true);
+    CHECK(!non_colon_conflict.index.has_value() &&
+          non_colon_conflict.reason == "port_conflict");
+
+    // Explicit port conflict + missing-port candidate must NOT fall back.
+    CHECK(!try_open_aoa_switch_target(
+        {{0x2717, 0xFF40, 2, 8, "2:1.5"}, {0x2717, 0xFF40, 2, 9, ""}},
+        {mtp_desc, mtp_desc}, 0x2717, 0xFF40, 2, 7, "2:1.4", true, true, true,
+        [&](std::size_t) {
+          ++open_calls;
+          return true;
+        },
+        reason));
+    CHECK(open_calls == 0);
+
+    // Positive: cross-backend bus change with unique matching port suffix
+    // (1:1.4 -> 2:1.4) still succeeds for MTP and ADB/HDC.
+    CHECK(try_open_aoa_switch_target(
+        {{0x2717, 0xFF40, 2, 8, "2:1.4"}}, {mtp_desc}, 0x2717, 0xFF40, 1, 7,
+        "1:1.4", true, true, true,
+        [&](std::size_t idx) {
+          ++open_calls;
+          return idx == 0U;
+        },
+        reason));
+    CHECK(open_calls == 1);
+  }
+}
+
+void test_round3_virtual_display_selection_and_topology_verification() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind, bool available = true) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.adapter_high = 0;
+    s.address.target_id = target_id;
+    s.source_adapter_low = adapter_low;
+    s.source_adapter_high = 0;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = available;
+    s.kind = kind;
+    return s;
+  };
+
+  auto make_vmon = [](std::uintptr_t handle, const char* name,
+                      std::uint32_t target_id) {
+    MonitorInfo m;
+    m.handle = handle;
+    m.name = name;
+    m.is_virtual = true;
+    m.primary = false;
+    m.adapter_low = 2;
+    m.adapter_high = 0;
+    m.target_id = target_id;
+    return m;
+  };
+
+  // --- P1-1 Table: order-independent virtual monitor selection.
+  {
+    const MonitorInfo m100 = make_vmon(0x1000, R"(\\.\DISPLAY2)", 100);
+    const MonitorInfo m101 = make_vmon(0x1001, R"(\\.\DISPLAY3)", 101);
+    const std::unordered_set<std::string> before_empty;
+
+    // Unknown target with [100, 101] or [101, 100]: refuse to guess.
+    CHECK(!find_newly_created_virtual_monitor({m100, m101}, before_empty,
+                                              std::nullopt)
+               .has_value());
+    CHECK(!find_newly_created_virtual_monitor({m101, m100}, before_empty,
+                                              std::nullopt)
+               .has_value());
+
+    // Expected 101 when only [100] exists: MUST wait, never fall back to 100!
+    CHECK(!find_newly_created_virtual_monitor(
+               {m100}, before_empty, DisplayPathAddress{2, 0, 101})
+               .has_value());
+
+    // Expected 101 with [100, 101] or [101, 100]: always hits 101.
+    const auto hit_fwd = find_newly_created_virtual_monitor(
+        {m100, m101}, before_empty, DisplayPathAddress{2, 0, 101});
+    const auto hit_rev = find_newly_created_virtual_monitor(
+        {m101, m100}, before_empty, DisplayPathAddress{2, 0, 101});
+    CHECK(hit_fwd.has_value() && hit_fwd->target_id == 101U);
+    CHECK(hit_rev.has_value() && hit_rev->target_id == 101U);
+
+    // Late arrival with reused/changed GDI name still matches by target ID.
+    MonitorInfo m101_renamed = m101;
+    m101_renamed.name = R"(\\.\DISPLAY2)";
+    const auto hit_renamed = find_newly_created_virtual_monitor(
+        {m101_renamed}, {R"(\\.\DISPLAY2)"}, DisplayPathAddress{2, 0, 101});
+    CHECK(hit_renamed.has_value() && hit_renamed->handle == m101.handle);
+  }
+
+  // --- P1-1 Reuse clone split: [V3, V4] vs [V4, V3] on source 0, whitelist={V3}.
+  //     Both orders must keep V4 on source 0 and move ONLY V3!
+  {
+    const DisplayPathState v3 =
+        make_path(2, 300, 0, true, DisplayPathKind::Virtual);
+    const DisplayPathState v4 =
+        make_path(2, 400, 0, true, DisplayPathKind::Virtual);
+
+    DisplayPathPlanOptions opts;
+    opts.strict_target_whitelist = true;
+    opts.target_whitelist = {DisplayPathAddress{2, 0, 300}};
+
+    const auto plan_fwd = plan_display_path_activation({v3, v4}, opts);
+    const auto plan_rev = plan_display_path_activation({v4, v3}, opts);
+    CHECK(plan_fwd.changed);
+    CHECK(plan_rev.changed);
+    CHECK(plan_fwd.paths[1].address.target_id == 400U &&
+          plan_fwd.paths[1].source_id == 0U);
+    CHECK(plan_fwd.paths[0].address.target_id == 300U &&
+          plan_fwd.paths[0].source_id != 0U);
+    CHECK(plan_rev.paths[0].address.target_id == 400U &&
+          plan_rev.paths[0].source_id == 0U);
+    CHECK(plan_rev.paths[1].address.target_id == 300U &&
+          plan_rev.paths[1].source_id != 0U);
+
+    // Missing target identity with strict_target_whitelist must NOT modify any
+    // virtual display.
+    DisplayPathPlanOptions missing_opts;
+    missing_opts.strict_target_whitelist = true;
+    missing_opts.activate_inactive_virtuals = true;
+    const auto plan_missing =
+        plan_display_path_activation({v3, v4}, missing_opts);
+    CHECK(!plan_missing.changed);
+    CHECK(plan_missing.paths[0].source_id == 0U);
+    CHECK(plan_missing.paths[1].source_id == 0U);
+
+    // Checked reuse API refuses missing target identity instead of modifying all.
+    VirtualDisplayManager mgr;
+    std::string reuse_log;
+    const auto reuse_missing =
+        mgr.ensure_extended_topology_checked(reuse_log, false, std::nullopt);
+    CHECK(reuse_missing == TopologyEnsureOutcome::AmbiguousTarget);
+    CHECK(!is_topology_ensure_success(reuse_missing));
+  }
+
+  // --- P1-1 Production create_display polling: unresolved/ambiguous/mismatched
+  //     targets must never call apply_mode or return a handle, and must roll
+  //     back only the newly created instance; late arrival + name change works.
+  {
+    const DisplayPathState phys_a =
+        make_path(1, 10, 0, true, DisplayPathKind::Physical);
+
+    // Case A: Ambiguous two new virtual targets [100, 101], even if an HMONITOR
+    // already appears on step 0 -> must abort, apply_mode_calls == 0!
+    for (bool reversed : {false, true}) {
+      int removes = 0;
+      int mode_calls = 0;
+      int query_calls = 0;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{1}; };
+      hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+        ++removes;
+        return true;
+      };
+      hooks.update_parsec = [](std::uint32_t&) { return true; };
+      hooks.query_paths = [&]() {
+        if (query_calls++ == 0) {
+          return std::vector<DisplayPathState>{phys_a};
+        }
+        const auto v100 = make_path(2, 100, 1, true, DisplayPathKind::Virtual);
+        const auto v101 = make_path(2, 101, 2, true, DisplayPathKind::Virtual);
+        return reversed ? std::vector<DisplayPathState>{phys_a, v101, v100}
+                        : std::vector<DisplayPathState>{phys_a, v100, v101};
+      };
+      hooks.enumerate_monitors = [&]() {
+        return std::vector<MonitorInfo>{
+            make_vmon(0x1000, R"(\\.\DISPLAY2)", 100)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+        ++mode_calls;
+        return 60;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      CHECK(mgr.create_display(10, 1920, 1080, 60, log, "dev-amb") == 0);
+      CHECK(mode_calls == 0);
+      CHECK(removes == 1);
+      CHECK(!mgr.has_managed_display(10));
+    }
+
+    // Case B: Resolved target is 101, but only monitor 100 is ever exposed ->
+    // times out, apply_mode_calls == 0, rolls back ONLY this instance!
+    {
+      int removes = 0;
+      int mode_calls = 0;
+      int query_calls = 0;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{2}; };
+      hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+        ++removes;
+        return true;
+      };
+      hooks.update_parsec = [](std::uint32_t&) { return true; };
+      hooks.max_poll_steps = [] { return 4; };
+      hooks.query_paths = [&]() {
+        if (query_calls++ == 0) {
+          return std::vector<DisplayPathState>{phys_a};
+        }
+        return std::vector<DisplayPathState>{
+            phys_a, make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+      };
+      hooks.enumerate_monitors = [&]() {
+        return std::vector<MonitorInfo>{
+            make_vmon(0x1000, R"(\\.\DISPLAY2)", 100)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+        ++mode_calls;
+        return 60;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      CHECK(mgr.create_display(11, 1920, 1080, 60, log, "dev-mismatch") == 0);
+      CHECK(mode_calls == 0);
+      CHECK(removes == 1);
+      CHECK(!mgr.has_managed_display(11));
+    }
+
+    // Case C: Late arrival of target 101 + GDI rename after mode switch ->
+    // hits 101 cleanly and returns the refreshed post-mode handle.
+    {
+      int query_calls = 0;
+      int enum_calls = 0;
+      int mode_calls = 0;
+      std::uintptr_t mode_handle = 0;
+      bool mode_applied = false;
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{3}; };
+      hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+      hooks.update_parsec = [](std::uint32_t&) { return true; };
+      hooks.max_poll_steps = [] { return 6; };
+      hooks.query_paths = [&]() {
+        ++query_calls;
+        if (query_calls <= 2) {
+          return std::vector<DisplayPathState>{phys_a};
+        }
+        return std::vector<DisplayPathState>{
+            phys_a, make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+      };
+      hooks.enumerate_monitors = [&]() {
+        ++enum_calls;
+        if (mode_applied) {
+          // Renamed and new HMONITOR after ChangeDisplaySettingsExW.
+          return std::vector<MonitorInfo>{
+              make_vmon(0x1000, R"(\\.\DISPLAY2)", 100),
+              make_vmon(0x9101, R"(\\.\DISPLAY9)", 101)};
+        }
+        if (enum_calls < 3) {
+          return std::vector<MonitorInfo>{
+              make_vmon(0x1000, R"(\\.\DISPLAY2)", 100)};
+        }
+        return std::vector<MonitorInfo>{
+            make_vmon(0x1000, R"(\\.\DISPLAY2)", 100),
+            make_vmon(0x2101, R"(\\.\DISPLAY3)", 101)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t h, int, int, int, std::string&) {
+        ++mode_calls;
+        mode_handle = h;
+        mode_applied = true;
+        return 60;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      const std::uintptr_t h =
+          mgr.create_display(12, 1920, 1080, 60, log, "dev-late");
+      CHECK(h == 0x9101U);
+      CHECK(mode_calls == 1 && mode_handle == 0x2101U);
+    }
+  }
+
+  // --- P1-2 Table: verify_extended_topology_result physical integrity checks.
+  {
+    // Row 1: Before A=0, B=off; Final A=0, B=0, V=1 -> detect internal panel on!
+    const auto snap_a_only = build_display_path_snapshot({
+        make_path(1, 10, 0, true, DisplayPathKind::Physical),
+        make_path(1, 11, 0, false, DisplayPathKind::Physical),
+    });
+    const auto v_row1 = verify_extended_topology_result(
+        snap_a_only,
+        {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+         make_path(1, 11, 0, true, DisplayPathKind::Physical),
+         make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(!v_row1.ok);
+    CHECK(v_row1.reason.find("unexpected_physical_activated") !=
+          std::string::npos);
+
+    // Row 2: Before A=0, B=0 (physical clone); Final A=0, B=1, V=2 -> detect split!
+    const auto snap_clone = build_display_path_snapshot({
+        make_path(1, 10, 0, true, DisplayPathKind::Physical),
+        make_path(1, 11, 0, true, DisplayPathKind::Physical),
+    });
+    const auto v_row2 = verify_extended_topology_result(
+        snap_clone,
+        {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+         make_path(1, 11, 1, true, DisplayPathKind::Physical),
+         make_path(1, 90, 2, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(!v_row2.ok);
+    CHECK(v_row2.reason.find("physical_clone_group_split") !=
+          std::string::npos);
+
+    // Renumbered source IDs preserving the same physical clone group (0 -> 2)
+    // must NOT false-positive!
+    const auto v_renum = verify_extended_topology_result(
+        snap_clone,
+        {make_path(1, 10, 2, true, DisplayPathKind::Physical),
+         make_path(1, 11, 2, true, DisplayPathKind::Physical),
+         make_path(1, 90, 0, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(v_renum.ok);
+
+    // Row 3: Before A=0, B=off; Final A=0, B=off, V=1 -> pass!
+    const auto v_row3 = verify_extended_topology_result(
+        snap_a_only,
+        {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+         make_path(1, 11, 0, false, DisplayPathKind::Physical),
+         make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(v_row3.ok);
+
+    // Primary / position / mode changes are caught using resolved source mode
+    // metadata while ignoring cross-query modeInfoIdx differences.
+    DisplayPathState a_before =
+        make_path(1, 10, 0, true, DisplayPathKind::Physical);
+    a_before.source_mode_index = 3;
+    a_before.source_mode = {true, 2560, 1440, 0, 0, true};
+    const auto snap_mode = build_display_path_snapshot({a_before});
+
+    DisplayPathState a_idx_only = a_before;
+    a_idx_only.source_mode_index = 9;  // Different table index, same mode -> OK
+    CHECK(verify_extended_topology_result(
+              snap_mode,
+              {a_idx_only, make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+              DisplayPathAddress{1, 0, 90})
+              .ok);
+
+    DisplayPathState a_primary_lost = a_before;
+    a_primary_lost.source_mode.is_primary = false;
+    const auto v_prim = verify_extended_topology_result(
+        snap_mode,
+        {a_primary_lost, make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(!v_prim.ok &&
+          v_prim.reason.find("physical_primary_changed") != std::string::npos);
+
+    DisplayPathState a_moved = a_before;
+    a_moved.source_mode.pos_x = 1920;
+    const auto v_pos = verify_extended_topology_result(
+        snap_mode,
+        {a_moved, make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(!v_pos.ok &&
+          v_pos.reason.find("physical_position_changed") != std::string::npos);
+
+    DisplayPathState a_resized = a_before;
+    a_resized.source_mode.width = 1920;
+    a_resized.source_mode.height = 1080;
+    const auto v_res = verify_extended_topology_result(
+        snap_mode,
+        {a_resized, make_path(1, 90, 1, true, DisplayPathKind::Virtual)},
+        DisplayPathAddress{1, 0, 90});
+    CHECK(!v_res.ok &&
+          v_res.reason.find("physical_mode_changed") != std::string::npos);
+
+    // Concurrent hotplug/unplug detection vs spurious wake-up.
+    CHECK(!has_concurrent_physical_topology_change(
+        snap_a_only, {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                      make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                      make_path(1, 90, 1, true, DisplayPathKind::Virtual)}));
+    CHECK(has_concurrent_physical_topology_change(
+        snap_a_only, {make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                      make_path(1, 90, 1, true, DisplayPathKind::Virtual)}));
+    const auto resampled = resample_physical_snapshot_baseline(
+        snap_a_only, {make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                      make_path(1, 90, 1, true, DisplayPathKind::Virtual)});
+    CHECK(resampled.valid);
+    CHECK(resampled.active_physical_bindings.size() == 1U &&
+          resampled.active_physical_bindings[0].address.target_id == 11U);
+    // Resampled baseline still identifies V(90) as the newly added virtual!
+    const auto res_new = resolve_new_virtual_target(
+        resampled, {make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                    make_path(1, 90, 1, true, DisplayPathKind::Virtual)});
+    CHECK(res_new.target.has_value() && res_new.target->target_id == 90U);
+  }
+
+  // --- P1-2 Production create_display: planning succeeds, then final query
+  //     shows internal panel lit / clone split / target vanished / user unplug /
+  //     empty post-mode monitor enum -> fails with diff & rolls back only this
+  //     instance (retaining tracking if rollback fails).
+  {
+    enum class FinalFault {
+      InternalPanelLit,
+      CloneGroupSplit,
+      TargetVanished,
+      UserUnplugged,
+      EmptyMonitorAfterMode,
+    };
+    for (FinalFault fault :
+         {FinalFault::InternalPanelLit, FinalFault::CloneGroupSplit,
+          FinalFault::TargetVanished, FinalFault::UserUnplugged,
+          FinalFault::EmptyMonitorAfterMode}) {
+      int removes = 0;
+      int query_calls = 0;
+      bool mode_done = false;
+      const bool fail_remove = (fault == FinalFault::UserUnplugged);
+      VirtualDisplayManager mgr;
+      VirtualDisplayManagerTestAccess::DriverHooks hooks;
+      hooks.add_parsec = [] { return std::optional<int>{5}; };
+      hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+        ++removes;
+        err = fail_remove ? 5U : 0U;
+        return !fail_remove;
+      };
+      hooks.update_parsec = [](std::uint32_t&) { return true; };
+      hooks.query_paths = [&]() {
+        ++query_calls;
+        if (query_calls == 1) {
+          if (fault == FinalFault::CloneGroupSplit) {
+            return std::vector<DisplayPathState>{
+                make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                make_path(1, 11, 0, true, DisplayPathKind::Physical)};
+          }
+          return std::vector<DisplayPathState>{
+              make_path(1, 10, 0, true, DisplayPathKind::Physical),
+              make_path(1, 11, 0, false, DisplayPathKind::Physical)};
+        }
+        if (!mode_done) {
+          return std::vector<DisplayPathState>{
+              make_path(1, 10, 0, true, DisplayPathKind::Physical),
+              make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+        }
+        switch (fault) {
+          case FinalFault::InternalPanelLit:
+            return std::vector<DisplayPathState>{
+                make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+          case FinalFault::CloneGroupSplit:
+            return std::vector<DisplayPathState>{
+                make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                make_path(1, 11, 1, true, DisplayPathKind::Physical),
+                make_path(2, 101, 2, true, DisplayPathKind::Virtual)};
+          case FinalFault::TargetVanished:
+            return std::vector<DisplayPathState>{
+                make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+          case FinalFault::UserUnplugged:
+            return std::vector<DisplayPathState>{
+                make_path(1, 11, 0, true, DisplayPathKind::Physical),
+                make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+          case FinalFault::EmptyMonitorAfterMode:
+            return std::vector<DisplayPathState>{
+                make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                make_path(2, 101, 1, true, DisplayPathKind::Virtual)};
+        }
+        return std::vector<DisplayPathState>{};
+      };
+      hooks.enumerate_monitors = [&]() {
+        if (mode_done && fault == FinalFault::EmptyMonitorAfterMode) {
+          return std::vector<MonitorInfo>{};
+        }
+        return std::vector<MonitorInfo>{
+            make_vmon(0x5101, R"(\\.\DISPLAY5)", 101)};
+      };
+      hooks.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+        mode_done = true;
+        return 60;
+      };
+      VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+      std::string log;
+      CHECK(mgr.create_display(20, 1920, 1080, 60, log, "dev-verify") == 0);
+      CHECK(removes == 1);
+      if (fail_remove) {
+        CHECK(mgr.has_managed_display(20));
+      } else {
+        CHECK(!mgr.has_managed_display(20));
+      }
+      if (fault == FinalFault::InternalPanelLit) {
+        CHECK(log.find("unexpected_physical_activated") != std::string::npos);
+      } else if (fault == FinalFault::CloneGroupSplit) {
+        CHECK(log.find("physical_clone_group_split") != std::string::npos);
+      } else if (fault == FinalFault::TargetVanished) {
+        CHECK(log.find("target_not_active") != std::string::npos);
+      } else if (fault == FinalFault::UserUnplugged) {
+        CHECK(log.find("protected_physical_missing") != std::string::npos);
+      }
+    }
+  }
+}
+
+void test_round3_create_backoff_scope_and_streak_continuity() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.target_id = target_id;
+    s.source_adapter_low = adapter_low;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = true;
+    s.kind = kind;
+    return s;
+  };
+
+  // --- P2-1: Error classification distinguishes deterministic config errors
+  //     (87 / 50 / 1610) from transient access/hardware/busy errors.
+  CHECK(is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ValidateFailed, 87U));
+  CHECK(is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ApplyFailed, 50U));
+  CHECK(is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ApplyFailed, 1610U));
+  CHECK(!is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ValidateFailed, 5U));   // ERROR_ACCESS_DENIED
+  CHECK(!is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ApplyFailed, 31U));     // ERROR_GEN_FAILURE
+  CHECK(!is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ValidateFailed, 170U)); // ERROR_BUSY
+  CHECK(!is_deterministic_display_config_error(
+      TopologyEnsureOutcome::ValidateFailed, 0U));
+  CHECK(!is_deterministic_display_config_error(
+      TopologyEnsureOutcome::VerifyFailed, 87U));
+
+  // --- P2-1 Exact Table on VirtualDisplayCreateBackoff AND production
+  //     VirtualDisplayManager::create_display() with simulated clock!
+  const std::string fp_phys_a = build_physical_topology_fingerprint(
+      {make_path(1, 10, 0, true, DisplayPathKind::Physical)});
+  const std::string fp_phys_a_vdd = build_physical_topology_fingerprint(
+      {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+       make_path(2, 101, 1, true, DisplayPathKind::Virtual)});
+  const std::string fp_phys_b = build_physical_topology_fingerprint(
+      {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+       make_path(1, 11, 1, true, DisplayPathKind::Physical)});
+  CHECK(fp_phys_a == fp_phys_a_vdd);
+  CHECK(fp_phys_a != fp_phys_b);
+
+  {
+    std::int64_t clock_ms = 0;
+    int add_calls = 0;
+    TopologyEnsureOutcome next_outcome = TopologyEnsureOutcome::ValidateFailed;
+    std::uint32_t next_err = 87U;
+    bool expose_ok = true;
+    std::vector<DisplayPathState> current_phys{
+        make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.now_ms = [&] { return clock_ms; };
+    hooks.add_parsec = [&] { return std::optional<int>{++add_calls}; };
+    hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [&] {
+      return build_display_path_snapshot(current_phys);
+    };
+    hooks.expose_monitor = [&] {
+      MonitorInfo m;
+      if (expose_ok) {
+        m.handle = 0x4200 + static_cast<std::uintptr_t>(add_calls);
+        m.is_virtual = true;
+        m.name = R"(\\.\DISPLAY4)";
+        m.adapter_low = 2;
+        m.target_id = 101;
+      }
+      return m;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&, bool,
+                                std::optional<DisplayPathAddress>&,
+                                std::string& log, std::uint32_t& err) {
+      err = next_err;
+      log = "topo";
+      return next_outcome;
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    std::string log;
+    // 0 ms: Request A (1920x1080@60) fails validate with 87 -> finite backoff.
+    clock_ms = 0;
+    next_outcome = TopologyEnsureOutcome::ValidateFailed;
+    next_err = 87U;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 1);
+
+    // 12000 ms: Request A retries and hits a request-scoped transient failure
+    // (exposure failure / non-deterministic error). Breaks A's 87 streak and
+    // backs off ONLY A, never B!
+    clock_ms = 12000;
+    expose_ok = false;
+    next_outcome = TopologyEnsureOutcome::NoChange;
+    next_err = 0U;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 2);
+
+    // 12001 ms: A is throttled (add_calls unchanged), while B (2560x1600@60)
+    // is completely unaffected and succeeds!
+    clock_ms = 12001;
+    expose_ok = true;
+    next_outcome = TopologyEnsureOutcome::Applied;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 2);  // A stayed blocked!
+    const std::uintptr_t hb =
+        mgr.create_display(2, 2560, 1600, 60, log, "dev-B");
+    CHECK(hb != 0);
+    CHECK(add_calls == 3);  // B succeeded!
+    CHECK(mgr.destroy_display(2, log) == VirtualDisplayDestroyResult::Removed);
+
+    // 25000 ms: A hits validate 87 again -> treated as NEW first 87 (NOT paused!).
+    clock_ms = 25000;
+    next_outcome = TopologyEnsureOutcome::ValidateFailed;
+    next_err = 87U;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 4);
+
+    // 35000 ms (after 10 s backoff): A is allowed to retry!
+    // Second CONSECUTIVE validate 87 NOW triggers pause for dev-A.
+    clock_ms = 35000;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 5);
+
+    // 999999 ms: dev-A is paused even if it reconnects with a NEW link_id (99)!
+    clock_ms = 999999;
+    CHECK(mgr.create_display(99, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 5);
+
+    // VDD-only add/remove in snapshot does NOT clear dev-A's pause!
+    current_phys = {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                    make_path(2, 200, 1, true, DisplayPathKind::Virtual)};
+    CHECK(mgr.create_display(99, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 5);
+
+    // Two tablets with the SAME spec (1920x1080@60) do NOT share pause state!
+    next_outcome = TopologyEnsureOutcome::Applied;
+    const std::uintptr_t h_twin =
+        mgr.create_display(3, 1920, 1080, 60, log, "dev-A-twin");
+    CHECK(h_twin != 0);
+    CHECK(add_calls == 6);
+    CHECK(mgr.destroy_display(3, log) == VirtualDisplayDestroyResult::Removed);
+
+    // dev-A is STILL paused after dev-A-twin succeeded!
+    CHECK(mgr.create_display(99, 1920, 1080, 60, log, "dev-A") == 0);
+    CHECK(add_calls == 6);
+
+    // External physical topology change clears dev-A's pause automatically!
+    current_phys = {make_path(1, 10, 0, true, DisplayPathKind::Physical),
+                    make_path(1, 11, 1, true, DisplayPathKind::Physical)};
+    const std::uintptr_t h_recovered =
+        mgr.create_display(99, 1920, 1080, 60, log, "dev-A");
+    CHECK(h_recovered != 0);
+    CHECK(add_calls == 7);
+    CHECK(mgr.destroy_display(99, log) == VirtualDisplayDestroyResult::Removed);
+
+    // Manual retry clears pause; repeated non-deterministic error (Win32=5)
+    // never permanently pauses.
+    next_outcome = TopologyEnsureOutcome::ValidateFailed;
+    next_err = 5U;  // ERROR_ACCESS_DENIED (transient)
+    clock_ms = 2000000;
+    CHECK(mgr.create_display(100, 1920, 1080, 60, log, "dev-A") == 0);
+    clock_ms = 2020000;
+    CHECK(mgr.create_display(100, 1920, 1080, 60, log, "dev-A") == 0);
+    clock_ms = 2050000;
+    next_outcome = TopologyEnsureOutcome::Applied;
+    const std::uintptr_t h_after_transient =
+        mgr.create_display(100, 1920, 1080, 60, log, "dev-A");
+    CHECK(h_after_transient != 0);
+    CHECK(mgr.destroy_display(100, log) ==
+          VirtualDisplayDestroyResult::Removed);
+
+    // Global failure (e.g. driver/snapshot failure) throttles EVEN a scope
+    // that already has an expired scoped failure entry (global checked first).
+    VirtualDisplayCreateBackoff bo;
+    bo.record_deterministic_failure_scoped(0, true, fp_phys_a,
+                                           "dev-A|1920x1080@60", "validate",
+                                           87U);
+    CHECK(bo.allows_scoped(15000, fp_phys_a, "dev-A|1920x1080@60"));
+    bo.record_failure(15000, false);  // global failure!
+    CHECK(!bo.allows_scoped(15001, fp_phys_a, "dev-A|1920x1080@60"));
+    CHECK(!bo.allows_scoped(15001, fp_phys_a, "dev-B|2560x1600@60"));
+    CHECK(bo.allows_scoped(25000, fp_phys_a, "dev-A|1920x1080@60"));
+  }
+}
+
+void test_round4_p1_1_virtual_target_rebind_strict() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.target_id = target_id;
+    s.source_adapter_low = adapter_low;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = true;
+    s.kind = kind;
+    return s;
+  };
+  auto make_mon = [](std::uintptr_t h, const char* name, bool virt,
+                     std::uint32_t adapter_low, std::uint32_t target_id,
+                     int w = 1920, int ht = 1080, int hz = 60) {
+    MonitorInfo m;
+    m.handle = h;
+    m.name = name;
+    m.is_virtual = virt;
+    m.adapter_low = adapter_low;
+    m.adapter_high = 0;
+    m.target_id = target_id;
+    m.width = w;
+    m.height = ht;
+    m.refresh_hz = hz;
+    return m;
+  };
+
+  // 1. Minimal strict target lookup vs general find_monitor_by_identity:
+  //    Target (2,0,100) vanishes, leaving same-name physical screen (2,0,88).
+  const MonitorInfo phys_same_name = make_mon(900, "V1", false, 2, 88);
+  const MonitorInfo phys_same_handle = make_mon(1, "PHYS_OTHER", false, 2, 89);
+  const MonitorInfo virt_sibling_same_name = make_mon(901, "V1", true, 2, 101);
+  CHECK(find_virtual_monitor_by_target({phys_same_name}, {2, 0, 100}) ==
+        nullptr);
+  CHECK(find_virtual_monitor_by_target({phys_same_handle}, {2, 0, 100}) ==
+        nullptr);
+  CHECK(find_virtual_monitor_by_target({virt_sibling_same_name}, {2, 0, 100}) ==
+        nullptr);
+  CHECK(find_virtual_monitor_by_target({}, {2, 0, 100}) == nullptr);
+  // Manual/physical lookup keeps existing fallback behavior.
+  CHECK(find_monitor_by_identity({phys_same_name}, 2, 0, 100, "V1", 1) !=
+        nullptr);
+
+  // 2. Managed VirtualDisplayManager::refresh_link_monitor strictly requires
+  //    (2,0,100) + is_virtual + handle!=0, returning 0 on every mismatch and
+  //    never overwriting the expected target address.
+  {
+    MonitorInfo v100 = make_mon(1, "V1", true, 2, 100);
+    VirtualDisplayManager mgr;
+    int q = 0;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{1}; };
+    hooks.remove_parsec = [](std::uint16_t, std::uint32_t&) { return true; };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.query_paths = [&]() {
+      if (q++ == 0) {
+        return std::vector<DisplayPathState>{
+            make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+      }
+      return std::vector<DisplayPathState>{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical),
+          make_path(2, 100, 1, true, DisplayPathKind::Virtual)};
+    };
+    hooks.enumerate_monitors = [&]() { return std::vector<MonitorInfo>{v100}; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(1, 1920, 1080, 60, log, "dev-p11") == 1U);
+    CHECK(mgr.refresh_link_monitor(1, {phys_same_name}) == 0U);
+    CHECK(mgr.refresh_link_monitor(1, {phys_same_handle}) == 0U);
+    CHECK(mgr.refresh_link_monitor(1, {virt_sibling_same_name}) == 0U);
+    CHECK(mgr.refresh_link_monitor(1, {}) == 0U);
+    const auto t = mgr.target_for_link(1);
+    CHECK(t.has_value() && t->target_id == 100U);
+    // Positive: target 100 keeps target_id=100 while name & handle both change.
+    const MonitorInfo v100_renamed = make_mon(9001, "V9", true, 2, 100);
+    std::string refreshed_name;
+    CHECK(mgr.refresh_link_monitor(1, {phys_same_name, v100_renamed},
+                                   &refreshed_name) == 9001U);
+    CHECK(refreshed_name == "V9");
+  }
+
+  // 3. Production controller pipeline prepare_auto_virtual_display_for_capture
+  //    on reused virtual screen across all 5 negative cases + positive control.
+  enum class RebindCase {
+    SameNamePhysical,
+    SameHandleDiffNamePhysical,
+    SameNameSiblingVirtual,
+    EmptyEnumAfterMode,
+    VanishedAfterRearrange,
+    PositiveRenamedNewHandle,
+  };
+  for (RebindCase tc :
+       {RebindCase::SameNamePhysical, RebindCase::SameHandleDiffNamePhysical,
+        RebindCase::SameNameSiblingVirtual, RebindCase::EmptyEnumAfterMode,
+        RebindCase::VanishedAfterRearrange,
+        RebindCase::PositiveRenamedNewHandle}) {
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.ensure_reuse_topology =
+        [](std::string&, bool, std::optional<DisplayPathAddress> target) {
+          return (target.has_value() &&
+                  (target->target_id == 100U || target->target_id == 101U))
+                     ? TopologyEnsureOutcome::NoChange
+                     : TopologyEnsureOutcome::AmbiguousTarget;
+        };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+    AutoVirtualDisplayChannelState ch;
+    ch.link_id = 42;
+    ch.stable_device_scope = "tablet-p11";
+    AutoVirtualDisplayPrepareParams params;
+    params.width = 2560;
+    params.height = 1600;
+    params.target_hz_int = 120;
+    params.prev_hz = 60.0;
+    params.target_hz = 120.0;
+    params.desired_scale = DisplayScalePreset::Standard;
+    params.desired_scale_percent = 150;
+    params.max_rebind_attempts = 2;
+
+    bool mode_done = false;
+    bool rearrange_done = false;
+    int wrong_mode_calls = 0;
+    int wrong_dpi_calls = 0;
+    int wrong_layout_calls = 0;
+    int wrong_touch_calls = 0;
+    int right_touch_calls = 0;
+    int capture_start_calls = 0;
+    std::uintptr_t captured_handle = 0;
+
+    AutoVirtualDisplayPrepareCallbacks cb;
+    cb.enumerate_monitors = [&]() -> std::vector<MonitorInfo> {
+      if (!mode_done) {
+        return {make_mon(1, "V1", true, 2, 100, 1920, 1080, 60)};
+      }
+      if (tc == RebindCase::VanishedAfterRearrange) {
+        if (!rearrange_done) {
+          return {make_mon(1002, "V1", true, 2, 100, 2560, 1600, 120)};
+        }
+        return {phys_same_name, virt_sibling_same_name};
+      }
+      switch (tc) {
+        case RebindCase::SameNamePhysical:
+          return {phys_same_name};
+        case RebindCase::SameHandleDiffNamePhysical:
+          return {phys_same_handle};
+        case RebindCase::SameNameSiblingVirtual:
+          return {virt_sibling_same_name};
+        case RebindCase::EmptyEnumAfterMode:
+          return {};
+        case RebindCase::PositiveRenamedNewHandle:
+          return {phys_same_name, virt_sibling_same_name,
+                  make_mon(9001, "V9", true, 2, 100, 2560, 1600, 120)};
+        case RebindCase::VanishedAfterRearrange:
+          return {};
+      }
+      return {};
+    };
+    cb.apply_mode = [&](std::uintptr_t h, int, int, int, std::string& log) {
+      if (h != 1U) {
+        ++wrong_mode_calls;
+      }
+      mode_done = true;
+      log = " mode=2560x1600@120";
+      return true;
+    };
+    cb.apply_dpi = [&](std::uintptr_t h, DisplayScalePreset, int,
+                       std::string&) {
+      if (h != 1002U && h != 9001U) {
+        ++wrong_dpi_calls;
+      }
+      return true;
+    };
+    cb.rearrange_monitors = [&](const DisplayPathAddress& target,
+                                const MonitorInfo& mon) {
+      if (target.target_id != 100U || mon.target_id != 100U || !mon.is_virtual) {
+        ++wrong_layout_calls;
+      }
+      rearrange_done = true;
+    };
+    cb.bind_touch_target = [&](const MonitorInfo& mon) {
+      if (mon.is_virtual && mon.target_id == 100U && mon.handle == 9001U) {
+        ++right_touch_calls;
+      } else {
+        ++wrong_touch_calls;
+      }
+    };
+
+    const auto prep =
+        prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+    if (prep.ready) {
+      ++capture_start_calls;
+      captured_handle = prep.resolved_monitor.handle;
+    }
+
+    if (tc == RebindCase::SameNameSiblingVirtual) {
+      const auto retry =
+          prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+      CHECK(!retry.ready);
+      CHECK(ch.monitor_target_id == 100U);
+      CHECK(wrong_mode_calls == 0 && wrong_dpi_calls == 0 &&
+            wrong_layout_calls == 0 && wrong_touch_calls == 0);
+    }
+
+    CHECK(wrong_mode_calls == 0);
+    CHECK(wrong_dpi_calls == 0);
+    CHECK(wrong_layout_calls == 0);
+    CHECK(wrong_touch_calls == 0);
+    if (tc == RebindCase::PositiveRenamedNewHandle) {
+      CHECK(prep.ready);
+      CHECK(right_touch_calls == 1);
+      CHECK(capture_start_calls == 1);
+      CHECK(captured_handle == 9001U);
+      CHECK(ch.monitor_handle == 9001U && ch.monitor_device_name == "V9" &&
+            ch.monitor_target_id == 100U);
+    } else {
+      CHECK(!prep.ready);
+      CHECK(right_touch_calls == 0);
+      CHECK(capture_start_calls == 0);
+      CHECK(ch.monitor_handle == 0U);
+      CHECK(ch.monitor_target_id == 100U);  // Expected target never overwritten
+      CHECK(prep.error_detail.find("2:0/100") != std::string::npos);
+    }
+  }
+}
+
+void test_round4_p1_2_rollback_failure_blocks_capture() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.target_id = target_id;
+    s.source_adapter_low = adapter_low;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = true;
+    s.kind = kind;
+    return s;
+  };
+  auto make_vmon = [](std::uintptr_t h, const char* name,
+                      std::uint32_t target_id) {
+    MonitorInfo m;
+    m.handle = h;
+    m.name = name;
+    m.is_virtual = true;
+    m.adapter_low = 2;
+    m.target_id = target_id;
+    m.width = 1920;
+    m.height = 1080;
+    m.refresh_hz = 60;
+    return m;
+  };
+
+  int add_calls = 0;
+  int remove_calls = 0;
+  int update_calls = 0;
+  bool remove_fails = true;
+  bool update_fails = false;
+  bool ambiguous_mode = true;
+  int query_phase = 0;
+  int mode_calls = 0;
+  int touch_bind_calls = 0;
+  int capture_start_calls = 0;
+  bool exposed_unused_virtuals = false;
+
+  VirtualDisplayManager mgr;
+  VirtualDisplayManagerTestAccess::DriverHooks hooks;
+  hooks.add_parsec = [&] {
+    ++add_calls;
+    return std::optional<int>{add_calls == 1 ? 4 : 5};
+  };
+  hooks.remove_parsec = [&](std::uint16_t, std::uint32_t& err) {
+    ++remove_calls;
+    err = remove_fails ? 5U : 0U;
+    return !remove_fails;
+  };
+  hooks.update_parsec = [&](std::uint32_t& err) {
+    ++update_calls;
+    err = update_fails ? 31U : 0U;
+    return !update_fails;
+  };
+  hooks.query_paths = [&]() {
+    ++query_phase;
+    if (query_phase == 1) {
+      return std::vector<DisplayPathState>{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+    }
+    if (ambiguous_mode) {
+      return std::vector<DisplayPathState>{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical),
+          make_path(2, 100, 1, true, DisplayPathKind::Virtual),
+          make_path(2, 101, 2, true, DisplayPathKind::Virtual)};
+    }
+    return std::vector<DisplayPathState>{
+        make_path(1, 10, 0, true, DisplayPathKind::Physical),
+        make_path(2, 200, 1, true, DisplayPathKind::Virtual)};
+  };
+  hooks.enumerate_monitors = [&]() -> std::vector<MonitorInfo> {
+    if (!ambiguous_mode) {
+      return {make_vmon(0x2200, R"(\\.\DISPLAY6)", 200)};
+    }
+    if (exposed_unused_virtuals) {
+      return {make_vmon(0x1100, R"(\\.\DISPLAY4)", 100),
+              make_vmon(0x1101, R"(\\.\DISPLAY5)", 101)};
+    }
+    return {};
+  };
+  VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+
+  AutoVirtualDisplayChannelState ch;
+  ch.link_id = 7;
+  ch.stable_device_scope = "tablet-p12";
+  AutoVirtualDisplayPrepareParams params;
+  params.width = 1920;
+  params.height = 1080;
+  params.target_hz_int = 60;
+  params.target_hz = 60.0;
+  AutoVirtualDisplayPrepareCallbacks cb;
+  cb.enumerate_monitors = [&]() -> std::vector<MonitorInfo> {
+    if (!ambiguous_mode) {
+      return {make_vmon(0x2200, R"(\\.\DISPLAY6)", 200)};
+    }
+    if (exposed_unused_virtuals) {
+      return {make_vmon(0x1100, R"(\\.\DISPLAY4)", 100),
+              make_vmon(0x1101, R"(\\.\DISPLAY5)", 101)};
+    }
+    return {};
+  };
+  cb.apply_mode = [&](std::uintptr_t, int, int, int, std::string&) {
+    ++mode_calls;
+    return true;
+  };
+  cb.bind_touch_target = [&](const MonitorInfo&) { ++touch_bind_calls; };
+  cb.on_vdd_mutated = [&]() {
+    // Immediately after create_display returns 0, two unrelated unused virtual
+    // monitors appear in system enumeration.
+    exposed_unused_virtuals = true;
+  };
+
+  // Step 1: Create fails (ambiguous 100/101) and REMOVE fails (Win32=5).
+  // Controller retains cleanup duty, does NOT fall back to unused 100/101, and
+  // performs 0 mode/touch/capture operations.
+  const auto step1 =
+      prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+  CHECK(!step1.ready);
+  CHECK(step1.failure_stage == "create_failed");
+  CHECK(add_calls == 1);
+  CHECK(mgr.has_managed_display(7));
+  CHECK(mgr.is_cleanup_pending(7));
+  CHECK(mgr.monitor_for_link(7) == 0U);
+  CHECK(ch.owns_virtual_display);
+  CHECK(mode_calls == 0 && touch_bind_calls == 0 && capture_start_calls == 0);
+
+  // Step 2: Next retry while cleanup is still pending: must NOT enter
+  // reuse_existing_vdd, must NOT grab unused 100/101, must NOT issue a 2nd ADD.
+  const auto step2 =
+      prepare_auto_virtual_display_for_capture(mgr, ch, params, cb);
+  CHECK(!step2.ready);
+  CHECK(step2.failure_stage == "cleanup_pending");
+  CHECK(add_calls == 1);
+  CHECK(ch.owns_virtual_display);
+  CHECK(mode_calls == 0 && touch_bind_calls == 0 && capture_start_calls == 0);
+
+  AutoVirtualDisplayChannelState next_link;
+  next_link.link_id = 11;
+  const auto cross_link =
+      prepare_auto_virtual_display_for_capture(mgr, next_link, params, cb);
+  CHECK(!cross_link.ready);
+  CHECK(add_calls == 1 && touch_bind_calls == 0);
+
+  // Step 3: Cleanup runs (REMOVE succeeds, UPDATE fails -> retained; second
+  // destroy retries ONLY UPDATE without repeating REMOVE -> Removed), then
+  // controller recovers cleanly and creates/verifies/captures target 200.
+  std::string destroy_log;
+  remove_fails = false;
+  update_fails = true;
+  const int removes_before = remove_calls;
+  CHECK(mgr.destroy_display(7, destroy_log) ==
+        VirtualDisplayDestroyResult::Retained);
+  CHECK(remove_calls == removes_before + 1);
+  CHECK(mgr.is_cleanup_pending(7));
+  CHECK(!prepare_auto_virtual_display_for_capture(mgr, next_link, params, cb).ready);
+  CHECK(add_calls == 1 && touch_bind_calls == 0);
+
+
+  update_fails = false;
+  mgr.retry_pending_cleanup(destroy_log);
+  CHECK(remove_calls == removes_before + 1);  // Only UPDATE was retried!
+  CHECK(!mgr.has_managed_display(7));
+  ch.owns_virtual_display = false;
+
+  ambiguous_mode = false;
+  exposed_unused_virtuals = false;
+  query_phase = 0;
+  mgr.reset_create_backoff();
+  // Initial enumeration has no unused virtual monitors so create_display runs.
+  bool created_yet = false;
+  cb.enumerate_monitors = [&]() -> std::vector<MonitorInfo> {
+    if (!created_yet) {
+      return {};
+    }
+    return {make_vmon(0x2200, R"(\\.\DISPLAY6)", 200)};
+  };
+  cb.on_vdd_mutated = [&]() { created_yet = true; };
+
+  const auto step3 =
+      prepare_auto_virtual_display_for_capture(mgr, next_link, params, cb);
+  if (step3.ready) {
+    ++capture_start_calls;
+  }
+  CHECK(step3.ready);
+  CHECK(add_calls == 2);
+  CHECK(touch_bind_calls == 1);
+  CHECK(capture_start_calls == 1);
+  CHECK(step3.resolved_monitor.handle == 0x2200U &&
+        step3.resolved_monitor.target_id == 200U);
+
+  int topology_checks = 0;
+  int topology_writes = 0;
+  auto outcome = TopologyEnsureOutcome::VerifyFailed;
+  hooks.ensure_reuse_topology =
+      [&](std::string&, bool, std::optional<DisplayPathAddress> target) {
+        ++topology_checks;
+        if (target != DisplayPathAddress{2, 0, 200}) {
+          return TopologyEnsureOutcome::AmbiguousTarget;
+        }
+        if (outcome == TopologyEnsureOutcome::Applied) {
+          ++topology_writes;
+          cb.enumerate_monitors = [&]() {
+            return std::vector<MonitorInfo>{make_vmon(0x9900, "V9", 200)};
+          };
+        }
+        return outcome;
+      };
+  for (const auto failure : {TopologyEnsureOutcome::VerifyFailed,
+                             TopologyEnsureOutcome::QueryFailed}) {
+    outcome = failure;
+    const auto managed_retry = prepare_auto_virtual_display_for_capture(
+        mgr, next_link, params, cb);
+    CHECK(!managed_retry.ready);
+    CHECK(managed_retry.failure_stage == "reuse_topology_verify");
+  }
+  CHECK(topology_checks == 2 && topology_writes == 0 && touch_bind_calls == 1);
+  outcome = TopologyEnsureOutcome::Applied;
+  const auto repaired = prepare_auto_virtual_display_for_capture(mgr, next_link,
+                                                                  params, cb);
+  CHECK(repaired.ready && repaired.resolved_monitor.handle == 0x9900);
+  CHECK(topology_checks == 3 && topology_writes == 1 && touch_bind_calls == 2);
+  outcome = TopologyEnsureOutcome::NoChange;
+  const auto unchanged = prepare_auto_virtual_display_for_capture(mgr, next_link,
+                                                                   params, cb);
+  CHECK(unchanged.ready && unchanged.reused_existing_unchanged);
+  CHECK(topology_checks == 4 && topology_writes == 1 && touch_bind_calls == 3);
+
+  // A failed cleanup with a known address isolates just that target.
+  remove_fails = true;
+  CHECK(mgr.destroy_display(next_link.link_id, destroy_log) ==
+        VirtualDisplayDestroyResult::Retained);
+  AutoVirtualDisplayChannelState third;
+  third.link_id = 12;
+  hooks.ensure_reuse_topology =
+      [](std::string&, bool, std::optional<DisplayPathAddress> target) {
+        return target == DisplayPathAddress{2, 0, 201}
+                   ? TopologyEnsureOutcome::NoChange
+                   : TopologyEnsureOutcome::VerifyFailed;
+      };
+  cb.enumerate_monitors = [&] {
+    return std::vector<MonitorInfo>{make_vmon(0x9900, "V9", 200),
+                                    make_vmon(0x9910, "V10", 201)};
+  };
+  const auto independent = prepare_auto_virtual_display_for_capture(mgr, third,
+                                                                     params, cb);
+  CHECK(independent.ready && independent.resolved_monitor.target_id == 201);
+  CHECK(add_calls == 2);
+  remove_fails = false;
+  mgr.retry_pending_cleanup(destroy_log);
+  CHECK(!mgr.has_managed_display(next_link.link_id));
+}
+
+deskmate::windows::MonitorInfo round5_monitor(
+    std::uintptr_t handle, std::uint32_t target_id, const char* name,
+    bool is_virtual = true) {
+  deskmate::windows::MonitorInfo monitor;
+  monitor.handle = handle;
+  monitor.display_id = target_id;
+  monitor.name = name;
+  monitor.is_virtual = is_virtual;
+  monitor.independent_virtual_source = is_virtual;
+  monitor.adapter_low = is_virtual ? 2 : 1;
+  monitor.target_id = target_id;
+  monitor.width = 1920;
+  monitor.height = 1080;
+  monitor.refresh_hz = 60;
+  return monitor;
+}
+
+void test_round5_strict_capture_source() {
+  using namespace deskmate::windows;
+  const DisplayPathAddress target{2, 0, 100};
+  const auto original = round5_monitor(1, 100, "V1");
+  const auto renamed = round5_monitor(99, 100, "V9");
+  auto clone = original;
+  clone.independent_virtual_source = false;
+
+  auto lookup = [&](std::vector<MonitorInfo> monitors) -> std::uintptr_t {
+    const auto* result = resolve_strict_virtual_capture_source(monitors, target);
+    return result == nullptr ? 0 : result->handle;
+  };
+  CHECK(lookup({original}) == 1);
+  CHECK(lookup({round5_monitor(1, 88, "V1", false)}) == 0);
+  CHECK(lookup({round5_monitor(1, 101, "V1")}) == 0);
+  CHECK(lookup({clone}) == 0);
+  CHECK(lookup({original, renamed}) == 0);
+  CHECK(lookup({round5_monitor(1, 101, "V1"), renamed}) == 99);
+}
+
+void test_round5_capture_reservations() {
+  using namespace deskmate::windows;
+  VirtualDisplayManager mgr;
+  VirtualDisplayManagerTestAccess::DriverHooks hooks;
+  hooks.add_parsec = [] { return std::optional<int>{-1}; };
+  hooks.ensure_reuse_topology =
+      [](std::string&, bool, std::optional<DisplayPathAddress>) {
+        return TopologyEnsureOutcome::NoChange;
+      };
+  VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+  AutoVirtualDisplayChannelState first;
+  first.link_id = 31;
+  // A previous mirror/tablet target is channel state, not a VDD reservation.
+  first.monitor_adapter_low = 1;
+  first.monitor_target_id = 88;
+  AutoVirtualDisplayChannelState second;
+  second.link_id = 32;
+  AutoVirtualDisplayPrepareParams params;
+  params.width = 1920;
+  params.height = 1080;
+  AutoVirtualDisplayPrepareCallbacks cb;
+  std::vector<MonitorInfo> monitors{round5_monitor(2, 101, "V2")};
+  cb.enumerate_monitors = [&] { return monitors; };
+  CHECK(prepare_auto_virtual_display_for_capture(mgr, first, params, cb).ready);
+  first.monitor_handle = 0;
+  monitors = {round5_monitor(9999, 101, "V8")};
+  CHECK(!prepare_auto_virtual_display_for_capture(mgr, second, params, cb).ready);
+  CHECK(prepare_auto_virtual_display_for_capture(mgr, first, params, cb).ready);
+  CHECK(first.monitor_handle == 9999U && first.monitor_target_id == 101U);
+  std::string log;
+  CHECK(mgr.destroy_display(first.link_id, log) ==
+        VirtualDisplayDestroyResult::NotManaged);
+
+  std::promise<void> go;
+  const auto start = go.get_future().share();
+  auto prepare = [&](AutoVirtualDisplayChannelState& channel) {
+    start.wait();
+    return prepare_auto_virtual_display_for_capture(mgr, channel, params, cb);
+  };
+  auto a = std::async(std::launch::async, prepare, std::ref(first));
+  auto b = std::async(std::launch::async, prepare, std::ref(second));
+  go.set_value();
+  const auto a_result = a.get();
+  const auto b_result = b.get();
+  CHECK(a_result.ready != b_result.ready);
+  const auto winner = a_result.ready ? first.link_id : second.link_id;
+  const auto loser = a_result.ready ? second.link_id : first.link_id;
+  const DisplayPathAddress address{2, 0, 101};
+  CHECK(mgr.capture_target_for_link(winner) == address);
+  CHECK(!mgr.capture_target_for_link(loser).has_value());
+}
+
+void test_round5_manual_virtual_display_adjustment() {
+  using namespace deskmate::windows;
+  VirtualDisplayManager mgr;
+  auto monitor = round5_monitor(1, 100, "V1");
+  AutoVirtualDisplayPrepareParams params;
+  params.width = 2560;
+  params.height = 1600;
+  params.target_hz = 120;
+  params.target_hz_int = 120;
+  params.desired_scale_percent = 150;
+  AutoVirtualDisplayPrepareCallbacks cb;
+  cb.enumerate_monitors = [&] { return std::vector<MonitorInfo>{monitor}; };
+  int mode_calls = 0;
+  int dpi_calls = 0;
+  cb.apply_mode = [&](std::uintptr_t handle, int w, int h, int hz, std::string&) {
+    if (handle != 1 || w != 2560 || h != 1600 || hz != 120) {
+      return false;
+    }
+    ++mode_calls;
+    monitor = round5_monitor(99, 100, "V9");
+    monitor.width = w;
+    monitor.height = h;
+    monitor.refresh_hz = hz;
+    return true;
+  };
+  cb.apply_dpi = [&](std::uintptr_t handle, DisplayScalePreset, int percent,
+                     std::string&) {
+    if (handle != 99 || percent != 150) {
+      return false;
+    }
+    ++dpi_calls;
+    return true;
+  };
+  bool scaled = false;
+  const auto initial = monitor;
+  const auto resized = prepare_manual_capture_monitor(mgr, initial, scaled, params, cb);
+  CHECK(resized.has_value() && resized->handle == 99 && scaled);
+  CHECK(mode_calls == 1 && dpi_calls == 1);
+  CHECK(prepare_manual_capture_monitor(mgr, initial, scaled, params, cb).has_value());
+  CHECK(mode_calls == 1 && dpi_calls == 1);
+  CHECK(prepare_manual_capture_monitor(
+            mgr, round5_monitor(3, 88, "P1", false), scaled, params, cb).has_value());
+  CHECK(mode_calls == 1 && dpi_calls == 1);
+  monitor.target_id = 101;
+  CHECK(!prepare_manual_capture_monitor(mgr, initial, scaled, params, cb).has_value());
+
+  // When DisplayConfig target_id is unavailable (0), a unique virtual display
+  // with the same GDI name should survive an HMONITOR refresh across mode apply,
+  // while duplicate virtual displays sharing that name remain rejected.
+  auto zero_id_mon = round5_monitor(10, 0, R"(\\.\DISPLAY5)", true);
+  zero_id_mon.adapter_low = 0;
+  zero_id_mon.target_id = 0;
+  const auto zero_id_initial = zero_id_mon;
+  std::vector<MonitorInfo> zero_id_list{zero_id_mon};
+  AutoVirtualDisplayPrepareCallbacks zero_cb;
+  zero_cb.enumerate_monitors = [&] { return zero_id_list; };
+  zero_cb.apply_mode = [&](std::uintptr_t, int w, int h, int hz, std::string&) {
+    zero_id_list[0].handle = 777;
+    zero_id_list[0].width = w;
+    zero_id_list[0].height = h;
+    zero_id_list[0].refresh_hz = hz;
+    return true;
+  };
+  zero_cb.apply_dpi = [&](std::uintptr_t handle, DisplayScalePreset, int,
+                          std::string&) { return handle == 777; };
+  bool zero_scaled = false;
+  const auto zero_res = prepare_manual_capture_monitor(
+      mgr, zero_id_initial, zero_scaled, params, zero_cb);
+  CHECK(zero_res.has_value() && zero_res->handle == 777 && zero_scaled);
+  zero_id_list.push_back(round5_monitor(778, 0, R"(\\.\DISPLAY5)", true));
+  zero_id_list.back().adapter_low = 0;
+  zero_id_list.back().target_id = 0;
+  CHECK(!prepare_manual_capture_monitor(
+             mgr, zero_id_initial, zero_scaled, params, zero_cb)
+             .has_value());
+}
+
+#ifndef _WIN32
+void test_round5_controller_mode_transitions() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  class Session final : public LinkSession {
+   public:
+    std::uint64_t id() const override { return 31; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override { return SessionState::Streaming; }
+    std::string negotiated_summary() const override { return {}; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      return StreamProfile{VideoEncoder::H264, PixelFormat::Nv12, {1920, 1080, 60}};
+    }
+    WorkMode work_mode() const override { return mode; }
+    void pump() override {}
+    void stop() override {}
+
+    WorkMode mode{WorkMode::MirrorDisplay};
+    deskmate::platform::AoaIdentity identity_;
+  };
+
+  class Capture final : public CaptureEncoder {
+   public:
+    explicit Capture(std::vector<CaptureOptions>& calls) : calls_(calls) {}
+    bool start(const CaptureOptions& options, FrameCallback, FailureCallback,
+               std::string&) override {
+      calls_.push_back(options);
+      running_ = true;
+      return true;
+    }
+    void request_keyframe() override {}
+    void stop() override { running_ = false; }
+    bool running() const override { return running_; }
+
+   private:
+    std::vector<CaptureOptions>& calls_;
+    bool running_{false};
+  };
+
+  for (const auto physical_mode : {WorkMode::MirrorDisplay, WorkMode::DrawingTablet}) {
+    MockTouchSink sink;
+    MockTouchSink other_sink;
+    auto physical = round5_monitor(4, 88, "P1", false);
+    physical.primary = true;
+    auto virtual_monitor = round5_monitor(5, 100, "V1");
+    virtual_monitor.top = 1080;
+    auto other_monitor = round5_monitor(6, 101, "V2");
+    other_monitor.left = -1920;
+    std::vector<MonitorInfo> monitors{physical, virtual_monitor, other_monitor};
+    std::vector<CaptureOptions> starts;
+    std::vector<int> touch_origins;
+    std::vector<MonitorPlacement> placements;
+    bool topology_fails = false;
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    driver.add_parsec = [] { return std::optional<int>{-1}; };
+    driver.ensure_reuse_topology =
+        [&](std::string&, bool, std::optional<DisplayPathAddress>) {
+          return topology_fails ? TopologyEnsureOutcome::VerifyFailed
+                                : TopologyEnsureOutcome::NoChange;
+        };
+
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [&](const std::vector<MonitorPlacement>& requested,
+                           MonitorLayoutApplyResult*) {
+      placements = requested;
+      for (const auto& placement : requested) {
+        for (auto& monitor : monitors) {
+          if (placement.handle == monitor.handle) {
+            monitor.left = placement.left;
+            monitor.top = placement.top;
+          }
+        }
+      }
+      return true;
+    };
+    ops.make_capture = [&] { return std::make_unique<Capture>(starts); };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<Session>();
+    session->mode = physical_mode;
+    ch->link_id = 31;
+    ch->session = session;
+    ch->position = DisplayPosition::Right;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    sink.on_topology_notify = [&, channel = ch.get()] {
+      touch_origins.push_back(channel->injector->target().left);
+    };
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    auto other = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto other_session = std::make_shared<Session>();
+    other_session->mode = WorkMode::MirrorDisplay;
+    other->link_id = 32;
+    other->session = other_session;
+    other->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &other_sink);
+    HostControllerDisplayTestAccess::add(controller, other);
+    HostControllerDisplayTestAccess::sync(controller, other);
+    const auto other_handle = other->monitor_handle;
+
+    HostControllerDisplayTestAccess::sync(controller, ch);
+    CHECK(ch->capture_work_mode == physical_mode);
+    CHECK(ch->monitor_target_id == 88);
+    starts.clear();
+    touch_origins.clear();
+
+    session->mode = WorkMode::ExtendedDisplay;
+    HostControllerDisplayTestAccess::sync(controller, ch);
+    CHECK(starts.size() == 1);
+    const DisplayPathAddress expected{2, 0, 100};
+    CHECK(starts.back().strict_virtual_target == expected);
+    CHECK(std::any_of(placements.begin(), placements.end(), [&](const auto& placement) {
+      return placement.strict_virtual_target == expected && placement.left != 0;
+    }));
+    CHECK(!touch_origins.empty());
+    CHECK(std::none_of(touch_origins.begin(), touch_origins.end(),
+                       [](int x) { return x == 0; }));
+    CHECK(ch->input_target_mode == WorkMode::ExtendedDisplay);
+
+    session->mode = physical_mode;
+    HostControllerDisplayTestAccess::sync(controller, ch);
+    CHECK(ch->capture_work_mode == physical_mode && ch->monitor_target_id == 88);
+    CHECK(ch->input_target_mode == physical_mode);
+    const auto capture_count = starts.size();
+    touch_origins.clear();
+    placements.clear();
+
+    topology_fails = true;
+    session->mode = WorkMode::ExtendedDisplay;
+    HostControllerDisplayTestAccess::sync(controller, ch);
+    CHECK(starts.size() == capture_count);
+    CHECK(touch_origins.empty() && placements.empty());
+    CHECK(!ch->input_target_mode.has_value() && ch->monitor_handle == 0);
+    CHECK(other->monitor_handle == other_handle && other->display_binding_ready);
+    sink.on_topology_notify = {};
+  }
+}
+
+void test_round6_strict_recovery_and_binding_lifecycle() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  class ScriptedSession final : public LinkSession {
+   public:
+    explicit ScriptedSession(std::uint64_t link_id) : id_(link_id) {}
+    std::uint64_t id() const override { return id_; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override { return SessionState::Streaming; }
+    std::string negotiated_summary() const override { return "1920x1080@60"; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      return StreamProfile{VideoEncoder::H264, PixelFormat::Nv12, {1920, 1080, 60}};
+    }
+    WorkMode work_mode() const override { return mode; }
+    void pump() override {}
+    void stop() override {}
+
+    std::uint64_t id_{31};
+    WorkMode mode{WorkMode::ExtendedDisplay};
+    deskmate::platform::AoaIdentity identity_;
+  };
+
+  struct CaptureState {
+    int start_calls{0};
+    int stop_calls{0};
+    bool next_start_ok{true};
+    std::function<void(const CaptureOptions&)> on_start;
+    CaptureEncoder::FailureCallback last_on_failure;
+  };
+
+  class ScriptedCapture final : public CaptureEncoder {
+   public:
+    explicit ScriptedCapture(std::shared_ptr<CaptureState> state)
+        : state_(std::move(state)) {}
+    bool start(const CaptureOptions& options, FrameCallback,
+               FailureCallback on_failure, std::string& error) override {
+      ++state_->start_calls;
+      state_->last_on_failure = on_failure;
+      if (state_->on_start) {
+        state_->on_start(options);
+      }
+      if (!state_->next_start_ok) {
+        error = "scripted capture start failure";
+        running_ = false;
+        return false;
+      }
+      running_ = true;
+      return true;
+    }
+    void request_keyframe() override {}
+    void stop() override {
+      ++state_->stop_calls;
+      running_ = false;
+    }
+    bool running() const override { return running_; }
+
+    void fail_strict_unavailable() {
+      running_ = false;
+      if (state_->last_on_failure) {
+        state_->last_on_failure(std::string(kStrictVirtualOutputUnavailable));
+      }
+    }
+
+   private:
+    std::shared_ptr<CaptureState> state_;
+    bool running_{false};
+  };
+
+  // A. Natural recovery after kStrictVirtualOutputUnavailable (no force_restart).
+  {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    auto v100 = round5_monitor(2, 100, "V1", true);
+    v100.left = 1920;
+    std::vector<MonitorInfo> monitors{phys, v100};
+    auto cap_state = std::make_shared<CaptureState>();
+    ScriptedCapture* active_cap = nullptr;
+
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    driver.add_parsec = [] { return std::optional<int>{-1}; };
+    driver.ensure_reuse_topology =
+        [](std::string&, bool, std::optional<DisplayPathAddress>) {
+          return TopologyEnsureOutcome::NoChange;
+        };
+
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] {
+      auto c = std::make_unique<ScriptedCapture>(cap_state);
+      active_cap = c.get();
+      return c;
+    };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<ScriptedSession>(31);
+    ch->link_id = 31;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(cap_state->start_calls == 1);
+    CHECK(ch->capture_active.load() && ch->display_binding_ready &&
+          ch->input_target_mode == WorkMode::ExtendedDisplay);
+
+    active_cap->fail_strict_unavailable();
+    CHECK(!ch->capture_active.load() && !ch->display_binding_ready &&
+          !ch->input_target_mode.has_value());
+
+    // Inside retry backoff window: natural sync must wait without spinning starts.
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(cap_state->start_calls == 1);
+
+    // After backoff expires and V100 returns on a new HMONITOR: natural sync
+    // must tear down the dead encoder and restart capture cleanly.
+    monitors = {phys, round5_monitor(9001, 100, "V9", true)};
+    monitors.back().left = 1920;
+    HostControllerDisplayTestAccess::clear_retry_after(ch);
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(cap_state->start_calls == 2 && cap_state->stop_calls == 1);
+    CHECK(ch->capture_active.load() && ch->display_binding_ready &&
+          ch->input_target_mode == WorkMode::ExtendedDisplay &&
+          ch->monitor_handle == 9001U);
+  }
+
+  // B. Target losing independence or mode changing during capture->start()
+  //    must stop the capture immediately and keep binding/input cleared.
+  for (bool change_mode : {false, true}) {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    auto v100 = round5_monitor(2, 100, "V1", true);
+    v100.left = 1920;
+    std::vector<MonitorInfo> monitors{phys, v100};
+    auto cap_state = std::make_shared<CaptureState>();
+    auto session = std::make_shared<ScriptedSession>(31);
+    cap_state->on_start = [&](const CaptureOptions&) {
+      if (change_mode) {
+        session->mode = WorkMode::MirrorDisplay;
+      } else {
+        monitors[1].independent_virtual_source = false;
+      }
+    };
+
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    driver.add_parsec = [] { return std::optional<int>{-1}; };
+    driver.ensure_reuse_topology =
+        [](std::string&, bool, std::optional<DisplayPathAddress>) {
+          return TopologyEnsureOutcome::NoChange;
+        };
+
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] { return std::make_unique<ScriptedCapture>(cap_state); };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    ch->link_id = 31;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(cap_state->start_calls == 1 && cap_state->stop_calls == 1);
+    CHECK(!ch->capture_active.load() && !ch->display_binding_ready &&
+          !ch->input_target_mode.has_value());
+  }
+
+  // C. Manual extended and Mirror modes must leave touch unbound on start failure.
+  for (const auto mode : {WorkMode::ExtendedDisplay, WorkMode::MirrorDisplay}) {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    auto v100 = round5_monitor(2, 100, "V1", true);
+    v100.left = 1920;
+    std::vector<MonitorInfo> monitors{phys, v100};
+    auto cap_state = std::make_shared<CaptureState>();
+    cap_state->next_start_ok = false;
+
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    driver.add_parsec = [] { return std::optional<int>{-1}; };
+
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] { return std::make_unique<ScriptedCapture>(cap_state); };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+    HostControllerDisplayTestAccess::set_manual_selection(controller, v100);
+
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<ScriptedSession>(31);
+    session->mode = mode;
+    ch->link_id = 31;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(cap_state->start_calls == 1);
+    CHECK(!ch->capture_active.load() && !ch->display_binding_ready &&
+          !ch->input_target_mode.has_value());
+  }
+
+  // D. Switching from auto-created managed virtual display to manual physical
+  //    monitor destroys the managed virtual display rather than leaving an orphan.
+  {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    auto v100 = round5_monitor(2, 100, "V1", true);
+    v100.left = 1920;
+    bool v100_created = false;
+    int remove_calls = 0;
+
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    driver.add_parsec = [&] {
+      v100_created = true;
+      return std::optional<int>{1};
+    };
+    driver.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      v100_created = false;
+      return true;
+    };
+    driver.update_parsec = [](std::uint32_t&) { return true; };
+    driver.query_paths = [&]() {
+      DisplayPathState p;
+      p.address = {1, 0, 10};
+      p.source_adapter_low = 1;
+      p.source_id = 0;
+      p.active = true;
+      p.target_available = true;
+      p.kind = DisplayPathKind::Physical;
+      std::vector<DisplayPathState> out{p};
+      if (v100_created) {
+        DisplayPathState v;
+        v.address = {2, 0, 100};
+        v.source_adapter_low = 2;
+        v.source_id = 1;
+        v.active = true;
+        v.target_available = true;
+        v.kind = DisplayPathKind::Virtual;
+        out.push_back(v);
+      }
+      return out;
+    };
+    driver.enumerate_monitors = [&]() {
+      if (v100_created) {
+        return std::vector<MonitorInfo>{phys, v100};
+      }
+      return std::vector<MonitorInfo>{phys};
+    };
+    driver.ensure_reuse_topology =
+        [](std::string&, bool, std::optional<DisplayPathAddress>) {
+          return TopologyEnsureOutcome::NoChange;
+        };
+
+    auto cap_state = std::make_shared<CaptureState>();
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = driver.enumerate_monitors;
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] { return std::make_unique<ScriptedCapture>(cap_state); };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<ScriptedSession>(31);
+    ch->link_id = 31;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(HostControllerDisplayTestAccess::vdd(controller).has_managed_display(31));
+    CHECK(ch->owns_virtual_display && ch->monitor_target_id == 100U);
+
+    HostControllerDisplayTestAccess::set_manual_selection(controller, phys);
+    HostControllerDisplayTestAccess::sync(controller, ch);
+    CHECK(remove_calls == 1);
+    CHECK(!HostControllerDisplayTestAccess::vdd(controller).has_managed_display(31));
+    CHECK(!ch->owns_virtual_display && ch->monitor_target_id == 10U);
+    CHECK(ch->capture_active.load() && ch->display_binding_ready &&
+          ch->input_target_mode == WorkMode::ExtendedDisplay);
+  }
+}
+#endif
+
+void test_round4_p1_3_late_inactive_virtual_target_activation() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t source_id, bool active,
+                      DisplayPathKind kind) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.target_id = target_id;
+    s.source_adapter_low = adapter_low;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = true;
+    s.kind = kind;
+    return s;
+  };
+
+  // Shared activation trigger predicate check.
+  const DisplayPathAddress v3{2, 0, 303};
+  CHECK(!should_attempt_virtual_target_activation(0, false, v3, false));
+  CHECK(!should_attempt_virtual_target_activation(2, false, std::nullopt,
+                                                  false));
+  CHECK(should_attempt_virtual_target_activation(2, false, v3, false));
+  CHECK(!should_attempt_virtual_target_activation(4, true, v3, false));
+  CHECK(!should_attempt_virtual_target_activation(4, false, v3, true));
+
+  // Table rows: V3 first appears inactive on query #2 and on query #6.
+  for (int appear_query : {2, 6}) {
+    int query_count = 0;
+    int activate_calls = 0;
+    int remove_calls = 0;
+    bool v3_active = false;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{3}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.max_poll_steps = [] { return 10; };
+    hooks.query_paths = [&]() {
+      ++query_count;
+      std::vector<DisplayPathState> out{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+      if (query_count >= appear_query) {
+        out.push_back(
+            make_path(2, 303, 1, v3_active, DisplayPathKind::Virtual));
+      }
+      return out;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&,
+                                bool activate_inactive,
+                                std::optional<DisplayPathAddress>& target,
+                                std::string&, std::uint32_t&) {
+      if (!target.has_value() || target->target_id != 303U) {
+        return TopologyEnsureOutcome::NoChange;
+      }
+      if (activate_inactive) {
+        ++activate_calls;
+        v3_active = true;
+        return TopologyEnsureOutcome::Applied;
+      }
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = [&]() {
+      if (!v3_active) {
+        return std::vector<MonitorInfo>{};
+      }
+      MonitorInfo m;
+      m.handle = 0x3303;
+      m.name = R"(\\.\DISPLAY3)";
+      m.is_virtual = true;
+      m.adapter_low = 2;
+      m.target_id = 303;
+      return std::vector<MonitorInfo>{m};
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    const std::uintptr_t h =
+        mgr.create_display(30, 1920, 1080, 60, log, "dev-p13");
+    CHECK(h == 0x3303U);
+    CHECK(activate_calls == 1);
+    CHECK(remove_calls == 0);
+  }
+
+  // Case 1: Target never appears -> 0 activations, 1 rollback.
+  {
+    int activate_calls = 0;
+    int remove_calls = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{4}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.max_poll_steps = [] { return 10; };
+    hooks.query_paths = [&]() {
+      return std::vector<DisplayPathState>{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&, bool act,
+                                std::optional<DisplayPathAddress>&,
+                                std::string&, std::uint32_t&) {
+      if (act) ++activate_calls;
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = []() { return std::vector<MonitorInfo>{}; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(31, 1920, 1080, 60, log, "dev-never") == 0U);
+    CHECK(activate_calls == 0);
+    CHECK(remove_calls == 1);
+  }
+
+  // Case 2: Target already active with handle -> 0 activations, 0 rollbacks.
+  {
+    int query_count = 0;
+    int activate_calls = 0;
+    int remove_calls = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{5}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.max_poll_steps = [] { return 10; };
+    hooks.query_paths = [&]() {
+      ++query_count;
+      std::vector<DisplayPathState> out{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+      if (query_count >= 2) {
+        out.push_back(make_path(2, 303, 1, true, DisplayPathKind::Virtual));
+      }
+      return out;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&, bool act,
+                                std::optional<DisplayPathAddress>&,
+                                std::string&, std::uint32_t&) {
+      if (act) ++activate_calls;
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = [&]() {
+      MonitorInfo m;
+      m.handle = 0x3304;
+      m.name = R"(\\.\DISPLAY4)";
+      m.is_virtual = true;
+      m.adapter_low = 2;
+      m.target_id = 303;
+      return std::vector<MonitorInfo>{m};
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(32, 1920, 1080, 60, log, "dev-active") == 0x3304U);
+    CHECK(activate_calls == 0);
+    CHECK(remove_calls == 0);
+  }
+
+  // Case 3: Multiple new targets appear (ambiguous) -> 0 activations, 1 rollback.
+  {
+    int query_count = 0;
+    int activate_calls = 0;
+    int remove_calls = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{6}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.max_poll_steps = [] { return 10; };
+    hooks.query_paths = [&]() {
+      ++query_count;
+      std::vector<DisplayPathState> out{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+      if (query_count >= 4) {
+        out.push_back(make_path(2, 303, 1, false, DisplayPathKind::Virtual));
+        out.push_back(make_path(2, 304, 2, false, DisplayPathKind::Virtual));
+      }
+      return out;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&, bool act,
+                                std::optional<DisplayPathAddress>&,
+                                std::string&, std::uint32_t&) {
+      if (act) ++activate_calls;
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = []() { return std::vector<MonitorInfo>{}; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(33, 1920, 1080, 60, log, "dev-ambig") == 0U);
+    CHECK(activate_calls == 0);
+    CHECK(remove_calls == 1);
+  }
+
+  // Case 4: Explicit activation fails -> 1 activation, 1 rollback.
+  {
+    int query_count = 0;
+    int activate_calls = 0;
+    int remove_calls = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{7}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.max_poll_steps = [] { return 10; };
+    hooks.query_paths = [&]() {
+      ++query_count;
+      std::vector<DisplayPathState> out{
+          make_path(1, 10, 0, true, DisplayPathKind::Physical)};
+      if (query_count >= 6) {
+        out.push_back(make_path(2, 303, 1, false, DisplayPathKind::Virtual));
+      }
+      return out;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot&, bool act,
+                                std::optional<DisplayPathAddress>&,
+                                std::string&, std::uint32_t& err) {
+      if (act) {
+        ++activate_calls;
+        err = 87U;
+        return TopologyEnsureOutcome::ValidateFailed;
+      }
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = []() { return std::vector<MonitorInfo>{}; };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    CHECK(mgr.create_display(34, 1920, 1080, 60, log, "dev-actfail") == 0U);
+    CHECK(activate_calls == 1);
+    CHECK(remove_calls == 1);
+  }
+}
+
+void test_round4_p1_4_aoa_cooldown_from_completion_time() {
+  using namespace deskmate::windows;
+
+  // Both WinUSB direct and UsbDk fallback: 5000 ms call from 10000 -> 15000 ms
+  // must protect for a full 8000 ms after completion (until 23000 ms).
+  for (bool use_usbdk_path : {false, true}) {
+    AoaCooldownTracker tracker;
+    AoaSwitchCandidateMeta cand;
+    cand.vendor_id = 0x2717;
+    cand.product_id = 0xFF40;
+    cand.bus = 2;
+    cand.address = 7;
+    cand.port_path = "2:1.4";
+    cand.allow_usbdk_takeover = true;
+
+    std::int64_t clock_ms = 10000;
+    const MonotonicClockMsFn clock_fn = [&] { return clock_ms; };
+    int start_calls = 0;
+    auto try_winusb = [&]() -> AoaSwitchBackendAttempt {
+      if (use_usbdk_path) {
+        clock_ms += 1000;  // WinUSB probe took 1000 ms before failing.
+        AoaSwitchBackendAttempt a;
+        a.found = true;
+        a.driver_open_error = true;
+        a.open_rc = -12;
+        return a;
+      }
+      clock_ms += 5000;
+      ++start_calls;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.switched = true;
+      a.enriched_serial = "SN-SLOW";
+      return a;
+    };
+    auto try_usbdk = [&]() -> AoaSwitchBackendAttempt {
+      clock_ms += 4000;  // Total 1000 + 4000 = 5000 ms -> completes at 15000 ms.
+      ++start_calls;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.switched = true;
+      a.enriched_serial = "SN-SLOW";
+      return a;
+    };
+
+    std::mutex mu;
+    const auto r0 = execute_aoa_switch_flow(cand, tracker, clock_fn, true,
+                                            try_winusb, try_usbdk, &mu);
+    CHECK(r0.switched);
+    CHECK(clock_ms == 15000);
+    CHECK(start_calls == 1);
+
+    // Both original key (no serial) and enriched key (SN-SLOW) stay protected
+    // at 15400 / 18100 / 22999 ms, and retry at 23000 ms.
+    AoaSwitchCandidateMeta cand_enriched = cand;
+    cand_enriched.serial = "SN-SLOW";
+    for (std::int64_t probe_ms : {15400LL, 18100LL, 22999LL}) {
+      clock_ms = probe_ms;
+      const auto r1 = execute_aoa_switch_flow(cand, tracker, clock_fn, true,
+                                              try_winusb, try_usbdk, &mu);
+      CHECK(r1.skipped_cooldown && start_calls == 1);
+      const auto r2 = execute_aoa_switch_flow(
+          cand_enriched, tracker, clock_fn, true, try_winusb, try_usbdk, &mu);
+      CHECK(r2.skipped_cooldown && start_calls == 1);
+    }
+
+    // AOA accessory and same-port swapped device are NOT blocked at 15400 ms.
+    clock_ms = 15400;
+    AoaSwitchCandidateMeta acc = cand_enriched;
+    acc.vendor_id = 0x18D1;
+    acc.product_id = 0x2D01;
+    acc.in_accessory_mode = true;
+    CHECK(!execute_aoa_switch_flow(acc, tracker, clock_fn, true, try_winusb,
+                                   try_usbdk, &mu)
+               .skipped_cooldown);
+    AoaSwitchCandidateMeta swapped = cand;
+    swapped.serial = "SN-NEW-DEVICE";
+    int swapped_starts = 0;
+    CHECK(execute_aoa_switch_flow(
+              swapped, tracker, clock_fn, true,
+              [&]() {
+                ++swapped_starts;
+                AoaSwitchBackendAttempt a;
+                a.found = true;
+                a.switched = true;
+                return a;
+              },
+              {}, &mu)
+              .switched);
+    CHECK(swapped_starts == 1);
+
+    // At 23000 ms, full 8000 ms elapsed since completion -> retry allowed!
+    clock_ms = 23000;
+    const auto r_retry = execute_aoa_switch_flow(
+        cand, tracker, clock_fn, true, try_winusb, try_usbdk, &mu);
+    CHECK(r_retry.switched && start_calls == 2);
+
+    // Manual retry clears immediately.
+    tracker.clear();
+    CHECK(!tracker.is_in_cooldown(r0.pre_key, 28100));
+    CHECK(!tracker.is_in_cooldown(r0.final_key, 28100));
+  }
+
+  // Operation taking > 8000 ms (9500 ms: 10000 -> 19500 ms) must STILL protect
+  // for a full 8000 ms after completion (until 27500 ms), and slow failure
+  // backoffs (3500 ms busy call) must also measure from completion time.
+  {
+    AoaCooldownTracker tracker;
+    AoaSwitchCandidateMeta cand;
+    cand.vendor_id = 0x2717;
+    cand.product_id = 0xFF40;
+    cand.bus = 2;
+    cand.address = 7;
+    cand.port_path = "2:1.4";
+
+    std::int64_t clock_ms = 10000;
+    const MonotonicClockMsFn clock_fn = [&] { return clock_ms; };
+    int starts = 0;
+    auto slow_ok = [&]() -> AoaSwitchBackendAttempt {
+      clock_ms += 9500;
+      ++starts;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.switched = true;
+      return a;
+    };
+    CHECK(execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_ok)
+              .switched);
+    CHECK(clock_ms == 19500 && starts == 1);
+    for (std::int64_t probe : {19501LL, 23000LL, 27499LL}) {
+      clock_ms = probe;
+      CHECK(execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_ok)
+                .skipped_cooldown);
+      CHECK(starts == 1);
+    }
+    clock_ms = 27500;
+    CHECK(execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_ok)
+              .switched);
+    CHECK(starts == 2);
+
+    // Failure backoff: 3500 ms blocking call returning BUSY (2000 ms backoff)
+    // starting at 50000 -> finishes at 53500 -> backed off until 55500!
+    tracker.clear();
+    clock_ms = 50000;
+    int busy_calls = 0;
+    auto slow_busy = [&]() -> AoaSwitchBackendAttempt {
+      clock_ms += 3500;
+      ++busy_calls;
+      AoaSwitchBackendAttempt a;
+      a.found = true;
+      a.busy = true;
+      return a;
+    };
+    const auto rb =
+        execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_busy);
+    CHECK(!rb.switched && rb.port_busy && clock_ms == 53500 && busy_calls == 1);
+    clock_ms = 55499;
+    CHECK(execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_busy)
+              .skipped_cooldown);
+    CHECK(busy_calls == 1);
+    clock_ms = 55500;
+    CHECK(execute_aoa_switch_flow(cand, tracker, clock_fn, false, slow_busy)
+              .port_busy);
+    CHECK(busy_calls == 2);
+  }
+}
+
+#ifdef _WIN32
+// Opt-in because Desktop Duplication and Parsec need an interactive desktop.
+void test_round5_real_dxgi_recovery() {
+  using namespace deskmate::windows;
+  using namespace std::chrono_literals;
+  VirtualDisplayManager vdd;
+  constexpr std::uint64_t link_id = 0x444D5235;
+  std::string detail;
+  const auto handle = vdd.create_display(link_id, 1280, 720, 60, detail);
+  std::printf("DXGI_PROBE_CREATE handle=%llu %s\n",
+              static_cast<unsigned long long>(handle), detail.c_str());
+  std::fflush(stdout);
+  CHECK(handle != 0);
+  const auto target = vdd.target_for_link(link_id);
+  CHECK(target.has_value());
+  if (handle == 0 || !target.has_value()) {
+    return;
+  }
+
+  auto monitors = enumerate_monitors();
+  const auto* selected = resolve_strict_virtual_capture_source(monitors, *target);
+  CHECK(selected != nullptr);
+  if (selected == nullptr) {
+    return;
+  }
+  const auto old_name = selected->name;
+  const auto old_handle = selected->handle;
+
+  CaptureOptions options;
+  options.width = 1280;
+  options.height = 720;
+  options.hevc = false;
+  options.is_virtual_display = true;
+  options.strict_virtual_target = target;
+  options.monitor_adapter_low = target->adapter_low;
+  options.monitor_adapter_high = target->adapter_high;
+  options.monitor_target_id = target->target_id;
+  for (const auto& m : monitors) {
+    if (!m.is_virtual && m.primary) {
+      // Simulate obsolete name/handle hints that now describe the physical screen.
+      options.monitor_handle = m.handle;
+      options.monitor_device_name = m.name;
+      break;
+    }
+  }
+
+  auto capture = make_capture_encoder();
+  std::mutex failure_mu;
+  std::string last_failure;
+  const auto on_failure = [&](std::string error) {
+    {
+      std::lock_guard lock(failure_mu);
+      last_failure = error;
+    }
+    std::printf("DXGI_PROBE_ENCODER %s\n", error.c_str());
+    std::fflush(stdout);
+  };
+  const auto wait_frames = [&](std::uint64_t previous) {
+    const auto deadline = std::chrono::steady_clock::now() + 8s;
+    while (capture->received_frame_count() <= previous &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(25ms);
+    }
+    return capture->received_frame_count() > previous;
+  };
+  const bool started =
+      capture->start(options, [](EncodedAccessUnit) {}, on_failure, detail);
+  std::printf("DXGI_PROBE_START ok=%d %s\n", started, detail.c_str());
+  if (!started) {
+    std::printf("DXGI_PROBE_SOURCE name=%s handle=%llu target=%u:%d/%u\n",
+                old_name.c_str(),
+                static_cast<unsigned long long>(old_handle),
+                target->adapter_low, target->adapter_high, target->target_id);
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+      for (UINT ai = 0;; ++ai) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(ai, &adapter))) {
+          break;
+        }
+        DXGI_ADAPTER_DESC1 adapter_desc{};
+        (void)adapter->GetDesc1(&adapter_desc);
+        for (UINT oi = 0;; ++oi) {
+          Microsoft::WRL::ComPtr<IDXGIOutput> output;
+          if (FAILED(adapter->EnumOutputs(oi, &output))) {
+            break;
+          }
+          DXGI_OUTPUT_DESC desc{};
+          if (SUCCEEDED(output->GetDesc(&desc))) {
+            std::printf("DXGI_PROBE_OUTPUT name=%ls handle=%llu adapter=%lu:%ld attached=%d\n",
+                        desc.DeviceName,
+                        static_cast<unsigned long long>(
+                            reinterpret_cast<std::uintptr_t>(desc.Monitor)),
+                        adapter_desc.AdapterLuid.LowPart,
+                        adapter_desc.AdapterLuid.HighPart, desc.AttachedToDesktop);
+          }
+        }
+      }
+    }
+  }
+  std::fflush(stdout);
+  CHECK(started);
+  if (!started) {
+    return;
+  }
+  const bool first_frame = wait_frames(0);
+  std::printf("DXGI_PROBE_INITIAL frame=%d %s\n", first_frame,
+              capture->status_summary().c_str());
+  std::fflush(stdout);
+  CHECK(first_frame);
+
+  const auto frames_before_mode = capture->received_frame_count();
+  const auto attempts_before_mode = capture->duplication_attempt_count();
+  CHECK(attempts_before_mode > 0);
+  const bool changed = vdd.apply_display_mode(old_handle, 1920, 1080, 60, detail);
+  std::printf("DXGI_PROBE_MODE ok=%d %s\n", changed, detail.c_str());
+  std::fflush(stdout);
+  CHECK(changed);
+  monitors = enumerate_monitors();
+  selected = resolve_strict_virtual_capture_source(monitors, *target);
+  CHECK(selected != nullptr);
+  if (selected == nullptr) {
+    capture->stop();
+    return;
+  }
+  const auto mode_name = selected->name;
+  const auto mode_handle = selected->handle;
+  const bool recovered = wait_frames(frames_before_mode);
+  std::printf("DXGI_PROBE_RECOVERY frame=%d name_changed=%d handle_changed=%d %s\n",
+              recovered, mode_name != old_name, mode_handle != old_handle,
+              capture->status_summary().c_str());
+  std::fflush(stdout);
+  CHECK(recovered);
+  CHECK(capture->duplication_attempt_count() > attempts_before_mode);
+
+  const auto destroyed = vdd.destroy_display(link_id, detail);
+  std::printf("DXGI_PROBE_DESTROY result=%d %s\n",
+              static_cast<int>(destroyed), detail.c_str());
+  std::fflush(stdout);
+  CHECK(destroyed == VirtualDisplayDestroyResult::Removed);
+  if (destroyed != VirtualDisplayDestroyResult::Removed) {
+    capture->stop();
+    return;
+  }
+  std::this_thread::sleep_for(350ms);
+  const auto frames_after_remove = capture->received_frame_count();
+  const auto attempts_after_remove = capture->duplication_attempt_count();
+  const auto stop_deadline = std::chrono::steady_clock::now() + 6s;
+  while (capture->running() &&
+         std::chrono::steady_clock::now() < stop_deadline) {
+    std::this_thread::sleep_for(50ms);
+  }
+  CHECK(!capture->running());
+  CHECK(capture->received_frame_count() == frames_after_remove);
+  CHECK(capture->duplication_attempt_count() == attempts_after_remove);
+  {
+    std::lock_guard lock(failure_mu);
+    CHECK(last_failure == kStrictVirtualOutputUnavailable);
+  }
+  std::printf("DXGI_PROBE_REMOVED duplicate_calls=0 stopped=%d %s\n",
+              !capture->running(), capture->status_summary().c_str());
+  std::fflush(stdout);
+  capture->stop();
+  CHECK(!capture->start(options, [](EncodedAccessUnit) {}, on_failure, detail));
+  CHECK(capture->duplication_attempt_count() == 0);
+  std::printf("DXGI_PROBE_REMOVED_START duplicate_calls=0 %s\n", detail.c_str());
+  std::fflush(stdout);
+
+  // Recreate the Parsec virtual display to verify strict matching still opens
+  // and captures when the stable target address persists across handle changes.
+  const auto recreated_handle = vdd.create_display(link_id, 1280, 720, 60, detail);
+  std::printf("DXGI_PROBE_RECREATE handle=%llu %s\n",
+              static_cast<unsigned long long>(recreated_handle), detail.c_str());
+  std::fflush(stdout);
+  CHECK(recreated_handle != 0);
+  const auto recreated_target = vdd.target_for_link(link_id);
+  CHECK(recreated_target.has_value());
+  if (recreated_handle == 0 || !recreated_target.has_value()) {
+    return;
+  }
+  monitors = enumerate_monitors();
+  const auto* recreated =
+      resolve_strict_virtual_capture_source(monitors, *recreated_target);
+  CHECK(recreated != nullptr);
+  if (recreated == nullptr) {
+    (void)vdd.destroy_display(link_id, detail);
+    return;
+  }
+  CaptureOptions reattach_options = options;
+  reattach_options.strict_virtual_target = recreated_target;
+  reattach_options.monitor_adapter_low = recreated_target->adapter_low;
+  reattach_options.monitor_adapter_high = recreated_target->adapter_high;
+  reattach_options.monitor_target_id = recreated_target->target_id;
+  reattach_options.monitor_handle = mode_handle;
+  reattach_options.monitor_device_name = mode_name;
+  const bool restarted = capture->start(
+      reattach_options, [](EncodedAccessUnit) {}, on_failure, detail);
+  const bool resumed = restarted && wait_frames(0);
+  std::printf("DXGI_PROBE_REATTACH ok=%d frame=%d same_target=%d name_changed=%d handle_changed=%d %s\n",
+              restarted, resumed, recreated_target == target,
+              recreated->name != mode_name, recreated->handle != mode_handle,
+              capture->status_summary().c_str());
+  std::fflush(stdout);
+  CHECK(restarted);
+  CHECK(resumed);
+  CHECK(capture->duplication_attempt_count() > 0);
+  capture->stop();
+  CHECK(vdd.destroy_display(link_id, detail) == VirtualDisplayDestroyResult::Removed);
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+  if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
+    test_round5_real_dxgi_recovery();
+    return failures != 0;
+  }
+#else
+  (void)argc;
+  (void)argv;
+#endif
   test_windows_send_stats_usb_and_lan_semantics();
   test_windows_idr_recovery_diagnostics_and_control_paths();
   test_12k_budget_is_shared();
@@ -10003,6 +13518,23 @@ int main() {
   test_virtual_display_adapter_matching_and_mode_selection();
   test_display_topology_snap_swap_and_normalize();
   test_legacy_update_artifact_scan_and_cleanup();
+  test_aoa_switch_candidate_policy_and_target_matching();
+  test_aoa_cooldown_tracker_and_port_swap();
+  test_virtual_display_snapshot_ambiguity_and_verify();
+  test_round3_aoa_switch_cooldown_and_port_conflict();
+  test_round3_virtual_display_selection_and_topology_verification();
+  test_round3_create_backoff_scope_and_streak_continuity();
+  test_round4_p1_1_virtual_target_rebind_strict();
+  test_round4_p1_2_rollback_failure_blocks_capture();
+  test_round5_strict_capture_source();
+  test_round5_capture_reservations();
+  test_round5_manual_virtual_display_adjustment();
+#ifndef _WIN32
+  test_round5_controller_mode_transitions();
+  test_round6_strict_recovery_and_binding_lifecycle();
+#endif
+  test_round4_p1_3_late_inactive_virtual_target_activation();
+  test_round4_p1_4_aoa_cooldown_from_completion_time();
   test_frame_rate_and_bitrate_policy();
   test_high_fps_pacing_uses_absolute_deadlines();
   test_capture_pacing_min_interval_coordination_and_virtual_timeline();

@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -148,6 +149,14 @@ class HostController {
   [[nodiscard]] std::string diagnostic_text();
 
  private:
+  friend struct HostControllerDisplayTestAccess;
+
+  struct DisplayOperations {
+    std::function<std::vector<MonitorInfo>()> enumerate{enumerate_monitors};
+    std::function<bool(const std::vector<MonitorPlacement>&,
+                       MonitorLayoutApplyResult*)> apply_layout{apply_monitor_layout};
+    std::function<std::unique_ptr<CaptureEncoder>()> make_capture{make_capture_encoder};
+  };
   friend struct HostControllerTestAccess;
   struct LinkChannel {
     std::uint64_t link_id{};
@@ -185,6 +194,9 @@ class HostController {
     std::uint32_t monitor_adapter_low{};
     std::int32_t monitor_adapter_high{};
     std::uint32_t monitor_target_id{};
+    bool display_binding_ready{false};
+    // Protected by injector_mutex and compared with the session's live mode.
+    std::optional<deskmate::protocol::WorkMode> input_target_mode;
     bool owns_virtual_display{false};
     bool dpi_scale_applied{false};
     bool snapback_restored_for_display{false};
@@ -328,7 +340,16 @@ class HostController {
   void stop_audio_capture();
   void restart_all_captures();
   void refresh_active_captures_after_resume(const char* source);
-  void rearrange_monitors();
+  struct PreparingDisplayLayout {
+    std::uint64_t link_id;
+    deskmate::protocol::WorkMode work_mode;
+    MonitorInfo monitor;
+  };
+  void rearrange_monitors(const PreparingDisplayLayout* preparing = nullptr);
+  void bind_display_input_locked(LinkChannel& ch, const MonitorInfo& monitor,
+                                 deskmate::protocol::WorkMode work_mode);
+  [[nodiscard]] const MonitorInfo* resolve_bound_extended_monitor_locked(
+      const LinkChannel& channel) const;
   void refresh_monitors_locked();
   void refresh_environment_if_stale(bool force = false);
   // probe_status() enumerates monitors and opens the VDD device interface, so
@@ -368,6 +389,8 @@ class HostController {
   std::deque<std::string> logs_;
 
   std::unique_ptr<LibusbAoaDiscovery> discovery_;
+  DisplayOperations display_operations_;
+  std::mutex display_layout_mutex_;
   VirtualDisplayManager vdd_;
   WindowSnapbackManager window_snapback_;
   UpdateManager updater_;
@@ -425,6 +448,7 @@ class HostController {
   int perf_window_x_{0};
   int perf_window_y_{0};
   std::uintptr_t selected_monitor_{0};
+  MonitorInfo manual_monitor_selection_;
   std::uint64_t selected_link_id_{0};
   std::uint64_t next_link_id_{1};
 

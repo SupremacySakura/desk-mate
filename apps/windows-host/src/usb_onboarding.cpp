@@ -1,5 +1,7 @@
 #include "deskmate/windows/usb_onboarding.hpp"
 
+#include "deskmate/platform/aoa.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -852,6 +854,642 @@ UsbDkInstallResult run_usbdk_installer() {
   out.message = "non-Windows stub";
 #endif
   return out;
+}
+
+namespace {
+
+std::string port_suffix_view(std::string_view path) {
+  const auto pos = path.find(':');
+  return (pos != std::string_view::npos) ? std::string(path.substr(pos + 1))
+                                         : std::string{};
+}
+
+bool is_explicit_bt_or_wusb_triplet(std::uint8_t cls, std::uint8_t sub,
+                                    std::uint8_t proto) noexcept {
+  if (cls != 0xE0U) {
+    return false;
+  }
+  // 0xE0/0x01/0x01: Bluetooth HCI, 0xE0/0x01/0x04: Bluetooth AMP,
+  // 0xE0/0x02/*: Wireless USB controllers.
+  // 0xE0/0x01/0x03 (RNDIS / Android USB tethering) is intentionally excluded.
+  return (sub == 0x01U && (proto == 0x01U || proto == 0x04U)) || sub == 0x02U;
+}
+
+bool is_adb_hdc_fastboot_triplet(
+    const UsbInterfaceDescriptorSummary& iface) noexcept {
+  return iface.interface_class == 0xFFU &&
+         ((iface.interface_subclass == 0x42U &&
+           (iface.interface_protocol == 0x01U ||
+            iface.interface_protocol == 0x03U)) ||
+          (iface.interface_subclass == 0x50U &&
+           iface.interface_protocol == 0x01U));
+}
+
+bool is_rndis_triplet(const UsbInterfaceDescriptorSummary& iface) noexcept {
+  return iface.interface_class == 0xE0U && iface.interface_subclass == 0x01U &&
+         iface.interface_protocol == 0x03U;
+}
+
+bool is_mtp_ptp_or_msc_triplet(
+    const UsbInterfaceDescriptorSummary& iface) noexcept {
+  return (iface.interface_class == 0x06U && iface.interface_subclass == 0x01U) ||
+         iface.interface_class == 0x08U;
+}
+
+bool is_known_bluetooth_controller_vidpid(std::uint16_t vid,
+                                          std::uint16_t pid) noexcept {
+  // MediaTek RZ616 / MT7922 Bluetooth radio shares MediaTek's mobile VID
+  // (0x0E8D) and must never be probed or redirected via UsbDk.
+  return vid == 0x0E8DU && pid == 0x0616U;
+}
+
+}  // namespace
+
+AoaCandidateDecision evaluate_aoa_switch_candidate(
+    const AoaCandidateDescriptor& descriptor) {
+  AoaCandidateDecision decision;
+  decision.is_known_mobile_vid =
+      deskmate::platform::is_known_mobile_vendor(descriptor.vendor_id);
+
+  if (deskmate::platform::is_aoa_accessory(descriptor.vendor_id,
+                                           descriptor.product_id) ||
+      (descriptor.vendor_id == deskmate::platform::kHdcVendorId &&
+       descriptor.has_aoa_bulk_interface)) {
+    decision.reason = "already_accessory";
+    return decision;
+  }
+
+  bool has_explicit_bt = false;
+  bool has_any_wireless_class = (descriptor.device_class == 0xE0U);
+  bool has_rndis = false;
+  bool has_mtp_or_msc = false;
+  bool any_non_hid_or_hub = false;
+
+  if (is_explicit_bt_or_wusb_triplet(descriptor.device_class,
+                                     descriptor.device_subclass,
+                                     descriptor.device_protocol)) {
+    has_explicit_bt = true;
+  }
+
+  for (const auto& iface : descriptor.interfaces) {
+    if (is_adb_hdc_fastboot_triplet(iface)) {
+      decision.has_adb_or_hdc = true;
+    }
+    if (is_explicit_bt_or_wusb_triplet(iface.interface_class,
+                                       iface.interface_subclass,
+                                       iface.interface_protocol)) {
+      has_explicit_bt = true;
+    }
+    if (iface.interface_class == 0xE0U) {
+      has_any_wireless_class = true;
+    }
+    if (is_rndis_triplet(iface)) {
+      has_rndis = true;
+    }
+    if (is_mtp_ptp_or_msc_triplet(iface)) {
+      has_mtp_or_msc = true;
+    }
+    if (iface.interface_class != 0x03U && iface.interface_class != 0x09U) {
+      any_non_hid_or_hub = true;
+    }
+  }
+
+  // Exclude known Bluetooth adapters (e.g. MediaTek RZ616) and explicit
+  // Bluetooth/Wireless USB controllers before any vendor or UsbDk fallback.
+  if (is_known_bluetooth_controller_vidpid(descriptor.vendor_id,
+                                           descriptor.product_id) ||
+      has_explicit_bt) {
+    decision.is_wireless_or_bt = true;
+    decision.reason = "bluetooth_or_wireless_controller";
+    return decision;
+  }
+  if (has_any_wireless_class && !decision.has_adb_or_hdc && !has_rndis &&
+      !has_mtp_or_msc) {
+    decision.is_wireless_or_bt = true;
+    decision.reason = "wireless_controller_unverified";
+    return decision;
+  }
+
+  // Pure USB hubs and HID-only peripherals are never AOA switch targets.
+  if (descriptor.device_class == 0x09U ||
+      (descriptor.config_descriptor_available &&
+       !descriptor.interfaces.empty() && !any_non_hid_or_hub)) {
+    decision.is_hid_or_hub_only = true;
+    decision.reason = "hid_or_hub_only";
+    return decision;
+  }
+
+  if (deskmate::platform::is_aoa_hdc_candidate(descriptor.vendor_id,
+                                               descriptor.product_id) ||
+      decision.has_adb_or_hdc) {
+    decision.allow_probe = true;
+    decision.allow_usbdk_takeover = true;
+    decision.reason = "adb_or_hdc";
+    return decision;
+  }
+
+  if (!decision.is_known_mobile_vid) {
+    decision.reason = "unknown_vendor";
+    return decision;
+  }
+
+  // Known mobile vendor without readable/complete config descriptor evidence:
+  // allow normal WinUSB probing, but forbid automatic UsbDk takeover to avoid
+  // resetting unrelated composite/wireless peripherals sharing the same VID.
+  if (!descriptor.config_descriptor_available ||
+      descriptor.interfaces.empty()) {
+    decision.allow_probe = true;
+    decision.allow_usbdk_takeover = false;
+    decision.reason = "known_vid_missing_config_descriptor";
+    return decision;
+  }
+
+  decision.allow_probe = true;
+  decision.allow_usbdk_takeover = true;
+  decision.reason = "known_mobile_vendor_with_descriptor";
+  return decision;
+}
+
+AoaTargetMatchResult select_aoa_switch_target_index(
+    const std::vector<AoaTargetMatchCandidate>& candidates,
+    std::uint16_t expected_vid, std::uint16_t expected_pid,
+    std::uint8_t expected_bus, std::uint8_t expected_address,
+    std::string_view expected_port_path, bool allow_vidpid_fallback) {
+  AoaTargetMatchResult result;
+  const std::string expected_suffix = port_suffix_view(expected_port_path);
+
+  std::vector<std::size_t> port_matches;
+  std::vector<std::size_t> addr_no_conflict_matches;
+  std::vector<std::size_t> addr_port_conflicts;
+  std::vector<std::size_t> full_port_conflicts;
+  std::vector<std::size_t> cross_backend_port_conflicts;
+  std::vector<std::size_t> suffix_matches;
+  std::vector<std::size_t> vidpid_matches;
+
+  // Collect every candidate before deciding so enumeration order can never
+  // cause a conflicting bus/address match to shadow an exact physical port.
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const auto& cand = candidates[i];
+    if (cand.vendor_id != expected_vid || cand.product_id != expected_pid) {
+      continue;
+    }
+    const bool match_port =
+        (!expected_port_path.empty() && cand.port_path == expected_port_path);
+    const bool match_addr =
+        (cand.bus == expected_bus && cand.address == expected_address);
+    const bool port_conflict =
+        (!expected_port_path.empty() && !cand.port_path.empty() &&
+         cand.port_path != expected_port_path);
+    const std::string cand_suffix = port_suffix_view(cand.port_path);
+    const bool match_suffix =
+        (!expected_suffix.empty() && !cand_suffix.empty() &&
+         cand_suffix == expected_suffix);
+    const bool cross_port_conflict = (port_conflict && !match_suffix);
+
+    if (match_port) {
+      port_matches.push_back(i);
+    }
+    if (port_conflict) {
+      full_port_conflicts.push_back(i);
+    }
+    if (match_addr) {
+      if (port_conflict) {
+        addr_port_conflicts.push_back(i);
+      } else {
+        addr_no_conflict_matches.push_back(i);
+      }
+    }
+    if (allow_vidpid_fallback) {
+      vidpid_matches.push_back(i);
+      if (match_suffix) {
+        suffix_matches.push_back(i);
+      } else if (cross_port_conflict) {
+        cross_backend_port_conflicts.push_back(i);
+      }
+    }
+  }
+
+  // 1. Unique exact full physical port match always wins over bus/addr.
+  if (port_matches.size() == 1U) {
+    result.index = port_matches.front();
+    result.reason = "exact_port";
+    return result;
+  }
+  if (port_matches.size() > 1U) {
+    result.ambiguous = true;
+    result.reason = "ambiguous_port";
+    return result;
+  }
+
+  // 2. Exact bus/address only succeeds when unique and free of port conflicts.
+  if (!addr_no_conflict_matches.empty()) {
+    if (addr_no_conflict_matches.size() == 1U && addr_port_conflicts.empty()) {
+      result.index = addr_no_conflict_matches.front();
+      result.reason = "exact_bus_addr";
+      return result;
+    }
+    result.ambiguous = true;
+    result.reason = "ambiguous_bus_addr_conflict";
+    return result;
+  }
+
+  if (!allow_vidpid_fallback) {
+    if (!addr_port_conflicts.empty() || !full_port_conflicts.empty()) {
+      result.ambiguous = true;
+      result.reason = "port_conflict";
+    } else {
+      result.reason = "not_found";
+    }
+    return result;
+  }
+
+  // 3. Cross-backend fallback (e.g. WinUSB -> UsbDk): require a unique port
+  //    suffix match; never fall back to VID/PID alone when any candidate has
+  //    a known port conflict (even if bus/address also changed or only one
+  //    candidate remains).
+  if (!suffix_matches.empty()) {
+    if (suffix_matches.size() == 1U) {
+      result.index = suffix_matches.front();
+      result.reason = "unique_port_suffix";
+      return result;
+    }
+    result.ambiguous = true;
+    result.reason = "ambiguous_port_suffix";
+    return result;
+  }
+  if (!addr_port_conflicts.empty() || !cross_backend_port_conflicts.empty()) {
+    result.ambiguous = true;
+    result.reason = "port_conflict";
+    return result;
+  }
+
+  if (vidpid_matches.size() == 1U) {
+    result.index = vidpid_matches.front();
+    result.reason = "unique_vid_pid";
+    return result;
+  }
+  if (vidpid_matches.size() > 1U) {
+    result.ambiguous = true;
+    result.reason = "ambiguous_vid_pid";
+    return result;
+  }
+
+  result.reason = "not_found";
+  return result;
+}
+
+bool try_open_aoa_switch_target(
+    const std::vector<AoaTargetMatchCandidate>& candidates,
+    const std::vector<AoaCandidateDescriptor>& descriptors,
+    std::uint16_t expected_vid, std::uint16_t expected_pid,
+    std::uint8_t expected_bus, std::uint8_t expected_address,
+    std::string_view expected_port_path, bool candidate_allow_usbdk,
+    bool is_usbdk_backend, bool allow_vidpid_fallback,
+    const std::function<bool(std::size_t index)>& open_fn,
+    std::string& reason_out) {
+  if (is_usbdk_backend && !candidate_allow_usbdk) {
+    reason_out = "candidate_usbdk_forbidden";
+    return false;
+  }
+  const auto match = select_aoa_switch_target_index(
+      candidates, expected_vid, expected_pid, expected_bus, expected_address,
+      expected_port_path, allow_vidpid_fallback);
+  if (!match.index.has_value() || *match.index >= descriptors.size()) {
+    reason_out = match.reason.empty() ? "not_found" : match.reason;
+    return false;
+  }
+  const auto decision = evaluate_aoa_switch_candidate(descriptors[*match.index]);
+  if (!decision.allow_probe ||
+      (is_usbdk_backend && !decision.allow_usbdk_takeover)) {
+    reason_out = decision.reason;
+    return false;
+  }
+  if (!open_fn) {
+    reason_out = "no_open_fn";
+    return false;
+  }
+  reason_out = "ok";
+  return open_fn(*match.index);
+}
+
+std::string make_aoa_cooldown_key(std::uint16_t vendor_id,
+                                  std::uint16_t product_id,
+                                  std::string_view serial,
+                                  std::string_view port_path,
+                                  std::uint8_t bus, std::uint8_t address) {
+  auto trim_view = [](std::string_view sv) {
+    while (!sv.empty() &&
+           std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+  char vp[16]{};
+  std::snprintf(vp, sizeof(vp), "%04x:%04x", vendor_id, product_id);
+  const std::string_view trimmed_serial = trim_view(serial);
+  if (!trimmed_serial.empty()) {
+    return std::string("vp:") + vp + "|sn:" + std::string(trimmed_serial);
+  }
+  const std::string_view trimmed_port = trim_view(port_path);
+  if (!trimmed_port.empty()) {
+    return std::string("vp:") + vp + "|port:" + std::string(trimmed_port);
+  }
+  return std::string("vp:") + vp + "|busaddr:" + std::to_string(bus) + ":" +
+         std::to_string(address);
+}
+
+bool AoaCooldownTracker::is_in_cooldown(const std::string& key,
+                                        std::int64_t now_ms) const {
+  const auto it = switch_cooldown_until_ms_.find(key);
+  if (it != switch_cooldown_until_ms_.end() && now_ms < it->second) {
+    return true;
+  }
+  const auto uit = unsupported_until_ms_.find(key);
+  return uit != unsupported_until_ms_.end() && now_ms < uit->second;
+}
+
+void AoaCooldownTracker::record_switch_cooldown(const std::string& key,
+                                                std::int64_t now_ms,
+                                                std::int64_t duration_ms) {
+  switch_cooldown_until_ms_[key] = now_ms + duration_ms;
+  last_seen_ms_[key] = now_ms;
+}
+
+std::uint32_t AoaCooldownTracker::record_protocol_failure(
+    const std::string& key, const std::string& label, std::int64_t now_ms,
+    std::int64_t& backoff_ms_out) {
+  const std::uint32_t failures = ++protocol_failure_counts_[key];
+  suspected_labels_[key] = label;
+  backoff_ms_out = (failures < 2U) ? kFirstUnsupportedBackoffMs
+                                   : kRepeatedUnsupportedBackoffMs;
+  unsupported_until_ms_[key] = now_ms + backoff_ms_out;
+  last_seen_ms_[key] = now_ms;
+  return failures;
+}
+
+void AoaCooldownTracker::clear_protocol_failure(const std::string& key) {
+  unsupported_until_ms_.erase(key);
+  protocol_failure_counts_.erase(key);
+  suspected_labels_.erase(key);
+  if (switch_cooldown_until_ms_.count(key) == 0) {
+    last_seen_ms_.erase(key);
+  }
+}
+
+void AoaCooldownTracker::record_success(const std::string& key) {
+  clear_protocol_failure(key);
+}
+
+void AoaCooldownTracker::clear_switch_cooldown(const std::string& key) {
+  switch_cooldown_until_ms_.erase(key);
+  if (unsupported_until_ms_.count(key) == 0 &&
+      protocol_failure_counts_.count(key) == 0) {
+    last_seen_ms_.erase(key);
+  }
+}
+
+void AoaCooldownTracker::record_switch_started(
+    const std::string& key, std::int64_t now_ms, std::int64_t duration_ms,
+    const std::string& secondary_key) {
+  clear_protocol_failure(key);
+  record_switch_cooldown(key, now_ms, duration_ms);
+  if (!secondary_key.empty() && secondary_key != key) {
+    clear_protocol_failure(secondary_key);
+    record_switch_cooldown(secondary_key, now_ms, duration_ms);
+  }
+}
+
+AoaSwitchOutcome execute_aoa_switch_flow(
+    const AoaSwitchCandidateMeta& candidate, AoaCooldownTracker& tracker,
+    const MonotonicClockMsFn& now_ms_fn, bool usbdk_available,
+    const std::function<AoaSwitchBackendAttempt()>& try_winusb,
+    const std::function<AoaSwitchBackendAttempt()>& try_usbdk,
+    std::mutex* tracker_mutex) {
+  AoaSwitchOutcome out;
+  out.pre_key = make_aoa_cooldown_key(candidate.vendor_id, candidate.product_id,
+                                      candidate.serial, candidate.port_path,
+                                      candidate.bus, candidate.address);
+  out.final_key = out.pre_key;
+  if (candidate.in_accessory_mode) {
+    return out;
+  }
+
+  auto read_now_ms = [&]() -> std::int64_t {
+    return now_ms_fn ? now_ms_fn() : 0;
+  };
+  auto with_tracker = [&](const auto& fn) {
+    if (tracker_mutex != nullptr) {
+      std::lock_guard lock(*tracker_mutex);
+      return fn(tracker);
+    }
+    return fn(tracker);
+  };
+
+  // Sample entry time once to check active cooldown without holding the mutex
+  // across subsequent synchronous USB I/O.
+  const std::int64_t entry_now_ms = read_now_ms();
+  if (with_tracker([&](AoaCooldownTracker& t) {
+        return t.is_in_cooldown(out.pre_key, entry_now_ms);
+      })) {
+    out.skipped_cooldown = true;
+    return out;
+  }
+
+  auto finish_success = [&](const AoaSwitchBackendAttempt& attempt,
+                            bool used_usbdk) -> AoaSwitchOutcome {
+    const std::string final_serial = !attempt.enriched_serial.empty()
+                                         ? attempt.enriched_serial
+                                         : candidate.serial;
+    out.final_key = make_aoa_cooldown_key(
+        candidate.vendor_id, candidate.product_id, final_serial,
+        candidate.port_path, candidate.bus, candidate.address);
+    // Re-sample clock after synchronous START succeeds so slow USB I/O never
+    // shortens the 8000 ms protection window, and apply the exact same
+    // completion timestamp to both pre_key and enriched final_key.
+    const std::int64_t completed_now_ms = read_now_ms();
+    with_tracker([&](AoaCooldownTracker& t) {
+      t.record_switch_started(out.pre_key, completed_now_ms,
+                              AoaCooldownTracker::kSwitchSuccessCooldownMs,
+                              out.final_key);
+      return 0;
+    });
+    out.switched = true;
+    out.used_usbdk = used_usbdk;
+    return out;
+  };
+
+  AoaSwitchBackendAttempt winusb =
+      try_winusb ? try_winusb() : AoaSwitchBackendAttempt{};
+  if (winusb.switched) {
+    return finish_success(winusb, false);
+  }
+  if (!winusb.found) {
+    out.error = winusb.error;
+    out.backoff_branch = "not_found";
+    out.backoff_ms = 2000;
+    const std::int64_t failed_now_ms = read_now_ms();
+    with_tracker([&](AoaCooldownTracker& t) {
+      t.record_switch_cooldown(out.pre_key, failed_now_ms, out.backoff_ms);
+      return 0;
+    });
+    return out;
+  }
+
+  bool driver_open_error = winusb.driver_open_error;
+  bool unsupported = winusb.unsupported;
+  bool busy = winusb.busy;
+  int final_open_rc = winusb.open_rc;
+  std::string error = winusb.error;
+
+  if (!busy && candidate.allow_usbdk_takeover &&
+      (driver_open_error || unsupported) && usbdk_available && try_usbdk) {
+    AoaSwitchBackendAttempt usbdk = try_usbdk();
+    if (usbdk.switched) {
+      return finish_success(usbdk, true);
+    }
+    if (!usbdk.error.empty()) {
+      error = usbdk.error;
+    }
+    if (usbdk.found || !usbdk.error.empty()) {
+      driver_open_error = usbdk.driver_open_error;
+      unsupported = usbdk.unsupported;
+      final_open_rc = usbdk.open_rc;
+    }
+    busy = busy || usbdk.busy;
+  }
+
+  out.error = error;
+  out.final_open_rc = final_open_rc;
+  const std::int64_t failed_now_ms = read_now_ms();
+
+  if (busy) {
+    out.port_busy = true;
+    out.backoff_branch = "busy";
+    out.backoff_ms = 2000;
+    with_tracker([&](AoaCooldownTracker& t) {
+      t.record_switch_cooldown(out.pre_key, failed_now_ms, out.backoff_ms);
+      return 0;
+    });
+    return out;
+  }
+
+  if (driver_open_error) {
+    out.driver_missing = true;
+    out.backoff_branch = "driver_open_error";
+    out.backoff_ms = 3000;
+    with_tracker([&](AoaCooldownTracker& t) {
+      t.record_switch_cooldown(out.pre_key, failed_now_ms, out.backoff_ms);
+      return 0;
+    });
+    return out;
+  }
+
+  if (unsupported) {
+    out.protocol_unsupported = true;
+    out.backoff_branch = "protocol_unsupported";
+    out.backoff_ms = AoaCooldownTracker::kFirstUnsupportedBackoffMs;
+    out.protocol_failures = with_tracker([&](AoaCooldownTracker& t) {
+      return t.record_protocol_failure(out.pre_key, candidate.display_label,
+                                       failed_now_ms, out.backoff_ms);
+    });
+    return out;
+  }
+
+  out.backoff_branch = "generic";
+  out.backoff_ms = 2000;
+  with_tracker([&](AoaCooldownTracker& t) {
+    t.record_switch_cooldown(out.pre_key, failed_now_ms, out.backoff_ms);
+    return 0;
+  });
+  return out;
+}
+
+AoaSwitchOutcome execute_aoa_switch_flow(
+    const AoaSwitchCandidateMeta& candidate, AoaCooldownTracker& tracker,
+    std::int64_t now_ms, bool usbdk_available,
+    const std::function<AoaSwitchBackendAttempt()>& try_winusb,
+    const std::function<AoaSwitchBackendAttempt()>& try_usbdk,
+    std::mutex* tracker_mutex) {
+  return execute_aoa_switch_flow(
+      candidate, tracker, [now_ms]() { return now_ms; }, usbdk_available,
+      try_winusb, try_usbdk, tracker_mutex);
+}
+
+void AoaCooldownTracker::prune(
+    const std::unordered_set<std::string>& active_keys, std::int64_t now_ms) {
+  for (const auto& key : active_keys) {
+    last_seen_ms_[key] = now_ms;
+  }
+  for (auto it = switch_cooldown_until_ms_.begin();
+       it != switch_cooldown_until_ms_.end();) {
+    if (now_ms >= it->second) {
+      it = switch_cooldown_until_ms_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = protocol_failure_counts_.begin();
+       it != protocol_failure_counts_.end();) {
+    if (active_keys.count(it->first) != 0) {
+      ++it;
+      continue;
+    }
+    const auto seen_it = last_seen_ms_.find(it->first);
+    const auto until_it = unsupported_until_ms_.find(it->first);
+    const bool recently_seen =
+        seen_it != last_seen_ms_.end() &&
+        (now_ms - seen_it->second) < kTransientAbsenceGraceMs;
+    const bool backoff_active =
+        until_it != unsupported_until_ms_.end() && now_ms < until_it->second;
+    if (recently_seen || backoff_active) {
+      ++it;
+      continue;
+    }
+    unsupported_until_ms_.erase(it->first);
+    suspected_labels_.erase(it->first);
+    last_seen_ms_.erase(it->first);
+    it = protocol_failure_counts_.erase(it);
+  }
+  // Evict orphaned last_seen timestamps for keys with no active cooldown or
+  // protocol-failure tracking so long-running hosts do not leak memory.
+  for (auto it = last_seen_ms_.begin(); it != last_seen_ms_.end();) {
+    if (active_keys.count(it->first) != 0 ||
+        switch_cooldown_until_ms_.count(it->first) != 0 ||
+        unsupported_until_ms_.count(it->first) != 0 ||
+        protocol_failure_counts_.count(it->first) != 0) {
+      ++it;
+    } else {
+      it = last_seen_ms_.erase(it);
+    }
+  }
+}
+
+std::pair<std::uint32_t, std::string>
+AoaCooldownTracker::max_protocol_failure_info() const {
+  std::uint32_t best_count = 0;
+  std::string best_label;
+  for (const auto& [key, count] : protocol_failure_counts_) {
+    if (count > best_count) {
+      best_count = count;
+      const auto lit = suspected_labels_.find(key);
+      if (lit != suspected_labels_.end()) {
+        best_label = lit->second;
+      }
+    }
+  }
+  return {best_count, best_label};
+}
+
+void AoaCooldownTracker::clear() {
+  switch_cooldown_until_ms_.clear();
+  unsupported_until_ms_.clear();
+  protocol_failure_counts_.clear();
+  suspected_labels_.clear();
+  last_seen_ms_.clear();
 }
 
 }  // namespace deskmate::windows

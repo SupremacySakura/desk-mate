@@ -33,6 +33,9 @@
 #ifndef WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
 #define WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS 2
 #endif
+#else
+#include <cerrno>
+#include <csignal>
 #endif
 
 namespace deskmate::windows {
@@ -45,17 +48,113 @@ std::string to_lower_ascii_str(std::string s) {
   return s;
 }
 
+#ifndef _WIN32
 bool starts_with_str(const std::string& s, const char* prefix) {
   const std::size_t len = std::strlen(prefix);
   return s.size() >= len && s.compare(0, len, prefix) == 0;
 }
+#endif
 
 bool ends_with_str(const std::string& s, const char* suffix) {
   const std::size_t len = std::strlen(suffix);
   return s.size() >= len && s.compare(s.size() - len, len, suffix) == 0;
 }
 
-bool is_legacy_app_dir_filename(const std::string& lower_name) {
+#ifdef _WIN32
+std::string wide_to_utf8_early(const std::wstring& text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int needed = WideCharToMultiByte(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+      nullptr, nullptr);
+  if (needed <= 0) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                      out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+std::wstring to_lower_ascii_wstr(std::wstring s) {
+  for (wchar_t& ch : s) {
+    if (ch >= L'A' && ch <= L'Z') {
+      ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+  }
+  return s;
+}
+
+bool starts_with_wstr(std::wstring_view s, std::wstring_view prefix) {
+  return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+bool ends_with_wstr(std::wstring_view s, std::wstring_view suffix) {
+  return s.size() >= suffix.size() &&
+         s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_legacy_app_dir_filename(const std::filesystem::path& filename) {
+  const std::wstring lower_name = to_lower_ascii_wstr(filename.native());
+  if ((starts_with_wstr(lower_name, L"deskmate") ||
+       starts_with_wstr(lower_name, L"\u684C\u4F34\u526F\u5C4F")) &&
+      (ends_with_wstr(lower_name, L".old") ||
+       ends_with_wstr(lower_name, L".bak"))) {
+    return true;
+  }
+  if (starts_with_wstr(lower_name, L"deskmatehost-v") &&
+      ends_with_wstr(lower_name, L".exe")) {
+    return true;
+  }
+  if ((starts_with_wstr(lower_name, L"deskmate-v") &&
+       lower_name.find(L"-windows-") != std::wstring::npos &&
+       ends_with_wstr(lower_name, L".zip")) ||
+      (starts_with_wstr(lower_name, L"deskmate-windows-host-") &&
+       ends_with_wstr(lower_name, L".zip"))) {
+    return true;
+  }
+  return false;
+}
+
+bool parse_update_temp_dir_pid(const std::filesystem::path& filename,
+                               std::uint32_t& pid_out) {
+  pid_out = 0;
+  constexpr std::wstring_view kPrefix = L"DeskMateUpdate-";
+  const std::wstring& native_name = filename.native();
+  if (!starts_with_wstr(native_name, kPrefix)) {
+    return false;
+  }
+  const std::wstring_view suffix =
+      std::wstring_view(native_name).substr(kPrefix.size());
+  // Only accept a non-empty pure decimal non-zero uint32 PID; empty,
+  // non-numeric, zero, or overflowing suffixes must never be deleted.
+  if (suffix.empty()) {
+    return false;
+  }
+  std::uint64_t parsed = 0;
+  for (wchar_t ch : suffix) {
+    if (ch < L'0' || ch > L'9') {
+      return false;
+    }
+    parsed = parsed * 10ULL + static_cast<std::uint64_t>(ch - L'0');
+    if (parsed > std::numeric_limits<std::uint32_t>::max()) {
+      return false;
+    }
+  }
+  if (parsed == 0) {
+    return false;
+  }
+  pid_out = static_cast<std::uint32_t>(parsed);
+  return true;
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+  return wide_to_utf8_early(path.native());
+}
+#else
+bool is_legacy_app_dir_filename(const std::filesystem::path& filename) {
+  const std::string lower_name = to_lower_ascii_str(filename.string());
   if ((starts_with_str(lower_name, "deskmate") ||
        starts_with_str(lower_name, "桌伴副屏")) &&
       (ends_with_str(lower_name, ".old") || ends_with_str(lower_name, ".bak"))) {
@@ -75,35 +174,99 @@ bool is_legacy_app_dir_filename(const std::string& lower_name) {
   return false;
 }
 
+bool parse_update_temp_dir_pid(const std::filesystem::path& filename,
+                               std::uint32_t& pid_out) {
+  pid_out = 0;
+  constexpr std::string_view kPrefix = "DeskMateUpdate-";
+  const std::string fname = filename.string();
+  if (fname.size() < kPrefix.size() ||
+      fname.compare(0, kPrefix.size(), kPrefix) != 0) {
+    return false;
+  }
+  const std::string_view suffix =
+      std::string_view(fname).substr(kPrefix.size());
+  if (suffix.empty()) {
+    return false;
+  }
+  std::uint64_t parsed = 0;
+  for (char ch : suffix) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    parsed = parsed * 10ULL + static_cast<std::uint64_t>(ch - '0');
+    if (parsed > std::numeric_limits<std::uint32_t>::max()) {
+      return false;
+    }
+  }
+  if (parsed == 0) {
+    return false;
+  }
+  pid_out = static_cast<std::uint32_t>(parsed);
+  return true;
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+  return path.string();
+}
+#endif
+
 std::uint64_t directory_size_bytes(const std::filesystem::path& dir) {
-  std::error_code ec;
   std::uint64_t total = 0;
-  for (const auto& entry :
-       std::filesystem::recursive_directory_iterator(dir, ec)) {
-    if (entry.is_regular_file(ec)) {
-      const auto sz = entry.file_size(ec);
-      if (!ec) {
-        total += sz;
+  try {
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    const std::filesystem::recursive_directory_iterator end;
+    if (ec) {
+      return 0;
+    }
+    while (it != end) {
+      std::error_code entry_ec;
+      if (it->is_regular_file(entry_ec) && !entry_ec) {
+        const auto sz = it->file_size(entry_ec);
+        if (!entry_ec) {
+          total += sz;
+        }
+      }
+      it.increment(ec);
+      if (ec) {
+        break;
       }
     }
+  } catch (const std::exception&) {
+    return total;
   }
   return total;
 }
 
-bool is_pid_alive_os(std::uint32_t pid) {
+UpdateProcessState query_process_state_os(std::uint32_t pid) {
   if (pid == 0) {
-    return false;
+    return UpdateProcessState::Unknown;
   }
 #ifdef _WIN32
   HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
   if (proc == nullptr) {
-    return false;
+    // Only ERROR_INVALID_PARAMETER confirms the PID no longer exists; access
+    // denied or any other error leaves liveness unknown and must skip deletion.
+    return GetLastError() == ERROR_INVALID_PARAMETER
+               ? UpdateProcessState::Exited
+               : UpdateProcessState::Unknown;
   }
   const DWORD wait = WaitForSingleObject(proc, 0);
   CloseHandle(proc);
-  return wait == WAIT_TIMEOUT;
+  if (wait == WAIT_OBJECT_0) {
+    return UpdateProcessState::Exited;
+  }
+  if (wait == WAIT_TIMEOUT) {
+    return UpdateProcessState::Alive;
+  }
+  return UpdateProcessState::Unknown;
 #else
-  return false;
+  if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+    return UpdateProcessState::Alive;
+  }
+  return errno == ESRCH ? UpdateProcessState::Exited
+                        : UpdateProcessState::Unknown;
 #endif
 }
 
@@ -916,35 +1079,49 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path,
 
   std::thread([target, current_exe, wait_pid,
                on_done = std::move(on_done)]() {
-    if (wait_pid != 0) {
-      HANDLE old_proc = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
-      if (old_proc != nullptr) {
-        WaitForSingleObject(old_proc, 15000);
-        CloseHandle(old_proc);
-      }
-    }
-    if (!target.empty()) {
-      std::error_code ec;
-      if (std::filesystem::exists(target, ec)) {
-        for (int i = 0; i < 60; ++i) {
-          if (DeleteFileW(target.c_str()) != FALSE) {
-            break;
-          }
-          if (GetLastError() == ERROR_ACCESS_DENIED) {
-            break;
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    try {
+      if (wait_pid != 0) {
+        HANDLE old_proc = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
+        if (old_proc != nullptr) {
+          WaitForSingleObject(old_proc, 15000);
+          CloseHandle(old_proc);
         }
       }
-    }
-    if (!current_exe.empty()) {
-      std::error_code ec;
-      const auto tmp = std::filesystem::temp_directory_path(ec);
-      (void)cleanup_legacy_update_files_in_dirs(
-          current_exe.parent_path(), current_exe, tmp, GetCurrentProcessId());
+      if (!target.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(target, ec) && !ec) {
+          for (int i = 0; i < 60; ++i) {
+            if (DeleteFileW(target.c_str()) != FALSE) {
+              break;
+            }
+            if (GetLastError() == ERROR_ACCESS_DENIED) {
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+          }
+        }
+      }
+      if (!current_exe.empty()) {
+        std::error_code ec;
+        auto tmp = std::filesystem::temp_directory_path(ec);
+        if (ec) {
+          tmp.clear();
+        }
+        (void)cleanup_legacy_update_files_in_dirs(
+            current_exe.parent_path(), current_exe, tmp, GetCurrentProcessId());
+      }
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "cleanup_old_executable_if_present failed: %s\n",
+                   ex.what());
+    } catch (...) {
+      std::fprintf(stderr,
+                   "cleanup_old_executable_if_present failed: unknown error\n");
     }
     if (on_done) {
-      on_done();
+      try {
+        on_done();
+      } catch (...) {
+      }
     }
   }).detach();
 #else
@@ -959,83 +1136,89 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path,
 std::vector<LegacyUpdateArtifact> scan_legacy_update_files_in_dirs(
     const std::filesystem::path& app_dir,
     const std::filesystem::path& current_exe_path,
-    const std::filesystem::path& temp_dir, std::uint32_t current_pid) {
+    const std::filesystem::path& temp_dir, std::uint32_t current_pid,
+    const ProcessStateQueryFn& process_state_query) {
   std::vector<LegacyUpdateArtifact> found;
-  std::error_code ec;
+  try {
+    std::error_code ec;
 
-  std::filesystem::path canonical_cur;
-  if (!current_exe_path.empty()) {
-    canonical_cur = std::filesystem::weakly_canonical(current_exe_path, ec);
-    if (ec) {
-      canonical_cur = current_exe_path;
-      ec.clear();
-    }
-  }
-
-  if (!app_dir.empty() && std::filesystem::is_directory(app_dir, ec)) {
-    for (const auto& entry :
-         std::filesystem::directory_iterator(app_dir, ec)) {
-      if (!entry.is_regular_file(ec)) {
-        continue;
-      }
-      if (!canonical_cur.empty()) {
-        std::error_code cmp_ec;
-        auto cand = std::filesystem::weakly_canonical(entry.path(), cmp_ec);
-        if (cmp_ec) {
-          cand = entry.path();
-        }
-        if (cand == canonical_cur) {
-          continue;
-        }
-      }
-#ifdef _WIN32
-      const std::string lower_name = to_lower_ascii_str(
-          wide_to_utf8(entry.path().filename().wstring()));
-#else
-      const std::string lower_name =
-          to_lower_ascii_str(entry.path().filename().string());
-#endif
-      if (is_legacy_app_dir_filename(lower_name)) {
-        const auto sz = entry.file_size(ec);
-#ifdef _WIN32
-        found.push_back(
-            {wide_to_utf8(entry.path().wstring()), ec ? 0ULL : sz, false});
-#else
-        found.push_back(
-            {entry.path().string(), ec ? 0ULL : sz, false});
-#endif
+    std::filesystem::path canonical_cur;
+    if (!current_exe_path.empty()) {
+      canonical_cur = std::filesystem::weakly_canonical(current_exe_path, ec);
+      if (ec) {
+        canonical_cur = current_exe_path;
         ec.clear();
       }
     }
-  }
 
-  ec.clear();
-  if (!temp_dir.empty() && std::filesystem::is_directory(temp_dir, ec)) {
-    for (const auto& entry :
-         std::filesystem::directory_iterator(temp_dir, ec)) {
-      if (!entry.is_directory(ec)) {
-        continue;
+    if (!app_dir.empty() && std::filesystem::is_directory(app_dir, ec) && !ec) {
+      std::filesystem::directory_iterator it(
+          app_dir, std::filesystem::directory_options::skip_permission_denied,
+          ec);
+      const std::filesystem::directory_iterator end;
+      while (!ec && it != end) {
+        try {
+          std::error_code entry_ec;
+          const auto& entry_path = it->path();
+          if (it->is_regular_file(entry_ec) && !entry_ec) {
+            bool is_current = false;
+            if (!canonical_cur.empty()) {
+              std::error_code cmp_ec;
+              auto cand = std::filesystem::weakly_canonical(entry_path, cmp_ec);
+              if (cmp_ec) {
+                cand = entry_path;
+              }
+              is_current = (cand == canonical_cur);
+            }
+            if (!is_current &&
+                is_legacy_app_dir_filename(entry_path.filename())) {
+              std::error_code sz_ec;
+              const auto sz = it->file_size(sz_ec);
+              found.push_back({entry_path, sz_ec ? 0ULL : sz, false});
+            }
+          }
+        } catch (const std::exception&) {
+          // Skip unreadable or vanishing entries without aborting the scan.
+        }
+        it.increment(ec);
       }
-      const std::string fname = entry.path().filename().string();
-      if (!starts_with_str(fname, "DeskMateUpdate-")) {
-        continue;
-      }
-      const std::string suffix = fname.substr(std::strlen("DeskMateUpdate-"));
-      std::uint32_t dir_pid = 0;
-      if (!suffix.empty() &&
-          std::all_of(suffix.begin(), suffix.end(), [](unsigned char c) {
-            return std::isdigit(c) != 0;
-          })) {
-        dir_pid = static_cast<std::uint32_t>(std::strtoul(suffix.c_str(), nullptr, 10));
-      }
-      if (dir_pid != 0 &&
-          ((current_pid != 0 && dir_pid == current_pid) ||
-           is_pid_alive_os(dir_pid))) {
-        continue;
-      }
-      found.push_back({entry.path().string(),
-                       directory_size_bytes(entry.path()), true});
     }
+
+    ec.clear();
+    if (!temp_dir.empty() && std::filesystem::is_directory(temp_dir, ec) &&
+        !ec) {
+      std::filesystem::directory_iterator it(
+          temp_dir, std::filesystem::directory_options::skip_permission_denied,
+          ec);
+      const std::filesystem::directory_iterator end;
+      while (!ec && it != end) {
+        try {
+          std::error_code entry_ec;
+          const auto& entry_path = it->path();
+          if (it->is_directory(entry_ec) && !entry_ec) {
+            std::uint32_t dir_pid = 0;
+            if (parse_update_temp_dir_pid(entry_path.filename(), dir_pid)) {
+              const bool is_self = (current_pid != 0 && dir_pid == current_pid);
+              const UpdateProcessState proc_state =
+                  is_self ? UpdateProcessState::Alive
+                          : (process_state_query
+                                 ? process_state_query(dir_pid)
+                                 : query_process_state_os(dir_pid));
+              if (proc_state == UpdateProcessState::Exited) {
+                found.push_back(
+                    {entry_path, directory_size_bytes(entry_path), true});
+              }
+            }
+          }
+        } catch (const std::exception&) {
+          // Skip unreadable or vanishing entries without aborting the scan.
+        }
+        it.increment(ec);
+      }
+    }
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "scan_legacy_update_files_in_dirs failed: %s\n",
+                 ex.what());
   }
 
   return found;
@@ -1044,25 +1227,37 @@ std::vector<LegacyUpdateArtifact> scan_legacy_update_files_in_dirs(
 LegacyCleanupSummary cleanup_legacy_update_files_in_dirs(
     const std::filesystem::path& app_dir,
     const std::filesystem::path& current_exe_path,
-    const std::filesystem::path& temp_dir, std::uint32_t current_pid) {
-  const auto artifacts = scan_legacy_update_files_in_dirs(
-      app_dir, current_exe_path, temp_dir, current_pid);
+    const std::filesystem::path& temp_dir, std::uint32_t current_pid,
+    const ProcessStateQueryFn& process_state_query) {
   LegacyCleanupSummary summary;
-  summary.scanned_count = artifacts.size();
-  for (const auto& item : artifacts) {
-    summary.scanned_bytes += item.size_bytes;
-    std::error_code ec;
-    if (item.is_directory) {
-      std::filesystem::remove_all(item.path, ec);
-    } else {
-      std::filesystem::remove(item.path, ec);
+  try {
+    const auto artifacts = scan_legacy_update_files_in_dirs(
+        app_dir, current_exe_path, temp_dir, current_pid, process_state_query);
+    summary.scanned_count = artifacts.size();
+    for (const auto& item : artifacts) {
+      summary.scanned_bytes += item.size_bytes;
+      try {
+        std::error_code ec;
+        if (item.is_directory) {
+          std::filesystem::remove_all(item.path, ec);
+        } else {
+          std::filesystem::remove(item.path, ec);
+        }
+        if (!ec) {
+          ++summary.deleted_count;
+          summary.freed_bytes += item.size_bytes;
+        } else {
+          ++summary.failed_count;
+        }
+      } catch (const std::exception&) {
+        ++summary.failed_count;
+      }
     }
-    if (!ec) {
-      ++summary.deleted_count;
-      summary.freed_bytes += item.size_bytes;
-    } else {
-      ++summary.failed_count;
-    }
+  } catch (const std::exception& ex) {
+    ++summary.failed_count;
+    summary.message =
+        std::string("清理旧文件时发生异常：") + ex.what();
+    return summary;
   }
   if (summary.scanned_count == 0) {
     summary.message = "未发现旧版本或临时更新残留";
@@ -1080,37 +1275,56 @@ LegacyCleanupSummary cleanup_legacy_update_files_in_dirs(
 
 void UpdateManager::refresh_legacy_artifacts() {
 #ifdef _WIN32
-  wchar_t exe_buf[MAX_PATH]{};
-  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-  if (len == 0 || len >= MAX_PATH) {
-    return;
+  try {
+    wchar_t exe_buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+      return;
+    }
+    const std::filesystem::path current_exe(exe_buf);
+    std::error_code ec;
+    auto tmp = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+      tmp.clear();
+    }
+    const auto items = scan_legacy_update_files_in_dirs(
+        current_exe.parent_path(), current_exe, tmp, GetCurrentProcessId());
+    std::uint64_t total = 0;
+    for (const auto& it : items) {
+      total += it.size_bytes;
+    }
+    std::lock_guard lock(mutex_);
+    state_.legacy_file_count = items.size();
+    state_.legacy_total_bytes = total;
+  } catch (const std::exception& ex) {
+    std::lock_guard lock(mutex_);
+    state_.legacy_file_count = 0;
+    state_.legacy_total_bytes = 0;
+    state_.legacy_cleanup_message =
+        std::string("扫描旧文件时发生异常：") + ex.what();
   }
-  const std::filesystem::path current_exe(exe_buf);
-  std::error_code ec;
-  const auto items = scan_legacy_update_files_in_dirs(
-      current_exe.parent_path(), current_exe,
-      std::filesystem::temp_directory_path(ec), GetCurrentProcessId());
-  std::uint64_t total = 0;
-  for (const auto& it : items) {
-    total += it.size_bytes;
-  }
-  std::lock_guard lock(mutex_);
-  state_.legacy_file_count = items.size();
-  state_.legacy_total_bytes = total;
 #endif
 }
 
 LegacyCleanupSummary UpdateManager::cleanup_legacy_artifacts() {
   LegacyCleanupSummary summary;
 #ifdef _WIN32
-  wchar_t exe_buf[MAX_PATH]{};
-  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-  if (len > 0 && len < MAX_PATH) {
-    const std::filesystem::path current_exe(exe_buf);
-    std::error_code ec;
-    summary = cleanup_legacy_update_files_in_dirs(
-        current_exe.parent_path(), current_exe,
-        std::filesystem::temp_directory_path(ec), GetCurrentProcessId());
+  try {
+    wchar_t exe_buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+      const std::filesystem::path current_exe(exe_buf);
+      std::error_code ec;
+      auto tmp = std::filesystem::temp_directory_path(ec);
+      if (ec) {
+        tmp.clear();
+      }
+      summary = cleanup_legacy_update_files_in_dirs(
+          current_exe.parent_path(), current_exe, tmp, GetCurrentProcessId());
+    }
+  } catch (const std::exception& ex) {
+    ++summary.failed_count;
+    summary.message = std::string("清理旧文件时发生异常：") + ex.what();
   }
 #else
   summary.message = "仅 Windows 端支持本地旧版本文件清理";
@@ -1318,7 +1532,8 @@ bool parse_apply_update_args(int argc, const char* const* argv,
     error_out = "更新版本号格式无效";
     return false;
   }
-  if (install_locations_match(out.src_dir.string(), out.dst_dir.string())) {
+  if (install_locations_match(path_to_utf8(out.src_dir),
+                              path_to_utf8(out.dst_dir))) {
     error_out = "--src 与 --dst 不能指向同一目录";
     return false;
   }

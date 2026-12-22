@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/windows/aoa_links.hpp"
+#include "deskmate/windows/usb_onboarding.hpp"
 
 #include <array>
 #include <atomic>
@@ -139,6 +140,7 @@ struct ScannedUsbDevice {
   std::uint16_t vendor_id{};
   std::uint16_t product_id{};
   bool in_accessory_mode{};
+  bool allow_usbdk_takeover{false};
   std::string interfaces_summary;
 };
 
@@ -375,11 +377,16 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
     deskmate::platform::AoaIdentity identity;
     std::chrono::steady_clock::time_point expires_at;
   };
+  struct CachedPortIdentity {
+    deskmate::platform::AoaIdentity identity;
+    std::uint16_t vendor_id{};
+    std::uint16_t product_id{};
+  };
 
   void emit_log(const std::string& message) const;
   void remember_pre_switch_identity(
       const deskmate::platform::AoaIdentity& identity,
-      const std::string& cooldown_key);
+      std::uint16_t vendor_id, std::uint16_t product_id);
   void resolve_accessory_identity(
       deskmate::platform::AoaIdentity& identity) const;
 
@@ -392,16 +399,11 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
   mutable std::mutex cache_mutex_;
   std::unordered_map<std::string, deskmate::platform::AoaIdentity>
       hdc_identity_by_serial_;
-  std::unordered_map<std::string, deskmate::platform::AoaIdentity>
+  std::unordered_map<std::string, CachedPortIdentity>
       hdc_identity_by_port_;
   CachedIdentity last_switched_identity_{};
   [[maybe_unused]] bool has_last_switched_{false};
-  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
-      aoa_switch_cooldown_;
-  std::unordered_map<std::string, std::chrono::steady_clock::time_point>
-      aoa_unsupported_until_;
-  std::unordered_map<std::string, std::uint32_t> aoa_protocol_failure_counts_;
-  std::unordered_map<std::string, std::string> aoa_suspected_labels_;
+  AoaCooldownTracker cooldown_tracker_;
   std::chrono::steady_clock::time_point last_aoa_start_at_{};
 
   struct DegradedOutSlotRegistry {

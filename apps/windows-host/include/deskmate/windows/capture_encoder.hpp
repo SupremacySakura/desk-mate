@@ -2,6 +2,7 @@
 
 #include "deskmate/protocol.hpp"
 #include "deskmate/windows/color_convert.hpp"
+#include "deskmate/windows/display_path_planner.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,11 +16,15 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace deskmate::windows {
+
+inline constexpr std::string_view kStrictVirtualOutputUnavailable =
+    "strict_virtual_output_unavailable";
 
 struct CaptureOptions {
   std::uint16_t width{1920};
@@ -52,6 +57,9 @@ struct CaptureOptions {
   std::uint32_t monitor_adapter_low{};
   std::int32_t monitor_adapter_high{};
   std::uint32_t monitor_target_id{};
+  // Automatic extended displays require a fresh, unambiguous DisplayConfig
+  // mapping at each duplication attempt.
+  std::optional<DisplayPathAddress> strict_virtual_target;
 };
 
 struct EncodedAccessUnit {
@@ -80,7 +88,12 @@ struct MonitorInfo {
   std::uint32_t adapter_low{};
   std::int32_t adapter_high{};
   std::uint32_t target_id{};
+  bool independent_virtual_source{false};
 };
+
+// Returns the current independent desktop source of the required target.
+[[nodiscard]] const MonitorInfo* resolve_strict_virtual_capture_source(
+    const std::vector<MonitorInfo>& monitors, const DisplayPathAddress& target);
 
 // One capture+encoder instance per virtual display/device link. The callback is
 // invoked on the encoder's worker thread; implementations must not block there.
@@ -113,6 +126,7 @@ class CaptureEncoder {
   [[nodiscard]] virtual bool running() const = 0;
   [[nodiscard]] virtual std::uint64_t encoded_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t received_frame_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t duplication_attempt_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t dropped_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t keyframe_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t mft_congestion_skips() const { return 0; }
@@ -491,6 +505,7 @@ struct MonitorPlacement {
   int left{};
   int top{};
   bool primary{false};
+  std::optional<DisplayPathAddress> strict_virtual_target{};
 };
 
 enum class MonitorPlacementStageStatus {

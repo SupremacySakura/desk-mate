@@ -99,13 +99,100 @@ bool virtual_display_retry_blocked(bool managed_entry_exists,
 }
 
 bool VirtualDisplayCreateBackoff::allows(std::int64_t now_ms) const noexcept {
+  if (topology_paused) {
+    return false;
+  }
   return retry_after_ms <= 0 || now_ms >= retry_after_ms;
+}
+
+bool VirtualDisplayCreateBackoff::allows(
+    std::int64_t now_ms, const std::string& topology_fingerprint) noexcept {
+  if (topology_paused) {
+    // Only a genuine change in external physical display topology clears a
+    // deterministic failure pause automatically; our own VDD add/remove does
+    // not change the physical fingerprint.
+    if (!topology_fingerprint.empty() &&
+        topology_fingerprint != paused_topology_fingerprint) {
+      record_success();
+      return true;
+    }
+    return false;
+  }
+  return retry_after_ms <= 0 || now_ms >= retry_after_ms;
+}
+
+std::string make_virtual_display_request_scope(std::string_view device_scope,
+                                               int width, int height,
+                                               int refresh_hz) {
+  while (!device_scope.empty() &&
+         std::isspace(static_cast<unsigned char>(device_scope.front())) != 0) {
+    device_scope.remove_prefix(1);
+  }
+  while (!device_scope.empty() &&
+         std::isspace(static_cast<unsigned char>(device_scope.back())) != 0) {
+    device_scope.remove_suffix(1);
+  }
+  const std::string dev =
+      device_scope.empty() ? std::string("default") : std::string(device_scope);
+  return dev + "|" + std::to_string(width) + "x" + std::to_string(height) +
+         "@" + std::to_string(refresh_hz);
+}
+
+bool VirtualDisplayCreateBackoff::allows_scoped(
+    std::int64_t now_ms, const std::string& topology_fingerprint,
+    const std::string& request_scope) noexcept {
+  // Check genuine global failures first (driver missing, VDD IOCTL/pipe
+  // failure, snapshot failure) before checking per-request state.
+  if (!allows(now_ms, topology_fingerprint)) {
+    return false;
+  }
+  // Evict entries tied to an older physical topology when the physical layout
+  // genuinely changes; VDD-only add/remove leaves the fingerprint identical.
+  if (!topology_fingerprint.empty()) {
+    for (auto it = scoped_failures.begin(); it != scoped_failures.end();) {
+      if (!it->second.topology_fingerprint.empty() &&
+          it->second.topology_fingerprint != topology_fingerprint) {
+        it = scoped_failures.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  const std::string key = topology_fingerprint + "|" + request_scope;
+  const auto it = scoped_failures.find(key);
+  if (it != scoped_failures.end()) {
+    if (it->second.paused) {
+      return false;
+    }
+    if (it->second.retry_after_ms > 0 && now_ms < it->second.retry_after_ms) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void VirtualDisplayCreateBackoff::record_success() noexcept {
   consecutive_failures = 0;
   retry_after_ms = 0;
   last_driver_installed = false;
+  topology_paused = false;
+  paused_topology_fingerprint.clear();
+  scoped_failures.clear();
+}
+
+void VirtualDisplayCreateBackoff::record_success_scoped(
+    const std::string& topology_fingerprint,
+    const std::string& request_scope) {
+  scoped_failures.erase(topology_fingerprint + "|" + request_scope);
+  // A successful creation proves global driver/snapshot paths work, while
+  // preserving any unrelated device/spec pauses in `scoped_failures`.
+  consecutive_failures = 0;
+  retry_after_ms = 0;
+  last_driver_installed = false;
+  if (scoped_failures.empty()) {
+    topology_paused = false;
+    paused_topology_fingerprint.clear();
+  }
 }
 
 void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
@@ -113,6 +200,55 @@ void VirtualDisplayCreateBackoff::record_failure(std::int64_t now_ms,
   ++consecutive_failures;
   retry_after_ms =
       now_ms + virtual_display_create_backoff_ms(consecutive_failures);
+  last_driver_installed = driver_installed;
+}
+
+void VirtualDisplayCreateBackoff::record_transient_failure_scoped(
+    std::int64_t now_ms, bool driver_installed,
+    const std::string& topology_fingerprint, const std::string& request_scope) {
+  const std::string key = topology_fingerprint + "|" + request_scope;
+  auto& entry = scoped_failures[key];
+  // A transient failure breaks any consecutive deterministic failure streak
+  // for this scope and starts finite backoff on this scope only.
+  entry.consecutive_failures = 0;
+  entry.stage.clear();
+  entry.error_code = 0;
+  entry.paused = false;
+  entry.topology_fingerprint = topology_fingerprint;
+  ++entry.transient_failures;
+  entry.retry_after_ms =
+      now_ms + virtual_display_create_backoff_ms(entry.transient_failures);
+  last_driver_installed = driver_installed;
+}
+
+void VirtualDisplayCreateBackoff::record_deterministic_failure(
+    std::int64_t now_ms, bool driver_installed,
+    const std::string& topology_fingerprint) {
+  record_deterministic_failure_scoped(now_ms, driver_installed,
+                                      topology_fingerprint, "default",
+                                      "display_config", 87U);
+}
+
+void VirtualDisplayCreateBackoff::record_deterministic_failure_scoped(
+    std::int64_t now_ms, bool driver_installed,
+    const std::string& topology_fingerprint, const std::string& request_scope,
+    const std::string& stage, std::uint32_t error_code) {
+  const std::string key = topology_fingerprint + "|" + request_scope;
+  auto& entry = scoped_failures[key];
+  if (entry.consecutive_failures > 0 &&
+      entry.topology_fingerprint == topology_fingerprint &&
+      entry.stage == stage && entry.error_code == error_code) {
+    ++entry.consecutive_failures;
+  } else {
+    entry.consecutive_failures = 1;
+    entry.topology_fingerprint = topology_fingerprint;
+    entry.stage = stage;
+    entry.error_code = error_code;
+  }
+  entry.transient_failures = 0;
+  entry.retry_after_ms =
+      now_ms + virtual_display_create_backoff_ms(entry.consecutive_failures);
+  entry.paused = (entry.consecutive_failures >= kDeterministicPauseThreshold);
   last_driver_installed = driver_installed;
 }
 
@@ -323,8 +459,36 @@ bool is_virtual_display_adapter_name(const std::string& friendly_name) {
 
 std::optional<MonitorInfo> find_newly_created_virtual_monitor(
     const std::vector<MonitorInfo>& current_monitors,
-    const std::unordered_set<std::string>& before_device_names) {
-  std::optional<MonitorInfo> primary_fallback;
+    const std::unordered_set<std::string>& before_device_names,
+    std::optional<DisplayPathAddress> expected_target) {
+  // When a target identity is known, match strictly by (adapter LUID, target
+  // ID). Never fall back by device name or candidate count when the expected
+  // target is absent or duplicated.
+  if (expected_target.has_value()) {
+    if (expected_target->target_id == 0) {
+      return std::nullopt;
+    }
+    std::vector<MonitorInfo> exact_matches;
+    for (const auto& m : current_monitors) {
+      if (!m.is_virtual) {
+        continue;
+      }
+      if (m.adapter_low == expected_target->adapter_low &&
+          m.adapter_high == expected_target->adapter_high &&
+          m.target_id == expected_target->target_id) {
+        exact_matches.push_back(m);
+      }
+    }
+    if (exact_matches.size() == 1U) {
+      return exact_matches.front();
+    }
+    return std::nullopt;
+  }
+
+  // Without a resolved target identity, collect every newly exposed virtual
+  // monitor first and return ONLY when there is a unique candidate so the
+  // selection never depends on enumeration order.
+  std::vector<MonitorInfo> candidates;
   for (const auto& m : current_monitors) {
     if (!m.is_virtual) {
       continue;
@@ -332,14 +496,12 @@ std::optional<MonitorInfo> find_newly_created_virtual_monitor(
     if (!m.name.empty() && before_device_names.count(m.name) != 0) {
       continue;
     }
-    if (!m.primary) {
-      return m;
-    }
-    if (!primary_fallback.has_value()) {
-      primary_fallback = m;
-    }
+    candidates.push_back(m);
   }
-  return primary_fallback;
+  if (candidates.size() == 1U) {
+    return candidates.front();
+  }
+  return std::nullopt;
 }
 
 const MonitorInfo* pick_unused_virtual_monitor(
@@ -361,6 +523,47 @@ const MonitorInfo* pick_unused_virtual_monitor(
     }
   }
   return primary_fallback;
+}
+
+const MonitorInfo* find_virtual_monitor_by_target(
+    const std::vector<MonitorInfo>& monitors,
+    const DisplayPathAddress& target) {
+  if (target.target_id == 0) {
+    return nullptr;
+  }
+  const MonitorInfo* match = nullptr;
+  for (const auto& m : monitors) {
+    if (!m.is_virtual || m.handle == 0) {
+      continue;
+    }
+    if (m.adapter_low == target.adapter_low &&
+        m.adapter_high == target.adapter_high &&
+        m.target_id == target.target_id) {
+      if (match != nullptr) {
+        return nullptr;  // Ambiguous duplicate virtual target.
+      }
+      match = &m;
+    }
+  }
+  return match;
+}
+
+const MonitorInfo* resolve_strict_virtual_capture_source(
+    const std::vector<MonitorInfo>& monitors, const DisplayPathAddress& target) {
+  const auto* monitor = find_virtual_monitor_by_target(monitors, target);
+  return monitor != nullptr && monitor->independent_virtual_source &&
+                 !monitor->name.empty()
+             ? monitor
+             : nullptr;
+}
+
+bool should_attempt_virtual_target_activation(
+    int step, bool already_attempted,
+    const std::optional<DisplayPathAddress>& resolved_target,
+    bool monitor_exposed) noexcept {
+  return !already_attempted && !monitor_exposed &&
+         resolved_target.has_value() && resolved_target->target_id != 0 &&
+         step >= kMinPollStepBeforeActivate;
 }
 
 const MonitorInfo* find_monitor_by_identity(

@@ -1403,12 +1403,18 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           ordered_batch, pen_batch, can_inject_now,
           [&](const deskmate::protocol::InputEvent& ev) {
             std::lock_guard ilock(ch->injector_mutex);
-            (void)ch->injector->inject(ev);
+            if (ev.kind == deskmate::protocol::InputKind::Key ||
+                (ev.flags & deskmate::protocol::kInputFlagTrackpadSurface) != 0 ||
+                ch->input_target_mode == ch->session->work_mode()) {
+              (void)ch->injector->inject(ev);
+            }
           },
           [&](std::string_view text) { (void)inject_text_input(text); },
           [&](const deskmate::protocol::PenInputEvent& pen) {
             std::lock_guard ilock(ch->injector_mutex);
-            (void)ch->injector->inject_pen(pen);
+            if (ch->input_target_mode == ch->session->work_mode()) {
+              (void)ch->injector->inject_pen(pen);
+            }
           });
       if (injected_pointer &&
           touch_mode_atomic_.load(std::memory_order_acquire) !=

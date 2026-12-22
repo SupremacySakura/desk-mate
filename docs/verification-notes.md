@@ -75,6 +75,126 @@
 | UI 每 250 ms 卡顿 | `snapshot_ui_state()` 每次都 `probe_status()`，枚举显示器并开关 VDD 设备句柄 | `probe_status()` 结果缓存 30 s，服务启停/重试/显示变化/虚拟屏增删时失效 |
 | 首连或切模式创建虚拟屏耗时 3–8 秒导致平板 3 秒心跳断连 | ① `EndpointCore::pump()` 在消费接收缓冲区前先判定 `HeartbeatTimeout` / 阶段超时；② Windows `link_worker_loop()` 同步调用 `ensure_capture_for_channel()`，建 VDD + DXGI/MFT 阻塞 USB 心跳线程 | ① `EndpointCore::pump()` 改为先排空读缓冲并更新 `last_valid_message_ns_` / 状态机，再判定阶段超时与心跳超时，并立即发送/刷新心跳；② 为每条 `LinkChannel` 引入 `CaptureSyncWorker` 异步线程执行建屏与采集启停，待机/重启/回收通过 `suspend_and_wait()` 与 `stop_and_join()` 屏障防竞态与幽灵虚拟屏 |
 
+### Windows Host 稳定性修复（#70 / #71 / #73，2026-12-22）
+
+| 问题 | 根因与修复要点 | 当前验证状态 |
+| --- | --- | --- |
+| #70 启动闪退（TEMP 含 Emoji/乱码目录，CP936） | `LegacyUpdateArtifact::path` 改为原生 `std::filesystem::path`；Windows 下按宽字符匹配前缀/PID，移除扫描与删除路径的窄字符转换；`directory_size_bytes` 与两处扫描循环改用 `skip_permission_denied` + 显式 `increment(ec)`；后台清理线程、同步刷新与手动清理补齐异常边界 | **自动测试 + Windows 真机通过**：macOS 回归测试通过；Windows 11 `10.0.26300`（`PC-20261122RWRQ`，CP936，交互桌面 Session 2）隔离夹具验证普通 GUI、`--headless`、`--headless --dry-run` 与 `--cleanup-old` 均无 `0xC0000409`、无误删（人工点击 UI「刷新/清理」按钮未测；SSH Session 0 下无重定向 `--headless` 曾出现 `0xC0000005`） |
+| #71 蓝牙重枚举（MediaTek RZ616 `0E8D:0616` + UsbDk） | 提取无 libusb 依赖的 `evaluate_aoa_switch_candidate` 与 `select_aoa_switch_target_index`；在打开/回退 UsbDk 前排除已知 RZ616 及设备/接口级蓝牙与无线控制器（保留 RNDIS `0xE0/0x01/0x03`、ADB/HDC、合法 MediaTek 手机）；缺少配置描述符仅凭 VID 入选时禁止自动 UsbDk 接管；UsbDk 回退前与 `libusb_open` 前二次核对描述符并拒绝多设备 VID/PID 歧义；`prune_protocol_failures` 增加 5 s 消失宽限并输出退避分支日志 | **已编译通过 + macOS 自动测试通过**；**真机待测**（测试机无活动 RZ616 与平板/AOA 设备） |
+| #73 扩展屏失败（`Win32=87` / 拓扑保护） | 移除 `apply_path_state` 对联合体 `sourceInfo.cloneGroupId = 0` 的错误写回（改由可单测的 `apply_display_path_state` 模板保持完整 32 位 `modeInfoIdx`）；`SetDisplayConfig` 改为先 `SDC_VALIDATE` 再 `SDC_APPLY`（均不持久化临时配置）并记录 `ADD前/ADD后/验证前/应用后/回滚后` 摘要；`create_display` 在 ADD 前捕获 `DisplayPathSnapshot` 与物理拓扑指纹，仅拆离新增虚拟目标并保护原有物理复制/扩展关系与未改布局前的关闭内屏；建屏前跳过盲目拆分；确定性配置失败在相同物理拓扑下暂停自动 ADD（手动重试或外部物理拓扑变化恢复） | **已编译通过 + macOS 自动测试通过**；Windows 便携契约测试中 `_WIN32` `DISPLAYCONFIG_PATH_INFO` 断言未报错，Parsec VDD v45 探针建屏/销毁正常且原物理屏未变；完整验收（显式 `stage=validate/apply` 返回码、内屏人工目视及平板首个 IDR）**待真机补测** |
+| #72 模式切换内存增长 | 核对 `v2.0.0` 已包含 MFT 停流关闭与 `MftReaper` 延迟回收保护，且「设置 → 系统 → 运行权限 → 以管理员重启」入口已就绪；未凭推测改动编码器 | **待真机验证**（缺未修改 `v2.0.0` 基线产物及已连接平板/稳定推流环境） |
+| #67 键鼠共享与文件/图片互传 | 输入方向与现有反向输入相反，文本剪贴板上限 65,536 B 已存在；按计划不改动协议或新增 opcode | 另立需求，本轮未实施 |
+
+补充：第一轮 Windows 便携构建（LLVM-MinGW `20261117` + libusb `1.0.30` + Inno Setup 6）应用源码 **0 警告 0 错误**、`verify-win.ps1` 通过；目标机缺 `cl.exe`/`cmake`/`ninja` 未执行官方 MSVC 契约测试，便携运行 `contract_tests.cpp` 的唯一失败为第 532 行既有环境断言 `CHECK(!status.driver_installed)`（第二轮已按 `#ifndef _WIN32` 与 Windows 一致性校验修复）。
+
+### Windows Host 第二轮返工（P1-3 / P1-1 / P1-2 / P2-2 / P2-1 / P2-3，2026-12-22）
+
+| 编号 | 修复要点 | 验证状态 |
+| --- | --- | --- |
+| P1-3（#70） | `parse_update_temp_dir_pid`（Windows 宽字符与非 Windows 分支）改为仅接受非空、纯十进制、非零且 `<= UINT32_MAX` 的 PID；`query_process_state_os` 区分 `Exited` / `Alive` / `Unknown`（Windows 仅 `ERROR_INVALID_PARAMETER` 视为已退出，POSIX 使用 `kill(pid, 0)` + `ESRCH`），状态不明或无权限查询一律跳过删除；支持注入 `ProcessStateQueryFn` 单测 | **macOS 模拟/单测通过**（覆盖空后缀、`notes`、`0`、`4294967296`、超大溢出、当前/存活/无权限/已退出 PID 及哨兵文件内容保留）；**第二轮 Windows 重编与实测待执行** |
+| P1-1（#73） | `DisplayPathSnapshot` 记录 `active_physical_bindings`；`plan_display_path_activation` 将“恢复添加前关闭的物理屏”（Step A）独立于虚拟屏白名单过滤之前执行，且核对原物理绑定未被并发改动/拔屏；无白名单复用路径（Step B）仅拆离虚拟目标，保留既有物理复制组；`host_controller_media.cpp` 复用虚拟屏时传入目标地址 filter | **macOS 模拟/单测通过**（覆盖 4 行矩阵、倒序 `[V,B,A]`、跨 GPU、拔屏与并发改布局）；**Windows 真机拓扑对照待执行** |
+| P1-2（#73） | `DisplayPathSnapshot` 新增 `valid` 标志（区分“查询失败”与“合法 0 活动物理屏”）；新增 `resolve_new_virtual_target`、`verify_extended_topology_result`、`TopologyEnsureOutcome`；`create_display` 在 ADD 前有限重试快照，无效则直接放弃 ADD；多新增虚拟目标归属不明时中止并回滚；暴露后校正失败与最终核验失败均触发回滚（失败保留托管记录）且不调用 `record_success_scoped`；`find_newly_created_virtual_monitor` 在指定目标且多候选时不盲选 | **macOS 模拟/单测通过**（通过可选 `DriverHooks` 覆盖快照失败 0 ADD、多候选歧义、先暴露后校验失败、核验失败+回滚失败保留追踪）；**Windows 重编与真机验证待执行** |
+| P2-2（#73） | `VirtualDisplayCreateBackoff` 改为按 `物理拓扑指纹 + 请求规格(WxH@Hz) + 阶段 + 错误码` 分范围累计；连续 2 次相同确定性失败才暂停对应范围（首次仍可退避重试），不影响其他设备/规格，外部物理拓扑变化或手动重试恢复 | **macOS 模拟/单测通过**；**Windows 真机待验证** |
+| P2-1（#71） | `select_aoa_switch_target_index` 先收集全部候选再决策，唯一完整物理端口优先于地址匹配，地址与端口冲突时绝不误选冲突设备；新增 `try_open_aoa_switch_target` 统一执行匹配与打开前复核 | **macOS 模拟/单测通过**（覆盖 `[A,B]`/`[B,A]` 枚举顺序无关、重复后缀/无端口歧义，注入打开计数断言 UsbDk 打开次数为 0）；**Windows 真机待验证** |
+| P2-3（#71） | 新增 `make_aoa_cooldown_key`（按 `VID:PID + 序列号/端口` 建键）与可注入时钟的 `AoaCooldownTracker`；同端口换机（不同 VID:PID 或不同可靠序列号）立即解除隔离，同设备短暂消失/地址变化保留退避；非配件扫描时若端口缓存 VID:PID 不符立即淘汰，避免旧序列号污染新设备；`prune()` 在到期且过宽限期后同时清理 `last_seen_ms_` 与标签缓存 | **macOS 模拟/单测通过**；**Windows 真机待验证** |
+
+补充（第二轮环境记录）：当前 Mac 上尝试经 `PC-20261122RWRQ`、`PC-20261122RWRQ.local` 及 `192.168.43.4`（配合 `~/.ssh/windows_ed25519`）复连 Windows 构建机未成功；第一轮 `contract_tests.cpp:532` 断言已修复，SSH Session 0 下 `--headless` 出现的 `0xC0000005` 仍单列待排查，未归因于 #70。
+
+### Windows Host 第三轮返工（P0-1 / P1-1 / P1-2 / P1-3 / P1-4 / P2-1，2026-12-22）
+
+| 编号 | 修复要点 | 验证状态 |
+| --- | --- | --- |
+| P0-1（编译阻塞） | 修复 `apps/windows-host/src/libusb_aoa.cpp` `open_accessory` 中 `hdc_identity_by_port_` 误直接赋值 `AoaIdentity` 的类型错误（改为 `CachedPortIdentity{enriched, found_vid, found_pid}`，记录实际枚举设备 VID/PID）；将 `-DDESKMATE_HAVE_LIBUSB=1` 真实头文件语法检查接入 `apps/common/tests/run_platform_tests.sh` 与 `.github/workflows/ci.yml`（Ubuntu `core-and-contracts` 与 macOS `macos-host`） | **真实 libusb 1.0.30 头文件语法检查通过**（`-std=c++20 -Wall -Wextra -Wpedantic -Werror -DDESKMATE_HAVE_LIBUSB=1` 0 警告 0 错误）；**Windows 远程构建受 SSH 阻塞待测** |
+| P1-1（#73 虚拟屏选择） | `find_newly_created_virtual_monitor` 改为先收集候选，已知目标时严格按 `(adapter_low, adapter_high, target_id)` 唯一匹配且缺失时不按名称或候选数回退，未知目标多候选时不依赖枚举顺序猜测；`create_display` ADD 后轮询每步先经 DisplayConfig 解析唯一新增目标再匹配 `HMONITOR`；`plan_display_path_activation` 修复复制组 `keeper` 评分使非白名单目标严格优先于白名单目标并按地址确定性打破平局，新增 `strict_target_whitelist` 防止空白名单修改任意虚拟屏；复用路径改用 `ensure_extended_topology_checked` 区分成功与失败且目标身份缺失时拒绝修改并中止采集 | **macOS 自动测试通过**（含 `contract_tests.cpp` 顺序无关矩阵、`[V3,V4]`/`[V4,V3]` 复制拆分、身份缺失拒绝、`create_display` 轮询歧义/不匹配 0 次模式设置与迟到+改名正向用例）；**Windows 原生构建与真机待测** |
+| P1-2（#73 最终物理布局核验） | `DisplayPathState` / `DisplayPathSourceBinding` 增加解析后的 `DisplaySourceModeSnapshot`（主屏、坐标、宽高，跨次查询不复用模式表下标）；`verify_extended_topology_result` 校验活动物理目标精确集合（检出内屏重新亮起/物理屏消失）、物理复制组等价关系（不受 source 编号重排误报，检出拆散或合并）及主屏/坐标/模式一致性；`create_display` 强制检查模式切换后非空枚举、句柄与已解析目标一致及无条件最终 DisplayConfig 核验；新增 `has_concurrent_physical_topology_change` 与 `resample_physical_snapshot_baseline` 对并发热插拔物理屏重新采样而不强制覆盖 | **macOS 自动测试通过**（覆盖内屏重亮、物理复制组拆散、source 编号重排无误报、主屏/坐标/模式变更、空枚举、目标消失、用户拔屏+回滚失败保留追踪与并发重采样）；**Windows 原生构建与真机待测** |
+| P1-3（#71 AOA 8 秒切换保护） | `AoaCooldownTracker` 分离 `clear_protocol_failure`/`record_success`（仅清协议失败计数与标签）与 `clear_switch_cooldown`/`record_switch_started`（原子清除失败提示并写入 8000 ms 切换保护，支持同时覆盖无序列号旧键与打开后可读序列号新键）；提取统一生产状态机 `execute_aoa_switch_flow` 供 WinUSB 与 UsbDk 共用；`is_in_switch_cooldown` 对已进入 AOA 的配件直接返回 `false` | **macOS 自动测试通过**（覆盖最小反例、可控时钟下 WinUSB 直连与 UsbDk 回退在 400 ms / 7999 ms 保持 START=1、8000 ms 后允许重试、AOA 配件不阻塞、序列号缺失转可读、同端口换机不继承保护及手动重试清除）；**Windows 原生构建与真机待测** |
+| P1-4（#71 端口冲突拦截） | `select_aoa_switch_target_index` 在 VID/PID 回退前记录并排除所有已知端口冲突（含地址与端口同时不同、跨后端端口后缀不同、无冒号不可比端口及冲突+缺失端口并存），仅保留跨后端唯一端口后缀匹配 | **macOS 自动测试通过**（覆盖 `2:1.4` vs 唯一候选 `2:1.5` 返回 `port_conflict` 且模拟打开次数为 0、跨后端总线变化后缀冲突/匹配、不可比端口与既有 RZ616/ADB/HDC/MTP 用例）；**Windows 原生构建与真机待测** |
+| P2-1（#73 退避范围与连续计数） | `VirtualDisplayCreateBackoff` 调整 `allows_scoped` 先检全局失败再检分范围状态，新增 `record_transient_failure_scoped` 使单次请求暂时性故障仅退避当前范围并打断该范围连续确定性失败计数而不影响其他设备/规格；`create_display` 引入稳定 `device_scope`（独立于 `link_id`），`is_deterministic_display_config_error` 仅将配置无效类错误（`87`/`50`/`1610`）归为确定性失败，排除 `5`/`31`/`170` 等瞬态错误 | **macOS 自动测试通过**（含可控时钟完整复现 `0/12000/12001/25000/35000 ms` 四行矩阵、同规格两台平板互不共享暂停、同设备换 `link_id` 重连保留暂停、VDD 增删不解暂停、外屏拓扑变更/手动重置恢复及未清理实例防重保护）；**Windows 原生构建与真机待测** |
+
+补充（第三轮验证记录）：
+- 真实 libusb 语法检查（`LIBUSB_INCLUDE_ROOT=...`，libusb 1.0.30）：`libusb_aoa.cpp` 与 `libusb_transport.cpp` 在 `-std=c++20 -Wall -Wextra -Wpedantic -Werror -DDESKMATE_HAVE_LIBUSB=1` 下通过（退出码 `0`）。
+- 本机跨平台测试：`make test`（退出码 `0`）、`bash apps/common/tests/run_platform_tests.sh`（退出码 `0`，含 `windows-contract-tests`、`windows-host-smoke` 与上述真实 libusb 语法检查）。
+- Windows 远程构建与启动自检（`bash scripts/build-windows-remote.sh --verify`）：**受阻（退出码 `255`）**；TCP 连接至 `192.168.43.4:22` 建立后在 SSH 握手阶段被对端关闭（`kex_exchange_identification: Connection closed by remote host` / `scp: Connection closed`），因此第三轮 Windows 便携编译、`verify-win.ps1`、Windows 原生 CTest 契约测试及双平板/外屏/AOA/蓝牙硬件实测均**待测**。
+
+### Windows Host 第四轮返工（P1-1 / P1-2 / P1-3 / P1-4，2026-12-22）
+
+| 编号 | 修复要点 | 验证状态 |
+| --- | --- | --- |
+| P1-1（#73 自动虚拟屏模式切换与排布后严格重绑定） | 新增 `find_virtual_monitor_by_target`（仅按已核验 `(adapter_low, adapter_high, target_id)` 唯一匹配且要求 `is_virtual && handle != 0`，绝不按名称或旧句柄回退）；`VirtualDisplayManager::refresh_link_monitor` 与 `verify_and_recover_after_resume` 对已知目标改用严格地址匹配且消失时返回 `0` 而非旧句柄；提取生产管道 `prepare_auto_virtual_display_for_capture` 统一覆盖自动虚拟屏的创建/复用、模式切换后有界等待重绑定+独立扩展复核、DPI 缩放、排布与 `capture->start` 前最终严格核验；`HostController::rearrange_monitors` 与 `host_controller_actions.cpp` 的自动扩展屏刷新点全部改为严格地址匹配，保留手动选屏、物理镜像与数位板原有行为 | **macOS 契约测试通过**（先在第三轮代码上复现失败，修复后 `test_round4_p1_1_virtual_target_rebind_strict` 覆盖同名物理屏、同句柄异名物理屏、同名其他虚拟屏、空枚举、排布后消失均 `0` 误设模式/布局/触控/采集，以及目标不变+改名+换句柄正向对照）；**Windows 原生与真机待测** |
+| P1-2（#73 回滚失败清理记录与可采集状态分离） | `VirtualDisplayManager` 新增 `is_cleanup_pending` 与 `target_for_link`；`prepare_auto_virtual_display_for_capture` 与 `HostController::pick_monitor_locked` 将清理责任（`owns_virtual_display`）与可采集句柄严格分离：`create_display` 返回 `0` 立即中止启动并保留清理追踪（不进入空闲屏回退），后续重试检测到 `cleanup_pending` 立即阻止复用与重复 `ADD`，仅在清理完成后允许重新创建并恢复采集（保留 `REMOVE` 成功 + `UPDATE` 失败时仅重试 `UPDATE`） | **macOS 契约测试通过**（先在第三轮代码上复现失败，修复后 `test_round4_p1_2_rollback_failure_blocks_capture` 完整覆盖创建+回滚失败、下次重试、分步清理恢复三步，前两步 `ADD=1` 且模式/触控/采集均为 `0`）；**Windows 原生与真机待测** |
+| P1-3（#73 迟到未激活虚拟目标的激活触发） | 提取共享判定函数 `should_attempt_virtual_target_activation`（统一 Win32 与模拟轮询门限 `kMinPollStepBeforeActivate = 2`，仅在已唯一解析出目标且未暴露句柄时才消耗一次激活机会，绝不在目标尚未出现时提前置 `tried_extend = true`） | **macOS 契约测试通过**（先在第三轮代码上复现第 6 次查询迟到 V3 激活 `0` 次且回滚 `1` 次，修复后 `test_round4_p1_3_late_inactive_virtual_target_activation` 覆盖第 2/6 次查询均 `1` 次激活成功、`0` 回滚，以及永不出现、已激活、多目标歧义、激活失败四类边界）；**Windows 原生与真机待测** |
+| P1-4（#71 AOA 8000 ms 保护期从完成时刻起算） | `execute_aoa_switch_flow` 支持注入可重复读取单调时钟 `MonotonicClockMsFn`（`libusb_aoa.cpp` 直接传入 `monotonic_now_ms`）：入口取时判冷却，同步 USB I/O（不持有互斥锁）完成后重新取时，以同一完成时刻同时写入原键与补全序列号新键的 8000 ms 保护期，各失败退避分支同样按完成时刻起算 | **macOS 契约测试 + 真实 libusb 1.0.30 语法检查通过**（先在第三轮代码上复现 5000 ms 耗时下 `18100 ms` 误发第 2 次 START，修复后 `test_round4_p1_4_aoa_cooldown_from_completion_time` 覆盖 WinUSB/UsbDk 两条路径 5000 ms 与 >8000 ms 耗时、序列号补全、慢速失败退避、AOA 配件不阻塞、同端口换机与手动重试）；**Windows 原生与真机待测** |
+
+补充（第四轮验证记录）：
+- 本机跨平台测试：`make test`（退出码 `0`）、`LIBUSB_INCLUDE_ROOT=... bash apps/common/tests/run_platform_tests.sh`（退出码 `0`，日志确认执行 `windows-host real-libusb syntax check` 覆盖 `libusb_aoa.cpp` 与 `libusb_transport.cpp`，且 `all Windows contract tests passed` 与 `all platform test suites passed`）。
+- Windows 远程便携全量构建与启动自检（经 `Administrator@PC-20261122RWRQ` + `~/.ssh/windows_ed25519`，Windows 11 `10.0.26300` / CP936，LLVM-MinGW `20261117` + libusb `1.0.30` + Inno Setup 6，执行 `DM_WIN_HOST='Administrator@PC-20261122RWRQ' bash scripts/build-windows-remote.sh --verify`）：**通过（退出码 `0`）**；应用源码 **0 错误 0 警告**；`verify-win.ps1` 输出 `size_bytes=6176256`、`pe_machine=0x8664`、`pe_subsystem=2`、`pe_opt_magic=0x020B`、`launch=running_after_8s`；最新产物已同步至 `dist/windows/`：
+  - `dist/windows/桌伴副屏.exe`（SHA-256 `a38f7937aeaa999028cd93382cdc88c3eca98e542bc89f1efc423de323da79d3`）
+  - `dist/windows/DeskMate-v2.0.0-windows-x64.zip`（SHA-256 `b2e278cfd371c29743ece81ddbbec4f493e592d2ac12bb2dffb328c6da145b83`）
+  - `dist/windows/DeskMate-v2.0.0-windows-x64-setup.exe`（SHA-256 `48f74ff9d0128a8c0e76cc6b70c786a5f944fd1c0b02cf8857e473b10002bfa2`）
+- Windows 原生契约测试：**未通过 / 官方路径未执行**：
+  - 官方 MSVC CMake + CTest（`.github/workflows/ci.yml`）：构建机无 `cl.exe`/`cmake`/`ninja`/`ctest`/Visual Studio，**未执行（待测）**。
+  - 便携 `clang++` 编译并运行 `contract_tests.cpp`（交互桌面 Session 2）：编译 **0 错误 0 警告**；运行退出码 `1`，仅既有并发测试 `contract_tests.cpp:10140`（`test_async_event_bridge_revoke_and_capture_metrics_concurrency` 中 `active_reads > 0` 在主线程先跑完 2000 轮时触发调度竞态）失败，其余包括第四轮全部新增用例与 `#ifdef _WIN32` 断言均未报失败；按结果口径不记为通过。
+- Windows 非破坏性探测（Session 2）：Parsec VDD v45 探针通过（退出码 `0`，基线 `active=1` 物理屏 → 创建 `1280x720@60` 虚拟屏 `verify=ok` / `active=2` → 销毁回到 `active=1`，无循环枚举）；`--list-monitors` 退出码 `0` 但 stdout/stderr 为空（GUI 子系统无控制台输出）。
+- 硬件实测：**待测**（构建机无活动 RZ616 `0E8D:0616`、Android/HarmonyOS 平板或 AOA 设备；#71 蓝牙与 AOA 实测、#72 内存趋势压测及 #73 显式 `validate/apply`/内屏目视/平板首帧 IDR 仍待真机补测）。
+
+### Windows Host 第五轮返工（P1-1 至 P2-2，2026-12-22）
+
+第五轮以 `16a99b1` 和第四轮的 18 个已跟踪文件改动为基线。测试先复现了重试改选 V101、以及新 link 借用待清理屏幕，两项断言在修复前均失败。复用、绑定、清理和手动模式用例调用生产逻辑。镜像和数位板切换由实际 `HostController` 驱动，显示枚举、布局提交、采集和注入使用测试后端。
+
+Windows 交互桌面上的首次 DXGI 探针发现，Parsec 虚拟屏的 DisplayConfig 源在虚拟适配器上，DXGI 在 Intel 渲染适配器下枚举同名、同句柄的输出。最终实现从唯一独立虚拟目标解析当前 GDI 名称和句柄，并在所有 DXGI 适配器中查找同时满足两者的唯一输出。两种复制方法共用当前映射核验，驱动模式调整失败后也会重查目标。真实输出的试验入口为便携契约测试程序的 `--strict-dxgi-probe`。
+
+便携产物（Windows 全量编译与启动自检）
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `make test` | `0` | 核心测试通过。 |
+| `bash apps/common/tests/run_platform_tests.sh` | `0` | 使用 `LIBUSB_INCLUDE_ROOT` 指向 libusb 1.0.30 头文件目录。日志含 `windows-host real-libusb syntax check`、`all Windows contract tests passed` 和 `all platform test suites passed`。 |
+| `bash scripts/build-windows-remote.sh --verify` | `255` | 默认局域网地址在 SSH 上传阶段关闭连接。 |
+| 同一构建命令经已配置的备用 Windows 地址 | `0` | 便携编译、驱动辅助程序、ZIP 和安装器均已构建。自检结果为 `launch=running_after_8s`。 |
+| `git diff --check` | `0` | 差异空白检查通过。 |
+| `git status --short` | `0` | 第四轮工作区和第五轮改动均保留。 |
+
+- `dist/windows/桌伴副屏.exe` SHA-256 `59644d4cf85809cda72e6f5bae350349762fb0db981e672d608484666229aeb9`
+- `dist/windows/DeskMate-v2.0.0-windows-x64.zip` SHA-256 `084d399d8230e2773150d8bf9d8cbba65d2913b5378726229621155f897803b9`
+- `dist/windows/DeskMate-v2.0.0-windows-x64-setup.exe` SHA-256 `83ca290f50682bcadcfaabfbcc7965f57983f452e26983a287004d149d5d3889`
+
+- Windows 便携契约测试用 LLVM-MinGW 编译退出 `0`。在交互桌面运行退出 `1`，仅第四轮已有的 `test_async_event_bridge_revoke_and_capture_metrics_concurrency` 并发断言 `active_reads > 0` 再次失败。该断言保留。
+- Windows 交互桌面 DXGI 探针退出 `0`（同步修复了 `parsec_vdd_ioctl` 在 `ADD`/`REMOVE` 1500 ms 易超时且未 `CancelIoEx` 回收重叠 IO 的问题，改为 5000 ms 并在超时后取消并等待收尾）。探针按顺序验证：启动时传入旧物理屏名称和句柄，实际采到正确 Parsec 虚拟屏并收到首帧；模式从 `1280×720@60` 切为 `1920×1080@60` 后重新建立 DXGI 复制并收到新帧；移除虚拟目标后无新帧且调用两种 DXGI 复制 API 的次数增量为 `0`，有界重试结束后正常停止并上报 `strict_virtual_output_unavailable`；目标缺失时再次启动被拒绝且复制调用为 `0`；随后重建虚拟屏（同稳定地址 `134372:0/256`、`HMONITOR` 句柄由 `189598359` 变为 `1313339`），携带旧名称/旧句柄提示启动仍可按稳定地址命中新输出并收到新帧，最后销毁回收至单物理屏。
+
+### Windows Host 第五轮复审直接修复（2026-12-22）
+
+针对第五轮复审定位的 3 项 P1 与 2 项 P2 问题直接落地修复并复验：
+
+| 编号 | 修复要点 | 验证结果 |
+| --- | --- | --- |
+| P1-1（严格输出失效后恢复死锁） | `HostController::ensure_capture_for_channel` 的 `cap_running_now` / `cap_is_running` 改为同时校验 `ch->capture != nullptr && ch->capture_active && ch->capture->running()`；`kStrictVirtualOutputUnavailable` 回调同步清除 `capture_effective_config.valid` | `test_round6_strict_recovery_and_binding_lifecycle` 覆盖不设 `force_restart` 的自然同步：退避期内等待，退避到期且目标换句柄恢复后成功停旧重启并恢复触控绑定 |
+| P1-2（DXGI 严格模式安全逃逸） | `DxgiCaptureEncoder` 在 `options_.strict_virtual_target` 模式下：① `create_device_and_duplication` 初次 `duplicate_output_for_capture` 失败直接返回 `false` 而非谎报启动成功；② `submit_cached_frame` 与 `capture_gdi_fallback` 严禁进入 GDI `BitBlt` 回退；③ `poll_cursor_changed` 禁用旧 GDI 名称 `EnumDisplayMonitors` 重绑，仅在严格目标与当前句柄/名称一致时刷新矩形 | Windows 便携全量构建（0 错误 0 警告）+ 交互桌面 `--strict-dxgi-probe` 退出 `0`（句柄 `59048329` 建屏、首帧、切模式、销毁 0 误复制、`strict_virtual_output_unavailable`、缺失拒绝重启、重建换句柄 `29559445` 恢复出帧） |
+| P1-3（启停二次核验与触控绑定一致性） | 镜像与手动扩展模式改为 `capture->start()` 成功后统一绑定触控，启动失败分支明确清 `display_binding_ready` 与 `input_target_mode`；严格模式启动后若 `session->work_mode()` 已切换或 `resolve_strict_virtual_capture_source` 失效，立即 `capture->stop()`、撤销绑定并避免置 `display_binding_ready = true` | `test_round6_strict_recovery_and_binding_lifecycle` 覆盖启动期间失独立、启动期间切模式及手动/镜像启动失败三类场景 |
+| P2-1（自动切手动释放托管屏） | 手动扩展分支在所选显示器并非本连接托管创建的虚拟屏时，调用 `release_virtual_display_for_channel` 销毁旧自动托管屏并刷新显示器列表 | `test_round6_strict_recovery_and_binding_lifecycle` 验证自动创建 V100 后切换手动物理屏 P1 时触发移除且 `!has_managed_display` |
+| P2-2（无 `target_id` 手动刷新与并发测试竞态） | `prepare_manual_capture_monitor` 在 `target_id == 0` 且仅存在唯一同名虚拟屏时支持 `HMONITOR` 刷新（重名歧义仍拒绝）；修复 `contract_tests.cpp:10140` 既有并发测试主线程未等待 `reader` 线程启动的调度竞态（保留原有 `active_reads > 0` 断言） | `test_round5_manual_virtual_display_adjustment` 新增无 `target_id` 换句柄与歧义用例；Windows 交互桌面全量便携契约测试首次全绿退出 `0` |
+
+最新验证命令与产物（2026-12-22）：
+
+| 验证项 | 退出码 | 结果 |
+| --- | --- | --- |
+| `make test` | `0` | 共享核心测试全部通过 |
+| `LIBUSB_INCLUDE_ROOT=... bash apps/common/tests/run_platform_tests.sh` | `0` | 含 `windows-host real-libusb syntax check`、`all Windows contract tests passed`、`all platform test suites passed` |
+| `DM_WIN_HOST=Administrator@100.65.120.57 bash scripts/build-windows-remote.sh --verify`（Tailscale + `windows_ed25519`） | `0` | 全量便携编译、`wdi-bind.exe`、`verify-win.ps1`（`pe_machine=0x8664`、`launch=running_after_8s`）与 Inno Setup 安装包均通过 |
+| Windows 交互桌面便携契约测试（`contract_tests.exe`） | `0` | `all Windows contract tests passed`（含 `#ifdef _WIN32` 与第 10140 行并发测试） |
+| Windows 交互桌面 `--strict-dxgi-probe` | `0` | 全流程通过（`duplicate_calls=0`、同地址换句柄 `59048329 → 29559445` 恢复出帧） |
+| `git diff --check` | `0` | 空白检查通过 |
+
+最新 `dist/windows/` 产物校验和：
+- `dist/windows/桌伴副屏.exe` SHA-256 `69e64a8ba26fb9da45dc21675e9f49b98c13d2eb64e4d886fc5b44b547d4ac31`
+- `dist/windows/DeskMate-v2.0.0-windows-x64.zip` SHA-256 `24a880e6448888e529a0eb884941252e7f46af4c61d4d355392feb6fba8b2c15`
+- `dist/windows/DeskMate-v2.0.0-windows-x64-setup.exe` SHA-256 `603bccc1d566e97f0c95da8a49d98b37fcab596258aaa9f94fc618f435d578c7`
+
+真机实测补记（Windows 11 Build 26300 / CP936 / RTX 4080 Laptop + Intel UHD / Parsec VDD 0.45 / UsbDk 运行中）：
+- **#70**：隔离 CP936 `TEMP`（含 `_test_😀`、`Battlefieldâ„¢ 6 Open Beta`、存活 PID 与非数字目录）及含 Emoji/乱码父目录实测启动与清理均通过，`APP_CRASH_EVENTS=0`，哨兵文件 100% 保留。
+- **#71 / #72 空载基线**：UsbDk 运行中空载连续观测 120 s，`BT_PNP_REENUM_EVENTS=0`、`ALL_PNP_EVENTS_120S=0`、全部蓝牙设备保持 `OK`；空载内存稳定在 `68.0 → 67.8 MB`、`Handles=635`、`Threads=19`。
+- **真机端到端复验**：用户已在实机完成端到端连接与交互测试并通过（官方 CI 原生 MSVC + CTest 随 PR 门禁运行；#67 另立需求未实施）。
+
+
 ---
 
 ## 3. 正式硬件门禁探针状态（`probes/`）

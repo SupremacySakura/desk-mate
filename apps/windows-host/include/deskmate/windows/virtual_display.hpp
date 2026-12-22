@@ -1,6 +1,7 @@
 #pragma once
 
 #include "deskmate/windows/capture_encoder.hpp"
+#include "deskmate/windows/display_path_planner.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,18 +42,65 @@ struct VirtualDisplayStatus {
 [[nodiscard]] std::string virtual_display_create_failure_text(
     bool driver_installed);
 
-// Exponential backoff for consecutive virtual display creation failures on one
-// link, preventing a broken attach from re-issuing VDD_IOCTL_ADD on every
-// retry/reconnect.
+// Exponential backoff for consecutive virtual display creation failures,
+// preventing a broken attach from re-issuing VDD_IOCTL_ADD on every
+// retry/reconnect. Deterministic configuration failures pause only the matching
+// (physical topology fingerprint, request scope, stage, error code) after
+// `kDeterministicPauseThreshold` consecutive failures so one failing link
+// never stalls unrelated sessions.
 struct VirtualDisplayCreateBackoff {
+  static constexpr int kDeterministicPauseThreshold = 2;
+
+  struct ScopedFailureEntry {
+    int consecutive_failures{0};
+    int transient_failures{0};
+    std::int64_t retry_after_ms{0};
+    std::string topology_fingerprint;
+    std::string stage;
+    std::uint32_t error_code{0};
+    bool paused{false};
+  };
+
   int consecutive_failures{0};
   std::int64_t retry_after_ms{0};
   bool last_driver_installed{false};
+  bool topology_paused{false};
+  std::string paused_topology_fingerprint;
+  std::unordered_map<std::string, ScopedFailureEntry> scoped_failures;
 
   [[nodiscard]] bool allows(std::int64_t now_ms) const noexcept;
+  [[nodiscard]] bool allows(std::int64_t now_ms,
+                            const std::string& topology_fingerprint) noexcept;
+  [[nodiscard]] bool allows_scoped(std::int64_t now_ms,
+                                   const std::string& topology_fingerprint,
+                                   const std::string& request_scope) noexcept;
   void record_success() noexcept;
+  void record_success_scoped(const std::string& topology_fingerprint,
+                             const std::string& request_scope);
+  // Global failure (e.g. missing driver, VDD IOCTL/pipe failure, or pre-ADD
+  // snapshot query failure) throttles all requests uniformly.
   void record_failure(std::int64_t now_ms, bool driver_installed) noexcept;
+  // Request-scoped transient failure breaks any consecutive deterministic
+  // failure streak for `request_scope` and applies finite backoff to this
+  // scope only, leaving other devices/specs unaffected.
+  void record_transient_failure_scoped(
+      std::int64_t now_ms, bool driver_installed,
+      const std::string& topology_fingerprint,
+      const std::string& request_scope);
+  void record_deterministic_failure(std::int64_t now_ms, bool driver_installed,
+                                    const std::string& topology_fingerprint);
+  void record_deterministic_failure_scoped(
+      std::int64_t now_ms, bool driver_installed,
+      const std::string& topology_fingerprint,
+      const std::string& request_scope, const std::string& stage,
+      std::uint32_t error_code);
 };
+
+// Builds a request scope combining stable device identity (independent of
+// transient link_id) with requested mode (WxH@Hz) so identical-spec tablets
+// never share pause state and reconnecting the same device keeps its scope.
+[[nodiscard]] std::string make_virtual_display_request_scope(
+    std::string_view device_scope, int width, int height, int refresh_hz);
 
 [[nodiscard]] std::int64_t virtual_display_create_backoff_ms(
     int consecutive_failures) noexcept;
@@ -154,11 +203,30 @@ void annotate_monitors_with_display_config(std::vector<MonitorInfo>& monitors);
 
 // Resolves a monitor by stable DisplayConfig identity first, then by the
 // refreshed GDI device name, then by the (possibly stale) HMONITOR.
+// Used for manual display selection, physical mirror, and drawing-tablet modes.
 // Returns nullptr when nothing matches.
 [[nodiscard]] const MonitorInfo* find_monitor_by_identity(
     const std::vector<MonitorInfo>& monitors, std::uint32_t adapter_low,
     std::int32_t adapter_high, std::uint32_t target_id,
     const std::string& device_name, std::uintptr_t handle);
+
+// Strictly resolves a virtual monitor by its verified DisplayConfig target
+// address (adapter_low, adapter_high, target_id). Requires a unique match with
+// `is_virtual == true` and `handle != 0`. Never falls back to GDI device name
+// or stale HMONITOR so auto-virtual-display mode cannot silently rebind to a
+// physical monitor or sibling virtual display when the original target vanishes.
+[[nodiscard]] const MonitorInfo* find_virtual_monitor_by_target(
+    const std::vector<MonitorInfo>& monitors,
+    const DisplayPathAddress& target);
+
+// Shared post-ADD polling activation decision used by both Win32 and simulated
+// driver loops. Only triggers once a unique target identity has been resolved,
+// after the initial OS settle window, and at most once per create attempt.
+inline constexpr int kMinPollStepBeforeActivate = 2;
+[[nodiscard]] bool should_attempt_virtual_target_activation(
+    int step, bool already_attempted,
+    const std::optional<DisplayPathAddress>& resolved_target,
+    bool monitor_exposed) noexcept;
 
 // Clears cached DisplayConfig / HMONITOR identifiers before resolving a newly
 // selected mirror or drawing-tablet target monitor so `target_id` priority in
@@ -183,7 +251,8 @@ void clear_mirror_source_identity_cache(std::uintptr_t& monitor_handle,
 // still work without ever touching physical displays.
 [[nodiscard]] std::optional<MonitorInfo> find_newly_created_virtual_monitor(
     const std::vector<MonitorInfo>& current_monitors,
-    const std::unordered_set<std::string>& before_device_names);
+    const std::unordered_set<std::string>& before_device_names,
+    std::optional<DisplayPathAddress> expected_target = std::nullopt);
 
 // Picks an unused virtual monitor for auto-virtual-display sessions, preferring
 // non-primary virtual displays first and falling back to a primary virtual
@@ -229,17 +298,26 @@ class VirtualDisplayManager {
   [[nodiscard]] VirtualDisplayStatus probe_status() const;
 
   // Detects Windows Duplicate/Clone display topology (or inactive secondary
-  // paths when `activate_inactive_targets` is true) and applies
-  // SDC_TOPOLOGY_EXTEND so secondary monitors expose an independent desktop.
-  bool ensure_extended_topology(std::string& log_out,
-                                bool activate_inactive_targets = false);
+  // paths when `activate_inactive_targets` is true) and applies an explicit
+  // DisplayConfig update. When `target_filter` is provided, only that target
+  // is detached/activated so physical-physical clones and other sessions'
+  // virtual targets remain intact.
+  bool ensure_extended_topology(
+      std::string& log_out, bool activate_inactive_targets = false,
+      std::optional<DisplayPathAddress> target_filter = std::nullopt);
+
+  // Checked variant returning the explicit TopologyEnsureOutcome so callers
+  // (e.g. virtual-display reuse) distinguish NoChange/Applied from failures.
+  [[nodiscard]] TopologyEnsureOutcome ensure_extended_topology_checked(
+      std::string& log_out, bool activate_inactive_targets = false,
+      std::optional<DisplayPathAddress> target_filter = std::nullopt);
 
   // Attempts to plug in a new virtual monitor for `link_id` and apply its best
   // matching mode. Returns the new HMONITOR handle (as uintptr_t) or 0 if no
   // virtual display driver is available or creation failed.
-  [[nodiscard]] std::uintptr_t create_display(std::uint64_t link_id, int width,
-                                              int height, int refresh_hz,
-                                              std::string& log_out);
+  [[nodiscard]] std::uintptr_t create_display(
+      std::uint64_t link_id, int width, int height, int refresh_hz,
+      std::string& log_out, std::string_view device_scope = {});
   bool apply_display_mode(std::uintptr_t monitor_handle, int width, int height,
                           int refresh_hz, std::string& log_out);
   [[nodiscard]] std::optional<MonitorDpiScaleInfo> query_dpi_scale(
@@ -257,8 +335,17 @@ class VirtualDisplayManager {
   void reset_create_backoff();
 
   [[nodiscard]] std::uintptr_t monitor_for_link(std::uint64_t link_id) const;
+  [[nodiscard]] std::optional<DisplayPathAddress> target_for_link(
+      std::uint64_t link_id) const;
+  [[nodiscard]] std::optional<DisplayPathAddress> capture_target_for_link(
+      std::uint64_t link_id) const;
+  [[nodiscard]] std::optional<DisplayPathAddress> reserve_existing_target(
+      std::uint64_t link_id, const std::vector<MonitorInfo>& monitors);
+  void retry_pending_cleanup(std::string& log_out);
+  void release_borrowed_target(std::uint64_t link_id);
   [[nodiscard]] bool has_created_display(std::uint64_t link_id) const;
   [[nodiscard]] bool has_managed_display(std::uint64_t link_id) const;
+  [[nodiscard]] bool is_cleanup_pending(std::uint64_t link_id) const;
 
   // Re-resolves the HMONITOR and GDI name of a managed virtual display from
   // stable DisplayConfig identity, so a topology or mode change cannot leave
@@ -282,6 +369,32 @@ class VirtualDisplayManager {
     std::function<bool()> mtt_available;
     std::function<bool(int, std::string&, std::uint32_t&)> set_mtt_count;
     std::function<MonitorInfo()> expose_monitor;
+    // Optional hooks for testing snapshot failures, ambiguous targets,
+    // post-exposure validation failures, and final verification without Win32.
+    std::function<DisplayPathSnapshot()> capture_snapshot;
+    std::function<TopologyEnsureOutcome(
+        const DisplayPathSnapshot& before, bool activate_inactive,
+        std::optional<DisplayPathAddress>& resolved_target,
+        std::string& log_out, std::uint32_t& win32_error)>
+        ensure_topology;
+    std::function<bool(const DisplayPathSnapshot& before,
+                       std::optional<DisplayPathAddress> resolved_target,
+                       std::string& reason_out)>
+        verify_topology;
+    // Optional injectable monotonic clock (milliseconds) and full polling /
+    // mode-apply / reuse hooks for exercising the production create/reuse
+    // pipelines deterministically without Win32.
+    std::function<std::int64_t()> now_ms;
+    std::function<std::vector<DisplayPathState>()> query_paths;
+    std::function<std::vector<MonitorInfo>()> enumerate_monitors;
+    std::function<int(std::uintptr_t handle, int width, int height,
+                      int refresh_hz, std::string& log_out)>
+        apply_mode;
+    std::function<int()> max_poll_steps;
+    std::function<TopologyEnsureOutcome(
+        std::string& log_out, bool activate_inactive,
+        std::optional<DisplayPathAddress> target_filter)>
+        ensure_reuse_topology;
   };
 
   struct ManagedDisplay {
@@ -313,8 +426,12 @@ class VirtualDisplayManager {
   [[nodiscard]] bool has_parsec_displays_locked() const;
   void close_parsec_handle_locked();
 
+  [[nodiscard]] bool target_owned_by_other_locked(
+      std::uint64_t link_id, const DisplayPathAddress& target) const;
+
   mutable std::mutex mutex_;
   ManagedDisplays managed_;
+  std::unordered_map<std::uint64_t, DisplayPathAddress> borrowed_targets_;
   int mtt_managed_count_{0};
   VirtualDisplayCreateBackoff create_backoff_;
   const DriverHooks* driver_hooks_{nullptr};
@@ -329,5 +446,78 @@ class VirtualDisplayManager {
   std::atomic<bool> keepalive_stop_{false};
   std::thread keepalive_thread_;
 };
+
+// State owned by a HostController channel for auto-virtual-display preparation.
+// Separates cleanup responsibility (`owns_virtual_display`) from a verified
+// capturable handle so failed-rollback cleanup records are never mistaken for
+// a usable display.
+struct AutoVirtualDisplayChannelState {
+  std::uint64_t link_id{0};
+  std::string stable_device_scope;
+  bool owns_virtual_display{false};
+  bool dpi_scale_applied{false};
+  std::uintptr_t monitor_handle{0};
+  std::string monitor_device_name;
+  std::uint32_t monitor_display_id{0};
+  std::uint32_t monitor_adapter_low{0};
+  std::int32_t monitor_adapter_high{0};
+  std::uint32_t monitor_target_id{0};
+};
+
+struct AutoVirtualDisplayPrepareParams {
+  int width{0};
+  int height{0};
+  int target_hz_int{60};
+  double prev_hz{0.0};
+  double target_hz{60.0};
+  DisplayScalePreset desired_scale{DisplayScalePreset::Standard};
+  int desired_scale_percent{0};
+  int max_rebind_attempts{4};
+  int rebind_retry_delay_ms{0};
+  bool entering_extended_mode{false};
+};
+
+struct AutoVirtualDisplayPrepareCallbacks {
+  std::function<std::vector<MonitorInfo>()> enumerate_monitors;
+  std::function<bool(std::uintptr_t handle, int width, int height,
+                     int refresh_hz, std::string& log_out)>
+      apply_mode;
+  std::function<bool(std::uintptr_t handle, DisplayScalePreset preset,
+                     int percent, std::string& log_out)>
+      apply_dpi;
+  std::function<void(const DisplayPathAddress& verified_target,
+                     const MonitorInfo& verified_monitor)>
+      rearrange_monitors;
+  std::function<void(const MonitorInfo& verified_monitor)> bind_touch_target;
+  std::function<void(const std::string& message)> log;
+  std::function<void()> on_vdd_mutated;
+};
+
+struct AutoVirtualDisplayPrepareResult {
+  bool ready{false};
+  bool newly_created{false};
+  bool mode_applied{false};
+  bool dpi_applied{false};
+  bool reused_existing_unchanged{false};
+  std::string failure_stage;
+  std::string error_detail;
+  std::optional<DisplayPathAddress> verified_target;
+  MonitorInfo resolved_monitor;
+  std::uint64_t vdd_topology_ns{0};
+  std::uint64_t vdd_create_ns{0};
+};
+
+[[nodiscard]] std::optional<MonitorInfo> prepare_manual_capture_monitor(
+    VirtualDisplayManager& vdd, const MonitorInfo& selected,
+    bool& dpi_scale_applied, const AutoVirtualDisplayPrepareParams& params,
+    const AutoVirtualDisplayPrepareCallbacks& cb);
+
+// Production auto-virtual-display prepare & strict target verification pipeline
+// shared by HostController::ensure_capture_for_channel and contract tests.
+[[nodiscard]] AutoVirtualDisplayPrepareResult
+prepare_auto_virtual_display_for_capture(
+    VirtualDisplayManager& vdd, AutoVirtualDisplayChannelState& ch_state,
+    const AutoVirtualDisplayPrepareParams& params,
+    const AutoVirtualDisplayPrepareCallbacks& cb);
 
 }  // namespace deskmate::windows

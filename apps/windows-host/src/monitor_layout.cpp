@@ -391,7 +391,12 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
 
   for (const auto& p : normalized) {
     std::wstring dev_name_w;
-    if (!p.device_name.empty()) {
+    if (p.strict_virtual_target) {
+      if (const auto* monitor = resolve_strict_virtual_capture_source(
+              monitors, *p.strict_virtual_target)) {
+        dev_name_w = capture_detail::utf8_to_wide(monitor->name);
+      }
+    } else if (!p.device_name.empty()) {
       dev_name_w = capture_detail::utf8_to_wide(p.device_name);
     } else if (p.handle != 0) {
       MONITORINFOEXW mi{};
@@ -400,7 +405,7 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
         dev_name_w = mi.szDevice;
       }
     }
-    if (dev_name_w.empty()) {
+    if (dev_name_w.empty() && !p.strict_virtual_target) {
       for (const auto& m : monitors) {
         if (m.handle == p.handle && !m.name.empty()) {
           dev_name_w = capture_detail::utf8_to_wide(m.name);

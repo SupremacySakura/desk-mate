@@ -181,6 +181,8 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
    - Automatically destroys the virtual display when the device disconnects or DeskMate closes.
 4. Open DeskMate **Settings → System & Drivers** and confirm **Virtual Display Driver** shows **Parsec VDD ready** (green).
 
+In automatic extended mode, each connection keeps its assigned virtual display. If the display temporarily disappears, DeskMate waits for it to return and verifies that it is independently extended before resuming video and reverse touch. An existing virtual display selected manually can use the negotiated resolution and refresh rate and your chosen scaling.
+
 ---
 
 ### Option B: Build from Source
