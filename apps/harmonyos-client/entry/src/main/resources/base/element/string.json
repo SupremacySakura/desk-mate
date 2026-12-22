@@ -2,11 +2,11 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "桌伴副屏有线扩展显示"
+      "value": "桌伴副屏扩展显示"
     },
     {
       "name": "entry_desc",
-      "value": "通过 USB 有线连接扩展 macOS / Windows 电脑桌面"
+      "value": "通过 USB 或私有局域网直连扩展 macOS / Windows 电脑桌面"
     },
     {
       "name": "app_label",
@@ -14,7 +14,7 @@
     },
     {
       "name": "mic_permission_reason",
-      "value": "用于在您主动开启平板麦克风功能时采集声音并通过本地 USB 传输至电脑"
+      "value": "在您开启「平板变电脑麦克风」后，仅在前台采集声音，通过 USB 或私有局域网直连传至您的电脑"
     }
   ]
 }
