@@ -148,6 +148,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lanEnabled = true
     let lanDiscoveryPublisher = LanDiscoveryPublisher()
     var latestLanState = LanServiceState()
+    let usbNetHelperClient = UsbNetHelperClient()
+    var usbNetState = UsbNetHelperState()
+    var usbNetBusy = false
+    var lastUsbNetPollUptime: TimeInterval = 0
+    var lastKnownUsbNetActiveIps: Set<String> = []
     var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
     var serviceRunning = false
     var serviceTransitioning = false

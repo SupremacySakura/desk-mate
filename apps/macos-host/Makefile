@@ -34,6 +34,10 @@ VIRTUAL_MIC_BIN := $(VIRTUAL_MIC_DRIVER)/Contents/MacOS/DeskMateVirtualMic
 VIRTUAL_MIC_SRC := $(ROOT)/AudioDriver/DeskMateVirtualMic.cpp
 VIRTUAL_MIC_SHM := $(ROOT)/AudioDriver/DeskMateMicShm.hpp
 VIRTUAL_MIC_PLIST := $(ROOT)/AudioDriver/Info.plist
+USB_NET_HELPER_DIR := $(ROOT)/UsbNetHelper
+USB_NET_HELPER_BIN := $(OBJ_DIR)/DeskMateUsbNetHelper
+USB_NET_HELPER_SOURCES := $(wildcard $(USB_NET_HELPER_DIR)/*.cpp)
+USB_NET_HELPER_HEADERS := $(wildcard $(USB_NET_HELPER_DIR)/*.hpp)
 USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
@@ -41,6 +45,9 @@ MULTI_FINGER_GESTURE_TEST := $(OBJ_DIR)/multi-finger-gesture-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
+RNDIS_PROTOCOL_TEST := $(OBJ_DIR)/rndis-protocol-test
+DHCP_CLIENT_TEST := $(OBJ_DIR)/dhcp-client-test
+USB_NET_HELPER_INSTALL_TEST := $(OBJ_DIR)/usb-net-helper-install-test
 IDLE_FRAME_PACER_TEST := $(OBJ_DIR)/idle-frame-pacer-test
 HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
 DOCK_POWER_POLICY_TEST := $(OBJ_DIR)/dock-power-policy-test
@@ -188,10 +195,42 @@ $(VIRTUAL_MIC_BIN): $(VIRTUAL_MIC_SRC) $(VIRTUAL_MIC_SHM) $(VIRTUAL_MIC_PLIST) |
 		"$(VIRTUAL_MIC_SRC)" \
 		-o "$(VIRTUAL_MIC_BIN)"
 
-build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(VIRTUAL_MIC_BIN) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
+$(USB_NET_HELPER_BIN): $(USB_NET_HELPER_SOURCES) $(USB_NET_HELPER_HEADERS) | $(OBJ_DIR)
+	@printf 'Building %s\n' "$@"
+	@xcrun --sdk macosx clang++ \
+		-std=c++20 -Wall -Wextra -Wpedantic -O2 \
+		-arch "$(ARCH)" \
+		-mmacosx-version-min=$(MIN_MACOS_VERSION) \
+		-isysroot "$(SDK)" \
+		-I"$(USB_NET_HELPER_DIR)" \
+		-isystem "$(LIBUSB_PREFIX)/include" \
+		$(USB_NET_HELPER_SOURCES) \
+		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 \
+		-Wl,-rpath,@loader_path \
+		-Wl,-rpath,@executable_path/../../Frameworks \
+		-o "$@"
+	@linked="$$(otool -L "$@" | awk '/libusb-1\.0.*\.dylib/{print $$1; exit}')"; \
+	if [[ -n "$$linked" && "$$linked" != "@rpath/libusb-1.0.0.dylib" ]]; then \
+		install_name_tool -change "$$linked" "@rpath/libusb-1.0.0.dylib" "$@"; \
+	fi
+	@install_name_tool -delete_rpath "$(LIBUSB_PREFIX)/lib" "$@" 2>/dev/null || true
+	@install_name_tool -delete_rpath "/opt/homebrew/lib" "$@" 2>/dev/null || true
+	@install_name_tool -delete_rpath "/usr/local/lib" "$@" 2>/dev/null || true
+	@codesign --force --sign - "$@"
+
+build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(VIRTUAL_MIC_BIN) $(USB_NET_HELPER_BIN) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
 	@rm -rf "$(APP)"
-	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL"
+	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL" "$(APP)/Contents/Library/Helpers"
 	@cp -R "$(VIRTUAL_MIC_DRIVER)" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
+	@cp -f "$(USB_NET_HELPER_BIN)" "$(APP)/Contents/Library/Helpers/DeskMateUsbNetHelper"
+	@chmod 755 "$(APP)/Contents/Library/Helpers/DeskMateUsbNetHelper"
+	@if test -f "$(LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib"; then \
+		REAL_LIBUSB="$$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib")"; \
+		cp -f "$$REAL_LIBUSB" "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
+		chmod 755 "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
+		install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
+		codesign --force --sign - "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
+	fi
 	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
 	@cp "$(ROOT)/Resources/AppIcon.icns" "$(APP)/Contents/Resources/AppIcon.icns"
 	@cp "$(REPO)/shared/icons/svg/"*.svg "$(APP)/Contents/Resources/icons/"
@@ -299,6 +338,21 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 $(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
+$(RNDIS_PROTOCOL_TEST): $(ROOT)/tests/rndis_protocol_test.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.hpp | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 \
+		-arch "$(ARCH)" -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot "$(SDK)" \
+		-I"$(USB_NET_HELPER_DIR)" \
+		"$(ROOT)/tests/rndis_protocol_test.cpp" "$(USB_NET_HELPER_DIR)/RndisProtocol.cpp" -o "$@"
+
+$(DHCP_CLIENT_TEST): $(ROOT)/tests/dhcp_client_test.cpp $(USB_NET_HELPER_DIR)/DhcpClient.cpp $(USB_NET_HELPER_DIR)/DhcpClient.hpp | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 \
+		-arch "$(ARCH)" -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot "$(SDK)" \
+		-I"$(USB_NET_HELPER_DIR)" \
+		"$(ROOT)/tests/dhcp_client_test.cpp" "$(USB_NET_HELPER_DIR)/DhcpClient.cpp" -o "$@"
+
+$(USB_NET_HELPER_INSTALL_TEST): $(ROOT)/tests/usb_net_helper_install_test.swift $(ROOT)/Sources/UsbNetHelperManager.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+
 $(IDLE_FRAME_PACER_TEST): $(ROOT)/tests/idle_frame_pacer_test.swift $(ROOT)/Sources/IdleFramePacer.swift | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
@@ -365,7 +419,7 @@ $(TEXT_INPUT_TEST): $(ROOT)/tests/text_input_test.swift $(INPUT_TEST_SOURCES) $(
 		$(INPUT_TEST_SOURCES) \
 		"$(HID_OBJC_OBJECT)" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST)
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(RNDIS_PROTOCOL_TEST) $(DHCP_CLIENT_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(LAN_BRIDGE_TEST)"
@@ -375,6 +429,9 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
+	@"$(RNDIS_PROTOCOL_TEST)"
+	@"$(DHCP_CLIENT_TEST)"
+	@"$(USB_NET_HELPER_INSTALL_TEST)"
 	@"$(IDLE_FRAME_PACER_TEST)"
 	@"$(HDR10_PIPELINE_TEST)"
 	@"$(DOCK_POWER_POLICY_TEST)"

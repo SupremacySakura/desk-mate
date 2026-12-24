@@ -181,6 +181,7 @@ struct HostWindowState: Equatable {
     var faultIsWarning = false
     var faultSummary = ""
     var lan = LanServiceState()
+    var usbNet = UsbNetHelperState()
     var update = UpdateStateSnapshot()
     var diagnostic = ""
 }

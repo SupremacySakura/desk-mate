@@ -1073,4 +1073,169 @@ extension AppController {
         showClipboardToast("已清除全部局域网信任设备", isWarning: false)
         syncWindow()
     }
+
+    func applyUsbNetState(_ next: UsbNetHelperState) {
+        var merged = next
+        merged.busy = usbNetBusy
+        let newIps = Set(merged.activeIps)
+        let ipsChanged = (newIps != lastKnownUsbNetActiveIps)
+        lastKnownUsbNetActiveIps = newIps
+        usbNetState = merged
+        if ipsChanged, let bridge {
+            dm_bridge_refresh_local_network(bridge)
+            refreshLanStatusFromBridge()
+        }
+        syncWindow()
+    }
+
+    func pollUsbNetHelperStatus(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let installed = UsbNetHelperManager.isHelperInstalled()
+        if !installed {
+            if usbNetState.installed || usbNetState.running || !usbNetState.activeInterfaces.isEmpty {
+                var empty = UsbNetHelperState()
+                empty.routingMode = usbNetState.routingMode
+                empty.busy = usbNetBusy
+                empty.statusMessage = usbNetBusy ? usbNetState.statusMessage : ""
+                usbNetState = empty
+                lastKnownUsbNetActiveIps.removeAll()
+                syncWindow()
+            }
+            return
+        }
+        let interval: TimeInterval = force ? 0.0 : 1.0
+        guard force || (now - lastUsbNetPollUptime) >= interval else { return }
+        lastUsbNetPollUptime = now
+
+        usbNetHelperClient.queryStatus { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let state):
+                self.applyUsbNetState(state)
+            case .failure(let error):
+                var fallback = self.usbNetState
+                fallback.installed = UsbNetHelperManager.isHelperInstalled()
+                fallback.running = false
+                fallback.busy = self.usbNetBusy
+                fallback.lastError = fallback.installed ? error.localizedDescription : nil
+                fallback.statusMessage = fallback.installed ? "后台服务未响应" : ""
+                self.usbNetState = fallback
+                self.syncWindow()
+            }
+        }
+    }
+
+    func installUsbNetHelper() {
+        guard !usbNetBusy else { return }
+        usbNetBusy = true
+        usbNetState.busy = true
+        usbNetState.statusMessage = "正在安装内置 USB 网络共享后台服务…"
+        usbNetState.lastError = nil
+        syncWindow()
+        let desiredMode = usbNetState.routingMode
+        UsbNetHelperManager.installHelper(initialRoutingMode: desiredMode) { [weak self] result in
+            guard let self else { return }
+            self.usbNetBusy = false
+            self.usbNetState.busy = false
+            switch result {
+            case .success:
+                self.usbNetState.installed = true
+                self.usbNetState.statusMessage = "已启用内置 USB 网络共享后台服务"
+                self.usbNetState.lastError = nil
+                self.showClipboardToast("内置 USB 网络共享已启用", isWarning: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.pollUsbNetHelperStatus(force: true)
+                }
+            case .failure(let error):
+                self.usbNetState.lastError = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
+    func uninstallUsbNetHelper() {
+        guard !usbNetBusy else { return }
+        usbNetBusy = true
+        usbNetState.busy = true
+        usbNetState.statusMessage = "正在卸载内置 USB 网络共享后台服务…"
+        usbNetState.lastError = nil
+        syncWindow()
+        UsbNetHelperManager.uninstallHelper { [weak self] result in
+            guard let self else { return }
+            self.usbNetBusy = false
+            self.usbNetState.busy = false
+            switch result {
+            case .success:
+                var reset = UsbNetHelperState()
+                reset.statusMessage = "已卸载内置 USB 网络共享后台服务"
+                self.usbNetState = reset
+                self.lastKnownUsbNetActiveIps.removeAll()
+                if let bridge = self.bridge {
+                    dm_bridge_refresh_local_network(bridge)
+                    self.refreshLanStatusFromBridge()
+                }
+                self.showClipboardToast("已卸载内置 USB 网络共享", isWarning: false)
+            case .failure(let error):
+                self.usbNetState.lastError = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+            }
+            self.syncWindow()
+        }
+    }
+
+    func setUsbNetEnabled(_ enabled: Bool) {
+        guard usbNetState.installed else {
+            usbNetState.enabled = enabled
+            syncWindow()
+            return
+        }
+        usbNetState.enabled = enabled
+        syncWindow()
+        usbNetHelperClient.setConfig(enabled: enabled) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let state):
+                self.applyUsbNetState(state)
+            case .failure(let error):
+                self.usbNetState.lastError = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+                self.syncWindow()
+            }
+        }
+    }
+
+    func setUsbNetRoutingMode(_ mode: UsbNetRoutingMode) {
+        usbNetState.routingMode = mode
+        syncWindow()
+        guard usbNetState.installed else { return }
+        usbNetHelperClient.setConfig(routingMode: mode) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let state):
+                self.applyUsbNetState(state)
+                self.showClipboardToast("已切换为「\(mode.label)」模式", isWarning: false)
+            case .failure(let error):
+                self.usbNetState.lastError = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+                self.syncWindow()
+            }
+        }
+    }
+
+    func reconnectUsbNetHelper() {
+        guard usbNetState.installed else { return }
+        usbNetHelperClient.reconnect { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let state):
+                self.applyUsbNetState(state)
+                self.showClipboardToast("已触发 RNDIS 重新桥接", isWarning: false)
+            case .failure(let error):
+                self.usbNetState.lastError = error.localizedDescription
+                self.showClipboardToast(error.localizedDescription, isWarning: true)
+                self.syncWindow()
+            }
+        }
+    }
 }

@@ -48,6 +48,11 @@ struct HostWindow: View {
     let selectLanIp: (String) -> Void
     let refreshLanPairing: () -> Void
     let clearLanTrustedDevices: () -> Void
+    let installUsbNetHelper: () -> Void
+    let uninstallUsbNetHelper: () -> Void
+    let setUsbNetEnabled: (Bool) -> Void
+    let setUsbNetRoutingMode: (UsbNetRoutingMode) -> Void
+    let reconnectUsbNetHelper: () -> Void
     let setIdleFrameRatePolicy: (IdleFrameRatePolicy) -> Void
     let setServiceRunning: (Bool) -> Void
     let refreshDevices: () -> Void

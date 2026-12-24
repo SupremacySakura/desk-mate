@@ -193,7 +193,7 @@ enum OinkSettingsSection: String, CaseIterable, Identifiable, Equatable {
         case .appearance:
             return "外观 主题 主题色 浅色 深色 跟随系统 颜色 自定义 减弱动态 动效"
         case .network:
-            return "连接 USB 插线 局域网 无线 有线优先 端口 19820 配对 二维码 本地网络 Bonjour"
+            return "连接 USB 插线 局域网 无线 有线优先 端口 19820 配对 二维码 本地网络 Bonjour RNDIS USB网络共享 feth 仅副屏直连 共享手机上网"
         case .layout:
             return "布局 虚拟屏 方位 左侧 右侧 顶部 底部 窗口归位 Snapback 排列"
         case .display:

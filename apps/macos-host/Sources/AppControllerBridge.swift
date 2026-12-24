@@ -575,6 +575,10 @@ extension AppController {
         lanView.enabled = lanEnabled
         lanView.bonjourStatus = lanDiscoveryPublisher.state.summaryText
         view.lan = lanView
+        var usbNetView = usbNetState
+        usbNetView.busy = usbNetBusy
+        usbNetView.installed = UsbNetHelperManager.isHelperInstalled() || usbNetState.installed
+        view.usbNet = usbNetView
         view.update = updateManager.snapshot()
         view.pairedDevices = pairedStore.devices
         view.activeSessions = activeSessions
@@ -930,10 +934,24 @@ extension AppController {
         if view.lan.usbTetherDeviceDetected && view.lan.usbIps.isEmpty {
             usbTetherDiag = "\nUSB共享网络：已检测到设备开启USB网络共享，但macOS尚未分配USB网卡IP"
             if view.lan.usbTetherRndisDetected {
-                usbTetherDiag += "（检测到RNDIS接口，macOS原生仅支持CDC NCM，请切换NCM或使用TetherKit并开启DHCP获取IP）"
+                if view.usbNet.tetherKitConflict {
+                    usbTetherDiag += "（检测到第三方 \(view.usbNet.conflictProcess.isEmpty ? "TetherKit" : view.usbNet.conflictProcess) 正在运行，内置服务已自动避让）"
+                } else if !view.usbNet.installed {
+                    usbTetherDiag += "（检测到RNDIS接口，请在连接设置中一键启用内置USB网络共享）"
+                } else if view.usbNet.needsUpgrade {
+                    usbTetherDiag += "（内置USB网络共享组件待更新）"
+                } else {
+                    usbTetherDiag += "（内置USB网络共享 running=\(view.usbNet.running) enabled=\(view.usbNet.enabled) mode=\(view.usbNet.routingMode.rawValue)）"
+                }
             }
         }
-        let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)") + (ifacesText.isEmpty ? "" : "\n本机网卡：\(ifacesText)") + usbTetherDiag
+        let usbNetIfaces = view.usbNet.activeInterfaces.map {
+            "\($0.interfaceName)=\($0.ip.isEmpty ? $0.state : $0.ip)"
+        }.joined(separator: ", ")
+        let usbNetDiag = view.usbNet.installed
+            ? "\n内置RNDIS共享：installed=true running=\(view.usbNet.running) enabled=\(view.usbNet.enabled) mode=\(view.usbNet.routingMode.rawValue) ver=\(view.usbNet.installedVersion) conflict=\(view.usbNet.tetherKitConflict) rx=\(view.usbNet.rxBytes)B tx=\(view.usbNet.txBytes)B" + (usbNetIfaces.isEmpty ? "" : " ifaces=[\(usbNetIfaces)]")
+            : ""
+        let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)") + (ifacesText.isEmpty ? "" : "\n本机网卡：\(ifacesText)") + usbTetherDiag + usbNetDiag
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
             "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，HEVC 4:4:4 硬件编码=\(VideoEncoderCore.supportsHardwareHevc444())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
@@ -1172,6 +1190,7 @@ extension AppController {
             dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
             refreshSnapshotFromBridge()
             refreshLanStatusFromBridge()
+            pollUsbNetHelperStatus(force: false)
             let activeLinks = allActiveChannelsSorted().filter { $0.linkID > 0 }
             for channel in activeLinks {
                 drainInput(bridge, for: channel)

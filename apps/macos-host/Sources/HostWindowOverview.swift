@@ -270,15 +270,45 @@ extension HostWindow {
                 ) { retry() }
             }
         } else if state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty && state.lan.usbTetherRndisDetected {
-            oneLineBanner(
-                tone: .warning,
-                text: "检测到 RNDIS USB 网络共享（macOS 原生仅支持 CDC NCM），可安装 TetherKit 并开启 DHCP 启用高速有线网络",
-                buttonTitle: "获取 TetherKit",
-                primary: false
-            ) {
-                if let url = URL(string: "https://github.com/XiaoMiku01/TetherKit") {
-                    NSWorkspace.shared.open(url)
+            if state.usbNet.tetherKitConflict {
+                oneLineBanner(
+                    tone: .warning,
+                    text: "检测到第三方 \(state.usbNet.conflictProcess.isEmpty ? "TetherKit" : state.usbNet.conflictProcess) 正在占用 RNDIS 设备，内置服务已自动避让",
+                    buttonTitle: "连接设置",
+                    primary: false
+                ) {
+                    model.settingsSection = .network
+                    model.scrollTargetSection = .network
+                    model.navMode = .settings
                 }
+            } else if !state.usbNet.installed {
+                oneLineBanner(
+                    tone: .accent,
+                    text: "检测到 RNDIS USB 网络共享，可一键启用内置后台服务自动建立高速直连（无需 TetherKit）",
+                    buttonTitle: state.usbNet.busy ? "启用中…" : "启用内置 USB 网络共享",
+                    primary: true
+                ) { installUsbNetHelper() }
+            } else if state.usbNet.needsUpgrade {
+                oneLineBanner(
+                    tone: .warning,
+                    text: "内置 USB 网络共享组件有新版本可更新",
+                    buttonTitle: state.usbNet.busy ? "更新中…" : "更新内置 USB 网络共享组件",
+                    primary: true
+                ) { installUsbNetHelper() }
+            } else if !state.usbNet.enabled {
+                oneLineBanner(
+                    tone: .neutral,
+                    text: "内置 USB 网络共享已暂停，开启后自动桥接 RNDIS 设备",
+                    buttonTitle: "立即开启",
+                    primary: true
+                ) { setUsbNetEnabled(true) }
+            } else {
+                oneLineBanner(
+                    tone: .neutral,
+                    text: state.usbNet.lastError ?? (state.usbNet.statusMessage.isEmpty ? "正在为 RNDIS USB 网络共享分配地址…" : state.usbNet.statusMessage),
+                    buttonTitle: "重新连接",
+                    primary: false
+                ) { reconnectUsbNetHelper() }
             }
         }
     }

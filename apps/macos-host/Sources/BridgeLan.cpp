@@ -1190,6 +1190,14 @@ int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip) {
   return 0;
 }
 
+void dm_bridge_refresh_local_network(DMBridge *bridge) {
+  if (bridge == nullptr) {
+    return;
+  }
+  std::lock_guard lock(bridge->lan_mutex);
+  deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+}
+
 int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge) {
   if (bridge == nullptr) {
     return -1;

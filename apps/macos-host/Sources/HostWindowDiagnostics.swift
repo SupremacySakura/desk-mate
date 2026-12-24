@@ -148,7 +148,7 @@ extension HostWindow {
             }
             .padding(14)
 
-            if !state.lan.localInterfaces.isEmpty || (state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty) {
+            if !state.lan.localInterfaces.isEmpty || state.usbNet.installed || (state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty) {
                 Rectangle()
                     .fill(StudioPalette.line)
                     .frame(height: 1.0)
@@ -164,10 +164,46 @@ extension HostWindow {
                             .foregroundStyle(StudioPalette.text2)
                             .textSelection(.enabled)
                     }
+                    if state.usbNet.installed || state.lan.usbTetherRndisDetected {
+                        let helperStatus: String = {
+                            if state.usbNet.tetherKitConflict {
+                                return "冲突避让（\(state.usbNet.conflictProcess.isEmpty ? "TetherKit" : state.usbNet.conflictProcess)）"
+                            }
+                            if !state.usbNet.installed {
+                                return "未安装"
+                            }
+                            if state.usbNet.needsUpgrade {
+                                return "待更新（\(state.usbNet.installedVersion)）"
+                            }
+                            if !state.usbNet.running {
+                                return "未运行"
+                            }
+                            return state.usbNet.enabled ? "运行中" : "已暂停"
+                        }()
+                        let ifaceSummary = state.usbNet.activeInterfaces.map {
+                            "\($0.interfaceName)=\($0.ip.isEmpty ? $0.state : $0.ip)"
+                        }.joined(separator: ", ")
+                        let text = "内置 RNDIS 共享：\(helperStatus) · 模式=\(state.usbNet.routingMode.label)" +
+                            (ifaceSummary.isEmpty ? "" : " · \(ifaceSummary)")
+                        Text(text)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(StudioPalette.text2)
+                            .textSelection(.enabled)
+                    }
                     if state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty {
-                        let detail = state.lan.usbTetherRndisDetected
-                            ? "（检测到RNDIS接口，macOS原生仅支持CDC NCM，请切换NCM或安装TetherKit并开启DHCP获取IP）"
-                            : ""
+                        let detail: String = {
+                            guard state.lan.usbTetherRndisDetected else { return "" }
+                            if state.usbNet.tetherKitConflict {
+                                return "（检测到第三方 \(state.usbNet.conflictProcess.isEmpty ? "TetherKit" : state.usbNet.conflictProcess) 正在运行，内置服务已自动避让）"
+                            }
+                            if !state.usbNet.installed {
+                                return "（检测到 RNDIS 接口，请在连接设置中一键启用内置 USB 网络共享）"
+                            }
+                            if state.usbNet.needsUpgrade {
+                                return "（内置 USB 网络共享组件需要更新）"
+                            }
+                            return "（内置 USB 网络共享正在准备 feth 网卡地址）"
+                        }()
                         HStack(alignment: .center, spacing: 8) {
                             HStack(alignment: .top, spacing: 6) {
                                 Circle()
@@ -179,14 +215,26 @@ extension HostWindow {
                                     .foregroundStyle(StudioPalette.text2)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            if state.lan.usbTetherRndisDetected {
+                            if state.lan.usbTetherRndisDetected && !state.usbNet.tetherKitConflict {
                                 Spacer(minLength: 4)
-                                Button("获取 TetherKit") {
-                                    if let url = URL(string: "https://github.com/XiaoMiku01/TetherKit") {
-                                        NSWorkspace.shared.open(url)
+                                if !state.usbNet.installed {
+                                    Button(state.usbNet.busy ? "启用中…" : "一键启用") {
+                                        installUsbNetHelper()
                                     }
+                                    .buttonStyle(StudioPrimaryButtonStyle())
+                                    .disabled(state.usbNet.busy)
+                                } else if state.usbNet.needsUpgrade {
+                                    Button(state.usbNet.busy ? "更新中…" : "更新组件") {
+                                        installUsbNetHelper()
+                                    }
+                                    .buttonStyle(StudioPrimaryButtonStyle())
+                                    .disabled(state.usbNet.busy)
+                                } else {
+                                    Button("重新连接") {
+                                        reconnectUsbNetHelper()
+                                    }
+                                    .buttonStyle(StudioSecondaryButtonStyle())
                                 }
-                                .buttonStyle(StudioSecondaryButtonStyle())
                             }
                         }
                     }

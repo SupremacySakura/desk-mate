@@ -111,4 +111,43 @@ non_sys_deps="$(otool -L "$MIC_BIN" | grep -E '^[[:space:]]+/' | awk '{print $1}
   || fail "DeskMateVirtualMic Info.plist missing factory entry"
 echo "PASS bundled DeskMateVirtualMic.driver (universal arm64 + x86_64, zero external dylibs)"
 
+USBNET_HELPER="$APP/Contents/Library/Helpers/DeskMateUsbNetHelper"
+[[ -x "$USBNET_HELPER" ]] || fail "missing executable DeskMateUsbNetHelper"
+helper_ver="$("$USBNET_HELPER" --version 2>&1)"
+grep -q 'DeskMateUsbNetHelper ' <<<"$helper_ver" || fail "unexpected DeskMateUsbNetHelper --version output: $helper_ver"
+if [[ -n "${EXPECTED_ARCH:-}" ]]; then
+  helper_archs="$(lipo -archs "$USBNET_HELPER")"
+  grep -qw "$EXPECTED_ARCH" <<<"$helper_archs" \
+    || fail "DeskMateUsbNetHelper expected arch $EXPECTED_ARCH, got: $helper_archs"
+fi
+python3 - "$USBNET_HELPER" "$min_macos" <<'PYEOF' || fail "DeskMateUsbNetHelper minos exceeds LSMinimumSystemVersion ($min_macos)"
+import re, subprocess, sys
+path, maxv = sys.argv[1], sys.argv[2]
+pv = lambda s: tuple(([int(x) for x in s.split(".") if x.isdigit()] + [0, 0, 0])[:3])
+out = subprocess.check_output(["otool", "-l", path], text=True)
+vers, cmd = [], None
+for line in out.splitlines():
+    m = re.match(r"^\s*cmd\s+(\S+)", line)
+    if m:
+        cmd = m.group(1)
+        continue
+    if cmd == "LC_BUILD_VERSION":
+        m = re.match(r"^\s*minos\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            vers.append(m.group(1))
+    elif cmd == "LC_VERSION_MIN_MACOSX":
+        m = re.match(r"^\s*version\s+([0-9]+(?:\.[0-9]+)*)\s*$", line)
+        if m:
+            vers.append(m.group(1))
+if not vers or any(pv(v) > pv(maxv) for v in vers):
+    sys.exit(1)
+PYEOF
+if otool -L "$USBNET_HELPER" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+  fail "DeskMateUsbNetHelper references non-system dylibs"
+fi
+if otool -l "$USBNET_HELPER" | grep -A2 LC_RPATH | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+  fail "DeskMateUsbNetHelper contains non-system rpaths"
+fi
+echo "PASS bundled DeskMateUsbNetHelper ($helper_ver, no external prefix refs)"
+
 echo "all host contract checks passed"

@@ -463,7 +463,163 @@ extension HostWindow {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 11.5)
+
+            hairline
+
+            usbNetHelperSettingsSection
         }
+    }
+
+    @ViewBuilder
+    private var usbNetHelperSettingsSection: some View {
+        let usbNet = state.usbNet
+        let badgeInfo: (String, StudioTone) = {
+            if usbNet.tetherKitConflict {
+                return ("冲突避让", .warning)
+            }
+            if !usbNet.installed {
+                return ("未启用", .neutral)
+            }
+            if usbNet.needsUpgrade {
+                return ("待更新", .warning)
+            }
+            if !usbNet.running {
+                return ("未运行", .warning)
+            }
+            if !usbNet.enabled {
+                return ("已暂停", .neutral)
+            }
+            if !usbNet.activeInterfaces.isEmpty {
+                return ("已桥接 \(usbNet.activeInterfaces.count) 台", .positive)
+            }
+            return ("后台就绪", .positive)
+        }()
+
+        let detailLine: String = {
+            if let err = usbNet.lastError, !err.isEmpty {
+                return err
+            }
+            if !usbNet.statusMessage.isEmpty {
+                return usbNet.statusMessage
+            }
+            if !usbNet.installed {
+                return "无需安装 TetherKit，一次管理员授权后常驻后台自动接管 Android / HarmonyOS RNDIS 网络共享。"
+            }
+            return usbNet.routingMode.shortDescription
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("内置 USB 网络共享（RNDIS）")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(StudioPalette.text)
+                        StudioStatusBadge(text: badgeInfo.0, tone: badgeInfo.1)
+                    }
+                    Text(detailLine)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(usbNet.tetherKitConflict || (usbNet.lastError?.isEmpty == false) ? StudioPalette.warning : StudioPalette.text3)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 8)
+
+                if !usbNet.installed {
+                    Button(usbNet.busy ? "安装中…" : "一键启用") {
+                        installUsbNetHelper()
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .disabled(usbNet.busy)
+                } else if usbNet.needsUpgrade {
+                    Button(usbNet.busy ? "更新中…" : "更新组件") {
+                        installUsbNetHelper()
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .disabled(usbNet.busy)
+                    Button("卸载") {
+                        uninstallUsbNetHelper()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(usbNet.busy)
+                } else {
+                    Button("重连") {
+                        reconnectUsbNetHelper()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(usbNet.busy || !usbNet.enabled)
+                    Button(usbNet.busy ? "处理中…" : "卸载") {
+                        uninstallUsbNetHelper()
+                    }
+                    .buttonStyle(StudioSecondaryButtonStyle())
+                    .disabled(usbNet.busy)
+                }
+            }
+
+            if usbNet.installed {
+                controlToggleRow(
+                    title: "自动桥接 RNDIS 设备",
+                    subtitle: "退出桌伴副屏后仍保持后台运行",
+                    isOn: usbNet.enabled,
+                    action: { setUsbNetEnabled(!usbNet.enabled) }
+                )
+                .padding(.horizontal, -16)
+                .padding(.vertical, -8)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("路由模式")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                    Text(usbNet.routingMode.shortDescription)
+                        .font(.system(size: 11))
+                        .foregroundStyle(StudioPalette.text3)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                StudioSegmentBar {
+                    ForEach(UsbNetRoutingMode.allCases) { mode in
+                        StudioSegmentOption(
+                            title: mode.label,
+                            active: usbNet.routingMode == mode,
+                            action: { setUsbNetRoutingMode(mode) }
+                        )
+                    }
+                }
+                .frame(width: 210)
+            }
+
+            if !usbNet.activeInterfaces.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(usbNet.activeInterfaces) { iface in
+                        HStack(spacing: 8) {
+                            Text(iface.interfaceName)
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(StudioPalette.text)
+                            Text(iface.ip.isEmpty ? iface.state : iface.ip)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(StudioPalette.text2)
+                            Spacer(minLength: 4)
+                            Text(iface.deviceLabel)
+                                .font(.system(size: 11))
+                                .foregroundStyle(StudioPalette.text3)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(StudioPalette.well)
+                        )
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11.5)
     }
 
     // MARK: - 4. 布局

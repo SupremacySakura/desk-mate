@@ -318,6 +318,8 @@ int32_t dm_bridge_get_lan_enabled(DMBridge *bridge);
 char *dm_bridge_lan_status_json(DMBridge *bridge);
 /* Selects the advertised LAN IPv4 address for pairing QR URI generation (empty/NULL resets to preferred IP). Returns 0 on success, -1 if invalid or unavailable. */
 int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip);
+/* Immediately refreshes enumerated local LAN / USB-tether IPv4 interfaces without waiting for the periodic poll timer. */
+void dm_bridge_refresh_local_network(DMBridge *bridge);
 /* Rotates the 6-digit pairing PIN and 128-bit one-time QR token. Returns 0 on success. */
 int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge);
 /* Revokes one trusted LAN device by fingerprint (returns 0 if removed, -1 otherwise). */

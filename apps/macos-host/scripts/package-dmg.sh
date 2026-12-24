@@ -74,6 +74,40 @@ if otool -L "$BIN" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
   exit 1
 fi
 
+USB_NET_HELPER="$APP_PATH/Contents/Library/Helpers/DeskMateUsbNetHelper"
+if [[ -f "$USB_NET_HELPER" ]]; then
+  HELPER_ARCHS="$(lipo -archs "$USB_NET_HELPER")"
+  for arch in $BIN_ARCHS; do
+    if [[ ! " $HELPER_ARCHS " =~ (^|[[:space:]])$arch([[:space:]]|$) ]]; then
+      echo "error: architecture mismatch: $USB_NET_HELPER ($HELPER_ARCHS) missing $arch" >&2
+      exit 1
+    fi
+  done
+  HELPER_LIBUSB="$(otool -L "$USB_NET_HELPER" | awk '/libusb-1\.0.*\.dylib/{print $1; exit}')"
+  if [[ -n "$HELPER_LIBUSB" && "$HELPER_LIBUSB" != "@rpath/libusb-1.0.0.dylib" ]]; then
+    install_name_tool -change "$HELPER_LIBUSB" "@rpath/libusb-1.0.0.dylib" "$USB_NET_HELPER"
+  fi
+  if ! otool -l "$USB_NET_HELPER" | grep -q "@loader_path"; then
+    install_name_tool -add_rpath "@loader_path" "$USB_NET_HELPER"
+  fi
+  if ! otool -l "$USB_NET_HELPER" | grep -q "@executable_path/../../Frameworks"; then
+    install_name_tool -add_rpath "@executable_path/../../Frameworks" "$USB_NET_HELPER"
+  fi
+  install_name_tool -delete_rpath "$LIBUSB_PREFIX/lib" "$USB_NET_HELPER" 2>/dev/null || true
+  install_name_tool -delete_rpath "/opt/homebrew/lib" "$USB_NET_HELPER" 2>/dev/null || true
+  install_name_tool -delete_rpath "/usr/local/lib" "$USB_NET_HELPER" 2>/dev/null || true
+  if otool -L "$USB_NET_HELPER" | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+    echo "error: DeskMateUsbNetHelper still references non-system dylibs:" >&2
+    otool -L "$USB_NET_HELPER" >&2
+    exit 1
+  fi
+  if otool -l "$USB_NET_HELPER" | grep -A2 LC_RPATH | grep -E '/opt/homebrew|/usr/local' >/dev/null; then
+    echo "error: DeskMateUsbNetHelper still has non-system rpaths:" >&2
+    otool -l "$USB_NET_HELPER" | grep -A2 LC_RPATH >&2
+    exit 1
+  fi
+fi
+
 PLIST="$APP_PATH/Contents/Info.plist"
 MIN_MACOS_VERSION="${MIN_MACOS_VERSION:-}"
 if [[ -z "$MIN_MACOS_VERSION" && -f "$PLIST" ]]; then
@@ -130,6 +164,9 @@ PYEOF
 
 verify_minos "$BIN" "$MIN_MACOS_VERSION"
 verify_minos "$BUNDLED_DYLIB" "$MIN_MACOS_VERSION"
+if [[ -f "$USB_NET_HELPER" ]]; then
+  verify_minos "$USB_NET_HELPER" "$MIN_MACOS_VERSION"
+fi
 MR_DYLIB="$FRAMEWORKS_DIR/libDMMediaRemoteAdapter.dylib"
 if [[ -f "$MR_DYLIB" ]]; then
   verify_minos "$MR_DYLIB" "$MIN_MACOS_VERSION"
@@ -148,6 +185,9 @@ echo "Signing $(basename "$APP_PATH") with identity: $SIGN_ID"
 codesign --force --sign "$SIGN_ID" "$BUNDLED_DYLIB"
 if [[ -f "$MR_DYLIB" ]]; then
   codesign --force --sign "$SIGN_ID" "$MR_DYLIB"
+fi
+if [[ -f "$USB_NET_HELPER" ]]; then
+  codesign --force --sign "$SIGN_ID" "$USB_NET_HELPER"
 fi
 codesign --force --deep --sign "$SIGN_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
