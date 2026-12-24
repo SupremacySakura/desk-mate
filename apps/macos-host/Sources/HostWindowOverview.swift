@@ -269,6 +269,13 @@ extension HostWindow {
                     primary: true
                 ) { retry() }
             }
+        } else if state.usbNet.installed && state.usbNet.needsUpgrade {
+            oneLineBanner(
+                tone: .warning,
+                text: "内置 USB 网络共享组件有新版本（v\(UsbNetHelperManager.expectedVersion)）可更新",
+                buttonTitle: state.usbNet.busy ? "更新中…" : "更新内置 USB 网络共享组件",
+                primary: true
+            ) { installUsbNetHelper() }
         } else if state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty && state.lan.usbTetherRndisDetected {
             if state.usbNet.tetherKitConflict {
                 oneLineBanner(

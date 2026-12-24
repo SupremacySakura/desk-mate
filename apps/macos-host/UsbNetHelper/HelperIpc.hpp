@@ -11,8 +11,8 @@
 
 namespace deskmate::usbnet {
 
-inline constexpr const char *kUsbNetHelperVersion = "1.0.0";
-inline constexpr int kUsbNetHelperBuild = 1;
+inline constexpr const char *kUsbNetHelperVersion = "1.0.1";
+inline constexpr int kUsbNetHelperBuild = 2;
 
 inline constexpr const char *kUsbNetDefaultSupportDir =
     "/Library/Application Support/DeskMate/UsbNet";

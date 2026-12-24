@@ -335,6 +335,17 @@ bool FethBpfBridge::open_bpf(const std::string &bind_ifname,
     return false;
   }
 
+  // Promiscuous mode on the peer feth interface is mandatory: unicast frames
+  // sent out of the system-facing feth carry the phone/tablet's destination
+  // MAC (not the peer feth's own MAC) and would otherwise be dropped before
+  // BPF sees them.
+  if (::ioctl(fd, BIOCPROMISC, nullptr) != 0) {
+    error_out = std::string("BIOCPROMISC(") + bind_ifname +
+                ") failed: " + std::strerror(errno);
+    ::close(fd);
+    return false;
+  }
+
   unsigned int one = 1u;
   unsigned int zero = 0u;
   if (::ioctl(fd, BIOCSHDRCMPLT, &one) != 0) {

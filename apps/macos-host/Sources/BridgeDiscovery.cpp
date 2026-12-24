@@ -1141,7 +1141,8 @@ void discovery_main(DMBridge *bridge) {
       bridge->suspected_non_aoa_label = std::move(suspected_label);
       const bool should_reset_wait =
           !current_links.empty() || !current_standby.empty() ||
-          saw_mobile_or_accessory || bridge->blocked_device_present ||
+          saw_mobile_or_accessory || saw_usb_tether_device ||
+          bridge->blocked_device_present ||
           !bridge->pending_connect_devices.empty() ||
           !bridge->manually_disconnected_device_ids.empty() ||
           bridge->system_sleeping.load();

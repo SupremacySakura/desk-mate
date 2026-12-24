@@ -340,6 +340,13 @@ struct UsbRndisManager::Session
       if (bulk.empty()) {
         continue;
       }
+      // Per MS-RNDIS (and Linux f_rndis / rndis_host), a Bulk OUT transfer
+      // whose length is an exact multiple of USB wMaxPacketSize (512B HS /
+      // 1024B SS) requires a trailing short packet or 1-byte zero pad so the
+      // gadget immediately commits the frame instead of waiting for more data.
+      if ((bulk.size() % 512u) == 0u) {
+        bulk.push_back(0u);
+      }
 
       out_buffers[slot] = std::move(bulk);
       auto *xfer = out_transfers[slot];
