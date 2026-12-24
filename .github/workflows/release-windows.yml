@@ -136,68 +136,57 @@ jobs:
           }
 
       - name: Package portable ZIP and generate checksums
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ver = $env:RELEASE_VERSION
-          $exeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + '.exe')
-          $readme = @"
-桌伴副屏（DeskMate）Windows Host $ver
-========================================
+          set -euo pipefail
+          cd dist/windows
+          ZIP_NAME="DeskMate-v${RELEASE_VERSION}-windows-x64.zip"
+          rm -f "$ZIP_NAME"
+          python -X utf8 - "$ZIP_NAME" "$RELEASE_VERSION" <<'PYEOF'
+          import hashlib, os, pathlib, sys, zipfile
 
-单文件 GUI 程序，静态链接，无需安装运行库或 VC++ 可再发行组件。
-压缩包已内置 drivers\ 驱动工具目录，首次使用无需再去外部单独下载。
-
-快速开始
---------
-1. 双击 桌伴副屏.exe 打开工作台窗口
-2. 推荐使用免驱 USB 共享网络（IP-over-USB，最高 120 Mbps），或按需完成以下配置：
-   - 虚拟扩展屏驱动（内置 drivers\parsec-vdd-0.45.0.0-setup.exe）：
-     安装 Parsec VDD 虚拟扩展屏驱动（微软 WHQL 签名，可自动创建独立副屏）
-   - WinUSB 驱动一键绑定（可选，内置 drivers\wdi-bind.exe）：
-     仅在使用传统 USB AOA 通道时需要，点击工作台「可选：绑定 WinUSB」即可自动完成
-     （仅作用于 18D1:2D00..2D05 配件接口；高级手动兜底仍保留 drivers\zadig-2.9.exe）
-3. 手机/平板端打开 桌伴副屏，工作台自动握手并开启扩展屏与反向触控
-
-常用参数
---------
-  --width N --height N --fps N   期望分辨率与刷新率
-  --codec hevc|h264              首选编码格式
-  --no-auto-match                按请求尺寸采集，而非显示器原生模式
-  --list-monitors                列出可采集显示器后退出
-  --headless                     不创建窗口
-  --ensure-lan-firewall          检查并放行局域网 / USB 共享网络防火墙入站规则
-  --help                         打印用法
-
-说明
-----
-- 第三方驱动工具许可证与源码说明见 drivers\THIRD_PARTY_LICENSES.txt。
-"@
-          [System.IO.File]::WriteAllText((Join-Path 'dist\windows' 'README.txt'), $readme, [System.Text.UTF8Encoding]::new($false))
-
-          $zipName = "DeskMate-v$ver-windows-x64.zip"
-          Push-Location 'dist\windows'
-          try {
-            if (Test-Path $zipName) { Remove-Item $zipName -Force }
-            python -X utf8 -c '
-import os, sys, zipfile
-out_zip = sys.argv[1]
-exe_name = "\u684c\u4f34\u526f\u5c4f.exe"
-with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for item in [exe_name, "README.txt"]:
-        zf.write(item, item)
-    for root, _, files in os.walk("drivers"):
-        for f in sorted(files):
-            p = os.path.join(root, f)
-            zf.write(p, p)
-' $zipName
-            if ($LASTEXITCODE -ne 0) { throw "Failed to create $zipName" }
-            $zipHash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
-            [System.IO.File]::WriteAllText("$zipName.sha256", "$zipHash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
-            Write-Host "$zipName SHA-256 -> $zipHash"
-          } finally {
-            Pop-Location
-          }
+          out_zip, ver = sys.argv[1], sys.argv[2]
+          exe_name = "\u684c\u4f34\u526f\u5c4f.exe"
+          readme = (
+              f"\u684c\u4f34\u526f\u5c4f\uff08DeskMate\uff09Windows Host {ver}\n"
+              "========================================\n\n"
+              "\u5355\u6587\u4ef6 GUI \u7a0b\u5e8f\uff0c\u9759\u6001\u94fe\u63a5\uff0c\u65e0\u9700\u5b89\u88c5\u8fd0\u884c\u5e93\u6216 VC++ \u53ef\u518d\u53d1\u884c\u7ec4\u4ef6\u3002\n"
+              "\u538b\u7f29\u5305\u5df2\u5185\u7f6e drivers\\ \u9a71\u52a8\u5de5\u5177\u76ee\u5f55\uff0c\u9996\u6b21\u4f7f\u7528\u65e0\u9700\u518d\u53bb\u5916\u90e8\u5355\u72ec\u4e0b\u8f7d\u3002\n\n"
+              "\u5feb\u901f\u5f00\u59cb\n"
+              "--------\n"
+              "1. \u53cc\u51fb \u684c\u4f34\u526f\u5c4f.exe \u6253\u5f00\u5de5\u4f5c\u53f0\u7a97\u53e3\n"
+              "2. \u63a8\u8350\u4f7f\u7528\u514d\u9a71 USB \u5171\u4eab\u7f51\u7edc\uff08IP-over-USB\uff0c\u6700\u9ad8 120 Mbps\uff09\uff0c\u6216\u6309\u9700\u5b8c\u6210\u4ee5\u4e0b\u914d\u7f6e\uff1a\n"
+              "   - \u865a\u62df\u6269\u5c55\u5c4f\u9a71\u52a8\uff08\u5185\u7f6e drivers\\parsec-vdd-0.45.0.0-setup.exe\uff09\uff1a\n"
+              "     \u5b89\u88c5 Parsec VDD \u865a\u62df\u6269\u5c55\u5c4f\u9a71\u52a8\uff08\u5fae\u8f6f WHQL \u7b7e\u540d\uff0c\u53ef\u81ea\u52a8\u521b\u5efa\u72ec\u7acb\u526f\u5c4f\uff09\n"
+              "   - WinUSB \u9a71\u52a8\u4e00\u952e\u7ed1\u5b9a\uff08\u53ef\u9009\uff0c\u5185\u7f6e drivers\\wdi-bind.exe\uff09\uff1a\n"
+              "     \u4ec5\u5728\u4f7f\u7528\u4f20\u7edf USB AOA \u901a\u9053\u65f6\u9700\u8981\uff0c\u9ad8\u7ea7\u624b\u52a8\u515c\u5e95\u4ecd\u4fdd\u7559 drivers\\zadig-2.9.exe\n"
+              "3. \u624b\u673a/\u5e73\u677f\u7aef\u6253\u5f00 \u684c\u4f34\u526f\u5c4f\uff0c\u5de5\u4f5c\u53f0\u81ea\u52a8\u63e1\u624b\u5e76\u5f00\u542f\u6269\u5c55\u5c4f\u4e0e\u53cd\u5411\u89e6\u63a7\n\n"
+              "\u5e38\u7528\u53c2\u6570\n"
+              "--------\n"
+              "  --width N --height N --fps N   \u671f\u671b\u5206\u8fa8\u7387\u4e0e\u5237\u65b0\u7387\n"
+              "  --codec hevc|h264              \u9996\u9009\u7f16\u7801\u683c\u5f0f\n"
+              "  --no-auto-match                \u6309\u8bf7\u6c42\u5c3a\u5bf8\u91c7\u96c6\uff0c\u800c\u975e\u663e\u793a\u5668\u539f\u751f\u6a21\u5f0f\n"
+              "  --list-monitors                \u5217\u51fa\u53ef\u91c7\u96c6\u663e\u793a\u5668\u540e\u9000\u51fa\n"
+              "  --headless                     \u4e0d\u521b\u5efa\u7a97\u53e3\n"
+              "  --ensure-lan-firewall          \u68c0\u67e5\u5e76\u653e\u884c\u5c40\u57df\u7f51 / USB \u5171\u4eab\u7f51\u7edc\u9632\u706b\u5899\u5165\u7ad9\u89c4\u5219\n"
+              "  --help                         \u6253\u5370\u7528\u6cd5\n\n"
+              "\u8bf4\u660e\n"
+              "----\n"
+              "- \u7b2c\u4e09\u65b9\u9a71\u52a8\u5de5\u5177\u8bb8\u53ef\u8bc1\u4e0e\u6e90\u7801\u8bf4\u660e\u89c1 drivers\\THIRD_PARTY_LICENSES.txt\u3002\n"
+          )
+          with open("README.txt", "w", encoding="utf-8", newline="\r\n") as fh:
+              fh.write(readme)
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for item in [exe_name, "README.txt"]:
+                  zf.write(item, item)
+              for root, _, files in os.walk("drivers"):
+                  for f in sorted(files):
+                      p = os.path.join(root, f)
+                      zf.write(p, p)
+          digest = hashlib.sha256(pathlib.Path(out_zip).read_bytes()).hexdigest()
+          pathlib.Path(f"{out_zip}.sha256").write_text(f"{digest}  {out_zip}\n", encoding="utf-8")
+          print(f"{out_zip} SHA-256 -> {digest}")
+          PYEOF
 
       - name: Build Inno Setup 6 installer
         shell: pwsh
