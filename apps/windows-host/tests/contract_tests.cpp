@@ -1975,37 +1975,34 @@ void test_parsec_failed_display_survives_disconnect_and_reconnects() {
   std::mutex keepalive_mutex;
   std::condition_variable keepalive_cv;
   int keepalive_updates = 0;
-  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
-      .add_parsec = [&] { return ++add_calls; },
-      .remove_parsec = [&](std::uint16_t index, std::uint32_t& error) {
-        removed_indices.push_back(index);
-        error = remove_fails ? 5 : 0;
-        return !remove_fails;
-      },
-      .update_parsec = [&](std::uint32_t& error) {
-        if (std::this_thread::get_id() != test_thread) {
-          {
-            std::lock_guard lock(keepalive_mutex);
-            ++keepalive_updates;
-          }
-          keepalive_cv.notify_one();
-          return true;
-        }
-        error = update_fails ? 31 : 0;
-        return !update_fails;
-      },
-      .mtt_available = [] { return false; },
-      .set_mtt_count = {},
-      .expose_monitor = [&] {
-        MonitorInfo monitor;
-        if (add_calls == 1) {
-          monitor.handle = 42;
-          monitor.is_virtual = true;
-          monitor.name = "Healthy Parsec monitor";
-        }
-        return monitor;
-      },
-      .capture_snapshot = {},
+  VirtualDisplayManagerTestAccess::DriverHooks hooks{};
+  hooks.add_parsec = [&] { return ++add_calls; };
+  hooks.remove_parsec = [&](std::uint16_t index, std::uint32_t& error) {
+    removed_indices.push_back(index);
+    error = remove_fails ? 5 : 0;
+    return !remove_fails;
+  };
+  hooks.update_parsec = [&](std::uint32_t& error) {
+    if (std::this_thread::get_id() != test_thread) {
+      {
+        std::lock_guard lock(keepalive_mutex);
+        ++keepalive_updates;
+      }
+      keepalive_cv.notify_one();
+      return true;
+    }
+    error = update_fails ? 31 : 0;
+    return !update_fails;
+  };
+  hooks.mtt_available = [] { return false; };
+  hooks.expose_monitor = [&] {
+    MonitorInfo monitor;
+    if (add_calls == 1) {
+      monitor.handle = 42;
+      monitor.is_virtual = true;
+      monitor.name = "Healthy Parsec monitor";
+    }
+    return monitor;
   };
   VirtualDisplayManager manager;
   VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
@@ -2081,28 +2078,24 @@ void test_mtt_failed_cleanup_preserves_count_after_resume() {
   bool command_fails = false;
   bool expose_monitor = true;
   std::vector<int> requests;
-  const VirtualDisplayManagerTestAccess::DriverHooks hooks{
-      .add_parsec = [] { return std::nullopt; },
-      .remove_parsec = {},
-      .update_parsec = {},
-      .mtt_available = [] { return true; },
-      .set_mtt_count = [&](int count, std::string& response, std::uint32_t& error) {
-        requests.push_back(count);
-        response = command_fails ? "ERR busy" : "OK";
-        return mtt_vdd_response_succeeded(response, error);
-      },
-      .expose_monitor = [&] {
-        MonitorInfo monitor;
-        if (expose_monitor) {
-          monitor.handle = 42;
-          monitor.is_virtual = true;
-          monitor.name = "Healthy MttVDD monitor";
-        } else {
-          command_fails = true;
-        }
-        return monitor;
-      },
-      .capture_snapshot = {},
+  VirtualDisplayManagerTestAccess::DriverHooks hooks{};
+  hooks.add_parsec = [] { return std::nullopt; };
+  hooks.mtt_available = [] { return true; };
+  hooks.set_mtt_count = [&](int count, std::string& response, std::uint32_t& error) {
+    requests.push_back(count);
+    response = command_fails ? "ERR busy" : "OK";
+    return mtt_vdd_response_succeeded(response, error);
+  };
+  hooks.expose_monitor = [&] {
+    MonitorInfo monitor;
+    if (expose_monitor) {
+      monitor.handle = 42;
+      monitor.is_virtual = true;
+      monitor.name = "Healthy MttVDD monitor";
+    } else {
+      command_fails = true;
+    }
+    return monitor;
   };
   VirtualDisplayManager manager;
   VirtualDisplayManagerTestAccess::use_driver(manager, hooks);

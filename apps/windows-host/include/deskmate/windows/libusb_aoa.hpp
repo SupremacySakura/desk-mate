@@ -21,7 +21,15 @@
 // libusb.h must be visible here so the async callback declarations below use
 // the same calling convention libusb expects (WINAPI on 32-bit Windows).
 #if defined(DESKMATE_HAVE_LIBUSB) && DESKMATE_HAVE_LIBUSB
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wzero-length-array"
+#pragma clang diagnostic ignored "-Wc99-extensions"
+#endif
 #include <libusb-1.0/libusb.h>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #else
 struct libusb_context;
 struct libusb_device_handle;
