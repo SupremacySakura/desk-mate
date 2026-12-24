@@ -13,6 +13,14 @@ namespace deskmate::usbnet {
 
 bool is_valid_feth_name(const std::string &name);
 
+// Parses raw bytes returned by read() on a macOS /dev/bpf* descriptor into
+// Ethernet II frames, appending decoded frames to `frames_out` and returning
+// the number of frames appended. Correctly handles XNU's 18-byte `bh_hdrlen`
+// (where C struct padding makes `sizeof(struct bpf_hdr) == 20`).
+std::size_t parse_bpf_read_buffer(
+    std::span<const std::uint8_t> raw,
+    std::vector<std::vector<std::uint8_t>> &frames_out);
+
 class FethBpfBridge {
  public:
   explicit FethBpfBridge(std::string managed_interfaces_path);

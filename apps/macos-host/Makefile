@@ -338,11 +338,12 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 $(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
-$(RNDIS_PROTOCOL_TEST): $(ROOT)/tests/rndis_protocol_test.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.hpp | $(OBJ_DIR)
+$(RNDIS_PROTOCOL_TEST): $(ROOT)/tests/rndis_protocol_test.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.hpp $(USB_NET_HELPER_DIR)/FethBpfBridge.cpp $(USB_NET_HELPER_DIR)/FethBpfBridge.hpp $(USB_NET_HELPER_DIR)/DhcpClient.cpp $(USB_NET_HELPER_DIR)/DhcpClient.hpp | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 \
 		-arch "$(ARCH)" -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot "$(SDK)" \
 		-I"$(USB_NET_HELPER_DIR)" \
-		"$(ROOT)/tests/rndis_protocol_test.cpp" "$(USB_NET_HELPER_DIR)/RndisProtocol.cpp" -o "$@"
+		"$(ROOT)/tests/rndis_protocol_test.cpp" "$(USB_NET_HELPER_DIR)/RndisProtocol.cpp" \
+		"$(USB_NET_HELPER_DIR)/FethBpfBridge.cpp" "$(USB_NET_HELPER_DIR)/DhcpClient.cpp" -o "$@"
 
 $(DHCP_CLIENT_TEST): $(ROOT)/tests/dhcp_client_test.cpp $(USB_NET_HELPER_DIR)/DhcpClient.cpp $(USB_NET_HELPER_DIR)/DhcpClient.hpp | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 \

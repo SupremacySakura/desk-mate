@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -335,6 +336,15 @@ bool FethBpfBridge::open_bpf(const std::string &bind_ifname,
     return false;
   }
 
+  // Re-query the actual kernel BPF buffer length after BIOCSETIF so read()
+  // buffer size always matches what the kernel expects.
+  {
+    unsigned int actual_len = 0;
+    if (::ioctl(fd, BIOCGBLEN, &actual_len) == 0 && actual_len > 0) {
+      chosen_len = actual_len;
+    }
+  }
+
   // Promiscuous mode on the peer feth interface is mandatory: unicast frames
   // sent out of the system-facing feth carry the phone/tablet's destination
   // MAC (not the peer feth's own MAC) and would otherwise be dropped before
@@ -614,6 +624,45 @@ bool FethBpfBridge::write_frame(std::span<const std::uint8_t> ethernet_frame) {
   return n == static_cast<ssize_t>(ethernet_frame.size());
 }
 
+std::size_t parse_bpf_read_buffer(
+    std::span<const std::uint8_t> raw,
+    std::vector<std::vector<std::uint8_t>> &frames_out) {
+  // On macOS XNU, `struct bpf_hdr` has 18 bytes of real fields (8 + 4 + 4 + 2),
+  // while C struct alignment pads `sizeof(struct bpf_hdr)` to 20 bytes. For
+  // Ethernet (14-byte header), XNU sets `bh_hdrlen = 18` so the IP header at
+  // 18 + 14 = 32 is 4-byte aligned. Using `sizeof(struct bpf_hdr)` (20) would
+  // reject every single Ethernet frame read from /dev/bpf*!
+  constexpr std::size_t kMinBpfHeaderSize =
+      offsetof(struct bpf_hdr, bh_hdrlen) + sizeof(u_short);
+  static_assert(kMinBpfHeaderSize == 18u,
+                "Unexpected macOS struct bpf_hdr field layout");
+
+  std::size_t appended = 0;
+  std::size_t off = 0;
+  const std::size_t total = raw.size();
+  while (off + kMinBpfHeaderSize <= total) {
+    struct bpf_hdr hdr{};
+    std::memcpy(&hdr, raw.data() + off, kMinBpfHeaderSize);
+    const std::size_t hdr_len = hdr.bh_hdrlen;
+    const std::size_t cap_len = hdr.bh_caplen;
+    if (hdr_len < kMinBpfHeaderSize || off + hdr_len > total ||
+        cap_len > total - (off + hdr_len)) {
+      break;
+    }
+    if (cap_len >= kMinEthernetFrameSize && cap_len <= kMaxEthernetFrameSize) {
+      const std::uint8_t *frame_ptr = raw.data() + off + hdr_len;
+      frames_out.emplace_back(frame_ptr, frame_ptr + cap_len);
+      ++appended;
+    }
+    const std::size_t step = BPF_WORDALIGN(hdr_len + cap_len);
+    if (step == 0 || step > total - off) {
+      break;
+    }
+    off += step;
+  }
+  return appended;
+}
+
 int FethBpfBridge::read_frames(
     int timeout_ms, std::vector<std::vector<std::uint8_t>> &frames_out) {
   frames_out.clear();
@@ -649,28 +698,10 @@ int FethBpfBridge::read_frames(
     if (n == 0) {
       break;
     }
-    std::size_t off = 0;
-    const std::size_t total = static_cast<std::size_t>(n);
-    while (off + sizeof(struct bpf_hdr) <= total) {
-      const auto *hdr =
-          reinterpret_cast<const struct bpf_hdr *>(bpf_read_buf_.data() + off);
-      const std::size_t hdr_len = hdr->bh_hdrlen;
-      const std::size_t cap_len = hdr->bh_caplen;
-      if (hdr_len < sizeof(struct bpf_hdr) || off + hdr_len > total ||
-          cap_len > total - (off + hdr_len)) {
-        break;
-      }
-      if (cap_len >= kMinEthernetFrameSize &&
-          cap_len <= kMaxEthernetFrameSize) {
-        const std::uint8_t *frame_ptr = bpf_read_buf_.data() + off + hdr_len;
-        frames_out.emplace_back(frame_ptr, frame_ptr + cap_len);
-      }
-      const std::size_t step = BPF_WORDALIGN(hdr_len + cap_len);
-      if (step == 0) {
-        break;
-      }
-      off += step;
-    }
+    (void)parse_bpf_read_buffer(
+        std::span<const std::uint8_t>(bpf_read_buf_.data(),
+                                      static_cast<std::size_t>(n)),
+        frames_out);
     // Avoid starving timers/control path on continuous line-rate floods.
     if (frames_out.size() >= 128) {
       break;

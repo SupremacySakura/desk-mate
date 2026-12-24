@@ -1,3 +1,4 @@
+#include "FethBpfBridge.hpp"
 #include "RndisProtocol.hpp"
 
 #include <array>
@@ -5,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <net/bpf.h>
 #include <vector>
 
 using namespace deskmate::usbnet;
@@ -236,6 +238,49 @@ void test_malformed_packet_rejection() {
   assert(r5.status == RndisDecodeStatus::BadFrameLength);
 }
 
+void test_bpf_hdr_18_byte_parsing() {
+  // Real macOS XNU /dev/bpf* delivers Ethernet frames with bh_hdrlen == 18
+  // even though sizeof(struct bpf_hdr) == 20.
+  auto make_bpf_record = [](const std::vector<std::uint8_t> &frame,
+                            std::uint16_t hdr_len) {
+    struct bpf_hdr hdr{};
+    hdr.bh_caplen = static_cast<bpf_u_int32>(frame.size());
+    hdr.bh_datalen = static_cast<bpf_u_int32>(frame.size());
+    hdr.bh_hdrlen = hdr_len;
+    const std::size_t rec_len = BPF_WORDALIGN(hdr_len + frame.size());
+    std::vector<std::uint8_t> rec(rec_len, 0u);
+    std::memcpy(rec.data(), &hdr, 18u);
+    std::memcpy(rec.data() + hdr_len, frame.data(), frame.size());
+    return rec;
+  };
+
+  std::vector<std::uint8_t> f1(42u, 0xAAu);
+  f1[0] = 0x12u;
+  f1[1] = 0x08u;
+  std::vector<std::uint8_t> f2(98u, 0xBBu);
+  f2[0] = 0x7Eu;
+  f2[1] = 0xE2u;
+
+  std::vector<std::uint8_t> buf = make_bpf_record(f1, 18u);
+  const auto rec2 = make_bpf_record(f2, 18u);
+  buf.insert(buf.end(), rec2.begin(), rec2.end());
+
+  std::vector<std::vector<std::uint8_t>> decoded;
+  const std::size_t count = parse_bpf_read_buffer(buf, decoded);
+  assert(count == 2u);
+  assert(decoded.size() == 2u);
+  assert(decoded[0] == f1);
+  assert(decoded[1] == f2);
+
+  // Reject hdr_len < 18.
+  std::vector<std::uint8_t> bad_hdr = make_bpf_record(f1, 18u);
+  bad_hdr[16] = 16u;
+  bad_hdr[17] = 0u;
+  decoded.clear();
+  assert(parse_bpf_read_buffer(bad_hdr, decoded) == 0u);
+  assert(decoded.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -243,6 +288,7 @@ int main() {
   test_query_set_keepalive_halt();
   test_single_and_aggregated_packet_framing();
   test_malformed_packet_rejection();
+  test_bpf_hdr_18_byte_parsing();
   std::printf("PASS rndis-protocol-test\n");
   return 0;
 }

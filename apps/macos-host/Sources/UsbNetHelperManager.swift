@@ -100,8 +100,8 @@ private struct UsbNetIpcResponse: Decodable {
 }
 
 enum UsbNetHelperManager {
-    static let expectedVersion = "1.0.1"
-    static let expectedBuild = 2
+    static let expectedVersion = "1.0.2"
+    static let expectedBuild = 3
 
     static let helperName = "DeskMateUsbNetHelper"
     static let libusbDylibName = "libusb-1.0.0.dylib"
