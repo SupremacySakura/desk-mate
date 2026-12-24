@@ -213,6 +213,12 @@ PersistentStorage.persistProp('deskMateFourFingerMissionControl', true);
 PersistentStorage.persistProp('deskMateAudioPlayback', true);
 PersistentStorage.persistProp('deskMateMicAec', true);
 
+interface LanHostCacheEntry {
+  host: DiscoveredLanHost;
+  missedPolls: number;
+  seenAtMs: number;
+}
+
 @Entry
 @Component
 struct Index {
@@ -264,8 +270,11 @@ struct Index {
   @State private selectedComputerName: string = '';
   @State private settingsReturnPage: Page = 'home';
   @State private lanSessionActive: boolean = false;
+  @State private lanIsUsbIp: boolean = false;
+  private lanUserInitiated: boolean = false;
   @State private activeTransport: string = 'usb';
   @State private lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
+  private lanHostCache: Map<string, LanHostCacheEntry> = new Map<string, LanHostCacheEntry>();
   @State private lanTrustedHosts: Array<TrustedLanHost> = [];
   @State private lanScanning: boolean = false;
   @State private lanStatusNotice: string = '';
@@ -431,7 +440,8 @@ struct Index {
       // P0 fix: While a LAN session is active, never let USB polling non-connected
       // snapshots (searching / error like 14400004 / disconnected) overwrite this.link
       // or kick an active LAN display page back to home.
-      if (this.lanSessionActive && (snapshot.state !== 'connected' || !this.wiredFirstEnabled)) {
+      if (this.lanSessionActive &&
+        (snapshot.state !== 'connected' || this.lanIsUsbIp || this.lanUserInitiated || !this.wiredFirstEnabled)) {
         return;
       }
       if (snapshot.state !== 'connected' && this.link.state === 'connected') {
@@ -578,6 +588,8 @@ struct Index {
           this.lanManager.stopLan();
         }
         this.lanSessionActive = false;
+        this.lanIsUsbIp = false;
+        this.lanUserInitiated = false;
         this.resetDisplayAutoReconnectBudget();
         this.displayRecoveryWatchdog.reset(Date.now());
         this.activeTransport = 'usb';
@@ -644,7 +656,9 @@ struct Index {
   }
 
   private syncAccessoryPreemptionPolicy(): void {
-    this.accessoryLink.setAutoStartSuspended(this.lanSessionActive && !this.wiredFirstEnabled);
+    this.accessoryLink.setAutoStartSuspended(
+      this.lanSessionActive && (this.lanIsUsbIp || this.lanUserInitiated || !this.wiredFirstEnabled)
+    );
   }
 
   private syncDisplayMultiFingerConfig(): void {
@@ -1393,6 +1407,12 @@ struct Index {
         return;
       }
     }
+    if (this.lanSessionActive || this.activeTransport.startsWith('lan')) {
+      if (this.lanHostIp.length > 0) {
+        this.handleConnectLanHost(this.lanHostIp, 19820, '', this.lanFingerprint);
+        return;
+      }
+    }
     if (this.link.state === 'disconnected') {
       this.accessoryLink.retry();
       return;
@@ -1408,6 +1428,26 @@ struct Index {
   private handleReconnectUsbAction(): void {
     this.bgKeepAliveSuppressedByCancel = false;
     this.resetDisplayAutoReconnectBudget();
+    this.lanUserInitiated = false;
+    if (this.lanSessionActive) {
+      this.lanManager.stopLan();
+      this.lanSessionActive = false;
+      this.lanIsUsbIp = false;
+      this.activeTransport = 'usb';
+      this.lanHostIp = '';
+      this.lanHostName = '';
+      this.lanFingerprint = '';
+      this.lastSyncedLanTrustFp = '';
+      this.lanRttMs = -1;
+      this.lanLossPct = 0;
+      this.lanFecRecovered = 0;
+      this.frameReady = false;
+      this.link = { state: 'searching', message: 'reconnecting_usb', accessoryFd: -1 };
+      this.syncAccessoryPreemptionPolicy();
+      this.accessoryLink.retry();
+      return;
+    }
+    this.syncAccessoryPreemptionPolicy();
     if (this.link.state === 'connected') {
       this.triggerReconnect(false);
     } else {
@@ -1545,6 +1585,12 @@ struct Index {
         const targetIp: string = parsed.lanIp !== undefined && parsed.lanIp.length > 0 ? parsed.lanIp : this.lanHostIp;
         this.lanStatusNotice = lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp);
         this.showToast(this.lanStatusNotice);
+        if (parsed.lanError === 'connect_failed' || parsed.lanError === 'handshake_timeout') {
+          this.evictStaleLanHostIp(targetIp);
+          if (this.page === 'home') {
+            this.refreshLanHosts();
+          }
+        }
       }
       if (parsed.session === 'disconnected' ||
           parsed.session === 'stopped' ||
@@ -1552,6 +1598,8 @@ struct Index {
           parsed.session === 'error') {
         if (this.lanSessionActive) {
           this.lanSessionActive = false;
+          this.lanIsUsbIp = false;
+          this.lanUserInitiated = false;
           this.resetDisplayAutoReconnectBudget();
           this.displayRecoveryWatchdog.reset(0);
           this.activeTransport = 'usb';
@@ -1906,6 +1954,8 @@ struct Index {
     if (this.lanSessionActive) {
       this.lanManager.stopLan();
       this.lanSessionActive = false;
+      this.lanIsUsbIp = false;
+      this.lanUserInitiated = false;
     }
     this.stopAccessoryServices();
   }
@@ -1980,6 +2030,10 @@ struct Index {
     if (parsed.transport !== undefined && parsed.transport.length > 0) {
       this.activeTransport = parsed.transport;
     }
+    if (parsed.lanIsUsbIp !== undefined && parsed.lanIsUsbIp !== this.lanIsUsbIp) {
+      this.lanIsUsbIp = parsed.lanIsUsbIp;
+      this.syncAccessoryPreemptionPolicy();
+    }
     if (parsed.lanIp !== undefined) {
       this.lanHostIp = parsed.lanIp;
     }
@@ -2022,15 +2076,22 @@ struct Index {
             if (!matched || host.trusted) {
               return host;
             }
-            return {
+            const updated: DiscoveredLanHost = {
               ip: host.ip,
               tcpPort: host.tcpPort,
               hostName: host.hostName,
               osTag: host.osTag,
               fingerprint: host.fingerprint,
               lastSeenMs: host.lastSeenMs,
-              trusted: true
+              trusted: true,
+              isUsbIp: host.isUsbIp
             };
+            const cacheKey: string = this.lanHostCacheKey(updated);
+            const cached: LanHostCacheEntry | undefined = this.lanHostCache.get(cacheKey);
+            if (cached !== undefined) {
+              cached.host = updated;
+            }
+            return updated;
           });
         }
       }
@@ -2552,6 +2613,49 @@ struct Index {
     return out;
   }
 
+  private lanHostCacheKey(host: DiscoveredLanHost): string {
+    return host.fingerprint.length > 0 ? host.fingerprint : `${host.ip}:${host.tcpPort}`;
+  }
+
+  private evictStaleLanHostIp(targetIp: string): void {
+    const trimmedIp: string = targetIp.trim();
+    if (trimmedIp.length === 0) {
+      return;
+    }
+    const keysToDelete: Array<string> = [];
+    this.lanHostCache.forEach((entry: LanHostCacheEntry, key: string) => {
+      if (entry.host.ip === trimmedIp) {
+        keysToDelete.push(key);
+      }
+    });
+    if (keysToDelete.length === 0) {
+      return;
+    }
+    for (let i: number = 0; i < keysToDelete.length; i++) {
+      this.lanHostCache.delete(keysToDelete[i]);
+    }
+    const remaining: Array<DiscoveredLanHost> = [];
+    this.lanHostCache.forEach((entry: LanHostCacheEntry) => {
+      remaining.push(entry.host);
+    });
+    this.sortDiscoveredLanHosts(remaining);
+    this.lanDiscoveredHosts = remaining;
+  }
+
+  private sortDiscoveredLanHosts(list: Array<DiscoveredLanHost>): void {
+    list.sort((a: DiscoveredLanHost, b: DiscoveredLanHost): number => {
+      const aUsb: number = a.isUsbIp === true ? 1 : 0;
+      const bUsb: number = b.isUsbIp === true ? 1 : 0;
+      if (aUsb !== bUsb) {
+        return bUsb - aUsb;
+      }
+      if (a.hostName !== b.hostName) {
+        return a.hostName < b.hostName ? -1 : 1;
+      }
+      return a.ip < b.ip ? -1 : (a.ip > b.ip ? 1 : 0);
+    });
+  }
+
   private refreshLanHosts(): void {
     if (this.lanScanning) {
       return;
@@ -2559,18 +2663,89 @@ struct Index {
     this.lanScanning = true;
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
-    this.lanManager.discoverHostsAsync(ctx, 550).then((found: Array<DiscoveredLanHost>) => {
+    this.lanManager.discoverHostsAsync(ctx, 800).then((found: Array<DiscoveredLanHost>) => {
       if (this.isDisappeared) {
         return;
       }
-      this.lanDiscoveredHosts = found;
-      this.lanTrustedHosts = this.lanManager.getTrustedHosts(ctx);
+      const freshTrusted: Array<TrustedLanHost> = this.lanManager.getTrustedHosts(ctx);
+      const trustedFps: Set<string> = new Set<string>();
+      for (let i: number = 0; i < freshTrusted.length; i++) {
+        trustedFps.add(freshTrusted[i].fingerprint);
+      }
+      const now: number = Date.now();
+      const seenKeys: Set<string> = new Set<string>();
+      for (let i: number = 0; i < found.length; i++) {
+        const incoming: DiscoveredLanHost = found[i];
+        const key: string = this.lanHostCacheKey(incoming);
+        seenKeys.add(key);
+        const existing: LanHostCacheEntry | undefined = this.lanHostCache.get(key);
+        if (existing !== undefined && existing.host.isUsbIp === true && incoming.isUsbIp !== true) {
+          if (existing.missedPolls + 1 < 2 && (now - existing.seenAtMs) <= 12000) {
+            existing.missedPolls += 1;
+            continue;
+          }
+        }
+        this.lanHostCache.set(key, {
+          host: incoming,
+          missedPolls: 0,
+          seenAtMs: now
+        });
+      }
+      const keysToDelete: Array<string> = [];
+      this.lanHostCache.forEach((entry: LanHostCacheEntry, key: string) => {
+        if (seenKeys.has(key)) {
+          return;
+        }
+        entry.missedPolls += 1;
+        if (entry.missedPolls >= 2 || (now - entry.seenAtMs) > 12000) {
+          keysToDelete.push(key);
+        }
+      });
+      for (let i: number = 0; i < keysToDelete.length; i++) {
+        this.lanHostCache.delete(keysToDelete[i]);
+      }
+      const merged: Array<DiscoveredLanHost> = [];
+      this.lanHostCache.forEach((entry: LanHostCacheEntry) => {
+        const isTrusted: boolean =
+          entry.host.fingerprint.length > 0 && trustedFps.has(entry.host.fingerprint);
+        if (entry.host.trusted !== isTrusted) {
+          entry.host = {
+            ip: entry.host.ip,
+            tcpPort: entry.host.tcpPort,
+            hostName: entry.host.hostName,
+            osTag: entry.host.osTag,
+            fingerprint: entry.host.fingerprint,
+            lastSeenMs: entry.host.lastSeenMs,
+            trusted: isTrusted,
+            isUsbIp: entry.host.isUsbIp
+          };
+        }
+        merged.push(entry.host);
+      });
+      this.sortDiscoveredLanHosts(merged);
+      this.lanDiscoveredHosts = merged;
+      this.lanTrustedHosts = freshTrusted;
       this.lanScanning = false;
     }).catch(() => {
       if (!this.isDisappeared) {
         this.lanScanning = false;
       }
     });
+  }
+
+  private readLanStartErrorMessage(targetIp: string): string {
+    try {
+      const parsed: EngineSnapshot = JSON.parse(native.snapshotJson()) as EngineSnapshot;
+      if (parsed.lanError !== undefined && parsed.lanError.length > 0) {
+        return lanErrorDisplayMessage(parsed.lanError, parsed.error, targetIp);
+      }
+      if (parsed.error !== undefined && parsed.error.length > 0) {
+        return parsed.error;
+      }
+    } catch (_err) {
+      // Ignore snapshot parse error.
+    }
+    return '';
   }
 
   private handleConnectLanHost(
@@ -2584,9 +2759,20 @@ struct Index {
       this.lanStatusNotice = '请输入电脑的局域网私网 IP 地址';
       return false;
     }
-    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+    const fpTrimmed: string = expectedFingerprint.trim();
+    const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+      (host: DiscoveredLanHost) =>
+        (fpTrimmed.length > 0 && host.fingerprint === fpTrimmed) ||
+        host.ip === trimmedIp
+    );
+    const targetIsUsbIp: boolean = matchedDiscovered !== undefined && matchedDiscovered.isUsbIp === true;
+    // Explicit user action: always honor user intent to connect via LAN.
+    const allowPreemptUsb: boolean = true;
+    if (!this.lanSessionActive) {
       this.accessoryLink.setAutoStartSuspended(true);
-      this.accessoryLink.disconnectSession();
+      if (this.link.state === 'connected' || this.link.state === 'authorizing') {
+        this.accessoryLink.disconnectSession();
+      }
     }
     const ctx: common.UIAbilityContext | undefined = this.resolveAbilityContext();
     this.lanStatusNotice = '';
@@ -2595,23 +2781,22 @@ struct Index {
       hostIp: trimmedIp,
       tcpPort: port > 0 ? port : 19820,
       pin: pin.trim(),
-      expectedFingerprint: expectedFingerprint.trim(),
+      expectedFingerprint: fpTrimmed,
       clientName: this.localDeviceLabel(),
       fecMode: this.lanFecMode,
-      preferUdpVideo: true
+      preferUdpVideo: true,
+      allowPreemptUsb: allowPreemptUsb
     });
     if (!ok) {
+      this.lanUserInitiated = false;
       this.syncAccessoryPreemptionPolicy();
-      this.lanStatusNotice = '局域网连接启动失败，请检查地址与配对码（若已插 USB 则有线优先）';
+      const realError: string = this.readLanStartErrorMessage(trimmedIp);
+      this.lanStatusNotice = realError.length > 0
+        ? realError
+        : '局域网连接启动失败，请检查地址与配对码';
       this.showToast(this.lanStatusNotice);
       return false;
     }
-    const fpTrimmed: string = expectedFingerprint.trim();
-    const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
-      (host: DiscoveredLanHost) =>
-        (fpTrimmed.length > 0 && host.fingerprint === fpTrimmed) ||
-        host.ip === trimmedIp
-    );
     const matchedTrusted: TrustedLanHost | undefined = fpTrimmed.length > 0
       ? this.lanTrustedHosts.find((host: TrustedLanHost) => host.fingerprint === fpTrimmed)
       : undefined;
@@ -2619,6 +2804,8 @@ struct Index {
       ? matchedDiscovered.hostName
       : (matchedTrusted !== undefined && matchedTrusted.name.length > 0 ? matchedTrusted.name : trimmedIp);
     this.lanSessionActive = true;
+    this.lanIsUsbIp = targetIsUsbIp;
+    this.lanUserInitiated = true;
     this.bgKeepAliveSuppressedByCancel = false;
     this.lanHostIp = trimmedIp;
     this.lanFingerprint = fpTrimmed;
@@ -2652,9 +2839,21 @@ struct Index {
       return;
     }
     const parsedUri = this.lanManager.parsePairingUri(scanRes.uri);
-    if (!this.wiredFirstEnabled && this.link.state === 'connected' && !this.lanSessionActive) {
+    const scannedIpEarly: string = parsedUri.valid && parsedUri.hostIp !== undefined ? parsedUri.hostIp : '';
+    const scannedFpEarly: string = parsedUri.valid && parsedUri.fingerprint !== undefined ? parsedUri.fingerprint : '';
+    const matchedEarly: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
+      (host: DiscoveredLanHost) =>
+        (scannedFpEarly.length > 0 && host.fingerprint === scannedFpEarly) ||
+        (scannedIpEarly.length > 0 && host.ip === scannedIpEarly)
+    );
+    const scannedIsUsbIp: boolean = matchedEarly !== undefined && matchedEarly.isUsbIp === true;
+    // Explicit user action: always honor user intent to connect via scanned QR.
+    const allowPreemptUsbScan: boolean = true;
+    if (!this.lanSessionActive) {
       this.accessoryLink.setAutoStartSuspended(true);
-      this.accessoryLink.disconnectSession();
+      if (this.link.state === 'connected' || this.link.state === 'authorizing') {
+        this.accessoryLink.disconnectSession();
+      }
     }
     this.lanStatusNotice = '';
     this.lastLanErrorCode = '';
@@ -2662,34 +2861,36 @@ struct Index {
       qrUri: scanRes.uri,
       clientName: this.localDeviceLabel(),
       fecMode: this.lanFecMode,
-      preferUdpVideo: true
+      preferUdpVideo: true,
+      allowPreemptUsb: allowPreemptUsbScan
     });
     if (!ok) {
+      this.lanUserInitiated = false;
       this.syncAccessoryPreemptionPolicy();
-      this.lanStatusNotice = '扫码配对启动失败（若已插 USB 则有线优先）';
+      const realError: string = this.readLanStartErrorMessage(scannedIpEarly);
+      this.lanStatusNotice = realError.length > 0
+        ? realError
+        : '扫码配对启动失败';
       this.showToast(this.lanStatusNotice);
       return;
     }
     if (parsedUri.valid) {
-      const scannedIp: string = parsedUri.hostIp !== undefined ? parsedUri.hostIp : '';
-      const scannedFp: string = parsedUri.fingerprint !== undefined ? parsedUri.fingerprint : '';
+      const scannedIp: string = scannedIpEarly;
+      const scannedFp: string = scannedFpEarly;
       if (scannedIp.length > 0) {
         this.lanHostIp = scannedIp;
       }
       this.lanFingerprint = scannedFp;
       this.lastSyncedLanTrustFp = '';
-      const matchedDiscovered: DiscoveredLanHost | undefined = this.lanDiscoveredHosts.find(
-        (host: DiscoveredLanHost) =>
-          (scannedFp.length > 0 && host.fingerprint === scannedFp) ||
-          (scannedIp.length > 0 && host.ip === scannedIp)
-      );
-      if (matchedDiscovered !== undefined && matchedDiscovered.hostName.length > 0) {
-        this.lanHostName = matchedDiscovered.hostName;
+      if (matchedEarly !== undefined && matchedEarly.hostName.length > 0) {
+        this.lanHostName = matchedEarly.hostName;
       } else if (scannedIp.length > 0) {
         this.lanHostName = scannedIp;
       }
     }
     this.lanSessionActive = true;
+    this.lanIsUsbIp = scannedIsUsbIp;
+    this.lanUserInitiated = true;
     this.bgKeepAliveSuppressedByCancel = false;
     this.resetDisplayAutoReconnectBudget();
     this.displayRecoveryWatchdog.reset(Date.now());
@@ -2717,20 +2918,25 @@ struct Index {
       return [];
     }
     if (probed.length > 0) {
-      const merged: Array<DiscoveredLanHost> = this.lanDiscoveredHosts.slice();
+      const now: number = Date.now();
       for (let i: number = 0; i < probed.length; i++) {
         const hit: DiscoveredLanHost = probed[i];
-        const hitKey: string = hit.fingerprint.length > 0 ? hit.fingerprint : `${hit.ip}:${hit.tcpPort}`;
-        const existingIdx: number = merged.findIndex((item: DiscoveredLanHost) => {
-          const itemKey: string = item.fingerprint.length > 0 ? item.fingerprint : `${item.ip}:${item.tcpPort}`;
-          return itemKey === hitKey || item.ip === hit.ip;
-        });
-        if (existingIdx >= 0) {
-          merged[existingIdx] = hit;
-        } else {
-          merged.push(hit);
+        const hitKey: string = this.lanHostCacheKey(hit);
+        const existing: LanHostCacheEntry | undefined = this.lanHostCache.get(hitKey);
+        if (existing !== undefined && existing.host.isUsbIp === true && hit.isUsbIp !== true) {
+          continue;
         }
+        this.lanHostCache.set(hitKey, {
+          host: hit,
+          missedPolls: 0,
+          seenAtMs: now
+        });
       }
+      const merged: Array<DiscoveredLanHost> = [];
+      this.lanHostCache.forEach((entry: LanHostCacheEntry) => {
+        merged.push(entry.host);
+      });
+      this.sortDiscoveredLanHosts(merged);
       this.lanDiscoveredHosts = merged;
     }
     return probed;
@@ -2782,6 +2988,8 @@ struct Index {
     if (this.lanSessionActive) {
       this.lanManager.stopLan();
       this.lanSessionActive = false;
+      this.lanIsUsbIp = false;
+      this.lanUserInitiated = false;
       this.resetDisplayAutoReconnectBudget();
       this.displayRecoveryWatchdog.reset(0);
       this.activeTransport = 'usb';
@@ -3930,6 +4138,7 @@ struct Index {
           activeHostOs: this.activeHostIdentity().os,
           activeTransport: this.activeTransport,
           lanSessionActive: this.lanSessionActive,
+          lanIsUsbIp: this.lanIsUsbIp,
           lanHostIp: this.lanHostIp,
           lanFingerprint: this.lanFingerprint,
           lanDiscoveredHosts: this.lanDiscoveredHosts,

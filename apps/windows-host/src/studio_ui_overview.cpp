@@ -793,11 +793,11 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
     const bool bundled_zadig = has_bundled_zadig();
     if (suggest_usbdk) {
       draw_callout_bar(
-          "检测到常规 USB 模式设备，开启 USB 调试或安装 UsbDk 即可免调试直连。",
-          p.warning_wash,
+          "可选安装 AOA/UsbDk 驱动；推荐使用免驱「USB 网络共享」直连，无需下载任何驱动。",
+          p.well,
           state_.usbdk_installing
               ? "安装中…"
-              : (bundled_usbdk ? "一键安装 UsbDk" : "获取 UsbDk"),
+              : (bundled_usbdk ? "可选：安装 UsbDk" : "获取 UsbDk"),
           [this, bundled_usbdk] {
             if (bundled_usbdk) {
               if (!state_.usbdk_installing) {
@@ -810,9 +810,9 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
           });
     } else if (has_helper) {
       draw_callout_bar(
-          "设备已进入 AOA 模式但缺少 WinUSB 驱动，点击一键绑定即可完成。",
-          p.warning_wash,
-          state_.winusb_binding ? "绑定中…" : "一键绑定 WinUSB",
+          "无需强制安装驱动：推荐开启「USB 网络共享」免驱直连；仅传统 AOA 需绑定 WinUSB。",
+          p.well,
+          state_.winusb_binding ? "绑定中…" : "可选：绑定 WinUSB",
           [this] {
             if (!state_.winusb_binding) {
               controller_.bind_winusb_driver();
@@ -821,8 +821,8 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
           });
     } else {
       draw_callout_bar(
-          "缺少 WinUSB 驱动，请通过 Zadig 为 18D1:2D0x 接口绑定驱动。",
-          p.warning_wash, bundled_zadig ? "启动 Zadig" : "获取 Zadig",
+          "无需强制安装驱动：推荐开启「USB 网络共享」免驱直连；仅传统 AOA 需 Zadig 绑定 WinUSB。",
+          p.well, bundled_zadig ? "可选：Zadig" : "获取 Zadig",
           [] { launch_zadig_or_web(); });
     }
   } else if (state_.auto_virtual_display && !state_.vdd_installed) {
@@ -910,6 +910,28 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
           refresh_now();
         })
                       : std::function<void()>{});
+  }
+
+  // Public-profile Windows Firewall missing callout (USB tethering defaults to Public)
+  if (state_.service_running && state_.lan_enabled &&
+      state_.lan_firewall_public_missing) {
+    const std::string headline =
+        state_.lan_firewall_fixing
+            ? (!state_.lan_firewall_fix_message.empty()
+                   ? state_.lan_firewall_fix_message
+                   : "正在请求管理员权限并放行公用网络防火墙规则…")
+            : ("USB 共享/公用网络防火墙未放行（TCP " +
+               std::to_string(state_.lan_tcp_port) +
+               " / UDP 19821–19822），可能导致连接超时。");
+    draw_callout_bar(
+        headline, p.warning_wash,
+        state_.lan_firewall_fixing ? "放行中…" : "一键放行防火墙",
+        [this] {
+          if (!state_.lan_firewall_fixing) {
+            controller_.fix_lan_firewall_async();
+            refresh_now();
+          }
+        });
   }
 
   // UIPI Elevated Window Callout (one sentence + single primary button)

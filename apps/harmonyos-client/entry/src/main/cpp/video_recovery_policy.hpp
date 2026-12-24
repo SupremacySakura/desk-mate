@@ -2,6 +2,8 @@
 
 #include "deskmate/platform/performance_diagnostics.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -942,6 +944,71 @@ private:
     std::int64_t last_render_progress_at_ms_ = 0;
     std::int64_t local_recovery_grace_until_ms_ = 0;
     bool local_recovery_grace_used_ = false;
+};
+
+// Lightweight jitter-aware frame pacer for OH_VideoDecoder_RenderOutputBufferAtTime.
+// - USB mode (!lan_mode): preserves exact 30% anti-collapse spacing (zero USB latency change).
+// - LAN/Wireless mode (lan_mode): absorbs 3-10 ms Wi-Fi burst deliveries smoothly
+//   without adding latency when frames arrive evenly.
+//   * queued_depth <= 2: smooth step = 75% * period, capped <= 1.0 * period ahead.
+//   * queued_depth >= 3: catch-up step = 45% * period, capped <= 0.5 * period ahead.
+//   * stale target (> 4 * period elapsed) resets cleanly to now_ns.
+class LanFramePacer {
+public:
+    void Reset() noexcept { last_render_target_ns_ = 0; }
+
+    std::int64_t NextRenderTargetNs(std::int64_t now_ns, double frame_rate_hz,
+                                    bool lan_mode,
+                                    std::size_t queued_depth = 0) noexcept
+    {
+        const std::int64_t period_ns = static_cast<std::int64_t>(
+            std::llround(1'000'000'000.0 / std::max(30.0, frame_rate_hz)));
+
+        if (!lan_mode) {
+            const std::int64_t min_step_ns = (period_ns * 30) / 100;
+            std::int64_t target_ns = now_ns;
+            if (last_render_target_ns_ > 0 &&
+                target_ns < last_render_target_ns_ + min_step_ns) {
+                target_ns =
+                    std::min(last_render_target_ns_ + min_step_ns,
+                             now_ns + period_ns / 2);
+            }
+            last_render_target_ns_ = target_ns;
+            return target_ns;
+        }
+
+        if (last_render_target_ns_ <= 0 ||
+            now_ns - last_render_target_ns_ > 4 * period_ns) {
+            last_render_target_ns_ = now_ns;
+            return now_ns;
+        }
+
+        const bool catch_up = queued_depth >= 3;
+        const std::int64_t step_ns =
+            catch_up ? ((period_ns * 45) / 100) : ((period_ns * 75) / 100);
+        const std::int64_t max_ahead_ns =
+            catch_up ? (period_ns / 2) : period_ns;
+
+        std::int64_t target_ns = now_ns;
+        if (now_ns < last_render_target_ns_ + step_ns) {
+            target_ns =
+                std::min(last_render_target_ns_ + step_ns,
+                         now_ns + max_ahead_ns);
+        }
+        if (target_ns < now_ns) {
+            target_ns = now_ns;
+        }
+        last_render_target_ns_ = target_ns;
+        return target_ns;
+    }
+
+    std::int64_t last_render_target_ns() const noexcept
+    {
+        return last_render_target_ns_;
+    }
+
+private:
+    std::int64_t last_render_target_ns_ = 0;
 };
 
 }  // namespace deskmate::device

@@ -329,7 +329,8 @@ void MessageStreamDecoder::handle_video_fragment(const Header& header,
   video_payload_bytes_ += payload.size();
   if (video_payload_bytes_ > kMaxVideoFramePayload) {
     emit_video_error(header, ErrorCode::PayloadTooLarge,
-                     "reassembled video frame exceeds 4 MiB", true, events);
+                     "reassembled video frame exceeds maximum frame size", true,
+                     events);
     return;
   }
   video_fragments_[fragment_index] = std::move(payload);

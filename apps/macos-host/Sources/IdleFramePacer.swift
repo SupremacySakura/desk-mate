@@ -340,10 +340,14 @@ final class IdleFramePacer {
                 return nil
             }
         } else {
-            // Align with CapturePipeline's timer leeway so minor GCD jitter
-            // never skips an idle pacing slot.
-            let earlyTolerance = min(0.002, idleIntervalSeconds * 0.15)
+            // Absorb realistic GCD timer jitter without skipping a pacing slot,
+            // while preventing back-to-back double-fires after a late tick.
+            let earlyTolerance = min(0.0025, idleIntervalSeconds * 0.25)
             guard now + earlyTolerance >= nextIdleDueTime else {
+                return nil
+            }
+            if lastIdleEmitTime > 0 && now >= lastIdleEmitTime &&
+                (now - lastIdleEmitTime) < idleIntervalSeconds * 0.5 {
                 return nil
             }
         }
@@ -370,10 +374,16 @@ final class IdleFramePacer {
         if !inIdlePhase {
             inIdlePhase = true
             nextIdleDueTime = now + idleIntervalSeconds
-        } else if now - nextIdleDueTime > idleIntervalSeconds {
-            nextIdleDueTime = now + idleIntervalSeconds
         } else {
-            nextIdleDueTime += idleIntervalSeconds
+            let behind = now - nextIdleDueTime
+            if behind >= idleIntervalSeconds {
+                // Stay phase-locked to the repeating cadence grid so a single
+                // late tick never skips the following on-time slot.
+                let skippedSlots = floor(behind / idleIntervalSeconds)
+                nextIdleDueTime += (skippedSlots + 1.0) * idleIntervalSeconds
+            } else {
+                nextIdleDueTime += idleIntervalSeconds
+            }
         }
         lastIdleEmitTime = now
 

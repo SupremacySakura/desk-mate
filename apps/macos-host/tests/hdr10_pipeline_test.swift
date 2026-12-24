@@ -129,10 +129,47 @@ private func testP010BitrateBoostAndCap() {
         maxBitrateMbps: 0,
         pixelFormat: .p010
     )
-    expect(highResP010Bps == 75_000_000,
-           "High-res textSharp P010 auto bitrate must clamp at 75 Mbps cap (got \(highResP010Bps))")
+    expect(highResP010Bps == 100_000_000,
+           "High-res textSharp P010 auto bitrate must clamp at 100 Mbps cap (got \(highResP010Bps))")
 
-    print("PASS P010 bitrate boost and auto cap guard")
+    let manual150Bps = VideoEncoderCore.computeTargetBitRate(
+        width: 3840,
+        height: 2160,
+        frameRate: 120.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 150,
+        pixelFormat: .p010
+    )
+    expect(manual150Bps == 150_000_000,
+           "Manual maxBitrateMbps=150 must resolve to 150 Mbps (got \(manual150Bps))")
+
+    let manualClampedBps = VideoEncoderCore.computeTargetBitRate(
+        width: 3840,
+        height: 2160,
+        frameRate: 120.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 200,
+        pixelFormat: .p010
+    )
+    expect(manualClampedBps == 150_000_000,
+           "Manual maxBitrateMbps=200 must clamp to 150 Mbps ceiling (got \(manualClampedBps))")
+
+    let dynamic150Bps = VideoEncoderCore.effectiveDynamicBitrateBps(
+        requestedKbps: 200_000,
+        width: 3840,
+        height: 2160,
+        frameRate: 120.0,
+        codec: "hevc",
+        qualityPreset: .textSharp,
+        maxBitrateMbps: 150,
+        pixelFormat: .p010
+    )
+    expect(dynamic150Bps == 150_000_000,
+           "Dynamic ABR with maxBitrateMbps=150 must clamp to 150 Mbps ceiling (got \(dynamic150Bps))")
+
+    print("PASS P010 bitrate boost, 100 Mbps textSharp auto cap, and 150 Mbps ceiling guard")
 }
 
 private func testVirtualDisplaySafeEDRProbe() {
@@ -665,19 +702,30 @@ private func testAbrAndBitrateHotUpdate() {
         expect(encoder.targetBitRateBps == 12_000_000,
                "ABR decrease must update targetBitRateBps to 12 Mbps")
 
-        // Verify 20.1 Mbps -> 20.0 Mbps is NOT skipped by coarse delta dedup.
+        // Verify 20.1 Mbps -> 20.0 Mbps is NOT skipped by coarse delta dedup,
+        // closed-loop Quality is written alongside AverageBitRate, and DataRateLimits /
+        // ConstantBitRate / EnableLowLatencyRateControl are NEVER written.
         var avgWrites: [Int] = []
-        var limitWriteCount = 0
-        var failNextDataRateLimit = false
+        var qualityWrites: [Double] = []
+        var forbiddenRateControlWrites: [CFString] = []
+        var failNextQuality = false
+        let enableLowLatencyRateControlKey = "EnableLowLatencyRateControl" as CFString
         encoder.propertySetterForTesting = { _, key, value in
+            if key == kVTCompressionPropertyKey_DataRateLimits ||
+               key == kVTCompressionPropertyKey_ConstantBitRate ||
+               key == enableLowLatencyRateControlKey {
+                forbiddenRateControlWrites.append(key)
+                return noErr
+            }
             if key == kVTCompressionPropertyKey_AverageBitRate,
                let num = value as? NSNumber {
                 avgWrites.append(num.intValue)
                 return noErr
             }
-            if key == kVTCompressionPropertyKey_DataRateLimits {
-                limitWriteCount += 1
-                return failNextDataRateLimit ? kVTParameterErr : noErr
+            if key == kVTCompressionPropertyKey_Quality,
+               let num = value as? NSNumber {
+                qualityWrites.append(num.doubleValue)
+                return failNextQuality ? kVTParameterErr : noErr
             }
             return noErr
         }
@@ -685,29 +733,35 @@ private func testAbrAndBitrateHotUpdate() {
                "setting 20.1 Mbps must succeed")
         expect(avgWrites.last == 20_100_000,
                "expected exact 20.1 Mbps AverageBitRate write")
+        expect(qualityWrites.count == 1 && qualityWrites.last! >= 0.15 && qualityWrites.last! <= 0.78,
+               "expected bounded Quality write for 20.1 Mbps, got \(qualityWrites)")
         expect(encoder.updateDynamicBitrate(kbps: 20_000),
                "lowering 20.1 -> 20.0 Mbps must succeed")
         expect(avgWrites.last == 20_000_000,
                "20.1 -> 20.0 Mbps must NOT be skipped by coarse dedup")
 
-        // Partial VT failure: AverageBitRate succeeds, DataRateLimits fails.
+        // Partial VT failure: AverageBitRate succeeds, Quality fails.
         // Cache MUST be invalidated so retrying the exact same target writes again.
-        failNextDataRateLimit = true
+        failNextQuality = true
         let writesBeforePartialFail = avgWrites.count
-        expect(!encoder.updateDynamicBitrate(kbps: 19_000),
-               "partial VT failure must return false")
+        let qCountBeforePartialFail = qualityWrites.count
+        expect(!encoder.updateStreamBitrateConfig(preset: .textSharp, maxBitrateMbps: 19),
+               "partial VT failure (AverageBitRate ok, Quality failed) must return false")
         expect(avgWrites.count == writesBeforePartialFail + 1,
                "partial failure should have attempted AverageBitRate write")
         expect(!encoder.hasSyncedBitRateCache,
                "partial VT failure must invalidate appliedBitRateBps cache")
-        failNextDataRateLimit = false
-        expect(encoder.updateDynamicBitrate(kbps: 19_000),
+        failNextQuality = false
+        expect(encoder.updateStreamBitrateConfig(preset: .textSharp, maxBitrateMbps: 19),
                "retry after partial failure must succeed")
         expect(avgWrites.count == writesBeforePartialFail + 2 && avgWrites.last == 19_000_000,
                "retry after partial failure must re-write 19 Mbps (no stale dedup)")
+        expect(qualityWrites.count == qCountBeforePartialFail + 2,
+               "retry after partial failure must re-write Quality for 19 Mbps")
         expect(encoder.hasSyncedBitRateCache,
                "successful retry restores synced cache")
-        expect(limitWriteCount >= 4, "expected real DataRateLimits writes")
+        expect(forbiddenRateControlWrites.isEmpty,
+               "DataRateLimits / ConstantBitRate / EnableLowLatencyRateControl must never be set (got \(forbiddenRateControlWrites))")
         encoder.propertySetterForTesting = nil
 
         // Color candidate rebuild concurrent bitrate reduction (40 -> 18 Mbps).
@@ -776,17 +830,21 @@ private func testAbrAndBitrateHotUpdate() {
         expect(encoder.targetBitRateBps == 19_000_000,
                "failed ABR update must not mutate configuredBitRate")
 
-        // R3 AC7: Init-time DataRateLimits failure must NOT pre-fill appliedBitRateBps cache,
-        // and the first same-value ABR call must genuinely invoke VT property writes.
+        // R3 AC7: Init-time Quality failure must NOT pre-fill appliedBitRateBps cache,
+        // createSession must write Quality + PrioritizeEncodingSpeedOverQuality=true
+        // and NEVER write DataRateLimits/ConstantBitRate/EnableLowLatencyRateControl, and
+        // the first same-value ABR call must genuinely re-write AverageBitRate + Quality.
+        var initOptionalKeys: [CFString] = []
         let initFailEncoder = try VideoEncoderCore(
             codec: "hevc",
             width: 1280,
             height: 720,
             frameRate: 60,
-            qualityPreset: .standard,
+            qualityPreset: .textSharp,
             maxBitrateMbps: 20,
             initPropertySetterForTesting: { session, key, value in
-                if key == kVTCompressionPropertyKey_DataRateLimits {
+                initOptionalKeys.append(key)
+                if key == kVTCompressionPropertyKey_Quality {
                     return -12902
                 }
                 return VTSessionSetProperty(session, key: key, value: value)
@@ -794,8 +852,15 @@ private func testAbrAndBitrateHotUpdate() {
             onFrame: { _ in },
             onFailure: { _ in }
         )
+        expect(initOptionalKeys.contains(kVTCompressionPropertyKey_Quality) &&
+               initOptionalKeys.contains(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality),
+               "createSession must write Quality and PrioritizeEncodingSpeedOverQuality (got \(initOptionalKeys))")
+        expect(!initOptionalKeys.contains(kVTCompressionPropertyKey_DataRateLimits) &&
+               !initOptionalKeys.contains(kVTCompressionPropertyKey_ConstantBitRate) &&
+               !initOptionalKeys.contains(enableLowLatencyRateControlKey),
+               "createSession must never write DataRateLimits/CBR/LLRC (got \(initOptionalKeys))")
         expect(!initFailEncoder.hasSyncedBitRateCache,
-               "init DataRateLimits failure must leave appliedBitRateBps cache unset")
+               "init Quality failure must leave appliedBitRateBps cache unset")
         var abrWrites: [CFString] = []
         initFailEncoder.propertySetterForTesting = { session, key, value in
             abrWrites.append(key)
@@ -803,10 +868,11 @@ private func testAbrAndBitrateHotUpdate() {
         }
         let initTargetKbps = initFailEncoder.targetBitRateBps / 1000
         expect(initFailEncoder.updateDynamicBitrate(kbps: initTargetKbps),
-               "first same-value ABR call after init DataRateLimits failure should succeed once VT accepts")
+               "first same-value ABR call after init Quality failure should succeed once VT accepts")
         expect(abrWrites.contains(kVTCompressionPropertyKey_AverageBitRate) &&
-               abrWrites.contains(kVTCompressionPropertyKey_DataRateLimits),
-               "first same-value ABR call must genuinely write AverageBitRate and DataRateLimits")
+               abrWrites.contains(kVTCompressionPropertyKey_Quality) &&
+               !abrWrites.contains(kVTCompressionPropertyKey_DataRateLimits),
+               "first same-value ABR call must write AverageBitRate and Quality without DataRateLimits")
         expect(initFailEncoder.hasSyncedBitRateCache,
                "successful ABR write must mark appliedBitRateBps synced")
 
@@ -1013,16 +1079,121 @@ private func testAbrAndBitrateHotUpdate() {
     }
 }
 
+private func testHardwareHevc444Probe() {
+    let firstProbe = VideoEncoderCore.supportsHardwareHevc444()
+    let secondProbe = VideoEncoderCore.supportsHardwareHevc444()
+    expect(firstProbe == secondProbe, "supportsHardwareHevc444() cached result must be deterministic")
+    print("INFO VideoEncoderCore.supportsHardwareHevc444() = \(firstProbe)")
+    print("PASS hardware HEVC 4:4:4 probe determinism")
+}
+
+private func testIdleBitrateClamp() {
+    do {
+        let encoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 320,
+            height: 180,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 50,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        defer { encoder.stop() }
+        var avgWrites: [Int] = []
+        var qWrites: [Double] = []
+        encoder.propertySetterForTesting = { _, key, value in
+            if key == kVTCompressionPropertyKey_AverageBitRate, let num = value as? NSNumber {
+                avgWrites.append(num.intValue)
+            } else if key == kVTCompressionPropertyKey_Quality, let num = value as? NSNumber {
+                qWrites.append(num.doubleValue)
+            }
+            return noErr
+        }
+        expect(encoder.setIdleBitrateActive(true), "clamping bitrate for static idle must succeed")
+        expect(avgWrites == [VideoEncoderCore.idleBitRateBps], "expected single 1 Mbps clamp write, got \(avgWrites)")
+        expect(qWrites.count == 1 && qWrites[0] <= 0.10, "idle clamp must also lower Quality, got \(qWrites)")
+        expect(encoder.targetBitRateBps == 50_000_000, "targetBitRateBps must remain at active 50 Mbps")
+        expect(encoder.setIdleBitrateActive(true), "repeated idle clamp call must succeed")
+        expect(avgWrites == [VideoEncoderCore.idleBitRateBps] && qWrites.count == 1, "repeated idle clamp must dedup")
+        expect(encoder.setIdleBitrateActive(false), "restoring active bitrate on motion must succeed")
+        expect(avgWrites == [VideoEncoderCore.idleBitRateBps, 50_000_000] && qWrites.count == 2 && qWrites[1] > qWrites[0],
+               "expected restore to 50 Mbps with higher active Quality, got avg=\(avgWrites) q=\(qWrites)")
+        // Explicit ABR update while clamped must clear clamp and write active target.
+        expect(encoder.setIdleBitrateActive(true), "re-clamping must succeed")
+        expect(encoder.updateDynamicBitrate(kbps: 50_000), "same-value ABR update while clamped must succeed")
+        expect(avgWrites.last == 50_000_000, "ABR update while clamped must write 50 Mbps")
+        let countBeforeRedundantRestore = avgWrites.count
+        expect(encoder.setIdleBitrateActive(false), "restore after ABR update must be a no-op")
+        expect(avgWrites.count == countBeforeRedundantRestore, "clamp should already be cleared by ABR update")
+        print("PASS VideoEncoderCore idle bitrate clamp and restore")
+    } catch {
+        expect(false, "idle bitrate clamp test failed: \(error)")
+    }
+}
+
+private func testInitialQualityMonotonicityAndBounds() {
+    for preset in [StreamQualityPreset.standard, StreamQualityPreset.textSharp] {
+        let maxQ = VideoEncoderCore.maxQuality(for: preset)
+        let q15 = VideoEncoderCore.initialQuality(
+            forTargetBitRateBps: 15_000_000,
+            width: 3840,
+            height: 2160,
+            frameRate: 120.0,
+            preset: preset
+        )
+        let q45 = VideoEncoderCore.initialQuality(
+            forTargetBitRateBps: 45_000_000,
+            width: 3840,
+            height: 2160,
+            frameRate: 120.0,
+            preset: preset
+        )
+        let q80 = VideoEncoderCore.initialQuality(
+            forTargetBitRateBps: 80_000_000,
+            width: 3840,
+            height: 2160,
+            frameRate: 120.0,
+            preset: preset
+        )
+        let q150 = VideoEncoderCore.initialQuality(
+            forTargetBitRateBps: 150_000_000,
+            width: 3840,
+            height: 2160,
+            frameRate: 120.0,
+            preset: preset
+        )
+        let qLow = VideoEncoderCore.initialQuality(
+            forTargetBitRateBps: 2_000_000,
+            width: 3840,
+            height: 2160,
+            frameRate: 120.0,
+            preset: preset
+        )
+        expect(q15 < q45 && q45 < q80,
+               "initialQuality must be strictly monotonic (15M < 45M < 80M) for \(preset): got \(q15), \(q45), \(q80)")
+        expect(qLow >= 0.15 && q15 <= maxQ && q45 <= maxQ && q80 <= maxQ && q150 <= maxQ,
+               "initialQuality must stay within [0.15, \(maxQ)] for \(preset): got low=\(qLow), 15M=\(q15), 45M=\(q45), 80M=\(q80), 150M=\(q150)")
+    }
+    print("PASS VideoEncoderCore.initialQuality monotonicity and maxQuality bounds")
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
         testColorAndDynamicRangeResolutionMatrix()
         testPixelFormatStateMachineAndUnknownDynamicRange()
         testP010BitrateBoostAndCap()
+        testInitialQualityMonotonicityAndBounds()
         testVirtualDisplaySafeEDRProbe()
         testHardwareMain10ProbeAndEncodeSmoke()
+        testHardwareHevc444Probe()
         testHdrMetadataInsertionModePolicy()
         testAnnexBLengthPrefixedConversion()
         testAbrAndBitrateHotUpdate()
+        testIdleBitrateClamp()
     }
 }

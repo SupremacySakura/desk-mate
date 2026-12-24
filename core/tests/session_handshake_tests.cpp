@@ -704,6 +704,57 @@ void test_multifragment_congestion_idr_delivered_one_fragment_per_pump_does_not_
   CHECK(*pair.device.recovery_id() > 3U);
 }
 
+void test_external_recovery_idr_acknowledgement() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_committed(pair);
+  CHECK_EQ(pair.host.send_video_frame(std::vector<std::uint8_t>{0x10}, 1, true),
+           VideoSendStatus::Sent);
+  pair.host.pump();
+  pair.device.pump();
+  CHECK_EQ(pair.device.take_video_frames().size(), 1U);
+
+  // Client requests IDR -> enters recovery gating; Host sees pending IDR.
+  CHECK_EQ(static_cast<int>(pair.device.request_idr()),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK(pair.device.recovery_gated());
+  CHECK(pair.device.recovery_id().has_value());
+  const std::uint32_t id = *pair.device.recovery_id();
+
+  pair.device.pump();
+  pair.host.pump();
+  CHECK(pair.host.pending_idr_request().has_value());
+  CHECK_EQ(pair.host.pending_idr_request()->recovery_id, id);
+
+  // Wrong recovery id must not clear Host pending IDR.
+  CHECK(!pair.host.acknowledge_external_recovery_idr(id + 1U));
+  CHECK(pair.host.pending_idr_request().has_value());
+
+  // Matching external (e.g. LAN UDP+FEC) recovery IDR clears pending IDR and
+  // records completion metrics cleanly.
+  pair.clock.advance_ns(2'000'000ULL);
+  CHECK(pair.host.acknowledge_external_recovery_idr(id));
+  CHECK(!pair.host.pending_idr_request().has_value());
+  CHECK_EQ(pair.host.pending_recovery_count(), 0U);
+  const auto completion = pair.host.last_recovery_completion();
+  CHECK(completion.has_value());
+  CHECK_EQ(completion->recovery_id, id);
+  CHECK(completion->has_completed);
+  CHECK_EQ(completion->first_write_at_ns - completion->requested_at_ns,
+           2'000'000ULL);
+  // Idempotent second call returns false.
+  CHECK(!pair.host.acknowledge_external_recovery_idr(id));
+
+  // Client acknowledges external UDP recovery IDR -> clears recovery gate and
+  // stops redundant RequestIdr retries.
+  const auto controls_before = decode_controls(pair.device_to_host).size();
+  CHECK(pair.device.acknowledge_external_recovery_idr());
+  CHECK(!pair.device.recovery_gated());
+  CHECK(!pair.device.acknowledge_external_recovery_idr());
+  pair.clock.advance_ns(deskmate::protocol::kRecoveryRetryNs * 2U);
+  pair.device.pump();
+  CHECK_EQ(decode_controls(pair.device_to_host).size(), controls_before);
+}
+
 void test_device_rejects_prepare_revision_mismatch() {
   ManualClock clock;
   BytePipe host_to_device;
@@ -1585,6 +1636,7 @@ int main() {
       {"host congestion drops unstarted GOP and recovers with new IDR", test_host_congestion_drops_unstarted_gop_and_recovers_with_new_idr},
       {"host oldest unsent frame age triggers recovery", test_host_oldest_unsent_frame_age_triggers_recovery},
       {"multifragment congestion IDR delivered one fragment per pump does not loop", test_multifragment_congestion_idr_delivered_one_fragment_per_pump_does_not_loop},
+      {"external recovery IDR acknowledgement clears host and device gates", test_external_recovery_idr_acknowledgement},
       {"device rejects prepare revision mismatch", test_device_rejects_prepare_revision_mismatch},
       {"different config id does not repeat prepare or switch stream", test_different_config_id_does_not_repeat_prepare_or_switch_stream},
       {"display error during commit is explicit", test_display_error_during_commit_is_explicit},

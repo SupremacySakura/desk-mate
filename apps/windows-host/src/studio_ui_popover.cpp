@@ -153,8 +153,9 @@ void StudioWindowController::paint_popover() {
     const bool has_helper = state_.has_wdi_bind_helper;
     const bool bundled_zadig = has_bundled_zadig();
     const D2D1_RECT_F call = D2D1::RectF(pad, y, pad + w, y + 38.0F);
-    t.fill_round(call, 12.0F, p.warning_wash);
-    t.draw_text(suggest_usbdk ? "需开启调试或装 UsbDk" : "需要 WinUSB 驱动",
+    t.fill_round(call, 12.0F, p.well);
+    t.draw_text(suggest_usbdk ? "推荐免驱 USB 共享（AOA 可选）"
+                              : "推荐免驱 USB 共享（WinUSB 可选）",
                 D2D1::RectF(pad + 12.0F, y, pad + w - 104.0F, y + 38.0F),
                 f_ui_11_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

@@ -149,8 +149,35 @@ struct HostSession::Impl final : EndpointCore {
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
-      if (state() != SessionState::Streaming || !stream.has_value() ||
-          header.video_stream_id != stream->video_stream_id || !recovery_id) {
+      if (!recovery_id || header.video_stream_id == 0) {
+        fail_with(SessionFailure::UnexpectedMessage, true);
+        return;
+      }
+      const bool matches_current =
+          stream.has_value() &&
+          header.video_stream_id == stream->video_stream_id;
+      const bool matches_retired =
+          retired_video_stream_ids_.count(header.video_stream_id) != 0;
+      const bool matches_pending =
+          pending_video_stream_id_.has_value() &&
+          header.video_stream_id == *pending_video_stream_id_;
+      // In-flight RequestIdr arriving while the Host is reconfiguring (e.g.
+      // NV12 -> P010 color profile switch over LAN), paused, or right after
+      // switching to a newer video_stream_id must be ignored instead of
+      // tearing down the session with UnexpectedMessage: the reconfiguration
+      // or resume path will emit a fresh IDR for the active stream.
+      if (state() == SessionState::Reconfiguring ||
+          state() == SessionState::Paused) {
+        if (matches_current || matches_retired || matches_pending) {
+          return;
+        }
+        fail_with(SessionFailure::UnexpectedMessage, true);
+        return;
+      }
+      if (state() == SessionState::Streaming && matches_retired) {
+        return;
+      }
+      if (state() != SessionState::Streaming || !matches_current) {
         fail_with(SessionFailure::UnexpectedMessage, true);
         return;
       }
@@ -662,6 +689,13 @@ struct HostSession::Impl final : EndpointCore {
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
       const {
     return scheduler_.idr_request();
+  }
+  [[nodiscard]] bool acknowledge_external_recovery_idr(
+      std::uint32_t recovery_id) {
+    if (is_terminal() || state() != SessionState::Streaming) {
+      return false;
+    }
+    return scheduler_.acknowledge_external_idr(recovery_id);
   }
   [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
   last_recovery_completion() const {
@@ -1283,6 +1317,11 @@ struct HostSession::Impl final : EndpointCore {
       }
       const bool pause_after =
           std::exchange(pause_after_reconfiguration_, false);
+      if (negotiated_stream().has_value() &&
+          negotiated_stream()->video_stream_id !=
+              pending_committed_stream_->video_stream_id) {
+        retired_video_stream_ids_.insert(negotiated_stream()->video_stream_id);
+      }
       set_negotiated_stream(*pending_committed_stream_);
       reset_decoder_stream(*pending_video_stream_id_);
       transition(SessionState::Streaming, std::nullopt);
@@ -1660,6 +1699,7 @@ struct HostSession::Impl final : EndpointCore {
   bool pause_after_reconfiguration_{};
   std::optional<std::uint64_t> reconfiguration_ack_retry_ns_;
   std::set<std::uint32_t> retired_config_ids_;
+  std::set<std::uint32_t> retired_video_stream_ids_;
   std::uint64_t next_input_rx_seq_{0};
   std::vector<InputEvent> input_events_;
   std::vector<std::uint64_t> input_event_seqs_;
@@ -1711,6 +1751,10 @@ ClientPlatform HostSession::peer_platform() const {
 const std::optional<SchedulerIdrRequest>& HostSession::pending_idr_request()
     const {
   return impl_->pending_idr_request();
+}
+bool HostSession::acknowledge_external_recovery_idr(
+    std::uint32_t recovery_id) {
+  return impl_->acknowledge_external_recovery_idr(recovery_id);
 }
 const std::optional<SchedulerRecoveryCompletion>&
 HostSession::last_recovery_completion() const {

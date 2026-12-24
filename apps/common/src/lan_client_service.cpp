@@ -1,11 +1,18 @@
 #include "deskmate/platform/lan_client_service.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <set>
 #include <thread>
 #include <unordered_map>
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
+#if defined(__OHOS__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace deskmate::platform {
 namespace {
@@ -127,6 +134,39 @@ bool parse_json_int64(std::string_view s, std::size_t& pos, std::int64_t& out) {
   return true;
 }
 
+bool parse_json_string_array(std::string_view s, std::size_t& pos,
+                             std::vector<std::string>& out) {
+  skip_ws(s, pos);
+  if (pos >= s.size() || s[pos] != '[') {
+    return false;
+  }
+  ++pos;
+  out.clear();
+  skip_ws(s, pos);
+  if (pos < s.size() && s[pos] == ']') {
+    ++pos;
+    return true;
+  }
+  while (pos < s.size()) {
+    std::string item;
+    if (!parse_json_string(s, pos, item)) {
+      return false;
+    }
+    out.push_back(std::move(item));
+    skip_ws(s, pos);
+    if (pos < s.size() && s[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (pos < s.size() && s[pos] == ']') {
+      ++pos;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 bool skip_json_value(std::string_view s, std::size_t& pos);
 
 bool skip_json_object(std::string_view s, std::size_t& pos) {
@@ -232,14 +272,65 @@ bool skip_json_value(std::string_view s, std::size_t& pos) {
   return true;
 }
 
-std::string derive_slash24_broadcast(std::string_view ipv4) {
-  const std::size_t last_dot = ipv4.rfind('.');
-  if (last_dot == std::string_view::npos) {
-    return {};
+bool parse_ipv4_octets_local(std::string_view ip,
+                            std::array<std::uint8_t, 4>& out) noexcept {
+  if (ip.empty()) {
+    return false;
   }
-  std::string out(ipv4.substr(0, last_dot));
-  out += ".255";
-  return out;
+  std::size_t idx = 0;
+  std::size_t pos = 0;
+  while (idx < 4) {
+    if (pos >= ip.size() || ip[pos] < '0' || ip[pos] > '9') {
+      return false;
+    }
+    unsigned int val = 0;
+    std::size_t digits = 0;
+    while (pos < ip.size() && ip[pos] >= '0' && ip[pos] <= '9') {
+      val = val * 10u + static_cast<unsigned int>(ip[pos] - '0');
+      ++pos;
+      ++digits;
+      if (digits > 3 || val > 255u) {
+        return false;
+      }
+    }
+    out[idx++] = static_cast<std::uint8_t>(val);
+    if (idx < 4) {
+      if (pos >= ip.size() || ip[pos] != '.') {
+        return false;
+      }
+      ++pos;
+    }
+  }
+  return pos == ip.size();
+}
+
+std::string format_ipv4_octets_local(const std::array<std::uint8_t, 4>& o) {
+  return std::to_string(o[0]) + "." + std::to_string(o[1]) + "." +
+         std::to_string(o[2]) + "." + std::to_string(o[3]);
+}
+
+bool ips_in_same_subnet(std::string_view ip_a, std::string_view mask,
+                        std::string_view ip_b) noexcept {
+  std::array<std::uint8_t, 4> a{};
+  std::array<std::uint8_t, 4> b{};
+  if (!parse_ipv4_octets_local(ip_a, a) || !parse_ipv4_octets_local(ip_b, b)) {
+    return false;
+  }
+  std::array<std::uint8_t, 4> m{255, 255, 255, 0};
+  if (!mask.empty()) {
+    std::array<std::uint8_t, 4> parsed_m{};
+    if (parse_ipv4_octets_local(mask, parsed_m) &&
+        (parsed_m[0] != 0 || parsed_m[1] != 0 || parsed_m[2] != 0 ||
+         parsed_m[3] != 0)) {
+      m = parsed_m;
+    }
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    if ((a[i] & m[i]) != (b[i] & m[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 LanClientError map_policy_error(deskmate::lan::LanPolicyError err) noexcept {
@@ -319,6 +410,36 @@ std::string_view lan_client_error_name(LanClientError error) noexcept {
   return "unknown";
 }
 
+std::string compute_subnet_broadcast_ipv4(std::string_view ipv4,
+                                        std::string_view mask) noexcept {
+  std::array<std::uint8_t, 4> ip_oct{};
+  if (!parse_ipv4_octets_local(ipv4, ip_oct)) {
+    return {};
+  }
+  std::array<std::uint8_t, 4> mask_oct{255, 255, 255, 0};
+  if (!mask.empty()) {
+    std::array<std::uint8_t, 4> parsed_mask{};
+    if (parse_ipv4_octets_local(mask, parsed_mask) &&
+        (parsed_mask[0] != 0 || parsed_mask[1] != 0 ||
+         parsed_mask[2] != 0 || parsed_mask[3] != 0)) {
+      mask_oct = parsed_mask;
+    }
+  }
+  if (mask_oct[0] == 255 && mask_oct[1] == 255 && mask_oct[2] == 255 &&
+      mask_oct[3] == 255) {
+    return {};
+  }
+  std::array<std::uint8_t, 4> bcast{};
+  for (std::size_t i = 0; i < 4; ++i) {
+    bcast[i] = static_cast<std::uint8_t>((ip_oct[i] & mask_oct[i]) |
+                                         (~mask_oct[i] & 0xFFu));
+  }
+  if (bcast == ip_oct) {
+    return {};
+  }
+  return format_ipv4_octets_local(bcast);
+}
+
 // --- LanDiscoveryClient ---
 
 std::optional<DiscoveredLanHost> LanDiscoveryClient::parse_discovery_response(
@@ -349,6 +470,7 @@ std::optional<DiscoveredLanHost> LanDiscoveryClient::parse_discovery_response(
   std::string id;
   std::string os_tag;
   std::string host_name;
+  std::vector<std::string> advertised_usb_ips;
 
   skip_ws(json, pos);
   if (pos < json.size() && json[pos] == '}') {
@@ -390,6 +512,19 @@ std::optional<DiscoveredLanHost> LanDiscoveryClient::parse_discovery_response(
       if (!parse_json_string(json, pos, host_name)) {
         return std::nullopt;
       }
+    } else if (key == "usbIps") {
+      std::vector<std::string> raw_usb_ips;
+      if (!parse_json_string_array(json, pos, raw_usb_ips)) {
+        return std::nullopt;
+      }
+      for (auto& usb_ip : raw_usb_ips) {
+        if (deskmate::lan::validate_lan_address(usb_ip, allow_loopback) ==
+                deskmate::lan::LanPolicyError::Ok &&
+            std::find(advertised_usb_ips.begin(), advertised_usb_ips.end(),
+                      usb_ip) == advertised_usb_ips.end()) {
+          advertised_usb_ips.push_back(std::move(usb_ip));
+        }
+      }
     } else {
       if (!skip_json_value(json, pos)) {
         return std::nullopt;
@@ -427,12 +562,51 @@ std::optional<DiscoveredLanHost> LanDiscoveryClient::parse_discovery_response(
   host.os_tag = std::move(os_tag);
   host.fingerprint = std::move(fp);
   host.last_seen_ms = current_epoch_ms();
+  host.advertised_usb_ips = std::move(advertised_usb_ips);
+  host.is_usb_ip =
+      std::find(host.advertised_usb_ips.begin(), host.advertised_usb_ips.end(),
+                host.ip) != host.advertised_usb_ips.end();
   return host;
+}
+
+void LanDiscoveryClient::merge_discovered_host(
+    std::vector<DiscoveredLanHost>& hosts, DiscoveredLanHost candidate) {
+  const std::string key =
+      !candidate.fingerprint.empty()
+          ? candidate.fingerprint
+          : (candidate.ip + ":" + std::to_string(candidate.tcp_port));
+  for (auto& existing : hosts) {
+    const std::string existing_key =
+        !existing.fingerprint.empty()
+            ? existing.fingerprint
+            : (existing.ip + ":" + std::to_string(existing.tcp_port));
+    if (existing_key != key) {
+      continue;
+    }
+    if (existing.is_usb_ip && !candidate.is_usb_ip) {
+      // Never downgrade an already-discovered USB-IP entry to Wi-Fi.
+      existing.last_seen_ms =
+          std::max(existing.last_seen_ms, candidate.last_seen_ms);
+      return;
+    }
+    if (!existing.is_usb_ip && candidate.is_usb_ip) {
+      // Upgrade Wi-Fi entry to USB-IP.
+      existing = std::move(candidate);
+      return;
+    }
+    const std::int64_t latest_seen =
+        std::max(existing.last_seen_ms, candidate.last_seen_ms);
+    existing = std::move(candidate);
+    existing.last_seen_ms = latest_seen;
+    return;
+  }
+  hosts.push_back(std::move(candidate));
 }
 
 std::vector<DiscoveredLanHost> LanDiscoveryClient::discover(
     std::uint32_t timeout_ms, std::uint16_t discovery_udp_port,
-    bool allow_loopback, std::string_view explicit_target_ip) const {
+    bool allow_loopback, std::string_view explicit_target_ip,
+    const std::vector<LocalLanInterface>& extra_local_ifaces) const {
   std::vector<DiscoveredLanHost> results;
   if (discovery_udp_port == 0) {
     return results;
@@ -455,25 +629,130 @@ std::vector<DiscoveredLanHost> LanDiscoveryClient::discover(
     return results;
   }
 
+  struct IfaceProbeSocket {
+    std::string local_ip;
+    std::string mask;
+    std::string bcast;
+    UdpSocket socket;
+  };
+  std::vector<IfaceProbeSocket> iface_sockets;
+  std::set<std::string> seen_iface_ips;
+
   const std::span<const std::uint8_t> req_bytes(
       reinterpret_cast<const std::uint8_t*>(kLanDiscoveryRequestPrefix.data()),
       kLanDiscoveryRequestPrefix.size());
 
+  auto merge_extra_ifaces = [&](LocalLanInterfaces& target) {
+    if (extra_local_ifaces.empty()) {
+      return;
+    }
+    for (const auto& extra : extra_local_ifaces) {
+      if (extra.ipv4.empty()) {
+        continue;
+      }
+      int prio = lan_ipv4_priority(extra.ipv4);
+      if (prio <= 0) {
+        continue;
+      }
+      const bool extra_is_usb =
+          extra.is_usb_tether ||
+          is_usb_network_interface(extra.name, extra.ipv4);
+      bool found_existing = false;
+      for (auto& existing : target.candidates) {
+        if (existing.ipv4 == extra.ipv4) {
+          found_existing = true;
+          if (extra_is_usb && !existing.is_usb_tether) {
+            existing.is_usb_tether = true;
+            existing.priority = 250;
+          }
+          if (existing.name.empty() && !extra.name.empty()) {
+            existing.name = extra.name;
+          }
+          if (existing.ipv4_mask.empty() && !extra.ipv4_mask.empty()) {
+            existing.ipv4_mask = extra.ipv4_mask;
+          }
+          break;
+        }
+      }
+      if (!found_existing) {
+        LocalLanInterface merged = extra;
+        merged.is_usb_tether = extra_is_usb;
+        merged.priority =
+            extra_is_usb ? 250 : (extra.priority > 0 ? extra.priority : prio);
+        target.candidates.push_back(std::move(merged));
+      }
+    }
+  };
+
+  LocalLanInterfaces local_ifaces = enumerate_local_lan_ipv4();
+  merge_extra_ifaces(local_ifaces);
+  std::set<std::string> known_usb_ips;
+  std::set<std::string> probed_usb_ips;
+
+  auto sync_iface_sockets = [&]() {
+    if (!explicit_target_ip.empty()) {
+      return;
+    }
+    for (const auto& iface : local_ifaces.candidates) {
+      if (iface.ipv4.empty() || iface.ipv4 == "127.0.0.1" ||
+          seen_iface_ips.count(iface.ipv4) > 0) {
+        continue;
+      }
+      const std::string bcast =
+          compute_subnet_broadcast_ipv4(iface.ipv4, iface.ipv4_mask);
+      if (bcast.empty()) {
+        continue;
+      }
+      seen_iface_ips.insert(iface.ipv4);
+      IfaceProbeSocket entry;
+      entry.local_ip = iface.ipv4;
+      entry.mask = iface.ipv4_mask;
+      entry.bcast = bcast;
+      if (entry.socket.bind(0, /*allow_broadcast=*/true, iface.ipv4,
+                            /*enlarge_buffers=*/false)) {
+        iface_sockets.push_back(std::move(entry));
+      }
+    }
+  };
+
   auto send_probes = [&]() {
+    local_ifaces = enumerate_local_lan_ipv4();
+    merge_extra_ifaces(local_ifaces);
     if (!explicit_target_ip.empty()) {
       (void)udp.send_to(req_bytes, explicit_target_ip, discovery_udp_port,
                         allow_loopback);
       return;
     }
+    sync_iface_sockets();
     (void)udp.send_limited_broadcast(req_bytes, discovery_udp_port);
 
-    const auto local_ifaces = enumerate_local_lan_ipv4();
     std::set<std::string> bcast_targets;
     for (const auto& iface : local_ifaces.candidates) {
-      const std::string bcast = derive_slash24_broadcast(iface.ipv4);
+      const std::string bcast =
+          compute_subnet_broadcast_ipv4(iface.ipv4, iface.ipv4_mask);
       if (!bcast.empty() && bcast_targets.insert(bcast).second) {
         (void)udp.send_to(req_bytes, bcast, discovery_udp_port,
                           /*allow_loopback=*/false);
+      }
+    }
+    for (auto& iface_sock : iface_sockets) {
+      (void)iface_sock.socket.send_to(req_bytes, iface_sock.bcast,
+                                      discovery_udp_port,
+                                      /*allow_loopback=*/false);
+      (void)iface_sock.socket.send_limited_broadcast(req_bytes,
+                                                     discovery_udp_port);
+    }
+    const auto usb_arp_peers = enumerate_active_usb_arp_peers(local_ifaces);
+    for (const auto& peer_ip : usb_arp_peers) {
+      known_usb_ips.insert(peer_ip);
+      (void)udp.send_to(req_bytes, peer_ip, discovery_udp_port,
+                        /*allow_loopback=*/false);
+      for (auto& iface_sock : iface_sockets) {
+        if (ips_in_same_subnet(iface_sock.local_ip, iface_sock.mask, peer_ip)) {
+          (void)iface_sock.socket.send_to(req_bytes, peer_ip,
+                                          discovery_udp_port,
+                                          /*allow_loopback=*/false);
+        }
       }
     }
     if (allow_loopback) {
@@ -487,26 +766,20 @@ std::vector<DiscoveredLanHost> LanDiscoveryClient::discover(
   const std::uint32_t clamped_timeout_ms =
       std::clamp<std::uint32_t>(timeout_ms, 50U, 5000U);
   const auto start_tp = std::chrono::steady_clock::now();
-  const auto deadline = start_tp + std::chrono::milliseconds(clamped_timeout_ms);
+  auto deadline = start_tp + std::chrono::milliseconds(clamped_timeout_ms);
   const auto second_probe_tp =
       start_tp + std::chrono::milliseconds(clamped_timeout_ms / 2U);
   bool sent_second_probe = (clamped_timeout_ms < 250U);
+  bool extended_for_usb_probe = false;
 
-  std::unordered_map<std::string, std::size_t> dedup_index;
   std::array<std::uint8_t, 1024> buf{};
 
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (!sent_second_probe && now >= second_probe_tp) {
-      send_probes();
-      sent_second_probe = true;
-    }
-
+  auto drain_socket = [&](UdpSocket& sock) -> bool {
     bool received_any = false;
     for (int i = 0; i < 32; ++i) {
       std::string peer_ip;
       std::uint16_t peer_port = 0;
-      const auto res = udp.recv_from(buf, peer_ip, peer_port, allow_loopback);
+      const auto res = sock.recv_from(buf, peer_ip, peer_port, allow_loopback);
       if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
         break;
       }
@@ -517,16 +790,48 @@ std::vector<DiscoveredLanHost> LanDiscoveryClient::discover(
       if (!parsed.has_value()) {
         continue;
       }
-      const std::string key =
-          !parsed->fingerprint.empty()
-              ? parsed->fingerprint
-              : (parsed->ip + ":" + std::to_string(parsed->tcp_port));
-      const auto it = dedup_index.find(key);
-      if (it == dedup_index.end()) {
-        dedup_index.emplace(key, results.size());
-        results.push_back(std::move(*parsed));
-      } else {
-        results[it->second] = std::move(*parsed);
+      for (const auto& usb_ip : parsed->advertised_usb_ips) {
+        known_usb_ips.insert(usb_ip);
+        if (probed_usb_ips.insert(usb_ip).second && usb_ip != peer_ip) {
+          (void)udp.send_to(req_bytes, usb_ip, discovery_udp_port,
+                            allow_loopback);
+          for (auto& iface_sock : iface_sockets) {
+            if (ips_in_same_subnet(iface_sock.local_ip, iface_sock.mask,
+                                   usb_ip)) {
+              (void)iface_sock.socket.send_to(req_bytes, usb_ip,
+                                              discovery_udp_port,
+                                              allow_loopback);
+            }
+          }
+          if (!extended_for_usb_probe) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            const auto min_deadline = now_tp + std::chrono::milliseconds(150);
+            if (deadline < min_deadline) {
+              deadline = min_deadline;
+              extended_for_usb_probe = true;
+            }
+          }
+        }
+      }
+      parsed->is_usb_ip = parsed->is_usb_ip ||
+                          is_peer_on_usb_network(peer_ip, local_ifaces) ||
+                          (known_usb_ips.count(peer_ip) > 0);
+      merge_discovered_host(results, std::move(*parsed));
+    }
+    return received_any;
+  };
+
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!sent_second_probe && now >= second_probe_tp) {
+      send_probes();
+      sent_second_probe = true;
+    }
+
+    bool received_any = drain_socket(udp);
+    for (auto& iface_sock : iface_sockets) {
+      if (drain_socket(iface_sock.socket)) {
+        received_any = true;
       }
     }
 
@@ -538,8 +843,17 @@ std::vector<DiscoveredLanHost> LanDiscoveryClient::discover(
     }
   }
 
+  for (auto& host : results) {
+    if (!host.is_usb_ip && known_usb_ips.count(host.ip) > 0) {
+      host.is_usb_ip = true;
+    }
+  }
+
   std::sort(results.begin(), results.end(),
             [](const DiscoveredLanHost& a, const DiscoveredLanHost& b) {
+              if (a.is_usb_ip != b.is_usb_ip) {
+                return a.is_usb_ip && !b.is_usb_ip;
+              }
               if (a.host_name != b.host_name) {
                 return a.host_name < b.host_name;
               }
@@ -816,6 +1130,7 @@ LanClientError LanClientSession::connect(
       deskmate::protocol::kLanMinShardPayload,
       deskmate::protocol::kLanMaxShardPayload);
   allow_loopback_ = req.allow_loopback;
+  is_usb_ip_ = is_peer_on_usb_network(host_ip_, enumerate_local_lan_ipv4());
 
   connected_ = true;
   udp_active_ = false;
@@ -836,6 +1151,7 @@ LanClientError LanClientSession::connect(
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_ = LanClientStats{};
     stats_.connected = true;
+    stats_.is_usb_ip = is_usb_ip_;
     stats_.udp_active = false;
     stats_.fallback_tcp = fallback_tcp_;
     stats_.transport_label = "LAN TCP";
@@ -851,22 +1167,33 @@ LanClientError LanClientSession::connect(
 }
 
 void LanClientSession::disconnect() noexcept {
+  stop_udp_rx_thread();
   {
     std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
     active_tcp_fd_ = kInvalidNativeSocket;
     active_udp_fd_ = kInvalidNativeSocket;
   }
   connected_ = false;
-  udp_active_ = false;
-  fallback_tcp_ = false;
-  received_any_udp_ = false;
-  reset_udp_renegotiation_state();
-  last_tcp_video_seq_.reset();
-  bind_retry_count_ = 0;
-  video_stream_id_ = 0;
-  key_epoch_ = 0;
-  last_bind_sent_us_ = 0;
-  reassembler_.reset();
+  is_usb_ip_ = false;
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    udp_active_ = false;
+    fallback_tcp_ = false;
+    received_any_udp_ = false;
+    reset_udp_renegotiation_state();
+    last_tcp_video_seq_.reset();
+    bind_retry_count_ = 0;
+    video_stream_id_ = 0;
+    key_epoch_ = 0;
+    last_bind_sent_us_ = 0;
+    reassembler_.reset();
+    async_ready_frames_.clear();
+    control_draining_async_ = false;
+    udp_direct_in_flight_ = 0;
+    host_udp_port_ = 0;
+  }
+  async_idr_needed_.store(false, std::memory_order_release);
+  session_recovery_gated_.store(false, std::memory_order_release);
   udp_.close();
   if (encrypted_io_) {
     encrypted_io_->cancel();
@@ -879,11 +1206,11 @@ void LanClientSession::disconnect() noexcept {
   }
   deskmate::lan::secure_zero(udp_key_.data(), udp_key_.size());
   session_nonce_ = 0;
-  host_udp_port_ = 0;
   reset_video_config_tracking();
   {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.connected = false;
+    stats_.is_usb_ip = false;
     stats_.udp_active = false;
     stats_.udp_fallback_recoverable = false;
     sync_video_config_stats_locked();
@@ -893,6 +1220,16 @@ void LanClientSession::disconnect() noexcept {
 bool LanClientSession::is_connected() const noexcept {
   return connected_ && encrypted_io_ != nullptr && tcp_io_ != nullptr &&
          tcp_io_->is_open() && !encrypted_io_->failed();
+}
+
+NativeSocketHandle LanClientSession::tcp_native_handle() const noexcept {
+  std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+  return active_tcp_fd_;
+}
+
+NativeSocketHandle LanClientSession::udp_native_handle() const noexcept {
+  std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+  return active_udp_fd_;
 }
 
 bool LanClientSession::prepare_trusted_reconnect(LanConnectRequest& req) const {
@@ -944,7 +1281,7 @@ bool LanClientSession::send_video_config(
   deskmate::protocol::LanVideoConfigMessage msg;
   msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
   msg.flags = udp_.is_open()
-                  ? 0
+                  ? deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp
                   : deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
   msg.udp_port = udp_.is_open() ? udp_.local_port() : 0;
   msg.max_shard_payload = max_shard_payload_;
@@ -1077,6 +1414,288 @@ void LanClientSession::sync_renegotiation_stats_locked() noexcept {
   stats_.udp_fallback_recoverable = recoverable_udp_fallback_;
 }
 
+void LanClientSession::start_udp_rx_thread(
+    std::function<void(deskmate::lan::LanReassembledFrame)> on_frame,
+    std::function<void()> on_wake) {
+  stop_udp_rx_thread();
+  if (!connected_ || !udp_.is_open()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    udp_on_frame_ = std::move(on_frame);
+    udp_on_wake_ = std::move(on_wake);
+    async_ready_frames_.clear();
+    control_draining_async_ = false;
+    udp_direct_in_flight_ = 0;
+  }
+  async_idr_needed_.store(false, std::memory_order_release);
+  session_recovery_gated_.store(false, std::memory_order_release);
+  udp_rx_stop_.store(false, std::memory_order_release);
+  udp_rx_running_.store(true, std::memory_order_release);
+  udp_rx_thread_ = std::thread([this]() { udp_rx_loop(); });
+}
+
+void LanClientSession::stop_udp_rx_thread() noexcept {
+  udp_rx_stop_.store(true, std::memory_order_release);
+  if (udp_rx_thread_.joinable()) {
+    udp_rx_thread_.join();
+  }
+  udp_rx_running_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> mlock(media_mutex_);
+  udp_on_frame_ = {};
+  udp_on_wake_ = {};
+  control_draining_async_ = false;
+  udp_direct_in_flight_ = 0;
+}
+
+void LanClientSession::udp_rx_loop() {
+#if defined(__OHOS__) || defined(__linux__)
+  // Best-effort priority boost so UDP drain stays ahead of control/UI work.
+  (void)::setpriority(PRIO_PROCESS, 0, -8);
+#endif
+  std::array<std::uint8_t, 2048> dgram_buf{};
+  std::vector<deskmate::lan::LanReassembledFrame> batch_frames;
+  batch_frames.reserve(8);
+  std::uint64_t last_housekeep_us = 0;
+
+  auto current_steady_us = []() noexcept -> std::uint64_t {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  };
+
+  auto dispatch_batch = [&](bool batch_requests_idr) {
+    if (batch_frames.empty() && !batch_requests_idr) {
+      return;
+    }
+    bool deliver_now = false;
+    bool need_wake = false;
+    std::function<void(deskmate::lan::LanReassembledFrame)> on_frame_cb;
+    std::function<void()> on_wake_cb;
+    {
+      std::lock_guard<std::mutex> mlock(media_mutex_);
+      if (batch_requests_idr) {
+        async_idr_needed_.store(true, std::memory_order_release);
+        session_recovery_gated_.store(true, std::memory_order_release);
+        need_wake = true;
+      }
+      if (!batch_frames.empty()) {
+        const bool can_direct =
+            static_cast<bool>(udp_on_frame_) && !batch_requests_idr &&
+            !session_recovery_gated_.load(std::memory_order_acquire) &&
+            !async_idr_needed_.load(std::memory_order_acquire) &&
+            async_ready_frames_.empty() && !control_draining_async_;
+        if (can_direct) {
+          ++udp_direct_in_flight_;
+          on_frame_cb = udp_on_frame_;
+          deliver_now = true;
+        } else {
+          for (auto& f : batch_frames) {
+            async_ready_frames_.push_back(std::move(f));
+          }
+          batch_frames.clear();
+          need_wake = true;
+        }
+      }
+      if (need_wake) {
+        on_wake_cb = udp_on_wake_;
+      }
+    }
+
+    if (deliver_now) {
+      for (auto& f : batch_frames) {
+        on_frame_cb(std::move(f));
+      }
+      batch_frames.clear();
+      std::lock_guard<std::mutex> mlock(media_mutex_);
+      if (udp_direct_in_flight_ > 0) {
+        --udp_direct_in_flight_;
+      }
+      if (udp_direct_in_flight_ == 0 && !async_ready_frames_.empty()) {
+        need_wake = true;
+        on_wake_cb = udp_on_wake_;
+      }
+    }
+
+    if (need_wake && on_wake_cb) {
+      on_wake_cb();
+    }
+  };
+
+  while (!udp_rx_stop_.load(std::memory_order_acquire)) {
+    const NativeSocketHandle udp_fd = udp_.native_handle();
+    if (udp_fd == kInvalidNativeSocket) {
+      break;
+    }
+
+    bool readable = false;
+#if !defined(_WIN32)
+    pollfd pfd{};
+    pfd.fd = udp_fd;
+    pfd.events = POLLIN;
+    const int ready = ::poll(&pfd, 1, 5);
+    if (udp_rx_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    if (ready > 0 && (pfd.revents & (POLLNVAL | POLLHUP)) != 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    readable = (ready > 0 && (pfd.revents & POLLIN) != 0);
+#else
+    readable = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (udp_rx_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+#endif
+
+    const std::uint64_t now_us = current_steady_us();
+    bool batch_requests_idr = false;
+    batch_frames.clear();
+
+    if (readable) {
+      for (int i = 0; i < 256; ++i) {
+        if (udp_rx_stop_.load(std::memory_order_acquire)) {
+          break;
+        }
+        std::string peer_ip;
+        std::uint16_t peer_port = 0;
+        const auto res =
+            udp_.recv_from(dgram_buf, peer_ip, peer_port, allow_loopback_);
+        if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
+          break;
+        }
+        if (peer_ip != host_ip_) {
+          continue;
+        }
+
+        const std::uint64_t pkt_us = current_steady_us();
+        bool active = false;
+        bool renegotiation_succeeded = false;
+        std::uint64_t accepted_dgrams = 0;
+        std::uint64_t accepted_bytes = 0;
+        std::uint64_t accepted_data_bytes = 0;
+        std::uint64_t accepted_fec_bytes = 0;
+        std::uint64_t completed_frames = 0;
+        std::uint64_t fec_recovered_frames = 0;
+        std::uint64_t unrecoverable_frames = 0;
+        bool have_frame_stats = false;
+        {
+          std::lock_guard<std::mutex> mlock(media_mutex_);
+          if (!udp_active_ || !reassembler_) {
+            continue;
+          }
+          active = true;
+          received_any_udp_ = true;
+          if (renegotiate_in_flight_) {
+            renegotiate_in_flight_ = false;
+            ++udp_renegotiate_successes_;
+            renegotiation_succeeded = true;
+          }
+          win_rx_bytes_ += res.bytes;
+
+          auto r = reassembler_->feed_datagram(
+              std::span<const std::uint8_t>(dgram_buf.data(), res.bytes),
+              pkt_us);
+          const auto& rs = reassembler_->stats();
+          accepted_dgrams = rs.accepted_datagrams;
+          accepted_bytes = rs.accepted_bytes;
+          accepted_data_bytes = rs.accepted_data_bytes;
+          accepted_fec_bytes = rs.accepted_fec_bytes;
+          if (r.should_request_idr) {
+            batch_requests_idr = true;
+          }
+          if (r.status == deskmate::lan::LanReassembleStatus::Completed &&
+              r.frame.has_value()) {
+            batch_frames.push_back(std::move(*r.frame));
+            for (auto& extra : r.extra_frames) {
+              batch_frames.push_back(std::move(extra));
+            }
+            completed_frames = rs.completed_frames;
+            fec_recovered_frames = rs.fec_recovered_frames;
+            unrecoverable_frames = rs.unrecoverable_frames;
+            have_frame_stats = true;
+          }
+        }
+        if (active) {
+          std::lock_guard<std::mutex> slock(stats_mutex_);
+          ++stats_.udp_datagrams_received;
+          stats_.udp_datagrams_accepted = accepted_dgrams;
+          stats_.udp_bytes_received = accepted_bytes;
+          stats_.udp_data_bytes_received = accepted_data_bytes;
+          stats_.udp_fec_bytes_received = accepted_fec_bytes;
+          if (have_frame_stats) {
+            stats_.udp_frames_completed = completed_frames;
+            stats_.fec_recovered_frames = fec_recovered_frames;
+            stats_.unrecoverable_frames = unrecoverable_frames;
+          }
+          if (renegotiation_succeeded) {
+            sync_renegotiation_stats_locked();
+          }
+        }
+        if (batch_requests_idr) {
+          // Dispatch immediately so control thread gates session before any
+          // subsequent completed frames advance.
+          dispatch_batch(true);
+          batch_requests_idr = false;
+        }
+      }
+    }
+
+    if (now_us >= last_housekeep_us + 2'000ULL || !batch_frames.empty()) {
+      last_housekeep_us = now_us;
+      const std::uint64_t interval_us =
+          target_frame_interval_us_.load(std::memory_order_acquire);
+      std::uint64_t completed_frames = 0;
+      std::uint64_t fec_recovered_frames = 0;
+      std::uint64_t unrecoverable_frames = 0;
+      bool have_frame_stats = false;
+      {
+        std::lock_guard<std::mutex> mlock(media_mutex_);
+        if (udp_active_ && reassembler_) {
+          if (reassembler_->expire_stale_frames(now_us, interval_us)) {
+            batch_requests_idr = true;
+          }
+          bool held_request_idr = false;
+          auto ready_held =
+              reassembler_->drain_ready_held_frames(now_us, held_request_idr);
+          if (held_request_idr) {
+            batch_requests_idr = true;
+          }
+          for (auto& hf : ready_held) {
+            batch_frames.push_back(std::move(hf));
+          }
+          if (!ready_held.empty() || batch_requests_idr) {
+            const auto& rs = reassembler_->stats();
+            completed_frames = rs.completed_frames;
+            fec_recovered_frames = rs.fec_recovered_frames;
+            unrecoverable_frames = rs.unrecoverable_frames;
+            have_frame_stats = true;
+          }
+        }
+      }
+      if (have_frame_stats) {
+        std::lock_guard<std::mutex> slock(stats_mutex_);
+        stats_.udp_frames_completed = completed_frames;
+        stats_.fec_recovered_frames = fec_recovered_frames;
+        stats_.unrecoverable_frames = unrecoverable_frames;
+      }
+    }
+
+    dispatch_batch(batch_requests_idr);
+  }
+}
+
 void LanClientSession::handle_video_config_ack(
     const deskmate::protocol::LanVideoConfigMessage& ack,
     std::uint64_t now_us) {
@@ -1098,48 +1717,83 @@ void LanClientSession::handle_video_config_ack(
     acked_config_key_epoch_ = ack.key_epoch;
   }
 
-  const bool stream_started = video_stream_id_ == 0;
-  const bool stream_changed =
-      !stream_started && (video_stream_id_ != ack.video_stream_id ||
-                          key_epoch_ != ack.key_epoch);
-  if (stream_started || stream_changed) {
-    reset_udp_renegotiation_state();
-    last_tcp_video_seq_.reset();
-  }
-  if (ack.video_stream_id != 0) {
-    video_stream_id_ = ack.video_stream_id;
-  }
-  key_epoch_ = ack.key_epoch;
-  const bool force_tcp =
-      (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0 ||
-      ack.udp_port == 0 || !udp_.is_open() ||
-      deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
-          deskmate::lan::LanPolicyError::Ok;
-  const bool should_reset_stats = stream_changed || force_tcp != fallback_tcp_;
-
-  if (force_tcp) {
-    const bool ack_has_fallback_flag =
-        (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
-    const bool host_forced_tcp =
-        !udp_.is_open() || ack.udp_port == 0 ||
+  bool force_tcp = false;
+  bool should_reset_stats = false;
+  bool is_self_fallback_echo = false;
+  std::uint16_t bound_host_udp_port = 0;
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    const bool stream_started = video_stream_id_ == 0;
+    const bool stream_changed =
+        !stream_started && (video_stream_id_ != ack.video_stream_id ||
+                            key_epoch_ != ack.key_epoch);
+    if (stream_started || stream_changed) {
+      reset_udp_renegotiation_state();
+      last_tcp_video_seq_.reset();
+    }
+    if (ack.video_stream_id != 0) {
+      video_stream_id_ = ack.video_stream_id;
+    }
+    key_epoch_ = ack.key_epoch;
+    force_tcp =
+        (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0 ||
+        ack.udp_port == 0 || !udp_.is_open() ||
         deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
             deskmate::lan::LanPolicyError::Ok;
-    const bool is_self_fallback_echo =
-        !stream_changed && !host_forced_tcp && ack_has_fallback_flag &&
-        pending_self_fallback_acks_ > 0;
-    if (is_self_fallback_echo) {
-      --pending_self_fallback_acks_;
+    should_reset_stats = stream_changed || force_tcp != fallback_tcp_;
+
+    if (force_tcp) {
+      if (!udp_.is_open()) {
+        std::lock_guard<std::mutex> lock(io_interrupt_mutex_);
+        active_udp_fd_ = kInvalidNativeSocket;
+      }
+      const bool ack_has_fallback_flag =
+          (ack.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
+      const bool host_forced_tcp =
+          !udp_.is_open() || ack.udp_port == 0 ||
+          deskmate::lan::validate_lan_address(host_ip_, allow_loopback_) !=
+              deskmate::lan::LanPolicyError::Ok;
+      is_self_fallback_echo =
+          !stream_changed && !host_forced_tcp && ack_has_fallback_flag &&
+          pending_self_fallback_acks_ > 0;
+      if (is_self_fallback_echo) {
+        --pending_self_fallback_acks_;
+      } else {
+        pending_self_fallback_acks_ = 0;
+        recoverable_udp_fallback_ = false;
+        renegotiate_in_flight_ = false;
+        renegotiate_seen_tcp_frame_ = false;
+        renegotiate_earliest_us_ = 0;
+      }
+      udp_active_ = false;
+      fallback_tcp_ = true;
+      host_udp_port_ = 0;
+      reassembler_.reset();
+      async_ready_frames_.clear();
     } else {
-      pending_self_fallback_acks_ = 0;
+      host_udp_port_ = ack.udp_port;
+      bound_host_udp_port = host_udp_port_;
+      reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
+          udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
+      reassembler_->set_reorder_grace_us(
+          deskmate::lan::kDefaultLanReorderGraceUs);
+      legacy_udp_keyframe_for_request_.reset();
       recoverable_udp_fallback_ = false;
-      renegotiate_in_flight_ = false;
       renegotiate_seen_tcp_frame_ = false;
       renegotiate_earliest_us_ = 0;
+      udp_active_ = true;
+      fallback_tcp_ = false;
+      received_any_udp_ = false;
+      bind_retry_count_ = 0;
+      last_bind_sent_us_ = now_us;
+      last_feedback_us_ = now_us;
+      win_rx_bytes_ = 0;
+      async_ready_frames_.clear();
     }
-    udp_active_ = false;
-    fallback_tcp_ = true;
-    host_udp_port_ = 0;
-    reassembler_.reset();
+  }
+
+  if (force_tcp) {
+    async_idr_needed_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(stats_mutex_);
     if (should_reset_stats) {
       reset_stream_stats_locked();
@@ -1154,21 +1808,6 @@ void LanClientSession::handle_video_config_ack(
     return;
   }
 
-  host_udp_port_ = ack.udp_port;
-  reassembler_ = std::make_unique<deskmate::lan::LanVideoReassembler>(
-      udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
-  legacy_udp_keyframe_for_request_.reset();
-  recoverable_udp_fallback_ = false;
-  renegotiate_seen_tcp_frame_ = false;
-  renegotiate_earliest_us_ = 0;
-  udp_active_ = true;
-  fallback_tcp_ = false;
-  received_any_udp_ = false;
-  bind_retry_count_ = 0;
-  last_bind_sent_us_ = now_us;
-  last_feedback_us_ = now_us;
-  win_rx_bytes_ = 0;
-
   send_udp_bind_burst();
 
   std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1178,7 +1817,7 @@ void LanClientSession::handle_video_config_ack(
   stats_.udp_active = true;
   stats_.fallback_tcp = false;
   stats_.transport_label = "LAN UDP+FEC";
-  stats_.host_udp_port = host_udp_port_;
+  stats_.host_udp_port = bound_host_udp_port;
   sync_video_config_stats_locked();
   sync_renegotiation_stats_locked();
 }
@@ -1190,6 +1829,9 @@ LanMediaPumpOutput LanClientSession::pump_media(
   if (!is_connected()) {
     return out;
   }
+
+  target_frame_interval_us_.store(target_frame_interval_us,
+                                  std::memory_order_release);
 
   const auto cfg_msgs = session.take_lan_video_config_messages();
   for (const auto& msg : cfg_msgs) {
@@ -1206,9 +1848,20 @@ LanMediaPumpOutput LanClientSession::pump_media(
         tx >= tcp_tx_baseline_ ? tx - tcp_tx_baseline_ : 0;
   };
 
-  if (!udp_active_ || !reassembler_ || !udp_.is_open()) {
-    if (fallback_tcp_ && recoverable_udp_fallback_ && udp_.is_open() &&
-        !renegotiate_in_flight_ &&
+  const bool rx_thread_active =
+      udp_rx_running_.load(std::memory_order_acquire);
+
+  bool udp_active_snapshot = false;
+  bool fallback_tcp_snapshot = false;
+  bool try_renegotiate = false;
+  std::uint32_t reneg_stream_id = 0;
+  std::uint8_t reneg_key_epoch = 0;
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    udp_active_snapshot = udp_active_ && reassembler_ != nullptr && udp_.is_open();
+    fallback_tcp_snapshot = fallback_tcp_;
+    if (!udp_active_snapshot && fallback_tcp_ && recoverable_udp_fallback_ &&
+        udp_.is_open() && !renegotiate_in_flight_ &&
         udp_renegotiate_attempts_ < kLanUdpRenegotiateMaxAttempts &&
         video_stream_id_ != 0) {
       if (const auto& tcp = session.last_good_frame();
@@ -1218,174 +1871,317 @@ LanMediaPumpOutput LanClientSession::pump_media(
         renegotiate_seen_tcp_frame_ = true;
       }
       if (renegotiate_seen_tcp_frame_ && now_us >= renegotiate_earliest_us_) {
-        if (send_video_config(session, video_stream_id_, key_epoch_)) {
-          ++udp_renegotiate_attempts_;
-          renegotiate_in_flight_ = true;
-          renegotiate_seen_tcp_frame_ = false;
-          std::lock_guard<std::mutex> lock(stats_mutex_);
-          sync_renegotiation_stats_locked();
+        try_renegotiate = true;
+        reneg_stream_id = video_stream_id_;
+        reneg_key_epoch = key_epoch_;
+      }
+    }
+  }
+
+  if (!udp_active_snapshot) {
+    // Drain any stray UDP datagrams arriving while UDP is inactive (e.g. during
+    // TCP fallback or before LanVideoConfig ACK) so multi-fd poll() on udp_fd
+    // never spins continuously (only when dedicated RX thread is not running).
+    if (!rx_thread_active && udp_.is_open()) {
+      std::array<std::uint8_t, 2048> discard_buf{};
+      for (int i = 0; i < 64; ++i) {
+        std::string peer_ip;
+        std::uint16_t peer_port = 0;
+        const auto res =
+            udp_.recv_from(discard_buf, peer_ip, peer_port, allow_loopback_);
+        if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
+          break;
         }
       }
     }
+    if (try_renegotiate &&
+        send_video_config(session, reneg_stream_id, reneg_key_epoch)) {
+      {
+        std::lock_guard<std::mutex> mlock(media_mutex_);
+        ++udp_renegotiate_attempts_;
+        renegotiate_in_flight_ = true;
+        renegotiate_seen_tcp_frame_ = false;
+      }
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      sync_renegotiation_stats_locked();
+    }
+    (void)fallback_tcp_snapshot;
     refresh_tcp_totals();
     return out;
   }
 
-  if (const auto& tcp = session.last_good_frame();
-      tcp && tcp->header.video_stream_id == video_stream_id_ &&
-      tcp->header.seq != last_tcp_video_seq_) {
-    last_tcp_video_seq_ = tcp->header.seq;
-    reassembler_->note_tcp_frame();
+  if (const auto& tcp = session.last_good_frame()) {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    if (reassembler_ && tcp->header.video_stream_id == video_stream_id_ &&
+        tcp->header.seq != last_tcp_video_seq_) {
+      last_tcp_video_seq_ = tcp->header.seq;
+      reassembler_->note_tcp_frame();
+    }
   }
 
-  // Drain pending UDP datagrams before evaluating bind-retry timeouts so
-  // packets already waiting in the socket buffer never cause a false fallback.
-  std::array<std::uint8_t, 2048> dgram_buf{};
-  for (int i = 0; i < 128; ++i) {
-    std::string peer_ip;
-    std::uint16_t peer_port = 0;
-    const auto res =
-        udp_.recv_from(dgram_buf, peer_ip, peer_port, allow_loopback_);
-    if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
-      break;
-    }
-    if (peer_ip != host_ip_) {
-      continue;
-    }
-    received_any_udp_ = true;
-    bool renegotiation_succeeded = false;
-    if (renegotiate_in_flight_) {
-      renegotiate_in_flight_ = false;
-      ++udp_renegotiate_successes_;
-      renegotiation_succeeded = true;
-    }
-    win_rx_bytes_ += res.bytes;
-
-    auto r = reassembler_->feed_datagram(
-        std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
-    {
-      std::lock_guard<std::mutex> lock(stats_mutex_);
-      ++stats_.udp_datagrams_received;
-      const auto& rs = reassembler_->stats();
-      stats_.udp_datagrams_accepted = rs.accepted_datagrams;
-      stats_.udp_bytes_received = rs.accepted_bytes;
-      stats_.udp_data_bytes_received = rs.accepted_data_bytes;
-      stats_.udp_fec_bytes_received = rs.accepted_fec_bytes;
-      if (renegotiation_succeeded) {
-        sync_renegotiation_stats_locked();
-      }
-    }
-    if (r.should_request_idr) {
-      out.should_request_idr = true;
-      // A newer complete frame can itself evict its missing reference.
-      // Gate before forwarding it, even within this same receive batch.
-      (void)session.request_idr();
-    }
-    if (r.status == deskmate::lan::LanReassembleStatus::Completed &&
-        r.frame.has_value()) {
-      if (session.recovery_gated()) {
-        // Older hosts send IDRs over UDP without a matching recovery ID.
+  const auto emit_udp_frame = [&](deskmate::lan::LanReassembledFrame&& frame,
+                                  std::vector<deskmate::lan::LanReassembledFrame>& dest) {
+    if (session.recovery_gated()) {
+      if (frame.is_keyframe && frame.is_recovery_idr) {
+        (void)session.acknowledge_external_recovery_idr();
+        legacy_udp_keyframe_for_request_.reset();
+      } else if (frame.is_keyframe) {
+        // Older hosts send IDRs over UDP without kLanVideoShardFlagRecoveryIdr.
         // An authenticated keyframe can restart decoding, but only the
         // matching TCP recovery can acknowledge the session request.
-        if (r.frame->is_keyframe) {
-          legacy_udp_keyframe_for_request_ = session.recovery_id();
-        } else if (legacy_udp_keyframe_for_request_ != session.recovery_id()) {
-          continue;
+        legacy_udp_keyframe_for_request_ = session.recovery_id();
+      } else if (legacy_udp_keyframe_for_request_ != session.recovery_id()) {
+        return;
+      }
+    }
+    dest.push_back(std::move(frame));
+  };
+
+  if (rx_thread_active) {
+    // Dedicated RX thread owns udp_.recv_from(), feed_datagram(),
+    // expire_stale_frames(), and drain_ready_held_frames(). Here we handle
+    // async IDR requests first (so session gates BEFORE forwarding the frame
+    // that triggered it), then drain queued recovery frames in strict FIFO.
+    if (session.recovery_gated()) {
+      session_recovery_gated_.store(true, std::memory_order_release);
+    }
+    if (async_idr_needed_.exchange(false, std::memory_order_acq_rel)) {
+      out.should_request_idr = true;
+      (void)session.request_idr();
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+      std::deque<deskmate::lan::LanReassembledFrame> drained;
+      std::function<void(deskmate::lan::LanReassembledFrame)> on_frame_cb;
+      {
+        std::lock_guard<std::mutex> mlock(media_mutex_);
+        if (udp_direct_in_flight_ == 0 && !async_ready_frames_.empty()) {
+          drained.swap(async_ready_frames_);
+          control_draining_async_ = true;
+          on_frame_cb = udp_on_frame_;
+        } else if (udp_direct_in_flight_ == 0) {
+          control_draining_async_ = false;
+          session_recovery_gated_.store(session.recovery_gated(),
+                                        std::memory_order_release);
         }
       }
-      out.udp_frames.push_back(std::move(*r.frame));
+      if (drained.empty()) {
+        break;
+      }
+      std::vector<deskmate::lan::LanReassembledFrame> surviving;
+      surviving.reserve(drained.size());
+      for (auto& f : drained) {
+        emit_udp_frame(std::move(f), surviving);
+      }
+      if (on_frame_cb) {
+        for (auto& f : surviving) {
+          on_frame_cb(std::move(f));
+        }
+      } else {
+        for (auto& f : surviving) {
+          out.udp_frames.push_back(std::move(f));
+        }
+      }
+      std::lock_guard<std::mutex> mlock(media_mutex_);
+      control_draining_async_ = false;
+      if (async_ready_frames_.empty()) {
+        session_recovery_gated_.store(session.recovery_gated(),
+                                      std::memory_order_release);
+        break;
+      }
+    }
+  } else {
+    // Synchronous fallback path (no dedicated RX thread started).
+    // Drain pending UDP datagrams before evaluating bind-retry timeouts so
+    // packets already waiting in the socket buffer never cause a false fallback.
+    std::array<std::uint8_t, 2048> dgram_buf{};
+    for (int i = 0; i < 1024; ++i) {
+      std::string peer_ip;
+      std::uint16_t peer_port = 0;
+      const auto res =
+          udp_.recv_from(dgram_buf, peer_ip, peer_port, allow_loopback_);
+      if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
+        break;
+      }
+      if (peer_ip != host_ip_) {
+        continue;
+      }
+      received_any_udp_ = true;
+      bool renegotiation_succeeded = false;
+      if (renegotiate_in_flight_) {
+        renegotiate_in_flight_ = false;
+        ++udp_renegotiate_successes_;
+        renegotiation_succeeded = true;
+      }
+      win_rx_bytes_ += res.bytes;
+
+      auto r = reassembler_->feed_datagram(
+          std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
+      {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        ++stats_.udp_datagrams_received;
+        const auto& rs = reassembler_->stats();
+        stats_.udp_datagrams_accepted = rs.accepted_datagrams;
+        stats_.udp_bytes_received = rs.accepted_bytes;
+        stats_.udp_data_bytes_received = rs.accepted_data_bytes;
+        stats_.udp_fec_bytes_received = rs.accepted_fec_bytes;
+        if (renegotiation_succeeded) {
+          sync_renegotiation_stats_locked();
+        }
+      }
+      if (r.should_request_idr) {
+        out.should_request_idr = true;
+        // A newer complete frame can itself evict its missing reference.
+        // Gate before forwarding it, even within this same receive batch.
+        (void)session.request_idr();
+      }
+      if (r.status == deskmate::lan::LanReassembleStatus::Completed &&
+          r.frame.has_value()) {
+        emit_udp_frame(std::move(*r.frame), out.udp_frames);
+        for (auto& extra : r.extra_frames) {
+          emit_udp_frame(std::move(extra), out.udp_frames);
+        }
+      }
     }
   }
 
-  if (!received_any_udp_ &&
-      now_us >= last_bind_sent_us_ + kLanUdpBindRetryDelayUs) {
-    if (bind_retry_count_ < kLanUdpBindMaxRetries) {
-      send_udp_bind_burst();
-      ++bind_retry_count_;
-      last_bind_sent_us_ = now_us;
-    } else {
-      udp_active_ = false;
-      fallback_tcp_ = true;
-      host_udp_port_ = 0;
-      reassembler_.reset();
-      renegotiate_in_flight_ = false;
-      renegotiate_seen_tcp_frame_ = false;
-      recoverable_udp_fallback_ =
-          udp_.is_open() &&
-          udp_renegotiate_attempts_ < kLanUdpRenegotiateMaxAttempts;
-      if (recoverable_udp_fallback_) {
-        const std::uint64_t backoff_us =
-            kLanUdpRenegotiateBaseDelayUs
-            << std::min<std::uint8_t>(udp_renegotiate_attempts_, 3U);
-        renegotiate_earliest_us_ = now_us + backoff_us;
+  // Bind-retry / auto-fallback check (safe under media_mutex_).
+  bool do_bind_retry = false;
+  bool do_fallback_tcp = false;
+  deskmate::protocol::LanVideoConfigMessage fb_msg{};
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    if (!received_any_udp_ &&
+        now_us >= last_bind_sent_us_ + kLanUdpBindRetryDelayUs) {
+      if (bind_retry_count_ < kLanUdpBindMaxRetries) {
+        ++bind_retry_count_;
+        last_bind_sent_us_ = now_us;
+        do_bind_retry = true;
       } else {
-        renegotiate_earliest_us_ = 0;
+        udp_active_ = false;
+        fallback_tcp_ = true;
+        host_udp_port_ = 0;
+        reassembler_.reset();
+        async_ready_frames_.clear();
+        renegotiate_in_flight_ = false;
+        renegotiate_seen_tcp_frame_ = false;
+        recoverable_udp_fallback_ =
+            udp_.is_open() &&
+            udp_renegotiate_attempts_ < kLanUdpRenegotiateMaxAttempts;
+        if (recoverable_udp_fallback_) {
+          const std::uint64_t backoff_us =
+              kLanUdpRenegotiateBaseDelayUs
+              << std::min<std::uint8_t>(udp_renegotiate_attempts_, 3U);
+          renegotiate_earliest_us_ = now_us + backoff_us;
+        } else {
+          renegotiate_earliest_us_ = 0;
+        }
+        ++pending_self_fallback_acks_;
+        fb_msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+        fb_msg.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+        fb_msg.udp_port = 0;
+        fb_msg.max_shard_payload = max_shard_payload_;
+        fb_msg.fec_mode = fec_mode_;
+        fb_msg.key_epoch = key_epoch_;
+        fb_msg.video_stream_id = video_stream_id_;
+        do_fallback_tcp = true;
       }
-      ++pending_self_fallback_acks_;
-      {
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        reset_stream_stats_locked();
-        stats_.udp_active = false;
-        stats_.fallback_tcp = true;
-        stats_.transport_label = "LAN TCP (Fallback)";
-        stats_.host_udp_port = 0;
-        sync_renegotiation_stats_locked();
+    }
+  }
+  if (do_bind_retry) {
+    send_udp_bind_burst();
+  } else if (do_fallback_tcp) {
+    async_idr_needed_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(stats_mutex_);
+      reset_stream_stats_locked();
+      stats_.udp_active = false;
+      stats_.fallback_tcp = true;
+      stats_.transport_label = "LAN TCP (Fallback)";
+      stats_.host_udp_port = 0;
+      sync_renegotiation_stats_locked();
+    }
+    (void)session.send_lan_video_config(fb_msg);
+    refresh_tcp_totals();
+    return out;
+  }
+
+  if (!rx_thread_active) {
+    if (reassembler_->expire_stale_frames(now_us, target_frame_interval_us)) {
+      out.should_request_idr = true;
+      (void)session.request_idr();
+    }
+    {
+      bool held_request_idr = false;
+      auto ready_held =
+          reassembler_->drain_ready_held_frames(now_us, held_request_idr);
+      if (held_request_idr) {
+        out.should_request_idr = true;
+        (void)session.request_idr();
       }
-      deskmate::protocol::LanVideoConfigMessage fb_msg;
-      fb_msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
-      fb_msg.flags = deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
-      fb_msg.udp_port = 0;
-      fb_msg.max_shard_payload = max_shard_payload_;
-      fb_msg.fec_mode = fec_mode_;
-      fb_msg.key_epoch = key_epoch_;
-      fb_msg.video_stream_id = video_stream_id_;
-      (void)session.send_lan_video_config(fb_msg);
+      for (auto& hf : ready_held) {
+        emit_udp_frame(std::move(hf), out.udp_frames);
+      }
+    }
+  }
+
+  bool send_feedback = false;
+  bool sampled = false;
+  deskmate::protocol::LanTransportFeedbackMessage fb{};
+  std::uint64_t completed_frames = 0;
+  std::uint64_t fec_recovered_frames = 0;
+  std::uint64_t unrecoverable_frames = 0;
+  std::uint32_t rx_bitrate_kbps = 0;
+  {
+    std::lock_guard<std::mutex> mlock(media_mutex_);
+    if (!reassembler_) {
       refresh_tcp_totals();
       return out;
     }
+    if (last_feedback_us_ == 0) {
+      last_feedback_us_ = now_us;
+    } else if (now_us >= last_feedback_us_ + kLanFeedbackIntervalUs) {
+      const std::uint64_t elapsed_us = now_us - last_feedback_us_;
+      const std::uint64_t elapsed_ms =
+          std::max<std::uint64_t>(1ULL, elapsed_us / 1000ULL);
+      rx_bitrate_kbps = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          1'000'000ULL, (win_rx_bytes_ * 8ULL) / elapsed_ms));
+      // UDP bytes alone (duplicates, in-flight frames) do not make a loss
+      // sample. Do not present an empty window as a healthy link to the host.
+      sampled = reassembler_->has_window_samples();
+      fb = reassembler_->take_window_feedback(rtt_us, rx_bitrate_kbps);
+      const auto& rs = reassembler_->stats();
+      completed_frames = rs.completed_frames;
+      fec_recovered_frames = rs.fec_recovered_frames;
+      unrecoverable_frames = rs.unrecoverable_frames;
+      win_rx_bytes_ = 0;
+      last_feedback_us_ = now_us;
+      send_feedback = true;
+    } else if (!out.udp_frames.empty()) {
+      const auto& rs = reassembler_->stats();
+      completed_frames = rs.completed_frames;
+      fec_recovered_frames = rs.fec_recovered_frames;
+      unrecoverable_frames = rs.unrecoverable_frames;
+    }
   }
 
-  if (reassembler_->expire_stale_frames(now_us, target_frame_interval_us)) {
-    out.should_request_idr = true;
-    (void)session.request_idr();
-  }
-
-  if (last_feedback_us_ == 0) {
-    last_feedback_us_ = now_us;
-  } else if (now_us >= last_feedback_us_ + kLanFeedbackIntervalUs) {
-    const std::uint64_t elapsed_us = now_us - last_feedback_us_;
-    const std::uint64_t elapsed_ms = std::max<std::uint64_t>(1ULL, elapsed_us / 1000ULL);
-    const std::uint32_t rx_bitrate_kbps = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(1'000'000ULL, (win_rx_bytes_ * 8ULL) / elapsed_ms));
-    // UDP bytes alone (duplicates, in-flight frames) do not make a loss
-    // sample. Do not present an empty window as a healthy link to the host.
-    const bool sampled = reassembler_->has_window_samples();
-    const auto fb = reassembler_->take_window_feedback(rtt_us, rx_bitrate_kbps);
+  if (send_feedback) {
     if (sampled && session.send_lan_transport_feedback(fb) ==
                        deskmate::protocol::SessionCommandStatus::Ok) {
       out.feedback_sent = true;
     }
-
-    const auto& rs = reassembler_->stats();
-    {
-      std::lock_guard<std::mutex> lock(stats_mutex_);
-      stats_.rtt_us = fb.rtt_us;
-      stats_.jitter_us = fb.jitter_us;
-      stats_.loss_ppm = fb.loss_ppm;
-      stats_.udp_frames_completed = rs.completed_frames;
-      stats_.fec_recovered_frames = rs.fec_recovered_frames;
-      stats_.unrecoverable_frames = rs.unrecoverable_frames;
-      stats_.rx_bitrate_kbps = rx_bitrate_kbps;
-    }
-
-    win_rx_bytes_ = 0;
-    last_feedback_us_ = now_us;
-  } else if (!out.udp_frames.empty()) {
-    const auto& rs = reassembler_->stats();
     std::lock_guard<std::mutex> lock(stats_mutex_);
-    stats_.udp_frames_completed = rs.completed_frames;
-    stats_.fec_recovered_frames = rs.fec_recovered_frames;
-    stats_.unrecoverable_frames = rs.unrecoverable_frames;
+    stats_.rtt_us = fb.rtt_us;
+    stats_.jitter_us = fb.jitter_us;
+    stats_.loss_ppm = fb.loss_ppm;
+    stats_.udp_frames_completed = completed_frames;
+    stats_.fec_recovered_frames = fec_recovered_frames;
+    stats_.unrecoverable_frames = unrecoverable_frames;
+    stats_.rx_bitrate_kbps = rx_bitrate_kbps;
+  } else if (!out.udp_frames.empty()) {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    stats_.udp_frames_completed = completed_frames;
+    stats_.fec_recovered_frames = fec_recovered_frames;
+    stats_.unrecoverable_frames = unrecoverable_frames;
   }
 
   refresh_tcp_totals();

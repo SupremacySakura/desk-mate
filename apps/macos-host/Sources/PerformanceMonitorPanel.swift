@@ -690,14 +690,13 @@ private struct PerformanceMonitorPanelView: View {
     private func detailsSection(sample: PerformanceSample?, connected: Bool) -> some View {
         let pipeText: String = {
             guard connected, let sample else { return "--" }
-            let cap = Int(sample.captureFps.rounded())
-            let enc = Int(sample.encodeFps.rounded())
-            let snd = Int(sample.fps.rounded())
-            let idle = Int(sample.idleFps.rounded())
-            if idle > 0 {
-                return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) (补\(idle))"
-            }
-            return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) FPS"
+            return PerformanceMonitorMetrics.formatPipelineDetail(
+                captureFps: sample.captureFps,
+                encodeFps: sample.encodeFps,
+                sendFps: sample.fps,
+                idleFps: sample.idleFps,
+                encodeAvgMs: sample.encodeAvgMs
+            )
         }()
         let specText = (connected && !(sample?.specSummary.isEmpty ?? true)) ? (sample?.specSummary ?? "--") : "--"
         let anomalyText: String = {

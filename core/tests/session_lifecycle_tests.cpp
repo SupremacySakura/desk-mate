@@ -2165,6 +2165,67 @@ void test_host_capabilities_and_hot_work_mode_switch() {
            static_cast<int>(VideoSendStatus::Sent));
 }
 
+void test_stale_request_idr_during_reconfigure_and_after_stream_switch_is_ignored() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+  const auto initial_stream = pair.host.negotiated_stream();
+  CHECK(initial_stream.has_value());
+  const std::uint32_t old_stream_id = initial_stream->video_stream_id;
+
+  // Start reconfiguration to a new stream_id (mirrors LAN NV12 -> P010 switch).
+  const StreamProfile next_profile{
+      VideoEncoder::H264, PixelFormat::Nv12, DisplayResolution{1920, 1200, 60}};
+  CHECK_EQ(static_cast<int>(pair.host.reconfigure(next_profile, 2, 0x22223333)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+
+  // Inject an in-flight RequestIdr for the old stream while Host is Reconfiguring.
+  ControlMessage stale_idr;
+  stale_idr.opcode = ControlOpcode::RequestIdr;
+  stale_idr.body = {0x01, 0x00, 0x00, 0x00};
+  append_control(pair.device_to_host, pair.host.session_nonce(), old_stream_id,
+                 400, stale_idr);
+  pair.host.pump();
+  CHECK(!pair.host.is_terminal());
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+
+  // Complete reconfiguration to the new stream_id.
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 5000ULL, true)),
+           static_cast<int>(VideoSendStatus::Sent));
+  for (int i = 0; i < 8; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(pair.host.negotiated_stream()->video_stream_id, 0x22223333U);
+
+  // Inject a late RequestIdr for the retired old_stream_id after switch completes.
+  append_control(pair.device_to_host, pair.host.session_nonce(), old_stream_id,
+                 401, stale_idr);
+  pair.host.pump();
+  CHECK(!pair.host.is_terminal());
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK(!pair.host.pending_idr_request().has_value());
+
+  // Bogus unknown stream_id must still be rejected as UnexpectedMessage.
+  append_control(pair.device_to_host, pair.host.session_nonce(), 0xDEADBEEFU,
+                 402, stale_idr);
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Failed));
+  CHECK_EQ(static_cast<int>(*pair.host.failure()),
+           static_cast<int>(SessionFailure::UnexpectedMessage));
+}
+
 }  // namespace
 
 int main() {
@@ -2224,6 +2285,7 @@ int main() {
       {"host request disconnect discards audio and low priority queues", test_host_request_disconnect_discards_audio_and_low_priority_queues},
       {"client hello reports client platform and defaults to unknown", test_client_hello_reports_client_platform_and_defaults_to_unknown},
       {"host capabilities and hot work mode switch", test_host_capabilities_and_hot_work_mode_switch},
+      {"stale request idr during reconfigure and after stream switch is ignored", test_stale_request_idr_during_reconfigure_and_after_stream_switch_is_ignored},
   };
   return deskmate::test::run_test_suite(tests, "All session lifecycle tests passed");
 }

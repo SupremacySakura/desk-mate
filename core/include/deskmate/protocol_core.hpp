@@ -17,7 +17,7 @@ inline constexpr std::uint8_t kWireVersion = 1;
 inline constexpr std::uint32_t kProtocolRevision = 1;
 inline constexpr std::size_t kMaxPacketPayload = 65536;
 inline constexpr std::size_t kMaxNonVideoPayload = 4096;
-inline constexpr std::uint8_t kMaxVideoFragments = 64;
+inline constexpr std::uint8_t kMaxVideoFragments = 255;
 inline constexpr std::size_t kMaxVideoFramePayload =
     kMaxPacketPayload * static_cast<std::size_t>(kMaxVideoFragments);
 

@@ -370,6 +370,9 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
 
   [[nodiscard]] bool initialized() const { return context_ != nullptr; }
   [[nodiscard]] bool using_usbdk() const { return using_usbdk_; }
+  [[nodiscard]] bool usb_tether_device_present() const {
+    return usb_tether_device_present_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] const std::string& last_error() const { return last_error_; }
 
  private:
@@ -401,6 +404,8 @@ class LibusbAoaDiscovery final : public AoaDiscovery {
       hdc_identity_by_serial_;
   std::unordered_map<std::string, CachedPortIdentity>
       hdc_identity_by_port_;
+  std::unordered_set<std::string> logged_usb_tether_instances_;
+  std::atomic<bool> usb_tether_device_present_{false};
   CachedIdentity last_switched_identity_{};
   [[maybe_unused]] bool has_last_switched_{false};
   AoaCooldownTracker cooldown_tracker_;

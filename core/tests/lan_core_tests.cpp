@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -931,14 +933,19 @@ void test_encrypted_byte_io_and_full_session() {
 void test_rs_fec_and_policy() {
   // Policy checks.
   CHECK_EQ(LanFecPolicy::compute_parity_shards(20, false, 0, LanFecMode::Off), 0);
-  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 0, LanFecMode::Auto), 1);
+  // Wi-Fi 2-parity floor for P-frames with k >= 2 (k == 1 keeps 1 parity).
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(1, false, 0, LanFecMode::Auto), 1);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(2, false, 0, LanFecMode::Auto), 2);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 0, LanFecMode::Auto), 2);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 10000, LanFecMode::Auto),
            2);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(10, false, 35000, LanFecMode::Auto),
            3);
-  // Keyframe Auto: >= 25% and >= 2.
-  CHECK_EQ(LanFecPolicy::compute_parity_shards(4, true, 0, LanFecMode::Auto), 2);
+  // Keyframe Auto: >= 25% (30% when loss >= 5000 ppm), floor 3 for k >= 4 (2 for k < 4).
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(2, true, 0, LanFecMode::Auto), 2);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(4, true, 0, LanFecMode::Auto), 3);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(20, true, 0, LanFecMode::Auto), 5);
+  CHECK_EQ(LanFecPolicy::compute_parity_shards(20, true, 5000, LanFecMode::Auto), 6);
   // High mode: P=30% (>=2), I=40% (>=3) across k = 1, 10, 20, 200.
   CHECK_EQ(LanFecPolicy::compute_parity_shards(1, false, 0, LanFecMode::High), 2);
   CHECK_EQ(LanFecPolicy::compute_parity_shards(1, true, 0, LanFecMode::High), 3);
@@ -1051,7 +1058,14 @@ void test_udp_video_plane_loss_simulation() {
     CHECK_EQ(r.status, LanFragmentStatus::ExceedsUdpBlockLimit);
   }
 
-  // Pacing check: <=12 shards -> 0; >12 shards -> evenly spread within 2500us.
+  // Default shard payload is 1260B (Wi-Fi/PPPoE/VLAN MTU-safe: 1260 + 36 + 16 + 8 + 20 = 1340).
+  static_assert(kDefaultLanShardPayload == 1260);
+  static_assert(kDefaultLanShardPayload + kLanVideoShardHeaderSize +
+                    kLanVideoShardTagSize + 8 + 20 <
+                1500);
+  static_assert(kMaxInFlightLanVideoFrames == 8);
+
+  // Pacing check: <=kLanPacingShardThreshold shards -> 0; >threshold -> evenly spread within kLanPacingMaxSpreadUs.
   {
     std::vector<std::uint8_t> small_frame(6000, 0x11);
     const auto rs = frag.fragment_and_encrypt(small_frame, 1, 1000, false, false,
@@ -1063,9 +1077,10 @@ void test_udp_video_plane_loss_simulation() {
     const auto rb = frag.fragment_and_encrypt(big_frame, 2, 2000, true, false,
                                               0, LanFecMode::Auto);
     CHECK_EQ(rb.status, LanFragmentStatus::Ok);
-    CHECK(rb.datagrams.size() > 12);
+    CHECK(rb.datagrams.size() > kLanPacingShardThreshold);
     CHECK(rb.pacing_interval_us > 0);
-    CHECK(rb.pacing_interval_us * (rb.datagrams.size() - 1) <= 2500);
+    CHECK(rb.pacing_interval_us * (rb.datagrams.size() - 1) <=
+          kLanPacingMaxSpreadUs);
   }
 
   // Loss simulation across 0%, 5%, 10%, 15%, 20% random packet loss + shuffle + duplicates.
@@ -1203,8 +1218,8 @@ void test_udp_video_plane_loss_simulation() {
     CHECK_EQ(reasm.stats().accepted_bytes, fr.datagrams[0].size());
     CHECK_EQ(reasm.stats().accepted_data_bytes, fr.datagrams[0].size());
     CHECK_EQ(reasm.stats().accepted_fec_bytes, 0U);
-    CHECK(!reasm.expire_stale_frames(520'000, 16'666));
-    CHECK(reasm.expire_stale_frames(526'000, 16'666));
+    CHECK(!reasm.expire_stale_frames(530'000, 16'666));
+    CHECK(reasm.expire_stale_frames(536'000, 16'666));
     CHECK_EQ(reasm.stats().unrecoverable_frames, 1U);
 
     // Another expiry within 250ms must be throttled (returns false).
@@ -1215,14 +1230,14 @@ void test_udp_video_plane_loss_simulation() {
     CHECK_EQ(reasm.stats().accepted_datagrams, 2U);
     CHECK_EQ(reasm.stats().accepted_bytes,
              fr.datagrams[0].size() + fr2.datagrams[0].size());
-    CHECK(!reasm.expire_stale_frames(580'000, 16'666));
+    CHECK(!reasm.expire_stale_frames(590'000, 16'666));
 
-    // After 250ms has elapsed since 526'000 (> 776'000), IDR fires again.
+    // After 250ms has elapsed since 536'000 (> 786'000), IDR fires again.
     const auto fr3 = frag.fragment_and_encrypt(frame, 102, 800'000, false,
                                                false, 0, LanFecMode::Auto);
     CHECK_EQ(reasm.feed_datagram(fr3.datagrams[0], 800'100).status,
              LanReassembleStatus::Incomplete);
-    CHECK(reasm.expire_stale_frames(830'000, 16'666));
+    CHECK(reasm.expire_stale_frames(840'000, 16'666));
 
     // Stale stream_id after reset_stream is dropped.
     reasm.reset_stream(stream_id + 1, 2);
@@ -1230,7 +1245,7 @@ void test_udp_video_plane_loss_simulation() {
              LanReassembleStatus::Dropped);
   }
 
-  // AIMD ABR controller.
+  // AIMD ABR controller (25ms jitter threshold, 0.85x cut, 4 good windows +10%).
   {
     LanAbrController abr(20'000, 40'000, 6'000);
     LanTransportFeedbackMessage bad_fb;
@@ -1239,17 +1254,25 @@ void test_udp_video_plane_loss_simulation() {
 
     // 1 bad window does not cut yet.
     CHECK_EQ(abr.update(bad_fb), 20'000U);
-    // 2nd consecutive bad window cuts by 0.75x (3/4) -> 15,000.
-    CHECK_EQ(abr.update(bad_fb), 15'000U);
+    // 2nd consecutive bad window cuts by 0.85x (17/20) -> 17,000.
+    CHECK_EQ(abr.update(bad_fb), 17'000U);
 
-    // 12 consecutive good windows -> +10% (16,500).
+    // 4 consecutive good windows (~1s) -> +10% (18,700).
     LanTransportFeedbackMessage good_fb;
     good_fb.loss_ppm = 1'000;
     good_fb.jitter_us = 2'000;
-    for (int i = 0; i < 11; ++i) {
-      CHECK_EQ(abr.update(good_fb), 15'000U);
+    for (int i = 0; i < 3; ++i) {
+      CHECK_EQ(abr.update(good_fb), 17'000U);
     }
-    CHECK_EQ(abr.update(good_fb), 16'500U);
+    CHECK_EQ(abr.update(good_fb), 18'700U);
+
+    // Jitter between 15ms and 25ms must not trigger a bad window on Wi-Fi.
+    LanTransportFeedbackMessage mild_jitter_fb;
+    mild_jitter_fb.loss_ppm = 0;
+    mild_jitter_fb.jitter_us = 20'000;
+    mild_jitter_fb.rx_bitrate_kbps = 18'700;
+    CHECK_EQ(abr.update(mild_jitter_fb), 18'700U);
+    CHECK_EQ(abr.update(mild_jitter_fb), 18'700U);
   }
 }
 
@@ -1264,15 +1287,17 @@ void test_lan_feedback_order_and_abr() {
       std::vector<std::uint8_t> payload(1200 * k - 10, 0x61);
       std::uint32_t loss = 0;
       std::uint32_t seq = 0;
-      for (unsigned w = 0; w < 12; ++w) {
+      for (unsigned w = 0; w < 4; ++w) {
         for (unsigned n = 0; n < 36; ++n) {
           const auto now = 250000ULL * w + n * 6944ULL;
           const auto f = tx.fragment_and_encrypt(
               payload, ++seq, now, false, false, loss, LanFecMode::Auto);
+          const std::size_t expected_m = (k >= 2U) ? 2U : 1U;
           CHECK_EQ(f.data_shards, k);
-          CHECK_EQ(f.parity_shards, 1U);
-          for (std::size_t i = 0; i <= k; ++i) {
-            const auto index = parity_first ? k - i : i;
+          CHECK_EQ(f.parity_shards, expected_m);
+          const std::size_t total = k + expected_m;
+          for (std::size_t i = 0; i < total; ++i) {
+            const auto index = parity_first ? (total - 1U - i) : i;
             const auto r = rx.feed_datagram(f.datagrams[index], now + i);
             CHECK_EQ(r.frame.has_value(), i + 1 == k);
             if (r.frame) {
@@ -1288,10 +1313,11 @@ void test_lan_feedback_order_and_abr() {
         CHECK_EQ(fb.unrecoverable_frames, 0U);
         const auto wire = encode_lan_transport_feedback(fb);
         const auto decoded = decode_lan_transport_feedback(wire.value());
-        CHECK_EQ(abr.update(decoded.value()), w == 11 ? 26400U : 24000U);
+        CHECK_EQ(abr.update(decoded.value()), w == 3 ? 26400U : 24000U);
       }
-      CHECK_EQ(rx.stats().completed_frames, 432U);
-      CHECK_EQ(rx.stats().received_shards, 432U * (k + 1));
+      const std::size_t expected_m = (k >= 2U) ? 2U : 1U;
+      CHECK_EQ(rx.stats().completed_frames, 144U);
+      CHECK_EQ(rx.stats().received_shards, 144U * (k + expected_m));
       CHECK_EQ(rx.stats().expected_shards, rx.stats().received_shards);
     }
   }
@@ -1344,7 +1370,10 @@ void test_lan_feedback_loss_and_windows() {
   };
 
   // Data, duplicates and the final shard straddle multiple sample boundaries.
+  // With 1260B shards and 2-parity Wi-Fi floor: 3000B -> k=3, m=2 (5 shards).
   auto f = make(250000, LanFecMode::Auto);
+  CHECK_EQ(f.data_shards, 3U);
+  CHECK_EQ(f.parity_shards, 2U);
   (void)rx.feed_datagram(f.datagrams[1], 250000);
   (void)rx.feed_datagram(f.datagrams[1], 250001);
   (void)rx.feed_datagram(f.datagrams[0], 250002);
@@ -1363,9 +1392,10 @@ void test_lan_feedback_loss_and_windows() {
   CHECK(rx.feed_datagram(next.datagrams[0], 256002).frame.has_value());
   CHECK(!rx.feed_datagram(f.datagrams[3], 256003).frame.has_value());
   (void)rx.feed_datagram(f.datagrams[3], 256004);
+  (void)rx.feed_datagram(f.datagrams[4], 256005);
   CHECK_EQ(rx.take_window_feedback(0, 100).loss_ppm, 0U);
-  CHECK_EQ(rx.stats().received_shards, 7U);
-  CHECK_EQ(rx.stats().expected_shards, 7U);
+  CHECK_EQ(rx.stats().received_shards, 8U);
+  CHECK_EQ(rx.stats().expected_shards, 8U);
 
   // Actual loss, first data then parity. Recovery still produces a frame,
   // and both losses count after the bounded accounting grace period.
@@ -1373,28 +1403,28 @@ void test_lan_feedback_loss_and_windows() {
     const auto now = 500000ULL + w * 250000ULL;
     f = make(now, LanFecMode::Auto);
     const unsigned missing = w == 0 ? 0 : 3;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < 5; ++i) {
       if (i != missing) (void)rx.feed_datagram(f.datagrams[i], now);
     }
-    CHECK(!rx.expire_stale_frames(now + 26000, 6944));
+    CHECK(!rx.expire_stale_frames(now + 31000, 6944));
     const auto fb = rx.take_window_feedback(0, 100);
-    CHECK_EQ(fb.loss_ppm, 250000U);
+    CHECK_EQ(fb.loss_ppm, 200000U);
     CHECK_EQ(fb.fec_recovered_frames, w == 0 ? 1U : 0U);
     CHECK_EQ(fb.unrecoverable_frames, 0U);
-    CHECK_EQ(abr.update(fb), w == 0 ? 24000U : 18000U);
-    CHECK(!rx.feed_datagram(f.datagrams[missing], now + 27000).frame);
+    CHECK_EQ(abr.update(fb), w == 0 ? 24000U : 20400U);
+    CHECK(!rx.feed_datagram(f.datagrams[missing], now + 32000).frame);
   }
   CHECK_EQ(rx.stats().completed_frames, 4U);
-  CHECK_EQ(rx.stats().received_shards, 13U);
-  CHECK_EQ(rx.stats().expected_shards, 15U);
+  CHECK_EQ(rx.stats().received_shards, 16U);
+  CHECK_EQ(rx.stats().expected_shards, 18U);
 
   // Empty windows (including stale jitter) cannot raise or lower the target.
-  for (int i = 0; i < 14; ++i) {
+  for (int i = 0; i < 6; ++i) {
     auto fb = rx.take_window_feedback(0, 0);
-    if (i >= 12) fb.jitter_us = 20000;
-    CHECK_EQ(abr.update(fb), 18000U);
+    if (i >= 4) fb.jitter_us = 30000;
+    CHECK_EQ(abr.update(fb), 20400U);
   }
-  for (unsigned w = 0; w < 12; ++w) {
+  for (unsigned w = 0; w < 4; ++w) {
     const auto now = 1000000ULL + w * 250000ULL;
     f = make(now, LanFecMode::Off);
     (void)rx.feed_datagram(f.datagrams[0], now);
@@ -1403,20 +1433,22 @@ void test_lan_feedback_loss_and_windows() {
     CHECK(rx.feed_datagram(f.datagrams[2], now + 1).frame.has_value());
     const auto fb = rx.take_window_feedback(0, 40);
     CHECK_EQ(fb.loss_ppm, 0U);
-    CHECK_EQ(abr.update(fb), w == 11 ? 19800U : 18000U);
+    CHECK_EQ(abr.update(fb), w == 3 ? 22440U : 20400U);
   }
 
   // Timeout without FEC must charge 1/3 once, even if the last data arrives.
+  // Floor at 144Hz is 25ms, so 15ms does not expire yet while 26ms does.
   f = make(4000000, LanFecMode::Off);
   (void)rx.feed_datagram(f.datagrams[0], 4000000);
   (void)rx.feed_datagram(f.datagrams[1], 4000000);
   (void)rx.take_window_feedback(0, 80);
-  CHECK(rx.expire_stale_frames(4015000, 6944));
+  CHECK(!rx.expire_stale_frames(4015000, 6944));
+  CHECK(rx.expire_stale_frames(4026000, 6944));
   const auto fb = rx.take_window_feedback(0, 0);
   CHECK_EQ(fb.loss_ppm, 333333U);
   CHECK_EQ(fb.unrecoverable_frames, 1U);
-  (void)rx.feed_datagram(f.datagrams[2], 4016000);
-  (void)rx.expire_stale_frames(4050000, 6944);
+  (void)rx.feed_datagram(f.datagrams[2], 4027000);
+  (void)rx.expire_stale_frames(4060000, 6944);
   CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
 
   // Reset discards in-flight masks, pending loss samples and stale jitter.
@@ -1436,6 +1468,689 @@ void test_lan_feedback_loss_and_windows() {
 // ============================================================================
 // 5. Protocol 0x1B / 0x1C Validation & DeviceTransportArbiter
 // ============================================================================
+
+void test_simd_gf256_bit_exact() {
+  // Verify gf256_mul & gf256_inv algebraic identities for all 256 elements.
+  for (int a = 0; a < 256; ++a) {
+    CHECK_EQ(gf256_mul(static_cast<std::uint8_t>(a), 0), 0U);
+    CHECK_EQ(gf256_mul(static_cast<std::uint8_t>(a), 1),
+             static_cast<std::uint8_t>(a));
+    if (a != 0) {
+      const std::uint8_t inv = gf256_inv(static_cast<std::uint8_t>(a));
+      CHECK_EQ(gf256_mul(static_cast<std::uint8_t>(a), inv), 1U);
+    }
+  }
+
+  // Reference scalar Cauchy parity encoder using gf256_mul directly.
+  const auto ref_cauchy = [](std::size_t k, std::size_t r, std::size_t c) {
+    return gf256_inv(static_cast<std::uint8_t>((k + r) ^ c));
+  };
+
+  // Test across unaligned sizes, exact SIMD boundaries, and MTU payload size.
+  const std::array<std::size_t, 12> sizes = {1, 7, 15, 16, 17, 31,
+                                             32, 33, 63, 64, 65, 1380};
+  for (std::size_t sz : sizes) {
+    const std::size_t k = 16;
+    const std::size_t m = 5;
+    std::vector<std::vector<std::uint8_t>> orig(k, std::vector<std::uint8_t>(sz));
+    for (std::size_t i = 0; i < k; ++i) {
+      for (std::size_t j = 0; j < sz; ++j) {
+        orig[i][j] = static_cast<std::uint8_t>((i * 53 + j * 29 + 11) & 0xFF);
+      }
+    }
+
+    std::vector<std::vector<std::uint8_t>> shards(k + m,
+                                                  std::vector<std::uint8_t>(sz));
+    for (std::size_t i = 0; i < k; ++i) {
+      shards[i] = orig[i];
+    }
+    std::vector<std::span<const std::uint8_t>> data_spans(k);
+    for (std::size_t i = 0; i < k; ++i) data_spans[i] = shards[i];
+    std::vector<std::span<std::uint8_t>> parity_spans(m);
+    for (std::size_t r = 0; r < m; ++r) parity_spans[r] = shards[k + r];
+    CHECK(encode_parity(data_spans, parity_spans, sz));
+
+    // Bit-exact check against pure scalar reference.
+    for (std::size_t r = 0; r < m; ++r) {
+      for (std::size_t j = 0; j < sz; ++j) {
+        std::uint8_t expected = 0;
+        for (std::size_t c = 0; c < k; ++c) {
+          expected ^= gf256_mul(ref_cauchy(k, r, c), orig[c][j]);
+        }
+        CHECK_EQ(shards[k + r][j], expected);
+      }
+    }
+
+    // Recover m dropped data shards using all m parity shards.
+    auto work = shards;
+    std::array<bool, k + m> present{};
+    present.fill(true);
+    for (std::size_t idx : {0U, 3U, 8U, 12U, 15U}) {
+      std::fill(work[idx].begin(), work[idx].end(), 0xEE);
+      present[idx] = false;
+    }
+    std::vector<std::span<std::uint8_t>> all_spans(k + m);
+    for (std::size_t i = 0; i < k + m; ++i) all_spans[i] = work[i];
+    FecDecodeStats st{};
+    CHECK(decode_missing(all_spans, present, k, m, sz, &st));
+    CHECK(!st.used_fast_path);
+    CHECK_EQ(st.recovered_shards, m);
+    for (std::size_t i = 0; i < k; ++i) {
+      CHECK(work[i] == orig[i]);
+    }
+  }
+
+  // Test k = 32 (stack matrix boundary) and k = 80 (TLS matrix path).
+  for (std::size_t k : {std::size_t{32}, std::size_t{80}}) {
+    const std::size_t m = 4;
+    const std::size_t sz = 1380;
+    std::vector<std::vector<std::uint8_t>> shards(k + m,
+                                                  std::vector<std::uint8_t>(sz));
+    for (std::size_t i = 0; i < k; ++i) {
+      for (std::size_t j = 0; j < sz; ++j) {
+        shards[i][j] = static_cast<std::uint8_t>((i * 41 + j * 17 + 3) & 0xFF);
+      }
+    }
+    auto orig = shards;
+    std::vector<std::span<const std::uint8_t>> data_spans(k);
+    for (std::size_t i = 0; i < k; ++i) data_spans[i] = shards[i];
+    std::vector<std::span<std::uint8_t>> parity_spans(m);
+    for (std::size_t r = 0; r < m; ++r) parity_spans[r] = shards[k + r];
+    CHECK(encode_parity(data_spans, parity_spans, sz));
+
+    bool present_arr[kMaxFecTotalShards]{};
+    std::fill_n(present_arr, k + m, true);
+    for (std::size_t idx : {std::size_t{1}, k / 3, k / 2, k - 1}) {
+      std::fill(shards[idx].begin(), shards[idx].end(), 0);
+      present_arr[idx] = false;
+    }
+    std::vector<std::span<std::uint8_t>> all_spans(k + m);
+    for (std::size_t i = 0; i < k + m; ++i) all_spans[i] = shards[i];
+    FecDecodeStats st{};
+    CHECK(decode_missing(all_spans, std::span<const bool>(present_arr, k + m), k,
+                         m, sz, &st));
+    CHECK(!st.used_fast_path);
+    CHECK_EQ(st.recovered_shards, 4U);
+    for (std::size_t i = 0; i < k; ++i) {
+      CHECK(shards[i] == orig[i]);
+    }
+  }
+}
+
+void test_chacha20_multiblock_vectors() {
+  // Independent scalar RFC 8439 ChaCha20 XOR reference.
+  auto ref_load_le32 = [](const std::uint8_t* p) -> std::uint32_t {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+  };
+  auto ref_rotl = [](std::uint32_t x, std::uint32_t n) -> std::uint32_t {
+    return (x << n) | (x >> (32u - n));
+  };
+  auto ref_qr = [&](std::uint32_t& a, std::uint32_t& b, std::uint32_t& c,
+                    std::uint32_t& d) {
+    a += b; d ^= a; d = ref_rotl(d, 16);
+    c += d; b ^= c; b = ref_rotl(b, 12);
+    a += b; d ^= a; d = ref_rotl(d, 8);
+    c += d; b ^= c; b = ref_rotl(b, 7);
+  };
+  auto ref_chacha20_xor = [&](const std::array<std::uint8_t, 32>& key,
+                              const std::array<std::uint8_t, 12>& nonce,
+                              std::uint32_t ctr,
+                              std::span<const std::uint8_t> pt) {
+    std::vector<std::uint8_t> out(pt.size());
+    for (std::size_t off = 0; off < pt.size(); off += 64, ++ctr) {
+      std::uint32_t s[16] = {
+          0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+          ref_load_le32(key.data() + 0),  ref_load_le32(key.data() + 4),
+          ref_load_le32(key.data() + 8),  ref_load_le32(key.data() + 12),
+          ref_load_le32(key.data() + 16), ref_load_le32(key.data() + 20),
+          ref_load_le32(key.data() + 24), ref_load_le32(key.data() + 28),
+          ctr,
+          ref_load_le32(nonce.data() + 0), ref_load_le32(nonce.data() + 4),
+          ref_load_le32(nonce.data() + 8),
+      };
+      std::uint32_t w[16];
+      std::memcpy(w, s, sizeof(s));
+      for (int i = 0; i < 10; ++i) {
+        ref_qr(w[0], w[4], w[8], w[12]);
+        ref_qr(w[1], w[5], w[9], w[13]);
+        ref_qr(w[2], w[6], w[10], w[14]);
+        ref_qr(w[3], w[7], w[11], w[15]);
+        ref_qr(w[0], w[5], w[10], w[15]);
+        ref_qr(w[1], w[6], w[11], w[12]);
+        ref_qr(w[2], w[7], w[8], w[13]);
+        ref_qr(w[3], w[4], w[9], w[14]);
+      }
+      std::uint8_t ks[64]{};
+      for (int i = 0; i < 16; ++i) {
+        const std::uint32_t v = w[i] + s[i];
+        ks[i * 4 + 0] = static_cast<std::uint8_t>(v & 0xffu);
+        ks[i * 4 + 1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+        ks[i * 4 + 2] = static_cast<std::uint8_t>((v >> 16) & 0xffu);
+        ks[i * 4 + 3] = static_cast<std::uint8_t>((v >> 24) & 0xffu);
+      }
+      const std::size_t take = std::min<std::size_t>(64, pt.size() - off);
+      for (std::size_t i = 0; i < take; ++i) {
+        out[off + i] = static_cast<std::uint8_t>(pt[off + i] ^ ks[i]);
+      }
+    }
+    return out;
+  };
+
+  std::array<std::uint8_t, 32> key{};
+  for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(i * 7 + 3);
+  std::array<std::uint8_t, 12> nonce{};
+  for (std::size_t i = 0; i < 12; ++i) nonce[i] = static_cast<std::uint8_t>(0xA0 + i);
+  const auto aad = as_bytes("simd-chacha20-aad");
+
+  const std::array<std::size_t, 15> lengths = {
+      0, 1, 15, 16, 63, 64, 65, 255, 256, 257, 511, 512, 1024, 1380, 4096};
+  for (std::size_t len : lengths) {
+    std::vector<std::uint8_t> pt(len);
+    for (std::size_t i = 0; i < len; ++i) {
+      pt[i] = static_cast<std::uint8_t>((i * 37 + len * 13 + 5) & 0xFF);
+    }
+    const auto expected_ct = ref_chacha20_xor(key, nonce, 1u, pt);
+    std::vector<std::uint8_t> ct(len);
+    std::array<std::uint8_t, 16> tag{};
+    aead_seal(key, nonce, aad, pt, ct, tag);
+    CHECK(ct == expected_ct);
+
+    std::vector<std::uint8_t> dec(len, 0x55);
+    CHECK(aead_open(key, nonce, aad, ct, tag, dec));
+    CHECK(dec == pt);
+
+    // In-place encrypt & decrypt check.
+    std::vector<std::uint8_t> inplace = pt;
+    std::array<std::uint8_t, 16> tag2{};
+    aead_seal(key, nonce, aad, inplace, inplace, tag2);
+    CHECK(inplace == expected_ct);
+    CHECK(tag2 == tag);
+    CHECK(aead_open(key, nonce, aad, inplace, tag2, inplace));
+    CHECK(inplace == pt);
+  }
+}
+
+void test_multiblock_udp_v2() {
+  // Capability flag & config roundtrip.
+  CHECK_EQ(kLanVideoConfigFlagMultiBlockUdp, 0x04U);
+  CHECK((kLanVideoConfigValidFlagsMask & kLanVideoConfigFlagMultiBlockUdp) != 0);
+  LanVideoConfigMessage cfg;
+  cfg.flags = kLanVideoConfigFlagAck | kLanVideoConfigFlagMultiBlockUdp;
+  cfg.udp_port = 19821;
+  cfg.max_shard_payload = kDefaultLanShardPayload;
+  cfg.fec_mode = LanFecMode::Auto;
+  cfg.key_epoch = 2;
+  cfg.video_stream_id = 77;
+  const auto enc_cfg = encode_lan_video_config(cfg);
+  CHECK(enc_cfg.has_value());
+  const auto dec_cfg = decode_lan_video_config(enc_cfg.value());
+  CHECK(dec_cfg.has_value());
+  CHECK(dec_cfg.value() == cfg);
+
+  // MTU safety static checks for 36-byte v2 header.
+  static_assert(kLanVideoShardHeaderSizeV2 == 36);
+  static_assert(kDefaultLanShardPayload + kLanVideoShardHeaderSizeV2 +
+                    kLanVideoShardTagSize + 8 + 20 <
+                1500);
+  static_assert(kTailscaleLanShardPayload + kLanVideoShardHeaderSizeV2 +
+                    kLanVideoShardTagSize + 8 + 20 <
+                1280);
+
+  // Malformed v2 header rejections.
+  {
+    LanVideoShardHeader h;
+    h.version = kLanVideoShardVersionV2;
+    h.session_nonce = 123;
+    h.video_stream_id = 456;
+    h.frame_seq = 1;
+    h.shard_index = 0;
+    h.data_shards = 16;
+    h.parity_shards = 4;
+    h.frame_total_bytes = 50000;
+    h.timestamp_us = 1000;
+    h.block_index = 0;
+    h.block_total = 2;
+    h.block_payload_bytes = 20000;
+    const auto raw = encode_shard_header_v2(h);
+    const auto dec = decode_shard_header(raw);
+    CHECK(dec.has_value());
+    CHECK(dec.value() == h);
+
+    // Truncated 35 bytes rejected.
+    CHECK(!decode_shard_header(std::span<const std::uint8_t>(raw).first(35))
+               .has_value());
+    // block_total == 0 rejected.
+    auto bad = raw;
+    bad[33] = 0;
+    CHECK(!decode_shard_header(bad).has_value());
+    // block_total > 64 rejected.
+    bad = raw;
+    bad[33] = kMaxLanV2BlocksPerFrame + 1;
+    CHECK(!decode_shard_header(bad).has_value());
+    // block_index >= block_total rejected.
+    bad = raw;
+    bad[32] = 2;
+    CHECK(!decode_shard_header(bad).has_value());
+    // data_shards > 32 rejected for v2.
+    bad = raw;
+    bad[17] = kMaxLanV2BlockDataShards + 1;
+    CHECK(!decode_shard_header(bad).has_value());
+    // block_payload_bytes == 0 rejected.
+    bad = raw;
+    bad[34] = 0;
+    bad[35] = 0;
+    CHECK(!decode_shard_header(bad).has_value());
+  }
+
+  // Nonce uniqueness across blocks and disjointness from v1.
+  {
+    std::set<std::array<std::uint8_t, kAeadNonceSize>> seen;
+    for (std::uint8_t b = 0; b < kMaxLanV2BlocksPerFrame; ++b) {
+      for (std::uint8_t s = 0; s < 36; ++s) {
+        const auto nv2 = build_shard_nonce_v2(0x11223344U, 1, 99, b, s);
+        const auto nv1 = build_shard_nonce(0x11223344U, 1, 99, s);
+        CHECK(nv2 != nv1);
+        CHECK(seen.insert(nv2).second);
+      }
+    }
+  }
+
+  std::array<std::uint8_t, 32> key{};
+  for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(i + 9);
+  const std::uint32_t session_nonce = 0xDEADBEEFU;
+  const std::uint32_t stream_id = 77;
+
+  LanVideoFragmenter frag(key, session_nonce, stream_id, 2,
+                          kDefaultLanShardPayload);
+  CHECK(!frag.multi_block_enabled());
+  CHECK_EQ(frag.max_udp_frame_bytes(),
+           static_cast<std::size_t>(kMaxLanDataShards) *
+               kDefaultLanShardPayload);
+
+  // Default v1 mode rejects 600 KB frame.
+  std::vector<std::uint8_t> idr_600k(600 * 1024);
+  for (std::size_t i = 0; i < idr_600k.size(); ++i) {
+    idr_600k[i] = static_cast<std::uint8_t>((i * 29 + (i >> 8) * 17) & 0xFF);
+  }
+  CHECK_EQ(frag.fragment_and_encrypt(idr_600k, 1, 1000, true, false, 0,
+                                     LanFecMode::Auto)
+               .status,
+           LanFragmentStatus::ExceedsUdpBlockLimit);
+
+  // Enable v2 multi-block UDP.
+  frag.set_multi_block_enabled(true);
+  CHECK_EQ(frag.max_udp_frame_bytes(),
+           static_cast<std::size_t>(kMaxLanV2BlocksPerFrame) *
+               kMaxLanV2BlockDataShards * kDefaultLanShardPayload);
+
+  // Oversized frame > max_udp_frame_bytes() still returns ExceedsUdpBlockLimit.
+  {
+    std::vector<std::uint8_t> too_big(frag.max_udp_frame_bytes() + 1, 0x77);
+    CHECK_EQ(frag.fragment_and_encrypt(too_big, 1, 1000, true, false, 0,
+                                       LanFecMode::Auto)
+                 .status,
+             LanFragmentStatus::ExceedsUdpBlockLimit);
+  }
+
+  // 1) 600 KB IDR keyframe: balanced blocks (<= 32 shards each), fast path,
+  //    multi-block loss + out-of-order + duplicate recovery, and tamper reject.
+  {
+    const auto fr = frag.fragment_and_encrypt(idr_600k, 10, 100'000, true,
+                                              false, 0, LanFecMode::Auto);
+    CHECK_EQ(fr.status, LanFragmentStatus::Ok);
+    CHECK(fr.block_count > 1);
+    CHECK(fr.block_count <= kMaxLanV2BlocksPerFrame);
+    CHECK(fr.total_data_shards > kMaxLanDataShards);
+
+    // Every datagram must be v2 with data_shards <= 32 and MTU-safe size.
+    for (const auto& d : fr.datagrams) {
+      const auto h = decode_shard_header(d);
+      CHECK(h.has_value());
+      CHECK_EQ(h->version, kLanVideoShardVersionV2);
+      CHECK(h->data_shards <= kMaxLanV2BlockDataShards);
+      CHECK(d.size() + 8 + 20 < 1500);
+    }
+
+    // 0% loss fast path.
+    {
+      LanVideoReassembler reasm(key, session_nonce, stream_id, 2);
+      bool completed = false;
+      for (const auto& d : fr.datagrams) {
+        const auto r = reasm.feed_datagram(d, 100'500);
+        if (r.status == LanReassembleStatus::Completed) {
+          CHECK(r.frame.has_value());
+          CHECK(r.frame->payload == idr_600k);
+          CHECK(!r.frame->recovered_by_fec);
+          CHECK(r.used_fast_path);
+          CHECK(r.frame->is_keyframe);
+          completed = true;
+        }
+      }
+      CHECK(completed);
+      CHECK_EQ(reasm.stats().fast_path_frames, 1U);
+      CHECK_EQ(reasm.stats().fec_recovered_frames, 0U);
+    }
+
+    // Multi-block loss (drop 2 data shards from EVERY block!) + full shuffle
+    // + duplicates + tampered v2 header fields.
+    {
+      LanVideoReassembler reasm(key, session_nonce, stream_id, 2);
+
+      // Tamper block_index, block_total, block_payload_bytes -> all rejected.
+      for (std::size_t byte_pos : {std::size_t{32}, std::size_t{33},
+                                   std::size_t{34}, std::size_t{35}}) {
+        auto bad = fr.datagrams[0];
+        bad[byte_pos] ^= 0x01;
+        CHECK_EQ(reasm.feed_datagram(bad, 100'100).status,
+                 LanReassembleStatus::Dropped);
+      }
+      CHECK_EQ(reasm.stats().rejected_shards, 4U);
+
+      std::vector<std::vector<std::uint8_t>> transit;
+      for (const auto& d : fr.datagrams) {
+        const auto h = decode_shard_header(d);
+        CHECK(h.has_value());
+        // Drop data shards 0 and 1 in every single block (all recoverable
+        // because keyframe Auto mode guarantees >= 2 parity shards per block).
+        if (h->shard_index == 0 || h->shard_index == 1) {
+          continue;
+        }
+        transit.push_back(d);
+      }
+      // Inject a duplicate of the first surviving shard.
+      transit.push_back(transit.front());
+
+      // Deterministic Fisher-Yates shuffle across all blocks.
+      std::uint64_t rng = 0x123456789ABCDEF0ULL;
+      auto next_u64 = [&]() {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 0x2545F4914F6CDD1DULL;
+      };
+      for (std::size_t i = transit.size() - 1; i > 0; --i) {
+        const std::size_t j =
+            static_cast<std::size_t>(next_u64() % (i + 1));
+        std::swap(transit[i], transit[j]);
+      }
+
+      const auto t0 = std::chrono::steady_clock::now();
+      bool completed = false;
+      for (const auto& d : transit) {
+        const auto r = reasm.feed_datagram(d, 101'000);
+        if (r.status == LanReassembleStatus::Completed) {
+          CHECK(r.frame.has_value());
+          CHECK(r.frame->payload == idr_600k);
+          CHECK(r.frame->recovered_by_fec);
+          CHECK(!r.used_fast_path);
+          completed = true;
+        }
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      const auto us =
+          std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0)
+              .count();
+      std::printf("[V2] 600KB IDR blocks=%u data=%u parity=%u drop=2/block "
+                  "total_rx=%lldus\n",
+                  static_cast<unsigned>(fr.block_count),
+                  static_cast<unsigned>(fr.total_data_shards),
+                  static_cast<unsigned>(fr.total_parity_shards),
+                  static_cast<long long>(us));
+      CHECK(completed);
+      CHECK_EQ(reasm.stats().fec_recovered_frames, 1U);
+      CHECK_EQ(reasm.stats().duplicate_shards, 1U);
+    }
+  }
+
+  // 2) 1.5 MB frame round-trip with multi-block packet loss + shuffle.
+  {
+    std::vector<std::uint8_t> big_1_5m(1536 * 1024);
+    for (std::size_t i = 0; i < big_1_5m.size(); ++i) {
+      big_1_5m[i] = static_cast<std::uint8_t>((i * 19 + (i >> 9) * 43) & 0xFF);
+    }
+    const auto fr = frag.fragment_and_encrypt(big_1_5m, 11, 200'000, true,
+                                              false, 0, LanFecMode::Auto);
+    CHECK_EQ(fr.status, LanFragmentStatus::Ok);
+    CHECK(fr.block_count > 1);
+    CHECK(fr.block_count <= kMaxLanV2BlocksPerFrame);
+
+    std::vector<std::vector<std::uint8_t>> transit;
+    for (const auto& d : fr.datagrams) {
+      const auto h = decode_shard_header(d);
+      CHECK(h.has_value());
+      if (h->shard_index == static_cast<std::uint8_t>(h->block_index % h->data_shards)) {
+        continue;  // drop 1 data shard per block at varying indices
+      }
+      transit.push_back(d);
+    }
+    std::reverse(transit.begin(), transit.end());
+
+    LanVideoReassembler reasm(key, session_nonce, stream_id, 2);
+    bool completed = false;
+    for (const auto& d : transit) {
+      const auto r = reasm.feed_datagram(d, 201'000);
+      if (r.status == LanReassembleStatus::Completed) {
+        CHECK(r.frame.has_value());
+        CHECK(r.frame->payload == big_1_5m);
+        CHECK(r.frame->recovered_by_fec);
+        completed = true;
+      }
+    }
+    CHECK(completed);
+    std::printf("[V2] 1.5MB IDR blocks=%u data=%u parity=%u recovered=OK\n",
+                static_cast<unsigned>(fr.block_count),
+                static_cast<unsigned>(fr.total_data_shards),
+                static_cast<unsigned>(fr.total_parity_shards));
+  }
+
+  // 3) Backward compatibility: single reassembler accepts v1, then v2, then v1.
+  {
+    LanVideoReassembler reasm(key, session_nonce, stream_id, 2);
+    std::vector<std::uint8_t> small_v1(10'000, 0x33);
+    std::vector<std::uint8_t> small_v2(12'000, 0x44);
+    std::vector<std::uint8_t> small_v1_b(8'000, 0x55);
+
+    frag.set_multi_block_enabled(false);
+    const auto f1 = frag.fragment_and_encrypt(small_v1, 100, 300'000, false,
+                                              false, 0, LanFecMode::Auto);
+    CHECK_EQ(f1.status, LanFragmentStatus::Ok);
+    CHECK_EQ(decode_shard_header(f1.datagrams[0])->version,
+             kLanVideoShardVersion);
+
+    frag.set_multi_block_enabled(true);
+    const auto f2 = frag.fragment_and_encrypt(small_v2, 101, 316'000, false,
+                                              false, 0, LanFecMode::Auto);
+    CHECK_EQ(f2.status, LanFragmentStatus::Ok);
+    CHECK_EQ(f2.block_count, 1);
+    CHECK_EQ(decode_shard_header(f2.datagrams[0])->version,
+             kLanVideoShardVersionV2);
+
+    frag.set_multi_block_enabled(false);
+    const auto f3 = frag.fragment_and_encrypt(small_v1_b, 102, 332'000, false,
+                                              false, 0, LanFecMode::Auto);
+    CHECK_EQ(f3.status, LanFragmentStatus::Ok);
+
+    auto feed_all = [&](const LanFragmentResult& f,
+                        const std::vector<std::uint8_t>& expected,
+                        std::uint64_t ts) {
+      bool done = false;
+      for (const auto& d : f.datagrams) {
+        const auto r = reasm.feed_datagram(d, ts);
+        if (r.status == LanReassembleStatus::Completed) {
+          CHECK(r.frame.has_value());
+          CHECK(r.frame->payload == expected);
+          done = true;
+        }
+      }
+      CHECK(done);
+    };
+    feed_all(f1, small_v1, 300'100);
+    feed_all(f2, small_v2, 316'100);
+    feed_all(f3, small_v1_b, 332'100);
+    CHECK_EQ(reasm.stats().completed_frames, 3U);
+  }
+}
+
+void test_lan_reorder_grace_window() {
+  std::array<std::uint8_t, 32> key{};
+  for (std::size_t i = 0; i < key.size(); ++i) {
+    key[i] = static_cast<std::uint8_t>(i + 3);
+  }
+  LanVideoFragmenter tx(key, 0x12345678U, 9, 1);
+
+  // 1) Late data shard for N arrives 2ms after N+1 completes -> [N, N+1] in order,
+  //    zero unrecoverable, no IDR request.
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    CHECK_EQ(rx.reorder_grace_us(), 12'000ULL);
+    const std::vector<std::uint8_t> p1(4000, 0x11);
+    const std::vector<std::uint8_t> p2(900, 0x22);
+    const auto f1 = tx.fragment_and_encrypt(p1, 10, 10000, false, false, 0,
+                                            LanFecMode::Auto);
+    const auto f2 = tx.fragment_and_encrypt(p2, 11, 12000, false, false, 0,
+                                            LanFecMode::Auto);
+    CHECK(f1.data_shards >= 3);
+    CHECK(f1.parity_shards >= 2);
+    // Arrive all but last data shard of frame 10.
+    for (std::size_t i = 0; i + 1 < f1.data_shards; ++i) {
+      CHECK(!rx.feed_datagram(f1.datagrams[i], 10000 + i).frame.has_value());
+    }
+    // Frame 11 completes before frame 10 finishes -> must be held!
+    const auto r_hold = rx.feed_datagram(f2.datagrams[0], 11000);
+    CHECK_EQ(r_hold.status, LanReassembleStatus::Incomplete);
+    CHECK(!r_hold.frame.has_value());
+    CHECK(!r_hold.should_request_idr);
+    // Late shard (parity or data) for held frame 11 must NOT duplicate-emit it.
+    const auto r_dup = rx.feed_datagram(f2.datagrams[1], 11100);
+    CHECK(!r_dup.frame.has_value());
+    CHECK(r_dup.extra_frames.empty());
+    // Frame 10's missing data shard arrives at 12000 (2ms <= 12ms grace).
+    const auto r_done = rx.feed_datagram(f1.datagrams[f1.data_shards - 1], 12000);
+    CHECK_EQ(r_done.status, LanReassembleStatus::Completed);
+    CHECK(r_done.frame.has_value());
+    CHECK_EQ(r_done.frame->frame_seq, 10U);
+    CHECK_EQ(r_done.frame->payload, p1);
+    CHECK_EQ(r_done.extra_frames.size(), 1U);
+    CHECK_EQ(r_done.extra_frames[0].frame_seq, 11U);
+    CHECK_EQ(r_done.extra_frames[0].payload, p2);
+    CHECK(!r_done.should_request_idr);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 0U);
+    CHECK_EQ(rx.stats().completed_frames, 2U);
+  }
+
+  // 2) RS-FEC recovery of N (2-shard burst loss) while N+1 is held -> [N, N+1]
+  //    in order, fec_recovered_frames == 1, unrecoverable == 0.
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    const std::vector<std::uint8_t> p1(4000, 0x33);
+    const std::vector<std::uint8_t> p2(900, 0x44);
+    const auto f1 = tx.fragment_and_encrypt(p1, 20, 20000, false, false, 0,
+                                            LanFecMode::Auto);
+    const auto f2 = tx.fragment_and_encrypt(p2, 21, 22000, false, false, 0,
+                                            LanFecMode::Auto);
+    CHECK(f1.parity_shards >= 2U);
+    // Drop data shards 0 and 1 of frame 20 (2-packet Wi-Fi burst loss!).
+    for (std::size_t i = 2; i < f1.data_shards; ++i) {
+      CHECK(!rx.feed_datagram(f1.datagrams[i], 20000).frame.has_value());
+    }
+    // Frame 21 completes first -> held.
+    CHECK(!rx.feed_datagram(f2.datagrams[0], 21000).frame.has_value());
+    // First parity shard arrives -> still 1 shard short.
+    CHECK(!rx.feed_datagram(f1.datagrams[f1.data_shards], 21500).frame.has_value());
+    // Second parity shard recovers frame 20 via RS-FEC and releases [20, 21]!
+    const auto r_rec = rx.feed_datagram(f1.datagrams[f1.data_shards + 1], 22000);
+    CHECK_EQ(r_rec.status, LanReassembleStatus::Completed);
+    CHECK(r_rec.frame.has_value());
+    CHECK_EQ(r_rec.frame->frame_seq, 20U);
+    CHECK(r_rec.frame->recovered_by_fec);
+    CHECK_EQ(r_rec.frame->payload, p1);
+    CHECK_EQ(r_rec.extra_frames.size(), 1U);
+    CHECK_EQ(r_rec.extra_frames[0].frame_seq, 21U);
+    CHECK_EQ(r_rec.extra_frames[0].payload, p2);
+    CHECK(!r_rec.should_request_idr);
+    CHECK_EQ(rx.stats().fec_recovered_frames, 1U);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 0U);
+  }
+
+  // 3) Keyframe bypasses reorder hold immediately (zero-HOL for keyframes).
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    const std::vector<std::uint8_t> p1(4000, 0x55);
+    const std::vector<std::uint8_t> idr(1000, 0x66);
+    const auto f1 = tx.fragment_and_encrypt(p1, 30, 30000, false, false, 0,
+                                            LanFecMode::Auto);
+    const auto fk = tx.fragment_and_encrypt(idr, 31, 31000, true, true, 0,
+                                            LanFecMode::Off);
+    CHECK(!rx.feed_datagram(f1.datagrams[0], 30000).frame.has_value());
+    const auto rk = rx.feed_datagram(fk.datagrams[0], 31000);
+    CHECK_EQ(rk.status, LanReassembleStatus::Completed);
+    CHECK(rk.frame.has_value());
+    CHECK_EQ(rk.frame->frame_seq, 31U);
+    CHECK(rk.frame->is_keyframe);
+    CHECK(rk.frame->is_recovery_idr);
+    CHECK(!rk.should_request_idr);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
+  }
+
+  // 4) Truly lost frame N expires after reorder_grace_us (12ms) and releases N+1.
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    const std::vector<std::uint8_t> p1(4000, 0x77);
+    const std::vector<std::uint8_t> p2(900, 0x88);
+    const auto f1 = tx.fragment_and_encrypt(p1, 40, 40000, false, false, 0,
+                                            LanFecMode::Off);
+    const auto f2 = tx.fragment_and_encrypt(p2, 41, 41000, false, false, 0,
+                                            LanFecMode::Off);
+    CHECK(!rx.feed_datagram(f1.datagrams[0], 40000).frame.has_value());
+    CHECK(!rx.feed_datagram(f2.datagrams[0], 41000).frame.has_value());
+    // At +10ms still inside 12ms grace window.
+    CHECK(!rx.expire_stale_frames(50000, 6944));
+    bool req_idr = false;
+    CHECK(rx.drain_ready_held_frames(50000, req_idr).empty());
+    CHECK(!req_idr);
+    // At +13ms past 12ms grace window: evict frame 40, request IDR, release 41.
+    CHECK(rx.expire_stale_frames(53000, 6944));
+    const auto ready = rx.drain_ready_held_frames(53000, req_idr);
+    CHECK_EQ(ready.size(), 1U);
+    CHECK_EQ(ready[0].frame_seq, 41U);
+    CHECK_EQ(ready[0].payload, p2);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
+  }
+
+  // 5) Full hold queue (3 held frames) emits strictly in ascending order.
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    const std::vector<std::uint8_t> big(4000, 0x99);
+    const std::vector<std::uint8_t> small(800, 0xAA);
+    const auto f50 = tx.fragment_and_encrypt(big, 50, 50000, false, false, 0,
+                                             LanFecMode::Off);
+    CHECK(!rx.feed_datagram(f50.datagrams[0], 50000).frame.has_value());
+    for (std::uint32_t seq = 51; seq <= 53; ++seq) {
+      const auto f = tx.fragment_and_encrypt(small, seq, seq * 1000ULL, false,
+                                             false, 0, LanFecMode::Off);
+      CHECK(!rx.feed_datagram(f.datagrams[0], seq * 1000ULL).frame.has_value());
+    }
+    const auto f54 = tx.fragment_and_encrypt(small, 54, 54000, false, false, 0,
+                                             LanFecMode::Off);
+    const auto r54 = rx.feed_datagram(f54.datagrams[0], 54000);
+    CHECK_EQ(r54.status, LanReassembleStatus::Completed);
+    CHECK(r54.frame.has_value());
+    CHECK_EQ(r54.frame->frame_seq, 51U);
+    CHECK_EQ(r54.extra_frames.size(), 3U);
+    CHECK_EQ(r54.extra_frames[0].frame_seq, 52U);
+    CHECK_EQ(r54.extra_frames[1].frame_seq, 53U);
+    CHECK_EQ(r54.extra_frames[2].frame_seq, 54U);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
+  }
+}
 
 void test_protocol_0x1b_0x1c_and_arbiter() {
   CHECK_EQ(kInputCapLanUdpFec, 0x1000U);
@@ -1829,10 +2544,14 @@ int main() {
       {"encrypted_byte_io_and_full_session",
        test_encrypted_byte_io_and_full_session},
       {"rs_fec_and_policy", test_rs_fec_and_policy},
+      {"simd_gf256_bit_exact", test_simd_gf256_bit_exact},
+      {"chacha20_multiblock_vectors", test_chacha20_multiblock_vectors},
+      {"multiblock_udp_v2", test_multiblock_udp_v2},
       {"udp_video_plane_loss_simulation", test_udp_video_plane_loss_simulation},
       {"lan_feedback_order_and_abr", test_lan_feedback_order_and_abr},
       {"lan_missing_udp_reference", test_lan_missing_udp_reference},
       {"lan_feedback_loss_and_windows", test_lan_feedback_loss_and_windows},
+      {"lan_reorder_grace_window", test_lan_reorder_grace_window},
       {"protocol_0x1b_0x1c_and_arbiter", test_protocol_0x1b_0x1c_and_arbiter},
   };
 

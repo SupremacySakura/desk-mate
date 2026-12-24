@@ -1,6 +1,9 @@
 #include "video_decoder.hpp"
 
 #include <android/log.h>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #include <pthread.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -41,17 +44,42 @@ void set_thread_name(const char* name) {
 #endif
 }
 
+void apply_window_frame_rate(ANativeWindow* window, double frame_rate) {
+#if defined(__ANDROID__)
+  if (window == nullptr) {
+    return;
+  }
+  using SetFrameRateFn = int32_t (*)(ANativeWindow*, float, int8_t);
+  static SetFrameRateFn fn = reinterpret_cast<SetFrameRateFn>(
+      dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate"));
+  if (fn == nullptr) {
+    return;
+  }
+  const float hz =
+      static_cast<float>(std::clamp(std::lround(frame_rate), 60L, 144L));
+  // ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1 (API 30+).
+  constexpr int8_t kCompatibilityFixedSource = 1;
+  const int32_t rc = fn(window, hz, kCompatibilityFixedSource);
+  LOGI("ANativeWindow_setFrameRate(%.0f, FIXED_SOURCE) rc=%d", hz, rc);
+#else
+  (void)window;
+  (void)frame_rate;
+#endif
+}
+
 AMediaFormat* build_format(const DecoderConfig& config,
                            bool low_latency_hints) {
   AMediaFormat* format = AMediaFormat_new();
   AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, config.mime.c_str());
   AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, config.width);
   AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, config.height);
-  // One access unit is at most kMaxVideoFragments * kMaxPacketPayload, so the
-  // codec input buffer must be able to hold the protocol's largest frame.
-  AMediaFormat_setInt32(
-      format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
-      static_cast<std::int32_t>(deskmate::protocol::kMaxVideoFramePayload));
+  // Cap the decoder input buffer size at 4 MiB even though the protocol allows
+  // kMaxVideoFragments = 255 (~16 MiB) so MediaCodec does not over-allocate
+  // its input buffer pool on mobile devices.
+  constexpr std::size_t kMaxCodecInputSize = 4U * 1024U * 1024U;
+  const std::int32_t max_input_size = static_cast<std::int32_t>(
+      std::min(deskmate::protocol::kMaxVideoFramePayload, kMaxCodecInputSize));
+  AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, max_input_size);
   const std::int32_t rounded_fps =
       std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(config.frame_rate)));
   const std::int32_t operating_fps =
@@ -199,6 +227,7 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   }
   window_ = window;
   config_ = config;
+  apply_window_frame_rate(window_, config_.frame_rate);
   last_render_target_ns_ = 0;
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);

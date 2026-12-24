@@ -688,7 +688,19 @@ HostUiState HostController::snapshot_ui_state() {
   view.hevc_available = hevc_available_;
   view.hevc_main10_available = hevc_main10_available_;
   view.native_touch_available = native_touch_available_;
-  view.driver_missing = driver_missing_ && channels_.empty();
+  const bool usb_tether_present =
+      discovery_ != nullptr && discovery_->usb_tether_device_present();
+  bool has_usb_ip_channel = false;
+  for (const auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch != nullptr && ch->is_usb_ip) {
+      has_usb_ip_channel = true;
+      break;
+    }
+  }
+  const bool suppress_driver_prompt =
+      !channels_.empty() || usb_tether_present || has_usb_ip_channel;
+  view.driver_missing = driver_missing_ && !suppress_driver_prompt;
   view.candidate_driver_missing =
       candidate_driver_missing_ && view.driver_missing;
   view.driver_hint = view.driver_missing ? driver_hint_ : std::string{};
@@ -961,8 +973,14 @@ HostUiState HostController::snapshot_ui_state() {
     sv.lan_silenced = ch->session->is_lan_silenced();
     if (ch->is_lan) {
       const auto lm = ch->session->lan_metrics();
-      sv.transport_label =
-          (lm.udp_bound && !lm.fallback_tcp) ? "LAN UDP+FEC" : "LAN TCP";
+      if (ch->is_usb_ip) {
+        sv.transport_label = (lm.udp_bound && !lm.fallback_tcp)
+                                 ? "USB 共享网络 (UDP+FEC)"
+                                 : "USB 共享网络 (TCP)";
+      } else {
+        sv.transport_label =
+            (lm.udp_bound && !lm.fallback_tcp) ? "LAN UDP+FEC" : "LAN TCP";
+      }
       sv.lan_rtt_us = lm.rtt_us;
       sv.lan_loss_ppm = lm.loss_ppm;
       sv.lan_fec_recovered = lm.fec_recovered_frames;
@@ -1138,12 +1156,15 @@ HostUiState HostController::snapshot_ui_state() {
     view.badge = "连接已断开";
     view.video = "连接已断开";
     view.can_retry = true;
-  } else if (view.active_sessions.empty() && driver_missing_) {
-    view.title = (candidate_driver_missing_ && !view.usbdk_installed)
-                     ? "需要开启 USB 调试或安装 UsbDk 驱动"
-                     : "需要安装 WinUSB 驱动";
-    view.guidance = driver_hint_;
-    view.badge = "待驱动";
+  } else if (view.active_sessions.empty() && view.driver_missing) {
+    view.title = "可选安装 AOA 驱动（推荐免驱 USB 共享网络）";
+    view.guidance =
+        !view.driver_hint.empty()
+            ? view.driver_hint
+            : "Windows 不再强制安装 AOA / WinUSB / UsbDk 驱动。"
+              "推荐在手机/平板中开启「USB 网络共享」，免驱即可高速直连；"
+              "仅在希望使用传统 USB AOA 通道时才需安装驱动。";
+    view.badge = "可选驱动";
     view.can_retry = true;
   } else if (view.active_sessions.empty() && !discovery_error_.empty()) {
     view.title = "USB 连接重试中";
@@ -1391,16 +1412,29 @@ std::string HostController::build_diagnostic_locked() const {
   {
     std::lock_guard llock(lan_mutex_);
     const bool lan_up = (lan_server_ != nullptr && lan_server_->is_running());
+    std::string usb_ips_str;
+    for (std::size_t i = 0; i < lan_usb_ips_.size(); ++i) {
+      if (i > 0) {
+        usb_ips_str += ",";
+      }
+      usb_ips_str += lan_usb_ips_[i];
+    }
     ss << "局域网服务端：" << (lan_service_enabled_ ? "已启用" : "已关闭")
        << "（状态=" << (lan_up ? "监听中" : "未监听")
        << "，IP=" << (lan_local_ip_.empty() ? "none" : lan_local_ip_)
+       << "，USB网卡=" << (usb_ips_str.empty() ? "none" : usb_ips_str)
        << "，端口=" << (lan_up ? lan_server_->local_tcp_port() : lan_tcp_port_)
+       << "，公用网络防火墙="
+       << (lan_firewall_public_ok_ ? "已放行" : "缺失(需放行)")
        << "，发现=" << lan_mdns_status_
        << "，已信任设备="
        << (lan_trust_store_ != nullptr
                ? lan_trust_store_->trusted_devices().size()
                : 0)
        << "）\n";
+    if (!lan_firewall_fix_message_.empty()) {
+      ss << "防火墙放行状态：" << lan_firewall_fix_message_ << "\n";
+    }
   }
   ss << "编码器能力：HEVC=" << (hevc_available_ ? "true" : "false")
      << "，Main10/P010=" << (hevc_main10_available_ ? "true" : "false")
@@ -1429,8 +1463,11 @@ std::string HostController::build_diagnostic_locked() const {
        << "," << m.top << ")" << (m.primary ? " primary" : "")
        << (m.is_virtual ? " virtual" : "") << "\n";
   }
+  if (discovery_ != nullptr && discovery_->usb_tether_device_present()) {
+    ss << "USB共享网络设备：已检测到（Windows 原生免驱，已跳过 AOA 抢占）\n";
+  }
   if (driver_missing_) {
-    ss << "驱动提示：" << driver_hint_ << "\n";
+    ss << "可选 AOA 驱动提示：" << driver_hint_ << "\n";
   }
   if (!winusb_bind_message_.empty()) {
     ss << "WinUSB 绑定状态：" << winusb_bind_message_ << "\n";

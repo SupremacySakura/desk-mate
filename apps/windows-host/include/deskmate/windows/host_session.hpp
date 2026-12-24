@@ -154,6 +154,7 @@ class SessionLink final : public LinkSession {
       deskmate::protocol::HostEvent event) override;
 
   [[nodiscard]] bool is_lan() const override;
+  [[nodiscard]] bool is_usb_ip() const override;
   [[nodiscard]] deskmate::platform::LanLinkMetrics lan_metrics()
       const override;
   void set_lan_silenced(bool silenced) override;

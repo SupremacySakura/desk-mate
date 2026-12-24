@@ -14,6 +14,7 @@ apps/android-client/captures/
 
 # HarmonyOS client (DevEco Studio / ohpm)
 apps/harmonyos-client/.idea/
+apps/harmonyos-client/.sign/
 apps/harmonyos-client/.clangd
 apps/harmonyos-client/.clang-tidy
 apps/harmonyos-client/oh_modules/

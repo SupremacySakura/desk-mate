@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <random>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -136,12 +137,20 @@ void HostController::set_lan_service_enabled(bool enabled) {
 
 void HostController::refresh_lan_local_ips_locked() {
   const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
+  lan_local_interfaces_ = ifaces;
   lan_local_ips_.clear();
   lan_local_ips_.reserve(ifaces.candidates.size());
+  lan_usb_ips_.clear();
   for (const auto& cand : ifaces.candidates) {
     if (!cand.ipv4.empty()) {
       lan_local_ips_.push_back(cand.ipv4);
+      if (cand.is_usb_tether) {
+        lan_usb_ips_.push_back(cand.ipv4);
+      }
     }
+  }
+  if (lan_discovery_ != nullptr) {
+    lan_discovery_->set_usb_ips(lan_usb_ips_);
   }
   if (!lan_selected_ip_.empty()) {
     const bool still_present =
@@ -152,6 +161,90 @@ void HostController::refresh_lan_local_ips_locked() {
     }
   }
   lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+  refresh_lan_firewall_status_locked(false);
+}
+
+void HostController::refresh_lan_firewall_status_locked(bool force_query) {
+  if (!force_query && lan_usb_ips_ == lan_last_usb_ips_for_fw_) {
+    return;
+  }
+  lan_last_usb_ips_for_fw_ = lan_usb_ips_;
+  const std::uint16_t tcp_port =
+      (lan_server_ != nullptr && lan_server_->is_running())
+          ? lan_server_->local_tcp_port()
+          : lan_tcp_port_;
+  const auto cov = query_public_lan_firewall_coverage(
+      tcp_port, deskmate::lan::kDefaultLanVideoUdpPort,
+      deskmate::lan::kDefaultLanDiscoveryUdpPort);
+  lan_firewall_public_ok_ = cov.all_covered();
+  if (!lan_firewall_public_ok_) {
+    lan_firewall_hint_ =
+        "USB 共享网络默认属于 Windows「公用网络（Public）」，当前防火墙尚未放行本程序在公用网络上的 TCP " +
+        std::to_string(tcp_port) + " / UDP " +
+        std::to_string(deskmate::lan::kDefaultLanVideoUdpPort) + "–" +
+        std::to_string(deskmate::lan::kDefaultLanDiscoveryUdpPort) +
+        " 入站，可能导致平板连接超时或扫不到设备。";
+  } else {
+    lan_firewall_hint_ =
+        "如平板无法发现或连接本机，请确保 Windows 防火墙在专用及公用/Tailscale "
+        "虚拟网卡放行桌伴副屏的 TCP " +
+        std::to_string(tcp_port) + " 与 UDP " +
+        std::to_string(deskmate::lan::kDefaultLanVideoUdpPort) + "/" +
+        std::to_string(deskmate::lan::kDefaultLanDiscoveryUdpPort) + "。";
+  }
+}
+
+void HostController::fix_lan_firewall_async() {
+  std::uint16_t tcp_port = deskmate::lan::kDefaultLanControlPort;
+  const bool elevated = is_elevated_;
+  {
+    std::lock_guard llock(lan_mutex_);
+    if (lan_firewall_fixing_) {
+      return;
+    }
+    lan_firewall_fixing_ = true;
+    lan_firewall_fix_message_ =
+        elevated ? "正在自动放行公用网络防火墙规则…"
+                 : "正在请求管理员权限并放行公用网络防火墙规则…";
+    tcp_port = (lan_server_ != nullptr && lan_server_->is_running())
+                   ? lan_server_->local_tcp_port()
+                   : lan_tcp_port_;
+  }
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
+  {
+    std::lock_guard ulock(uipi_mutex_);
+    lifecycle = relaunch_lifecycle_;
+  }
+  append_log(elevated
+                 ? "[lan] 检测到公用网络防火墙规则缺失，正在自动补全"
+                 : "[lan] 用户触发一键放行公用网络防火墙规则");
+  std::thread([lifecycle, elevated, tcp_port]() {
+    std::string msg;
+    if (elevated) {
+      (void)apply_lan_firewall_rules_direct(
+          tcp_port, deskmate::lan::kDefaultLanVideoUdpPort,
+          deskmate::lan::kDefaultLanDiscoveryUdpPort, msg);
+    } else {
+      (void)ensure_lan_firewall_rules_elevated(
+          tcp_port, deskmate::lan::kDefaultLanVideoUdpPort,
+          deskmate::lan::kDefaultLanDiscoveryUdpPort, msg);
+    }
+    if (lifecycle == nullptr) {
+      return;
+    }
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
+    }
+    HostController* owner = lifecycle->owner;
+    {
+      std::lock_guard llock(owner->lan_mutex_);
+      owner->lan_firewall_fixing_ = false;
+      owner->lan_firewall_fix_message_ = msg;
+      owner->refresh_lan_firewall_status_locked(true);
+    }
+    owner->append_log("[lan] " + msg);
+  }).detach();
 }
 
 void HostController::set_lan_preferred_ip(const std::string& ip) {
@@ -358,6 +451,7 @@ void HostController::start_lan_services() {
 
   const std::string trust_path = default_lan_trust_path(store_.path());
   const std::string host_name = local_windows_host_name();
+  bool should_auto_fix_fw = false;
 
   {
     std::lock_guard llock(lan_mutex_);
@@ -396,6 +490,12 @@ void HostController::start_lan_services() {
     const std::uint16_t bound_port = lan_server_->local_tcp_port();
     const std::string host_fp = lan_trust_store_->host_fingerprint();
     refresh_lan_local_ips_locked();
+    refresh_lan_firewall_status_locked(true);
+    if (is_elevated_ && !lan_firewall_public_ok_ &&
+        !lan_firewall_auto_fix_attempted_) {
+      lan_firewall_auto_fix_attempted_ = true;
+      should_auto_fix_fw = true;
+    }
 
     lan_discovery_ =
         std::make_unique<deskmate::platform::LanDiscoveryResponder>();
@@ -403,6 +503,8 @@ void HostController::start_lan_services() {
                                host_name, host_fp, "win", bound_port, false)) {
       append_log("[lan] UDP 发现监听启动失败（不影响手动/扫码直连）");
       lan_discovery_.reset();
+    } else {
+      lan_discovery_->set_usb_ips(lan_usb_ips_);
     }
 
     register_win_mdns(bound_port, host_name, host_fp);
@@ -422,6 +524,9 @@ void HostController::start_lan_services() {
   append_log("[lan] 局域网服务端已启动 (ip=" +
              (started_ip.empty() ? std::string("pending") : started_ip) +
              " port=" + std::to_string(started_port) + ")");
+  if (should_auto_fix_fw) {
+    fix_lan_firewall_async();
+  }
 }
 
 void HostController::stop_lan_services() {
@@ -442,6 +547,8 @@ void HostController::stop_lan_services() {
     }
     lan_local_ip_.clear();
     lan_local_ips_.clear();
+    lan_local_interfaces_ = {};
+    lan_usb_ips_.clear();
   }
 
   std::vector<std::shared_ptr<LinkChannel>> active_lan;
@@ -536,8 +643,56 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
     return;
   }
 
+  bool is_usb_ip = false;
+  {
+    std::lock_guard llock(lan_mutex_);
+    is_usb_ip = deskmate::platform::is_peer_on_usb_network(
+        peer.peer_ip, lan_local_interfaces_);
+    if (!is_usb_ip) {
+      refresh_lan_local_ips_locked();
+      is_usb_ip = deskmate::platform::is_peer_on_usb_network(
+          peer.peer_ip, lan_local_interfaces_);
+    }
+  }
+
+  // Unlock full 120 Mbps USB-IP ceiling on USB-tethered links.
+  if (is_usb_ip && peer.udp_video != nullptr) {
+    peer.udp_video->set_max_bitrate_kbps(kUsbIpMaxBitrateKbps);
+  }
+
+  // Evict any existing same-tier LAN channel from the exact same peer
+  // fingerprint so a reconnecting client never collides with its own
+  // half-open link.
+  if (!peer.peer.fingerprint.empty()) {
+    std::vector<std::shared_ptr<LinkChannel>> stale_channels;
+    {
+      std::lock_guard lock(mutex_);
+      for (const auto& [id, existing] : channels_) {
+        (void)id;
+        if (existing != nullptr && existing->is_lan &&
+            existing->is_usb_ip == is_usb_ip &&
+            existing->lan_fingerprint == peer.peer.fingerprint) {
+          stale_channels.push_back(existing);
+        }
+      }
+    }
+    for (const auto& stale : stale_channels) {
+      stale->disconnect_requested.store(true, std::memory_order_release);
+      stale->stop_requested.store(true, std::memory_order_release);
+      if (stale->session != nullptr) {
+        stale->session->request_disconnect();
+      }
+      wake_channel(stale);
+      append_log(std::string(is_usb_ip ? "[usb-ip]" : "[lan]") +
+                 " evicting superseded link=" +
+                 std::to_string(stale->link_id) + " for reconnecting peer " +
+                 peer.peer.fingerprint);
+    }
+  }
+
   auto ch = std::make_shared<LinkChannel>();
   ch->is_lan = true;
+  ch->is_usb_ip = is_usb_ip;
   ch->lan_fingerprint = peer.peer.fingerprint;
   ch->lan_peer_ip = peer.peer_ip;
   const std::string stable_lan_id =
@@ -546,15 +701,17 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
   ch->key = "lan:" + stable_lan_id;
   ch->device_id = "lan:" + stable_lan_id;
   ch->device_name = peer.peer.device_name.empty()
-                        ? ("LAN (" + peer.peer_ip + ")")
+                        ? ((is_usb_ip ? "USB IP (" : "LAN (") + peer.peer_ip +
+                           ")")
                         : peer.peer.device_name;
-  ch->identity.manufacturer = "LAN";
+  ch->identity.manufacturer = is_usb_ip ? "USB IP" : "LAN";
   ch->identity.product = ch->device_name;
   ch->identity.serial = ch->lan_fingerprint;
 
   auto transport = std::make_unique<LanLinkTransport>(
       std::move(peer.tcp_io), std::move(peer.encrypted_io),
-      std::move(peer.udp_video), peer.peer_ip, peer.peer.fingerprint);
+      std::move(peer.udp_video), peer.peer_ip, peer.peer.fingerprint,
+      is_usb_ip);
 
   {
     std::lock_guard lock(mutex_);
@@ -606,11 +763,17 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
 
   {
     std::lock_guard llock(lan_mutex_);
+    // 3-tier arbitration: IP-over-USB > USB AOA > Wi-Fi LAN.
+    (void)lan_arbiter_.set_preference(
+        ch->arbiter_key, is_usb_ip
+                             ? deskmate::lan::TransportPreference::LanPreferred
+                             : deskmate::lan::TransportPreference::UsbFirst);
     (void)lan_arbiter_.on_lan_connected(ch->arbiter_key);
   }
   sync_lan_silence_states();
 
-  append_log("[link " + std::to_string(ch->link_id) + "] 已通过局域网接入 " +
+  append_log("[link " + std::to_string(ch->link_id) +
+             (is_usb_ip ? "] 已通过 USB 共享网络接入 " : "] 已通过局域网接入 ") +
              ch->device_name + " (" + ch->lan_peer_ip + ")");
 
   std::weak_ptr<LinkChannel> weak_cap_ch = ch;
@@ -661,24 +824,75 @@ void HostController::notify_arbiter_lan_disconnected(
   if (ch == nullptr || !ch->is_lan || ch->arbiter_key.empty()) {
     return;
   }
-  std::lock_guard llock(lan_mutex_);
-  (void)lan_arbiter_.on_lan_disconnected(ch->arbiter_key);
+  bool other_lan_active = false;
+  bool other_usb_ip_active = false;
+  {
+    std::lock_guard lock(mutex_);
+    for (const auto& [id, other] : channels_) {
+      (void)id;
+      if (other != nullptr && other->link_id != ch->link_id && other->is_lan &&
+          other->arbiter_key == ch->arbiter_key) {
+        other_lan_active = true;
+        if (other->is_usb_ip) {
+          other_usb_ip_active = true;
+        }
+      }
+    }
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    if (ch->is_usb_ip && !other_usb_ip_active) {
+      (void)lan_arbiter_.set_preference(
+          ch->arbiter_key, deskmate::lan::TransportPreference::UsbFirst);
+    }
+    if (!other_lan_active) {
+      (void)lan_arbiter_.on_lan_disconnected(ch->arbiter_key);
+    }
+  }
+  sync_lan_silence_states();
 }
 
 void HostController::sync_lan_silence_states() {
   std::vector<std::shared_ptr<LinkChannel>> lan_channels;
+  std::unordered_set<std::string> usb_ip_keys;
+  std::unordered_set<std::string> usb_aoa_keys;
   {
     std::lock_guard lock(mutex_);
     for (auto& [id, ch] : channels_) {
       (void)id;
+      if (ch == nullptr) {
+        continue;
+      }
       if (ch->is_lan) {
         lan_channels.push_back(ch);
+        if (ch->is_usb_ip && !ch->arbiter_key.empty()) {
+          usb_ip_keys.insert(ch->arbiter_key);
+        }
+      } else {
+        const std::string key =
+            !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+        if (!key.empty()) {
+          usb_aoa_keys.insert(key);
+        }
       }
     }
   }
   for (auto& ch : lan_channels) {
     bool silenced = false;
-    {
+    const bool has_usb_ip_for_key = usb_ip_keys.count(ch->arbiter_key) != 0;
+    const bool has_usb_aoa_for_key = usb_aoa_keys.count(ch->arbiter_key) != 0;
+    if (ch->is_usb_ip) {
+      // 3-tier priority: IP-over-USB > USB AOA > Wi-Fi LAN.
+      // Never silence an active USB-IP channel in favor of USB AOA.
+      silenced = false;
+      if (has_usb_aoa_for_key && ch->session != nullptr &&
+          ch->session->is_lan_silenced()) {
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] USB 共享网络优先级高于 USB AOA，恢复推流");
+      }
+    } else if (has_usb_ip_for_key) {
+      silenced = true;
+    } else {
       std::lock_guard llock(lan_mutex_);
       silenced = lan_arbiter_.is_lan_silenced(ch->arbiter_key);
     }
@@ -687,7 +901,9 @@ void HostController::sync_lan_silence_states() {
       if (silenced) {
         stop_capture_for_channel(ch);
         append_log("[link " + std::to_string(ch->link_id) +
-                   "] 检测到同设备 USB 有线链路已接管，已静默局域网推流");
+                   (has_usb_ip_for_key
+                        ? "] 检测到同设备 USB 共享网络链路已接管，已静默 Wi-Fi 推流"
+                        : "] 检测到同设备 USB 有线链路已接管，已静默局域网推流"));
       } else {
         ch->capture_dirty.store(true, std::memory_order_release);
         request_capture_sync(ch, true);
@@ -701,6 +917,7 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   view.lan_enabled = lan_service_enabled_;
   view.lan_running = (lan_server_ != nullptr && lan_server_->is_running());
   view.lan_local_ips = lan_local_ips_;
+  view.lan_usb_ips = lan_usb_ips_;
   view.lan_local_ip =
       resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
   if (view.lan_local_ip.empty() && !lan_local_ip_.empty()) {
@@ -711,6 +928,9 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   view.lan_mdns_status = lan_mdns_status_;
   view.lan_error = lan_error_;
   view.lan_firewall_hint = lan_firewall_hint_;
+  view.lan_firewall_public_missing = !lan_firewall_public_ok_;
+  view.lan_firewall_fixing = lan_firewall_fixing_;
+  view.lan_firewall_fix_message = lan_firewall_fix_message_;
   if (lan_trust_store_ != nullptr) {
     view.lan_trusted_count = lan_trust_store_->trusted_count();
     view.lan_trusted_devices = lan_trust_store_->trusted_devices();

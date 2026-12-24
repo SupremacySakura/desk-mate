@@ -31,6 +31,9 @@ class DeviceRecoveryGate {
       std::uint16_t flags, std::optional<std::uint32_t> recovery_id);
   [[nodiscard]] std::optional<std::uint32_t> retry_if_due();
   void accept_unsolicited_recovery(std::uint32_t recovery_id) noexcept;
+  // Clears the recovery gate when an authenticated out-of-band (e.g. LAN UDP)
+  // recovery IDR has already been delivered, stopping RequestIdr retries.
+  [[nodiscard]] bool acknowledge_external_recovery() noexcept;
   void reset() noexcept;
 
   [[nodiscard]] bool gated() const noexcept { return gated_; }

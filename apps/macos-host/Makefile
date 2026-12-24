@@ -6,7 +6,7 @@ BUILD_DIR := $(ROOT)/build
 MODULE_CACHE := $(BUILD_DIR)/module-cache
 APP := $(BUILD_DIR)/桌伴副屏.app
 BIN := $(APP)/Contents/MacOS/DeskMate
-VERSION ?= 2.0.0
+VERSION ?= 2.1.0
 ARCH ?= $(shell uname -m)
 OBJ_DIR := $(BUILD_DIR)/obj-$(ARCH)
 CORE_OBJ_DIR := $(OBJ_DIR)/core
@@ -75,6 +75,7 @@ FRAMEWORKS := \
 	-framework AppKit \
 	-framework AudioToolbox \
 	-framework CoreAudio \
+	-framework CoreFoundation \
 	-framework CoreGraphics \
 	-framework CoreImage \
 	-framework CoreMedia \
@@ -245,6 +246,7 @@ zip: dmg
 
 $(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+		-framework IOKit -framework CoreFoundation \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
 $(TRACKPAD_KEYBOARD_TEST): $(ROOT)/tests/trackpad_keyboard_test.swift $(ROOT)/Sources/TrackpadKeyboardInjector.swift $(ROOT)/Sources/MultiFingerGestureRouter.swift | $(OBJ_DIR) $(MODULE_CACHE)
@@ -338,6 +340,7 @@ $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Source
 
 $(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+		-framework IOKit -framework CoreFoundation \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
 $(OINK_UI_TEST): $(ROOT)/tests/oink_ui_test.swift $(ROOT)/Sources/OinkTheme.swift $(ROOT)/Sources/PerformanceMetrics.swift | $(OBJ_DIR) $(MODULE_CACHE)

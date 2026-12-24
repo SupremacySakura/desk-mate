@@ -1110,6 +1110,18 @@ struct DeviceSession::Impl final : EndpointCore {
     return SessionCommandStatus::Ok;
   }
 
+  [[nodiscard]] bool acknowledge_external_recovery_idr() {
+    if (is_terminal() || state() != SessionState::Streaming) {
+      return false;
+    }
+    if (!recovery_gate_.acknowledge_external_recovery()) {
+      return false;
+    }
+    requested_recovery_id_.reset();
+    pending_unsolicited_recovery_seq_.reset();
+    return true;
+  }
+
   [[nodiscard]] bool recovery_gated() const { return recovery_gate_.gated(); }
   [[nodiscard]] const std::optional<std::uint32_t>& recovery_id() const {
     return recovery_gate_.recovery_id();
@@ -1537,6 +1549,9 @@ HostCapabilities DeviceSession::host_capabilities() const {
 }
 SessionCommandStatus DeviceSession::request_idr() {
   return impl_->request_idr();
+}
+bool DeviceSession::acknowledge_external_recovery_idr() {
+  return impl_->acknowledge_external_recovery_idr();
 }
 SessionCommandStatus DeviceSession::request_clock_sync() {
   return impl_->request_clock_sync();

@@ -898,12 +898,37 @@ void LanDiscoveryResponder::update_advertisement(std::string host_name,
   tcp_port_ = tcp_port;
 }
 
+void LanDiscoveryResponder::set_usb_ips(std::vector<std::string> usb_ips) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  usb_ips_.clear();
+  for (auto& ip : usb_ips) {
+    if (deskmate::lan::validate_lan_address(ip, allow_loopback_) !=
+        deskmate::lan::LanPolicyError::Ok) {
+      continue;
+    }
+    if (std::find(usb_ips_.begin(), usb_ips_.end(), ip) == usb_ips_.end()) {
+      usb_ips_.push_back(std::move(ip));
+    }
+  }
+}
+
 std::string LanDiscoveryResponder::build_response_payload() const {
   std::ostringstream ss;
   ss << kLanDiscoveryResponsePrefix << "{\"v\":2,\"id\":\""
      << json_escape(fingerprint_) << "\",\"os\":\"" << json_escape(os_tag_)
      << "\",\"name\":\"" << json_escape(host_name_) << "\",\"fp\":\""
-     << json_escape(fingerprint_) << "\",\"port\":" << tcp_port_ << "}";
+     << json_escape(fingerprint_) << "\",\"port\":" << tcp_port_;
+  if (!usb_ips_.empty()) {
+    ss << ",\"usbIps\":[";
+    for (std::size_t i = 0; i < usb_ips_.size(); ++i) {
+      if (i > 0) {
+        ss << ",";
+      }
+      ss << "\"" << json_escape(usb_ips_[i]) << "\"";
+    }
+    ss << "]";
+  }
+  ss << "}";
   return ss.str();
 }
 
@@ -980,9 +1005,11 @@ bool verify_udp_bind_packet(
 
 // --- LanUdpVideoSender shard accounting helpers ---
 
-bool record_lan_udp_shard_result(
+namespace {
+
+bool record_lan_udp_shard_result_impl(
     LanUdpFrameSendAccounting& acc, std::size_t shard_index,
-    std::size_t data_shards, std::size_t datagram_size,
+    bool is_parity, std::size_t datagram_size,
     deskmate::protocol::IoResult result) noexcept {
   if (result.status != deskmate::protocol::IoStatus::Ok ||
       result.bytes != datagram_size) {
@@ -992,16 +1019,39 @@ bool record_lan_udp_shard_result(
             : 0U;
     acc.failed_shard_index = shard_index;
     acc.failed = true;
+    acc.has_failed_is_parity = true;
+    acc.failed_is_parity = is_parity;
     return false;
   }
   acc.sent_bytes += result.bytes;
   ++acc.sent_datagrams;
-  if (shard_index < data_shards) {
-    acc.sent_data_bytes += result.bytes;
-  } else {
+  if (is_parity) {
     acc.sent_fec_bytes += result.bytes;
+  } else {
+    acc.sent_data_bytes += result.bytes;
   }
   return true;
+}
+
+}  // namespace
+
+bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::size_t datagram_size,
+    deskmate::protocol::IoResult result) noexcept {
+  return record_lan_udp_shard_result_impl(
+      acc, shard_index, shard_index >= data_shards, datagram_size, result);
+}
+
+bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::span<const std::uint8_t> datagram,
+    deskmate::protocol::IoResult result) noexcept {
+  const auto header_parity = lan_udp_datagram_is_parity(datagram);
+  const bool is_parity =
+      header_parity.has_value() ? *header_parity : (shard_index >= data_shards);
+  return record_lan_udp_shard_result_impl(acc, shard_index, is_parity,
+                                          datagram.size(), result);
 }
 
 LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
@@ -1017,10 +1067,13 @@ LanVideoSendOutcome finalize_lan_udp_frame_send_accounting(
     metrics.udp_data_bytes_sent += acc.sent_data_bytes;
     metrics.udp_fec_bytes_sent += acc.sent_fec_bytes;
     if (acc.partial_bytes != 0) {
-      if (acc.failed_shard_index < data_shards) {
-        metrics.udp_data_bytes_sent += acc.partial_bytes;
-      } else {
+      const bool failed_parity =
+          acc.has_failed_is_parity ? acc.failed_is_parity
+                                   : (acc.failed_shard_index >= data_shards);
+      if (failed_parity) {
         metrics.udp_fec_bytes_sent += acc.partial_bytes;
+      } else {
+        metrics.udp_data_bytes_sent += acc.partial_bytes;
       }
     }
     ++metrics.udp_frames_failed;
@@ -1383,11 +1436,17 @@ LanUdpVideoSender::handle_video_config(
 
   const bool client_requested_tcp =
       (request.flags & deskmate::protocol::kLanVideoConfigFlagFallbackTcp) != 0;
+  const bool client_multi_block =
+      (request.flags & deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) !=
+      0;
   const bool had_prior_fallback =
       !stream_changed &&
       (fallback_tcp_ || current_fallback_reason_ != LanUdpFallbackReason::None);
   fallback_tcp_ = client_requested_tcp;
   metrics_.fallback_tcp = fallback_tcp_;
+  const bool enable_multi_block =
+      client_multi_block && !fallback_tcp_ && udp_.is_open();
+  fragmenter_.set_multi_block_enabled(enable_multi_block);
   if (client_requested_tcp) {
     ++metrics_.client_fallback_flag_events;
     if (had_prior_fallback) {
@@ -1414,6 +1473,8 @@ LanUdpVideoSender::handle_video_config(
   ack.flags = deskmate::protocol::kLanVideoConfigFlagAck;
   if (fallback_tcp_ || !udp_.is_open()) {
     ack.flags |= deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
+  } else if (enable_multi_block) {
+    ack.flags |= deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp;
   }
   ack.udp_port = udp_.is_open() ? udp_.local_port() : 0;
   ack.max_shard_payload = shard_payload;
@@ -1605,14 +1666,16 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
 
     datagrams = std::move(frag.datagrams);
     pacing_us = frag.pacing_interval_us;
-    data_shards = frag.data_shards;
+    data_shards = frag.total_data_shards != 0
+                      ? frag.total_data_shards
+                      : frag.data_shards;
     peer_ip = bound_peer_ip_;
     peer_port = bound_peer_port_;
     allow_loopback = allow_loopback_;
   }
 
-  const LanUdpFrameSendAccounting acc = send_lan_udp_paced_shards(
-      datagrams, data_shards, pacing_us,
+  const LanUdpFrameSendAccounting acc = send_lan_udp_burst_paced_shards(
+      datagrams, data_shards, pacing_us, deskmate::lan::kLanPacingBurstSize,
       [&](std::size_t /*shard_index*/,
           std::span<const std::uint8_t> datagram) {
         return udp_.send_to(datagram, peer_ip, peer_port, allow_loopback);

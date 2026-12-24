@@ -1,17 +1,17 @@
 {
 	"schema": 1,
 	"source": "fallback",
-	"version": "2.0.0",
-	"tag": "v2.0.0",
-	"publishedAt": "2026-12-21T00:00:00Z",
-	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.0.0",
-	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0",
-	"notes": "DeskMate v2.0.0 带来局域网无线副屏、四端 Oink 新界面、双桌面端性能监测窗，以及更完整的触控手势与键盘输入。",
+	"version": "2.1.0",
+	"tag": "v2.1.0",
+	"publishedAt": "2026-12-24T00:00:00Z",
+	"releaseUrl": "https://github.com/SupremacySakura/desk-mate/releases/tag/v2.1.0",
+	"downloadBase": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0",
+	"notes": "DeskMate v2.1.0 新增 IP-over-USB 高速通道与三级链路仲裁、Windows 公用网络防火墙自检放行，升级无线 UDP v2 多块 FEC 与 SIMD 加速，并优化 macOS 编码帧率稳定性及多端稳定性。",
 	"highlights": [
-		"局域网无线副屏，支持 PIN 或离线扫码配对、UDP 纠错与 USB 有线优先",
-		"四端 Oink 新界面，内置六套主题色，支持自定义配色",
-		"macOS 与 Windows 新增独立置顶性能监测窗，四端均可一键复制完整诊断",
-		"全触控三指手势、macOS 四指调度中心适配与移动端悬浮电脑键盘"
+		"IP-over-USB（USB 共享网络）高速通道，支持三级链路仲裁与 Windows 免驱直连",
+		"Windows 公用网络防火墙入站规则自检与一键放行",
+		"UDP v2 多块小矩阵 FEC、NEON/SSSE3 加速与抖动感知帧调度",
+		"macOS VideoToolbox 动态 Quality 码率控制与 120 Hz 静止补帧节拍优化"
 	],
 	"mirrors": [
 		{
@@ -35,8 +35,8 @@
 			"label": "macOS Apple Silicon",
 			"os": "macOS 15.0+ · arm64",
 			"primary": {
-				"file": "DeskMate-v2.0.0-macos-arm64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-macos-arm64.dmg",
+				"file": "DeskMate-v2.1.0-macos-arm64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-macos-arm64.dmg",
 				"size": 0,
 				"sha256": null,
 				"format": "DMG",
@@ -44,8 +44,8 @@
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.0.0-macos-arm64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-macos-arm64.zip",
+					"file": "DeskMate-v2.1.0-macos-arm64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-macos-arm64.zip",
 					"size": 0,
 					"sha256": null,
 					"format": "ZIP（应用内自动更新包）",
@@ -58,8 +58,8 @@
 			"label": "macOS Intel",
 			"os": "macOS 15.0+ · x86_64",
 			"primary": {
-				"file": "DeskMate-v2.0.0-macos-x86_64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-macos-x86_64.dmg",
+				"file": "DeskMate-v2.1.0-macos-x86_64.dmg",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-macos-x86_64.dmg",
 				"size": 0,
 				"sha256": null,
 				"format": "DMG",
@@ -67,8 +67,8 @@
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.0.0-macos-x86_64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-macos-x86_64.zip",
+					"file": "DeskMate-v2.1.0-macos-x86_64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-macos-x86_64.zip",
 					"size": 0,
 					"sha256": null,
 					"format": "ZIP（应用内自动更新包）",
@@ -81,8 +81,8 @@
 			"label": "Windows 主控端",
 			"os": "Windows 10 / 11 · x64",
 			"primary": {
-				"file": "DeskMate-v2.0.0-windows-x64-setup.exe",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-windows-x64-setup.exe",
+				"file": "DeskMate-v2.1.0-windows-x64-setup.exe",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-windows-x64-setup.exe",
 				"size": 0,
 				"sha256": null,
 				"format": "EXE",
@@ -91,8 +91,8 @@
 			},
 			"extras": [
 				{
-					"file": "DeskMate-v2.0.0-windows-x64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-windows-x64.zip",
+					"file": "DeskMate-v2.1.0-windows-x64.zip",
+					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-windows-x64.zip",
 					"size": 0,
 					"sha256": null,
 					"format": "ZIP",
@@ -106,8 +106,8 @@
 			"label": "Android 客户端",
 			"os": "Android 8.0+（minSdk 26）",
 			"primary": {
-				"file": "DeskMate-v2.0.0-android.apk",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-android.apk",
+				"file": "DeskMate-v2.1.0-android.apk",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-android.apk",
 				"size": 0,
 				"sha256": null,
 				"format": "APK",
@@ -120,8 +120,8 @@
 			"label": "HarmonyOS NEXT 客户端",
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
 			"primary": {
-				"file": "DeskMate-v2.0.0-harmonyos-unsigned.hap",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.0.0/DeskMate-v2.0.0-harmonyos-unsigned.hap",
+				"file": "DeskMate-v2.1.0-harmonyos-unsigned.hap",
+				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.1.0/DeskMate-v2.1.0-harmonyos-unsigned.hap",
 				"size": 0,
 				"sha256": null,
 				"format": "HAP（未签名）",

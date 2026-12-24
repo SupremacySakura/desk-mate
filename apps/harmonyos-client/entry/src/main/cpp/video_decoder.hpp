@@ -31,6 +31,7 @@ struct DecoderConfig {
 struct HardwareCapabilities {
     bool supports_hevc_main10 = false;
     bool supports_hdr10 = false;
+    bool supports_hevc_444 = false;
     std::string hevc_hw_codec_name;
 };
 
@@ -194,7 +195,7 @@ private:
     void *native_window_ = nullptr;
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
-    std::int64_t last_render_target_ns_ = 0;
+    LanFramePacer frame_pacer_{};
     DecoderJitterTracker jitter_tracker_{};
 
     mutable std::mutex mutex_;

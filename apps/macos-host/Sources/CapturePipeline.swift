@@ -38,6 +38,9 @@ struct CaptureStatsSnapshot {
     let windowMinGapMs: Double
     let windowAvgGapMs: Double
     let windowMaxGapMs: Double
+    let encodeAvgMs: Double
+    let encodeMaxMs: Double
+    let encodeSubmitAvgMs: Double
     let targetBitrateMbps: Double
     let effectiveColorSpaceLabel: String
     let lastEncodedOutputUptime: TimeInterval
@@ -124,9 +127,23 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let sourceIsWideGamut: Bool
     private let sourceSupportsEDR: Bool
     private let captureQueue: DispatchQueue
+    private let encodeQueue: DispatchQueue
     private let idlePacer: IdleFramePacer
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
+    private struct PendingEncodeFrame {
+        let pixelBuffer: CVPixelBuffer
+        let presentationTime: CMTime
+        let duration: CMTime
+        let encoder: VideoEncoderCore
+        let encoderToken: UInt64
+        let isIdle: Bool
+        let submittedUptime: TimeInterval
+    }
+    // Single-slot latest-frame mailbox drained on encodeQueue so VideoToolbox
+    // spikes never stall captureQueue callbacks or idleTimer ticks.
+    private var pendingEncodeFrame: PendingEncodeFrame?
+    private var encodeDrainScheduled = false
     // Monotonic allocator for candidate encoder tokens; NEVER mutates encoderToken.
     private var nextEncoderTokenCounter: UInt64 = 0
     // Token representing ONLY the currently active self.encoder.
@@ -163,6 +180,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastBacklogKeyframeUptime: Double = 0
     private var lastEncodedOutputUptime: TimeInterval = 0
     private var lastIdleSubmittedUptime: TimeInterval = 0
+    private var consecutiveIdleFrames = 0
+    private static let idleBitrateClampThreshold = 3
     private(set) var lastDynamicBitrateUpdateSucceeded: Bool = true
 
     private let keyframeRequestIDProvider: (() -> UInt32)?
@@ -259,6 +278,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             label: "dev.deskmate.host.capture.\(displayID)",
             qos: .userInteractive
         )
+        self.encodeQueue = DispatchQueue(
+            label: "dev.deskmate.host.encode.\(displayID)",
+            qos: .userInteractive
+        )
         self.idlePacer = IdleFramePacer(targetFrameRate: frameRate, policy: idleFrameRatePolicy)
         self.keyframeRequestIDProvider = keyframeRequestIDProvider
         self.onColorConfigChanged = onColorConfigChanged
@@ -292,6 +315,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
 
     internal func flushCaptureQueueForTesting() {
         captureQueue.sync {}
+        encodeQueue.sync {}
     }
 
     internal var currentAbrTargetKbpsForTesting: UInt32 {
@@ -309,6 +333,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             let token = nextEncoderTokenCounter
             self.encoder = testEncoder
             self.encoderToken = token
+            self.consecutiveIdleFrames = 0
             self.started = started
             self.stopping = false
             return token
@@ -379,6 +404,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             let windowKeyframes = max(0, currentKeyframes - keyframeWindowBaseline)
             return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, resolvedColorConfig, windowKeyframes, keyframeLastCompletedWindow, lastEncodedOutputUptime, lastIdleSubmittedUptime)
         }
+        let encodeLatency = activeEncoder?.encodeLatencyMetrics ?? .zero
         return CaptureStatsSnapshot(
             targetFrameRate: frameRate,
             receivedFrames: received,
@@ -393,6 +419,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             windowMinGapMs: wMin,
             windowAvgGapMs: wAvg,
             windowMaxGapMs: wMax,
+            encodeAvgMs: encodeLatency.avgMs,
+            encodeMaxMs: encodeLatency.maxMs,
+            encodeSubmitAvgMs: encodeLatency.submitAvgMs,
             targetBitrateMbps: Double(activeEncoder?.targetBitRateBps ?? 0) / 1_000_000.0,
             effectiveColorSpaceLabel: colorConfig.diagnosticLabel,
             lastEncodedOutputUptime: lastEncOut,
@@ -466,7 +495,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             seconds: 1.0 / captureRate,
             preferredTimescale: 60000
         )
-        configuration.queueDepth = 6
+        // Keep a 4-frame capture queue (Sunshine/OBS low-latency sweet spot at 120 Hz):
+        // enough headroom for minor VSync jitter while trimming worst-case buffering
+        // by 2 frames (~16.7 ms at 120 Hz) compared to depth 6.
+        configuration.queueDepth = 4
         configuration.showsCursor = true
         configuration.capturesAudio = false
         configuration.excludesCurrentProcessAudio = true
@@ -688,6 +720,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     let prev = self.encoder
                     self.encoder = effectiveEncoder
                     self.encoderToken = effectiveToken
+                    self.pendingEncodeFrame = nil
+                    self.consecutiveIdleFrames = 0
                     self.qualityPreset = effectivePreset
                     self.maxBitrateMbps = effectiveMax
                     let changed = self.resolvedColorConfig != effectiveConfig
@@ -697,6 +731,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                     return (prev, changed, self.stream)
                 }
+                self.encodeQueue.sync {}
                 oldEncoder?.stop()
                 if configChanged {
                     self.idlePacer.invalidateCachedFrames()
@@ -751,6 +786,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             let prev = encoder
             encoder = candidate
             encoderToken = candidateToken
+            pendingEncodeFrame = nil
+            consecutiveIdleFrames = 0
             qualityPreset = effectivePreset
             maxBitrateMbps = effectiveMax
             resolvedColorConfig = effectiveConfig
@@ -759,6 +796,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if committed {
             idlePacer.invalidateCachedFrames()
+            encodeQueue.sync {}
             oldEncoder?.stop()
             onColorConfigChanged?(effectiveConfig, effectiveFallback, effectiveRevision)
             return true
@@ -989,6 +1027,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             started = false
             stream = nil
             encoder = nil
+            pendingEncodeFrame = nil
+            consecutiveIdleFrames = 0
             runtimeFailure = nil
             return reg
         }
@@ -999,6 +1039,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             self.stopIdleTimerOnCaptureQueue()
             self.idlePacer.reset()
         }
+        encodeQueue.sync {}
         failedEncoder?.stop()
     }
 
@@ -1136,6 +1177,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             outputRegistered = false
             colorUpdateToken &+= 1
             colorUpdateInFlight = false
+            pendingEncodeFrame = nil
             return snapshot
         }
 
@@ -1168,8 +1210,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             encoderToken = nextEncoderTokenCounter
             let prev = encoder
             encoder = nil
+            pendingEncodeFrame = nil
+            consecutiveIdleFrames = 0
             return prev
         }
+        encodeQueue.sync {}
         oldEncoder?.stop()
     }
 
@@ -1203,7 +1248,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let activeEncoder = locked { () -> VideoEncoderCore? in
+        let activeEncoderInfo = locked { () -> (VideoEncoderCore, UInt64)? in
             framesReceived += 1
             if windowStartUptime == 0 {
                 windowStartUptime = now
@@ -1230,25 +1275,26 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 windowGapMinMs = .greatestFiniteMagnitude
                 windowGapMaxMs = 0
             }
-            return encoder
+            guard let encoder else { return nil }
+            return (encoder, encoderToken)
         }
 
-        guard let activeEncoder else { return }
+        guard let (activeEncoder, activeToken) = activeEncoderInfo else { return }
         let submittedPTS = idlePacer.recordLiveFrame(
             pixelBuffer: pixelBuffer,
             presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
             now: now
         )
         applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
-        do {
-            try activeEncoder.encode(
-                pixelBuffer: pixelBuffer,
-                presentationTime: submittedPTS,
-                duration: CMSampleBufferGetDuration(sampleBuffer)
-            )
-        } catch {
-            recordFailure("encode failed: \(error)", recoverable: true)
-        }
+        enqueueEncode(
+            pixelBuffer: pixelBuffer,
+            presentationTime: submittedPTS,
+            duration: CMSampleBufferGetDuration(sampleBuffer),
+            encoder: activeEncoder,
+            encoderToken: activeToken,
+            isIdle: false,
+            submittedUptime: now
+        )
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1286,20 +1332,113 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard let idleFrame = idlePacer.nextIdleFrame(now: now) else { return }
-        guard let activeEncoder = locked({ encoder }) else { return }
+        guard let (activeEncoder, activeToken) = locked({ () -> (VideoEncoderCore, UInt64)? in
+            guard let encoder else { return nil }
+            return (encoder, encoderToken)
+        }) else { return }
         applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
-        do {
-            try activeEncoder.encode(
-                pixelBuffer: idleFrame.pixelBuffer,
-                presentationTime: idleFrame.presentationTime,
-                duration: idleFrame.duration
-            )
-            locked {
-                idlePacedFrames += 1
-                lastIdleSubmittedUptime = now
+        enqueueEncode(
+            pixelBuffer: idleFrame.pixelBuffer,
+            presentationTime: idleFrame.presentationTime,
+            duration: idleFrame.duration,
+            encoder: activeEncoder,
+            encoderToken: activeToken,
+            isIdle: true,
+            submittedUptime: now
+        )
+    }
+
+    private func enqueueEncode(
+        pixelBuffer: CVPixelBuffer,
+        presentationTime: CMTime,
+        duration: CMTime,
+        encoder: VideoEncoderCore,
+        encoderToken: UInt64,
+        isIdle: Bool,
+        submittedUptime: TimeInterval
+    ) {
+        let shouldSchedule = locked { () -> Bool in
+            guard !stopping, runtimeFailure == nil,
+                  self.encoderToken == encoderToken,
+                  self.encoder === encoder else {
+                return false
             }
-        } catch {
-            recordFailure("idle encode failed: \(error)", recoverable: true)
+            // Latest-frame coalescing: replace any unstarted pending frame so a
+            // transient encode spike never builds a stale latency backlog.
+            pendingEncodeFrame = PendingEncodeFrame(
+                pixelBuffer: pixelBuffer,
+                presentationTime: presentationTime,
+                duration: duration,
+                encoder: encoder,
+                encoderToken: encoderToken,
+                isIdle: isIdle,
+                submittedUptime: submittedUptime
+            )
+            if encodeDrainScheduled {
+                return false
+            }
+            encodeDrainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        encodeQueue.async { [weak self] in
+            self?.drainEncodeQueue()
+        }
+    }
+
+    private func drainEncodeQueue() {
+        while true {
+            let item = locked { () -> PendingEncodeFrame? in
+                if stopping || runtimeFailure != nil {
+                    pendingEncodeFrame = nil
+                    encodeDrainScheduled = false
+                    return nil
+                }
+                guard let next = pendingEncodeFrame else {
+                    encodeDrainScheduled = false
+                    return nil
+                }
+                pendingEncodeFrame = nil
+                guard encoderToken == next.encoderToken, encoder === next.encoder else {
+                    encodeDrainScheduled = false
+                    return nil
+                }
+                return next
+            }
+            guard let item else { return }
+            let clampIdle = locked { () -> Bool in
+                if item.isIdle {
+                    consecutiveIdleFrames += 1
+                    return consecutiveIdleFrames >= Self.idleBitrateClampThreshold
+                } else {
+                    consecutiveIdleFrames = 0
+                    return false
+                }
+            }
+            item.encoder.setIdleBitrateActive(clampIdle)
+            do {
+                try item.encoder.encode(
+                    pixelBuffer: item.pixelBuffer,
+                    presentationTime: item.presentationTime,
+                    duration: item.duration
+                )
+                if item.isIdle {
+                    locked {
+                        idlePacedFrames += 1
+                        lastIdleSubmittedUptime = item.submittedUptime
+                    }
+                }
+            } catch {
+                let stillCurrent = locked {
+                    !stopping && runtimeFailure == nil &&
+                        encoderToken == item.encoderToken &&
+                        encoder === item.encoder
+                }
+                if stillCurrent {
+                    let prefix = item.isIdle ? "idle encode failed" : "encode failed"
+                    recordFailure("\(prefix): \(error)", recoverable: true)
+                }
+            }
         }
     }
 
@@ -1329,6 +1468,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if runtimeFailure == nil {
                 runtimeFailure = message
+                pendingEncodeFrame = nil
                 return true
             }
             return false

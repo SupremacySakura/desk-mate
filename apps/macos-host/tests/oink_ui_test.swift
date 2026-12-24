@@ -495,6 +495,31 @@ struct OinkUITestRunner {
             idleFps: 30
         ))
         expect(idleOkBuf.stabilityLevel == .good, "idle static with idleFps>0 stays good")
+
+        expect(
+            PerformanceMonitorMetrics.formatPipelineDetail(
+                captureFps: 60, encodeFps: 60, sendFps: 60, idleFps: 0, encodeAvgMs: 0
+            ) == "采集 60 · 编码 60 · 发送 60 FPS",
+            "pipeline detail without encode latency"
+        )
+        expect(
+            PerformanceMonitorMetrics.formatPipelineDetail(
+                captureFps: 60, encodeFps: 60, sendFps: 60, idleFps: 0, encodeAvgMs: 2.36
+            ) == "采集 60 · 编码 60(2.4ms) · 发送 60",
+            "pipeline detail with encode latency"
+        )
+        expect(
+            PerformanceMonitorMetrics.formatPipelineDetail(
+                captureFps: 0, encodeFps: 30, sendFps: 30, idleFps: 30, encodeAvgMs: 1.8
+            ) == "采 0 · 编 30(1.8ms) · 发 30(补30)",
+            "pipeline detail with idle pacing and encode latency"
+        )
+        expect(
+            PerformanceMonitorMetrics.formatPipelineDetail(
+                captureFps: 0, encodeFps: 30, sendFps: 30, idleFps: 30, encodeAvgMs: 0
+            ) == "采集 0 · 编码 30 · 发送 30 (补30)",
+            "pipeline detail with idle pacing and no encode latency"
+        )
     }
 
     // MARK: - 4. 10 Settings Categories (<= 3 Chars) & Search Filtering

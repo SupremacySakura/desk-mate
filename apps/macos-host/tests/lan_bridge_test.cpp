@@ -301,6 +301,142 @@ void test_ordered_text_and_key_fifo_delivery() {
   dm_bridge_destroy(bridge);
 }
 
+void test_arbiter_usb_ip_priority() {
+  DMBridgeConfig cfg{};
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.refresh_hz = 60;
+  DMBridge *b = dm_bridge_create(&cfg);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // Verify 120 Mbps ceiling is accepted for IP-over-USB senders.
+  {
+    std::array<std::uint8_t, deskmate::lan::kAeadKeySize> key{};
+    key.fill(0x22U);
+    deskmate::platform::LanUdpVideoSender sender(key, 0xABCDEF01U);
+    sender.set_max_bitrate_kbps(deskmate::macos_bridge::kUsbIpMaxBitrateKbps);
+    CHECK(sender.metrics().target_bitrate_kbps <= 120000U);
+    deskmate::protocol::LanTransportFeedbackMessage good{};
+    good.rx_bitrate_kbps = 120000U;
+    good.loss_ppm = 0;
+    std::uint32_t target = 0;
+    for (int i = 0; i < 60; ++i) {
+      target = sender.on_transport_feedback(good);
+    }
+    CHECK(target > 80000U);
+    CHECK(target <= 120000U);
+  }
+
+  // 1) Escalation & fallback: Wi-Fi LAN -> USB AOA -> IP-over-USB
+  //    -> disconnect IP-over-USB (USB AOA resumes, Wi-Fi stays silenced)
+  //    -> disconnect USB AOA (Wi-Fi resumes).
+  {
+    deskmate::lan::LanPeerIdentity wifi_peer{}, usbip_peer{};
+    auto wifi_link =
+        make_test_lan_link(b, 501, "Pad-Prio", "fp_prio_01", &wifi_peer);
+    wifi_link->is_usb_ip_link = false;
+    auto usb_link =
+        make_test_usb_link(b, 502, "usb:prio-01", "Pad-Prio", "SER-PRIO-01");
+    auto usbip_link =
+        make_test_lan_link(b, 503, "Pad-Prio", "fp_prio_01", &usbip_peer);
+    usbip_link->is_usb_ip_link = true;
+    usbip_link->lan_peer_ip = "192.168.42.129";
+
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-prio-01", "fp_prio_01");
+
+    bool wifi_silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(
+        b, wifi_link, wifi_peer, &wifi_silenced);
+    CHECK(!wifi_silenced);
+    CHECK(!wifi_link->is_link_silenced());
+
+    // USB AOA arrives -> silences Wi-Fi LAN.
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_link);
+    CHECK(wifi_link->is_link_silenced());
+    CHECK(!usb_link->is_link_silenced());
+
+    // IP-over-USB arrives -> silences BOTH USB AOA and Wi-Fi LAN.
+    bool usbip_silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(
+        b, usbip_link, usbip_peer, &usbip_silenced);
+    CHECK(!usbip_silenced);
+    CHECK(!usbip_link->is_link_silenced());
+    CHECK(usb_link->is_link_silenced());
+    CHECK(wifi_link->is_link_silenced());
+
+    // Disconnect IP-over-USB -> USB AOA resumes, Wi-Fi stays silenced.
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, usbip_link);
+    CHECK(!usb_link->is_link_silenced());
+    CHECK(usb_link->needs_keyframe.load(std::memory_order_acquire));
+    CHECK(wifi_link->is_link_silenced());
+
+    // Disconnect USB AOA -> Wi-Fi resumes.
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_link);
+    CHECK(!wifi_link->is_link_silenced());
+    CHECK(wifi_link->needs_keyframe.load(std::memory_order_acquire));
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, wifi_link);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(501);
+    b->links.erase(502);
+    b->links.erase(503);
+  }
+
+  // 2) IP-over-USB already online -> USB AOA and Wi-Fi both start silenced.
+  {
+    deskmate::lan::LanPeerIdentity usbip_peer{}, wifi_peer{};
+    auto usbip_link =
+        make_test_lan_link(b, 511, "Pad-Prio2", "fp_prio_02", &usbip_peer);
+    usbip_link->is_usb_ip_link = true;
+    auto usb_link =
+        make_test_usb_link(b, 512, "usb:prio-02", "Pad-Prio2", "SER-PRIO-02");
+    auto wifi_link =
+        make_test_lan_link(b, 513, "Pad-Prio2", "fp_prio_02", &wifi_peer);
+    wifi_link->is_usb_ip_link = false;
+
+    deskmate::macos_bridge::bind_arbiter_device_identity(
+        b, "usb:serial:ser-prio-02", "fp_prio_02");
+
+    bool s_usbip = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(
+        b, usbip_link, usbip_peer, &s_usbip);
+    CHECK(!s_usbip);
+
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb_link);
+    CHECK(!usbip_link->is_link_silenced());
+    CHECK(usb_link->is_link_silenced());
+
+    bool s_wifi = false;
+    deskmate::macos_bridge::register_and_attach_lan_link(
+        b, wifi_link, wifi_peer, &s_wifi);
+    CHECK(s_wifi);
+    CHECK(!usbip_link->is_link_silenced());
+    CHECK(usb_link->is_link_silenced());
+    CHECK(wifi_link->is_link_silenced());
+
+    // Disconnect USB AOA while IP-over-USB is active -> IP-over-USB stays active.
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_link);
+    CHECK(!usbip_link->is_link_silenced());
+    CHECK(wifi_link->is_link_silenced());
+
+    // Disconnect IP-over-USB -> Wi-Fi resumes.
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, usbip_link);
+    CHECK(!wifi_link->is_link_silenced());
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, wifi_link);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(511);
+    b->links.erase(512);
+    b->links.erase(513);
+  }
+
+  dm_bridge_destroy(b);
+}
+
 void test_media_recovery_and_diag_contracts() {
   DMBridgeConfig cfg{};
   cfg.width = 1920;
@@ -1171,6 +1307,10 @@ int main() {
   const std::string active_pin = extract_json_string(status, "pin");
   CHECK(active_pin.size() == 6);
   CHECK(status.find("\"localIps\":[") != std::string::npos);
+  CHECK(status.find("\"usbIps\":[") != std::string::npos);
+  CHECK(status.find("\"localInterfaces\":[") != std::string::npos);
+  CHECK(status.find("\"usbTetherDeviceDetected\":false") != std::string::npos);
+  CHECK(status.find("\"usbTetherRndisDetected\":false") != std::string::npos);
 
   // 2b. Multi-IP selection: switch to Tailscale IP, reject invalid/unknown, auto-fallback.
   {
@@ -2305,6 +2445,7 @@ int main() {
   std::remove(trust_path.c_str());
 
   test_arbiter_edge_cases();
+  test_arbiter_usb_ip_priority();
   test_text_input_callback_and_silence_gating();
   test_ordered_text_and_key_fifo_delivery();
   test_media_recovery_and_diag_contracts();

@@ -8,8 +8,8 @@
 - Bundle：`com.supremacy.deskmate`
 - 目标设备：`tablet`、`phone`（首发支持平板与手机；平板实测 MatePad Pro `MRDI-W00`，OpenHarmony 7.0.0.111 / API 26）
 
-局域网 UDP 模式下，分片足够重组时立即送入 AVCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
-参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频。
+局域网与 IP-over-USB UDP 模式下，支持多网卡子网发现（结合 `SIOCGIFCONF`、主动 USB ARP 邻居探测 `/proc/net/arp` 与 `@kit.NetworkKit` / `ohos.permission.GET_NETWORK_INFO`，即使电脑关闭 Wi-Fi 也能完成纯 USB 网络共享发现，且连接超时后立即剔除不可达缓存 IP）、首页与卡片的 **`USB 共享网络`** 徽标及 USB-IP 防抢占保护（避免无线广播/切网误抢占正在工作的 USB-IP 会话；用户显式点击局域网或 USB-IP 主机发起连接时，优先于空闲或异常的 USB 链路），并在瞬时断链后自动重连。底层采用独立高优先级 UDP 收包线程（`start_udp_rx_thread`）与事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`，消除 1–4 ms 定时器轮询抖动），每次唤醒最多排空 `1024` 个 UDP 数据报；支持 UDP v2 多块小矩阵 FEC（`kLanVideoConfigFlagMultiBlockUdp = 0x04`、`1260 B` Wi-Fi 友好分片、`k >= 2` P 帧 2 校验片保底）与 `12 ms` 乱序重组宽限窗（`kDefaultLanReorderGraceUs`），分片足够重组时立即送入 AVCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。解码输出侧接入抖动感知 `LanFramePacer`，并通过 `OH_NativeXComponent_SetExpectedFrameRateRange` 锁定 LTPO 120 Hz 刷新率，渲染防坍缩间隔收紧至 `30%` 帧周期（原 `65%`），并新增 `HEVC Main 4:4:4` 硬件解码能力探测。
+参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频（健康 UDP 下直接接收纯 UDP+FEC 恢复 IDR）。
 无线会话收到重连请求时，客户端按原主机指纹重新验证信任关系并协商当前显示设置。重连不复用配对码或二维码。
 
 ## 构建

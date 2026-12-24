@@ -93,6 +93,10 @@ int run_deskmate_host(int argc, char** argv) {
     if (std::string(argv[index]) == "--stop-usb-conflicts") {
       return deskmate::windows::run_elevated_stop_conflicts_cli(argc, argv);
     }
+    if (std::string(argv[index]) == "--ensure-lan-firewall") {
+      return deskmate::windows::run_elevated_ensure_lan_firewall_cli(argc,
+                                                                      argv);
+    }
     if (std::string(argv[index]) == "--apply-update") {
       return deskmate::windows::run_elevated_apply_update_cli(argc, argv);
     }

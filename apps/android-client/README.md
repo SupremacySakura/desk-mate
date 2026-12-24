@@ -3,7 +3,7 @@
 Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用
 `core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`、`AAudio` 播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
 
-局域网 UDP 模式下，分片足够重组时立即送入 MediaCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
+局域网与 IP-over-USB UDP 模式下，采用事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`，消除 1–4 ms 定时器轮询抖动）且每次唤醒最多排空 `1024` 个 UDP 数据报；支持 UDP v2 多块小矩阵 FEC（`kLanVideoConfigFlagMultiBlockUdp = 0x04`，单帧纯 UDP 最高约 `2.7 MiB`），分片足够重组时立即送入 MediaCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
 参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频。
 无线会话收到重连请求时，客户端按原主机指纹重新验证信任关系并协商当前显示设置。重连不复用配对码或二维码。
 
@@ -128,7 +128,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   `POLLIN`），且华为卓易通容器底层鸿蒙 `f_accessory` 驱动在无数据时忽略 `O_NONBLOCK` 阻塞
   `::read()`，双线程并发读写会互锁随后的 `::write(CLIENT_HELLO)`，导致会话卡死在
   `awaiting_prepare`。
-- 视频按协议最多 64 片、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。`VideoDecoder` 输入队列上限提升至 32 帧以平滑吸收突发包，队列满时禁止 `pop_front()` 破坏活跃 GOP 参考链，而是置位 `awaiting_keyframe_` 并丢弃后续 P 帧，同时按 2 秒冷却通过 `consume_keyframe_request()` 驱动 `ClientEngine` 在 `Streaming`（非键鼠模式）下按需调用 `DeviceSession::request_idr()` 并唤醒发送（若恢复期仍未收到新 IDR，后续入站 P 帧在 2 秒冷却后继续兜底重试）；`AMediaCodec_dequeueInputBuffer` / `AMediaCodec_queueInputBuffer` 失败或输入缓冲异常时同样置位 `awaiting_keyframe_` 并触发该冷却恢复，避免长 GOP 下画面冻结或花屏。
+- 视频按协议最多 `255` 片（保留 1 字节分片头兼容）、每片 12 KiB；解码器只在 `Streaming` 且收到首帧 IDR 后工作。`AMediaCodec` 输入缓冲上限设至 `4 MiB`（`kMaxCodecInputSize`），并通过 `ANativeWindow_setFrameRate`（`FIXED_SOURCE`）锁定 LTPO 120 Hz 刷新率。`VideoDecoder` 输入队列上限提升至 32 帧以平滑吸收突发包，队列满时禁止 `pop_front()` 破坏活跃 GOP 参考链，而是置位 `awaiting_keyframe_` 并丢弃后续 P 帧，同时按 2 秒冷却通过 `consume_keyframe_request()` 驱动 `ClientEngine` 在 `Streaming`（非键鼠模式）下按需调用 `DeviceSession::request_idr()` 并唤醒发送（若恢复期仍未收到新 IDR，后续入站 P 帧在 2 秒冷却后继续兜底重试）；`AMediaCodec_dequeueInputBuffer` / `AMediaCodec_queueInputBuffer` 失败或输入缓冲异常时同样置位 `awaiting_keyframe_` 并触发该冷却恢复，避免长 GOP 下画面冻结或花屏。
 - `ANativeWindow_fromSurface` 的引用由 `ClientEngine` 在 worker 线程接管；Surface
   重建时先关闭解码器再释放旧窗口，USB 会话保持不断开。
 - 触控按整个 `MotionEvent` 快照转发（`NativeBridge.touchFrame`），

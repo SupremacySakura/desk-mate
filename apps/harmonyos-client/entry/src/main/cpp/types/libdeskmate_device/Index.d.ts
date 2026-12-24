@@ -67,8 +67,8 @@ export const setClipboardCallback: (cb: ((text: string) => void) | null) => bool
 export const takeClipboardText: () => string;
 export const startLan: (configJson: string) => boolean;
 export const stopLan: () => boolean;
-export const discoverLanHosts: (timeoutMs: number) => string;
-export const discoverLanHostsAsync: (timeoutMs: number) => Promise<string>;
+export const discoverLanHosts: (timeoutMs: number, extraIfacesJson?: string) => string;
+export const discoverLanHostsAsync: (timeoutMs: number, extraIfacesJson?: string) => Promise<string>;
 export const probeLanHostAsync: (targetIp: string, timeoutMs: number) => Promise<string>;
 export const getLanTrustedHosts: (trustStorePath: string) => string;
 export const forgetLanHost: (trustStorePath: string, fingerprint: string) => boolean;

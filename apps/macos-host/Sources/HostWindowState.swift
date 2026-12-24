@@ -75,12 +75,22 @@ struct PendingConnectDeviceState: Identifiable, Equatable {
     let inAccessoryMode: Bool
 }
 
+struct LocalLanInterfaceState: Equatable, Decodable {
+    var name: String
+    var ip: String
+    var isUsb: Bool
+}
+
 struct LanServiceState: Equatable {
     var enabled = true
     var running = false
     var tcpPort: Int = 19820
     var localIp = ""
     var localIps: [String] = []
+    var usbIps: [String] = []
+    var localInterfaces: [LocalLanInterfaceState] = []
+    var usbTetherDeviceDetected = false
+    var usbTetherRndisDetected = false
     var hostFingerprint = ""
     var pin = ""
     var pinLocked = false

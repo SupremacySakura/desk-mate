@@ -171,6 +171,7 @@ class LanDiscoveryResponder {
 
   void update_advertisement(std::string host_name, std::string fingerprint,
                             std::uint16_t tcp_port);
+  void set_usb_ips(std::vector<std::string> usb_ips);
 
   // Processes all pending discovery requests without blocking.
   // Returns the number of unicast responses sent.
@@ -191,6 +192,7 @@ class LanDiscoveryResponder {
   std::string os_tag_;
   std::uint16_t tcp_port_{deskmate::lan::kDefaultLanControlPort};
   bool allow_loopback_{false};
+  std::vector<std::string> usb_ips_;
 };
 
 // Builds a 24-byte authenticated UDP binding packet:
@@ -366,13 +368,34 @@ struct LanUdpFrameSendAccounting {
   std::uint64_t partial_bytes{0};
   std::size_t failed_shard_index{0};
   bool failed{false};
+  bool has_failed_is_parity{false};
+  bool failed_is_parity{false};
 };
+
+// Returns whether a DV shard datagram carries the FEC parity flag in its
+// header. Returns std::nullopt for non-DV / truncated synthetic buffers so
+// callers can fall back to `shard_index >= data_shards`.
+[[nodiscard]] constexpr std::optional<bool> lan_udp_datagram_is_parity(
+    std::span<const std::uint8_t> datagram) noexcept {
+  if (datagram.size() > 3U && datagram[0] == 'D' && datagram[1] == 'V') {
+    return (datagram[3] & deskmate::lan::kLanVideoShardFlagFecParity) != 0;
+  }
+  return std::nullopt;
+}
 
 // Records one shard send result into `acc`. Returns true when the full shard
 // succeeded so the caller can continue, or false on send error / short write.
 [[nodiscard]] bool record_lan_udp_shard_result(
     LanUdpFrameSendAccounting& acc, std::size_t shard_index,
     std::size_t data_shards, std::size_t datagram_size,
+    deskmate::protocol::IoResult result) noexcept;
+
+// Overload that inspects the datagram's DV header `kLanVideoShardFlagFecParity`
+// bit so interleaved multi-block v2 parity shards are accounted accurately.
+// Falls back to `shard_index >= data_shards` for synthetic non-DV buffers.
+[[nodiscard]] bool record_lan_udp_shard_result(
+    LanUdpFrameSendAccounting& acc, std::size_t shard_index,
+    std::size_t data_shards, std::span<const std::uint8_t> datagram,
     deskmate::protocol::IoResult result) noexcept;
 
 // Commits `acc` into `metrics` and returns UdpSent on full-frame success or
@@ -412,10 +435,9 @@ template <typename SendFn, typename NowFn, typename SleepUntilFn>
       compute_lan_udp_pacing_plan(datagrams.size(), pacing_interval_us);
   if (!plan.enabled) {
     for (std::size_t i = 0; i < datagrams.size(); ++i) {
-      const auto res =
-          send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
-      if (!record_lan_udp_shard_result(acc, i, data_shards,
-                                       datagrams[i].size(), res)) {
+      const auto dgram = std::span<const std::uint8_t>(datagrams[i]);
+      const auto res = send_shard(i, dgram);
+      if (!record_lan_udp_shard_result(acc, i, data_shards, dgram, res)) {
         break;
       }
     }
@@ -431,10 +453,56 @@ template <typename SendFn, typename NowFn, typename SleepUntilFn>
         sleep_until(deadline);
       }
     }
-    const auto res =
-        send_shard(i, std::span<const std::uint8_t>(datagrams[i]));
-    if (!record_lan_udp_shard_result(acc, i, data_shards,
-                                     datagrams[i].size(), res)) {
+    const auto dgram = std::span<const std::uint8_t>(datagrams[i]);
+    const auto res = send_shard(i, dgram);
+    if (!record_lan_udp_shard_result(acc, i, data_shards, dgram, res)) {
+      break;
+    }
+  }
+  return acc;
+}
+
+// Sends a frame's prepared UDP datagrams in micro-bursts of `burst_size`
+// shards, sleeping only between bursts within `kLanPacingMaxSpreadUs`.
+// This avoids piling up OS timer wake latency on 120Hz streams while still
+// smoothing large IDR frames.
+template <typename SendFn, typename NowFn, typename SleepUntilFn>
+[[nodiscard]] LanUdpFrameSendAccounting send_lan_udp_burst_paced_shards(
+    std::span<const std::vector<std::uint8_t>> datagrams,
+    std::size_t data_shards, std::uint32_t pacing_interval_us,
+    std::size_t burst_size, SendFn&& send_shard, NowFn&& now,
+    SleepUntilFn&& sleep_until) {
+  LanUdpFrameSendAccounting acc{};
+  if (datagrams.empty()) {
+    return acc;
+  }
+  const LanUdpPacingPlan plan =
+      compute_lan_udp_pacing_plan(datagrams.size(), pacing_interval_us);
+  const std::size_t effective_burst =
+      burst_size == 0U ? deskmate::lan::kLanPacingBurstSize : burst_size;
+  if (!plan.enabled) {
+    for (std::size_t i = 0; i < datagrams.size(); ++i) {
+      const auto dgram = std::span<const std::uint8_t>(datagrams[i]);
+      const auto res = send_shard(i, dgram);
+      if (!record_lan_udp_shard_result(acc, i, data_shards, dgram, res)) {
+        break;
+      }
+    }
+    return acc;
+  }
+
+  const LanPacingTimePoint anchor = now();
+  for (std::size_t i = 0; i < datagrams.size(); ++i) {
+    if (i > 0U && (i % effective_burst) == 0U) {
+      const LanPacingTimePoint deadline =
+          compute_lan_udp_shard_deadline(anchor, i, plan);
+      if (now() < deadline) {
+        sleep_until(deadline);
+      }
+    }
+    const auto dgram = std::span<const std::uint8_t>(datagrams[i]);
+    const auto res = send_shard(i, dgram);
+    if (!record_lan_udp_shard_result(acc, i, data_shards, dgram, res)) {
       break;
     }
   }

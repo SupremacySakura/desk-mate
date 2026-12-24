@@ -367,7 +367,7 @@ int32_t dm_bridge_send_color_profile_ack_ex_for_link(
       std::lock_guard video_lock(link->video_mutex);
       link->tx_wakeup = true;
     }
-    link->wake_cv.notify_one();
+    link->notify_wake();
   }
   return result;
 }
@@ -450,7 +450,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
         std::lock_guard video_lock(other->video_mutex);
         other->tx_wakeup = true;
       }
-      other->wake_cv.notify_one();
+      other->notify_wake();
     }
     if (switching_source || stopped_any_other) {
       bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
@@ -528,7 +528,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
       std::lock_guard video_lock(link->video_mutex);
       link->tx_wakeup = true;
     }
-    link->wake_cv.notify_one();
+    link->notify_wake();
   } else if (cmd == deskmate::protocol::MicControlCommand::Start) {
     // Roll back cleanly if starting the target link failed.
     link->mic_enabled.store(false, std::memory_order_release);
@@ -807,7 +807,7 @@ void dm_bridge_stop(DMBridge *bridge) {
 
   for (const auto &link : all_links) {
     link->stop_requested.store(true);
-    link->wake_cv.notify_all();
+    link->notify_wake(true);
   }
   for (const auto &link : all_links) {
     if (link->worker.joinable()) {
@@ -878,7 +878,7 @@ int32_t dm_bridge_submit_video_for_link(DMBridge *bridge, uint64_t link_id,
     pending.keyframe = keyframe != 0;
     link->video_queue.push_back(std::move(pending));
   }
-  link->wake_cv.notify_one();
+  link->notify_wake();
   return 0;
 }
 
@@ -918,7 +918,7 @@ int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
     pending.pts_us = pts_us;
     link->audio_queue.push_back(std::move(pending));
   }
-  link->wake_cv.notify_one();
+  link->notify_wake();
   return 0;
 }
 
@@ -943,8 +943,7 @@ int32_t dm_bridge_take_input_with_gen_for_link(DMBridge *bridge, uint64_t link_i
     // Lock order: lan_mutex -> input_mutex.
     std::lock_guard lan_lock(bridge->lan_mutex);
     std::lock_guard lock(link->input_mutex);
-    if (link->is_lan_link &&
-        link->lan_silenced.load(std::memory_order_acquire)) {
+    if (link->is_link_silenced()) {
       link->pending_inputs.clear();
       link->pending_pen_inputs.clear();
       return 0;
@@ -1026,8 +1025,7 @@ int32_t dm_bridge_take_ordered_input_or_text_for_link(
   // Lock order: lan_mutex -> input_mutex.
   std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
-  if (link->is_lan_link &&
-      link->lan_silenced.load(std::memory_order_acquire)) {
+  if (link->is_link_silenced()) {
     link->pending_inputs.clear();
     link->pending_pen_inputs.clear();
     return -1;
@@ -1108,8 +1106,7 @@ int32_t dm_bridge_take_pen_input_with_gen_for_link(DMBridge *bridge,
   // Lock order: lan_mutex -> input_mutex.
   std::lock_guard lan_lock(bridge->lan_mutex);
   std::lock_guard lock(link->input_mutex);
-  if (link->is_lan_link &&
-      link->lan_silenced.load(std::memory_order_acquire)) {
+  if (link->is_link_silenced()) {
     link->pending_inputs.clear();
     link->pending_pen_inputs.clear();
     return 0;
@@ -1280,7 +1277,7 @@ int32_t dm_bridge_send_clipboard_for_link(DMBridge *bridge, uint64_t link_id,
       std::lock_guard video_lock(link->video_mutex);
       link->tx_wakeup = true;
     }
-    link->wake_cv.notify_one();
+    link->notify_wake();
   }
   return result;
 }
@@ -1317,7 +1314,7 @@ int32_t dm_bridge_broadcast_clipboard(DMBridge *bridge, const char *utf8_text,
         std::lock_guard video_lock(link->video_mutex);
         link->tx_wakeup = true;
       }
-      link->wake_cv.notify_one();
+      link->notify_wake();
       ++sent_count;
     }
   }
@@ -1511,7 +1508,7 @@ int32_t dm_bridge_request_pixel_format_for_link(DMBridge *bridge,
       std::lock_guard video_lock(link->video_mutex);
       link->tx_wakeup = true;
     }
-    link->wake_cv.notify_one();
+    link->notify_wake();
   }
   return initiated;
 }
@@ -1693,7 +1690,7 @@ int32_t dm_bridge_host_event(DMBridge *bridge, int32_t event) {
         std::lock_guard vlock(link->video_mutex);
         link->rx_wakeup = true;
       }
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
     if (status == deskmate::protocol::SessionCommandStatus::Ok) {
       aggregate = 0;
@@ -2082,7 +2079,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                                link->lan_active_fallback_reason.load(
                                    std::memory_order_relaxed)) ==
                                deskmate::platform::LanUdpFallbackReason::None)
-                              ? "LAN UDP+FEC"
+                              ? (link->is_usb_ip_link ? "USB IP (UDP+FEC)"
+                                                      : "LAN UDP+FEC")
                               : ((link->lan_fallback_tcp.load(
                                       std::memory_order_relaxed) ||
                                   static_cast<
@@ -2091,8 +2089,11 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                                           std::memory_order_relaxed)) !=
                                       deskmate::platform::LanUdpFallbackReason::
                                           None)
-                                     ? "LAN TCP (Fallback)"
-                                     : "LAN TCP"))
+                                     ? (link->is_usb_ip_link
+                                            ? "USB IP (TCP Fallback)"
+                                            : "LAN TCP (Fallback)")
+                                     : (link->is_usb_ip_link ? "USB IP (TCP)"
+                                                             : "LAN TCP")))
                        : "USB")
                << "\""
                << ",\"lanTcpBytesSent\":"
@@ -2147,8 +2148,7 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << link->backlog_drop_keyframe_requests.load(
                       std::memory_order_relaxed)
                << ",\"lanSilenced\":"
-               << (link->lan_silenced.load(std::memory_order_acquire) ? "true"
-                                                                      : "false")
+               << (link->is_link_silenced() ? "true" : "false")
                << ",\"arbiterGeneration\":"
                << link->arbiter_generation.load(std::memory_order_acquire)
                << ",\"pendingLanIdrChannel\":"
@@ -2542,7 +2542,7 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
     }
     if (should_disconnect) {
       link->disconnect_requested.store(true);
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
   }
   std::vector<std::shared_ptr<DeviceLink>> standby_snapshot;
@@ -2560,7 +2560,7 @@ void dm_bridge_set_blocked_devices(DMBridge *bridge,
     }
     if (should_stop) {
       link->stop_requested.store(true);
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
   }
   {
@@ -2682,7 +2682,7 @@ void dm_bridge_disconnect_device(DMBridge *bridge, const char *device_id) {
         bridge->passively_disconnected_reasons.erase(matched_id);
       }
       link->disconnect_requested.store(true);
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
   }
 }
@@ -2708,7 +2708,7 @@ void dm_bridge_disconnect_link(DMBridge *bridge, uint64_t link_id) {
     bridge->passively_disconnected_reasons.erase(dev_id);
   }
   link->disconnect_requested.store(true);
-  link->wake_cv.notify_all();
+  link->notify_wake(true);
 }
 
 void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
@@ -2776,7 +2776,7 @@ void dm_bridge_reconnect_device(DMBridge *bridge, const char *device_id) {
     }
     if (match) {
       link->reconnect_requested.store(true);
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
   }
   {
@@ -2828,7 +2828,7 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
         std::lock_guard vlock(link->video_mutex);
         link->rx_wakeup = true;
       }
-      link->wake_cv.notify_all();
+      link->notify_wake(true);
     }
   }
 
@@ -2838,7 +2838,7 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
       std::lock_guard vlock(link->video_mutex);
       link->rx_wakeup = true;
     }
-    link->wake_cv.notify_all();
+    link->notify_wake(true);
   }
 
   // Defer presence probing (`is_accessory_present_at`), stale link retirement,

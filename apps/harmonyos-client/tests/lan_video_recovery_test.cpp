@@ -2489,6 +2489,86 @@ void TestDeferredIdrSourceAttributionAndLifecycle()
         static_cast<unsigned long long>(poll50_extra_rejects));
 }
 
+void TestLanFramePacerUsbAndWirelessJitter()
+{
+    const char *name = "LanFramePacer";
+    constexpr std::int64_t kPeriod120Ns = 8'333'333LL;
+    constexpr std::int64_t kSmooth75Ns = (kPeriod120Ns * 75) / 100;   // 6.25 ms
+    constexpr std::int64_t kCatchup45Ns = (kPeriod120Ns * 45) / 100;  // 3.75 ms
+    constexpr std::int64_t kUsb30Ns = (kPeriod120Ns * 30) / 100;      // 2.50 ms
+
+    // 1) Evenly spaced 120 Hz frames on LAN add 0 ms latency.
+    {
+        LanFramePacer pacer;
+        for (std::int64_t i = 0; i < 6; ++i) {
+            const std::int64_t now = 100'000'000LL + i * kPeriod120Ns;
+            const std::int64_t target =
+                pacer.NextRenderTargetNs(now, 120.0, /*lan_mode=*/true, 0);
+            Check(target == now, name, "evenly spaced LAN frame adds 0 ms latency");
+        }
+    }
+
+    // 2) Two-frame Wi-Fi burst arriving 0.5 ms apart at 120 Hz is spaced by
+    //    75% period (~6.25 ms) and never exceeds 1.0 period ahead of now_ns.
+    {
+        LanFramePacer pacer;
+        const std::int64_t t0 = 200'000'000LL;
+        const std::int64_t r0 =
+            pacer.NextRenderTargetNs(t0, 120.0, /*lan_mode=*/true, 1);
+        Check(r0 == t0, name, "first frame after reset renders immediately");
+
+        const std::int64_t t1 = t0 + 500'000LL;  // +0.5 ms
+        const std::int64_t r1 =
+            pacer.NextRenderTargetNs(t1, 120.0, /*lan_mode=*/true, 1);
+        Check(r1 == t0 + kSmooth75Ns, name,
+              "2-frame Wi-Fi burst spaced smoothly by 75% period");
+        Check(r1 - t1 <= kPeriod120Ns, name,
+              "LAN pacing delay strictly bounded to <= 1.0 period");
+    }
+
+    // 3) Deep backlog (queued_depth >= 3) switches to tight 45% catch-up pacing
+    //    capped at <= 0.5 period ahead so latency never accumulates.
+    {
+        LanFramePacer pacer;
+        const std::int64_t t0 = 300'000'000LL;
+        (void)pacer.NextRenderTargetNs(t0, 120.0, /*lan_mode=*/true, 3);
+        const std::int64_t t1 = t0 + 500'000LL;
+        const std::int64_t r1 =
+            pacer.NextRenderTargetNs(t1, 120.0, /*lan_mode=*/true, 3);
+        Check(r1 == t0 + kCatchup45Ns, name,
+              "deep backlog uses 45% catch-up spacing");
+        Check(r1 - t1 <= kPeriod120Ns / 2, name,
+              "catch-up pacing capped at <= 0.5 period ahead");
+    }
+
+    // 4) Stale target (> 4 * period elapsed) resets smoothly to now_ns.
+    {
+        LanFramePacer pacer;
+        const std::int64_t t0 = 400'000'000LL;
+        (void)pacer.NextRenderTargetNs(t0, 120.0, /*lan_mode=*/true, 0);
+        const std::int64_t t1 = t0 + 5 * kPeriod120Ns;
+        const std::int64_t r1 =
+            pacer.NextRenderTargetNs(t1, 120.0, /*lan_mode=*/true, 0);
+        Check(r1 == t1, name, "stale LAN target resets cleanly to now_ns");
+    }
+
+    // 5) USB mode preserves exact 30% anti-collapse step.
+    {
+        LanFramePacer pacer;
+        const std::int64_t t0 = 500'000'000LL;
+        const std::int64_t r0 =
+            pacer.NextRenderTargetNs(t0, 120.0, /*lan_mode=*/false, 0);
+        Check(r0 == t0, name, "USB first frame renders immediately");
+        const std::int64_t t1 = t0 + 500'000LL;
+        const std::int64_t r1 =
+            pacer.NextRenderTargetNs(t1, 120.0, /*lan_mode=*/false, 0);
+        Check(r1 == t0 + kUsb30Ns, name,
+              "USB mode preserves exact 30% anti-collapse spacing");
+        Check(r1 - t1 <= kPeriod120Ns / 2, name,
+              "USB pacing capped at <= 0.5 period ahead");
+    }
+}
+
 }  // namespace
 
 int main()
@@ -2513,6 +2593,7 @@ int main()
     TestIntegratedQueueOverflowDiagnosticsAndUsbIsolation();
     TestSameInstanceReopenCumulativeCountersAndRebuildRollback();
     TestDeferredIdrSourceAttributionAndLifecycle();
+    TestLanFramePacerUsbAndWirelessJitter();
 
     if (g_failures > 0) {
         std::printf("FAILED: %d assertion(s) failed\n", g_failures);

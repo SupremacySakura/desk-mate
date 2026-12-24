@@ -269,6 +269,17 @@ extension HostWindow {
                     primary: true
                 ) { retry() }
             }
+        } else if state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty && state.lan.usbTetherRndisDetected {
+            oneLineBanner(
+                tone: .warning,
+                text: "检测到 RNDIS USB 网络共享（macOS 原生仅支持 CDC NCM），可安装 TetherKit 并开启 DHCP 启用高速有线网络",
+                buttonTitle: "获取 TetherKit",
+                primary: false
+            ) {
+                if let url = URL(string: "https://github.com/XiaoMiku01/TetherKit") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
         }
     }
 

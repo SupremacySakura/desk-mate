@@ -34,7 +34,14 @@ SRC="${DM_WIN_SRC:-C:\\dm\\src}"
 SRC_SCP="${SRC//\\//}"
 UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
 
-SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes)
+SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=10)
+SSH_KEY="${DM_WIN_SSH_KEY:-}"
+if [[ -z "$SSH_KEY" && -f "$HOME/.ssh/windows_ed25519" ]]; then
+  SSH_KEY="$HOME/.ssh/windows_ed25519"
+fi
+if [[ -n "$SSH_KEY" ]]; then
+  SSH_OPTS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
+fi
 ARCHIVE=/tmp/dm-src.zip
 
 # Quote a string as a PowerShell single-quoted literal ('...').

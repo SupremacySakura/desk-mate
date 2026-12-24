@@ -127,6 +127,11 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   "$ROOT/apps/android-client/app/src/main/cpp/video_decoder.cpp" \
   -o "$BUILD/android-video-decoder-tests"
 
+LINK_FLAGS=()
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  LINK_FLAGS=(-framework IOKit -framework CoreFoundation)
+fi
+
 clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   -I"$ROOT/core/include" \
   -I"$ROOT/apps/common/include" \
@@ -137,6 +142,7 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
   "$ROOT/apps/android-client/app/src/main/cpp/accessory_io.cpp" \
   "$ROOT"/apps/common/src/*.cpp \
   "$ROOT"/core/src/*.cpp \
+  "${LINK_FLAGS[@]}" \
   -o "$BUILD/android-drawing-tablet-engine-tests"
 
 "$BUILD/android-drawing-tablet-engine-tests"

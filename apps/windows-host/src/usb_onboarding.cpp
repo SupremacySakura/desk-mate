@@ -885,11 +885,6 @@ bool is_adb_hdc_fastboot_triplet(
            iface.interface_protocol == 0x01U));
 }
 
-bool is_rndis_triplet(const UsbInterfaceDescriptorSummary& iface) noexcept {
-  return iface.interface_class == 0xE0U && iface.interface_subclass == 0x01U &&
-         iface.interface_protocol == 0x03U;
-}
-
 bool is_mtp_ptp_or_msc_triplet(
     const UsbInterfaceDescriptorSummary& iface) noexcept {
   return (iface.interface_class == 0x06U && iface.interface_subclass == 0x01U) ||
@@ -905,11 +900,49 @@ bool is_known_bluetooth_controller_vidpid(std::uint16_t vid,
 
 }  // namespace
 
+bool is_usb_network_triplet(
+    const UsbInterfaceDescriptorSummary& iface) noexcept {
+  const auto cls = iface.interface_class;
+  const auto sub = iface.interface_subclass;
+  const auto proto = iface.interface_protocol;
+  // CDC NCM (02/0D), CDC ECM (02/06), CDC EEM (02/0C).
+  if (cls == 0x02U && (sub == 0x0DU || sub == 0x06U || sub == 0x0CU)) {
+    return true;
+  }
+  // RNDIS (02/02/FF, E0/01/03, EF/04/01).
+  if ((cls == 0x02U && sub == 0x02U && proto == 0xFFU) ||
+      (cls == 0xE0U && sub == 0x01U && proto == 0x03U) ||
+      (cls == 0xEFU && sub == 0x04U && proto == 0x01U)) {
+    return true;
+  }
+  // Huawei/HiSilicon vendor USB tethering (FF/01/03, FF/02/03, FF/02/16,
+  // FF/03/16). Does not collide with ADB (FF/42/01), Fastboot (FF/42/03),
+  // HDC (FF/50/01), or AOA (FF/FF/00).
+  if (cls == 0xFFU && (((sub == 0x01U || sub == 0x02U) && proto == 0x03U) ||
+                       ((sub == 0x02U || sub == 0x03U) && proto == 0x16U))) {
+    return true;
+  }
+  return false;
+}
+
 AoaCandidateDecision evaluate_aoa_switch_candidate(
     const AoaCandidateDescriptor& descriptor) {
   AoaCandidateDecision decision;
   decision.is_known_mobile_vid =
       deskmate::platform::is_known_mobile_vendor(descriptor.vendor_id);
+
+  // Check USB network / tethering interfaces BEFORE already_accessory,
+  // adb_or_hdc, and known_mobile_vendor so composite USB-tethering devices are
+  // never hijacked by AOA switch or AOA accessory claim.
+  for (const auto& iface : descriptor.interfaces) {
+    if (is_usb_network_triplet(iface)) {
+      decision.is_usb_tether = true;
+      decision.allow_probe = false;
+      decision.allow_usbdk_takeover = false;
+      decision.reason = "usb_tethering_active";
+      return decision;
+    }
+  }
 
   if (deskmate::platform::is_aoa_accessory(descriptor.vendor_id,
                                            descriptor.product_id) ||
@@ -921,7 +954,6 @@ AoaCandidateDecision evaluate_aoa_switch_candidate(
 
   bool has_explicit_bt = false;
   bool has_any_wireless_class = (descriptor.device_class == 0xE0U);
-  bool has_rndis = false;
   bool has_mtp_or_msc = false;
   bool any_non_hid_or_hub = false;
 
@@ -943,9 +975,6 @@ AoaCandidateDecision evaluate_aoa_switch_candidate(
     if (iface.interface_class == 0xE0U) {
       has_any_wireless_class = true;
     }
-    if (is_rndis_triplet(iface)) {
-      has_rndis = true;
-    }
     if (is_mtp_ptp_or_msc_triplet(iface)) {
       has_mtp_or_msc = true;
     }
@@ -963,8 +992,7 @@ AoaCandidateDecision evaluate_aoa_switch_candidate(
     decision.reason = "bluetooth_or_wireless_controller";
     return decision;
   }
-  if (has_any_wireless_class && !decision.has_adb_or_hdc && !has_rndis &&
-      !has_mtp_or_msc) {
+  if (has_any_wireless_class && !decision.has_adb_or_hdc && !has_mtp_or_msc) {
     decision.is_wireless_or_bt = true;
     decision.reason = "wireless_controller_unverified";
     return decision;
@@ -1490,6 +1518,567 @@ void AoaCooldownTracker::clear() {
   protocol_failure_counts_.clear();
   suspected_labels_.clear();
   last_seen_ms_.clear();
+}
+
+namespace {
+
+std::string_view trim_sv(std::string_view sv) {
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+std::string normalize_firewall_path(std::string_view path) {
+  path = trim_sv(path);
+  if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
+    path.remove_prefix(1);
+    path.remove_suffix(1);
+  }
+  if (path.rfind("\\\\?\\", 0) == 0 || path.rfind("//?/", 0) == 0) {
+    path.remove_prefix(4);
+  }
+#ifdef _WIN32
+  std::string expanded_utf8;
+  if (path.find('%') != std::string_view::npos && !path.empty()) {
+    const std::wstring wide = utf8_to_wide_local(std::string(path));
+    if (!wide.empty()) {
+      const DWORD needed = ExpandEnvironmentStringsW(wide.c_str(), nullptr, 0);
+      if (needed > 1 && needed < 32768) {
+        std::wstring buf(static_cast<std::size_t>(needed), L'\0');
+        const DWORD written =
+            ExpandEnvironmentStringsW(wide.c_str(), buf.data(), needed);
+        if (written > 0 && written <= needed) {
+          expanded_utf8 = wide_to_utf8_local(buf.c_str());
+          path = expanded_utf8;
+        }
+      }
+    }
+  }
+#endif
+  std::string out;
+  out.reserve(path.size());
+  for (unsigned char ch : path) {
+    if (ch == '/') {
+      out.push_back('\\');
+    } else if (ch >= 'A' && ch <= 'Z') {
+      out.push_back(static_cast<char>(ch + ('a' - 'A')));
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+bool parse_port_u16(std::string_view sv, std::uint16_t& out) {
+  sv = trim_sv(sv);
+  if (sv.empty() || sv.size() > 5) {
+    return false;
+  }
+  std::uint32_t val = 0;
+  for (char ch : sv) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    val = val * 10U + static_cast<std::uint32_t>(ch - '0');
+    if (val > 65535U) {
+      return false;
+    }
+  }
+  if (val == 0U) {
+    return false;
+  }
+  out = static_cast<std::uint16_t>(val);
+  return true;
+}
+
+bool lport_token_matches(std::string_view token, std::uint16_t target) {
+  token = trim_sv(token);
+  if (token.empty()) {
+    return false;
+  }
+  const std::string low = to_lower_ascii(token);
+  if (low == "*" || low == "any") {
+    return true;
+  }
+  const std::size_t dash = token.find('-');
+  if (dash != std::string_view::npos) {
+    std::uint16_t lo = 0;
+    std::uint16_t hi = 0;
+    if (parse_port_u16(token.substr(0, dash), lo) &&
+        parse_port_u16(token.substr(dash + 1), hi)) {
+      return target >= lo && target <= hi;
+    }
+    return false;
+  }
+  std::uint16_t single = 0;
+  return parse_port_u16(token, single) && single == target;
+}
+
+bool lport_list_matches(const std::vector<std::string_view>& lport_values,
+                        std::uint16_t target) {
+  if (lport_values.empty()) {
+    return true;
+  }
+  for (std::string_view field : lport_values) {
+    std::size_t start = 0;
+    while (start <= field.size()) {
+      const std::size_t comma = field.find(',', start);
+      const std::string_view tok =
+          comma == std::string_view::npos ? field.substr(start)
+                                          : field.substr(start, comma - start);
+      if (lport_token_matches(tok, target)) {
+        return true;
+      }
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      start = comma + 1;
+    }
+  }
+  return false;
+}
+
+#ifdef _WIN32
+bool run_silent_command_checked(const std::wstring& exe_path,
+                                const std::wstring& args, DWORD timeout_ms,
+                                DWORD* exit_code_out = nullptr) {
+  if (exe_path.empty()) {
+    return false;
+  }
+  std::wstring cmdline = quote_arg_w(exe_path);
+  if (!args.empty()) {
+    cmdline += L" ";
+    cmdline += args;
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+  mutable_cmd.push_back(L'\0');
+  const BOOL ok = CreateProcessW(exe_path.c_str(), mutable_cmd.data(), nullptr,
+                                 nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                                 nullptr, &si, &pi);
+  if (!ok) {
+    return false;
+  }
+  const DWORD wait = WaitForSingleObject(pi.hProcess, timeout_ms);
+  DWORD code = 1;
+  if (wait == WAIT_OBJECT_0) {
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+  } else if (wait == WAIT_TIMEOUT) {
+    TerminateProcess(pi.hProcess, 1);
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (exit_code_out != nullptr) {
+    *exit_code_out = code;
+  }
+  return wait == WAIT_OBJECT_0 && code == 0;
+}
+
+std::wstring system_netsh_path_w() {
+  wchar_t sys_dir[MAX_PATH]{};
+  const UINT len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    std::wstring path(sys_dir, len);
+    if (!path.empty() && path.back() != L'\\') {
+      path.push_back(L'\\');
+    }
+    path += L"netsh.exe";
+    return path;
+  }
+  return L"netsh.exe";
+}
+
+bool parse_cli_port_u16(const char* raw, std::uint16_t& out) {
+  if (raw == nullptr || raw[0] == '\0') {
+    return false;
+  }
+  return parse_port_u16(std::string_view(raw), out);
+}
+#endif
+
+}  // namespace
+
+LanFirewallPublicCoverage evaluate_public_lan_firewall_rules(
+    const std::vector<std::string>& raw_rule_values,
+    std::string_view current_exe_path,
+    std::uint16_t tcp_port,
+    std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port) {
+  LanFirewallPublicCoverage cov{};
+  const std::string normalized_self = normalize_firewall_path(current_exe_path);
+
+  for (const std::string& raw : raw_rule_values) {
+    bool is_allow = false;
+    bool is_active = false;
+    bool is_in = false;
+    bool has_profile = false;
+    bool covers_public = false;
+    bool has_protocol = false;
+    bool matches_tcp = false;
+    bool matches_udp = false;
+    bool has_app = false;
+    bool app_matches = false;
+    bool has_svc = false;
+    std::vector<std::string_view> lport_values;
+
+    std::size_t pos = 0;
+    const std::string_view sv(raw);
+    while (pos < sv.size()) {
+      const std::size_t sep = sv.find('|', pos);
+      const std::string_view field =
+          sep == std::string_view::npos ? sv.substr(pos)
+                                        : sv.substr(pos, sep - pos);
+      pos = (sep == std::string_view::npos) ? sv.size() : sep + 1;
+
+      const std::size_t eq = field.find('=');
+      if (eq == std::string_view::npos) {
+        continue;
+      }
+      const std::string key = to_lower_ascii(trim_sv(field.substr(0, eq)));
+      const std::string_view val = trim_sv(field.substr(eq + 1));
+
+      if (key == "action") {
+        is_allow = (to_lower_ascii(val) == "allow");
+      } else if (key == "active") {
+        is_active = (to_lower_ascii(val) == "true");
+      } else if (key == "dir") {
+        is_in = (to_lower_ascii(val) == "in");
+      } else if (key == "profile") {
+        has_profile = true;
+        std::size_t p = 0;
+        while (p <= val.size()) {
+          const std::size_t comma = val.find(',', p);
+          const std::string tok = to_lower_ascii(trim_sv(
+              comma == std::string_view::npos ? val.substr(p)
+                                              : val.substr(p, comma - p)));
+          if (tok == "public" || tok == "any" || tok == "all") {
+            covers_public = true;
+          }
+          if (comma == std::string_view::npos) {
+            break;
+          }
+          p = comma + 1;
+        }
+      } else if (key == "protocol") {
+        has_protocol = true;
+        const std::string ptok = to_lower_ascii(val);
+        if (ptok == "6" || ptok == "tcp") {
+          matches_tcp = true;
+        } else if (ptok == "17" || ptok == "udp") {
+          matches_udp = true;
+        } else if (ptok.empty() || ptok == "*" || ptok == "any" ||
+                   ptok == "256") {
+          matches_tcp = true;
+          matches_udp = true;
+        }
+      } else if (key == "lport") {
+        if (!val.empty()) {
+          lport_values.push_back(val);
+        }
+      } else if (key == "app") {
+        if (!val.empty()) {
+          has_app = true;
+          const std::string normalized_app = normalize_firewall_path(val);
+          app_matches =
+              (!normalized_self.empty() && normalized_app == normalized_self);
+        }
+      } else if (key == "svc") {
+        if (!val.empty()) {
+          has_svc = true;
+        }
+      }
+    }
+
+    if (!is_allow || !is_active || !is_in || has_svc) {
+      continue;
+    }
+    if (has_profile && !covers_public) {
+      continue;
+    }
+    if (has_app && !app_matches) {
+      continue;
+    }
+    if (!has_protocol) {
+      matches_tcp = true;
+      matches_udp = true;
+    }
+
+    if (matches_tcp && lport_list_matches(lport_values, tcp_port)) {
+      cov.tcp_19820 = true;
+    }
+    if (matches_udp && lport_list_matches(lport_values, udp_video_port)) {
+      cov.udp_19821 = true;
+    }
+    if (matches_udp && lport_list_matches(lport_values, udp_discovery_port)) {
+      cov.udp_19822 = true;
+    }
+    if (cov.all_covered()) {
+      break;
+    }
+  }
+
+  return cov;
+}
+
+LanFirewallPublicCoverage query_public_lan_firewall_coverage(
+    std::uint16_t tcp_port,
+    std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port) {
+#ifdef _WIN32
+  // If Windows Firewall Public profile itself is disabled, do not false-alarm.
+  {
+    HKEY pub_key = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\"
+            L"FirewallPolicy\\PublicProfile",
+            0, KEY_READ, &pub_key) == ERROR_SUCCESS) {
+      DWORD enable_fw = 1;
+      DWORD type = 0;
+      DWORD size = sizeof(enable_fw);
+      const LONG qrc =
+          RegQueryValueExW(pub_key, L"EnableFirewall", nullptr, &type,
+                           reinterpret_cast<LPBYTE>(&enable_fw), &size);
+      RegCloseKey(pub_key);
+      if (qrc == ERROR_SUCCESS && type == REG_DWORD && enable_fw == 0) {
+        return LanFirewallPublicCoverage{true, true, true};
+      }
+    }
+  }
+
+  wchar_t exe_buf[MAX_PATH]{};
+  const DWORD exe_len = GetModuleFileNameW(
+      nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+  const std::string current_exe =
+      (exe_len > 0 && exe_len < std::size(exe_buf))
+          ? wide_to_utf8_local(exe_buf)
+          : std::string{};
+
+  HKEY rules_key = nullptr;
+  if (RegOpenKeyExW(
+          HKEY_LOCAL_MACHINE,
+          L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\"
+          L"FirewallPolicy\\FirewallRules",
+          0, KEY_READ, &rules_key) != ERROR_SUCCESS) {
+    return LanFirewallPublicCoverage{true, true, true};
+  }
+
+  std::vector<std::string> rules;
+  std::vector<wchar_t> name_buf(512);
+  std::vector<BYTE> data_buf(4096);
+  DWORD index = 0;
+  for (;;) {
+    DWORD name_len = static_cast<DWORD>(name_buf.size());
+    DWORD data_len = static_cast<DWORD>(data_buf.size());
+    DWORD type = 0;
+    const LONG rc = RegEnumValueW(rules_key, index, name_buf.data(), &name_len,
+                                  nullptr, &type, data_buf.data(), &data_len);
+    if (rc == ERROR_NO_MORE_ITEMS) {
+      break;
+    }
+    if (rc == ERROR_MORE_DATA) {
+      if (name_len + 1 > name_buf.size()) {
+        name_buf.resize(static_cast<std::size_t>(name_len) + 64);
+      }
+      if (data_len + sizeof(wchar_t) > data_buf.size()) {
+        data_buf.resize(static_cast<std::size_t>(data_len) + 1024);
+      }
+      continue;
+    }
+    ++index;
+    if (rc != ERROR_SUCCESS) {
+      continue;
+    }
+    if ((type == REG_SZ || type == REG_EXPAND_SZ) && data_len >= sizeof(wchar_t)) {
+      const std::size_t wchar_count = data_len / sizeof(wchar_t);
+      std::wstring val(reinterpret_cast<const wchar_t*>(data_buf.data()),
+                       wchar_count);
+      while (!val.empty() && val.back() == L'\0') {
+        val.pop_back();
+      }
+      if (!val.empty()) {
+        rules.push_back(wide_to_utf8_local(val.c_str()));
+      }
+    }
+  }
+  RegCloseKey(rules_key);
+
+  return evaluate_public_lan_firewall_rules(rules, current_exe, tcp_port,
+                                            udp_video_port,
+                                            udp_discovery_port);
+#else
+  (void)tcp_port;
+  (void)udp_video_port;
+  (void)udp_discovery_port;
+  return LanFirewallPublicCoverage{true, true, true};
+#endif
+}
+
+bool apply_lan_firewall_rules_direct(
+    std::uint16_t tcp_port, std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port, std::string& message_out) {
+#ifdef _WIN32
+  wchar_t exe_buf[MAX_PATH]{};
+  const DWORD exe_len = GetModuleFileNameW(
+      nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+  if (exe_len == 0 || exe_len >= std::size(exe_buf)) {
+    message_out = "无法获取当前程序路径，防火墙规则未更新。";
+    return false;
+  }
+  const std::wstring exe_path(exe_buf, exe_len);
+  const std::wstring netsh = system_netsh_path_w();
+
+  struct FirewallRuleSpec {
+    const wchar_t* name;
+    const wchar_t* protocol;
+    std::uint16_t port;
+  };
+  const FirewallRuleSpec specs[3]{
+      {L"DeskMate LAN Control (TCP 19820)", L"TCP", tcp_port},
+      {L"DeskMate LAN Video (UDP 19821)", L"UDP", udp_video_port},
+      {L"DeskMate LAN Discovery (UDP 19822)", L"UDP", udp_discovery_port},
+  };
+
+  bool all_ok = true;
+  for (const auto& spec : specs) {
+    // Delete any stale rule with this name first (including old Private-only
+    // rules or rules pointing at a different exe path).
+    const std::wstring del_args =
+        std::wstring(L"advfirewall firewall delete rule name=") +
+        quote_arg_w(spec.name);
+    (void)run_silent_command_checked(netsh, del_args, 10000);
+
+    const std::wstring add_args =
+        std::wstring(L"advfirewall firewall add rule name=") +
+        quote_arg_w(spec.name) + L" dir=in action=allow program=" +
+        quote_arg_w(exe_path) + L" protocol=" + spec.protocol +
+        L" localport=" + std::to_wstring(spec.port) +
+        L" profile=any enable=yes";
+    DWORD add_rc = 1;
+    if (!run_silent_command_checked(netsh, add_args, 10000, &add_rc)) {
+      all_ok = false;
+    }
+  }
+
+  if (all_ok) {
+    message_out = "已在 Windows 防火墙（含公用网络/USB 共享网络）放行本程序端口。";
+  } else {
+    message_out = "添加 Windows 防火墙规则失败，请确认管理员权限或安全软件拦截。";
+  }
+  return all_ok;
+#else
+  (void)tcp_port;
+  (void)udp_video_port;
+  (void)udp_discovery_port;
+  message_out = "non-Windows stub";
+  return false;
+#endif
+}
+
+bool ensure_lan_firewall_rules_elevated(
+    std::uint16_t tcp_port, std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port, std::string& message_out) {
+#ifdef _WIN32
+  wchar_t exe_path[MAX_PATH]{};
+  const DWORD exe_len = GetModuleFileNameW(
+      nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
+  if (exe_len == 0 || exe_len >= std::size(exe_path)) {
+    message_out = "无法获取当前程序路径，无法发起提权放行。";
+    return false;
+  }
+
+  const std::wstring params =
+      L"--ensure-lan-firewall --tcp-port " + std::to_wstring(tcp_port) +
+      L" --udp-video-port " + std::to_wstring(udp_video_port) +
+      L" --udp-discovery-port " + std::to_wstring(udp_discovery_port);
+
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.lpVerb = L"runas";
+  sei.lpFile = exe_path;
+  sei.lpParameters = params.c_str();
+  sei.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&sei)) {
+    if (GetLastError() == ERROR_CANCELLED) {
+      message_out = "已取消管理员授权，防火墙规则未更新。";
+    } else {
+      message_out = "请求管理员权限失败，防火墙规则未更新。";
+    }
+    return false;
+  }
+
+  DWORD exit_code = 1;
+  if (sei.hProcess != nullptr) {
+    const DWORD wait = WaitForSingleObject(sei.hProcess, 20000);
+    if (wait == WAIT_OBJECT_0) {
+      (void)GetExitCodeProcess(sei.hProcess, &exit_code);
+    } else if (wait == WAIT_TIMEOUT) {
+      exit_code = 1;
+    }
+    CloseHandle(sei.hProcess);
+  }
+
+  if (exit_code == 0) {
+    const auto cov = query_public_lan_firewall_coverage(
+        tcp_port, udp_video_port, udp_discovery_port);
+    if (cov.all_covered()) {
+      message_out = "已放行公用网络防火墙入站规则（TCP " +
+                    std::to_string(tcp_port) + " / UDP " +
+                    std::to_string(udp_video_port) + "、" +
+                    std::to_string(udp_discovery_port) + "）。";
+      return true;
+    }
+    message_out = "防火墙规则已写入，但自检仍未全部生效，请检查第三方安全软件。";
+    return false;
+  }
+
+  message_out = "写入 Windows 防火墙规则失败，请重试或手动放行。";
+  return false;
+#else
+  (void)tcp_port;
+  (void)udp_video_port;
+  (void)udp_discovery_port;
+  message_out = "non-Windows stub";
+  return false;
+#endif
+}
+
+int run_elevated_ensure_lan_firewall_cli(int argc, char** argv) {
+#ifdef _WIN32
+  std::uint16_t tcp_port = 19820;
+  std::uint16_t udp_video_port = 19821;
+  std::uint16_t udp_discovery_port = 19822;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--tcp-port" && i + 1 < argc) {
+      (void)parse_cli_port_u16(argv[++i], tcp_port);
+    } else if (arg == "--udp-video-port" && i + 1 < argc) {
+      (void)parse_cli_port_u16(argv[++i], udp_video_port);
+    } else if (arg == "--udp-discovery-port" && i + 1 < argc) {
+      (void)parse_cli_port_u16(argv[++i], udp_discovery_port);
+    }
+  }
+  std::string msg;
+  return apply_lan_firewall_rules_direct(tcp_port, udp_video_port,
+                                         udp_discovery_port, msg)
+             ? 0
+             : 1;
+#else
+  (void)argc;
+  (void)argv;
+  return 1;
+#endif
 }
 
 }  // namespace deskmate::windows

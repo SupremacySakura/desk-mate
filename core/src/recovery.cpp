@@ -65,6 +65,15 @@ void DeviceRecoveryGate::accept_unsolicited_recovery(
   next_retry_ns_.reset();
 }
 
+bool DeviceRecoveryGate::acknowledge_external_recovery() noexcept {
+  if (!gated_) {
+    return false;
+  }
+  gated_ = false;
+  next_retry_ns_.reset();
+  return true;
+}
+
 void DeviceRecoveryGate::reset() noexcept {
   gated_ = false;
   recovery_id_.reset();

@@ -51,7 +51,9 @@ class WinSockScope {
 struct LocalLanInterface {
   std::string name;
   std::string ipv4;
-  int priority{0};  // Higher is better: RFC1918 (300) > CGNAT (200) > LinkLocal (100).
+  int priority{0};  // Higher is better: RFC1918 (300..320) > USB tether (250) > CGNAT (200) > LinkLocal (100).
+  bool is_usb_tether{false};
+  std::string ipv4_mask{};  // Optional dotted-quad netmask (empty => /24 fallback).
 
   friend bool operator==(const LocalLanInterface&,
                          const LocalLanInterface&) = default;
@@ -64,11 +66,40 @@ struct LocalLanInterfaces {
 
 // Enumerates UP, non-loopback local IPv4 interfaces validated via
 // `deskmate::lan::validate_lan_address(ip, false)` and sorted by priority:
-// RFC1918 (192.168/16, 10/8, 172.16-31/12) > CGNAT (100.64/10) > Link-Local (169.254/16).
+// RFC1918 (192.168/16, 10/8, 172.16-31/12) > USB tether (250) > CGNAT (100.64/10) > Link-Local (169.254/16).
+// Active USB CDC-NCM / RNDIS / ECM / USB-Ethernet interfaces are always included
+// so LAN discovery probes automatically cover IP-over-USB subnets.
 [[nodiscard]] LocalLanInterfaces enumerate_local_lan_ipv4();
 
 // Computes priority tier for an IPv4 address string (0 if not private LAN).
 [[nodiscard]] int lan_ipv4_priority(std::string_view ipv4) noexcept;
+
+// Returns true if `if_name` / `ipv4` represents a USB CDC-NCM / RNDIS / ECM /
+// USB-Ethernet or USB tethering network interface.
+[[nodiscard]] bool is_usb_network_interface(std::string_view if_name,
+                                            std::string_view ipv4) noexcept;
+
+// Returns true if `peer_ip` shares a subnet (using `ipv4_mask` when present,
+// or /24 fallback when empty) with any `is_usb_tether` candidate in
+// `local_ifaces`. Loopback is NOT treated as USB network here so unit tests on
+// 127.0.0.1 are never misclassified; use `is_local_usb_tunnel_peer()` when
+// checking explicit HDC/ADB port forwards.
+[[nodiscard]] bool is_peer_on_usb_network(
+    std::string_view peer_ip, const LocalLanInterfaces& local_ifaces) noexcept;
+
+// Parses Linux `/proc/net/arp` text and returns deduplicated active (ATF_COM
+// 0x2, non-zero MAC) private IPv4 peers on USB tethering interfaces/subnets.
+[[nodiscard]] std::vector<std::string> parse_proc_net_arp_usb_peers(
+    std::string_view arp_text, const LocalLanInterfaces& local_ifaces);
+
+// Reads `/proc/net/arp` on Linux/HarmonyOS/Android and returns active USB
+// tethering peer IPv4 addresses (returns empty vector on error or other OSes).
+[[nodiscard]] std::vector<std::string> enumerate_active_usb_arp_peers(
+    const LocalLanInterfaces& local_ifaces);
+
+// Returns true if `peer_ip` is the IPv4 loopback address used for explicit
+// local HDC/ADB port-forward tunnels (127.0.0.1).
+[[nodiscard]] bool is_local_usb_tunnel_peer(std::string_view peer_ip) noexcept;
 
 // Maps a platform socket errno / WSA error code from TCP connect into a
 // normalized short diagnostic token (e.g. connect_refused, connect_unreachable,

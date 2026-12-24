@@ -163,6 +163,31 @@ bool has_aoa_bulk_interface(libusb_device* device) {
   return matched;
 }
 
+bool has_usb_network_interface(libusb_device* device) {
+  libusb_config_descriptor* config = nullptr;
+  int rc = libusb_get_active_config_descriptor(device, &config);
+  if (rc != LIBUSB_SUCCESS) {
+    rc = libusb_get_config_descriptor(device, 0, &config);
+  }
+  if (rc != LIBUSB_SUCCESS || config == nullptr) {
+    return false;
+  }
+  bool matched = false;
+  for (std::uint8_t i = 0; i < config->bNumInterfaces && !matched; ++i) {
+    const auto& iface = config->interface[i];
+    for (int alt = 0; alt < iface.num_altsetting; ++alt) {
+      const auto& d = iface.altsetting[alt];
+      if (is_usb_network_triplet(UsbInterfaceDescriptorSummary{
+              d.bInterfaceClass, d.bInterfaceSubClass, d.bInterfaceProtocol})) {
+        matched = true;
+        break;
+      }
+    }
+  }
+  libusb_free_config_descriptor(config);
+  return matched;
+}
+
 std::string describe_interfaces(libusb_device* device) {
   libusb_config_descriptor* config = nullptr;
   int rc = libusb_get_active_config_descriptor(device, &config);
@@ -627,8 +652,7 @@ void probe_windows_pnp_aoa(std::string& summary_out, bool& driver_missing_out,
             "检测到 Windows USB 配件节点 " + id_utf8 + "（当前驱动：" +
             (service.empty() ? "未安装" : service) + "，错误码 " +
             std::to_string(problem_code) +
-            "），libusb 无法直接读写。请用 Zadig 为 Android Accessory "
-            "(18D1:2D0x / Interface 0) 安装 WinUSB 驱动，或安装 UsbDk 后点击重试。";
+            "）。Windows 不再强制安装 AOA/WinUSB/UsbDk 驱动：推荐在手机/平板中开启「USB 网络共享」，免驱即可高速直连；仅在使用传统 USB AOA 时才需绑定 WinUSB 或安装 UsbDk。";
       }
     }
   }
@@ -781,6 +805,7 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
     const std::unordered_set<std::uint16_t>& owned_bus_addrs) {
   std::vector<ScannedUsbDevice> results;
   if (context_ == nullptr) {
+    usb_tether_device_present_.store(false, std::memory_order_release);
     return results;
   }
   libusb_device** devices = nullptr;
@@ -788,10 +813,38 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
   if (count < 0) {
     return results;
   }
+  bool saw_usb_tether = false;
+  std::unordered_set<std::string> current_usb_tether_instances;
   for (ssize_t index = 0; index < count; ++index) {
     libusb_device* device = devices[index];
     libusb_device_descriptor descriptor{};
     if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS) {
+      continue;
+    }
+    const std::uint8_t bus = libusb_get_bus_number(device);
+    const std::uint8_t addr = libusb_get_device_address(device);
+    const std::string port_path = port_path_for(device, bus);
+    if (has_usb_network_interface(device)) {
+      saw_usb_tether = true;
+      char instance_buf[96]{};
+      std::snprintf(instance_buf, sizeof(instance_buf), "%04x:%04x@%s",
+                    descriptor.idVendor, descriptor.idProduct,
+                    !port_path.empty()
+                        ? port_path.c_str()
+                        : (std::to_string(bus) + ":" + std::to_string(addr))
+                              .c_str());
+      const std::string instance_key(instance_buf);
+      current_usb_tether_instances.insert(instance_key);
+      bool should_log = false;
+      {
+        std::lock_guard lock(cache_mutex_);
+        should_log = logged_usb_tether_instances_.insert(instance_key).second;
+      }
+      if (should_log) {
+        emit_log("[discovery] skipping AOA switch/claim for USB-tethered device " +
+                 instance_key + " (if=" + describe_interfaces(device) +
+                 "), using native IP-over-USB");
+      }
       continue;
     }
     const bool accessory =
@@ -894,6 +947,18 @@ std::vector<ScannedUsbDevice> LibusbAoaDiscovery::scan_all_devices(
     results.push_back(std::move(entry));
   }
   libusb_free_device_list(devices, 1);
+  usb_tether_device_present_.store(saw_usb_tether, std::memory_order_release);
+  {
+    std::lock_guard lock(cache_mutex_);
+    for (auto it = logged_usb_tether_instances_.begin();
+         it != logged_usb_tether_instances_.end();) {
+      if (current_usb_tether_instances.count(*it) == 0) {
+        it = logged_usb_tether_instances_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 
   // Deduplicate composite Windows USB nodes that expose the same physical
   // device multiple times in one scan pass (e.g. same port_path or serial).
@@ -1109,9 +1174,9 @@ bool LibusbAoaDiscovery::trigger_aoa_switch(
   }
   if (outcome.driver_missing) {
     driver_missing_out = true;
-    error = "无法打开待切换 USB 设备（" +
+    error = "可选 USB AOA 通道暂时无法打开（" +
             detail::libusb_text(outcome.final_open_rc) +
-            "）：请在手机上开启「USB 调试」并切回传输文件/仅充电，或一键安装 UsbDk 驱动实现免调试连接";
+            "）。Windows 不再强制安装驱动：推荐在手机/平板中开启「USB 网络共享」免驱高速直连；如需传统 USB AOA，请开启「USB 调试」或可选安装 UsbDk 驱动";
     emit_log("[discovery] switch backoff branch=driver_open_error key=" +
              outcome.pre_key + " rc=" + std::to_string(outcome.final_open_rc) +
              " cooldown_ms=" + std::to_string(outcome.backoff_ms));
@@ -1180,6 +1245,9 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
     if (libusb_get_device_descriptor(device, &desc) != LIBUSB_SUCCESS) {
       continue;
     }
+    if (has_usb_network_interface(device)) {
+      continue;
+    }
     const bool is_acc =
         deskmate::platform::is_aoa_accessory(desc.idVendor, desc.idProduct) ||
         (desc.idVendor == deskmate::platform::kHdcVendorId &&
@@ -1233,10 +1301,9 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
       if (!in_pnp_grace()) {
         driver_missing_out = true;
       }
-      error = "Windows 尚未为 AOA 配件 (" + vid_pid + ") 绑定 WinUSB 驱动（" +
+      error = "可选 USB AOA 配件 (" + vid_pid + ") 尚未绑定 WinUSB 驱动（" +
               detail::libusb_text(open_rc) +
-              "）。请使用 Zadig 为 Google/Android Accessory 接口安装 "
-              "WinUSB，或安装 UsbDk。";
+              "）。Windows 不再强制安装驱动：推荐在手机/平板中开启「USB 网络共享」免驱直连；如需传统 USB AOA，再可选绑定 WinUSB 或安装 UsbDk。";
     } else {
       error = "libusb_open accessory (" + vid_pid +
               ") failed: " + detail::libusb_text(open_rc);
@@ -1302,10 +1369,10 @@ std::unique_ptr<LinkTransport> LibusbAoaDiscovery::open_accessory(
       if (!in_pnp_grace()) {
         driver_missing_out = true;
       }
-      error = "Windows 无法认领 AOA 接口 (" + vid_pid +
+      error = "可选 USB AOA 接口 (" + vid_pid +
               " if=" + std::to_string(pair.interface_number) + ", " +
               detail::libusb_text(claim) +
-              ")：请用 Zadig 为该接口安装 WinUSB 驱动或安装 UsbDk。";
+              ") 尚未绑定 WinUSB 驱动。推荐使用免驱「USB 网络共享」；如需传统 USB AOA，再可选绑定 WinUSB 或安装 UsbDk。";
     } else {
       error = "libusb_claim_interface(" + vid_pid +
               " if=" + std::to_string(pair.interface_number) +
@@ -1393,6 +1460,7 @@ bool LibusbAoaDiscovery::is_accessory_present(
     }
     libusb_device_descriptor desc{};
     if (libusb_get_device_descriptor(dev, &desc) == LIBUSB_SUCCESS &&
+        !has_usb_network_interface(dev) &&
         (deskmate::platform::is_aoa_accessory(desc.idVendor, desc.idProduct) ||
          (desc.idVendor == deskmate::platform::kHdcVendorId &&
           has_aoa_bulk_interface(dev)))) {

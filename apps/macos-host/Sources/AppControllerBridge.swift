@@ -9,6 +9,10 @@ private struct BridgeLanStatusSnapshot: Decodable {
     let discoveryPort: Int?
     let localIp: String
     let localIps: [String]?
+    let usbIps: [String]?
+    let localInterfaces: [LocalLanInterfaceState]?
+    let usbTetherDeviceDetected: Bool?
+    let usbTetherRndisDetected: Bool?
     let hostName: String?
     let hostFingerprint: String
     let pin: String
@@ -253,6 +257,10 @@ extension AppController {
         state.localIp = decoded.localIp
         let candidateIps = decoded.localIps ?? []
         state.localIps = candidateIps.isEmpty ? (decoded.localIp.isEmpty ? [] : [decoded.localIp]) : candidateIps
+        state.usbIps = decoded.usbIps ?? []
+        state.localInterfaces = decoded.localInterfaces ?? []
+        state.usbTetherDeviceDetected = decoded.usbTetherDeviceDetected ?? false
+        state.usbTetherRndisDetected = decoded.usbTetherRndisDetected ?? false
         state.hostFingerprint = decoded.hostFingerprint
         state.pin = decoded.pin
         state.pinLocked = decoded.pinLocked
@@ -738,9 +746,10 @@ extension AppController {
             let capStats = channel.capture?.statsSnapshot()
             let capDetail = capStats.map {
                 String(
-                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d(win=%d,last=%d) encDrop=%d skip=%d winFps=%.1f gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
+                    format: "capTarget=%.2fHz recv=%d idle=%d enc=%d kf=%d(win=%d,last=%d) encDrop=%d skip=%d winFps=%.1f encMs=%.1f(sub=%.1f,max=%.1f) gapMs=%.1f/%.1f/%.1f targetMbps=%.1f color=%@",
                     $0.targetFrameRate, $0.receivedFrames, $0.idlePacedFrames, $0.encodedFrames, $0.keyframeCount, $0.windowKeyframes, $0.lastCompletedWindowKeyframes,
                     $0.encoderDroppedFrames, $0.skippedStatusFrames, $0.windowFps,
+                    $0.encodeAvgMs, $0.encodeSubmitAvgMs, $0.encodeMaxMs,
                     $0.windowMinGapMs, $0.windowAvgGapMs, $0.windowMaxGapMs, $0.targetBitrateMbps,
                     $0.effectiveColorSpaceLabel
                 )
@@ -914,10 +923,20 @@ extension AppController {
                 channelDiagnostics += " captureError=\(capErr)"
             }
         }
-        let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)")
+        let ifacesText = view.lan.localInterfaces.map { iface in
+            "\(iface.name)=\(iface.ip)\(iface.isUsb ? "(USB网卡)" : "")"
+        }.joined(separator: ", ")
+        var usbTetherDiag = ""
+        if view.lan.usbTetherDeviceDetected && view.lan.usbIps.isEmpty {
+            usbTetherDiag = "\nUSB共享网络：已检测到设备开启USB网络共享，但macOS尚未分配USB网卡IP"
+            if view.lan.usbTetherRndisDetected {
+                usbTetherDiag += "（检测到RNDIS接口，macOS原生仅支持CDC NCM，请切换NCM或使用TetherKit并开启DHCP获取IP）"
+            }
+        }
+        let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)") + (ifacesText.isEmpty ? "" : "\n本机网卡：\(ifacesText)") + usbTetherDiag
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
-            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
+            "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，HEVC 4:4:4 硬件编码=\(VideoEncoderCore.supportsHardwareHevc444())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
 
         if windowModel.state != view {
             windowModel.state = view
@@ -1299,7 +1318,7 @@ extension AppController {
             channel.lastReportedEncoded = encoded
             let stats = capture.statsSnapshot()
             NSLog(
-                "DeskMate: [link %llu] target=%.2fHz captured=%d idle=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
+                "DeskMate: [link %llu] target=%.2fHz captured=%d idle=%d encoded=%d kf=%d encDrop=%d skip=%d fps=%d (win=%.1f) encMs=%.1f(sub=%.1f,max=%.1f) gapMs=%.1f/%.1f/%.1f bitrate=%.1fMbps",
                 channel.linkID,
                 stats.targetFrameRate,
                 stats.receivedFrames,
@@ -1310,6 +1329,9 @@ extension AppController {
                 stats.skippedStatusFrames,
                 channel.liveFps,
                 stats.windowFps,
+                stats.encodeAvgMs,
+                stats.encodeSubmitAvgMs,
+                stats.encodeMaxMs,
                 stats.windowMinGapMs,
                 stats.windowAvgGapMs,
                 stats.windowMaxGapMs,

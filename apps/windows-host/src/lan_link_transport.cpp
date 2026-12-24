@@ -8,12 +8,13 @@ LanLinkTransport::LanLinkTransport(
     std::unique_ptr<deskmate::platform::TcpByteIo> tcp_io,
     std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io,
     std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_video,
-    std::string peer_ip, std::string peer_fingerprint)
+    std::string peer_ip, std::string peer_fingerprint, bool is_usb_ip)
     : tcp_io_(std::move(tcp_io)),
       encrypted_io_(std::move(encrypted_io)),
       udp_video_(std::move(udp_video)),
       peer_ip_(std::move(peer_ip)),
       peer_fingerprint_(std::move(peer_fingerprint)),
+      is_usb_ip_(is_usb_ip),
       alive_(tcp_io_ != nullptr && tcp_io_->is_open() &&
              encrypted_io_ != nullptr) {}
 
@@ -127,10 +128,10 @@ std::string LanLinkTransport::usb_speed_label() const {
   if (udp_video_ != nullptr) {
     const auto m = udp_video_->metrics();
     if (m.udp_bound && !m.fallback_tcp) {
-      return "LAN UDP+FEC";
+      return is_usb_ip_ ? "USB 共享网络 (UDP+FEC)" : "LAN UDP+FEC";
     }
   }
-  return "LAN TCP";
+  return is_usb_ip_ ? "USB 共享网络 (TCP)" : "LAN TCP";
 }
 
 deskmate::platform::LanLinkMetrics LanLinkTransport::lan_metrics() const {

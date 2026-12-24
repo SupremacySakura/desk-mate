@@ -38,6 +38,53 @@ bool has_adb_or_hdc_interface_info(
   return false;
 }
 
+bool has_rndis_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept {
+  for (const auto &iface : ifaces) {
+    // RNDIS over Communications (02/02/FF), Wireless Controller (E0/01/03),
+    // Miscellaneous (EF/04/01), or Huawei/HiSilicon vendor RNDIS (FF/01/03,
+    // FF/02/03).
+    if ((iface.cls == 0x02 && iface.sub_cls == 0x02 && iface.proto == 0xFF) ||
+        (iface.cls == 0xE0 && iface.sub_cls == 0x01 && iface.proto == 0x03) ||
+        (iface.cls == 0xEF && iface.sub_cls == 0x04 && iface.proto == 0x01) ||
+        (iface.cls == 0xFF && (iface.sub_cls == 0x01 || iface.sub_cls == 0x02) &&
+         iface.proto == 0x03)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_usb_network_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept {
+  if (has_rndis_interface_info(ifaces)) {
+    return true;
+  }
+  for (const auto &iface : ifaces) {
+    // CDC NCM: 02/0D
+    if (iface.cls == 0x02 && iface.sub_cls == 0x0D) {
+      return true;
+    }
+    // CDC ECM: 02/06
+    if (iface.cls == 0x02 && iface.sub_cls == 0x06) {
+      return true;
+    }
+    // CDC EEM: 02/0C (typically proto 0x07)
+    if (iface.cls == 0x02 && iface.sub_cls == 0x0C) {
+      return true;
+    }
+    // Huawei/HiSilicon vendor-specific USB tethering interfaces (FF/02/16,
+    // FF/03/16). Does not collide with ADB (FF/42/01), Fastboot (FF/42/03),
+    // HDC (FF/50/01), or AOA (FF/FF/00).
+    if (iface.cls == 0xFF &&
+        (iface.sub_cls == 0x02 || iface.sub_cls == 0x03) &&
+        iface.proto == 0x16) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool has_aoa_bulk_interface_info(
     std::span<const InterfaceInfo> ifaces) noexcept {
   for (const auto &iface : ifaces) {
@@ -77,6 +124,9 @@ bool is_non_mobile_peripheral_info(
 
 bool is_accessory_info(std::uint16_t vendor_id, std::uint16_t product_id,
                        std::span<const InterfaceInfo> ifaces) noexcept {
+  if (has_usb_network_interface_info(ifaces)) {
+    return false;
+  }
   return is_accessory(vendor_id, product_id) ||
          (vendor_id == kHdcVendorId && has_aoa_bulk_interface_info(ifaces));
 }
@@ -85,6 +135,9 @@ bool is_aoa_switch_candidate_info(
     std::uint16_t vendor_id, std::uint16_t product_id,
     std::uint8_t device_class, std::span<const InterfaceInfo> ifaces) noexcept {
   if (is_accessory_info(vendor_id, product_id, ifaces)) {
+    return false;
+  }
+  if (has_usb_network_interface_info(ifaces)) {
     return false;
   }
   if (is_hdc_device(vendor_id, product_id)) {
@@ -634,12 +687,6 @@ bool select_bulk_endpoints_info(std::span<const InterfaceInfo> ifaces,
 
 bool is_accessory_device(libusb_device *device,
                          const libusb_device_descriptor &desc) {
-  if (is_accessory(desc.idVendor, desc.idProduct)) {
-    return true;
-  }
-  if (desc.idVendor != kHdcVendorId) {
-    return false;
-  }
   const auto ifaces = read_interface_infos(device);
   return is_accessory_info(desc.idVendor, desc.idProduct, ifaces);
 }

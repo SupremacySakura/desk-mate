@@ -47,6 +47,10 @@ class HostSession {
   [[nodiscard]] ClientPlatform peer_platform() const;
   [[nodiscard]] const std::optional<SchedulerIdrRequest>& pending_idr_request()
       const;
+  // Marks a pending peer recovery IDR as satisfied after it was delivered
+  // directly over an authenticated external transport (e.g. LAN UDP+FEC).
+  [[nodiscard]] bool acknowledge_external_recovery_idr(
+      std::uint32_t recovery_id);
   [[nodiscard]] const std::optional<SchedulerRecoveryCompletion>&
   last_recovery_completion() const;
   [[nodiscard]] SchedulerRecoveryStats recovery_stats() const;
@@ -212,6 +216,9 @@ class DeviceSession {
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();
+  // Clears recovery gating after an authenticated external transport
+  // (e.g. LAN UDP+FEC) delivers a recovery IDR keyframe.
+  [[nodiscard]] bool acknowledge_external_recovery_idr();
   [[nodiscard]] SessionCommandStatus request_clock_sync();
   [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const;
   [[nodiscard]] bool recovery_gated() const;

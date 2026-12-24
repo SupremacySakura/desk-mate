@@ -1166,17 +1166,55 @@ void SessionLink::pump() {
     bool sent_via_lan_udp = false;
     bool lan_fallback_attempted = false;
     if (lan_udp != nullptr) {
-      const auto outcome = lan_udp->try_send_session_frame(
-          *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
-      if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
-        sent_via_lan_udp = true;
-        sent_.fetch_add(1, std::memory_order_relaxed);
-        if (frame.keyframe) {
+      const auto& active_stream = session_->active_video_stream();
+      const auto pending_idr = session_->pending_idr_request();
+      const auto before_metrics = lan_udp->metrics();
+      const bool target_udp_ready =
+          before_metrics.udp_bound && !before_metrics.fallback_tcp;
+      const bool stream_ready_for_udp =
+          session_->state() == deskmate::protocol::SessionState::Streaming &&
+          active_stream.has_value() && session_->pending_video_bytes() == 0 &&
+          before_metrics.diag_video_stream_id != 0 &&
+          active_stream->video_stream_id == before_metrics.diag_video_stream_id;
+      // Pure-UDP recovery IDR fast path (aligned with macOS Host): when UDP is
+      // bound and healthy, drop P-frames while awaiting recovery IDR to avoid
+      // TCP fallback stalls and deliver the recovery IDR directly over UDP+FEC.
+      if (pending_idr.has_value() && target_udp_ready && stream_ready_for_udp) {
+        if (!frame.keyframe) {
+          idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
+          local_keyframe_source_.store(
+              deskmate::platform::RecoveryRequestSource::PeerRequest,
+              std::memory_order_release);
+          local_keyframe_pending_.store(true, std::memory_order_release);
+          continue;
+        }
+        const auto recovery_outcome = lan_udp->send_video_frame(
+            frame.bytes, frame.pts_us, /*is_keyframe=*/true,
+            /*is_recovery_idr=*/true, now_ns);
+        if (recovery_outcome ==
+            deskmate::platform::LanVideoSendOutcome::UdpSent) {
+          (void)session_->acknowledge_external_recovery_idr(
+              pending_idr->recovery_id);
+          sent_via_lan_udp = true;
+          sent_.fetch_add(1, std::memory_order_relaxed);
           drop_until_keyframe_.store(false, std::memory_order_release);
           last_local_idr_request_ns_.store(0, std::memory_order_release);
+        } else {
+          lan_fallback_attempted = true;
         }
       } else {
-        lan_fallback_attempted = true;
+        const auto outcome = lan_udp->try_send_session_frame(
+            *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
+        if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
+          sent_via_lan_udp = true;
+          sent_.fetch_add(1, std::memory_order_relaxed);
+          if (frame.keyframe) {
+            drop_until_keyframe_.store(false, std::memory_order_release);
+            last_local_idr_request_ns_.store(0, std::memory_order_release);
+          }
+        } else {
+          lan_fallback_attempted = true;
+        }
       }
     }
     if (!sent_via_lan_udp) {
@@ -1215,8 +1253,19 @@ void SessionLink::pump() {
   }
   observe_config_first_frame_locked();
   if (lan_udp != nullptr) {
-    lan_udp->set_stream_bitrate_limit_mbps(
-        session_->stream_quality().max_bitrate_mbps);
+    if (local_transport->is_usb_ip_transport()) {
+      const std::uint16_t req_mbps =
+          session_->stream_quality().max_bitrate_mbps;
+      constexpr std::uint32_t kUsbIpCapKbps = 120'000U;
+      lan_udp->set_max_bitrate_kbps(
+          req_mbps == 0
+              ? kUsbIpCapKbps
+              : std::min(kUsbIpCapKbps,
+                         static_cast<std::uint32_t>(req_mbps) * 1000U));
+    } else {
+      lan_udp->set_stream_bitrate_limit_mbps(
+          session_->stream_quality().max_bitrate_mbps);
+    }
     const auto lan_cfgs = session_->take_lan_video_config_messages();
     for (const auto& cfg : lan_cfgs) {
       const auto ack = lan_udp->handle_video_config(cfg, now_ns);
@@ -1262,6 +1311,11 @@ void SessionLink::stop() {
 bool SessionLink::is_lan() const {
   auto local_transport = snapshot_transport();
   return local_transport != nullptr && local_transport->is_lan_transport();
+}
+
+bool SessionLink::is_usb_ip() const {
+  auto local_transport = snapshot_transport();
+  return local_transport != nullptr && local_transport->is_usb_ip_transport();
 }
 
 deskmate::platform::LanLinkMetrics SessionLink::lan_metrics() const {

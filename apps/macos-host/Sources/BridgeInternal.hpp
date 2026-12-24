@@ -49,6 +49,7 @@ constexpr std::size_t kMaxRxBufferBytes = 256U * 1024U;
 constexpr std::size_t kHostSchedulerMaxVideoUrbs = 8;
 constexpr std::size_t kHostSchedulerMaxPendingVideoBytes = 2U * 1024U * 1024U;
 constexpr std::uint64_t kHostSchedulerMaxUnsentFrameAgeNs = 100'000'000ULL;
+constexpr std::uint32_t kUsbIpMaxBitrateKbps = 120'000U;
 
 // Selects the byte count for the next Bulk OUT transfer.
 // HarmonyOS/Android f_accessory read() is 16 KiB message-oriented: a transfer
@@ -209,6 +210,10 @@ bool is_accessory(std::uint16_t vendor_id, std::uint16_t product_id);
 bool is_hdc_device(std::uint16_t vendor_id, std::uint16_t product_id);
 bool is_known_mobile_vendor(std::uint16_t vendor_id) noexcept;
 bool has_adb_or_hdc_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept;
+bool has_usb_network_interface_info(
+    std::span<const InterfaceInfo> ifaces) noexcept;
+bool has_rndis_interface_info(
     std::span<const InterfaceInfo> ifaces) noexcept;
 bool has_aoa_bulk_interface_info(
     std::span<const InterfaceInfo> ifaces) noexcept;
@@ -371,6 +376,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   bool interface_claimed = false;
 
   bool is_lan_link{false};
+  bool is_usb_ip_link{false};
   std::unique_ptr<HostBoundaryImpl> boundary;
   std::unique_ptr<deskmate::macos_bridge::UsbByteIo> io;
   std::unique_ptr<deskmate::platform::TcpByteIo> lan_tcp_io;
@@ -382,6 +388,11 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string arbiter_stable_key;
   std::string arbiter_device_key;
   std::atomic<bool> lan_silenced{false};
+  std::atomic<bool> usb_silenced{false};
+  [[nodiscard]] bool is_link_silenced() const noexcept {
+    return is_lan_link ? lan_silenced.load(std::memory_order_acquire)
+                       : usb_silenced.load(std::memory_order_acquire);
+  }
   std::atomic<std::uint64_t> arbiter_generation{0};
   std::atomic<std::uint8_t> pending_lan_idr_channel{0};
   std::atomic<bool> lan_last_udp_bound{false};
@@ -470,6 +481,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::mutex session_mutex;
   std::mutex video_mutex;
   std::condition_variable wake_cv;
+  int lan_wake_pipe[2]{-1, -1};
   bool rx_wakeup = false;
   bool tx_wakeup = false;
   std::deque<PendingVideo> video_queue;
@@ -560,6 +572,10 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
 
   std::mutex error_mutex;
   std::string last_error;
+
+  ~DeviceLink();
+  void init_lan_wake_pipe() noexcept;
+  void notify_wake(bool all = false) noexcept;
 
   void log(const std::string &message);
   void set_error(const std::string &message) {
@@ -658,6 +674,8 @@ struct DMBridge {
   std::string last_standby_status;
   std::chrono::steady_clock::time_point waiting_since{};
   bool has_enumerated_mobile_or_accessory{false};
+  bool usb_tether_device_present{false};
+  bool usb_tether_rndis_present{false};
   bool port_busy_error{false};
   std::vector<std::string> occupying_processes;
   std::uint32_t consecutive_aoa_protocol_failures{0};
@@ -699,6 +717,7 @@ struct DMBridge {
   struct ArbiterLinkRecord {
     std::uint64_t link_id{0};
     bool is_lan{false};
+    bool is_usb_ip{false};
     std::string stable_key;
     std::string arbiter_key;
     std::string canonical_name;
@@ -725,6 +744,7 @@ struct DMBridge {
   std::string lan_last_error;
   std::string lan_cached_local_ip;
   std::vector<std::string> lan_cached_local_ips;
+  deskmate::platform::LocalLanInterfaces lan_cached_local_interfaces;
   std::string lan_selected_local_ip;
 
   std::mutex virtual_mic_mutex;

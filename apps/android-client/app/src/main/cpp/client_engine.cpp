@@ -3125,11 +3125,42 @@ bool ClientEngine::run_lan_connection(
       reconnect = true;
       break;
     }
+    pollfd pfds[3]{};
+    nfds_t nfds = 0;
+    int wake_idx = -1;
     if (local_wake_fd >= 0) {
-      pollfd wake_pfd{local_wake_fd, POLLIN, 0};
-      if (::poll(&wake_pfd, 1, 2) > 0 && (wake_pfd.revents & POLLIN) != 0) {
-        std::uint64_t val = 0;
-        while (::read(local_wake_fd, &val, sizeof(val)) > 0) {
+      wake_idx = static_cast<int>(nfds);
+      pfds[nfds++] = pollfd{local_wake_fd, POLLIN, 0};
+    }
+    const int tcp_fd = static_cast<int>(lan_session.tcp_native_handle());
+    if (tcp_fd >= 0) {
+      pfds[nfds++] = pollfd{tcp_fd, POLLIN, 0};
+    }
+    const int udp_fd = static_cast<int>(lan_session.udp_native_handle());
+    if (udp_fd >= 0) {
+      pfds[nfds++] = pollfd{udp_fd, POLLIN, 0};
+    }
+    const int poll_timeout_ms =
+        (session_->state() == deskmate::protocol::SessionState::Streaming)
+            ? 10
+            : 20;
+    if (nfds > 0) {
+      const int ready = ::poll(pfds, nfds, poll_timeout_ms);
+      if (ready > 0) {
+        if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0) {
+          std::uint64_t val = 0;
+          while (::read(local_wake_fd, &val, sizeof(val)) > 0) {
+          }
+        }
+        bool socket_nval = false;
+        for (nfds_t i = 0; i < nfds; ++i) {
+          if (static_cast<int>(i) != wake_idx &&
+              (pfds[i].revents & POLLNVAL) != 0) {
+            socket_nval = true;
+          }
+        }
+        if (socket_nval) {
+          std::this_thread::yield();
         }
       }
     } else {

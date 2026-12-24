@@ -849,10 +849,10 @@ void test_aoa_switch_candidate_policy_and_target_matching() {
        {0x0E8D, 0x201D, 0x00, 0x00, 0x00, true, false,
         {{0x06, 0x01, 0x01}, {0xFF, 0x42, 0x01}}},
        true, true, false},
-      {"Android USB tethering RNDIS (E0/01/03) remains allowed",
+      {"Android USB tethering RNDIS (E0/01/03) is skipped for IP-over-USB",
        {0x0E8D, 0x2004, 0x00, 0x00, 0x00, true, false,
         {{0xE0, 0x01, 0x03}, {0x0A, 0x00, 0x00}}},
-       true, true, false},
+       false, false, false},
       {"Standard AOA accessory is never re-switched",
        {0x18D1, 0x2D01, 0x00, 0x00, 0x00, true, true, {{0xFF, 0xFF, 0x00}}},
        false, false, false},
@@ -875,6 +875,55 @@ void test_aoa_switch_candidate_policy_and_target_matching() {
     if (!d.allow_probe) {
       CHECK(!d.allow_usbdk_takeover);
     }
+  }
+
+  // USB network / tethering (IP-over-USB) anti-hijack contract: must NEVER be
+  // probed, switched, or claimed via AOA/UsbDk, even in composite devices with
+  // HDC or AOA interfaces.
+  const std::vector<AoaCandidateDescriptor> usb_tether_cases{
+      // CDC NCM (02/0D)
+      {0x12D1, 0x107E, 0x00, 0x00, 0x00, true, false,
+       {{0x02, 0x0D, 0x00}, {0x0A, 0x00, 0x01}}},
+      // CDC ECM (02/06)
+      {0x18D1, 0x4EE7, 0x00, 0x00, 0x00, true, false,
+       {{0x02, 0x06, 0x00}, {0x0A, 0x00, 0x00}}},
+      // CDC EEM (02/0C)
+      {0x2717, 0xFF88, 0x00, 0x00, 0x00, true, false, {{0x02, 0x0C, 0x07}}},
+      // RNDIS (02/02/FF, E0/01/03, EF/04/01)
+      {0x0E8D, 0x2004, 0x00, 0x00, 0x00, true, false, {{0x02, 0x02, 0xFF}}},
+      {0x0E8D, 0x2004, 0x00, 0x00, 0x00, true, false, {{0xE0, 0x01, 0x03}}},
+      {0x0E8D, 0x2004, 0x00, 0x00, 0x00, true, false, {{0xEF, 0x04, 0x01}}},
+      // Huawei/HiSilicon vendor USB tethering (FF/01/03, FF/02/03, FF/02/16,
+      // FF/03/16)
+      {0x12D1, 0x108A, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x01, 0x03}}},
+      {0x12D1, 0x108A, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x02, 0x03}}},
+      {0x12D1, 0x108A, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x02, 0x16}}},
+      {0x12D1, 0x108A, 0x00, 0x00, 0x00, true, false, {{0xFF, 0x03, 0x16}}},
+      // Composite RNDIS + HDC
+      {0x12D1, 0x107E, 0xEF, 0x02, 0x01, true, false,
+       {{0xFF, 0x50, 0x01}, {0xE0, 0x01, 0x03}}},
+      // Composite RNDIS + AOA (already_accessory must NOT shadow usb_tether)
+      {0x18D1, 0x2D01, 0xEF, 0x02, 0x01, true, true,
+       {{0xFF, 0xFF, 0x00}, {0xE0, 0x01, 0x03}}},
+  };
+  for (const auto& tc : usb_tether_cases) {
+    const auto d = evaluate_aoa_switch_candidate(tc);
+    CHECK(d.is_usb_tether);
+    CHECK(!d.allow_probe);
+    CHECK(!d.allow_usbdk_takeover);
+    CHECK(d.reason == "usb_tethering_active");
+  }
+  {
+    LanLinkTransport usb_ip_transport(nullptr, nullptr, nullptr,
+                                      "192.168.42.129", "fp-test", true);
+    CHECK(usb_ip_transport.is_lan_transport());
+    CHECK(usb_ip_transport.is_usb_ip_transport());
+    CHECK(usb_ip_transport.usb_speed_label() == "USB 共享网络 (TCP)");
+    LanLinkTransport wifi_transport(nullptr, nullptr, nullptr, "192.168.1.50",
+                                    "fp-test", false);
+    CHECK(wifi_transport.is_lan_transport());
+    CHECK(!wifi_transport.is_usb_ip_transport());
+    CHECK(wifi_transport.usb_speed_label() == "LAN TCP");
   }
 
   // Target matching across WinUSB/UsbDk re-enumeration and multi-device ambiguity.
@@ -1181,9 +1230,9 @@ void test_session_link_oversized_keyframe_requests_local_idr() {
   CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
   CHECK(!link.consume_local_keyframe_request());
 
-  // Oversized (> 768 KiB = 64 x 12 KiB) keyframe is rejected by the scheduler;
+  // Oversized (> 3060 KiB = 255 x 12 KiB) keyframe is rejected by the scheduler;
   // SessionLink must still gate subsequent P-frames and request a fresh IDR.
-  std::vector<std::uint8_t> oversized_idr(769U * 1024U, 0x65);
+  std::vector<std::uint8_t> oversized_idr(3061U * 1024U, 0x65);
   link.submit_video(std::move(oversized_idr), 1000U, true);
   link.pump();
   CHECK(link.stats().frames_sent == 0U);
@@ -8125,7 +8174,7 @@ void test_windows_idr_recovery_diagnostics_and_control_paths() {
   CHECK(st.idr_recovery_requests == 2U);
   CHECK(st.idr_recovery_peer_requests == 1U);
   // Trigger local forced keyframe via oversized frame drop.
-  link.submit_video(std::vector<std::uint8_t>(769U * 1024U, 0x65), 4U, true);
+  link.submit_video(std::vector<std::uint8_t>(3061U * 1024U, 0x65), 4U, true);
   link.pump();
   CHECK(link.consume_local_keyframe_request());
   st = link.stats();
@@ -13494,6 +13543,125 @@ void test_round5_real_dxgi_recovery() {
 }
 #endif
 
+void test_windows_public_lan_firewall_rule_evaluator() {
+  using deskmate::windows::evaluate_public_lan_firewall_rules;
+  const std::string self_exe = R"(C:\Users\Administrator\Downloads\桌伴副屏(1).exe)";
+
+  // 1. Private-only rules (like a real PC after installer/prompt on Private network)
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=19820|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|Name=DeskMate LAN Control (TCP 19820)|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=19821|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|Name=DeskMate LAN Video (UDP 19821)|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|LPort=19822|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|Name=DeskMate LAN Discovery (UDP 19822)|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(!cov.tcp_19820);
+    CHECK(!cov.udp_19821);
+    CHECK(!cov.udp_19822);
+    CHECK(!cov.all_covered());
+  }
+
+  // 2. Domain + Private only (both repeated Profile= and comma-separated forms)
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|Profile=Private|LPort=19820|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Domain,Private|LPort=19821,19822|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(!cov.all_covered());
+    CHECK(!cov.tcp_19820);
+    CHECK(!cov.udp_19821);
+    CHECK(!cov.udp_19822);
+  }
+
+  // 3. Profile=Public and omitted Profile= (Any) matching current exe (case + slash insensitive)
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|LPort=19820|App=c:/users/administrator/downloads/桌伴副屏(1).exe|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19821|App=C:\USERS\ADMINISTRATOR\DOWNLOADS\桌伴副屏(1).EXE|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=public|LPort=19822|App="c:/Users/Administrator/Downloads/桌伴副屏(1).exe"|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(cov.tcp_19820);
+    CHECK(cov.udp_19821);
+    CHECK(cov.udp_19822);
+    CHECK(cov.all_covered());
+  }
+
+  // 4. App= pointing to a different exe path must NOT cover current process
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=19820|App=D:\applications\deskmate\桌伴副屏.exe|Name=DeskMate LAN Control (TCP 19820)|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19821|App=D:\applications\deskmate\桌伴副屏.exe|Name=DeskMate LAN Video (UDP 19821)|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19822|App=D:\applications\deskmate\桌伴副屏.exe|Name=DeskMate LAN Discovery (UDP 19822)|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19822|App=%SystemRoot%\System32\svchost.exe|Svc=Dnscache|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(!cov.all_covered());
+    CHECK(!cov.tcp_19820);
+    CHECK(!cov.udp_19821);
+    CHECK(!cov.udp_19822);
+  }
+
+  // 5. Inactive / Block / Outbound / Service-scoped rules are ignored
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=19820|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+        R"(v2.31|Action=Block|Active=TRUE|Dir=In|Protocol=6|LPort=19820|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=Out|Protocol=17|LPort=19821|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19822|Svc=Dnscache|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(!cov.all_covered());
+    CHECK(!cov.tcp_19820);
+    CHECK(!cov.udp_19821);
+    CHECK(!cov.udp_19822);
+  }
+
+  // 6. Port-only rules (no App=) with Profile=Public or omitted Profile= cover ports
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|LPort=19820|Name=Custom TCP|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|LPort=19821-19822|Name=Custom UDP Range|)",
+    };
+    const auto cov = evaluate_public_lan_firewall_rules(rules, self_exe);
+    CHECK(cov.all_covered());
+  }
+
+  // 7. Partial coverage + omitted Protocol= / LPort= matching current exe
+  {
+    const std::vector<std::string> rules_tcp_only = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+    };
+    const auto cov_tcp =
+        evaluate_public_lan_firewall_rules(rules_tcp_only, self_exe);
+    CHECK(cov_tcp.tcp_19820);
+    CHECK(!cov_tcp.udp_19821);
+    CHECK(!cov_tcp.udp_19822);
+    CHECK(!cov_tcp.all_covered());
+
+    const std::vector<std::string> rules_any = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Public|App=C:\Users\Administrator\Downloads\桌伴副屏(1).exe|)",
+    };
+    const auto cov_any = evaluate_public_lan_firewall_rules(rules_any, self_exe);
+    CHECK(cov_any.all_covered());
+  }
+
+  // 8. Custom TCP port mismatch
+  {
+    const std::vector<std::string> rules = {
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|LPort=19820|)",
+        R"(v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Public|LPort=19821,19822|)",
+    };
+    const auto cov =
+        evaluate_public_lan_firewall_rules(rules, self_exe, 20820, 19821, 19822);
+    CHECK(!cov.tcp_19820);
+    CHECK(cov.udp_19821);
+    CHECK(cov.udp_19822);
+    CHECK(!cov.all_covered());
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -13612,6 +13780,7 @@ int main(int argc, char** argv) {
   test_mft_reaper_retries_late_callback();
   test_mft_reaper_interrupts_exit_drain();
   test_mft_shutdown_protocol_and_topology_primary_normalization();
+  test_windows_public_lan_firewall_rule_evaluator();
 
   if (failures != 0) {
     return 1;

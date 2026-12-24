@@ -375,12 +375,15 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
                                                        float w) {
   const ThemePalette& p = *t.theme;
   const float top = y;
+  const bool show_fw_warn =
+      state_.lan_enabled && state_.lan_firewall_public_missing;
+  const float fw_h = show_fw_warn ? 62.0F : 0.0F;
   const float trusted_h =
       state_.lan_trusted_devices.empty()
           ? 0.0F
           : (34.0F +
              static_cast<float>(state_.lan_trusted_devices.size()) * 36.0F);
-  const float card_h = 56.0F + 56.0F + 58.0F + trusted_h;
+  const float card_h = 56.0F + 56.0F + 58.0F + fw_h + trusted_h;
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   y = draw_toggle_row(
@@ -424,6 +427,35 @@ float StudioWindowController::draw_settings_connection(const RenderTarget& t,
                         InvalidateRect(main_hwnd_, nullptr, FALSE);
                       }, 74.0F);
   y += 58.0F;
+
+  if (show_fw_warn) {
+    t.line(x, y, x + w, y, p.line, 1.0F);
+    t.fill_rect(D2D1::RectF(x + 1.0F, y, x + w - 1.0F, y + fw_h),
+                p.warning_wash);
+    const std::string fw_text =
+        state_.lan_firewall_fixing && !state_.lan_firewall_fix_message.empty()
+            ? state_.lan_firewall_fix_message
+            : (!state_.lan_firewall_hint.empty()
+                   ? state_.lan_firewall_hint
+                   : "USB 共享网络默认属于公用网络，请放行本程序 TCP 19820 / UDP 19821–19822 入站。");
+    t.draw_text(
+        fw_text,
+        D2D1::RectF(x + 16.0F, y + 8.0F, x + w - 144.0F, y + fw_h - 8.0F),
+        f_ui_11_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    draw_primary_button(
+        t, x + w - 132.0F, y + 15.0F,
+        state_.lan_firewall_fixing ? "放行中…" : "一键放行防火墙",
+        f_ui_11_b_.Get(),
+        [this] {
+          if (!state_.lan_firewall_fixing) {
+            controller_.fix_lan_firewall_async();
+            refresh_now();
+          }
+        },
+        116.0F);
+    y += fw_h;
+  }
 
   if (!state_.lan_trusted_devices.empty()) {
     t.line(x, y, x + w, y, p.line, 1.0F);
@@ -1138,17 +1170,18 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
           : (state_.driver_missing
                  ? (!state_.driver_hint.empty()
                         ? state_.driver_hint
-                        : "请为 18D1:2D0x AOA 接口绑定 WinUSB 驱动或安装 UsbDk")
-                 : "libusb + WinUSB / UsbDk 配件枚举通道已启用");
+                        : "可选：仅传统 USB AOA 需要绑定 WinUSB 或安装 UsbDk；推荐直接开启「USB 网络共享」免驱高速直连")
+                 : "支持原生免驱 USB 共享网络，亦可选用 libusb + WinUSB / UsbDk AOA 通道");
   const char* usb_primary_lbl =
       state_.driver_missing
           ? (use_auto_bind
-                 ? (state_.winusb_binding ? "绑定中…" : "一键绑定")
+                 ? (state_.winusb_binding ? "绑定中…" : "可选绑定")
                  : (bundled_zadig ? "启动 Zadig" : "获取 Zadig"))
           : (use_auto_bind ? (state_.winusb_binding ? "绑定中…" : "重新绑定")
                            : "设备管理器");
-  sys_row(3, "USB AOA 驱动", state_.driver_missing ? "待绑定 WinUSB" : "就绪",
-          state_.driver_missing ? Tone::Warning : Tone::Positive, usb_detail,
+  sys_row(3, "USB AOA 驱动（可选）",
+          state_.driver_missing ? "未安装（推荐免驱共享）" : "就绪",
+          state_.driver_missing ? Tone::Neutral : Tone::Positive, usb_detail,
           usb_primary_lbl,
           [this, use_auto_bind, missing = state_.driver_missing] {
             if (use_auto_bind) {

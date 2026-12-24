@@ -21,8 +21,8 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
                      优先级调度器 · GOP / IDR 恢复门控 · 四时间戳校时
 ```
 
-局域网视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理。移动端收到足够的分片后立即交帧，单独结算分片丢失情况。桌面端将 [UDP 反馈](./lan-protocol-v2.md) 与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
-首帧、切流和按请求恢复的关键帧由 `HostSession` 通过加密 TCP 调度。恢复时 `DeviceSession` 校验请求编号，再继续接收 UDP 差分帧。
+局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing）。公共传输层（`apps/common`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
+首帧与切流关键帧由 `HostSession` 通过加密 TCP 调度；运行期恢复 IDR 在 UDP 健康且绑定时优先经纯 UDP+FEC 发出并通过 `acknowledge_external_recovery_idr()` 确认（仅在 UDP 异常或发送失败时回退 TCP）。`HostSession` 在 `Reconfiguring`、`Paused` 或收到已退役 `video_stream_id` 的滞后 `RequestIdr` 时静默忽略，避免色彩/模式切换误断连。
 
 ### 核心设计原则
 
@@ -38,7 +38,8 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 | 模块 | 职责与已实现行为 |
 | --- | --- |
 | **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷为 28 字节触点/键鼠或 32 字节手写笔载荷，按 `kind` 区分（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
-| **流式拆包与重组（`message_stream`）** | 支持任意切片与粘包；视频最多 64 分片（最大 4 MiB/帧），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验。 |
+| **流式拆包与重组（`message_stream`）** | 支持任意切片与粘包；视频最多 `255` 分片（`kMaxVideoFragments = 255`，TCP 上限约 `16 MiB`/帧、USB 12 KiB 分片下有效上限约 `3,060 KiB`），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验。 |
+| **FEC 与密码学加速（`lan_fec` / `lan_crypto`）** | GF(256) RS-FEC 采用 ARM NEON（`vqtbl1q_u8`）/ x86 SSSE3（`_mm_shuffle_epi8`）SIMD 查表与零分配 scratch 池；ChaCha20 采用 NEON/SSE2 4 块向量化加密，降低高刷大帧 CPU 开销。 |
 | **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch = 0x0100`、`kInputCapColorProfile = 0x0200`、`kInputCapMicUplink = 0x0400`、`kInputCapHdr10 = 0x0800`）；支持 `SetWorkMode (0x0C)` 在不断连下热切换工作模式、`SetColorProfile (0x1A)` 切换 8-bit/Display P3 色彩配置及 `DynamicRangeMode`（`Sdr8Bit` / `Sdr10Bit` / `Hdr10Pq`，支持 `PixelFormat::P010` 协商与自动回退 `Nv12`）、`MicControl (0x19)` 协调双向音频静音/启停、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
 | **优先级发送与恢复（`scheduler` / `recovery`）** | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame**。 |
 
@@ -60,7 +61,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 - **多虚拟屏实例**：每台设备连接时根据 `device_id` 生成唯一非零 `serialNum` 与显示名称（`DeskMate · <设备名>`），通过 `DisplayConfigCoordinator` 串行执行 `CGVirtualDisplay` 创建、销毁与全局布局事务。
 - **非重叠拓扑排布**：支持**右侧、左侧、上方、下方**四个方位，并记忆每台已配对设备的默认方位；同侧接入多块副屏时通过单次原子 `CGBeginDisplayConfiguration` 自动向外顺延或并排对齐，确保副屏之间与主屏互不重叠。
-- **低延迟采集与硬编码**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列，关闭音频捕获，经 Apple `VideoToolbox`（`HEVC` / `H.264`、RealTime、禁止 B 帧、按需强制 IDR 拼装 VPS/SPS/PPS）输出 Annex-B 码流；关键帧请求轮询独立以 30 Hz 运行，避免被 UI 定时器阻塞。
+- **低延迟采集与硬编码**：按 `displayID` 隔离 `ScreenCaptureKit` 回调队列（`SCStreamConfiguration.queueDepth = 4`），关闭音频捕获；移除 VideoToolbox `DataRateLimits`（消除 Apple Silicon 上约 8.5–9.2 ms 的同步阻塞），将 `VTCompressionSessionEncodeFrame` 解耦至独立 `.userInteractive` 优先级 `encodeQueue` 并采用单槽位最新帧合并防堆积（`AverageBitRate` + 150 ms 闭环 `Quality` 反馈，附单帧 P 帧 `> 4.5×` 突发保护）；静止连续 3 帧后自动钳制编码码率至 `1 Mbps`（新帧或 IDR 到达瞬间无阻塞恢复），自动码率上限提升至 `100 Mbps`（`.textSharp`；手动上限最高 `150 Mbps`）；新增 `VideoEncoderCore.supportsHardwareHevc444()` 硬件 4:4:4 探测并在诊断日志与性能监控面板实时暴露 `encMs`/`subMs`/`maxMs` 编码延迟遥测。局域网发送路径（`BridgeSession.cpp`）在 UDP 分片、加密、FEC 与 Pacing 期间释放 `session_mutex`，避免阻塞控制面与输入线程。
 - **HiDPI 缩放 3 档（`DisplayScalePreset`）**：虚拟屏满足 HiDPI 条件时可在**较大文字 / 默认 / 更多空间**三档之间热切换（逻辑尺寸按 `0.8×` / `1.0×` / `1.2×` 换算后重新 `selectHiDPIMode`），切换后统一重排虚拟屏拓扑；档位按设备持久化并在下次连接恢复。
 - **镜像主屏采集（`WorkMode::MirrorDisplay = 3`）与纯数位板模式（`WorkMode::DrawingTablet = 4`）**：切入镜像模式时销毁该设备的虚拟屏，改由 `DisplayInventory.physicalDisplays()` 选定的物理显示器作为采集源（默认跟随主屏，可按设备记忆指定镜像源），并按源屏像素尺寸等比协商输出分辨率后重建采集管线；切入纯数位板模式时同样立即销毁虚拟屏、停止采集编码，并向客户端下发目标物理显示器像素尺寸（`TabletTargetInfo = 0x0E`）。主机无可用物理显示器时优雅拒绝切换并保持原模式。线缆格式见 [protocol.md](./protocol.md) 与 [drawing-tablet-design.md](./drawing-tablet-design.md)。
 - **画质与码率热更新（`ControlOpcode::SetStreamQuality = 0x0D`）**：`CapturePipeline.updateStreamQuality(preset:maxBitrateMbps:)` 在采集队列内重建 `VideoEncoderCore` 并立即请求关键帧，切换**标准 / 文字清晰**档位与最高码率上限（显式上限按 `5–120 Mbps` 钳制，`0` 表示按档位自适应）而不中断 USB 会话；主机在握手阶段回报 `kInputCapStreamQuality` 能力位供客户端判断是否可实时调节。
@@ -99,7 +100,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 
 ### 4.2 硬件解码与 Surface 租约（`video_decoder.cpp`、`device_engine.cpp`）
 
-- **零拷贝直出**：采用 `OH_VideoDecoder`（`AVCodec`）Surface 模式直接解码并渲染到 `XComponent` 绑定的 `OHNativeWindow`，不做 CPU 像素回读。
+- **零拷贝直出与 120 Hz 事件驱动管线**：采用 `OH_VideoDecoder`（`AVCodec`）Surface 模式直接解码并渲染到 `XComponent` 绑定的 `OHNativeWindow`，不做 CPU 像素回读；局域网/IP-over-USB 通道支持多网卡子网发现、`USB 共享网络` 徽标与 USB-IP 防抢占保护，采用独立高优先级 UDP 收包线程（`start_udp_rx_thread`）与事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`）消除 1–4 ms 定时器轮询抖动，每次唤醒最多排空 `1024` 个 UDP 数据报，配合抖动感知 `LanFramePacer` 与瞬时断链自动重连；通过 `OH_NativeXComponent_SetExpectedFrameRateRange` 锁定 LTPO 120 Hz 刷新率，渲染防坍缩间隔收紧至 `30%` 帧周期（原 `65%`），并新增 `HEVC Main 4:4:4` 解码能力探测。Android 客户端同步对齐多 fd `poll()`、`1024` 包排空、`ANativeWindow_setFrameRate` LTPO 锁帧与 `4 MiB` `AMediaCodec` 输入缓冲上限。
 - **非回调线程控制**：`Flush`、`Reset`、`Stop`、`Destroy` 均从单一非回调控制线程串行调用，避免在编解码回调线程同步阻塞形成死锁；`Push()` 入队后立即触发 `PumpFrames()`，解决启动瞬间输入 buffer 池未调度导致的黑屏死锁。
 - **Surface 租约保活**：对 `OH_NativeWindow_NativeObjectReference/Unreference` 实行串行代际管理，在页面切换（首页 ⇄ 设置 ⇄ 全屏画面）期间保留已建好的解码 Surface，不意外销毁；若系统重建 Surface，自动重发关键帧恢复。
 

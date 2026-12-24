@@ -218,6 +218,7 @@ const HardwareCapabilities &VideoDecoder::ProbeHardwareCapabilities()
             uint32_t profile_num = 0;
             bool has_main10 = false;
             bool has_hdr10_profile = false;
+            bool has_hevc_444 = false;
             if (OH_AVCapability_GetSupportedProfiles(cap, &profiles, &profile_num) == AV_ERR_OK &&
                 profiles != nullptr) {
                 for (uint32_t i = 0; i < profile_num; ++i) {
@@ -228,19 +229,32 @@ const HardwareCapabilities &VideoDecoder::ProbeHardwareCapabilities()
                         has_main10 = true;
                         has_hdr10_profile = true;
                     }
+#ifdef HEVC_PROFILE_MAIN_444
+                    if (profiles[i] == HEVC_PROFILE_MAIN_444) {
+                        has_hevc_444 = true;
+                    }
+#endif
                 }
             }
             if (!has_main10) {
                 has_main10 = OH_AVCapability_AreProfileAndLevelSupported(
                     cap, HEVC_PROFILE_MAIN_10, HEVC_LEVEL_41);
             }
+#ifdef HEVC_PROFILE_MAIN_444
+            if (!has_hevc_444) {
+                has_hevc_444 = OH_AVCapability_AreProfileAndLevelSupported(
+                    cap, HEVC_PROFILE_MAIN_444, HEVC_LEVEL_41);
+            }
+#endif
             caps.supports_hevc_main10 = has_main10;
             caps.supports_hdr10 = has_hdr10_profile || has_main10;
+            caps.supports_hevc_444 = has_hevc_444;
             OH_LOG_INFO(LOG_APP,
-                        "probed HW HEVC decoder name=%{public}s main10=%{public}d hdr10=%{public}d profiles=%{public}u",
+                        "probed HW HEVC decoder name=%{public}s main10=%{public}d hdr10=%{public}d main444=%{public}d profiles=%{public}u",
                         caps.hevc_hw_codec_name.c_str(),
                         caps.supports_hevc_main10 ? 1 : 0,
                         caps.supports_hdr10 ? 1 : 0,
+                        caps.supports_hevc_444 ? 1 : 0,
                         profile_num);
         } else {
             OH_LOG_WARN(LOG_APP, "no hardware HEVC decoder capability found");
@@ -328,7 +342,7 @@ bool VideoDecoder::DestroyCodec()
     consecutive_errors_ = 0;
     surface_set_ = false;
     native_window_ = nullptr;
-    last_render_target_ns_ = 0;
+    frame_pacer_.Reset();
     {
         std::lock_guard lock(mutex_);
         queued_.clear();
@@ -392,7 +406,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool l
         stats_.deferred_idr_pending = false;
         consecutive_errors_ = 0;
         needs_recovery_.store(false, std::memory_order_release);
-        last_render_target_ns_ = 0;
+        frame_pacer_.Reset();
         jitter_tracker_.Reset(config.frame_rate);
         inflight_pts_ns_.clear();
         pending_keyframe_pts_us_.clear();
@@ -762,6 +776,12 @@ void VideoDecoder::DrainEventsAndPump()
         codec_ != nullptr && open_.load(std::memory_order_acquire)) {
         PumpFrames();
     }
+    std::size_t remaining_output_events = 0;
+    for (const Event &e : events) {
+        if (e.kind == Event::Kind::OutputReady) {
+            ++remaining_output_events;
+        }
+    }
     for (const Event &event : events) {
         if (codec_ == nullptr || !open_.load(std::memory_order_acquire)) {
             return;
@@ -770,21 +790,22 @@ void VideoDecoder::DrainEventsAndPump()
             case Event::Kind::InputReady:
                 break;
             case Event::Kind::OutputReady: {
-                // Keep output spacing bounded against sub-frame USB bursts so
-                // two decoded frames do not collapse into the same panel VSync.
-                const std::int64_t now_ns = NowNs();
-                const std::int64_t period_ns = static_cast<std::int64_t>(
-                    std::llround(1'000'000'000.0 /
-                                 std::max(30.0, config_.frame_rate)));
-                const std::int64_t min_step_ns = (period_ns * 65) / 100;
-                std::int64_t target_ns = now_ns;
-                if (last_render_target_ns_ > 0 &&
-                    target_ns < last_render_target_ns_ + min_step_ns) {
-                    target_ns =
-                        std::min(last_render_target_ns_ + min_step_ns,
-                                 now_ns + period_ns);
+                if (remaining_output_events > 0) {
+                    --remaining_output_events;
                 }
-                last_render_target_ns_ = target_ns;
+                std::size_t queued_depth = remaining_output_events;
+                bool lan_mode = false;
+                {
+                    std::lock_guard lock(mutex_);
+                    queued_depth += queued_.size();
+                    lan_mode = lan_mode_;
+                }
+                // USB keeps 30% anti-collapse spacing; LAN uses jitter-aware
+                // pacing (75% smooth step <= 1 period ahead, 45% catch-up at
+                // depth >= 3) to absorb Wi-Fi bursts without adding steady lag.
+                const std::int64_t now_ns = NowNs();
+                const std::int64_t target_ns = frame_pacer_.NextRenderTargetNs(
+                    now_ns, config_.frame_rate, lan_mode, queued_depth);
                 const OH_AVErrCode result =
                     OH_VideoDecoder_RenderOutputBufferAtTime(
                         codec_, event.index, target_ns);

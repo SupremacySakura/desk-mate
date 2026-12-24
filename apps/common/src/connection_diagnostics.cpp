@@ -170,11 +170,12 @@ ConnectionFaultAttribution classify_connection_fault(
     result.kind_id = connection_fault_kind_id(result.kind);
     result.is_warning = true;
     result.action = ConnectionFaultAction::BindWinUsb;
-    result.action_label = "一键绑定 WinUSB";
-    result.title = "缺少 WinUSB 驱动，暂无法读取手机画面";
+    result.action_label = "可选：绑定 WinUSB";
+    result.title = "未安装 USB AOA 驱动（可选，推荐免驱 USB 共享网络）";
     result.message =
-        "已识别到 AOA 配件通道（18D1:2D0x），但尚未绑定 WinUSB / UsbDk 驱动。"
-        "点击「一键绑定 WinUSB」完成授权后即可自动连接。";
+        "Windows 不再强制安装 AOA / WinUSB / UsbDk 驱动。"
+        "推荐在手机/平板中开启「USB 网络共享」，Windows 原生免驱即可高速直连；"
+        "仅在希望使用传统 USB AOA 通道时，才需点击「可选：绑定 WinUSB」或安装 UsbDk。";
     result.diagnostic_summary = format_connection_diagnostic_summary(signals, result);
     return result;
   }

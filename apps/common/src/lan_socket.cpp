@@ -25,8 +25,10 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -34,6 +36,11 @@
 #include <stdlib.h>
 #elif defined(__linux__) && !defined(__ANDROID__)
 #include <sys/random.h>
+#endif
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOBSD.h>
+#include <IOKit/IOKitLib.h>
 #endif
 #endif
 
@@ -324,6 +331,370 @@ bool fill_os_random(std::span<std::uint8_t> out) noexcept {
 
 // --- enumerate_local_lan_ipv4 ---
 
+namespace {
+
+[[nodiscard]] char ascii_lower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] bool starts_with_ci(std::string_view text,
+                                  std::string_view prefix) noexcept {
+  if (text.size() < prefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (ascii_lower(text[i]) != ascii_lower(prefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool is_usb_core_if_name(std::string_view if_name) noexcept {
+  return starts_with_ci(if_name, "rndis") || starts_with_ci(if_name, "ncm") ||
+         starts_with_ci(if_name, "usb") || starts_with_ci(if_name, "ecm") ||
+         starts_with_ci(if_name, "usbrndis") ||
+         starts_with_ci(if_name, "tether") ||
+         starts_with_ci(if_name, "hisi");
+}
+
+[[nodiscard]] bool is_wifi_like_if_name(std::string_view if_name) noexcept {
+  return starts_with_ci(if_name, "wlan") ||
+         starts_with_ci(if_name, "wi-fi") || starts_with_ci(if_name, "wifi") ||
+         starts_with_ci(if_name, "p2p") || starts_with_ci(if_name, "wl");
+}
+
+[[nodiscard]] bool is_known_usb_tether_subnet(
+    const std::array<std::uint8_t, 4>& o) noexcept {
+  // Android / HarmonyOS USB tether: 192.168.42.0/24
+  if (o[0] == 192 && o[1] == 168 && o[2] == 42) {
+    return true;
+  }
+  // iOS / iPadOS USB hotspot: 172.20.10.0/28
+  if (o[0] == 172 && o[1] == 20 && o[2] == 10 && o[3] <= 15) {
+    return true;
+  }
+  // Windows ICS / USB tether: 192.168.137.0/24
+  if (o[0] == 192 && o[1] == 168 && o[2] == 137) {
+    return true;
+  }
+  return false;
+}
+
+#if defined(_WIN32)
+std::string narrow_ascii_prefix(const wchar_t* wide) {
+  std::string out;
+  if (wide == nullptr) {
+    return out;
+  }
+  for (std::size_t i = 0; i < 128 && wide[i] != L'\0'; ++i) {
+    const wchar_t ch = wide[i];
+    out.push_back((ch >= 0 && ch <= 0x7F) ? static_cast<char>(ch) : '?');
+  }
+  return out;
+}
+
+bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    if (starts_with_ci(haystack.substr(i), needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
+#if defined(__APPLE__)
+[[nodiscard]] bool is_macos_usb_backed_interface(
+    const std::string& iface_name) noexcept {
+  if (iface_name.empty()) {
+    return false;
+  }
+  CFMutableDictionaryRef matching = ::IOServiceMatching("IONetworkInterface");
+  if (matching == nullptr) {
+    return false;
+  }
+  CFStringRef bsd_name = ::CFStringCreateWithCString(
+      kCFAllocatorDefault, iface_name.c_str(), kCFStringEncodingUTF8);
+  if (bsd_name == nullptr) {
+    ::CFRelease(matching);
+    return false;
+  }
+  const void* keys[] = {CFSTR(kIOBSDNameKey)};
+  const void* vals[] = {bsd_name};
+  CFDictionaryRef prop_match = ::CFDictionaryCreate(
+      kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  ::CFRelease(bsd_name);
+  if (prop_match == nullptr) {
+    ::CFRelease(matching);
+    return false;
+  }
+  ::CFDictionarySetValue(matching, CFSTR(kIOPropertyMatchKey), prop_match);
+  ::CFRelease(prop_match);
+
+  // IOServiceGetMatchingService consumes one reference to `matching`.
+  io_service_t service =
+      ::IOServiceGetMatchingService(kIOMainPortDefault, matching);
+  if (service == IO_OBJECT_NULL) {
+    return false;
+  }
+
+  bool is_usb = false;
+  io_registry_entry_t current = service;
+  for (int depth = 0; depth < 16; ++depth) {
+    if (::IOObjectConformsTo(current, "IOUSBHostInterface") ||
+        ::IOObjectConformsTo(current, "IOUSBHostDevice") ||
+        ::IOObjectConformsTo(current, "IOUSBInterface") ||
+        ::IOObjectConformsTo(current, "IOUSBDevice") ||
+        ::IOObjectConformsTo(current, "AppleUSBHostInterface")) {
+      is_usb = true;
+      break;
+    }
+    io_registry_entry_t parent = IO_OBJECT_NULL;
+    const kern_return_t kr =
+        ::IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+    if (current != service) {
+      ::IOObjectRelease(current);
+    }
+    if (kr != KERN_SUCCESS || parent == IO_OBJECT_NULL) {
+      current = IO_OBJECT_NULL;
+      break;
+    }
+    current = parent;
+  }
+  if (current != IO_OBJECT_NULL && current != service) {
+    ::IOObjectRelease(current);
+  }
+  ::IOObjectRelease(service);
+  return is_usb;
+}
+#endif
+
+}  // namespace
+
+bool is_usb_network_interface(std::string_view if_name,
+                              std::string_view ipv4) noexcept {
+  if (deskmate::lan::validate_lan_address(ipv4, false) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return false;
+  }
+  std::array<std::uint8_t, 4> o{};
+  if (!parse_ipv4_octets(ipv4, o)) {
+    return false;
+  }
+  const bool is_link_local = (o[0] == 169 && o[1] == 254);
+  if (is_usb_core_if_name(if_name)) {
+    return true;
+  }
+  if ((starts_with_ci(if_name, "bridge100") ||
+       starts_with_ci(if_name, "feth")) &&
+      !is_link_local) {
+    return true;
+  }
+  if (is_known_usb_tether_subnet(o) && !is_wifi_like_if_name(if_name)) {
+    return true;
+  }
+  return false;
+}
+
+bool is_peer_on_usb_network(std::string_view peer_ip,
+                            const LocalLanInterfaces& local_ifaces) noexcept {
+  if (deskmate::lan::validate_lan_address(peer_ip, false) !=
+      deskmate::lan::LanPolicyError::Ok) {
+    return false;
+  }
+  std::array<std::uint8_t, 4> peer_oct{};
+  if (!parse_ipv4_octets(peer_ip, peer_oct)) {
+    return false;
+  }
+  for (const auto& cand : local_ifaces.candidates) {
+    if (!cand.is_usb_tether) {
+      continue;
+    }
+    std::array<std::uint8_t, 4> cand_oct{};
+    if (!parse_ipv4_octets(cand.ipv4, cand_oct)) {
+      continue;
+    }
+    std::array<std::uint8_t, 4> mask_oct{255, 255, 255, 0};
+    if (!cand.ipv4_mask.empty()) {
+      std::array<std::uint8_t, 4> parsed_mask{};
+      if (parse_ipv4_octets(cand.ipv4_mask, parsed_mask) &&
+          (parsed_mask[0] != 0 || parsed_mask[1] != 0 ||
+           parsed_mask[2] != 0 || parsed_mask[3] != 0)) {
+        mask_oct = parsed_mask;
+      }
+    }
+    bool same_subnet = true;
+    for (std::size_t i = 0; i < 4; ++i) {
+      if ((peer_oct[i] & mask_oct[i]) != (cand_oct[i] & mask_oct[i])) {
+        same_subnet = false;
+        break;
+      }
+    }
+    if (same_subnet) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace {
+
+bool is_all_zero_mac(std::string_view hw_addr) noexcept {
+  for (char c : hw_addr) {
+    if (c == ':' || c == '-') {
+      continue;
+    }
+    if (c != '0') {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool parse_arp_flags_has_complete(std::string_view flags_str) noexcept {
+  if (flags_str.size() < 3 || flags_str[0] != '0' ||
+      (flags_str[1] != 'x' && flags_str[1] != 'X')) {
+    return false;
+  }
+  unsigned long val = 0;
+  for (std::size_t i = 2; i < flags_str.size(); ++i) {
+    const char c = flags_str[i];
+    unsigned int digit = 0;
+    if (c >= '0' && c <= '9') {
+      digit = static_cast<unsigned int>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      digit = static_cast<unsigned int>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      digit = static_cast<unsigned int>(c - 'A' + 10);
+    } else {
+      return false;
+    }
+    val = (val << 4) | digit;
+  }
+  return (val & 0x2UL) != 0UL;
+}
+
+std::vector<std::string_view> split_ws_tokens(std::string_view line) {
+  std::vector<std::string_view> tokens;
+  std::size_t pos = 0;
+  while (pos < line.size()) {
+    while (pos < line.size() &&
+           (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r')) {
+      ++pos;
+    }
+    if (pos >= line.size()) {
+      break;
+    }
+    const std::size_t start = pos;
+    while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t' &&
+           line[pos] != '\r') {
+      ++pos;
+    }
+    tokens.push_back(line.substr(start, pos - start));
+  }
+  return tokens;
+}
+
+}  // namespace
+
+std::vector<std::string> parse_proc_net_arp_usb_peers(
+    std::string_view arp_text, const LocalLanInterfaces& local_ifaces) {
+  std::vector<std::string> peers;
+  std::set<std::string> seen;
+
+  bool skipped_header = false;
+  std::size_t line_start = 0;
+  while (line_start < arp_text.size()) {
+    const std::size_t nl = arp_text.find('\n', line_start);
+    const std::string_view line =
+        (nl == std::string_view::npos)
+            ? arp_text.substr(line_start)
+            : arp_text.substr(line_start, nl - line_start);
+    line_start = (nl == std::string_view::npos) ? arp_text.size() : (nl + 1);
+
+    if (!skipped_header) {
+      skipped_header = true;
+      continue;
+    }
+
+    const auto tokens = split_ws_tokens(line);
+    if (tokens.size() < 6) {
+      continue;
+    }
+    const std::string_view ip = tokens[0];
+    const std::string_view flags = tokens[2];
+    const std::string_view hw_addr = tokens[3];
+    const std::string_view device = tokens[5];
+
+    if (!parse_arp_flags_has_complete(flags)) {
+      continue;
+    }
+    if (is_all_zero_mac(hw_addr)) {
+      continue;
+    }
+    if (deskmate::lan::validate_lan_address(ip, false) !=
+        deskmate::lan::LanPolicyError::Ok) {
+      continue;
+    }
+    if (is_wifi_like_if_name(device)) {
+      continue;
+    }
+    if (!is_usb_network_interface(device, ip) &&
+        !is_peer_on_usb_network(ip, local_ifaces)) {
+      continue;
+    }
+    std::string ip_str(ip);
+    if (seen.insert(ip_str).second) {
+      peers.push_back(std::move(ip_str));
+    }
+  }
+  return peers;
+}
+
+std::vector<std::string> enumerate_active_usb_arp_peers(
+    const LocalLanInterfaces& local_ifaces) {
+#if defined(__linux__) || defined(__OHOS__) || defined(__ANDROID__)
+  const int fd = ::open("/proc/net/arp", O_RDONLY);
+  if (fd < 0) {
+    return {};
+  }
+  constexpr std::size_t kMaxArpBytes = 256 * 1024;
+  std::string content;
+  char chunk[4096];
+  while (content.size() < kMaxArpBytes) {
+    const std::size_t to_read =
+        std::min(sizeof(chunk), kMaxArpBytes - content.size());
+    const ssize_t n = ::read(fd, chunk, to_read);
+    if (n > 0) {
+      content.append(chunk, static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0) {
+      ::close(fd);
+      return {};
+    }
+    break;
+  }
+  ::close(fd);
+  return parse_proc_net_arp_usb_peers(content, local_ifaces);
+#else
+  (void)local_ifaces;
+  return {};
+#endif
+}
+
+bool is_local_usb_tunnel_peer(std::string_view peer_ip) noexcept {
+  return peer_ip == "127.0.0.1";
+}
+
 int lan_ipv4_priority(std::string_view ipv4) noexcept {
   if (deskmate::lan::validate_lan_address(ipv4, false) !=
       deskmate::lan::LanPolicyError::Ok) {
@@ -332,6 +703,11 @@ int lan_ipv4_priority(std::string_view ipv4) noexcept {
   std::array<std::uint8_t, 4> o{};
   if (!parse_ipv4_octets(ipv4, o)) {
     return 0;
+  }
+  // Known USB tether subnets get a dedicated tier: below standard RFC1918 LAN
+  // (so Wi-Fi pairing QR codes stay default) and above CGNAT / link-local.
+  if (is_known_usb_tether_subnet(o)) {
+    return 250;
   }
   // RFC1918: 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12
   if (o[0] == 192 && o[1] == 168) {
@@ -387,6 +763,24 @@ LocalLanInterfaces enumerate_local_lan_ipv4() {
       }
       std::string iface_name =
           adapter->AdapterName != nullptr ? adapter->AdapterName : "";
+      const std::string desc_ascii = narrow_ascii_prefix(adapter->Description);
+      const std::string friendly_ascii =
+          narrow_ascii_prefix(adapter->FriendlyName);
+      const bool is_wifi_adapter =
+          (adapter->IfType == IF_TYPE_IEEE80211) ||
+          is_wifi_like_if_name(friendly_ascii) ||
+          is_wifi_like_if_name(desc_ascii);
+      const bool win_usb_desc =
+          !is_wifi_adapter &&
+          (contains_ci(desc_ascii, "rndis") ||
+           contains_ci(desc_ascii, "remote ndis") ||
+           contains_ci(desc_ascii, "cdc ncm") ||
+           contains_ci(desc_ascii, "usb ethernet") ||
+           contains_ci(desc_ascii, "usb ncm") ||
+           contains_ci(desc_ascii, "usb network") ||
+           contains_ci(desc_ascii, "hisilicon") ||
+           contains_ci(desc_ascii, "huawei mobile") ||
+           contains_ci(desc_ascii, "android"));
       for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr;
            unicast = unicast->Next) {
         if (unicast->Address.lpSockaddr == nullptr ||
@@ -401,12 +795,35 @@ LocalLanInterfaces enumerate_local_lan_ipv4() {
           continue;
         }
         std::string ip(ip_buf);
-        const int prio = lan_ipv4_priority(ip);
+        int prio = lan_ipv4_priority(ip);
         if (prio <= 0 || !seen_ips.insert(ip).second) {
           continue;
         }
-        result.candidates.push_back(
-            LocalLanInterface{iface_name, std::move(ip), prio});
+        std::string ipv4_mask;
+        const UINT8 prefix_len = unicast->OnLinkPrefixLength;
+        if (prefix_len >= 1 && prefix_len <= 32) {
+          const std::uint32_t mask =
+              (prefix_len == 32)
+                  ? 0xFFFFFFFFu
+                  : (0xFFFFFFFFu << (32u - static_cast<unsigned>(prefix_len)));
+          char mask_buf[INET_ADDRSTRLEN]{};
+          std::snprintf(mask_buf, sizeof(mask_buf), "%u.%u.%u.%u",
+                        (mask >> 24) & 0xFFu, (mask >> 16) & 0xFFu,
+                        (mask >> 8) & 0xFFu, mask & 0xFFu);
+          ipv4_mask.assign(mask_buf);
+        }
+        const bool is_usb =
+            !is_wifi_adapter &&
+            (is_usb_network_interface(iface_name, ip) ||
+             is_usb_network_interface(friendly_ascii, ip) ||
+             (win_usb_desc &&
+              deskmate::lan::validate_lan_address(ip, false) ==
+                  deskmate::lan::LanPolicyError::Ok));
+        if (is_usb) {
+          prio = 250;
+        }
+        result.candidates.push_back(LocalLanInterface{
+            iface_name, std::move(ip), prio, is_usb, std::move(ipv4_mask)});
       }
     }
   }
@@ -428,16 +845,120 @@ LocalLanInterfaces enumerate_local_lan_ipv4() {
         continue;
       }
       std::string ip(ip_buf);
-      const int prio = lan_ipv4_priority(ip);
+      int prio = lan_ipv4_priority(ip);
       if (prio <= 0 || !seen_ips.insert(ip).second) {
         continue;
       }
       std::string iface_name = ifa->ifa_name != nullptr ? ifa->ifa_name : "";
+      std::string ipv4_mask;
+      if (ifa->ifa_netmask != nullptr &&
+          ifa->ifa_netmask->sa_family == AF_INET) {
+        const auto* mask_sin =
+            reinterpret_cast<const sockaddr_in*>(ifa->ifa_netmask);
+        char mask_buf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &mask_sin->sin_addr, mask_buf,
+                        sizeof(mask_buf)) != nullptr) {
+          ipv4_mask.assign(mask_buf);
+        }
+      }
+      bool is_usb = is_usb_network_interface(iface_name, ip);
+#if defined(__APPLE__)
+      if (!is_usb && is_macos_usb_backed_interface(iface_name)) {
+        is_usb = true;
+      }
+#endif
+      if (is_usb) {
+        prio = 250;
+      }
       result.candidates.push_back(
-          LocalLanInterface{std::move(iface_name), std::move(ip), prio});
+          LocalLanInterface{std::move(iface_name), std::move(ip), prio,
+                            is_usb, std::move(ipv4_mask)});
     }
     ::freeifaddrs(ifaddr);
   }
+#if defined(__linux__) || defined(__OHOS__) || defined(__ANDROID__)
+  // Supplement getifaddrs() with plain AF_INET ioctl(SIOCGIFCONF) for sandboxed
+  // HarmonyOS/Android environments where AF_NETLINK enumeration may be restricted.
+  const int ioctl_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (ioctl_fd >= 0) {
+    constexpr std::size_t kMaxIoctlBuf = 65536;
+    std::size_t buf_size = 8192;
+    std::vector<char> buf;
+    struct ifconf ifc{};
+    while (buf_size <= kMaxIoctlBuf) {
+      buf.assign(buf_size, 0);
+      ifc.ifc_len = static_cast<int>(buf.size());
+      ifc.ifc_buf = buf.data();
+      if (::ioctl(ioctl_fd, SIOCGIFCONF, &ifc) != 0) {
+        ifc.ifc_len = 0;
+        break;
+      }
+      if (static_cast<std::size_t>(ifc.ifc_len) < buf_size ||
+          buf_size == kMaxIoctlBuf) {
+        break;
+      }
+      buf_size *= 2;
+    }
+    if (ifc.ifc_len > 0) {
+      const std::size_t count =
+          static_cast<std::size_t>(ifc.ifc_len) / sizeof(struct ifreq);
+      const auto* reqs = reinterpret_cast<const struct ifreq*>(buf.data());
+      for (std::size_t i = 0; i < count; ++i) {
+        const struct ifreq& entry = reqs[i];
+        if (entry.ifr_addr.sa_family != AF_INET) {
+          continue;
+        }
+        const auto* sin =
+            reinterpret_cast<const sockaddr_in*>(&entry.ifr_addr);
+        char ip_buf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf)) ==
+            nullptr) {
+          continue;
+        }
+        std::string ip(ip_buf);
+        int prio = lan_ipv4_priority(ip);
+        if (prio <= 0 || seen_ips.count(ip) > 0) {
+          continue;
+        }
+        struct ifreq flags_req{};
+        std::memcpy(flags_req.ifr_name, entry.ifr_name, IFNAMSIZ);
+        if (::ioctl(ioctl_fd, SIOCGIFFLAGS, &flags_req) != 0) {
+          continue;
+        }
+        if ((flags_req.ifr_flags & IFF_UP) == 0 ||
+            (flags_req.ifr_flags & IFF_LOOPBACK) != 0) {
+          continue;
+        }
+        if (!seen_ips.insert(ip).second) {
+          continue;
+        }
+        std::string ipv4_mask;
+        struct ifreq mask_req{};
+        std::memcpy(mask_req.ifr_name, entry.ifr_name, IFNAMSIZ);
+        if (::ioctl(ioctl_fd, SIOCGIFNETMASK, &mask_req) == 0 &&
+            mask_req.ifr_addr.sa_family == AF_INET) {
+          const auto* mask_sin =
+              reinterpret_cast<const sockaddr_in*>(&mask_req.ifr_addr);
+          char mask_buf[INET_ADDRSTRLEN]{};
+          if (::inet_ntop(AF_INET, &mask_sin->sin_addr, mask_buf,
+                          sizeof(mask_buf)) != nullptr) {
+            ipv4_mask.assign(mask_buf);
+          }
+        }
+        const std::size_t name_len = ::strnlen(entry.ifr_name, IFNAMSIZ);
+        std::string iface_name(entry.ifr_name, name_len);
+        const bool is_usb = is_usb_network_interface(iface_name, ip);
+        if (is_usb) {
+          prio = 250;
+        }
+        result.candidates.push_back(
+            LocalLanInterface{std::move(iface_name), std::move(ip), prio,
+                              is_usb, std::move(ipv4_mask)});
+      }
+    }
+    ::close(ioctl_fd);
+  }
+#endif
 #endif
 
   std::sort(result.candidates.begin(), result.candidates.end(),
@@ -1073,6 +1594,10 @@ bool UdpSocket::bind(std::uint16_t port, bool allow_broadcast,
     constexpr int kFourMiB = 4 * 1024 * 1024;
     try_set_socket_buffer(fd, SO_SNDBUF, kFourMiB);
     try_set_socket_buffer(fd, SO_RCVBUF, kFourMiB);
+    // Keep UDP video in the same default WMM best-effort class as the encrypted
+    // TCP control/heartbeat socket: tagging UDP with DSCP CS4 / NET_SERVICE_TYPE_VI
+    // pushes bursts into tiny consumer-router AC_VI rings, causing whole-frame
+    // tail drops and TCP heartbeat starvation.
   }
 
   if (::bind(

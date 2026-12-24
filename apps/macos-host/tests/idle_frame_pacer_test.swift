@@ -1150,6 +1150,109 @@ private func testMirror60HzJitterZeroSpuriousCopyAndGracePacing() {
     print("PASS 60Hz active jitter zero-copy debounce, 1.5-frame grace scaling, and updatePolicy sync")
 }
 
+private func testJittered11988HzIdlePacing() {
+    let pacer = IdleFramePacer(targetFrameRate: 119.88, policy: .matchTarget)
+    let interval = pacer.idleIntervalSeconds
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_P3_D65,
+        seed: 77
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    var lastPTS = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: 300.0, preferredTimescale: 60000),
+        now: 300.0
+    )
+
+    // Enter idle right after 1.5-frame grace.
+    let anchor = 300.0 + pacer.idleGraceSeconds + 0.0005
+    guard let first = pacer.nextIdleFrame(
+        now: anchor,
+        hostTime: CMTime(seconds: anchor, preferredTimescale: 60000)
+    ) else {
+        expect(false, "119.88Hz jitter test: expected initial idle frame")
+        return
+    }
+    expect(CMTimeCompare(first.presentationTime, lastPTS) > 0,
+           "119.88Hz jitter test: first idle PTS must advance")
+    lastPTS = first.presentationTime
+
+    // 120 consecutive ticks with realistic GCD jitter (-1.5ms .. +1.5ms) -> zero skips, zero double-fires.
+    let jitterOffsets: [Double] = [
+        -0.0006, 0.0009, -0.0014, 0.0012, -0.0003, 0.0005, -0.0015, 0.0015,
+        0.0000, -0.0008, 0.0004, -0.0011, 0.0013, -0.0002, 0.0007, -0.0010,
+    ]
+    var emitted = 1
+    for i in 1...120 {
+        let jitter = jitterOffsets[i % jitterOffsets.count]
+        let tickTime = anchor + Double(i) * interval + jitter
+        guard let frame = pacer.nextIdleFrame(
+            now: tickTime,
+            hostTime: CMTime(seconds: tickTime, preferredTimescale: 60000)
+        ) else {
+            expect(false, "119.88Hz jitter test: unexpected skip at tick \(i) (jitter=\(jitter * 1000)ms)")
+            return
+        }
+        expect(CMTimeCompare(frame.presentationTime, lastPTS) > 0,
+               "119.88Hz jitter test: PTS must stay strictly monotonic at tick \(i)")
+        lastPTS = frame.presentationTime
+        emitted += 1
+    }
+    expect(emitted == 121, "Expected 121 emitted frames with zero skips, got \(emitted)")
+
+    // Transient late tick (1.35x interval late) followed by on-grid ticks:
+    // must emit the late tick AND stay phase-locked so the very next on-grid tick is NOT skipped.
+    let lateTick = anchor + 122.35 * interval
+    guard let lateFrame = pacer.nextIdleFrame(
+        now: lateTick,
+        hostTime: CMTime(seconds: lateTick, preferredTimescale: 60000)
+    ) else {
+        expect(false, "119.88Hz jitter test: late tick must emit")
+        return
+    }
+    expect(CMTimeCompare(lateFrame.presentationTime, lastPTS) > 0, "late tick PTS must advance")
+    lastPTS = lateFrame.presentationTime
+
+    let nextOnGrid = anchor + 123.0 * interval
+    guard let recoveredFrame = pacer.nextIdleFrame(
+        now: nextOnGrid,
+        hostTime: CMTime(seconds: nextOnGrid, preferredTimescale: 60000)
+    ) else {
+        expect(false, "119.88Hz jitter test: on-grid tick immediately after late tick must NOT be skipped")
+        return
+    }
+    expect(CMTimeCompare(recoveredFrame.presentationTime, lastPTS) > 0, "recovered tick PTS must advance")
+    lastPTS = recoveredFrame.presentationTime
+
+    // Near-full-interval late tick (0.98x interval late) followed by the immediately following
+    // grid tick (0.02x interval later): must suppress double-fire and recover cleanly on the next slot.
+    let almostFullLate = anchor + 124.98 * interval
+    expect(pacer.nextIdleFrame(
+        now: almostFullLate,
+        hostTime: CMTime(seconds: almostFullLate, preferredTimescale: 60000)
+    ) != nil, "119.88Hz jitter test: almost-full-interval late tick must emit")
+    let immediateNext = anchor + 125.0 * interval
+    expect(pacer.nextIdleFrame(
+        now: immediateNext,
+        hostTime: CMTime(seconds: immediateNext, preferredTimescale: 60000)
+    ) == nil, "119.88Hz jitter test: tick 0.02x interval after emit must not double-fire")
+    let afterSuppression = anchor + 126.0 * interval
+    expect(pacer.nextIdleFrame(
+        now: afterSuppression,
+        hostTime: CMTime(seconds: afterSuppression, preferredTimescale: 60000)
+    ) != nil, "119.88Hz jitter test: tick after double-fire suppression must recover cleanly")
+
+    print("PASS 119.88Hz jittered idle pacing (0 skips across 120 jittered ticks + late-tick phase lock)")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
@@ -1168,5 +1271,6 @@ private enum IdleFramePacerTest {
         testIdleKeyframeRequest()
         testSourceDisplayRefreshRateCapping()
         testMirror60HzJitterZeroSpuriousCopyAndGracePacing()
+        testJittered11988HzIdlePacing()
     }
 }

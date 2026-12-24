@@ -750,6 +750,108 @@ bool test_android_aoa_discovery_and_endpoints() {
     return false;
   }
 
+  // 5b. USB network tethering interfaces (CDC NCM/ECM/EEM, RNDIS, and
+  // Huawei/HiSilicon vendor-specific) must not be hijacked by AOA switch or
+  // claimed as composite AOA accessories.
+  const std::array<InterfaceInfo, 1> ncm_ifaces{
+      InterfaceInfo{0, 0x02, 0x0D, 0x00, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> eem_ifaces{
+      InterfaceInfo{0, 0x02, 0x0C, 0x07, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> rndis_comm_ifaces{
+      InterfaceInfo{0, 0x02, 0x02, 0xFF, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> rndis_wireless_ifaces{
+      InterfaceInfo{0, 0xE0, 0x01, 0x03, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> rndis_misc_ifaces{
+      InterfaceInfo{0, 0xEF, 0x04, 0x01, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> hw_rndis_01_03{
+      InterfaceInfo{0, 0xFF, 0x01, 0x03, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> hw_rndis_02_03{
+      InterfaceInfo{0, 0xFF, 0x02, 0x03, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> hw_ncm_02_16{
+      InterfaceInfo{0, 0xFF, 0x02, 0x16, -1, -1},
+  };
+  const std::array<InterfaceInfo, 1> hw_ncm_03_16{
+      InterfaceInfo{0, 0xFF, 0x03, 0x16, -1, -1},
+  };
+  const std::array<InterfaceInfo, 2> huawei_hdc_plus_ncm{
+      InterfaceInfo{0, 0x02, 0x0D, 0x00, -1, -1},
+      InterfaceInfo{1, 0xFF, 0x50, 0x01, 0x82, 0x02},
+  };
+  const std::array<InterfaceInfo, 2> android_adb_plus_rndis{
+      InterfaceInfo{0, 0xE0, 0x01, 0x03, -1, -1},
+      InterfaceInfo{1, 0xFF, 0x42, 0x01, 0x82, 0x02},
+  };
+  const std::array<InterfaceInfo, 2> aoa_plus_ncm{
+      InterfaceInfo{0, 0xFF, 0xFF, 0x00, 0x81, 0x01},
+      InterfaceInfo{1, 0x02, 0x0D, 0x00, -1, -1},
+  };
+  const std::array<InterfaceInfo, 2> aoa_plus_rndis{
+      InterfaceInfo{0, 0xFF, 0xFF, 0x00, 0x81, 0x01},
+      InterfaceInfo{1, 0xEF, 0x04, 0x01, -1, -1},
+  };
+  if (!has_usb_network_interface_info(ncm_ifaces) ||
+      !has_usb_network_interface_info(ecm_ifaces) ||
+      !has_usb_network_interface_info(eem_ifaces) ||
+      !has_usb_network_interface_info(rndis_comm_ifaces) ||
+      !has_usb_network_interface_info(rndis_wireless_ifaces) ||
+      !has_usb_network_interface_info(rndis_misc_ifaces) ||
+      !has_usb_network_interface_info(hw_rndis_01_03) ||
+      !has_usb_network_interface_info(hw_rndis_02_03) ||
+      !has_usb_network_interface_info(hw_ncm_02_16) ||
+      !has_usb_network_interface_info(hw_ncm_03_16) ||
+      has_usb_network_interface_info(mtp_ifaces) ||
+      has_usb_network_interface_info(adb_ifaces) ||
+      has_usb_network_interface_info(hdc_ifaces) ||
+      has_usb_network_interface_info(aoa_ifaces)) {
+    std::fprintf(stderr, "FAIL has_usb_network_interface_info misclassified interface set\n");
+    return false;
+  }
+  if (!has_rndis_interface_info(rndis_comm_ifaces) ||
+      !has_rndis_interface_info(rndis_wireless_ifaces) ||
+      !has_rndis_interface_info(rndis_misc_ifaces) ||
+      !has_rndis_interface_info(hw_rndis_01_03) ||
+      !has_rndis_interface_info(hw_rndis_02_03) ||
+      has_rndis_interface_info(ncm_ifaces) ||
+      has_rndis_interface_info(ecm_ifaces) ||
+      has_rndis_interface_info(eem_ifaces) ||
+      has_rndis_interface_info(hw_ncm_02_16) ||
+      has_rndis_interface_info(hw_ncm_03_16) ||
+      has_rndis_interface_info(hdc_ifaces) ||
+      has_rndis_interface_info(adb_ifaces) ||
+      has_rndis_interface_info(aoa_ifaces)) {
+    std::fprintf(stderr, "FAIL has_rndis_interface_info misclassified interface set\n");
+    return false;
+  }
+  if (is_accessory_info(0x18D1, 0x2D01, aoa_plus_ncm) ||
+      is_accessory_info(0x18D1, 0x2D01, aoa_plus_rndis) ||
+      is_accessory_info(0x12D1, 0x107E, aoa_plus_ncm)) {
+    std::fprintf(stderr, "FAIL composite AOA + USB network device was misclassified as accessory\n");
+    return false;
+  }
+  if (is_aoa_switch_candidate_info(0x12D1, 0x5000, 0x00, huawei_hdc_plus_ncm) ||
+      is_aoa_switch_candidate_info(0x12D1, 0x107E, 0x00, rndis_misc_ifaces) ||
+      is_aoa_switch_candidate_info(0x12D1, 0x107E, 0x00, hw_rndis_01_03) ||
+      is_aoa_switch_candidate_info(0x12D1, 0x107E, 0x00, hw_ncm_02_16) ||
+      is_aoa_switch_candidate_info(0x18D1, 0x4EE4, 0x00, android_adb_plus_rndis) ||
+      is_aoa_switch_candidate_info(0x04E8, 0x6863, 0x00, ncm_ifaces)) {
+    std::fprintf(stderr, "FAIL USB-tethered device was misclassified as AOA switch candidate\n");
+    return false;
+  }
+  if (!is_aoa_switch_candidate_info(0x12D1, 0x5000, 0x00, hdc_ifaces) ||
+      !is_aoa_switch_candidate_info(0x12D1, 0x107E, 0x00, hdc_ifaces) ||
+      !is_aoa_switch_candidate_info(0x18D1, 0x4EE4, 0x00, adb_ifaces) ||
+      !is_accessory_info(0x18D1, 0x2D00, aoa_ifaces)) {
+    std::fprintf(stderr, "FAIL non-tethered HDC/ADB/AOA device classification regressed\n");
+    return false;
+  }
+
   // 6. Prefer AOA FF/FF/00 over an earlier ADB FF/42/01 interface.
   const std::array<InterfaceInfo, 2> adb_then_aoa{
       InterfaceInfo{0, 0xFF, 0x42, 0x01, 0x81, 0x01},

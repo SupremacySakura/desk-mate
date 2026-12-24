@@ -575,6 +575,7 @@ extension AppController {
             hasActiveAnomaly: hasActiveAnomaly,
             captureFps: target.lastPerfCaptureFps,
             encodeFps: target.lastPerfEncodeFps,
+            encodeAvgMs: capStats?.encodeAvgMs ?? 0,
             idleFps: target.lastPerfIdleFps,
             targetRefreshHz: targetRefreshHz,
             specSummary: specSummary,

@@ -637,8 +637,10 @@ void test_header_boundaries_are_rejected_before_payload_arrives() {
   }
   {
     Header header = make_header(MessageType::Video, 1);
-    header.fragment_total = 65;
-    cases.emplace_back(header, ErrorCode::InvalidFragmentation);
+    header.fragment_total = 255;
+    CHECK(deskmate::protocol::decode_header(
+              deskmate::protocol::encode_header(header))
+              .has_value());
   }
   {
     Header header = make_header(MessageType::Control, 0);
@@ -926,22 +928,22 @@ void test_video_fragment_encoder_enforces_protocol_limits() {
   frame.seq = 3;
   frame.timestamp_us = 4;
   frame.flags = deskmate::protocol::kFlagKeyFrame;
-  frame.payload = std::vector<std::uint8_t>(65, 0xAA);
+  frame.payload = std::vector<std::uint8_t>(256, 0xAA);
   auto fragments = deskmate::protocol::encode_video_fragments(frame, 1);
   CHECK(!fragments);
   CHECK_EQ(static_cast<int>(fragments.error().code),
            static_cast<int>(ErrorCode::InvalidLocalArgument));
 
-  frame.payload = std::vector<std::uint8_t>(64, 0xBB);
+  frame.payload = std::vector<std::uint8_t>(255, 0xBB);
   fragments = deskmate::protocol::encode_video_fragments(frame, 1);
   CHECK(fragments);
-  CHECK_EQ(fragments.value().size(), 64U);
+  CHECK_EQ(fragments.value().size(), 255U);
   MessageStreamDecoder decoder(StreamDecoderConfig{1, 2});
   std::vector<std::uint8_t> encoded;
   for (const auto& fragment : fragments.value()) {
     const auto decoded = deskmate::protocol::decode_header(fragment);
     CHECK(decoded);
-    CHECK_EQ(static_cast<unsigned>(decoded.value().fragment_total), 64U);
+    CHECK_EQ(static_cast<unsigned>(decoded.value().fragment_total), 255U);
     encoded.insert(encoded.end(), fragment.begin(), fragment.end());
   }
   const auto events = decoder.feed(encoded);
@@ -1051,9 +1053,11 @@ void test_payload_and_frame_length_boundaries() {
   CHECK_EQ(static_cast<int>(rejected_control.error().code),
            static_cast<int>(ErrorCode::PayloadTooLarge));
 
-  constexpr std::size_t kMaximumFrame = 64U * 65536U;
+  constexpr std::size_t kMaximumFrame =
+      static_cast<std::size_t>(deskmate::protocol::kMaxVideoFragments) * 65536U;
   std::vector<std::uint8_t> maximum_frame(kMaximumFrame);
-  for (std::size_t block = 0; block < 64; ++block) {
+  for (std::size_t block = 0; block < deskmate::protocol::kMaxVideoFragments;
+       ++block) {
     std::fill_n(maximum_frame.begin() + static_cast<std::ptrdiff_t>(block * 65536U),
                 65536U, static_cast<std::uint8_t>(block));
   }
@@ -1066,7 +1070,8 @@ void test_payload_and_frame_length_boundaries() {
   frame.payload = maximum_frame;
   const auto fragments = deskmate::protocol::encode_video_fragments(frame, 65536);
   CHECK(fragments);
-  CHECK_EQ(fragments.value().size(), 64U);
+  CHECK_EQ(fragments.value().size(),
+           static_cast<std::size_t>(deskmate::protocol::kMaxVideoFragments));
 
   MessageStreamDecoder frame_decoder(StreamDecoderConfig{kSession, kStream});
   std::vector<std::uint8_t> encoded;
@@ -1079,7 +1084,8 @@ void test_payload_and_frame_length_boundaries() {
   CHECK_EQ(static_cast<int>(events[0].kind), static_cast<int>(StreamEventKind::VideoFrame));
   CHECK_EQ(events[0].payload.size(), kMaximumFrame);
   CHECK_EQ(events[0].payload.front(), 0U);
-  CHECK_EQ(events[0].payload.back(), 63U);
+  CHECK_EQ(events[0].payload.back(),
+           static_cast<std::uint8_t>(deskmate::protocol::kMaxVideoFragments - 1U));
 
   frame.payload.push_back(0);
   const auto too_large = deskmate::protocol::encode_video_fragments(frame, 65536);

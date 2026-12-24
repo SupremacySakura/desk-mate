@@ -40,7 +40,8 @@ public:
     bool StartSession(int accessory_fd);
     bool StartLan(const std::string &config_json);
     bool StopLan();
-    std::string DiscoverLanHostsJson(int timeout_ms) const;
+    std::string DiscoverLanHostsJson(int timeout_ms,
+                                     const std::string &extra_ifaces_json = "") const;
     std::string ProbeLanHostJson(const std::string &target_ip, int timeout_ms) const;
     std::string GetLanTrustedHostsJson(const std::string &trust_store_path) const;
     bool ForgetLanHost(const std::string &trust_store_path,
@@ -93,10 +94,12 @@ public:
         InvalidUtf8 = 4,
     };
     using ClipboardCallback = std::function<void(const std::string &)>;
+    using ExpectedFrameRateCallback = std::function<void(int)>;
 
     ClipboardSendStatus SendClipboardText(const std::string &utf8);
     bool SendTextInput(const std::string &utf8);
     void SetClipboardCallback(ClipboardCallback callback);
+    void SetExpectedFrameRateCallback(ExpectedFrameRateCallback callback);
     std::string TakeClipboardText();
     void SetPreferredCodec(const std::string &codec);
     void SetPreferredRefreshHz(int encoded_hz);
@@ -123,6 +126,8 @@ private:
     void LanWorkerMain(platform::LanConnectRequest req, std::string trust_store_path);
     bool RunLanConnection(platform::LanConnectRequest &req, const std::string &trust_store_path);
     void DrainLanVideo(platform::LanClientSession &lan_client);
+    bool PushLanUdpFrame(deskmate::lan::LanReassembledFrame &&frame);
+    void CloseAndResetDecoder();
     protocol::CapabilitySet BuildDeviceCapabilities() const;
     bool EnsureDecoder();
     void RequestIdrForObservation(platform::RecoveryRequestSource source);
@@ -135,6 +140,7 @@ private:
                             const VideoDecoder::Stats &decoder_stats,
                             std::uint64_t session_rx_bytes,
                             const platform::LanClientStats *lan_stats);
+    void NotifyExpectedFrameRate(int refresh_hz) const;
     void ApplyPendingSurface();
     void RecoverDecoder(const char *reason);
     IdrRequestResult RequestLanIdrIfAllowed(
@@ -183,7 +189,7 @@ private:
     std::string lifecycle_ = "unknown";
     std::string last_error_;
     std::unique_ptr<protocol::DeviceSession> session_;
-    std::unique_ptr<VideoDecoder> decoder_;
+    std::shared_ptr<VideoDecoder> decoder_;
     std::unique_ptr<AudioPlayer> audio_player_;
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
@@ -271,8 +277,12 @@ private:
     bool clipboard_sync_negotiated_ = false;
     mutable std::mutex clipboard_cb_mutex_;
     ClipboardCallback clipboard_callback_;
+    mutable std::mutex frame_rate_cb_mutex_;
+    ExpectedFrameRateCallback expected_frame_rate_callback_;
 
     TransportKind transport_kind_ = TransportKind::None;
+    bool lan_is_usb_ip_ = false;
+    bool lan_user_initiated_ = false;
     std::string lan_transport_label_ = "none";
     std::string lan_ip_;
     std::string lan_host_name_;
@@ -286,6 +296,9 @@ private:
     LanStallRecoveryWatchdog lan_stall_watchdog_{};
     LanVideoRecoveryCoordinator lan_recovery_coordinator_{};
     std::uint64_t lan_last_rendered_seen_ = 0;
+    int lan_auto_reconnect_attempts_ = 0;
+    std::atomic<bool> lan_session_paused_{false};
+    std::atomic<std::int64_t> pending_udp_kf_enqueued_ms_{0};
     mutable std::mutex lan_session_mutex_;
     platform::LanClientSession *active_lan_session_ = nullptr;
 };

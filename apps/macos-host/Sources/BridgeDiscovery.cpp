@@ -633,6 +633,7 @@ void discovery_main(DMBridge *bridge) {
     bridge->set_discovery_error("libusb_init failed");
     return;
   }
+  std::unordered_set<std::string> logged_usb_tether_instances;
 
   while (!bridge->stop_requested.load()) {
     reap_finished_links(bridge);
@@ -694,7 +695,7 @@ void discovery_main(DMBridge *bridge) {
               std::lock_guard vlock(link->video_mutex);
               link->rx_wakeup = true;
             }
-            link->wake_cv.notify_all();
+            link->notify_wake(true);
           }
         }
       }
@@ -809,7 +810,10 @@ void discovery_main(DMBridge *bridge) {
     };
     std::vector<Candidate> candidates;
     bool saw_mobile_or_accessory = !current_links.empty() || !current_standby.empty();
+    bool saw_usb_tether_device = false;
+    bool saw_usb_tether_rndis = false;
     std::unordered_set<std::string> seen_instance_keys;
+    std::unordered_set<std::string> current_usb_tether_instances;
 
     for (ssize_t index = 0; index < count; ++index) {
       libusb_device *dev = devices[index];
@@ -817,9 +821,34 @@ void discovery_main(DMBridge *bridge) {
       if (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS) {
         continue;
       }
-      const bool accessory = is_accessory_device(dev, desc);
+      const auto ifaces = read_interface_infos(dev);
+      const bool usb_net = has_usb_network_interface_info(ifaces);
+      if (usb_net &&
+          (is_accessory(desc.idVendor, desc.idProduct) ||
+           is_hdc_device(desc.idVendor, desc.idProduct) ||
+           has_adb_or_hdc_interface_info(ifaces) ||
+           is_known_mobile_vendor(desc.idVendor))) {
+        saw_usb_tether_device = true;
+        const bool is_rndis = has_rndis_interface_info(ifaces);
+        saw_usb_tether_rndis = saw_usb_tether_rndis || is_rndis;
+        const std::uint8_t bus = libusb_get_bus_number(dev);
+        const std::uint8_t addr = libusb_get_device_address(dev);
+        const std::string instance_key = format_device_instance_key(
+            bus, addr, desc.idVendor, desc.idProduct);
+        current_usb_tether_instances.insert(instance_key);
+        if (logged_usb_tether_instances.insert(instance_key).second) {
+          bridge->log(
+              "[discovery] skipping AOA for USB-tethered device " +
+              instance_key + (is_rndis ? " (RNDIS)" : ""));
+        }
+        continue;
+      }
+      const bool accessory =
+          is_accessory_info(desc.idVendor, desc.idProduct, ifaces);
       const bool switch_candidate =
-          !accessory && is_aoa_switch_candidate(dev, desc);
+          !accessory && is_aoa_switch_candidate_info(
+                            desc.idVendor, desc.idProduct, desc.bDeviceClass,
+                            ifaces);
       if (!accessory && !switch_candidate) {
         continue;
       }
@@ -923,6 +952,15 @@ void discovery_main(DMBridge *bridge) {
       candidates.push_back({dev, desc, std::move(identity), accessory});
     }
     libusb_free_device_list(devices, 1);
+
+    for (auto it = logged_usb_tether_instances.begin();
+         it != logged_usb_tether_instances.end();) {
+      if (current_usb_tether_instances.count(*it) == 0) {
+        it = logged_usb_tether_instances.erase(it);
+      } else {
+        ++it;
+      }
+    }
 
     {
       std::lock_guard policy_lock(bridge->device_policy_mutex);
@@ -1096,6 +1134,8 @@ void discovery_main(DMBridge *bridge) {
       bridge->passively_disconnected_device_names = std::move(passive_names);
       bridge->last_passive_disconnect_error = std::move(passive_error);
       bridge->has_enumerated_mobile_or_accessory = saw_mobile_or_accessory;
+      bridge->usb_tether_device_present = saw_usb_tether_device;
+      bridge->usb_tether_rndis_present = saw_usb_tether_rndis;
       bridge->port_busy_error = port_busy_observed;
       bridge->consecutive_aoa_protocol_failures = max_aoa_failures;
       bridge->suspected_non_aoa_label = std::move(suspected_label);

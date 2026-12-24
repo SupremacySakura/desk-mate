@@ -538,6 +538,33 @@ float StudioWindowController::draw_add_sidebar(const RenderTarget& t, float x,
       w - 24.0F);
   cur_y += 126.0F;
 
+  if (state_.lan_enabled && state_.lan_firewall_public_missing) {
+    const float fw_card_h = 92.0F;
+    const D2D1_RECT_F fw_card =
+        D2D1::RectF(x, cur_y, x + w, cur_y + fw_card_h);
+    t.fill_round(fw_card, 14.0F, p.warning_wash);
+    t.stroke_round(fw_card, 14.0F, p.line, 1.0F);
+    t.draw_text(
+        state_.lan_firewall_fixing
+            ? "正在放行公用网络防火墙…"
+            : "公用网络防火墙尚未放行端口，可能导致 USB 共享网络或扫码连接超时。",
+        D2D1::RectF(x + 12.0F, cur_y + 10.0F, x + w - 12.0F, cur_y + 46.0F),
+        f_ui_10_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    draw_primary_button(
+        t, x + 12.0F, cur_y + 52.0F,
+        state_.lan_firewall_fixing ? "放行中…" : "一键放行防火墙",
+        f_ui_11_b_.Get(),
+        [this]() {
+          if (!state_.lan_firewall_fixing) {
+            controller_.fix_lan_firewall_async();
+            refresh_now();
+          }
+        },
+        w - 24.0F);
+    cur_y += fw_card_h + 12.0F;
+  }
+
   if (!state_.lan_enabled) {
     draw_primary_button(t, x, cur_y, "开启局域网服务", f_ui_11_b_.Get(),
                         [this]() {

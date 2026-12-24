@@ -15,12 +15,16 @@ mkdir -p "$BUILD"
 COMMON_SOURCES=("$ROOT"/apps/common/src/*.cpp)
 CORE_SOURCES=("$ROOT"/core/src/*.cpp)
 INCLUDES=(-I"$ROOT/core/include" -I"$ROOT/apps/common/include")
+LINK_FLAGS=()
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  LINK_FLAGS=(-framework IOKit -framework CoreFoundation)
+fi
 
 build() {
   local output="$1"
   shift
   echo "==> $(basename "$output")"
-  "$CXX" "${FLAGS[@]}" "${INCLUDES[@]}" "$@" -o "$output"
+  "$CXX" "${FLAGS[@]}" "${INCLUDES[@]}" "$@" "${LINK_FLAGS[@]}" -o "$output"
 }
 
 build "$BUILD/platform-tests" \

@@ -387,6 +387,53 @@ struct HostSendScheduler::RecoveryDiagState {
     prune_locked();
   }
 
+  void complete_external(std::uint32_t recovery_id,
+                         std::uint64_t completed_at_ns) noexcept {
+    std::lock_guard lock(mutex);
+    if (current_record != nullptr &&
+        current_record->recovery_id == recovery_id &&
+        is_record_valid_locked(*current_record)) {
+      if (!current_record->has_first_write) {
+        record_first_write_locked(current_record, completed_at_ns);
+      }
+      if (!current_record->has_completed) {
+        current_record->has_completed = true;
+        current_record->completed_at_ns = completed_at_ns;
+        const std::uint64_t wait_ns =
+            (current_record->has_first_write &&
+             current_record->first_write_at_ns >=
+                 current_record->requested_at_ns)
+                ? current_record->first_write_at_ns -
+                      current_record->requested_at_ns
+                : 0;
+        stats.completed += 1;
+        stats.has_last_completion = true;
+        stats.last_completed_wait_ns = wait_ns;
+        stats.last_completed_at_ns = completed_at_ns;
+        stats.last_completed_source = current_record->reason;
+        stats.last_completed_recovery_id = current_record->recovery_id;
+        stats.last_completed_sequence_id = current_record->sequence_id;
+        last_completion = SchedulerRecoveryCompletion{
+            current_record->recovery_id,
+            current_record->reason,
+            current_record->requested_at_ns,
+            current_record->first_write_at_ns,
+            completed_at_ns,
+            current_record->generation,
+            current_record->sequence_id,
+            current_record->has_first_write,
+            true,
+        };
+      }
+    }
+    pending_request_active = false;
+    pending_recovery_id = 0;
+    if (current_record != nullptr) {
+      update_record_active_locked(*current_record);
+    }
+    prune_locked();
+  }
+
   void sync_pending(bool has_pending, std::uint32_t pending_id) noexcept {
     std::lock_guard lock(mutex);
     pending_request_active = has_pending;
@@ -873,6 +920,19 @@ void HostSendScheduler::request_idr_from_peer(std::uint32_t recovery_id) {
 void HostSendScheduler::request_idr_local_mode_recovery(
     std::uint32_t recovery_id) {
   request_idr_with_id(recovery_id, IdrRequestReason::LocalModeRecovery);
+}
+
+bool HostSendScheduler::acknowledge_external_idr(std::uint32_t recovery_id) {
+  if (stopping_ || recovery_id == 0 || !idr_request_.has_value() ||
+      idr_request_->recovery_id != recovery_id) {
+    return false;
+  }
+  const auto now = clock_.now_ns();
+  idr_request_.reset();
+  if (recovery_diag_ != nullptr) {
+    recovery_diag_->complete_external(recovery_id, now);
+  }
+  return true;
 }
 
 void HostSendScheduler::pump() {

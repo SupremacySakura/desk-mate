@@ -80,6 +80,9 @@ std::string build_channel_label(const ActiveSessionView* target) {
   if (!target->is_lan) {
     return "USB 有线";
   }
+  if (target->transport_label.find("USB 共享网络") != std::string::npos) {
+    return target->transport_label;
+  }
   if (target->transport_label.find("UDP") != std::string::npos) {
     return "Wi-Fi UDP+FEC";
   }

@@ -201,6 +201,7 @@ export interface EngineSnapshot {
   micSessionGen?: number;
   micRequestGen?: number;
   transport?: string;
+  lanIsUsbIp?: boolean;
   lanIp?: string;
   lanHostName?: string;
   lanFingerprint?: string;

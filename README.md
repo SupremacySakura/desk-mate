@@ -69,12 +69,12 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | 特性 | 说明 |
 | --- | --- |
 | **USB-C AOA 有线直连** | 全双工 USB Bulk 传输（`usb_byte_io` + `fd_byte_io`），零无线干扰、无网络环境也能随时开双屏甚至多屏办公。 |
-| **局域网自适应画质** | 无线连接时按有效的 UDP 丢包和抖动反馈调整编码码率，遵守设备端设置的最高码率。收到足够分片后立即解码，缺失参考帧时通过加密 TCP 补发关键帧。 |
+| **局域网自适应画质与 IP-over-USB 高速链路** | 自动探测活跃 **IP-over-USB**（Windows 原生自带 **RNDIS / CDC NCM** 驱动，开启「USB 网络共享」即可免驱即插即用，并自动检测 Windows 防火墙 **公用 / Public** 配置文件的 `TCP 19820` / `UDP 19821–19822` 入站规则——提权时自动放行，非提权/便携运行时提供 **「一键放行防火墙」** 及 `--ensure-lan-firewall`；macOS 结合 IOKit USB 网卡与 `feth*` 虚拟 USB 网卡识别、原生支持 **CDC NCM**，**RNDIS** 需切换 NCM 或使用如 `TetherKit` 的用户态驱动并配置 DHCP；双端诊断界面展示本机网卡 / USB 网卡 IP 并自动跳过共享网络设备的 AOA 劫持；HarmonyOS 结合 `SIOCGIFCONF`、主动 USB ARP 邻居探测 `/proc/net/arp` 与 `@kit.NetworkKit` / `ohos.permission.GET_NETWORK_INFO` 增强纯 USB 共享发现（电脑关闭 Wi-Fi 亦可发现，连接超时后立即剔除不可达缓存 IP），提供 **`USB 共享网络`** 徽标与防抢占保护，且用户显式点击局域网 / USB-IP 连接优先于空闲或异常的 USB 链路）并按 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`** 仲裁；采用 UDP v2 多块小矩阵 FEC（`1260 B` 默认 Wi-Fi 友好分片 / Tailscale `1120 B` 分片、Auto FEC 对 `k >= 2` 的 P 帧保底 2 校验片、12 ms 乱序重组宽限窗、DSCP `CS4` 与 macOS `NET_SERVICE_TYPE_VI` QoS、NEON/SSSE3 SIMD FEC 与 4 块向量化 ChaCha20、微突发平滑 Pacing）；macOS 端采用事件驱动 LAN TCP 自管道 `poll()` 唤醒，HarmonyOS 端采用独立高优先级 UDP 收包线程与抖动感知 `LanFramePacer`（支持瞬时断链自动重连）。按有效丢包与抖动反馈（`jitter > 25 ms`、`×0.85` 降档、4 窗口恢复）动态调节码率，UDP 健康时恢复 IDR 直接经纯 UDP+FEC 发出（否则回退加密 TCP）。 |
 | **无线重连** | 在鸿蒙或 Android 的无线会话中触发重连时，客户端重新验证已配对的电脑，按当前的分辨率、刷新率和画质偏好建立新会话。 |
 | **macOS & Windows 双主控支持** | 提供原生 SwiftUI 工作台（`apps/macos-host`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
 | **多设备独立虚拟扩展屏 & HiDPI 快捷缩放** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`（预发布 3 档真 2x HiDPI 模式秒切不断流），Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏并通过 Win32 `DisplayConfig` 仅对虚拟屏调节 DPI（绝不修改物理屏分辨率/DPI）；桌面端拓扑画布左下角胶囊与设备 `⋯` 菜单均支持 **较大文字 / 默认 / 更多空间** 3 档缩放并按设备记忆。 |
 | **镜像主屏模式（热切换）** | 四端同步支持 **扩展副屏 / 镜像主屏 / 键盘与触控板** 不断链热切换：切入镜像后自动销毁虚拟扩展屏、将窗口回收至主屏并等比镜像物理显示器（多物理屏主机可在桌面端指定镜像源，无物理屏主机优雅拒绝），支持黑边防误触与物理屏坐标精确反向触控。 |
-| **最高 120 Hz 硬编硬解 · 真 10-bit / HDR10 & 文字清晰** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**、**最高码率上限（自动 / 15–80 Mbps）**（内置 `≤ 600 KiB` 单帧 VBV 封顶防 USB 分片溢出）与 **10-bit / HDR（HEVC Main10 / P010）** 三档动态范围（`关闭 8-bit` / `10-bit SDR` / `真 HDR10 PQ`，任一端不支持自动无感回退 `8-bit`）；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、位深/HDR 状态、USB 链路 RTT、硬解耗时与本机电量**。 |
+| **最高 120 Hz 硬编硬解 · 真 10-bit / HDR10 & 文字清晰** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**、**最高码率上限**（macOS 自动 `100 Mbps` / 手动最高 `150 Mbps`，静止 3 帧自动钳制至 `1 Mbps`）与 **10-bit / HDR（HEVC Main10 / P010）** 三档动态范围（`关闭 8-bit` / `10-bit SDR` / `真 HDR10 PQ`，任一端不支持自动无感回退 `8-bit`）；macOS 端固定 `PrioritizeEncodingSpeedOverQuality = true`、移除会引发多帧前瞻缓冲的 `DataRateLimits` 并采用 `AverageBitRate` + 150 ms 闭环 `Quality` 反馈（附单帧 P 帧 `> 4.5×` 突发即时降档保护）严格控码（编码延迟稳定在 ~9–11 ms），同时解耦独立 `.userInteractive` 编码队列（诊断日志与性能监控面板实时展示 `encMs`/`subMs`/`maxMs` 编码延迟），双移动端支持 LTPO 120 Hz 刷新率锁定；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、位深/HDR 状态、USB 链路 RTT、硬解耗时与本机电量**。 |
 | **数位屏直画 & 纯数位板模式（压感 / 倾角 / 悬停）** | 纯用户态免驱手写笔支持（macOS `CGEvent` 原生数位笔字段 / Windows 10 1809+ Win32 `CreateSyntheticPointerDevice` Windows Ink 通路；HarmonyOS NEXT 与 Android 平板全端支持 M-Pencil / Stylus）：在「扩展副屏 / 镜像主屏」画面上可直接以最高优先级落笔直画，支持 **450 ms 抬笔防误触保护窗（悬停自动续期）**、跨抬笔持久化掌压屏蔽与 HUD 一键 **「仅笔防误触」** 锁；平板端还可热切入零视频流 **纯数位板模式**（自动销毁虚拟屏、深色 OLED 画布等比居中映射指定物理显示器，支持铺满切换与左右手可折叠 Multi-Profile ExpressKeys 快捷栏与编辑器）；双端客户端均支持 **自定义压感曲线**（`轻柔 / 线性 / 偏硬 / 自定义` 三次贝塞尔曲线与旁路本地实时试笔预览）与 **笔手并行双指画布手势**（双指缩放/平移/旋转在 Windows 优先直通原生 `PT_TOUCH`、macOS 映射平滑缩放，双指轻点撤销、三指轻点重做，扩展/镜像屏内置默认 **用笔后 10 秒内自动激活** 防误触门控，在纯数位板顶栏「压感 / 手势」入口与「设置 → 键鼠与触控 → 数位笔与手写笔」可调；Windows 绘画软件请开启 Windows Ink / Tablet PC 模式，若目标软件以管理员运行主控端亦需提权）。 |
 | **多模式反向触控 & 触屏游戏模式** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**（Windows 升级 `PT_TOUCH` 适配多屏负坐标与帧级触点对账防幽灵触点），Windows 端新增 **触屏游戏模式（卡牌/策略直控）**（单指跨屏绝对定位点击/拖拽、28/32 ms 按压保底、双指取消与防误切桌面），并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎。 |
@@ -140,7 +140,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 2. **Windows 端（推荐：`DeskMate-v*-windows-x64-setup.exe`；绿色便携版：`DeskMate-v*-windows-x64.zip`）**
    - **一体化安装器（推荐，`DeskMate-v*-windows-x64-setup.exe`）**：双击运行中文安装向导，自动完成主程序安装、可选开机自启与 **Parsec VDD 虚拟屏驱动**静默安装（若已安装则自动跳过；卸载默认保留驱动），并同步内置 `drivers\` 工具集。
    - **绿色便携版（`DeskMate-v*-windows-x64.zip`）**：面向高级用户保留的免安装压缩包，解压后直接双击静态链接的 **`桌伴副屏.exe`**（无需 VC++ 运行库或额外 DLL），内含完整 `drivers\` 目录。
-   - ⚠️ **Windows 首次使用必看**：若跳过安装器中的 Parsec VDD 安装或使用便携版，请按下方 **[Windows 端首次配置指南（WinUSB + Parsec VDD）](#windows-端首次配置指南必读)** 完成 **WinUSB 驱动绑定**（工作台内置「一键绑定 WinUSB」）与 **Parsec VDD 虚拟屏驱动安装**。
+   - ⚠️ **Windows 首次使用说明**：**不再强制安装 AOA / WinUSB / UsbDk 驱动**——推荐在手机/平板中开启「USB 网络共享」，Windows 原生免驱即可通过高速 IP-over-USB 直连；仅在使用传统 USB AOA 通道时才需按下方 **[步骤 1](#步骤-1可选绑定-usb-aoawinusb驱动与排查端口占用)** 绑定 WinUSB 驱动。独立虚拟扩展屏仍需安装 Parsec VDD（见 **[步骤 2](#步骤-2安装-parsec-vdd-创建独立虚拟扩展屏)**）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
 4. **鸿蒙端（HarmonyOS NEXT）**
@@ -154,9 +154,11 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 Windows 系统与 macOS 的底层机制不同，首次使用 `桌伴副屏.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
 
-### 步骤 1：一键绑定 USB AOA（WinUSB）驱动与排查端口占用
+### 步骤 1（可选）：绑定 USB AOA（WinUSB）驱动与排查端口占用
 
-Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道（常见症状：手机端点击「允许访问 USB 配件」后，Windows 端仍一直停在「等待 USB 接入」或卡在协商）。
+> **推荐优先使用免驱 USB 共享网络**：Windows 原生自带 RNDIS 与 CDC NCM 驱动。在手机/平板上开启 **「USB 网络共享」** 后即可直接通过高速 **IP-over-USB** 连接，**无需下载或绑定任何 AOA / WinUSB / UsbDk 驱动**。仅当您希望走传统 USB AOA 通道时才需要执行以下可选步骤。
+
+Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道（仅影响传统 AOA 模式）：
 
 1. **推荐（工作台一键绑定）**：用 USB-C 数据线连接手机/平板，打开 Windows 版 `桌伴副屏.exe` 与设备端 `桌伴副屏`（设备弹出配件权限时点**允许**）。工作台检测到 `18D1:2D0x` 缺少 WinUSB 时会自动弹出提示条，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可通过内置独立助手 **`drivers\wdi-bind.exe`**（基于 `libwdi`，LGPL-3.0）静默完成绑定（严格限定 `18D1:2D00..2D05` / `Interface 0` 白名单，不误改 `12D1:5000` HDC 或 MTP 接口）。
 2. **USB 端口冲突自动检测与一键关闭**：若后台存在 **`adb.exe`**、**`hdc.exe`** 或 **华为手机助手（`HiSuite` 等）** 占用 USB 接口，工作台会在连接受阻时直接指明冲突进程名并提供 **「一键关闭」** 按钮（优先优雅停服，关闭后自动复检 IDE 是否重启进程）。

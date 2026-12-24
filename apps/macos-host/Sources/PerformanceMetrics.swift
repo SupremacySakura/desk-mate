@@ -33,6 +33,7 @@ struct PerformanceSample: Equatable {
     let hasActiveAnomaly: Bool
     let captureFps: Double
     let encodeFps: Double
+    let encodeAvgMs: Double
     let idleFps: Double
     let targetRefreshHz: Int
     let specSummary: String
@@ -59,6 +60,7 @@ struct PerformanceSample: Equatable {
         hasActiveAnomaly: Bool = false,
         captureFps: Double = 0,
         encodeFps: Double = 0,
+        encodeAvgMs: Double = 0,
         idleFps: Double = 0,
         targetRefreshHz: Int = 0,
         specSummary: String = "",
@@ -84,6 +86,7 @@ struct PerformanceSample: Equatable {
         self.hasActiveAnomaly = hasActiveAnomaly
         self.captureFps = captureFps
         self.encodeFps = encodeFps
+        self.encodeAvgMs = encodeAvgMs
         self.idleFps = idleFps
         self.targetRefreshHz = targetRefreshHz
         self.specSummary = specSummary
@@ -222,6 +225,30 @@ enum PerformanceMonitorMetrics {
             return "--"
         }
         return String(format: "%.1f ms", rttMs)
+    }
+
+    static func formatPipelineDetail(
+        captureFps: Double,
+        encodeFps: Double,
+        sendFps: Double,
+        idleFps: Double,
+        encodeAvgMs: Double
+    ) -> String {
+        let cap = Int(captureFps.rounded())
+        let enc = Int(encodeFps.rounded())
+        let snd = Int(sendFps.rounded())
+        let idle = Int(idleFps.rounded())
+        let hasLatency = encodeAvgMs > 0.05
+        if idle > 0 {
+            if hasLatency {
+                return String(format: "采 %d · 编 %d(%.1fms) · 发 %d(补%d)", cap, enc, encodeAvgMs, snd, idle)
+            }
+            return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) (补\(idle))"
+        }
+        if hasLatency {
+            return String(format: "采集 %d · 编码 %d(%.1fms) · 发送 %d", cap, enc, encodeAvgMs, snd)
+        }
+        return "采集 \(cap) · 编码 \(enc) · 发送 \(snd) FPS"
     }
 
     static func formatAnomalySummary(

@@ -550,6 +550,7 @@ void HostController::discovery_loop() {
     const auto [max_proto_failures, suspected_label] =
         discovery_->max_protocol_failure_info();
 
+    const bool usb_tether_present = discovery_->usb_tether_device_present();
     bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
@@ -560,11 +561,20 @@ void HostController::discovery_loop() {
       port_busy_error_ = port_busy_now;
       consecutive_aoa_protocol_failures_ = max_proto_failures;
       suspected_non_aoa_label_ = suspected_label;
+      bool has_usb_ip_channel = false;
+      for (const auto& [id, ch] : channels_) {
+        (void)id;
+        if (ch != nullptr && ch->is_usb_ip) {
+          has_usb_ip_channel = true;
+          break;
+        }
+      }
       const auto wait_now = std::chrono::steady_clock::now();
       const bool should_reset_wait =
           !channels_.empty() || !standby_channels_.empty() ||
           !scanned.empty() || !pending_connect_devices_.empty() ||
-          has_pnp_aoa_node_ || !blocked_device_names_.empty() ||
+          usb_tether_present || has_pnp_aoa_node_ ||
+          !blocked_device_names_.empty() ||
           !manually_disconnected_ids_.empty() ||
           system_sleeping_.load(std::memory_order_acquire);
       if (should_reset_wait) {
@@ -584,6 +594,16 @@ void HostController::discovery_loop() {
         usb_conflicts_.clear();
         usb_conflicts_dismissed_ = false;
         usb_conflicts_message_.clear();
+      } else if (usb_tether_present || has_usb_ip_channel) {
+        // Suppress missing-AOA driver prompts while USB Tethering is active.
+        driver_missing_ = false;
+        candidate_driver_missing_ = false;
+        driver_hint_.clear();
+        if (!latest_error.empty()) {
+          discovery_error_ = latest_error;
+        } else {
+          discovery_error_.clear();
+        }
       } else {
         if (any_driver_missing || pnp_driver_missing) {
           driver_missing_ = true;

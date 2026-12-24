@@ -14,6 +14,8 @@
 
 namespace deskmate::windows {
 
+inline constexpr std::uint32_t kUsbIpMaxBitrateKbps = 120'000U;
+
 // LinkTransport implementation backed by an authenticated LAN session
 // (TcpByteIo + EncryptedByteIo for encrypted TCP control + LanUdpVideoSender
 // for UDP/RS-FEC video with seamless TCP fallback).
@@ -23,7 +25,8 @@ class LanLinkTransport final : public LinkTransport {
       std::unique_ptr<deskmate::platform::TcpByteIo> tcp_io,
       std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io,
       std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_video,
-      std::string peer_ip, std::string peer_fingerprint);
+      std::string peer_ip, std::string peer_fingerprint,
+      bool is_usb_ip = false);
   ~LanLinkTransport() override;
 
   [[nodiscard]] deskmate::protocol::IoResult read(
@@ -43,6 +46,7 @@ class LanLinkTransport final : public LinkTransport {
   [[nodiscard]] std::string usb_speed_label() const override;
 
   [[nodiscard]] bool is_lan_transport() const override { return true; }
+  [[nodiscard]] bool is_usb_ip_transport() const override { return is_usb_ip_; }
   [[nodiscard]] deskmate::platform::LanUdpVideoSender* lan_udp_sender()
       override {
     return udp_video_.get();
@@ -70,6 +74,7 @@ class LanLinkTransport final : public LinkTransport {
   std::unique_ptr<deskmate::platform::LanUdpVideoSender> udp_video_;
   std::string peer_ip_;
   std::string peer_fingerprint_;
+  bool is_usb_ip_{false};
   std::atomic<bool> alive_{true};
   std::atomic<bool> silenced_{false};
   mutable std::mutex error_mutex_;

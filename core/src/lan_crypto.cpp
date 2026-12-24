@@ -3,6 +3,14 @@
 #include <algorithm>
 #include <cstring>
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define DESKMATE_CHACHA_NEON 1
+#elif defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define DESKMATE_CHACHA_SSE2 1
+#endif
+
 namespace deskmate::lan {
 namespace {
 
@@ -1191,16 +1199,249 @@ bool pbkdf2_hmac_sha256(std::span<const std::uint8_t> password,
 
 // --- ChaCha20-Poly1305 AEAD ---
 
+#if defined(DESKMATE_CHACHA_NEON)
+inline uint32x4_t chacha_rotl_neon(uint32x4_t x, int n) noexcept {
+  if (n == 16) {
+    return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x)));
+  }
+  switch (n) {
+    case 12:
+      return vorrq_u32(vshlq_n_u32(x, 12), vshrq_n_u32(x, 20));
+    case 8:
+      return vorrq_u32(vshlq_n_u32(x, 8), vshrq_n_u32(x, 24));
+    default:
+      return vorrq_u32(vshlq_n_u32(x, 7), vshrq_n_u32(x, 25));
+  }
+}
+
+inline void chacha_qr_neon(uint32x4_t& a, uint32x4_t& b, uint32x4_t& c,
+                           uint32x4_t& d) noexcept {
+  a = vaddq_u32(a, b);
+  d = veorq_u32(d, a);
+  d = chacha_rotl_neon(d, 16);
+  c = vaddq_u32(c, d);
+  b = veorq_u32(b, c);
+  b = chacha_rotl_neon(b, 12);
+  a = vaddq_u32(a, b);
+  d = veorq_u32(d, a);
+  d = chacha_rotl_neon(d, 8);
+  c = vaddq_u32(c, d);
+  b = veorq_u32(b, c);
+  b = chacha_rotl_neon(b, 7);
+}
+
+inline void chacha_xor_transpose4_neon(uint32x4_t w0, uint32x4_t w1,
+                                       uint32x4_t w2, uint32x4_t w3,
+                                       const std::uint8_t* in,
+                                       std::uint8_t* out,
+                                       std::size_t col_offset) noexcept {
+  const uint32x4x2_t t01 = vtrnq_u32(w0, w1);
+  const uint32x4x2_t t23 = vtrnq_u32(w2, w3);
+  const uint32x4_t r0 =
+      vcombine_u32(vget_low_u32(t01.val[0]), vget_low_u32(t23.val[0]));
+  const uint32x4_t r1 =
+      vcombine_u32(vget_low_u32(t01.val[1]), vget_low_u32(t23.val[1]));
+  const uint32x4_t r2 =
+      vcombine_u32(vget_high_u32(t01.val[0]), vget_high_u32(t23.val[0]));
+  const uint32x4_t r3 =
+      vcombine_u32(vget_high_u32(t01.val[1]), vget_high_u32(t23.val[1]));
+
+  const uint8x16_t k0 = vreinterpretq_u8_u32(r0);
+  const uint8x16_t k1 = vreinterpretq_u8_u32(r1);
+  const uint8x16_t k2 = vreinterpretq_u8_u32(r2);
+  const uint8x16_t k3 = vreinterpretq_u8_u32(r3);
+
+  vst1q_u8(out + 0 * 64 + col_offset,
+           veorq_u8(vld1q_u8(in + 0 * 64 + col_offset), k0));
+  vst1q_u8(out + 1 * 64 + col_offset,
+           veorq_u8(vld1q_u8(in + 1 * 64 + col_offset), k1));
+  vst1q_u8(out + 2 * 64 + col_offset,
+           veorq_u8(vld1q_u8(in + 2 * 64 + col_offset), k2));
+  vst1q_u8(out + 3 * 64 + col_offset,
+           veorq_u8(vld1q_u8(in + 3 * 64 + col_offset), k3));
+}
+
+void chacha20_xor_4blocks_neon(const std::uint8_t key[32],
+                               const std::uint8_t nonce[12],
+                               std::uint32_t counter,
+                               const std::uint8_t* input,
+                               std::uint8_t* output) noexcept {
+  const std::uint32_t init_ctr[4] = {
+      counter,
+      static_cast<std::uint32_t>(counter + 1u),
+      static_cast<std::uint32_t>(counter + 2u),
+      static_cast<std::uint32_t>(counter + 3u),
+  };
+  const uint32x4_t s[16] = {
+      vdupq_n_u32(0x61707865u),         vdupq_n_u32(0x3320646eu),
+      vdupq_n_u32(0x79622d32u),         vdupq_n_u32(0x6b206574u),
+      vdupq_n_u32(load_le32(key + 0)),  vdupq_n_u32(load_le32(key + 4)),
+      vdupq_n_u32(load_le32(key + 8)),  vdupq_n_u32(load_le32(key + 12)),
+      vdupq_n_u32(load_le32(key + 16)), vdupq_n_u32(load_le32(key + 20)),
+      vdupq_n_u32(load_le32(key + 24)), vdupq_n_u32(load_le32(key + 28)),
+      vld1q_u32(init_ctr),              vdupq_n_u32(load_le32(nonce + 0)),
+      vdupq_n_u32(load_le32(nonce + 4)), vdupq_n_u32(load_le32(nonce + 8)),
+  };
+
+  uint32x4_t w[16];
+  for (int i = 0; i < 16; ++i) {
+    w[i] = s[i];
+  }
+  for (int i = 0; i < 10; ++i) {
+    chacha_qr_neon(w[0], w[4], w[8], w[12]);
+    chacha_qr_neon(w[1], w[5], w[9], w[13]);
+    chacha_qr_neon(w[2], w[6], w[10], w[14]);
+    chacha_qr_neon(w[3], w[7], w[11], w[15]);
+
+    chacha_qr_neon(w[0], w[5], w[10], w[15]);
+    chacha_qr_neon(w[1], w[6], w[11], w[12]);
+    chacha_qr_neon(w[2], w[7], w[8], w[13]);
+    chacha_qr_neon(w[3], w[4], w[9], w[14]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    w[i] = vaddq_u32(w[i], s[i]);
+  }
+  chacha_xor_transpose4_neon(w[0], w[1], w[2], w[3], input, output, 0);
+  chacha_xor_transpose4_neon(w[4], w[5], w[6], w[7], input, output, 16);
+  chacha_xor_transpose4_neon(w[8], w[9], w[10], w[11], input, output, 32);
+  chacha_xor_transpose4_neon(w[12], w[13], w[14], w[15], input, output, 48);
+}
+#elif defined(DESKMATE_CHACHA_SSE2)
+inline __m128i chacha_rotl_sse2(__m128i x, int n) noexcept {
+  switch (n) {
+    case 16:
+      return _mm_or_si128(_mm_slli_epi32(x, 16), _mm_srli_epi32(x, 16));
+    case 12:
+      return _mm_or_si128(_mm_slli_epi32(x, 12), _mm_srli_epi32(x, 20));
+    case 8:
+      return _mm_or_si128(_mm_slli_epi32(x, 8), _mm_srli_epi32(x, 24));
+    default:
+      return _mm_or_si128(_mm_slli_epi32(x, 7), _mm_srli_epi32(x, 25));
+  }
+}
+
+inline void chacha_qr_sse2(__m128i& a, __m128i& b, __m128i& c,
+                           __m128i& d) noexcept {
+  a = _mm_add_epi32(a, b);
+  d = _mm_xor_si128(d, a);
+  d = chacha_rotl_sse2(d, 16);
+  c = _mm_add_epi32(c, d);
+  b = _mm_xor_si128(b, c);
+  b = chacha_rotl_sse2(b, 12);
+  a = _mm_add_epi32(a, b);
+  d = _mm_xor_si128(d, a);
+  d = chacha_rotl_sse2(d, 8);
+  c = _mm_add_epi32(c, d);
+  b = _mm_xor_si128(b, c);
+  b = chacha_rotl_sse2(b, 7);
+}
+
+inline void chacha_xor_transpose4_sse2(__m128i w0, __m128i w1, __m128i w2,
+                                       __m128i w3, const std::uint8_t* in,
+                                       std::uint8_t* out,
+                                       std::size_t col_offset) noexcept {
+  const __m128i t0 = _mm_unpacklo_epi32(w0, w1);
+  const __m128i t1 = _mm_unpackhi_epi32(w0, w1);
+  const __m128i t2 = _mm_unpacklo_epi32(w2, w3);
+  const __m128i t3 = _mm_unpackhi_epi32(w2, w3);
+  const __m128i k0 = _mm_unpacklo_epi64(t0, t2);
+  const __m128i k1 = _mm_unpackhi_epi64(t0, t2);
+  const __m128i k2 = _mm_unpacklo_epi64(t1, t3);
+  const __m128i k3 = _mm_unpackhi_epi64(t1, t3);
+
+  const auto xor_store = [&](std::size_t block_idx, __m128i ks) noexcept {
+    const std::size_t off = block_idx * 64 + col_offset;
+    const __m128i src =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + off));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + off),
+                     _mm_xor_si128(src, ks));
+  };
+  xor_store(0, k0);
+  xor_store(1, k1);
+  xor_store(2, k2);
+  xor_store(3, k3);
+}
+
+void chacha20_xor_4blocks_sse2(const std::uint8_t key[32],
+                               const std::uint8_t nonce[12],
+                               std::uint32_t counter,
+                               const std::uint8_t* input,
+                               std::uint8_t* output) noexcept {
+  const __m128i ctr = _mm_setr_epi32(
+      static_cast<int>(counter),
+      static_cast<int>(static_cast<std::uint32_t>(counter + 1u)),
+      static_cast<int>(static_cast<std::uint32_t>(counter + 2u)),
+      static_cast<int>(static_cast<std::uint32_t>(counter + 3u)));
+  const __m128i s[16] = {
+      _mm_set1_epi32(static_cast<int>(0x61707865u)),
+      _mm_set1_epi32(static_cast<int>(0x3320646eu)),
+      _mm_set1_epi32(static_cast<int>(0x79622d32u)),
+      _mm_set1_epi32(static_cast<int>(0x6b206574u)),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 0))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 4))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 8))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 12))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 16))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 20))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 24))),
+      _mm_set1_epi32(static_cast<int>(load_le32(key + 28))),
+      ctr,
+      _mm_set1_epi32(static_cast<int>(load_le32(nonce + 0))),
+      _mm_set1_epi32(static_cast<int>(load_le32(nonce + 4))),
+      _mm_set1_epi32(static_cast<int>(load_le32(nonce + 8))),
+  };
+
+  __m128i w[16];
+  for (int i = 0; i < 16; ++i) {
+    w[i] = s[i];
+  }
+  for (int i = 0; i < 10; ++i) {
+    chacha_qr_sse2(w[0], w[4], w[8], w[12]);
+    chacha_qr_sse2(w[1], w[5], w[9], w[13]);
+    chacha_qr_sse2(w[2], w[6], w[10], w[14]);
+    chacha_qr_sse2(w[3], w[7], w[11], w[15]);
+
+    chacha_qr_sse2(w[0], w[5], w[10], w[15]);
+    chacha_qr_sse2(w[1], w[6], w[11], w[12]);
+    chacha_qr_sse2(w[2], w[7], w[8], w[13]);
+    chacha_qr_sse2(w[3], w[4], w[9], w[14]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    w[i] = _mm_add_epi32(w[i], s[i]);
+  }
+  chacha_xor_transpose4_sse2(w[0], w[1], w[2], w[3], input, output, 0);
+  chacha_xor_transpose4_sse2(w[4], w[5], w[6], w[7], input, output, 16);
+  chacha_xor_transpose4_sse2(w[8], w[9], w[10], w[11], input, output, 32);
+  chacha_xor_transpose4_sse2(w[12], w[13], w[14], w[15], input, output, 48);
+}
+#endif
+
 void chacha20_xor(std::span<const std::uint8_t, kAeadKeySize> key,
                   std::span<const std::uint8_t, kAeadNonceSize> nonce,
                   std::uint32_t initial_counter,
                   std::span<const std::uint8_t> input,
                   std::span<std::uint8_t> output) noexcept {
   const std::size_t len = std::min(input.size(), output.size());
-  std::uint8_t keystream[64]{};
   std::uint32_t counter = initial_counter;
   std::size_t offset = 0;
 
+#if defined(DESKMATE_CHACHA_NEON)
+  while (len - offset >= 256) {
+    chacha20_xor_4blocks_neon(key.data(), nonce.data(), counter,
+                              input.data() + offset, output.data() + offset);
+    counter += 4u;
+    offset += 256;
+  }
+#elif defined(DESKMATE_CHACHA_SSE2)
+  while (len - offset >= 256) {
+    chacha20_xor_4blocks_sse2(key.data(), nonce.data(), counter,
+                              input.data() + offset, output.data() + offset);
+    counter += 4u;
+    offset += 256;
+  }
+#endif
+
+  std::uint8_t keystream[64]{};
   while (offset < len) {
     chacha20_block(key.data(), nonce.data(), counter++, keystream);
     const std::size_t take = std::min<std::size_t>(64, len - offset);

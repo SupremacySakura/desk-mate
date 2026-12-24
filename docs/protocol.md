@@ -6,7 +6,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 
 - 显式小端序列化的 32 字节协议头与 V1 消息类型（Video / Audio / Input / Control / Clock）。
 - 流式拆包、粘包处理，以及在任何载荷分配前的头部与长度校验。
-- 视频分片重组（最多 64 片）、分片乱序补齐、帧序号不连续检测和 Recovery IDR 前缀。
+- 视频分片重组（最多 255 片）、分片乱序补齐、帧序号不连续检测和 Recovery IDR 前缀。
 - 双向音频路由（48 kHz S16LE PCM，支持 Host → Device 系统音频下行与 Device → Host 置位 `kAudioFlagUplinkMic` 的麦克风上行）、控制、输入与校时消息的非分片约束；未知顶层类型被明确拒绝并丢弃。
 - 基于 `ByteIo` 接缝的 Host/Device 控制回声与测试视频端到端契约测试。
 - Host/Device 从 `CLIENT_HELLO` 到 `STREAM_COMMITTED` 和首个匹配 Stream Epoch
@@ -201,7 +201,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 | 3 | `type` | `uint8` |
 | 4 | `flags` | `uint16` |
 | 6 | `frag_idx` | `uint8`，从零开始 |
-| 7 | `frag_total` | `uint8`，`1..64` |
+| 7 | `frag_total` | `uint8`，`1..255` |
 | 8 | `session_nonce` | `uint32`，非零 |
 | 12 | `video_stream_id` | `uint32`；视频和输入必须非零 |
 | 16 | `seq` | `uint32`；视频为帧序号，其余为消息序号 |
@@ -211,7 +211,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 约束如下：
 
 - 单包载荷最多 `65536` 字节；控制、输入与时钟载荷最多 `4096` 字节；音频为 Session 级非分片消息（`video_stream_id = 0`），采用 8 字节音频头 + PCM 数据。
-- 只有视频可分片；视频单帧最多 64 片，每片至少 1 字节，整帧最多 4 MiB（受 HarmonyOS 配件 16 KiB 读缓冲约束，产品端固定单分片载荷上限 12 KiB，即单帧有效上限 768 KiB）。
+- 只有视频可分片；视频单帧最多 `255` 片（`kMaxVideoFragments = 255`，保留 1 字节 `frag_idx`/`frag_total` 线缆兼容性），每片至少 1 字节，TCP 单帧上限 `16,711,680` B（`255 × 65,536` B，约 16 MiB）；受 HarmonyOS 配件 16 KiB 读缓冲约束，USB 产品端固定单分片载荷上限 12 KiB，即单帧有效上限约 `3,060 KiB`。
 - 控制、输入与时钟必须 `frag_idx = 0`、`frag_total = 1` 且 `flags = 0`。
 - 视频允许 `keyframe`（`0x0001`）与 `recovery IDR`（`0x0002`）标志；其他位非法。
 - Recovery IDR 的帧载荷前 4 字节是 `recovery_id` 的小端回显；重组后由解码事件
@@ -250,7 +250,9 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `TOUCH_BAR_*=0x10..0x17`（Touch Bar 状态与动作控制协议，保留 `0x0F`）、
 `CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
 `MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
-`SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）。
+`SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）、
+`LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
+`LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -428,6 +430,14 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 `RTT = (t3 - t0) - (t2 - t1)`，误差上界为 `RTT / 2`；连续样本同时报告
 `drift_ppb`。旧版仅支持单向校时的 Host 会静默忽略 Device 发出的 `REQUEST`，
 保持完全向后兼容。这些是软件时钟契约，不代表 Gate 4A 的光学延迟结论。
+
+### 局域网 UDP v2 多块小矩阵 FEC（`0x1B` 扩展）
+
+- **能力协商**：双方通过 `LanVideoConfig (0x1B)` 请求与 ACK 的 `flags` 位 `kLanVideoConfigFlagMultiBlockUdp = 0x04` 协商启用 UDP v2 多块分片；未置位时回退兼容 32 字节 v1 分片头。
+- **36 字节 v2 分片头**：在 32 字节基准头（`magic = 'DV'`、`version = 2`）末尾追加 `block_index (uint8, offset 32)`、`block_total (uint8, offset 33)` 与 `block_payload_bytes (uint16 LE, offset 34..35)`，完整 36 字节作为 ChaCha20-Poly1305 AEAD AAD 参与认证；12 字节 Nonce 的 `[10..11]` 写入 `0x8000 | block_index` 以保证跨块 Nonce 唯一。
+- **均衡小矩阵、Wi-Fi 分片与 Auto FEC 保底**：每块数据片上限 `kMaxLanV2BlockDataShards = 32`，单帧最多 `kMaxLanV2BlocksPerFrame = 64` 块；默认 LAN 分片载荷为 `1260 B`（`kDefaultLanShardPayload`，Wi-Fi MTU 友好避免 IP 分片；WireGuard/Tailscale 保持 `1120 B`）。`LanFecPolicy` 在 `Auto` 模式下对 `k >= 2` 的 P 帧保底 `2` 片校验（对 `k >= 4` 的关键帧保底 `3` 片，否则 `2` 片）。
+- **在途缓冲、乱序宽限窗、纯 UDP 恢复 IDR 与超时平滑**：重组并发槽位 `kMaxInFlightLanVideoFrames = 8`，默认乱序重组宽限窗为 `12 ms`（`kDefaultLanReorderGraceUs = 12,000 us`），防止轻微 Wi-Fi 乱序触发误判丢帧与无效 IDR；120 Hz 帧过期下限为 `25–35 ms`（`clamp(3 × target_frame_interval_us, 25 ms, 35 ms)`）；发包 Pacing 在总分片 `>= 20`（`kLanPacingShardThreshold`）时按 `8` 片微突发（`kLanPacingBurstSize`）在最长 `750 us`（`kLanPacingMaxSpreadUs`）内摊开；ABR 在 `jitter > 25 ms`（或丢包/不可恢复帧超阈）连续 2 窗后按 `×0.85` 温和降档，连续 4 个健康窗口（约 1 秒）恢复 `+10%`。当 UDP 链路已绑定且健康时，Host 直接经纯 UDP+FEC 发送恢复 IDR 并调用 `HostSession::acknowledge_external_recovery_idr()` 确认；同时 `HostSession` 在 `Reconfiguring`、`Paused` 状态或针对已退役（retired）`video_stream_id` 时会静默忽略滞后的 `RequestIdr`，避免在模式/色彩切换期间误断开会话。
+- **多接口 USB-IP 发现响应（`DM_DISCOVER_RESP_V2`）**：UDP `19822` 广播发现单播响应载荷为 `DM_DISCOVER_RESP_V2 {"v":2,"id":...,"os":...,"name":...,"fp":...,"port":...}`，可选追加 `"usbIps":["<ipv4>",...]` 数组字段，列出主控端经私网校验并去重后的活跃 USB 共享网络接口 IP（空时省略以兼容旧版解析器；客户端收到非数组值时判定为非法响应）。
 
 ## Golden vectors
 

@@ -298,7 +298,7 @@ Result<std::vector<std::vector<std::uint8_t>>> encode_video_fragments(
   if (frame.payload.size() > kMaxVideoFramePayload - prefix_size) {
     return Result<std::vector<std::vector<std::uint8_t>>>::failure(
         error(ErrorCode::PayloadTooLarge, ErrorAction::RejectLocalArgument,
-              "video frame payload exceeds 4 MiB"));
+              "video frame payload exceeds maximum frame size"));
   }
   const std::size_t wire_size = prefix_size + frame.payload.size();
   const std::size_t fragment_total =
@@ -306,7 +306,7 @@ Result<std::vector<std::vector<std::uint8_t>>> encode_video_fragments(
   if (fragment_total > kMaxVideoFragments) {
     return Result<std::vector<std::vector<std::uint8_t>>>::failure(
         error(ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
-              "video frame requires more than 64 fragments"));
+              "video frame requires more than 255 fragments"));
   }
 
   std::vector<std::uint8_t> wire_payload;
@@ -2058,7 +2058,7 @@ std::optional<ProtocolError> validate_header_structure(const Header& header) {
   }
   if (header.fragment_total == 0 || header.fragment_total > kMaxVideoFragments) {
     return error(ErrorCode::InvalidFragmentation, ErrorAction::ResetStream,
-                 "fragment_total must be in the range 1..64");
+                 "fragment_total must be in the range 1..255");
   }
   if (header.fragment_index >= header.fragment_total) {
     return error(ErrorCode::InvalidFragmentation, ErrorAction::ResetStream,

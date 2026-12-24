@@ -119,6 +119,7 @@ class HostController {
   void refresh_lan_pairing();
   void revoke_lan_device(const std::string& fingerprint);
   void clear_lan_trusted_devices();
+  void fix_lan_firewall_async();
 
   void bind_winusb_driver();
   void install_usbdk_driver();
@@ -165,6 +166,7 @@ class HostController {
     std::string device_id;
     std::string device_name;
     bool is_lan{false};
+    bool is_usb_ip{false};
     std::string lan_fingerprint;
     std::string lan_peer_ip;
     std::string arbiter_key;
@@ -327,6 +329,7 @@ class HostController {
   void notify_arbiter_lan_disconnected(const std::shared_ptr<LinkChannel>& ch);
   void sync_lan_silence_states();
   void refresh_lan_local_ips_locked();
+  void refresh_lan_firewall_status_locked(bool force_query);
   void populate_lan_ui_state(HostUiState& view) const;
   void discovery_loop();
   void link_worker_loop(const std::shared_ptr<LinkChannel>& ch);
@@ -536,10 +539,17 @@ class HostController {
   std::atomic<bool> lan_stop_{false};
   std::string lan_local_ip_;
   std::vector<std::string> lan_local_ips_;
+  deskmate::platform::LocalLanInterfaces lan_local_interfaces_;
+  std::vector<std::string> lan_usb_ips_;
   std::string lan_selected_ip_;
   std::string lan_mdns_status_{"未启动"};
   std::string lan_error_;
   std::string lan_firewall_hint_;
+  bool lan_firewall_public_ok_{true};
+  bool lan_firewall_fixing_{false};
+  bool lan_firewall_auto_fix_attempted_{false};
+  std::string lan_firewall_fix_message_;
+  std::vector<std::string> lan_last_usb_ips_for_fw_;
 #ifdef _WIN32
   void* lan_mdns_handle_{nullptr};
 #endif

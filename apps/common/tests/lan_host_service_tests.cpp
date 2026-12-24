@@ -168,6 +168,31 @@ void test_discovery_responder_loopback() {
   CHECK(reply.find("\"name\":\"MyMacHost\"") != std::string::npos);
   CHECK(reply.find("\"fp\":\"0123456789abcdef\"") != std::string::npos);
   CHECK(reply.find("\"port\":19820") != std::string::npos);
+  CHECK(reply.find("\"usbIps\"") == std::string::npos);
+
+  // Verify set_usb_ips filters invalid/public/duplicate entries and emits JSON array.
+  responder.set_usb_ips(
+      {"192.168.42.1", "8.8.8.8", "192.168.42.1", "172.20.10.2"});
+  CHECK(client.send_to(
+            std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(req.data()), req.size()),
+            "127.0.0.1", responder.local_port(), /*allow_loopback=*/true)
+            .status == deskmate::protocol::IoStatus::Ok);
+  reply.clear();
+  for (int i = 0; i < 50; ++i) {
+    (void)responder.pump();
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    const auto rr =
+        client.recv_from(buf, peer_ip, peer_port, /*allow_loopback=*/true);
+    if (rr.status == deskmate::protocol::IoStatus::Ok && rr.bytes > 0) {
+      reply.assign(reinterpret_cast<const char*>(buf.data()), rr.bytes);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(reply.find("\"usbIps\":[\"192.168.42.1\",\"172.20.10.2\"]") !=
+        std::string::npos);
 }
 
 void test_pairing_lockout_trust_reconnect_and_qr_replay() {
@@ -838,9 +863,9 @@ void test_lan_stream_bitrate_limit() {
   }
   fb.loss_ppm = 50000;
   CHECK(sender.on_transport_feedback(fb) == 15000);
-  CHECK(sender.on_transport_feedback(fb) == 11250);
+  CHECK(sender.on_transport_feedback(fb) == 12750);
   sender.set_stream_bitrate_limit_mbps(0);
-  CHECK(sender.metrics().target_bitrate_kbps == 11250);
+  CHECK(sender.metrics().target_bitrate_kbps == 12750);
   sender.set_stream_bitrate_limit_mbps(5);
   CHECK(sender.metrics().target_bitrate_kbps == 5000);
   CHECK(sender.on_transport_feedback(fb) == 5000);
@@ -848,7 +873,7 @@ void test_lan_stream_bitrate_limit() {
   sender.set_stream_bitrate_limit_mbps(120);
   CHECK(sender.metrics().target_bitrate_kbps == 6000);
   fb.loss_ppm = 0;
-  for (int n = 0; n < 240; ++n) {
+  for (int n = 0; n < 100; ++n) {
     (void)sender.on_transport_feedback(fb);
   }
   CHECK(sender.metrics().target_bitrate_kbps == 30000);
@@ -1486,29 +1511,31 @@ void test_udp_pacing_virtual_clock_shard_counts_and_fast_path() {
     CHECK(h.sent_indices.size() == 20U);
   }
 
-  // Interval cap (250us) and cumulative spread cap (2500us) when caller passes
+  // Interval cap (250us) and cumulative spread cap (kLanPacingMaxSpreadUs) when caller passes
   // an oversized pacing interval.
   {
-    const auto shards = make_synthetic_shards(20U);
-    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(20U, 500U);
+    const auto shards = make_synthetic_shards(25U);
+    const LanUdpPacingPlan plan = compute_lan_udp_pacing_plan(25U, 500U);
     CHECK(plan.enabled);
     CHECK(plan.interval_us == 250U);
 
     VirtualPacingHarness h;
     const std::int64_t start_us = h.now_us;
     const auto acc = send_lan_udp_paced_shards(
-        shards, 20U, /*pacing_interval_us=*/500U,
+        shards, 25U, /*pacing_interval_us=*/500U,
         [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
           return h.send_ok(idx, dgram);
         },
         [&]() noexcept { return h.now(); },
         [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
     CHECK(!acc.failed);
-    // Deadlines 1..10 are 250..2500us; shards 11..19 are capped at 2500us so
-    // now == 2500us already meets their deadline (zero extra waits).
-    CHECK(h.wait_calls == 10U);
-    CHECK(h.cumulative_wait_us == 2500);
-    CHECK(h.now_us == start_us + 2500);
+    const std::int64_t max_spread =
+        static_cast<std::int64_t>(deskmate::lan::kLanPacingMaxSpreadUs);
+    // Deadlines 1..3 are 250, 500, 750us; shards 4..24 are capped at 750us so
+    // now == 750us already meets their deadline (zero extra waits).
+    CHECK(h.wait_calls == 3U);
+    CHECK(h.cumulative_wait_us == max_spread);
+    CHECK(h.now_us == start_us + max_spread);
     CHECK(!h.event_is_wait.back());
   }
 }
@@ -1516,8 +1543,8 @@ void test_udp_pacing_virtual_clock_shard_counts_and_fast_path() {
 void test_udp_pacing_virtual_clock_oversleep_and_send_cost() {
   using namespace deskmate::platform;
 
-  // Oversleep +100us and +1000us (1ms) per wake across 13, 64, 200, 255 shards.
-  const std::array<std::size_t, 4> counts = {13U, 64U, 200U, 255U};
+  // Oversleep +100us and +1000us (1ms) per wake across 21, 64, 200, 255 shards.
+  const std::array<std::size_t, 4> counts = {21U, 64U, 200U, 255U};
   const std::array<std::int64_t, 2> oversleeps = {100, 1000};
 
   for (const std::size_t total : counts) {
@@ -1579,35 +1606,35 @@ void test_udp_pacing_virtual_clock_oversleep_and_send_cost() {
     }
   }
 
-  // Send cost < pacing interval (64 shards, interval 39us, send cost 20us):
-  // Each wait only sleeps the remaining 19us so total frame time stays 2457us +
-  // last shard's 20us send cost (send cost does not accumulate onto waits).
+  // Send cost < pacing interval (64 shards, interval 11us, send cost 5us):
+  // Each wait only sleeps the remaining 6us so total frame time stays 63*11us +
+  // last shard's 5us send cost (send cost does not accumulate onto waits).
   {
     const auto shards = make_synthetic_shards(64U);
-    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 11us
     VirtualPacingHarness h;
     const std::int64_t start_us = h.now_us;
     const auto acc = send_lan_udp_paced_shards(
         shards, 64U, pacing_us,
         [&](std::size_t idx, std::span<const std::uint8_t> dgram) {
-          return h.send_ok(idx, dgram, /*send_cost_us=*/20);
+          return h.send_ok(idx, dgram, /*send_cost_us=*/5);
         },
         [&]() noexcept { return h.now(); },
         [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
     CHECK(!acc.failed);
     CHECK(h.wait_calls == 63U);
-    CHECK(h.cumulative_wait_us == 63 * 19);
+    CHECK(h.cumulative_wait_us == 63 * (static_cast<std::int64_t>(pacing_us) - 5));
     CHECK(h.sent_times_us[0] == start_us);
-    CHECK(h.sent_times_us[63] == start_us + 63 * 39);
-    CHECK(h.now_us == start_us + 63 * 39 + 20);
+    CHECK(h.sent_times_us[63] == start_us + 63 * static_cast<std::int64_t>(pacing_us));
+    CHECK(h.now_us == start_us + 63 * static_cast<std::int64_t>(pacing_us) + 5);
     CHECK(!h.event_is_wait.back());
   }
 
-  // Send cost > pacing interval (64 shards, interval 39us, send cost 60us):
+  // Send cost > pacing interval (64 shards, interval 11us, send cost 60us):
   // Already behind every deadline -> zero waits appended.
   {
     const auto shards = make_synthetic_shards(64U);
-    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 39us
+    const std::uint32_t pacing_us = fragmenter_pacing_interval(64U);  // 11us
     VirtualPacingHarness h;
     const std::int64_t start_us = h.now_us;
     const auto acc = send_lan_udp_paced_shards(
@@ -1630,12 +1657,12 @@ void test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames() {
 
   const auto shards_64 = make_synthetic_shards(64U);
   const auto shards_12 = make_synthetic_shards(12U);
-  const std::uint32_t pacing_64 = fragmenter_pacing_interval(64U);  // 39us
+  const std::uint32_t pacing_64 = fragmenter_pacing_interval(64U);  // 11us
 
   VirtualPacingHarness h;
   const std::int64_t f1_start = h.now_us;
 
-  // Frame 1: single scheduler stall of +3000us (> 2500us) on wait #1 (shard 1).
+  // Frame 1: single scheduler stall of +3000us (> kLanPacingMaxSpreadUs) on wait #1 (shard 1).
   // All remaining shards 2..63 must be sent immediately with zero further waits.
   const auto acc1 = send_lan_udp_paced_shards(
       shards_64, 64U, pacing_64,
@@ -1648,11 +1675,12 @@ void test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames() {
       });
   CHECK(!acc1.failed);
   CHECK(h.wait_calls == 1U);
-  CHECK(h.cumulative_wait_us == 3039);
+  CHECK(h.cumulative_wait_us == 3000 + static_cast<std::int64_t>(pacing_64));
   CHECK(h.sent_indices.size() == 64U);
   CHECK(h.sent_times_us[0] == f1_start);
   for (std::size_t i = 1; i < 64U; ++i) {
-    CHECK(h.sent_times_us[i] == f1_start + 3039);
+    CHECK(h.sent_times_us[i] ==
+          f1_start + 3000 + static_cast<std::int64_t>(pacing_64));
   }
   CHECK(!h.event_is_wait.back());
 
@@ -1673,11 +1701,13 @@ void test_udp_pacing_virtual_clock_stall_over_2500us_and_consecutive_frames() {
       [&](LanPacingTimePoint deadline) { h.sleep_until(deadline, 0); });
   CHECK(!acc2.failed);
   CHECK(h.wait_calls - f1_waits == 63U);
-  CHECK(h.cumulative_wait_us - f1_cum_wait == 63 * 39);
+  CHECK(h.cumulative_wait_us - f1_cum_wait ==
+        63 * static_cast<std::int64_t>(pacing_64));
   CHECK(h.sent_indices.size() - f1_sent_count == 64U);
   CHECK(h.sent_times_us[f1_sent_count] == f2_start);
-  CHECK(h.sent_times_us.back() == f2_start + 63 * 39);
-  CHECK(h.now_us == f2_start + 63 * 39);
+  CHECK(h.sent_times_us.back() ==
+        f2_start + 63 * static_cast<std::int64_t>(pacing_64));
+  CHECK(h.now_us == f2_start + 63 * static_cast<std::int64_t>(pacing_64));
   CHECK(!h.event_is_wait.back());
 
   // Frame 3: small frame (12 shards) uses fast path with zero clock/wait calls.
@@ -2411,6 +2441,149 @@ void test_stream_change_first_client_fallback_flag_isolated() {
   }
 }
 
+void test_usb_network_detection_and_v2_interleaved_parity_accounting() {
+  using namespace deskmate::platform;
+
+  // USB interface name prefixes (RFC1918 + link-local).
+  CHECK(is_usb_network_interface("rndis0", "192.168.42.129"));
+  CHECK(is_usb_network_interface("ncm0", "169.254.12.34"));
+  CHECK(is_usb_network_interface("usb0", "10.0.0.2"));
+  CHECK(is_usb_network_interface("ecm0", "169.254.99.1"));
+  CHECK(is_usb_network_interface("usbrndis0", "192.168.42.5"));
+  CHECK(is_usb_network_interface("tether0", "10.0.1.2"));
+  CHECK(is_usb_network_interface("hisi0", "169.254.8.8"));
+  CHECK(is_usb_network_interface("bridge100", "192.168.2.1"));
+  CHECK(!is_usb_network_interface("bridge100", "169.254.1.1"));
+  CHECK(is_usb_network_interface("feth0", "192.168.11.3"));
+  CHECK(!is_usb_network_interface("feth0", "169.254.11.3"));
+
+  // Known tether subnets on non-Wi-Fi interfaces vs Wi-Fi interfaces.
+  CHECK(is_usb_network_interface("en7", "192.168.42.10"));
+  CHECK(!is_usb_network_interface("wlan0", "192.168.42.10"));
+  CHECK(is_usb_network_interface("en5", "172.20.10.2"));
+  CHECK(!is_usb_network_interface("en5", "172.20.10.20"));
+  CHECK(is_usb_network_interface("eth2", "192.168.137.1"));
+  CHECK(!is_usb_network_interface("en0", "192.168.1.50"));
+
+  // Public and loopback addresses are never USB network interfaces.
+  CHECK(!is_usb_network_interface("usb0", "8.8.8.8"));
+  CHECK(!is_usb_network_interface("usb0", "127.0.0.1"));
+
+  // Priority tiering: standard RFC1918 > USB tether subnet > CGNAT > LinkLocal.
+  CHECK(lan_ipv4_priority("192.168.1.10") >
+        lan_ipv4_priority("192.168.42.10"));
+  CHECK(lan_ipv4_priority("172.16.0.10") >
+        lan_ipv4_priority("172.20.10.2"));
+  CHECK(lan_ipv4_priority("192.168.42.10") >
+        lan_ipv4_priority("100.64.0.5"));
+  CHECK(lan_ipv4_priority("192.168.137.1") >
+        lan_ipv4_priority("100.64.0.5"));
+  CHECK(lan_ipv4_priority("100.64.0.5") >
+        lan_ipv4_priority("169.254.1.2"));
+
+  // Peer subnet matching + explicit loopback tunnel helper.
+  LocalLanInterfaces ifaces;
+  ifaces.candidates.push_back(
+      LocalLanInterface{"en0", "192.168.1.10", 320, false});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"ncm0", "169.254.12.1", 250, true});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"rndis0", "192.168.42.1", 250, true});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"en8", "192.168.200.10", 250, true});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"en9", "172.20.10.2", 250, true, "255.255.255.240"});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"en10", "169.254.10.2", 250, true, "255.255.0.0"});
+  CHECK(is_peer_on_usb_network("169.254.12.88", ifaces));
+  CHECK(is_peer_on_usb_network("192.168.42.129", ifaces));
+  CHECK(is_peer_on_usb_network("192.168.200.1", ifaces));
+  CHECK(!is_peer_on_usb_network("192.168.201.1", ifaces));
+  CHECK(is_peer_on_usb_network("172.20.10.1", ifaces));
+  CHECK(!is_peer_on_usb_network("172.20.10.20", ifaces));
+  CHECK(is_peer_on_usb_network("169.254.99.5", ifaces));
+  CHECK(!is_peer_on_usb_network("192.168.1.99", ifaces));
+  CHECK(!is_peer_on_usb_network("192.168.43.1", ifaces));
+  CHECK(!is_peer_on_usb_network("127.0.0.1", ifaces));
+  CHECK(is_local_usb_tunnel_peer("127.0.0.1"));
+  CHECK(!is_local_usb_tunnel_peer("192.168.1.99"));
+
+  // Interleaved multi-block v2 parity header accounting.
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  deskmate::lan::LanVideoFragmenter frag(udp_key, 0x11223344U, 1, 0, 1200);
+  frag.set_multi_block_enabled(true);
+  std::vector<std::uint8_t> big(120U * 1024U, 0x33U);
+  const auto res = frag.fragment_and_encrypt(
+      big, 1, 1000, true, false, 0, deskmate::protocol::LanFecMode::High);
+  CHECK(res.status == deskmate::lan::LanFragmentStatus::Ok);
+  CHECK(res.block_count > 1U);
+
+  std::uint64_t expected_data = 0;
+  std::uint64_t expected_fec = 0;
+  for (const auto& dg : res.datagrams) {
+    const auto flag = lan_udp_datagram_is_parity(dg);
+    CHECK(flag.has_value());
+    if (flag.value_or(false)) {
+      expected_fec += dg.size();
+    } else {
+      expected_data += dg.size();
+    }
+  }
+  CHECK(expected_data > 0U && expected_fec > 0U);
+
+  const auto acc = send_lan_udp_burst_paced_shards(
+      res.datagrams, res.total_data_shards, 0, 8,
+      [](std::size_t, std::span<const std::uint8_t> dg) {
+        return deskmate::protocol::IoResult{deskmate::protocol::IoStatus::Ok,
+                                            dg.size()};
+      },
+      []() noexcept { return std::chrono::steady_clock::now(); },
+      [](LanPacingTimePoint) {});
+  LanLinkMetrics metrics{};
+  CHECK(finalize_lan_udp_frame_send_accounting(metrics, acc,
+                                               res.total_data_shards) ==
+        LanVideoSendOutcome::UdpSent);
+  CHECK(metrics.udp_data_bytes_sent == expected_data);
+  CHECK(metrics.udp_fec_bytes_sent == expected_fec);
+  CHECK(metrics.udp_bytes_sent == expected_data + expected_fec);
+}
+
+void test_parse_proc_net_arp_usb_peers() {
+  using namespace deskmate::platform;
+
+  LocalLanInterfaces local_ifaces;
+  local_ifaces.candidates.push_back(
+      LocalLanInterface{"en0", "192.168.1.50", 320, false, "255.255.255.0"});
+  local_ifaces.candidates.push_back(
+      LocalLanInterface{"en8", "192.168.200.10", 250, true, "255.255.255.0"});
+
+  const std::string arp_text =
+      "IP address       HW type     Flags       HW address            Mask     Device\n"
+      "192.168.42.10    0x1         0x2         aa:bb:cc:dd:ee:01     *        rndis0\n"
+      "169.254.12.34    0x1         0x2         aa:bb:cc:dd:ee:02     *        ncm0\n"
+      "10.0.0.2         0x1         0x6         aa:bb:cc:dd:ee:03     *        usb0\n"
+      "192.168.200.1    0x1         0x2         aa:bb:cc:dd:ee:04     *        eth2\n"
+      "192.168.42.10    0x1         0x2         aa:bb:cc:dd:ee:01     *        rndis0\n"
+      "192.168.42.20    0x1         0x2         aa:bb:cc:dd:ee:05     *        wlan0\n"
+      "192.168.42.30    0x1         0x0         aa:bb:cc:dd:ee:06     *        rndis0\n"
+      "192.168.42.40    0x1         0x2         00:00:00:00:00:00     *        ncm0\n"
+      "8.8.8.8          0x1         0x2         aa:bb:cc:dd:ee:07     *        usb0\n"
+      "192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:08     *        eth0\n"
+      "127.0.0.1        0x1         0x2         aa:bb:cc:dd:ee:09     *        usb0\n"
+      "badline\n";
+
+  const auto peers = parse_proc_net_arp_usb_peers(arp_text, local_ifaces);
+  CHECK(peers.size() == 4);
+  if (peers.size() == 4) {
+    CHECK(peers[0] == "192.168.42.10");
+    CHECK(peers[1] == "169.254.12.34");
+    CHECK(peers[2] == "10.0.0.2");
+    CHECK(peers[3] == "192.168.200.1");
+  }
+  CHECK(parse_proc_net_arp_usb_peers("", local_ifaces).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -2429,6 +2602,8 @@ int main() {
   test_udp_mid_fragmentation_failure_accounting_and_single_tcp_fallback();
   test_lan_udp_fallback_diagnostics_lifecycle_and_conservation();
   test_stream_change_first_client_fallback_flag_isolated();
+  test_usb_network_detection_and_v2_interleaved_parity_accounting();
+  test_parse_proc_net_arp_usb_peers();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

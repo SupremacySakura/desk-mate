@@ -117,6 +117,12 @@ export struct DisplayHudOverlay {
   }
 
   private transportShortLabel(): string {
+    if (this.activeTransport === 'lan_usb_ip_udp_fec' || this.activeTransport === 'usb_ip_udp_fec') {
+      return 'USB-IP UDP';
+    }
+    if (this.activeTransport === 'lan_usb_ip_tcp' || this.activeTransport === 'usb_ip_tcp') {
+      return 'USB-IP TCP';
+    }
     if (this.activeTransport === 'lan_udp_fec') {
       return 'Wi-Fi UDP';
     }

@@ -12,11 +12,14 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace deskmate::platform {
@@ -65,15 +68,24 @@ struct DiscoveredLanHost {
   std::string os_tag;
   std::string fingerprint;
   std::int64_t last_seen_ms{0};
+  bool is_usb_ip{false};
+  std::vector<std::string> advertised_usb_ips{};
 
   friend bool operator==(const DiscoveredLanHost&,
                          const DiscoveredLanHost&) = default;
 };
 
+// Computes the directed IPv4 subnet broadcast address for `ipv4` using `mask`
+// (dotted-quad; falls back to /24 when empty or invalid). Returns empty string
+// if `ipv4` is invalid or represents a /32 host route.
+[[nodiscard]] std::string compute_subnet_broadcast_ipv4(
+    std::string_view ipv4, std::string_view mask = {}) noexcept;
+
 // Active UDP 19822 LAN discovery client.
-// Broadcasts `DM_DISCOVER_REQ_V2` to 255.255.255.255 and local /24 subnet
-// broadcast addresses, receives unicast `DM_DISCOVER_RESP_V2 {...}` replies,
-// enforces `validate_lan_address` on every source IP, and deduplicates hosts.
+// Broadcasts `DM_DISCOVER_REQ_V2` to 255.255.255.255 and every active local
+// subnet broadcast address (including USB tethering interfaces), receives
+// unicast `DM_DISCOVER_RESP_V2 {...}` replies, enforces `validate_lan_address`
+// on every source IP, tags `is_usb_ip`, and deduplicates hosts.
 class LanDiscoveryClient {
  public:
   LanDiscoveryClient() = default;
@@ -83,11 +95,15 @@ class LanDiscoveryClient {
       std::uint16_t discovery_udp_port =
           deskmate::lan::kDefaultLanDiscoveryUdpPort,
       bool allow_loopback = false,
-      std::string_view explicit_target_ip = {}) const;
+      std::string_view explicit_target_ip = {},
+      const std::vector<LocalLanInterface>& extra_local_ifaces = {}) const;
 
   [[nodiscard]] static std::optional<DiscoveredLanHost>
   parse_discovery_response(std::string_view payload, std::string_view source_ip,
                            bool allow_loopback = false);
+
+  static void merge_discovered_host(std::vector<DiscoveredLanHost>& hosts,
+                                    DiscoveredLanHost candidate);
 };
 
 enum class LanClientError : std::uint8_t {
@@ -131,6 +147,7 @@ struct LanConnectRequest {
 
 struct LanClientStats {
   bool connected{false};
+  bool is_usb_ip{false};
   bool udp_active{false};
   bool fallback_tcp{false};
   std::string transport_label{"LAN TCP"};
@@ -195,6 +212,9 @@ class LanClientSession {
   void disconnect() noexcept;
 
   [[nodiscard]] bool is_connected() const noexcept;
+  [[nodiscard]] bool is_usb_ip() const noexcept { return is_usb_ip_; }
+  [[nodiscard]] NativeSocketHandle tcp_native_handle() const noexcept;
+  [[nodiscard]] NativeSocketHandle udp_native_handle() const noexcept;
   // On the session thread, replace a one-time PIN/QR with the authenticated
   // endpoint. The next connect still checks the freshly loaded trust store.
   [[nodiscard]] bool prepare_trusted_reconnect(LanConnectRequest& req) const;
@@ -233,11 +253,27 @@ class LanClientSession {
       std::uint64_t target_frame_interval_us = 16'667ULL,
       std::uint32_t rtt_us = 0);
 
+  // Starts a dedicated high-priority UDP receive thread that poll()s udp_fd
+  // continuously, drains incoming datagrams immediately out of the kernel
+  // buffer, runs ChaCha20 decryption + RS-FEC reassembly, and invokes
+  // on_frame (if set) in steady state or queues completed frames for
+  // pump_media() during recovery gating.
+  // Safe to call after connect(); automatically joined by stop_udp_rx_thread()
+  // and disconnect().
+  void start_udp_rx_thread(
+      std::function<void(deskmate::lan::LanReassembledFrame)> on_frame = {},
+      std::function<void()> on_wake = {});
+  void stop_udp_rx_thread() noexcept;
+  [[nodiscard]] bool udp_rx_thread_running() const noexcept {
+    return udp_rx_running_.load(std::memory_order_acquire);
+  }
+
   void note_tcp_fallback_frame() noexcept;
   [[nodiscard]] LanClientStats stats() const;
 
  private:
   void send_udp_bind_burst();
+  void udp_rx_loop();
   void reset_stream_stats_locked() noexcept;
   void reset_udp_renegotiation_state() noexcept;
   void reset_video_config_tracking() noexcept;
@@ -263,6 +299,7 @@ class LanClientSession {
   std::uint16_t max_shard_payload_{
       static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload)};
   bool allow_loopback_{false};
+  bool is_usb_ip_{false};
 
   bool connected_{false};
   bool udp_active_{false};
@@ -298,6 +335,19 @@ class LanClientSession {
   mutable std::mutex io_interrupt_mutex_;
   NativeSocketHandle active_tcp_fd_{kInvalidNativeSocket};
   NativeSocketHandle active_udp_fd_{kInvalidNativeSocket};
+
+  mutable std::mutex media_mutex_;
+  std::deque<deskmate::lan::LanReassembledFrame> async_ready_frames_;
+  bool control_draining_async_{false};
+  std::size_t udp_direct_in_flight_{0};
+  std::function<void(deskmate::lan::LanReassembledFrame)> udp_on_frame_;
+  std::function<void()> udp_on_wake_;
+  std::thread udp_rx_thread_;
+  std::atomic<bool> udp_rx_running_{false};
+  std::atomic<bool> udp_rx_stop_{false};
+  std::atomic<bool> session_recovery_gated_{false};
+  std::atomic<bool> async_idr_needed_{false};
+  std::atomic<std::uint64_t> target_frame_interval_us_{16'667ULL};
 
   mutable std::mutex stats_mutex_;
   LanClientStats stats_{};

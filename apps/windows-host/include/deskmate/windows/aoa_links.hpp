@@ -104,6 +104,7 @@ class LinkTransport : public deskmate::protocol::ByteIo {
   // timeout and back-off can scale with the per-frame budget. Default no-op.
   virtual void set_stream_fps(int fps) { (void)fps; }
   [[nodiscard]] virtual bool is_lan_transport() const { return false; }
+  [[nodiscard]] virtual bool is_usb_ip_transport() const { return false; }
   [[nodiscard]] virtual deskmate::platform::LanUdpVideoSender* lan_udp_sender() {
     return nullptr;
   }
@@ -322,6 +323,7 @@ class LinkSession {
   }
 
   [[nodiscard]] virtual bool is_lan() const { return false; }
+  [[nodiscard]] virtual bool is_usb_ip() const { return false; }
   [[nodiscard]] virtual deskmate::platform::LanLinkMetrics lan_metrics()
       const {
     return {};

@@ -124,6 +124,69 @@ void test_client_rejects_public_and_domain_addresses() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_subnet_broadcast_and_usb_ip_discovery_helpers() {
+  using deskmate::platform::compute_subnet_broadcast_ipv4;
+  using deskmate::platform::DiscoveredLanHost;
+  using deskmate::platform::is_peer_on_usb_network;
+  using deskmate::platform::LanClientStats;
+  using deskmate::platform::LocalLanInterface;
+  using deskmate::platform::LocalLanInterfaces;
+
+  // Empty mask falls back to /24.
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.129") == "192.168.42.255");
+  CHECK(compute_subnet_broadcast_ipv4("10.0.1.7", "") == "10.0.1.255");
+  // Explicit subnet masks.
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.129", "255.255.255.0") ==
+        "192.168.42.255");
+  CHECK(compute_subnet_broadcast_ipv4("172.20.10.2", "255.255.255.240") ==
+        "172.20.10.15");
+  CHECK(compute_subnet_broadcast_ipv4("192.168.200.5", "255.255.254.0") ==
+        "192.168.201.255");
+  CHECK(compute_subnet_broadcast_ipv4("10.12.34.56", "255.255.0.0") ==
+        "10.12.255.255");
+  // /32 host route and invalid inputs return empty.
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.129", "255.255.255.255")
+            .empty());
+  CHECK(compute_subnet_broadcast_ipv4("not-an-ip", "255.255.255.0").empty());
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.999", "").empty());
+  // Zero/invalid mask falls back to /24.
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.10", "0.0.0.0") ==
+        "192.168.42.255");
+  CHECK(compute_subnet_broadcast_ipv4("192.168.42.10", "badmask") ==
+        "192.168.42.255");
+
+  // Default-initialized flags remain false for compatibility.
+  DiscoveredLanHost default_host;
+  CHECK(!default_host.is_usb_ip);
+  LanClientStats default_stats;
+  CHECK(!default_stats.is_usb_ip);
+
+  // Verify USB-IP peer tagging matches USB tether subnets only.
+  LocalLanInterfaces ifaces;
+  ifaces.candidates.push_back(
+      LocalLanInterface{"en0", "192.168.1.50", 320, false, "255.255.255.0"});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"ncm0", "192.168.42.129", 250, true, "255.255.255.0"});
+  ifaces.candidates.push_back(
+      LocalLanInterface{"rndis0", "172.20.10.2", 250, true, "255.255.255.240"});
+  CHECK(is_peer_on_usb_network("192.168.42.2", ifaces));
+  CHECK(is_peer_on_usb_network("172.20.10.14", ifaces));
+  CHECK(!is_peer_on_usb_network("172.20.10.16", ifaces));
+  CHECK(!is_peer_on_usb_network("192.168.1.10", ifaces));
+  CHECK(!is_peer_on_usb_network("127.0.0.1", ifaces));
+
+  // Verify LanDiscoveryClient::discover tags loopback replies as non-USB-IP
+  // and exposes LanClientSession::is_usb_ip().
+  const std::string store_path = make_temp_store_path("usb_ip_helper");
+  deskmate::platform::LanIdentityStore store;
+  CHECK(store.load_or_create(store_path));
+  deskmate::platform::LanClientSession session(store);
+  CHECK(!session.is_usb_ip());
+  CHECK(!session.stats().is_usb_ip);
+  std::error_code ec;
+  std::filesystem::remove(store_path, ec);
+}
+
 void test_discovery_client_finds_responder() {
   deskmate::platform::LanDiscoveryResponder responder;
   CHECK(responder.start(0, "Studio-MacBook", "aabbccdd00112233", "mac", 19820,
@@ -140,9 +203,13 @@ void test_discovery_client_finds_responder() {
   });
 
   deskmate::platform::LanDiscoveryClient disc_client;
+  const std::vector<deskmate::platform::LocalLanInterface> extra_ifaces = {
+      {"rndis0", "192.168.42.129", 0, false, "255.255.255.0"},
+      {"wlan0", "8.8.8.8", 0, false, "255.255.255.0"},
+  };
   const auto hosts =
       disc_client.discover(/*timeout_ms=*/250, disc_port,
-                           /*allow_loopback=*/true, "127.0.0.1");
+                           /*allow_loopback=*/true, "127.0.0.1", extra_ifaces);
 
   stop_responder.store(true, std::memory_order_release);
   responder_thread.join();
@@ -155,7 +222,94 @@ void test_discovery_client_finds_responder() {
     CHECK(hosts[0].os_tag == "mac");
     CHECK(hosts[0].fingerprint == "aabbccdd00112233");
     CHECK(hosts[0].last_seen_ms > 0);
+    CHECK(!hosts[0].is_usb_ip);
   }
+}
+
+void test_discovery_usb_ips_and_dedup_no_downgrade() {
+  using deskmate::platform::DiscoveredLanHost;
+  using deskmate::platform::LanDiscoveryClient;
+
+  // 1) Parse usbIps array (filters invalid/public IPs) and mark source_ip match.
+  const std::string resp =
+      "DM_DISCOVER_RESP_V2 "
+      "{\"v\":2,\"id\":\"aabbccdd00112233\",\"os\":\"mac\","
+      "\"name\":\"Studio-MacBook\",\"fp\":\"aabbccdd00112233\",\"port\":19820,"
+      "\"usbIps\":[\"192.168.42.1\",\"8.8.8.8\",\"172.20.10.2\",\"192.168.42.1\"]}";
+  const auto from_usb =
+      LanDiscoveryClient::parse_discovery_response(resp, "192.168.42.1", false);
+  CHECK(from_usb.has_value());
+  if (from_usb.has_value()) {
+    CHECK(from_usb->is_usb_ip);
+    CHECK(from_usb->advertised_usb_ips.size() == 2);
+    CHECK(from_usb->advertised_usb_ips[0] == "192.168.42.1");
+    CHECK(from_usb->advertised_usb_ips[1] == "172.20.10.2");
+  }
+  const auto from_wifi =
+      LanDiscoveryClient::parse_discovery_response(resp, "192.168.1.50", false);
+  CHECK(from_wifi.has_value());
+  if (from_wifi.has_value()) {
+    CHECK(!from_wifi->is_usb_ip);
+    CHECK(from_wifi->advertised_usb_ips.size() == 2);
+  }
+
+  // Malformed non-array usbIps fails parsing.
+  const std::string bad_resp =
+      "DM_DISCOVER_RESP_V2 "
+      "{\"v\":2,\"fp\":\"aabbccdd00112233\",\"port\":19820,\"usbIps\":\"bad\"}";
+  CHECK(!LanDiscoveryClient::parse_discovery_response(bad_resp, "192.168.1.50",
+                                                      false)
+             .has_value());
+
+  // 2) Dedup never downgrades USB-IP -> Wi-Fi for the same fingerprint.
+  std::vector<DiscoveredLanHost> merged;
+  DiscoveredLanHost usb_entry;
+  usb_entry.ip = "192.168.42.1";
+  usb_entry.tcp_port = 19820;
+  usb_entry.host_name = "Studio-MacBook";
+  usb_entry.fingerprint = "aabbccdd00112233";
+  usb_entry.last_seen_ms = 1000;
+  usb_entry.is_usb_ip = true;
+
+  DiscoveredLanHost wifi_entry;
+  wifi_entry.ip = "192.168.1.50";
+  wifi_entry.tcp_port = 19820;
+  wifi_entry.host_name = "Studio-MacBook";
+  wifi_entry.fingerprint = "aabbccdd00112233";
+  wifi_entry.last_seen_ms = 1500;
+  wifi_entry.is_usb_ip = false;
+
+  LanDiscoveryClient::merge_discovered_host(merged, usb_entry);
+  LanDiscoveryClient::merge_discovered_host(merged, wifi_entry);
+  CHECK(merged.size() == 1);
+  CHECK(merged[0].is_usb_ip);
+  CHECK(merged[0].ip == "192.168.42.1");
+  CHECK(merged[0].last_seen_ms == 1500);
+
+  // 3) Dedup upgrades Wi-Fi -> USB-IP when USB-IP arrives later.
+  merged.clear();
+  wifi_entry.last_seen_ms = 2000;
+  usb_entry.last_seen_ms = 2100;
+  LanDiscoveryClient::merge_discovered_host(merged, wifi_entry);
+  CHECK(merged.size() == 1);
+  CHECK(!merged[0].is_usb_ip);
+  LanDiscoveryClient::merge_discovered_host(merged, usb_entry);
+  CHECK(merged.size() == 1);
+  CHECK(merged[0].is_usb_ip);
+  CHECK(merged[0].ip == "192.168.42.1");
+  CHECK(merged[0].last_seen_ms == 2100);
+
+  // 4) Same-tier reply updates in place (e.g., new IP on same Wi-Fi fingerprint).
+  DiscoveredLanHost wifi_entry_new = wifi_entry;
+  wifi_entry_new.ip = "192.168.1.88";
+  wifi_entry_new.last_seen_ms = 3000;
+  merged.clear();
+  LanDiscoveryClient::merge_discovered_host(merged, wifi_entry);
+  LanDiscoveryClient::merge_discovered_host(merged, wifi_entry_new);
+  CHECK(merged.size() == 1);
+  CHECK(!merged[0].is_usb_ip);
+  CHECK(merged[0].ip == "192.168.1.88");
+  CHECK(merged[0].last_seen_ms == 3000);
 }
 
 void test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check() {
@@ -625,8 +779,54 @@ void test_full_e2e_session_udp_fec_tcp_fallback_and_abr() {
   }
   CHECK(resumed);
 
-  // Send a >240KB frame -> host falls back to encrypted TCP, client receives it via DeviceSession.
-  std::vector<std::uint8_t> huge_frame(250 * 1024, 0x3Cu);
+  // With Multi-Block UDP v2 negotiated by LanClientSession, a 280 KiB frame
+  // fits cleanly in pure UDP without TCP fallback.
+  std::vector<std::uint8_t> v2_large_frame(280 * 1024, 0x3Cu);
+  v2_large_frame[0] = 0x00;
+  v2_large_frame[1] = 0x00;
+  v2_large_frame[2] = 0x00;
+  v2_large_frame[3] = 0x01;
+  v2_large_frame[4] = 0x65;
+  CHECK(host_peer.udp_video->send_video_frame(v2_large_frame, 190'000ULL, true,
+                                              false, clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+  bool got_v2_large_udp = false;
+  for (int i = 0; i < 100 && !got_v2_large_udp; ++i) {
+    sim_now_us += 1'000ULL;
+    const auto out =
+        lan_client.pump_media(dev_session, sim_now_us, 8'333ULL, 1'500U);
+    for (const auto& rf : out.udp_frames) {
+      if (rf.payload == v2_large_frame) {
+        got_v2_large_udp = true;
+        break;
+      }
+    }
+    if (!got_v2_large_udp) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK(got_v2_large_udp);
+
+  // Switch host sender to legacy v1 mode (no kLanVideoConfigFlagMultiBlockUdp)
+  // to verify >276 KiB frame still falls back to encrypted TCP as before.
+  {
+    deskmate::protocol::LanVideoConfigMessage v1_req;
+    v1_req.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+    v1_req.flags = 0;
+    v1_req.udp_port = lan_client.stats().local_udp_port;
+    v1_req.max_shard_payload =
+        static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload);
+    v1_req.fec_mode = deskmate::protocol::LanFecMode::High;
+    v1_req.key_epoch = 0;
+    v1_req.video_stream_id = 1;
+    const auto v1_ack =
+        host_peer.udp_video->handle_video_config(v1_req, clock.now_ns());
+    CHECK((v1_ack.flags &
+           deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) == 0);
+  }
+
+  // Send a >276KB frame -> legacy v1 host falls back to encrypted TCP, client receives it via DeviceSession.
+  std::vector<std::uint8_t> huge_frame(280 * 1024, 0x3Cu);
   huge_frame[0] = 0x00;
   huge_frame[1] = 0x00;
   huge_frame[2] = 0x00;
@@ -1873,19 +2073,19 @@ void test_tailscale_adaptive_params_and_connect_errors() {
   using namespace deskmate::platform;
   using namespace deskmate::lan;
 
-  // RFC 1918 & link-local keep default timeout (3000ms) and shard payload (1200B).
-  const auto rfc1918 = resolve_lan_connect_params("192.168.1.10", 3000, 1200);
+  // RFC 1918 & link-local keep default timeout (3000ms) and shard payload (1260B).
+  const auto rfc1918 = resolve_lan_connect_params("192.168.1.10", 3000, kDefaultLanShardPayload);
   CHECK(rfc1918.connect_timeout_ms == 3000);
-  CHECK(rfc1918.max_shard_payload == 1200);
+  CHECK(rfc1918.max_shard_payload == kDefaultLanShardPayload);
   const auto rfc1918_zero = resolve_lan_connect_params("10.0.0.5", 3000, 0);
   CHECK(rfc1918_zero.connect_timeout_ms == 3000);
-  CHECK(rfc1918_zero.max_shard_payload == 1200);
-  const auto link_local = resolve_lan_connect_params("169.254.12.34", 3000, 1200);
+  CHECK(rfc1918_zero.max_shard_payload == kDefaultLanShardPayload);
+  const auto link_local = resolve_lan_connect_params("169.254.12.34", 3000, kDefaultLanShardPayload);
   CHECK(link_local.connect_timeout_ms == 3000);
-  CHECK(link_local.max_shard_payload == 1200);
+  CHECK(link_local.max_shard_payload == kDefaultLanShardPayload);
 
   // Tailscale/CGNAT (100.64.0.0/10) lifts default/non-positive timeout to 6000ms and caps payload to 1120B.
-  const auto ts_def = resolve_lan_connect_params("100.88.1.2", 3000, 1200);
+  const auto ts_def = resolve_lan_connect_params("100.88.1.2", 3000, kDefaultLanShardPayload);
   CHECK(ts_def.connect_timeout_ms == kTailscaleConnectTimeoutMs);
   CHECK(ts_def.connect_timeout_ms == 6000);
   CHECK(ts_def.max_shard_payload == kTailscaleLanShardPayload);
@@ -1903,9 +2103,9 @@ void test_tailscale_adaptive_params_and_connect_errors() {
   CHECK(ts_override.max_shard_payload == 960);
 
   // Boundary outside CGNAT keeps defaults.
-  const auto non_ts = resolve_lan_connect_params("100.63.255.255", 3000, 1200);
+  const auto non_ts = resolve_lan_connect_params("100.63.255.255", 3000, kDefaultLanShardPayload);
   CHECK(non_ts.connect_timeout_ms == 3000);
-  CHECK(non_ts.max_shard_payload == 1200);
+  CHECK(non_ts.max_shard_payload == kDefaultLanShardPayload);
 
   // Error code mapping coverage.
   CHECK(format_tcp_connect_error(0) == "tcp_connect_failed");
@@ -2386,13 +2586,560 @@ void test_prev_stream_lan_summary_and_session_gate_subreasons() {
   CHECK(m2.prev_stream.bind_ms == -1);
 }
 
+void test_multi_block_udp_v2_negotiation_and_legacy_v1_fallback() {
+  const std::string host_store_path = make_temp_store_path("mbv2_host");
+  const std::string client_store_path = make_temp_store_path("mbv2_client");
+  deskmate::protocol::SteadyClock clock;
+
+  deskmate::platform::LanIdentityStore host_store;
+  deskmate::platform::LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(host_store, pairing, clock);
+  deskmate::platform::LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-MBv2";
+  srv_cfg.host_platform = deskmate::protocol::ClientPlatform::MacOS;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  deskmate::platform::LanClientSession lan_client(client_store);
+  deskmate::platform::LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "MBv2Tablet";
+  req.client_platform = deskmate::protocol::ClientPlatform::Android;
+  req.fec_mode = deskmate::protocol::LanFecMode::High;
+  CHECK(lan_client.connect(req) == deskmate::platform::LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1 || !lan_client.is_connected()) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+  auto& host_peer = peers[0];
+
+  deskmate::protocol::CapabilitySet caps;
+  caps.encoders = {deskmate::protocol::VideoEncoder::H264};
+  caps.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 7;
+  host_cfg.host_capabilities.host_os = deskmate::protocol::HostOs::MacOS;
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapLanUdpFec;
+
+  deskmate::protocol::DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = deskmate::protocol::ClientPlatform::Android;
+
+  TestDeviceBoundary boundary;
+  deskmate::protocol::SurfaceOwner surface;
+  (void)surface.attach();
+
+  deskmate::protocol::HostSession host_session(*host_peer.encrypted_io, clock,
+                                               host_cfg);
+  deskmate::protocol::DeviceSession dev_session(*lan_client.byte_io(), clock,
+                                                dev_cfg, &boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_initial_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_initial_idr &&
+        host_session.state() == deskmate::protocol::SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x10, 0x20};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            deskmate::protocol::VideoSendStatus::Sent);
+      sent_initial_idr = true;
+    }
+    if (host_session.state() == deskmate::protocol::SessionState::Streaming &&
+        dev_session.state() == deskmate::protocol::SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  // 1) Verify LanClientSession negotiates kLanVideoConfigFlagMultiBlockUdp
+  //    and the host echoes it in the ACK.
+  CHECK(lan_client.send_video_config(dev_session, 7, 0));
+
+  bool saw_v2_req = false;
+  bool saw_v2_ack = false;
+  bool udp_bound = false;
+  std::uint64_t sim_now_us = 200'000ULL;
+  for (int i = 0; i < 150; ++i) {
+    sim_now_us += 2'000ULL;
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      saw_v2_req =
+          (msg.flags & deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) != 0;
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, clock.now_ns());
+      saw_v2_ack =
+          (ack.flags & deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) != 0;
+      CHECK(host_session.send_lan_video_config(ack) ==
+            deskmate::protocol::SessionCommandStatus::Ok);
+    }
+
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+    (void)host_peer.udp_video->pump_bind_packets(clock.now_ns());
+    if (host_peer.udp_video->is_udp_bound() && lan_client.stats().udp_active) {
+      udp_bound = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(saw_v2_req);
+  CHECK(saw_v2_ack);
+  CHECK(udp_bound);
+  CHECK(lan_client.udp_native_handle() !=
+        deskmate::platform::kInvalidNativeSocket);
+
+  // 2) Send a 600 KiB IDR keyframe over pure UDP v2 (zero TCP fallback!)
+  //    and assert bit-for-bit reassembly on LanClientSession::pump_media().
+  std::vector<std::uint8_t> idr_600k(600U * 1024U);
+  idr_600k[0] = 0x00;
+  idr_600k[1] = 0x00;
+  idr_600k[2] = 0x00;
+  idr_600k[3] = 0x01;
+  idr_600k[4] = 0x65;
+  for (std::size_t i = 5; i < idr_600k.size(); ++i) {
+    idr_600k[i] = static_cast<std::uint8_t>((i * 29U + 13U) & 0xFFU);
+  }
+  CHECK(host_peer.udp_video->try_send_session_frame(
+            host_session, idr_600k, 50'000ULL, true, clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+
+  const auto m_v2 = host_peer.udp_video->metrics();
+  CHECK(m_v2.udp_frames_sent == 1U);
+  CHECK(m_v2.fallback_frame_too_large_frames == 0U);
+  CHECK(m_v2.fallback_attempts == 0U);
+  CHECK(m_v2.udp_data_bytes_sent > idr_600k.size());
+  CHECK(m_v2.udp_fec_bytes_sent > 0U);
+  CHECK(m_v2.udp_bytes_sent ==
+        m_v2.udp_data_bytes_sent + m_v2.udp_fec_bytes_sent);
+
+  bool got_600k = false;
+  for (int i = 0; i < 200 && !got_600k; ++i) {
+    sim_now_us += 1'000ULL;
+    const auto out =
+        lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 1'500U);
+    for (const auto& rf : out.udp_frames) {
+      if (rf.payload.size() == idr_600k.size()) {
+        CHECK(rf.is_keyframe);
+        CHECK(rf.payload == idr_600k);
+        got_600k = true;
+        break;
+      }
+    }
+    if (!got_600k) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK(got_600k);
+
+  // Verify client-side data/FEC byte split matches interleaved parity flags.
+  const auto cs = lan_client.stats();
+  CHECK(cs.udp_data_bytes_received > 0U);
+  CHECK(cs.udp_fec_bytes_received > 0U);
+  CHECK(cs.udp_bytes_received ==
+        cs.udp_data_bytes_received + cs.udp_fec_bytes_received);
+
+  // 3) Verify legacy v1 client (no kLanVideoConfigFlagMultiBlockUdp) still
+  //    negotiates v1 and falls back >276 KiB frames to TCP.
+  deskmate::protocol::LanVideoConfigMessage legacy_req;
+  legacy_req.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
+  legacy_req.flags = 0;
+  legacy_req.udp_port = cs.local_udp_port;
+  legacy_req.max_shard_payload =
+      static_cast<std::uint16_t>(deskmate::lan::kDefaultLanShardPayload);
+  legacy_req.fec_mode = deskmate::protocol::LanFecMode::Auto;
+  legacy_req.key_epoch = 0;
+  legacy_req.video_stream_id = 7;
+  const auto legacy_ack =
+      host_peer.udp_video->handle_video_config(legacy_req, clock.now_ns());
+  CHECK((legacy_ack.flags &
+         deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) == 0);
+
+  std::vector<std::uint8_t> over_v1(280U * 1024U, 0x77U);
+  over_v1[0] = 0x00;
+  over_v1[1] = 0x00;
+  over_v1[2] = 0x00;
+  over_v1[3] = 0x01;
+  over_v1[4] = 0x65;
+  CHECK(host_peer.udp_video->send_video_frame(over_v1, 70'000ULL, true, false,
+                                              clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::FallbackToTcp);
+  CHECK(host_peer.udp_video->metrics().fallback_frame_too_large_frames == 1U);
+
+  // Disconnect clears native handles so poll() never sees a closed fd.
+  lan_client.disconnect();
+  CHECK(lan_client.udp_native_handle() ==
+        deskmate::platform::kInvalidNativeSocket);
+  CHECK(lan_client.tcp_native_handle() ==
+        deskmate::platform::kInvalidNativeSocket);
+
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
+void test_dedicated_udp_rx_thread_burst_order_recovery_and_shutdown() {
+  const std::string host_store_path = make_temp_store_path("udprx_host");
+  const std::string client_store_path = make_temp_store_path("udprx_client");
+  deskmate::protocol::SteadyClock clock;
+
+  deskmate::platform::LanIdentityStore host_store;
+  deskmate::platform::LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(host_store, pairing, clock);
+  deskmate::platform::LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-UdpRx";
+  srv_cfg.host_platform = deskmate::protocol::ClientPlatform::MacOS;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  deskmate::platform::LanClientSession lan_client(client_store);
+  deskmate::platform::LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "UdpRxTablet";
+  req.client_platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+  req.fec_mode = deskmate::protocol::LanFecMode::High;
+  CHECK(lan_client.connect(req) == deskmate::platform::LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1 || !lan_client.is_connected()) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+  auto& host_peer = peers[0];
+
+  deskmate::protocol::CapabilitySet caps;
+  caps.encoders = {deskmate::protocol::VideoEncoder::H264};
+  caps.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 9;
+  host_cfg.host_capabilities.host_os = deskmate::protocol::HostOs::MacOS;
+  host_cfg.host_capabilities.input_capabilities =
+      deskmate::protocol::kInputCapLanUdpFec;
+
+  deskmate::protocol::DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+
+  TestDeviceBoundary boundary;
+  deskmate::protocol::SurfaceOwner surface;
+  (void)surface.attach();
+
+  deskmate::protocol::HostSession host_session(*host_peer.encrypted_io, clock,
+                                               host_cfg);
+  deskmate::protocol::DeviceSession dev_session(*lan_client.byte_io(), clock,
+                                                dev_cfg, &boundary, &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  std::mutex rx_mu;
+  std::vector<std::uint64_t> rx_pts;
+  std::vector<bool> rx_kf;
+  std::vector<std::size_t> rx_sizes;
+  std::atomic<std::uint64_t> wake_count{0};
+
+  lan_client.start_udp_rx_thread(
+      [&](deskmate::lan::LanReassembledFrame frame) {
+        std::lock_guard<std::mutex> lock(rx_mu);
+        rx_pts.push_back(frame.timestamp_us);
+        rx_kf.push_back(frame.is_keyframe);
+        rx_sizes.push_back(frame.payload.size());
+      },
+      [&]() { wake_count.fetch_add(1, std::memory_order_release); });
+  CHECK(lan_client.udp_rx_thread_running());
+
+  bool streaming = false;
+  bool sent_initial_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_initial_idr &&
+        host_session.state() == deskmate::protocol::SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x10, 0x20};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            deskmate::protocol::VideoSendStatus::Sent);
+      sent_initial_idr = true;
+    }
+    if (host_session.state() == deskmate::protocol::SessionState::Streaming &&
+        dev_session.state() == deskmate::protocol::SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  CHECK(lan_client.send_video_config(dev_session, 9, 0));
+  bool udp_bound = false;
+  for (int i = 0; i < 150; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, clock.now_ns());
+      CHECK(host_session.send_lan_video_config(ack) ==
+            deskmate::protocol::SessionCommandStatus::Ok);
+    }
+    (void)lan_client.pump_media(dev_session,
+                                clock.now_ns() / 1000ULL, 8'333ULL, 1'500U);
+    (void)host_peer.udp_video->pump_bind_packets(clock.now_ns());
+    if (host_peer.udp_video->is_udp_bound() && lan_client.stats().udp_active) {
+      udp_bound = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(udp_bound);
+
+  // 1) Steady-state burst delivery: send 6 frames back-to-back WITHOUT calling
+  //    pump_media(). The dedicated RX thread must invoke on_frame directly in
+  //    strict sequence order.
+  std::vector<std::uint8_t> burst_kf(24U * 1024U, 0xA5U);
+  burst_kf[0] = 0x00;
+  burst_kf[1] = 0x00;
+  burst_kf[2] = 0x00;
+  burst_kf[3] = 0x01;
+  burst_kf[4] = 0x65;
+  CHECK(host_peer.udp_video->try_send_session_frame(
+            host_session, burst_kf, 10'000ULL, true, clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+
+  for (int i = 1; i <= 5; ++i) {
+    std::vector<std::uint8_t> pframe(8U * 1024U,
+                                     static_cast<std::uint8_t>(0x30U + i));
+    pframe[0] = 0x00;
+    pframe[1] = 0x00;
+    pframe[2] = 0x00;
+    pframe[3] = 0x01;
+    pframe[4] = 0x41;
+    const std::uint64_t pts = 10'000ULL + static_cast<std::uint64_t>(i) * 8'333ULL;
+    CHECK(host_peer.udp_video->try_send_session_frame(
+              host_session, pframe, pts, false, clock.now_ns()) ==
+          deskmate::platform::LanVideoSendOutcome::UdpSent);
+  }
+
+  for (int i = 0; i < 200; ++i) {
+    {
+      std::lock_guard<std::mutex> lock(rx_mu);
+      if (rx_pts.size() >= 6U) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  {
+    std::lock_guard<std::mutex> lock(rx_mu);
+    CHECK(rx_pts.size() == 6U);
+    if (rx_pts.size() == 6U) {
+      CHECK(rx_kf[0]);
+      CHECK(rx_sizes[0] == burst_kf.size());
+      CHECK(rx_pts[0] == 10'000ULL);
+      for (int i = 1; i <= 5; ++i) {
+        CHECK(!rx_kf[i]);
+        CHECK(rx_sizes[i] == 8U * 1024U);
+        CHECK(rx_pts[i] ==
+              10'000ULL + static_cast<std::uint64_t>(i) * 8'333ULL);
+      }
+    }
+  }
+
+  // 2) Recovery gating handoff: when DeviceSession is recovery_gated(), the
+  //    RX thread queues frames and wakes pump_media() so the control thread
+  //    drops gated P-frames and acknowledges the recovery IDR cleanly before
+  //    returning to zero-hop direct delivery.
+  CHECK(dev_session.request_idr() ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(dev_session.recovery_gated());
+  (void)lan_client.pump_media(dev_session, clock.now_ns() / 1000ULL,
+                              8'333ULL, 1'500U);
+  const std::uint64_t wakes_before_gated =
+      wake_count.load(std::memory_order_acquire);
+
+  std::vector<std::uint8_t> gated_p(4U * 1024U, 0x22U);
+  gated_p[0] = 0x00;
+  gated_p[1] = 0x00;
+  gated_p[2] = 0x00;
+  gated_p[3] = 0x01;
+  gated_p[4] = 0x41;
+  CHECK(host_peer.udp_video->send_video_frame(
+            gated_p, 80'000ULL, false, /*is_recovery_idr=*/false,
+            clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+
+  std::vector<std::uint8_t> rec_idr(16U * 1024U, 0x55U);
+  rec_idr[0] = 0x00;
+  rec_idr[1] = 0x00;
+  rec_idr[2] = 0x00;
+  rec_idr[3] = 0x01;
+  rec_idr[4] = 0x65;
+  CHECK(host_peer.udp_video->send_video_frame(
+            rec_idr, 90'000ULL, true, /*is_recovery_idr=*/true,
+            clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+
+  bool recovery_acked = false;
+  for (int i = 0; i < 200; ++i) {
+    (void)lan_client.pump_media(dev_session, clock.now_ns() / 1000ULL,
+                                8'333ULL, 1'500U);
+    if (!dev_session.recovery_gated()) {
+      recovery_acked = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK(recovery_acked);
+  CHECK(wake_count.load(std::memory_order_acquire) > wakes_before_gated);
+
+  // Confirm gated P-frame (80'000) was dropped and recovery IDR (90'000) arrived.
+  {
+    std::lock_guard<std::mutex> lock(rx_mu);
+    bool saw_gated_p = false;
+    bool saw_rec_idr = false;
+    for (std::size_t i = 0; i < rx_pts.size(); ++i) {
+      if (rx_pts[i] == 80'000ULL) saw_gated_p = true;
+      if (rx_pts[i] == 90'000ULL && rx_kf[i]) saw_rec_idr = true;
+    }
+    CHECK(!saw_gated_p);
+    CHECK(saw_rec_idr);
+  }
+
+  // 3) Post-recovery frame flows straight back through the zero-hop RX thread
+  //    without calling pump_media().
+  std::vector<std::uint8_t> post_p(4U * 1024U, 0x66U);
+  post_p[0] = 0x00;
+  post_p[1] = 0x00;
+  post_p[2] = 0x00;
+  post_p[3] = 0x01;
+  post_p[4] = 0x41;
+  CHECK(host_peer.udp_video->send_video_frame(
+            post_p, 100'000ULL, false, false, clock.now_ns()) ==
+        deskmate::platform::LanVideoSendOutcome::UdpSent);
+
+  bool got_post_p = false;
+  for (int i = 0; i < 200 && !got_post_p; ++i) {
+    {
+      std::lock_guard<std::mutex> lock(rx_mu);
+      for (std::uint64_t pts : rx_pts) {
+        if (pts == 100'000ULL) {
+          got_post_p = true;
+          break;
+        }
+      }
+    }
+    if (!got_post_p) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK(got_post_p);
+
+  const auto st = lan_client.stats();
+  CHECK(st.udp_frames_completed >= 8U);
+  CHECK(st.udp_datagrams_accepted > 0U);
+  CHECK(st.udp_bytes_received > 0U);
+
+  lan_client.stop_udp_rx_thread();
+  CHECK(!lan_client.udp_rx_thread_running());
+  lan_client.disconnect();
+  CHECK(!lan_client.udp_rx_thread_running());
+  CHECK(lan_client.udp_native_handle() ==
+        deskmate::platform::kInvalidNativeSocket);
+
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
   test_client_rejects_public_and_domain_addresses();
+  test_subnet_broadcast_and_usb_ip_discovery_helpers();
   test_discovery_client_finds_responder();
+  test_discovery_usb_ips_and_dedup_no_downgrade();
   test_pin_pair_trust_reconnect_qr_replay_and_mitm_fp_check();
   test_full_e2e_session_udp_fec_tcp_fallback_and_abr();
+  test_multi_block_udp_v2_negotiation_and_legacy_v1_fallback();
+  test_dedicated_udp_rx_thread_burst_order_recovery_and_shutdown();
   test_udp_bind_retries_exhausted_auto_fallback_tcp();
   test_client_1200ms_fallback_vs_udp_received_diagnostics();
   test_udp_drain_first_renegotiation_and_budget_reset();

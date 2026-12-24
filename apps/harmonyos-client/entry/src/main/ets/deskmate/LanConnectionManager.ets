@@ -1,5 +1,6 @@
 import native from 'libdeskmate_device.so';
 import { common } from '@kit.AbilityKit';
+import { connection } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 
 export interface DiscoveredLanHost {
@@ -10,6 +11,7 @@ export interface DiscoveredLanHost {
   fingerprint: string;
   lastSeenMs: number;
   trusted: boolean;
+  isUsbIp?: boolean;
 }
 
 export interface TrustedLanHost {
@@ -37,6 +39,7 @@ export interface LanStartOptions {
   clientName?: string;
   fecMode?: number;
   preferUdpVideo?: boolean;
+  allowPreemptUsb?: boolean;
 }
 
 export interface LanQrScanResult {
@@ -52,12 +55,67 @@ interface RawDiscoveredHost {
   osTag?: string;
   fingerprint?: string;
   lastSeenMs?: number;
+  isUsbIp?: boolean;
 }
 
 interface RawTrustedHost {
   fingerprint?: string;
   name?: string;
   lastSeenMs?: number;
+}
+
+interface LocalNetHint {
+  name: string;
+  ip: string;
+  mask: string;
+}
+
+function prefixLengthToNetmask(prefixLength: number): string {
+  if (!Number.isFinite(prefixLength)) {
+    return '';
+  }
+  const len: number = Math.trunc(prefixLength);
+  if (len < 1 || len > 32) {
+    return '';
+  }
+  const mask: number = len === 32 ? 0xffffffff : ((0xffffffff << (32 - len)) >>> 0);
+  const o1: number = (mask >>> 24) & 0xff;
+  const o2: number = (mask >>> 16) & 0xff;
+  const o3: number = (mask >>> 8) & 0xff;
+  const o4: number = mask & 0xff;
+  return `${o1}.${o2}.${o3}.${o4}`;
+}
+
+function isIpv4Literal(rawIp: string): boolean {
+  const ip: string = rawIp.trim();
+  if (ip.length === 0 || ip.length > 15 || ip.indexOf(':') >= 0) {
+    return false;
+  }
+  const parts: Array<string> = ip.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (let i: number = 0; i < 4; i++) {
+    const seg: string = parts[i];
+    if (seg.length === 0 || seg.length > 3) {
+      return false;
+    }
+    if (seg.length > 1 && seg.charAt(0) === '0') {
+      return false;
+    }
+    let val: number = 0;
+    for (let j: number = 0; j < seg.length; j++) {
+      const code: number = seg.charCodeAt(j);
+      if (code < 48 || code > 57) {
+        return false;
+      }
+      val = val * 10 + (code - 48);
+    }
+    if (val > 255) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isCgnatTailscaleIpv4(rawIp: string): boolean {
@@ -123,8 +181,8 @@ export function lanErrorDisplayMessage(code: string, detail?: string, targetIp?:
     }
     if (d === 'connect_timeout') {
       return isTailscale
-        ? '连接 Tailscale 节点超时，请检查节点延迟或确认电脑防火墙已放行 TCP 19820'
-        : '连接超时，请检查网络连通性或确认电脑防火墙已放行 TCP 19820';
+        ? '连接 Tailscale 节点超时，请检查节点延迟或确认 Windows 防火墙公用网络（Public）已放行入站 TCP 19820 / UDP 19821–19822'
+        : '连接超时，请检查网络连通性，并确认 Windows 防火墙「公用网络（Public）」已放行入站 TCP 19820 / UDP 19821–19822（USB 共享网络通常被识别为公用网络）';
     }
     if (d === 'connect_refused') {
       return '目标电脑拒绝连接，请确认电脑端已开启桌伴副屏局域网服务';
@@ -156,6 +214,12 @@ export function lanFecModeDisplayName(mode: number): string {
 }
 
 export function lanTransportDisplayName(transport: string): string {
+  if (transport === 'lan_usb_ip_udp_fec' || transport === 'usb_ip_udp_fec') {
+    return 'USB 共享网络 (UDP+FEC)';
+  }
+  if (transport === 'lan_usb_ip_tcp' || transport === 'usb_ip_tcp') {
+    return 'USB 共享网络 (TCP)';
+  }
   if (transport === 'lan_udp_fec') {
     return '局域网 UDP+FEC';
   }
@@ -224,7 +288,7 @@ export class LanConnectionManager {
     trustedFps: Set<string>
   ): Array<DiscoveredLanHost> {
     const out: Array<DiscoveredLanHost> = [];
-    const seenKeys: Set<string> = new Set<string>();
+    const seenIndexByKey: Map<string, number> = new Map<string, number>();
     try {
       const parsed: Object = JSON.parse(raw) as Object;
       if (Array.isArray(parsed)) {
@@ -239,11 +303,7 @@ export class LanConnectionManager {
             typeof item.tcpPort === 'number' && item.tcpPort > 0 ? item.tcpPort : 19820;
           const fp: string = typeof item.fingerprint === 'string' ? item.fingerprint.trim() : '';
           const dedupKey: string = fp.length > 0 ? fp : `${ip}:${tcpPort}`;
-          if (seenKeys.has(dedupKey)) {
-            continue;
-          }
-          seenKeys.add(dedupKey);
-          out.push({
+          const candidate: DiscoveredLanHost = {
             ip: ip,
             tcpPort: tcpPort,
             hostName: typeof item.hostName === 'string' && item.hostName.trim().length > 0
@@ -252,14 +312,81 @@ export class LanConnectionManager {
             osTag: typeof item.osTag === 'string' ? item.osTag.trim() : 'desktop',
             fingerprint: fp,
             lastSeenMs: typeof item.lastSeenMs === 'number' ? item.lastSeenMs : Date.now(),
-            trusted: fp.length > 0 && trustedFps.has(fp)
-          });
+            trusted: fp.length > 0 && trustedFps.has(fp),
+            isUsbIp: item.isUsbIp === true
+          };
+          const existingIdx: number | undefined = seenIndexByKey.get(dedupKey);
+          if (existingIdx !== undefined) {
+            if (candidate.isUsbIp === true && out[existingIdx].isUsbIp !== true) {
+              out[existingIdx] = candidate;
+            }
+            continue;
+          }
+          seenIndexByKey.set(dedupKey, out.length);
+          out.push(candidate);
         }
       }
     } catch (_err) {
       // Return empty list if native discovery is unavailable.
     }
+    out.sort((a: DiscoveredLanHost, b: DiscoveredLanHost): number => {
+      const aUsb: number = a.isUsbIp === true ? 1 : 0;
+      const bUsb: number = b.isUsbIp === true ? 1 : 0;
+      if (aUsb !== bUsb) {
+        return bUsb - aUsb;
+      }
+      if (a.hostName !== b.hostName) {
+        return a.hostName < b.hostName ? -1 : 1;
+      }
+      return a.ip < b.ip ? -1 : (a.ip > b.ip ? 1 : 0);
+    });
     return out;
+  }
+
+  private collectLocalNetHintsJson(): string {
+    try {
+      const nets: Array<connection.NetHandle> = connection.getAllNetsSync();
+      const hints: Array<LocalNetHint> = [];
+      const seenIps: Set<string> = new Set<string>();
+      for (let i: number = 0; i < nets.length; i++) {
+        const net: connection.NetHandle = nets[i];
+        let props: connection.ConnectionProperties | undefined = undefined;
+        try {
+          props = connection.getConnectionPropertiesSync(net);
+        } catch (_err) {
+          continue;
+        }
+        if (props === undefined) {
+          continue;
+        }
+        const ifName: string = props.interfaceName !== undefined ? props.interfaceName.trim() : '';
+        const linkAddresses: Array<connection.LinkAddress> = props.linkAddresses;
+        if (linkAddresses === undefined) {
+          continue;
+        }
+        for (let j: number = 0; j < linkAddresses.length; j++) {
+          const linkAddr: connection.LinkAddress = linkAddresses[j];
+          const netAddr: connection.NetAddress | undefined = linkAddr.address;
+          const ip: string = netAddr !== undefined && netAddr.address !== undefined
+            ? netAddr.address.trim()
+            : '';
+          if (ip.length === 0 || !isIpv4Literal(ip) || seenIps.has(ip)) {
+            continue;
+          }
+          seenIps.add(ip);
+          const mask: string = prefixLengthToNetmask(linkAddr.prefixLength);
+          const hint: LocalNetHint = {
+            name: ifName,
+            ip: ip,
+            mask: mask
+          };
+          hints.push(hint);
+        }
+      }
+      return JSON.stringify(hints);
+    } catch (_err) {
+      return '[]';
+    }
   }
 
   discoverHosts(
@@ -272,7 +399,13 @@ export class LanConnectionManager {
       trustedFps.add(trustedList[i].fingerprint);
     }
     try {
-      const raw: string = native.discoverLanHosts(timeoutMs);
+      const hintsJson: string = this.collectLocalNetHintsJson();
+      let raw: string = '';
+      try {
+        raw = native.discoverLanHosts(timeoutMs, hintsJson);
+      } catch (_argErr) {
+        raw = native.discoverLanHosts(timeoutMs);
+      }
       return this.parseDiscoveredHosts(raw, trustedFps);
     } catch (_err) {
       return [];
@@ -289,7 +422,13 @@ export class LanConnectionManager {
       trustedFps.add(trustedList[i].fingerprint);
     }
     try {
-      const raw: string = await native.discoverLanHostsAsync(timeoutMs);
+      const hintsJson: string = this.collectLocalNetHintsJson();
+      let raw: string = '';
+      try {
+        raw = await native.discoverLanHostsAsync(timeoutMs, hintsJson);
+      } catch (_argErr) {
+        raw = await native.discoverLanHostsAsync(timeoutMs);
+      }
       return this.parseDiscoveredHosts(raw, trustedFps);
     } catch (_err) {
       return [];
@@ -371,7 +510,8 @@ export class LanConnectionManager {
         ? options.clientName.trim()
         : 'HarmonyOS DeskMate',
       'fecMode': options.fecMode !== undefined ? options.fecMode : 0,
-      'preferUdpVideo': options.preferUdpVideo !== undefined ? options.preferUdpVideo : true
+      'preferUdpVideo': options.preferUdpVideo !== undefined ? options.preferUdpVideo : true,
+      'allowPreemptUsb': options.allowPreemptUsb === true
     };
     try {
       return native.startLan(JSON.stringify(payload));

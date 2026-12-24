@@ -9,6 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#if defined(__OHOS__)
+#include <dlfcn.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +32,56 @@ namespace {
 
 std::mutex g_surface_mutex;
 std::string g_surface_key;
+OH_NativeXComponent *g_xcomponent = nullptr;
+std::atomic<int> g_expected_refresh_hz{120};
+int g_last_applied_refresh_hz = 0;
+
+struct ExpectedRateRangeCompat {
+    std::int32_t min;
+    std::int32_t max;
+    std::int32_t expected;
+};
+
+void ApplyExpectedFrameRateLocked(OH_NativeXComponent *component, int hz,
+                                  bool force)
+{
+#if defined(__OHOS__)
+    if (component == nullptr || g_surface_key.empty()) {
+        return;
+    }
+    const int clamped = std::clamp(hz, 60, 120);
+    if (!force && clamped == g_last_applied_refresh_hz) {
+        return;
+    }
+    using SetExpectedFrameRateRangeFn =
+        std::int32_t (*)(OH_NativeXComponent *, ExpectedRateRangeCompat *);
+    static SetExpectedFrameRateRangeFn fn =
+        reinterpret_cast<SetExpectedFrameRateRangeFn>(
+            dlsym(RTLD_DEFAULT, "OH_NativeXComponent_SetExpectedFrameRateRange"));
+    if (fn == nullptr) {
+        g_last_applied_refresh_hz = clamped;
+        return;
+    }
+    ExpectedRateRangeCompat range{clamped, clamped, clamped};
+    const std::int32_t rc = fn(component, &range);
+    g_last_applied_refresh_hz = clamped;
+    OH_LOG_INFO(LOG_APP,
+                "expected frame rate range set to %{public}d Hz result=%{public}d",
+                clamped, rc);
+#else
+    (void)component;
+    (void)hz;
+    (void)force;
+#endif
+}
+
+void ApplyExpectedFrameRate(int hz, bool force)
+{
+    const int clamped = std::clamp(hz, 60, 120);
+    g_expected_refresh_hz.store(clamped, std::memory_order_release);
+    std::lock_guard lock(g_surface_mutex);
+    ApplyExpectedFrameRateLocked(g_xcomponent, clamped, force);
+}
 
 std::string SurfaceKey(void *window)
 {
@@ -37,7 +90,7 @@ std::string SurfaceKey(void *window)
                : std::to_string(reinterpret_cast<std::uintptr_t>(window));
 }
 
-bool UpdateSurface(void *window)
+bool UpdateSurface(OH_NativeXComponent *component, void *window)
 {
     const std::string key = SurfaceKey(window);
     if (key.empty()) {
@@ -47,6 +100,13 @@ bool UpdateSurface(void *window)
     std::lock_guard lock(g_surface_mutex);
     auto &engine = deskmate::device::DeviceEngine::Instance();
     if (key == g_surface_key) {
+        if (component != nullptr) {
+            g_xcomponent = component;
+        }
+        ApplyExpectedFrameRateLocked(
+            g_xcomponent,
+            g_expected_refresh_hz.load(std::memory_order_acquire),
+            /*force=*/true);
         return true;
     }
     OH_LOG_INFO(LOG_APP, "surface created key=%{public}s",
@@ -54,12 +114,20 @@ bool UpdateSurface(void *window)
     if (!g_surface_key.empty()) {
         (void)engine.SurfaceDestroyed(g_surface_key);
         g_surface_key.clear();
+        g_xcomponent = nullptr;
+        g_last_applied_refresh_hz = 0;
     }
     if (!engine.SurfaceCreated(key)) {
         return false;
     }
     engine.SetNativeWindow(window);
     g_surface_key = key;
+    g_xcomponent = component;
+    g_last_applied_refresh_hz = 0;
+    ApplyExpectedFrameRateLocked(
+        g_xcomponent,
+        g_expected_refresh_hz.load(std::memory_order_acquire),
+        /*force=*/true);
     OH_LOG_INFO(LOG_APP, "surface attached key=%{public}s", key.c_str());
     return true;
 }
@@ -73,6 +141,8 @@ void RemoveSurface(void *window)
     }
     OH_LOG_INFO(LOG_APP, "surface destroyed key=%{public}s", key.c_str());
     g_surface_key.clear();
+    g_xcomponent = nullptr;
+    g_last_applied_refresh_hz = 0;
     auto &engine = deskmate::device::DeviceEngine::Instance();
     (void)engine.SurfaceDestroyed(key);
     engine.SetNativeWindow(nullptr);
@@ -119,7 +189,7 @@ std::int64_t MonotonicNowNs()
 void OnSurfaceCreated(OH_NativeXComponent *component, void *window)
 {
     OH_LOG_INFO(LOG_APP, "OnSurfaceCreated");
-    (void)UpdateSurface(window);
+    (void)UpdateSurface(component, window);
     uint64_t width = 0;
     uint64_t height = 0;
     if (component != nullptr && window != nullptr &&
@@ -135,7 +205,7 @@ void OnSurfaceCreated(OH_NativeXComponent *component, void *window)
 void OnSurfaceChanged(OH_NativeXComponent *component, void *window)
 {
     OH_LOG_INFO(LOG_APP, "OnSurfaceChanged");
-    (void)UpdateSurface(window);
+    (void)UpdateSurface(component, window);
     uint64_t width = 0;
     uint64_t height = 0;
     if (component != nullptr && window != nullptr &&
@@ -1223,22 +1293,28 @@ napi_value StopLan(napi_env env, napi_callback_info)
 
 napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
     std::int32_t timeout_ms = 600;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
-        argc >= 1 && argv[0] != nullptr) {
-        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    std::string extra_ifaces_json;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
+        if (argc >= 1 && argv[0] != nullptr) {
+            (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+        }
+        if (argc >= 2 && argv[1] != nullptr) {
+            (void)ReadString(env, argv[1], extra_ifaces_json);
+        }
     }
     return String(env,
                   deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
-                      timeout_ms));
+                      timeout_ms, extra_ifaces_json));
 }
 
 struct DiscoverLanHostsAsyncCtx {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     std::int32_t timeout_ms = 600;
+    std::string extra_ifaces_json;
     std::string result_json;
 };
 
@@ -1250,7 +1326,7 @@ void DiscoverLanHostsExecute(napi_env, void *data)
     }
     ctx->result_json =
         deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
-            ctx->timeout_ms);
+            ctx->timeout_ms, ctx->extra_ifaces_json);
 }
 
 void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
@@ -1274,15 +1350,21 @@ void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
 
 napi_value DiscoverLanHostsAsync(napi_env env, napi_callback_info info)
 {
-    std::size_t argc = 1;
-    napi_value argv[1] = {nullptr};
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
     std::int32_t timeout_ms = 600;
-    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok &&
-        argc >= 1 && argv[0] != nullptr) {
-        (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+    std::string extra_ifaces_json;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok) {
+        if (argc >= 1 && argv[0] != nullptr) {
+            (void)napi_get_value_int32(env, argv[0], &timeout_ms);
+        }
+        if (argc >= 2 && argv[1] != nullptr) {
+            (void)ReadString(env, argv[1], extra_ifaces_json);
+        }
     }
     auto *ctx = new DiscoverLanHostsAsyncCtx();
     ctx->timeout_ms = timeout_ms;
+    ctx->extra_ifaces_json = std::move(extra_ifaces_json);
     napi_value promise = nullptr;
     if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
         delete ctx;
@@ -1631,6 +1713,10 @@ napi_value Init(napi_env env, napi_value exports)
                                properties) != napi_ok) {
         return exports;
     }
+    deskmate::device::DeviceEngine::Instance().SetExpectedFrameRateCallback(
+        [](int refresh_hz) {
+            ApplyExpectedFrameRate(refresh_hz, /*force=*/false);
+        });
     RegisterXComponent(env, exports);
     return exports;
 }

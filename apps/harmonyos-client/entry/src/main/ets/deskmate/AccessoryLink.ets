@@ -6,6 +6,9 @@ const DOMAIN: number = 0x3210;
 const TAG: string = 'DeskMateLink';
 const USB_POLL_INTERVAL_MS: number = 350;
 const AUTO_RETRY_BACKOFF_MS: Array<number> = [400, 800, 1500, 2000];
+const HEALTHY_SESSION_MIN_MS: number = 3000;
+const QUICK_FAIL_THRESHOLD_MS: number = 2500;
+const MAX_QUICK_FAILS: number = 2;
 
 export type LinkState = 'searching' | 'authorizing' | 'connected' | 'disconnected' | 'error';
 
@@ -17,8 +20,10 @@ export interface LinkSnapshot {
   hostDescription?: string;
 }
 
-interface NativeFailureSnapshot {
+interface NativeHealthSnapshot {
   failure?: string;
+  session?: string;
+  framesReceived?: number;
 }
 
 // Owns the USBAccessoryHandle. Native only ever borrows accessoryFd; every close
@@ -32,6 +37,9 @@ export class AccessoryLink {
   private disposed: boolean = false;
   private manualHold: boolean = false;
   private autoRetryCount: number = 0;
+  private quickFailCount: number = 0;
+  private openedAtMs: number = 0;
+  private sessionHealthyForCurrentOpen: boolean = false;
   private nextRetryAtMs: number = 0;
   private autoStartSuspended: boolean = false;
   private pendingReconnect: boolean = false;
@@ -73,6 +81,7 @@ export class AccessoryLink {
           if (data.event === commonEventManager.Support.COMMON_EVENT_USB_ACCESSORY_ATTACHED) {
             this.manualHold = false;
             this.autoRetryCount = 0;
+            this.quickFailCount = 0;
             this.nextRetryAtMs = 0;
           }
           this.tick();
@@ -145,6 +154,7 @@ export class AccessoryLink {
     this.pendingDisconnect = false;
     this.manualHold = false;
     this.autoRetryCount = 0;
+    this.quickFailCount = 0;
     this.nextRetryAtMs = 0;
     this.tick();
   }
@@ -184,6 +194,7 @@ export class AccessoryLink {
     this.closeAccessory();
     this.manualHold = false;
     this.autoRetryCount = 0;
+    this.quickFailCount = 0;
     this.nextRetryAtMs = 0;
     this.publish('searching', 'reconnecting USB session');
     this.reconnectTimer = setTimeout(() => {
@@ -250,8 +261,12 @@ export class AccessoryLink {
   private closeAccessory(): void {
     const opened: usbManager.USBAccessoryHandle | undefined = this.handle;
     this.handle = undefined;
+    this.openedAtMs = 0;
+    this.sessionHealthyForCurrentOpen = false;
     if (opened === undefined) {
-      native.requestStop();
+      if (!this.autoStartSuspended) {
+        native.requestStop();
+      }
       return;
     }
     // Order matters on this platform: the worker blocks in poll() and only the
@@ -279,6 +294,7 @@ export class AccessoryLink {
           this.closeAccessory();
           this.manualHold = false;
           this.autoRetryCount = 0;
+          this.quickFailCount = 0;
           this.nextRetryAtMs = 0;
           this.hostSerial = '';
           this.hostDescription = '';
@@ -293,20 +309,68 @@ export class AccessoryLink {
       // budget is spent. Preserve the session disconnect reason so the UI
       // distinguishes host-initiated disconnect from a USB error.
       if (!native.isRunning()) {
+        const openDurationMs: number =
+          this.openedAtMs > 0 ? (Date.now() - this.openedAtMs) : 0;
+        const wasHealthy: boolean = this.sessionHealthyForCurrentOpen;
         let reason: string = 'session_ended';
         try {
-          const parsed: NativeFailureSnapshot =
-            JSON.parse(native.snapshotJson()) as NativeFailureSnapshot;
+          const parsed: NativeHealthSnapshot =
+            JSON.parse(native.snapshotJson()) as NativeHealthSnapshot;
           if (parsed.failure !== undefined && parsed.failure.length > 0) {
             reason = parsed.failure;
           }
         } catch (_err) {
           // Keep default reason if snapshot JSON cannot be parsed.
         }
-        hilog.warn(DOMAIN, TAG, 'native worker exited: %{public}s', reason);
+        hilog.warn(DOMAIN, TAG, 'native worker exited: %{public}s (alive=%{public}dms)',
+          reason, openDurationMs);
         this.closeAccessory();
-        const holdForPeer: boolean = reason === 'peer_disconnected';
+        let holdForPeer: boolean = reason === 'peer_disconnected';
+        if (!wasHealthy && openDurationMs < QUICK_FAIL_THRESHOLD_MS) {
+          this.quickFailCount += 1;
+          if (this.quickFailCount >= MAX_QUICK_FAILS) {
+            hilog.warn(
+              DOMAIN,
+              TAG,
+              'USB accessory exited quickly %{public}d times (<%{public}dms); pausing auto-retry until replug or manual reconnect',
+              this.quickFailCount,
+              QUICK_FAIL_THRESHOLD_MS
+            );
+            holdForPeer = true;
+          }
+        }
         this.disconnect(reason, holdForPeer);
+        return;
+      }
+      // Only reset retry/quick-fail budgets once the session has actually
+      // started streaming or stayed healthy past the startup threshold.
+      if (!this.sessionHealthyForCurrentOpen && this.openedAtMs > 0) {
+        const aliveMs: number = Date.now() - this.openedAtMs;
+        let healthyNow: boolean = false;
+        try {
+          const parsed: NativeHealthSnapshot =
+            JSON.parse(native.snapshotJson()) as NativeHealthSnapshot;
+          const sessionName: string = parsed.session ?? '';
+          const streamingNow: boolean =
+            sessionName === 'streaming' ||
+            (parsed.framesReceived !== undefined && parsed.framesReceived > 0);
+          const stableNonStartup: boolean =
+            aliveMs >= HEALTHY_SESSION_MIN_MS &&
+            sessionName !== '' &&
+            sessionName !== 'starting' &&
+            sessionName !== 'reconnecting' &&
+            sessionName !== 'disconnected' &&
+            sessionName !== 'stopped' &&
+            sessionName !== 'error';
+          healthyNow = streamingNow || stableNonStartup;
+        } catch (_err) {
+          // Ignore transient snapshot parse failure.
+        }
+        if (healthyNow) {
+          this.sessionHealthyForCurrentOpen = true;
+          this.autoRetryCount = 0;
+          this.quickFailCount = 0;
+        }
       }
       return;
     }
@@ -339,6 +403,9 @@ export class AccessoryLink {
     if (accessories.length === 0) {
       this.manualHold = false;
       this.autoRetryCount = 0;
+      this.quickFailCount = 0;
+      this.openedAtMs = 0;
+      this.sessionHealthyForCurrentOpen = false;
       this.nextRetryAtMs = 0;
       this.hostSerial = '';
       this.hostDescription = '';
@@ -404,8 +471,9 @@ export class AccessoryLink {
       return;
     }
     this.manualHold = false;
-    this.autoRetryCount = 0;
     this.nextRetryAtMs = 0;
+    this.openedAtMs = Date.now();
+    this.sessionHealthyForCurrentOpen = false;
     this.publish('connected', `accessory fd=${opened.accessoryFd}`);
     hilog.info(DOMAIN, TAG, 'session started fd=%{public}d', opened.accessoryFd);
   }

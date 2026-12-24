@@ -48,23 +48,30 @@ extension HostWindow {
 
         let connectionTitle: String = {
             guard let session else { return "未连接" }
+            if session.transportLabel.hasPrefix("USB IP") {
+                return "有线 USB 高速直连"
+            }
             return session.isLan ? "局域网无线" : "有线 USB 直连"
         }()
         let connectionSub: String = {
             guard let session else { return "插入数据线或扫码配对" }
-            guard session.isLan else { return "AOA 低延迟通道" }
+            guard session.isLan else {
+                return session.lanSilenced ? "已静默（USB IP 优先接管）" : "AOA 低延迟通道"
+            }
+            let isUsbIp = session.transportLabel.hasPrefix("USB IP")
             if session.lanSilenced {
                 return "已静默（USB 优先接管）"
             }
-            if session.transportLabel == "LAN UDP+FEC" {
-                return "LAN UDP+FEC"
+            if session.transportLabel.contains("UDP+FEC") {
+                return session.transportLabel
             }
             if session.transportLabel.contains("Fallback") || session.lanActiveFallbackReason != "none" {
+                let prefix = isUsbIp ? "USB IP (TCP Fallback)" : "LAN TCP (Fallback)"
                 return session.lanActiveFallbackReason == "none"
-                    ? "LAN TCP (Fallback)"
-                    : "LAN TCP (Fallback) · \(session.lanActiveFallbackReason)"
+                    ? prefix
+                    : "\(prefix) · \(session.lanActiveFallbackReason)"
             }
-            return "LAN TCP"
+            return isUsbIp ? "USB IP (TCP)" : "LAN TCP"
         }()
 
         let smoothnessTitle: String = {
@@ -140,6 +147,54 @@ extension HostWindow {
                 consumerMetricCard(title: "传输稳定度", value: stabilityTitle, subtitle: stabilitySub, icon: "shield.checkered")
             }
             .padding(14)
+
+            if !state.lan.localInterfaces.isEmpty || (state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty) {
+                Rectangle()
+                    .fill(StudioPalette.line)
+                    .frame(height: 1.0)
+                    .padding(.leading, 16)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if !state.lan.localInterfaces.isEmpty {
+                        let summary = state.lan.localInterfaces.map { iface in
+                            "\(iface.name)=\(iface.ip)\(iface.isUsb ? "(USB网卡)" : "")"
+                        }.joined(separator: ", ")
+                        Text("本机网卡：\(summary)")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(StudioPalette.text2)
+                            .textSelection(.enabled)
+                    }
+                    if state.lan.usbTetherDeviceDetected && state.lan.usbIps.isEmpty {
+                        let detail = state.lan.usbTetherRndisDetected
+                            ? "（检测到RNDIS接口，macOS原生仅支持CDC NCM，请切换NCM或安装TetherKit并开启DHCP获取IP）"
+                            : ""
+                        HStack(alignment: .center, spacing: 8) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Circle()
+                                    .fill(StudioTone.warning.dot)
+                                    .frame(width: 6, height: 6)
+                                    .padding(.top, 4.5)
+                                Text("USB共享网络：已检测到设备开启USB网络共享，但macOS尚未分配USB网卡IP\(detail)")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(StudioPalette.text2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if state.lan.usbTetherRndisDetected {
+                                Spacer(minLength: 4)
+                                Button("获取 TetherKit") {
+                                    if let url = URL(string: "https://github.com/XiaoMiku01/TetherKit") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(StudioSecondaryButtonStyle())
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
 
             Rectangle()
                 .fill(StudioPalette.line)

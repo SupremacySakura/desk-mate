@@ -144,6 +144,9 @@ class HostSendScheduler {
       VideoFrameToSend frame, std::size_t fragment_payload);
   void request_idr_from_peer(std::uint32_t recovery_id);
   void request_idr_local_mode_recovery(std::uint32_t recovery_id);
+  // Marks a pending recovery IDR as satisfied by an authenticated out-of-band
+  // transport (e.g. LAN UDP+FEC recovery IDR).
+  [[nodiscard]] bool acknowledge_external_idr(std::uint32_t recovery_id);
 
   void pump();
   void pump_priority();

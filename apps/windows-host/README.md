@@ -9,12 +9,15 @@ Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D
 
 > **推荐直接使用一体化安装器 `DeskMate-v*-windows-x64-setup.exe`**：基于 Inno Setup 6 构建，支持中文向导安装到 `%ProgramFiles%\DeskMate`，自动检测并静默安装 Parsec VDD 虚拟屏驱动（若已安装则自动跳过）、可选创建桌面/开始菜单快捷方式与开机自启，并在「设置 → 应用」注册 `桌伴副屏 (DeskMate)` 标准卸载入口（卸载默认保留 Parsec VDD，亦可手动勾选同时卸载）。便携压缩包 `DeskMate-v*-windows-x64.zip` 同步保留，供高级用户绿色免安装使用。
 
-### 1. USB AOA（WinUSB）驱动一键绑定与冲突进程清理
+### 1. 连接方式：推荐免驱 USB 共享网络（AOA / WinUSB 驱动改为可选）
 
-Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB 驱动，导致 `libusb` 无法打开 Bulk 通道：
+Windows 原生自带 **RNDIS** 与 **CDC NCM** 驱动，**不再强制要求下载或安装 AOA / WinUSB / UsbDk 驱动**：
 
-1. **工作台内一键绑定（推荐）**：连接手机/平板并在设备端点击「允许访问 USB 配件」后，若工作台提示「需要绑定 WinUSB 驱动」，直接点击 **「一键绑定 WinUSB」** 并确认管理员授权即可。程序会调用随附的独立 LGPL-3.0 助手 `drivers\wdi-bind.exe`（基于 `libwdi`）静默绑定 WinUSB，**仅作用于 `18D1:2D00..2D05`（及复合设备 `MI_00`）白名单接口**，绝不覆盖 `12D1:5000`（HDC）或 MTP 接口。
-2. **USB 端口冲突与 5 类故障归因**：连接受阻时工作台会自动区分 WinUSB 缺驱动（仅 `18D1:2D0x`）、USB 接口占用（仅在真实发生 `LIBUSB_ERROR_BUSY` 时触发，结合检测到的 `adb.exe`/`hdc.exe`/`HiSuite` 等提供 **「一键关闭占用进程」**；后台正常运行 `adb.exe`/`hdc.exe` 且未阻塞 AOA 时正常共存不误报，仍可在「设置 → 环境与驱动」手动扫描）、等待设备授权、连续 `GET_PROTOCOL (51)` 不支持的非 AOA 设备，以及仅充电线宽限期提示，并支持在诊断页 **「复制诊断摘要」**；系统从休眠唤醒防抖 1.2 s 后自动清除过期状态、热重载 USB 发现并探测恢复 Parsec VDD 虚拟屏与 DPI/多屏拓扑。
+- **推荐方式（免驱 USB 共享网络 / IP-over-USB）**：用数据线连接手机/平板并在设备端开启 **「USB 网络共享」**，Windows 端会自动识别 USB 网卡、跳过 AOA 抢占并通过 `UDP+FEC`（最高 120 Mbps，优先于 USB AOA 与 Wi-Fi 局域网）高速直连，**零驱动安装即插即用**。Windows 端还会自动检查 Windows 防火墙是否已在 **公用（Public）** 配置文件（USB 共享网络网卡默认归属公用网络）放行入站 `TCP 19820` / `UDP 19821–19822`：具备管理员权限时自动配置规则；便携或非提权运行时若缺失规则，会在首页与「设置 → 连接」提示并提供 **「一键放行防火墙」**（也可通过 `--ensure-lan-firewall` 触发）。诊断信息会展示本机 USB 网卡 IP 与 `USB 共享网络 (UDP+FEC)` / `(TCP)` 链路标签。
+- **可选方式（传统 USB AOA 直连）**：仅在希望使用传统 USB AOA 通道时，才需要为 `18D1:2D00..2D05`（及复合设备 `MI_00`）绑定 WinUSB 驱动：
+
+1. **工作台内一键绑定（可选）**：连接手机/平板并在设备端点击「允许访问 USB 配件」后，若工作台提示「可选安装 AOA 驱动」，点击 **「可选：绑定 WinUSB」** 并确认管理员授权即可。程序会调用随附的独立 LGPL-3.0 助手 `drivers\wdi-bind.exe`（基于 `libwdi`）静默绑定 WinUSB，**仅作用于 `18D1:2D00..2D05`（及复合设备 `MI_00`）白名单接口**，绝不覆盖 `12D1:5000`（HDC）或 MTP 接口。
+2. **USB 端口冲突与 5 类故障归因**：连接受阻时工作台会自动区分可选 WinUSB 缺驱动（仅 `18D1:2D0x`，使用 USB 共享网络时自动抑制提示）、USB 接口占用（仅在真实发生 `LIBUSB_ERROR_BUSY` 时触发，结合检测到的 `adb.exe`/`hdc.exe`/`HiSuite` 等提供 **「一键关闭占用进程」**；后台正常运行 `adb.exe`/`hdc.exe` 且未阻塞 AOA 时正常共存不误报，仍可在「设置 → 环境与驱动」手动扫描）、等待设备授权、连续 `GET_PROTOCOL (51)` 不支持的非 AOA 设备，以及仅充电线宽限期提示，并支持在诊断页 **「复制诊断摘要」**；系统从休眠唤醒防抖 1.2 s 后自动清除过期状态、热重载 USB 发现并探测恢复 Parsec VDD 虚拟屏与 DPI/多屏拓扑。
 3. **手动兜底**：发行包仍保留 `drivers\zadig-2.9.exe`（在 **「设置 → 环境与驱动」** 提供快捷入口）或可选安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 作为高级兜底方案。
 
 ### 2. 安装 Parsec VDD 创建独立虚拟扩展屏
@@ -32,6 +35,7 @@ Windows 默认不会为切换到 AOA 配件模式的手机/平板绑定 WinUSB �
 - `--width N --height N --fps N`：期望分辨率与刷新率
 - `--codec hevc|h264`：首选编码格式
 - `--no-auto-match`：关闭按设备协商尺寸自动匹配
+- `--ensure-lan-firewall`：提权检查并放行局域网 / USB 共享网络（含公用网络配置文件）所需的 Windows 防火墙入站规则（`TCP 19820` / `UDP 19821–19822`）
 - `--help`：打印命令行用法
 
 ## 构建

@@ -500,6 +500,7 @@ struct HostUiState {
   bool lan_running{false};
   std::string lan_local_ip;
   std::vector<std::string> lan_local_ips;
+  std::vector<std::string> lan_usb_ips;
   std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
   std::string lan_pin;
   std::string lan_qr_uri;
@@ -508,6 +509,9 @@ struct HostUiState {
   std::string lan_mdns_status;
   std::string lan_error;
   std::string lan_firewall_hint;
+  bool lan_firewall_public_missing{false};
+  bool lan_firewall_fixing{false};
+  std::string lan_firewall_fix_message;
   std::string ui_theme_mode{"system"};
   std::string ui_accent_preset{"amber"};
   std::string ui_accent_custom_hex{"#F5B82E"};

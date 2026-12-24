@@ -33,6 +33,11 @@ if(WIN32)
         iphlpapi
         bcrypt
     )
+elseif(APPLE)
+    target_link_libraries(deskmate_platform_common PUBLIC
+        "-framework IOKit"
+        "-framework CoreFoundation"
+    )
 endif()
 
 if(MSVC)

@@ -67,6 +67,7 @@ struct AoaCandidateDecision {
   bool allow_probe{false};
   bool allow_usbdk_takeover{false};
   bool is_wireless_or_bt{false};
+  bool is_usb_tether{false};
   bool is_known_mobile_vid{false};
   bool has_adb_or_hdc{false};
   bool is_hid_or_hub_only{false};
@@ -88,6 +89,8 @@ struct AoaTargetMatchResult {
 };
 
 // Pure cross-platform classifiers (unit-tested on macOS & Windows).
+[[nodiscard]] bool is_usb_network_triplet(
+    const UsbInterfaceDescriptorSummary& iface) noexcept;
 [[nodiscard]] AoaCandidateDecision evaluate_aoa_switch_candidate(
     const AoaCandidateDescriptor& descriptor);
 [[nodiscard]] AoaTargetMatchResult select_aoa_switch_target_index(
@@ -269,5 +272,45 @@ struct UsbDkInstallResult {
 [[nodiscard]] std::string find_bundled_usbdk_installer_path();
 [[nodiscard]] bool has_bundled_usbdk_installer();
 [[nodiscard]] UsbDkInstallResult run_usbdk_installer();
+
+struct LanFirewallPublicCoverage {
+  bool tcp_19820{false};
+  bool udp_19821{false};
+  bool udp_19822{false};
+
+  [[nodiscard]] bool all_covered() const noexcept {
+    return tcp_19820 && udp_19821 && udp_19822;
+  }
+};
+
+// Pure cross-platform Windows Firewall rule evaluator for the locale-independent
+// ASCII '|'-delimited REG_SZ format stored under:
+// HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules
+[[nodiscard]] LanFirewallPublicCoverage evaluate_public_lan_firewall_rules(
+    const std::vector<std::string>& raw_rule_values,
+    std::string_view current_exe_path,
+    std::uint16_t tcp_port = 19820,
+    std::uint16_t udp_video_port = 19821,
+    std::uint16_t udp_discovery_port = 19822);
+
+// Read-only registry check (works without elevation). Returns all_covered()
+// when Public profile firewall is disabled or on non-Windows platforms.
+[[nodiscard]] LanFirewallPublicCoverage query_public_lan_firewall_coverage(
+    std::uint16_t tcp_port = 19820,
+    std::uint16_t udp_video_port = 19821,
+    std::uint16_t udp_discovery_port = 19822);
+
+// Idempotent Windows Firewall setup matching DeskMate.iss rule names with
+// profile=any and scoped to the current executable path.
+[[nodiscard]] bool apply_lan_firewall_rules_direct(
+    std::uint16_t tcp_port, std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port, std::string& message_out);
+[[nodiscard]] bool ensure_lan_firewall_rules_elevated(
+    std::uint16_t tcp_port, std::uint16_t udp_video_port,
+    std::uint16_t udp_discovery_port, std::string& message_out);
+
+// Elevated CLI subcommand: --ensure-lan-firewall [--tcp-port N]
+// [--udp-video-port N] [--udp-discovery-port N]
+[[nodiscard]] int run_elevated_ensure_lan_firewall_cli(int argc, char** argv);
 
 }  // namespace deskmate::windows
