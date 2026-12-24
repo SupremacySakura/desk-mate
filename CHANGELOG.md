@@ -8,6 +8,23 @@
 
 ---
 
+## [2.2.0] - 2026-12-24
+
+相对 `v2.1.0` 的主要差异如下。
+
+### ✨ 新增功能
+
+- **macOS 内置用户态 RNDIS USB 共享网络组件（`DeskMateUsbNetHelper`）**：macOS 主控端不再依赖第三方 `TetherKit`，内置用户态 RNDIS 后台守护进程（`dev.deskmate.usbnet` LaunchDaemon），通过 `libusb` + `feth` + `/dev/bpf*` 与轻量 DHCPv4 客户端原生打通 Android / HarmonyOS 设备的 RNDIS USB 网络共享（IP-over-USB 最高 120 Mbps）；默认 **「仅副屏直连（`direct_only`）」** 仅配置子网 IP 与 ARP（不修改默认网关与 DNS），可选 **「共享手机上网（`share_internet`）」** 交由系统 DHCP 共享网络；支持一次管理员授权安装并持久化配置、检测到 `TetherKit` 运行时自动避让，并在主窗口概览、设置与诊断页提供状态展示与一键管理。
+
+### 🐛 问题修复
+
+- **Windows 虚拟屏脱离复制模式的目标迁移修复**：修复 Windows 在将 IddCx 虚拟扩展屏从复制模式拆分为独立扩展屏时，因系统将 IddCx 克隆代理目标迁移至原生适配器目标导致的归属核验失败，现可自动追踪唯一新增独立虚拟目标并完成布局核验。
+- **Windows HEVC 硬件编码器 MFT 兼容性与回退修复**：硬件编码器枚举优先按采集显卡适配器 LUID / 厂商排序，避免跨显卡传入不兼容的 `IMFDXGIDeviceManager`；当 `SetOutputType` 失败（如 Intel H.265 MFT 返回 `0xC00D6D76`）时自动以全新实例依次重试后置 CodecAPI 与 CPU NV12 输入；若 8-bit HEVC 编码器仍无法启动，通过共享核心新增的 `HostSession::cancel_pending_reconfiguration()` 取消挂起的重配并无缝降级重新协商至 H.264。
+
+安装、驱动说明与下载请见 [README.md](./README.md) 与 [官方宣传站](https://supremacysakura.github.io/desk-mate/)。
+
+---
+
 ## [2.1.0] - 2026-12-24
 
 相对 `v2.0.0` 的主要差异如下。

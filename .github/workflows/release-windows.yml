@@ -1,0 +1,257 @@
+name: Release Windows Portable ZIP & Setup Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload (e.g. v2.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    name: Build Windows x64 Portable ZIP & Setup EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version and tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:INPUT_TAG
+          if (-not $tag -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          if ($tag) {
+            $version = $tag.TrimStart('v')
+          } else {
+            $match = Select-String -Path 'apps\windows-host\include\deskmate\windows\updater.hpp' `
+              -Pattern 'kWindowsHostVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $match) { throw 'Cannot parse kWindowsHostVersion from updater.hpp' }
+            $version = $match.Matches[0].Groups[1].Value
+            $tag = "v$version"
+          }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          Write-Host "Building Windows release for tag=$tag version=$version"
+
+      - name: Download portable llvm-mingw, libusb, and libwdi sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'dm-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          $llvmTag = '20261215'
+          $llvmZip = Join-Path $deps "llvm-mingw-$llvmTag-ucrt-x86_64.zip"
+          $llvmUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$llvmTag/llvm-mingw-$llvmTag-ucrt-x86_64.zip"
+          Write-Host "==> Downloading $llvmUrl"
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $llvmZip $llvmUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download llvm-mingw" }
+          & tar -xf $llvmZip -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract llvm-mingw" }
+
+          $libusbTar = Join-Path $deps 'libusb-1.0.30.tar.gz'
+          $libusbUrl = 'https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz'
+          Write-Host "==> Downloading $libusbUrl"
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $libusbTar $libusbUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download libusb" }
+          & tar -xzf $libusbTar -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract libusb" }
+
+          $libwdiTar = Join-Path $deps 'libwdi-1.5.1.tar.gz'
+          $libwdiUrl = 'https://github.com/pbatard/libwdi/archive/refs/tags/v1.5.1.tar.gz'
+          Write-Host "==> Downloading $libwdiUrl"
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $libwdiTar $libwdiUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download libwdi" }
+          & tar -xzf $libwdiTar -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract libwdi" }
+
+          $toolchainDir = Join-Path $deps "llvm-mingw-$llvmTag-ucrt-x86_64"
+          $libusbDir = Join-Path $deps 'libusb-1.0.30'
+          $libwdiDir = Join-Path $deps 'libwdi-1.5.1'
+          foreach ($dir in @($toolchainDir, $libusbDir, $libwdiDir)) {
+            if (-not (Test-Path $dir)) { throw "Expected extracted directory missing: $dir" }
+          }
+          "DM_TOOLCHAIN=$toolchainDir" >> $env:GITHUB_ENV
+          "DM_LIBUSB=$libusbDir" >> $env:GITHUB_ENV
+          "DM_LIBWDI=$libwdiDir" >> $env:GITHUB_ENV
+
+      - name: Build static Windows host executable (llvm-mingw)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'dm-buildwork'
+          & apps\windows-host\build-portable.ps1 `
+            -ToolchainDir $env:DM_TOOLCHAIN `
+            -LibusbSource $env:DM_LIBUSB `
+            -OutputDir 'dist\windows' `
+            -WorkDir $work
+
+      - name: Build standalone LGPL-3.0 wdi-bind.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'dm-buildwork\wdi-bind'
+          & apps\windows-host\tools\wdi-bind\build-wdi-bind.ps1 `
+            -ToolchainDir $env:DM_TOOLCHAIN `
+            -LibwdiSource $env:DM_LIBWDI `
+            -OutputExe 'dist\windows\drivers\wdi-bind.exe' `
+            -WorkDir $work
+
+      - name: Fetch and verify bundled Windows drivers
+        shell: bash
+        run: bash scripts/fetch-windows-drivers.sh dist/windows/drivers
+
+      - name: Verify PE header and version metadata
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + '.exe')
+          $exePath = Join-Path 'dist\windows' $exeName
+          if (-not (Test-Path $exePath)) { throw "Missing built executable: $exePath" }
+
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exePath))
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          $optMagic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOff + 92)
+          $vi = (Get-Item $exePath).VersionInfo
+          Write-Host ("pe_machine=0x{0:X4} pe_opt_magic=0x{1:X4} pe_subsystem={2} file_version={3}" -f $machine, $optMagic, $subsystem, $vi.FileVersion)
+          if ($machine -ne 0x8664) { throw "Unexpected PE machine: 0x$($machine.ToString('X4'))" }
+          if ($optMagic -ne 0x020B) { throw "Unexpected PE optional magic: 0x$($optMagic.ToString('X4'))" }
+          if ($subsystem -ne 2) { throw "Unexpected PE subsystem: $subsystem" }
+          if ($vi.FileVersion -ne "$($env:RELEASE_VERSION).0") {
+            throw "Version mismatch: expected $($env:RELEASE_VERSION).0, got $($vi.FileVersion)"
+          }
+
+      - name: Package portable ZIP and generate checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $exeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + '.exe')
+          $readme = @"
+桌伴副屏（DeskMate）Windows Host $ver
+========================================
+
+单文件 GUI 程序，静态链接，无需安装运行库或 VC++ 可再发行组件。
+压缩包已内置 drivers\ 驱动工具目录，首次使用无需再去外部单独下载。
+
+快速开始
+--------
+1. 双击 桌伴副屏.exe 打开工作台窗口
+2. 推荐使用免驱 USB 共享网络（IP-over-USB，最高 120 Mbps），或按需完成以下配置：
+   - 虚拟扩展屏驱动（内置 drivers\parsec-vdd-0.45.0.0-setup.exe）：
+     安装 Parsec VDD 虚拟扩展屏驱动（微软 WHQL 签名，可自动创建独立副屏）
+   - WinUSB 驱动一键绑定（可选，内置 drivers\wdi-bind.exe）：
+     仅在使用传统 USB AOA 通道时需要，点击工作台「可选：绑定 WinUSB」即可自动完成
+     （仅作用于 18D1:2D00..2D05 配件接口；高级手动兜底仍保留 drivers\zadig-2.9.exe）
+3. 手机/平板端打开 桌伴副屏，工作台自动握手并开启扩展屏与反向触控
+
+常用参数
+--------
+  --width N --height N --fps N   期望分辨率与刷新率
+  --codec hevc|h264              首选编码格式
+  --no-auto-match                按请求尺寸采集，而非显示器原生模式
+  --list-monitors                列出可采集显示器后退出
+  --headless                     不创建窗口
+  --ensure-lan-firewall          检查并放行局域网 / USB 共享网络防火墙入站规则
+  --help                         打印用法
+
+说明
+----
+- 第三方驱动工具许可证与源码说明见 drivers\THIRD_PARTY_LICENSES.txt。
+"@
+          [System.IO.File]::WriteAllText((Join-Path 'dist\windows' 'README.txt'), $readme, [System.Text.UTF8Encoding]::new($false))
+
+          $zipName = "DeskMate-v$ver-windows-x64.zip"
+          Push-Location 'dist\windows'
+          try {
+            if (Test-Path $zipName) { Remove-Item $zipName -Force }
+            python -X utf8 -c '
+import os, sys, zipfile
+out_zip = sys.argv[1]
+exe_name = "\u684c\u4f34\u526f\u5c4f.exe"
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for item in [exe_name, "README.txt"]:
+        zf.write(item, item)
+    for root, _, files in os.walk("drivers"):
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            zf.write(p, p)
+' $zipName
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create $zipName" }
+            $zipHash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText("$zipName.sha256", "$zipHash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+            Write-Host "$zipName SHA-256 -> $zipHash"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build Inno Setup 6 installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & apps\windows-host\installer\build-installer.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -SourceDir 'dist\windows' `
+            -OutputDir 'dist\installer'
+          $setupName = "DeskMate-v$($env:RELEASE_VERSION)-windows-x64-setup.exe"
+          Copy-Item -Path "dist\installer\$setupName" -Destination "dist\windows\$setupName" -Force
+          Copy-Item -Path "dist\installer\$setupName.sha256" -Destination "dist\windows\$setupName.sha256" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskmate-windows-release
+          path: |
+            dist/windows/DeskMate-v${{ env.RELEASE_VERSION }}-windows-x64.zip
+            dist/windows/DeskMate-v${{ env.RELEASE_VERSION }}-windows-x64.zip.sha256
+            dist/windows/DeskMate-v${{ env.RELEASE_VERSION }}-windows-x64-setup.exe
+            dist/windows/DeskMate-v${{ env.RELEASE_VERSION }}-windows-x64-setup.exe.sha256
+          retention-days: 7
+
+      - name: Upload Windows assets to GitHub Release (when release exists)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ZIP_FILE="DeskMate-v${RELEASE_VERSION}-windows-x64.zip"
+          SETUP_FILE="DeskMate-v${RELEASE_VERSION}-windows-x64-setup.exe"
+
+          # Wait briefly for a concurrently created release on tag push.
+          for _ in 1 2 3 4 5; do
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 3
+          done
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG does not exist yet; artifacts remain available on the workflow run."
+            exit 0
+          fi
+
+          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qx "$ZIP_FILE"; then
+            echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
+            exit 0
+          fi
+
+          gh release upload "$RELEASE_TAG" \
+            "dist/windows/${ZIP_FILE}" \
+            "dist/windows/${ZIP_FILE}.sha256" \
+            "dist/windows/${SETUP_FILE}" \
+            "dist/windows/${SETUP_FILE}.sha256" \
+            --clobber
