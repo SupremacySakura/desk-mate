@@ -433,6 +433,78 @@ bool SessionLink::request_pixel_format_reconfigure(
   return started;
 }
 
+bool SessionLink::request_encoder_reconfigure(
+    deskmate::protocol::VideoEncoder target_encoder) {
+  bool started = false;
+  {
+    std::lock_guard lock(session_mutex_);
+    if (session_ == nullptr) {
+      return false;
+    }
+    const auto active = session_->active_video_stream();
+    if (!active.has_value()) {
+      return false;
+    }
+    if (active->profile.encoder == target_encoder) {
+      return true;
+    }
+    if (target_encoder == deskmate::protocol::VideoEncoder::Hevc &&
+        !allow_hevc_) {
+      return false;
+    }
+    deskmate::protocol::StreamProfile next_profile = active->profile;
+    next_profile.encoder = target_encoder;
+    if (target_encoder == deskmate::protocol::VideoEncoder::H264) {
+      next_profile.pixel_format = deskmate::protocol::PixelFormat::Nv12;
+    }
+    if (session_->state() == deskmate::protocol::SessionState::Reconfiguring) {
+      const auto& reconf = session_->reconfiguration();
+      if (!reconf.has_value() ||
+          reconf->phase !=
+              deskmate::protocol::ReconfigurationPhase::AwaitingFirstIdr) {
+        return false;
+      }
+      if (!session_->cancel_pending_reconfiguration()) {
+        return false;
+      }
+    }
+    if (session_->state() != deskmate::protocol::SessionState::Streaming) {
+      return false;
+    }
+    const auto& negotiated = session_->negotiated_stream();
+    if (!negotiated.has_value()) {
+      return false;
+    }
+    if (negotiated->profile == next_profile) {
+      started = true;
+    } else {
+      std::uint32_t next_stream_id = random_nonzero_u32();
+      if (next_stream_id == negotiated->video_stream_id) {
+        next_stream_id = (next_stream_id ^ 0x5A5A5A5AU) | 1U;
+      }
+      const std::uint32_t next_config_id = ++next_config_id_;
+      started =
+          session_->reconfigure(next_profile, next_config_id, next_stream_id) ==
+          deskmate::protocol::SessionCommandStatus::Ok;
+    }
+  }
+  if (started) {
+    // Flush stale frames outside session_mutex_ (strict lock order).
+    std::lock_guard vlock(video_mutex_);
+    video_queue_.clear();
+    queued_video_frames_.store(0, std::memory_order_release);
+    scheduler_congested_.store(false, std::memory_order_release);
+    pending_video_bytes_.store(0, std::memory_order_release);
+    drop_until_keyframe_.store(false, std::memory_order_release);
+    local_keyframe_pending_.store(false, std::memory_order_release);
+    local_keyframe_source_.store(
+        deskmate::platform::RecoveryRequestSource::Unknown,
+        std::memory_order_release);
+    last_local_idr_request_ns_.store(0, std::memory_order_release);
+  }
+  return started;
+}
+
 bool SessionLink::send_color_profile_ack(
     deskmate::protocol::ColorProfileMode effective_mode,
     deskmate::protocol::DynamicRangeMode effective_dynamic_range,

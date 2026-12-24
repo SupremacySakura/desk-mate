@@ -149,6 +149,7 @@ class CaptureEncoder {
   }
   [[nodiscard]] virtual bool fallback_8bit() const { return false; }
   [[nodiscard]] virtual bool runtime_main10_fallback() const { return false; }
+  [[nodiscard]] virtual bool runtime_hevc_fallback() const { return false; }
   [[nodiscard]] virtual bool parsec_vdd_hdr_limited() const { return false; }
   [[nodiscard]] virtual std::string color_diagnostic_label() const {
     return format_windows_color_diagnostic_label(
@@ -492,6 +493,40 @@ bool invoke_mft_event_callback(MftEventLifecycle& lifecycle,
 // Probes whether a hardware-accelerated HEVC Main10 (P010) encoder with
 // BT.2020/ST.2084 VUI support is usable. Strictly hardware MFTs only.
 [[nodiscard]] bool probe_hevc_main10_hardware_available();
+
+struct MftCandidateInfo {
+  std::string friendly_name;
+  std::string vendor_id_attr;  // e.g. "VEN_8086", "VEN_10DE", "VEN_1002"
+  bool has_adapter_luid{false};
+  std::uint64_t adapter_luid{0};
+};
+
+struct MftActivationAttempt {
+  bool attach_d3d_manager{true};
+  bool apply_pre_type_codec_api{true};
+  const char* label{"d3d11+pre-codecapi"};
+};
+
+// Extracts a PCI vendor ID (0x8086 Intel, 0x10DE NVIDIA, 0x1002 AMD, etc.)
+// from MFT_ENUM_HARDWARE_VENDOR_ID_Attribute ("VEN_XXXX") or friendly name.
+[[nodiscard]] std::uint32_t infer_mft_vendor_id(
+    const MftCandidateInfo& info) noexcept;
+
+// Returns true when both the capture DXGI adapter and the MFT advertise a
+// known GPU vendor (Intel/NVIDIA/AMD) and they differ.
+[[nodiscard]] bool is_mft_cross_vendor_mismatch(
+    std::uint32_t adapter_vendor_id, const MftCandidateInfo& mft) noexcept;
+
+// Stable-orders hardware MFT candidate indices so MFTs matching the capture
+// DXGI adapter (exact LUID, then vendor match, then unknown/generic, then
+// explicit cross-vendor last) are attempted first.
+[[nodiscard]] std::vector<std::size_t> order_mft_candidate_indices(
+    std::uint32_t adapter_vendor_id, bool has_adapter_luid,
+    std::uint64_t adapter_luid, const std::vector<MftCandidateInfo>& candidates);
+
+// Plans the ordered fresh-instance activation attempts for an encoder MFT.
+[[nodiscard]] std::vector<MftActivationAttempt> plan_mft_activation_attempts(
+    bool d3d_manager_available, bool p010_input, bool cross_vendor_mismatch);
 
 // Arranges non-primary monitors relative to the primary display without
 // overlap. `position_code` uses DisplayPosition order:

@@ -2226,6 +2226,76 @@ void test_stale_request_idr_during_reconfigure_and_after_stream_switch_is_ignore
            static_cast<int>(SessionFailure::UnexpectedMessage));
 }
 
+void test_cancel_pending_reconfiguration_in_awaiting_first_idr_allows_h264_fallback() {
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+  dev_cfg.capabilities.resolutions = {DisplayResolution{1920, 1080, 60},
+                                      DisplayResolution{2000, 1200, 60}};
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+           static_cast<int>(VideoEncoder::Hevc));
+  // Cannot cancel when no reconfiguration is in flight.
+  CHECK(!pair.host.cancel_pending_reconfiguration());
+
+  // Start reconfiguration to HEVC 2000x1200@60 and advance to AwaitingFirstIdr.
+  const StreamProfile hevc_2k{
+      VideoEncoder::Hevc, PixelFormat::Nv12, DisplayResolution{2000, 1200, 60}};
+  CHECK_EQ(static_cast<int>(pair.host.reconfigure(hevc_2k, 2, 0x33330001)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  // Still AwaitingReady -> must not cancel yet.
+  CHECK(!pair.host.cancel_pending_reconfiguration());
+
+  for (int i = 0; i < 8; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+  CHECK(pair.host.reconfiguration().has_value());
+  CHECK_EQ(static_cast<int>(pair.host.reconfiguration()->phase),
+           static_cast<int>(ReconfigurationPhase::AwaitingFirstIdr));
+
+  // Simulate HEVC encoder startup failure: abort AwaitingFirstIdr and
+  // immediately renegotiate H.264 2000x1200@60 without disconnecting.
+  CHECK(pair.host.cancel_pending_reconfiguration());
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+
+  const StreamProfile h264_2k{
+      VideoEncoder::H264, PixelFormat::Nv12, DisplayResolution{2000, 1200, 60}};
+  CHECK_EQ(static_cast<int>(pair.host.reconfigure(h264_2k, 3, 0x33330002)),
+           static_cast<int>(SessionCommandStatus::Ok));
+  for (int i = 0; i < 8; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+  CHECK_EQ(static_cast<int>(pair.host.reconfiguration()->phase),
+           static_cast<int>(ReconfigurationPhase::AwaitingFirstIdr));
+  CHECK_EQ(static_cast<int>(pair.host.send_video_frame(
+               std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65}, 8000ULL, true)),
+           static_cast<int>(VideoSendStatus::Sent));
+  for (int i = 0; i < 8; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK_EQ(static_cast<int>(pair.host.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Streaming));
+  CHECK(pair.host.negotiated_stream().has_value());
+  CHECK_EQ(static_cast<int>(pair.host.negotiated_stream()->profile.encoder),
+           static_cast<int>(VideoEncoder::H264));
+  CHECK_EQ(pair.host.negotiated_stream()->profile.resolution.width, 2000U);
+  CHECK_EQ(pair.host.negotiated_stream()->profile.resolution.height, 1200U);
+}
+
 }  // namespace
 
 int main() {
@@ -2286,6 +2356,7 @@ int main() {
       {"client hello reports client platform and defaults to unknown", test_client_hello_reports_client_platform_and_defaults_to_unknown},
       {"host capabilities and hot work mode switch", test_host_capabilities_and_hot_work_mode_switch},
       {"stale request idr during reconfigure and after stream switch is ignored", test_stale_request_idr_during_reconfigure_and_after_stream_switch_is_ignored},
+      {"cancel pending reconfiguration in awaiting first idr allows h264 fallback", test_cancel_pending_reconfiguration_in_awaiting_first_idr_allows_h264_fallback},
   };
   return deskmate::test::run_test_suite(tests, "All session lifecycle tests passed");
 }

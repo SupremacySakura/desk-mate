@@ -12917,6 +12917,146 @@ void test_round6_strict_recovery_and_binding_lifecycle() {
           ch->input_target_mode == WorkMode::ExtendedDisplay);
   }
 }
+
+void test_controller_hevc_start_failure_falls_back_to_h264() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  class FallbackSession final : public LinkSession {
+   public:
+    std::uint64_t id() const override { return 42; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override { return SessionState::Streaming; }
+    std::string negotiated_summary() const override { return "2000x1200@60"; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      return profile;
+    }
+    WorkMode work_mode() const override { return WorkMode::MirrorDisplay; }
+    bool request_encoder_reconfigure(VideoEncoder target_encoder) override {
+      reconfigure_calls.push_back(target_encoder);
+      profile.encoder = target_encoder;
+      if (target_encoder == VideoEncoder::H264) {
+        profile.pixel_format = PixelFormat::Nv12;
+      }
+      return true;
+    }
+    void pump() override {}
+    void stop() override {}
+
+    StreamProfile profile{VideoEncoder::Hevc, PixelFormat::Nv12,
+                          DisplayResolution{2000, 1200, 60}};
+    std::vector<VideoEncoder> reconfigure_calls;
+    deskmate::platform::AoaIdentity identity_;
+  };
+
+  class HevcFailingCapture final : public CaptureEncoder {
+   public:
+    explicit HevcFailingCapture(std::vector<bool>& started_hevc,
+                                bool flag_hevc_fallback)
+        : started_hevc_(started_hevc),
+          flag_hevc_fallback_(flag_hevc_fallback) {}
+    bool start(const CaptureOptions& options, FrameCallback, FailureCallback,
+               std::string& error) override {
+      started_hevc_.push_back(options.hevc);
+      if (options.hevc) {
+        hevc_fallback_ = flag_hevc_fallback_;
+        error =
+            "Intel® Hardware H265 Encoder MFT SetOutputType failed: 0xC00D6D76";
+        return false;
+      }
+      running_ = true;
+      return true;
+    }
+    void request_keyframe() override {}
+    void stop() override { running_ = false; }
+    bool running() const override { return running_; }
+    bool runtime_hevc_fallback() const override { return hevc_fallback_; }
+
+   private:
+    std::vector<bool>& started_hevc_;
+    bool flag_hevc_fallback_{true};
+    bool hevc_fallback_{false};
+    bool running_{false};
+  };
+
+  // Case 1: HEVC encoder failure (runtime_hevc_fallback=true) triggers H.264
+  // reconfigure and recovers cleanly on the next sync.
+  {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    std::vector<MonitorInfo> monitors{phys};
+    std::vector<bool> started_hevc;
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] {
+      return std::make_unique<HevcFailingCapture>(started_hevc, true);
+    };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<FallbackSession>();
+    ch->link_id = 42;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(started_hevc.size() == 1U && started_hevc[0]);
+    CHECK(session->reconfigure_calls.size() == 1U &&
+          session->reconfigure_calls[0] == VideoEncoder::H264);
+    CHECK(!ch->capture_active.load());
+
+    // Next sync runs with the renegotiated H.264 profile and succeeds.
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(started_hevc.size() == 2U && !started_hevc[1]);
+    CHECK(ch->capture_active.load());
+    CHECK(ch->display_binding_ready);
+  }
+
+  // Case 2: Non-encoder capture failure (runtime_hevc_fallback=false) must NOT
+  // downgrade HEVC to H.264.
+  {
+    MockTouchSink sink;
+    auto phys = round5_monitor(1, 10, "P1", false);
+    phys.primary = true;
+    std::vector<MonitorInfo> monitors{phys};
+    std::vector<bool> started_hevc;
+    VirtualDisplayManagerTestAccess::DriverHooks driver;
+    HostController controller;
+    HostControllerDisplayTestAccess::Operations ops;
+    ops.enumerate = [&] { return monitors; };
+    ops.apply_layout = [](const std::vector<MonitorPlacement>&,
+                          MonitorLayoutApplyResult*) { return true; };
+    ops.make_capture = [&] {
+      return std::make_unique<HevcFailingCapture>(started_hevc, false);
+    };
+    HostControllerDisplayTestAccess::setup(controller, std::move(ops), driver);
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    auto session = std::make_shared<FallbackSession>();
+    ch->link_id = 43;
+    ch->session = session;
+    ch->injector = std::make_unique<InputInjector>(
+        InjectorTarget{0, 0, 1920, 1080}, &sink);
+    HostControllerDisplayTestAccess::add(controller, ch);
+
+    HostControllerDisplayTestAccess::sync_natural(controller, ch);
+    CHECK(started_hevc.size() == 1U && started_hevc[0]);
+    CHECK(session->reconfigure_calls.empty());
+  }
+}
 #endif
 
 void test_round4_p1_3_late_inactive_virtual_target_activation() {
@@ -13747,6 +13887,370 @@ void test_windows_unicode_chinese_paths_roundtrip() {
   std::filesystem::remove_all(cn_root.parent_path(), ec);
 }
 
+void test_virtual_display_clone_proxy_to_native_iddcx_target_migration() {
+  using namespace deskmate::windows;
+
+  auto make_path = [](std::uint32_t adapter_low, std::uint32_t target_id,
+                      std::uint32_t src_adapter_low, std::uint32_t source_id,
+                      bool active, DisplayPathKind kind) {
+    DisplayPathState s;
+    s.address.adapter_low = adapter_low;
+    s.address.adapter_high = 0;
+    s.address.target_id = target_id;
+    s.source_adapter_low = src_adapter_low;
+    s.source_adapter_high = 0;
+    s.source_id = source_id;
+    s.active = active;
+    s.target_available = true;
+    s.kind = kind;
+    if (active) {
+      s.source_mode.valid = true;
+      s.source_mode.width = 1920;
+      s.source_mode.height = 1080;
+      s.source_mode.pos_x = (kind == DisplayPathKind::Physical) ? 0 : 1920;
+      s.source_mode.pos_y = 0;
+      s.source_mode.is_primary = (kind == DisplayPathKind::Physical);
+    }
+    return s;
+  };
+
+  // Exact production reproduction from Windows Parsec VDD log:
+  // ADD前: P(77645:0/265988 <- 77645:0/s0)
+  // ADD后 (Clone): P(77645:0/265988 <- s0) + V(77645:0/117440768 <- s0)
+  // 应用后 (Extend): P(77645:0/265988 <- s0) + V(25896046:0/256 <- 25896046:0/s0)
+  const DisplayPathState phys =
+      make_path(77645U, 265988U, 77645U, 0U, true, DisplayPathKind::Physical);
+  const DisplayPathState clone_proxy =
+      make_path(77645U, 117440768U, 77645U, 0U, true, DisplayPathKind::Virtual);
+  const DisplayPathState native_iddcx =
+      make_path(25896046U, 256U, 25896046U, 0U, true, DisplayPathKind::Virtual);
+
+  const DisplayPathSnapshot before = build_display_path_snapshot({phys});
+  const std::vector<DisplayPathState> pre_apply{phys, clone_proxy};
+  const std::vector<DisplayPathState> after_apply{phys, native_iddcx};
+
+  // Old clone proxy fails direct verify with target_not_active.
+  const auto old_verify =
+      verify_extended_topology_result(before, after_apply, clone_proxy.address);
+  CHECK(!old_verify.ok);
+  CHECK(old_verify.reason == "target_not_active");
+
+  // Migration helper uniquely resolves the native IddCx target and passes
+  // verification (even if the old clone proxy lingers as an inactive path).
+  DisplayPathState inactive_proxy = clone_proxy;
+  inactive_proxy.active = false;
+  const std::vector<DisplayPathState> after_with_inactive{phys, native_iddcx,
+                                                          inactive_proxy};
+  const auto migrated = resolve_migrated_virtual_target_after_apply(
+      before, pre_apply, after_with_inactive, clone_proxy.address);
+  CHECK(migrated.has_value());
+  CHECK(*migrated == native_iddcx.address);
+  const auto new_verify =
+      verify_extended_topology_result(before, after_with_inactive, *migrated);
+  CHECK(new_verify.ok);
+
+  // Multi-tablet safety: a pre-existing active virtual display V_other must
+  // never be mistaken for the migrated target.
+  const DisplayPathState other_v =
+      make_path(9999U, 257U, 9999U, 0U, true, DisplayPathKind::Virtual);
+  const DisplayPathSnapshot before_multi =
+      build_display_path_snapshot({phys, other_v});
+  const std::vector<DisplayPathState> pre_multi{phys, other_v, clone_proxy};
+  const std::vector<DisplayPathState> after_multi{phys, other_v, native_iddcx};
+  const auto migrated_multi = resolve_migrated_virtual_target_after_apply(
+      before_multi, pre_multi, after_multi, clone_proxy.address);
+  CHECK(migrated_multi.has_value());
+  CHECK(*migrated_multi == native_iddcx.address);
+
+  // Ambiguity safety: two newly active independent virtual targets -> nullopt.
+  const DisplayPathState extra_v =
+      make_path(25896046U, 258U, 25896046U, 1U, true, DisplayPathKind::Virtual);
+  const std::vector<DisplayPathState> after_ambig{phys, native_iddcx, extra_v};
+  CHECK(!resolve_migrated_virtual_target_after_apply(
+             before, pre_apply, after_ambig, clone_proxy.address)
+             .has_value());
+
+  // Cloned target safety: if the newly active virtual target is still cloned,
+  // reject migration.
+  DisplayPathState still_cloned = native_iddcx;
+  still_cloned.source_adapter_low = phys.source_adapter_low;
+  still_cloned.source_id = phys.source_id;
+  CHECK(!resolve_migrated_virtual_target_after_apply(
+             before, pre_apply, {phys, still_cloned}, clone_proxy.address)
+             .has_value());
+
+  // End-to-end VirtualDisplayManager::create_display simulation with target
+  // migration during clone-split: must succeed with 0 rollbacks and record
+  // the migrated native IddCx target on the link.
+  {
+    bool split_applied = false;
+    int remove_calls = 0;
+    VirtualDisplayManager mgr;
+    VirtualDisplayManagerTestAccess::DriverHooks hooks;
+    hooks.add_parsec = [] { return std::optional<int>{0}; };
+    hooks.remove_parsec = [&](std::uint16_t, std::uint32_t&) {
+      ++remove_calls;
+      return true;
+    };
+    hooks.update_parsec = [](std::uint32_t&) { return true; };
+    hooks.capture_snapshot = [&]() { return before; };
+    hooks.max_poll_steps = [] { return 6; };
+    hooks.query_paths = [&]() {
+      return split_applied ? after_apply : pre_apply;
+    };
+    hooks.ensure_topology = [&](const DisplayPathSnapshot& snap,
+                                bool activate_inactive,
+                                std::optional<DisplayPathAddress>& target,
+                                std::string&, std::uint32_t&) {
+      if (activate_inactive && !split_applied && target.has_value() &&
+          *target == clone_proxy.address) {
+        split_applied = true;
+        const auto next = resolve_migrated_virtual_target_after_apply(
+            snap, pre_apply, after_apply, *target);
+        if (!next.has_value()) {
+          return TopologyEnsureOutcome::VerifyFailed;
+        }
+        *target = *next;
+        return TopologyEnsureOutcome::Applied;
+      }
+      return TopologyEnsureOutcome::NoChange;
+    };
+    hooks.enumerate_monitors = [&]() {
+      if (!split_applied) {
+        return std::vector<MonitorInfo>{};
+      }
+      MonitorInfo m;
+      m.handle = 0x5256;
+      m.name = R"(\\.\DISPLAY2)";
+      m.is_virtual = true;
+      m.adapter_low = native_iddcx.address.adapter_low;
+      m.adapter_high = native_iddcx.address.adapter_high;
+      m.target_id = native_iddcx.address.target_id;
+      return std::vector<MonitorInfo>{m};
+    };
+    VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
+    std::string log;
+    const std::uintptr_t h =
+        mgr.create_display(77, 2000, 1200, 60, log, "dev-clone-migrate");
+    CHECK(h == 0x5256U);
+    CHECK(remove_calls == 0);
+    const auto tracked = mgr.target_for_link(77);
+    CHECK(tracked.has_value());
+    CHECK(*tracked == native_iddcx.address);
+  }
+}
+
+void test_mft_vendor_ranking_and_fresh_instance_activation_plan() {
+  using namespace deskmate::windows;
+
+  // Vendor inference from attribute and friendly name.
+  CHECK(infer_mft_vendor_id(
+            {"Intel® Hardware H265 Encoder MFT", "VEN_8086", false, 0}) ==
+        0x8086U);
+  CHECK(infer_mft_vendor_id({"NVIDIA HEVC Encoder MFT", "", false, 0}) ==
+        0x10DEU);
+  CHECK(infer_mft_vendor_id({"AMDh265Encoder", "VEN_1022", false, 0}) ==
+        0x1002U);
+  CHECK(infer_mft_vendor_id({"Generic MFT", "", false, 0}) == 0U);
+
+  // Cross-vendor mismatch detection.
+  const MftCandidateInfo intel_mft{"Intel® Hardware H265 Encoder MFT",
+                                   "VEN_8086", true, 0x100ULL};
+  const MftCandidateInfo nvidia_mft{"NVIDIA HEVC Encoder MFT", "VEN_10DE", true,
+                                    0x200ULL};
+  const MftCandidateInfo generic_mft{"Generic HW HEVC MFT", "", false, 0ULL};
+  CHECK(is_mft_cross_vendor_mismatch(0x10DEU, intel_mft));
+  CHECK(!is_mft_cross_vendor_mismatch(0x8086U, intel_mft));
+  CHECK(!is_mft_cross_vendor_mismatch(0x1414U, intel_mft));
+  CHECK(!is_mft_cross_vendor_mismatch(0x10DEU, generic_mft));
+
+  // Candidate ordering: exact LUID > matching vendor > unknown > cross-vendor.
+  const std::vector<MftCandidateInfo> cands{intel_mft, generic_mft, nvidia_mft};
+  const auto nv_order =
+      order_mft_candidate_indices(0x10DEU, true, 0x200ULL, cands);
+  CHECK(nv_order.size() == 3U);
+  CHECK(nv_order[0] == 2U);  // NVIDIA exact LUID
+  CHECK(nv_order[1] == 1U);  // generic
+  CHECK(nv_order[2] == 0U);  // Intel cross-vendor last
+
+  const auto intel_order =
+      order_mft_candidate_indices(0x8086U, true, 0x100ULL, cands);
+  CHECK(intel_order[0] == 0U);  // Intel exact LUID
+  CHECK(intel_order[1] == 1U);  // generic
+  CHECK(intel_order[2] == 2U);  // NVIDIA cross-vendor last
+
+  // Fresh-instance activation attempts:
+  // 1. Same-vendor 8-bit NV12: D3D11+pre -> D3D11+post -> CPU+post.
+  const auto same_nv12 = plan_mft_activation_attempts(true, false, false);
+  CHECK(same_nv12.size() == 3U);
+  CHECK(same_nv12[0].attach_d3d_manager && same_nv12[0].apply_pre_type_codec_api);
+  CHECK(same_nv12[1].attach_d3d_manager && !same_nv12[1].apply_pre_type_codec_api);
+  CHECK(!same_nv12[2].attach_d3d_manager && !same_nv12[2].apply_pre_type_codec_api);
+
+  // 2. Cross-vendor 8-bit NV12: never attach mismatched D3D11 manager.
+  const auto cross_nv12 = plan_mft_activation_attempts(true, false, true);
+  CHECK(!cross_nv12.empty());
+  for (const auto& a : cross_nv12) {
+    CHECK(!a.attach_d3d_manager);
+  }
+
+  // 3. P010 Main10: no CPU fallback; cross-vendor skipped cleanly.
+  const auto same_p010 = plan_mft_activation_attempts(true, true, false);
+  CHECK(same_p010.size() == 2U);
+  CHECK(same_p010[0].attach_d3d_manager && same_p010[0].apply_pre_type_codec_api);
+  CHECK(same_p010[1].attach_d3d_manager && !same_p010[1].apply_pre_type_codec_api);
+  CHECK(plan_mft_activation_attempts(true, true, true).empty());
+  CHECK(plan_mft_activation_attempts(false, true, false).empty());
+}
+
+void test_session_link_hevc_encoder_reconfigure_fallback() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexPipe {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client;
+    std::vector<std::uint8_t> client_to_host;
+  };
+  class HostPipeTransport final : public LinkTransport {
+   public:
+    explicit HostPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->client_to_host.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->client_to_host.size());
+      std::memcpy(dst.data(), pipe_->client_to_host.data(), n);
+      pipe_->client_to_host.erase(pipe_->client_to_host.begin(),
+                                  pipe_->client_to_host.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->host_to_client.insert(pipe_->host_to_client.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+  class ClientPipeTransport final : public ByteIo {
+   public:
+    explicit ClientPipeTransport(std::shared_ptr<DuplexPipe> p)
+        : pipe_(std::move(p)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(pipe_->mutex);
+      if (pipe_->host_to_client.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), pipe_->host_to_client.size());
+      std::memcpy(dst.data(), pipe_->host_to_client.data(), n);
+      pipe_->host_to_client.erase(pipe_->host_to_client.begin(),
+                                  pipe_->host_to_client.begin() +
+                                      static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(pipe_->mutex);
+      pipe_->client_to_host.insert(pipe_->client_to_host.end(), src.begin(),
+                                   src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexPipe> pipe_;
+  };
+
+  auto run_scenario = [&](bool start_with_reconfig_awaiting_idr) {
+    auto pipe = std::make_shared<DuplexPipe>();
+    deskmate::platform::AoaIdentity id;
+    id.product = "Tablet2K";
+    id.port_path = "1:2";
+    SessionLink host(std::make_unique<HostPipeTransport>(pipe), id, 1U, 777U,
+                     1U, 1920, 1080, 60, /*allow_hevc=*/true,
+                     /*accept_device_resolution=*/true, false, false);
+    DeviceSessionConfig dcfg{};
+    dcfg.session_nonce = 888U;
+    dcfg.client_platform = ClientPlatform::HarmonyOS;
+    dcfg.capabilities.encoders = {VideoEncoder::Hevc, VideoEncoder::H264};
+    dcfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+    dcfg.capabilities.resolutions = {DisplayResolution{1920, 1080, 60},
+                                     DisplayResolution{2000, 1200, 60}};
+    ClientPipeTransport client_transport(pipe);
+    ManualClock clock;
+    DeviceSession dev(client_transport, clock, dcfg, nullptr);
+    dev.start();
+
+    auto pump_both = [&](int rounds = 30) {
+      for (int i = 0; i < rounds; ++i) {
+        host.pump();
+        dev.pump();
+        clock.advance_ns(5'000'000ULL);
+      }
+    };
+    pump_both();
+    CHECK(host.state() == SessionState::Streaming);
+    CHECK(host.negotiated_profile().has_value());
+    CHECK(host.negotiated_profile()->encoder == VideoEncoder::Hevc);
+
+    if (start_with_reconfig_awaiting_idr) {
+      host.submit_video({0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF}, 1000, true);
+      pump_both(15);
+      CHECK(dev.state() == SessionState::Streaming);
+      CHECK(host.request_resolution_reconfigure(2000, 1200, 60));
+      bool reached_awaiting_idr = false;
+      for (int i = 0; i < 30; ++i) {
+        host.pump();
+        dev.pump();
+        clock.advance_ns(5'000'000ULL);
+        if (host.is_awaiting_first_idr()) {
+          reached_awaiting_idr = true;
+          break;
+        }
+      }
+      CHECK(reached_awaiting_idr);
+      CHECK(host.is_reconfiguring());
+    }
+
+    CHECK(host.request_encoder_reconfigure(VideoEncoder::H264));
+    bool reached_h264_idr = false;
+    for (int i = 0; i < 40; ++i) {
+      host.pump();
+      dev.pump();
+      clock.advance_ns(5'000'000ULL);
+      if (host.is_awaiting_first_idr() && host.negotiated_profile().has_value() &&
+          host.negotiated_profile()->encoder == VideoEncoder::H264) {
+        reached_h264_idr = true;
+        break;
+      }
+    }
+    CHECK(reached_h264_idr);
+    CHECK(host.negotiated_profile().has_value());
+    CHECK(host.negotiated_profile()->encoder == VideoEncoder::H264);
+    CHECK(host.negotiated_profile()->pixel_format == PixelFormat::Nv12);
+    if (start_with_reconfig_awaiting_idr) {
+      CHECK(host.negotiated_profile()->resolution.width == 2000U);
+      CHECK(host.negotiated_profile()->resolution.height == 1200U);
+    }
+    host.submit_video({0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x01}, 3000, true);
+    pump_both(15);
+    CHECK(!host.is_reconfiguring());
+    CHECK(host.state() == SessionState::Streaming);
+    CHECK(dev.state() == SessionState::Streaming);
+  };
+
+  // Case 1: Initial Streaming HEVC -> request_encoder_reconfigure(H264).
+  run_scenario(false);
+  // Case 2: Reconfiguring (AwaitingFirstIdr, HEVC 2000x1200@60) -> cancel and
+  // immediately switch to H264 2000x1200@60.
+  run_scenario(true);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -13785,6 +14289,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
   test_round5_controller_mode_transitions();
   test_round6_strict_recovery_and_binding_lifecycle();
+  test_controller_hevc_start_failure_falls_back_to_h264();
 #endif
   test_round4_p1_3_late_inactive_virtual_target_activation();
   test_round4_p1_4_aoa_cooldown_from_completion_time();
@@ -13867,6 +14372,9 @@ int main(int argc, char** argv) {
   test_mft_shutdown_protocol_and_topology_primary_normalization();
   test_windows_public_lan_firewall_rule_evaluator();
   test_windows_unicode_chinese_paths_roundtrip();
+  test_virtual_display_clone_proxy_to_native_iddcx_target_migration();
+  test_mft_vendor_ranking_and_fresh_instance_activation_plan();
+  test_session_link_hevc_encoder_reconfigure_fallback();
 
   if (failures != 0) {
     return 1;

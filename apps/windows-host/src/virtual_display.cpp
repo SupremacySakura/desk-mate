@@ -739,8 +739,27 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
   const std::string post_apply_summary = summarize_active_paths(after_paths);
   if (verify_required && resolved_target_inout.has_value()) {
     const auto after_states = to_path_states(after_paths, after_modes);
-    const auto verify = verify_extended_topology_result(
+    auto verify = verify_extended_topology_result(
         verify_baseline, after_states, *resolved_target_inout);
+    if (!verify.ok && verify.reason == "target_not_active") {
+      if (const auto migrated = resolve_migrated_virtual_target_after_apply(
+              verify_baseline, states, after_states, *resolved_target_inout);
+          migrated.has_value()) {
+        const auto migrated_verify = verify_extended_topology_result(
+            verify_baseline, after_states, *migrated);
+        if (migrated_verify.ok) {
+          const auto prev = *resolved_target_inout;
+          *resolved_target_inout = *migrated;
+          log_out += "；目标已迁移 " + std::to_string(prev.adapter_low) + ":" +
+                     std::to_string(prev.adapter_high) + "/" +
+                     std::to_string(prev.target_id) + " -> " +
+                     std::to_string(migrated->adapter_low) + ":" +
+                     std::to_string(migrated->adapter_high) + "/" +
+                     std::to_string(migrated->target_id);
+          verify = migrated_verify;
+        }
+      }
+    }
     if (!verify.ok) {
       stage_out = "verify";
       log_out += "；validate=0 apply=0；应用后=" + post_apply_summary +
@@ -1089,8 +1108,12 @@ VirtualDisplayStatus VirtualDisplayManager::probe_status() const {
 
 TopologyEnsureOutcome VirtualDisplayManager::ensure_extended_topology_checked(
     std::string& log_out, bool activate_inactive_targets,
-    std::optional<DisplayPathAddress> target_filter) {
+    std::optional<DisplayPathAddress> target_filter,
+    std::optional<DisplayPathAddress>* updated_target_out) {
   log_out.clear();
+  if (updated_target_out != nullptr) {
+    *updated_target_out = target_filter;
+  }
   if (driver_hooks_ != nullptr && driver_hooks_->ensure_reuse_topology) {
     return driver_hooks_->ensure_reuse_topology(
         log_out, activate_inactive_targets, target_filter);
@@ -1098,9 +1121,13 @@ TopologyEnsureOutcome VirtualDisplayManager::ensure_extended_topology_checked(
 #ifdef _WIN32
   std::uint32_t win32_err = 0;
   std::string stage;
-  return ensure_extended_topology_impl(
+  const auto outcome = ensure_extended_topology_impl(
       log_out, activate_inactive_targets, nullptr, target_filter, win32_err,
       stage);
+  if (updated_target_out != nullptr) {
+    *updated_target_out = target_filter;
+  }
+  return outcome;
 #else
   (void)activate_inactive_targets;
   if (!target_filter.has_value() || target_filter->target_id == 0) {
@@ -1478,6 +1505,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
                 created_info.handle != 0) &&
             driver_hooks_->ensure_topology) {
           tried_extend = true;
+          const auto target_before_topo = resolved_target;
           std::string topo;
           std::uint32_t err = 0;
           last_topo_outcome = driver_hooks_->ensure_topology(
@@ -1497,6 +1525,13 @@ std::uintptr_t VirtualDisplayManager::create_display(
             deterministic_config_failed = is_deterministic_display_config_error(
                 last_topo_outcome, fail_win32_error);
             break;
+          }
+          if (resolved_target.has_value() &&
+              (!target_before_topo.has_value() ||
+               !(*resolved_target == *target_before_topo))) {
+            if (!track_resolved_target(*resolved_target)) {
+              return rollback_and_fail("迁移后的虚拟屏目标已有归属");
+            }
           }
           if (last_topo_outcome == TopologyEnsureOutcome::Applied &&
               step + 1 == max_steps && driver_hooks_->enumerate_monitors) {
@@ -1518,6 +1553,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
         return rollback_and_fail("未能确认新增虚拟屏目标归属");
       }
       if (driver_hooks_->ensure_topology) {
+        const auto target_before_post = resolved_target;
         std::string topo_post;
         std::uint32_t post_err = 0;
         const auto post_outcome = driver_hooks_->ensure_topology(
@@ -1538,6 +1574,13 @@ std::uintptr_t VirtualDisplayManager::create_display(
           deterministic_config_failed = is_deterministic_display_config_error(
               post_outcome, fail_win32_error);
           return rollback_and_fail("显示路径校正失败");
+        }
+        if (resolved_target.has_value() &&
+            (!target_before_post.has_value() ||
+             !(*resolved_target == *target_before_post))) {
+          if (!track_resolved_target(*resolved_target)) {
+            return rollback_and_fail("迁移后的虚拟屏目标已有归属");
+          }
         }
       }
       if (driver_hooks_->apply_mode) {
@@ -1676,6 +1719,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
       if (should_attempt_virtual_target_activation(
               step, tried_extend, resolved_target, created_info.handle != 0)) {
         tried_extend = true;
+        const auto target_before_topo = resolved_target;
         std::string topo;
         std::uint32_t err = 0;
         std::string stage;
@@ -1691,6 +1735,13 @@ std::uintptr_t VirtualDisplayManager::create_display(
           deterministic_config_failed = is_deterministic_display_config_error(
               last_topo_outcome, fail_win32_error);
           break;
+        }
+        if (resolved_target.has_value() &&
+            (!target_before_topo.has_value() ||
+             !(*resolved_target == *target_before_topo))) {
+          if (!track_resolved_target(*resolved_target)) {
+            return rollback_and_fail("迁移后的虚拟屏目标已有归属");
+          }
         }
         if (last_topo_outcome == TopologyEnsureOutcome::Applied &&
             step + 1 == 20) {
@@ -1729,6 +1780,7 @@ std::uintptr_t VirtualDisplayManager::create_display(
     }
     auto new_handle = created_info.handle;
     if (enumerate_monitors().size() > 1) {
+      const auto target_before_post = resolved_target;
       std::string topo_post;
       std::uint32_t post_err = 0;
       std::string post_stage;
@@ -1746,6 +1798,13 @@ std::uintptr_t VirtualDisplayManager::create_display(
         deterministic_config_failed = is_deterministic_display_config_error(
             post_outcome, fail_win32_error);
         return rollback_and_fail("显示路径校正失败");
+      }
+      if (resolved_target.has_value() &&
+          (!target_before_post.has_value() ||
+           !(*resolved_target == *target_before_post))) {
+        if (!track_resolved_target(*resolved_target)) {
+          return rollback_and_fail("迁移后的虚拟屏目标已有归属");
+        }
       }
       if (post_outcome == TopologyEnsureOutcome::Applied) {
         const auto post_monitors = enumerate_monitors();
@@ -2348,6 +2407,32 @@ std::optional<DisplayPathAddress> VirtualDisplayManager::capture_target_for_link
   return std::nullopt;
 }
 
+bool VirtualDisplayManager::update_link_target(
+    std::uint64_t link_id, const DisplayPathAddress& target) {
+  if (target.target_id == 0) {
+    return false;
+  }
+  std::lock_guard lock(mutex_);
+  if (target_owned_by_other_locked(link_id, target)) {
+    return false;
+  }
+  if (auto it = managed_.find(link_id); it != managed_.end()) {
+    if (it->second.cleanup_pending) {
+      return false;
+    }
+    it->second.adapter_low = target.adapter_low;
+    it->second.adapter_high = target.adapter_high;
+    it->second.target_id = target.target_id;
+    return true;
+  }
+  if (auto it = borrowed_targets_.find(link_id);
+      it != borrowed_targets_.end()) {
+    it->second = target;
+    return true;
+  }
+  return false;
+}
+
 std::optional<DisplayPathAddress> VirtualDisplayManager::reserve_existing_target(
     std::uint64_t link_id, const std::vector<MonitorInfo>& monitors) {
   std::lock_guard lock(mutex_);
@@ -2772,11 +2857,34 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
   };
   sync_verified_channel(*current);
 
+  auto adopt_migrated_target =
+      [&](const std::optional<DisplayPathAddress>& updated,
+          const char* stage) -> bool {
+    if (!updated.has_value() || updated->target_id == 0 ||
+        *updated == *verified_target) {
+      return true;
+    }
+    if (!vdd.update_link_target(ch_state.link_id, *updated)) {
+      ch_state.monitor_handle = 0;
+      out.failure_stage = stage;
+      out.error_detail = "迁移后的虚拟屏目标 " + format_target(*updated) +
+                         " 已有其他连接归属或无法更新";
+      return false;
+    }
+    verified_target = *updated;
+    out.verified_target = *verified_target;
+    ch_state.monitor_adapter_low = verified_target->adapter_low;
+    ch_state.monitor_adapter_high = verified_target->adapter_high;
+    ch_state.monitor_target_id = verified_target->target_id;
+    return true;
+  };
+
   if (!out.newly_created) {
     std::string topo_log;
+    std::optional<DisplayPathAddress> updated_target;
     const auto topo_begin = now_ns();
-    const auto outcome =
-        vdd.ensure_extended_topology_checked(topo_log, false, verified_target);
+    const auto outcome = vdd.ensure_extended_topology_checked(
+        topo_log, false, verified_target, &updated_target);
     out.vdd_topology_ns += now_ns() - topo_begin;
     emit(topo_log);
     if (!is_topology_ensure_success(outcome)) {
@@ -2784,6 +2892,9 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
       out.failure_stage = "reuse_topology_verify";
       out.error_detail = !topo_log.empty() ? topo_log
                                           : "复用虚拟屏未通过独立扩展拓扑核验";
+      return out;
+    }
+    if (!adopt_migrated_target(updated_target, "reuse_topology_verify")) {
       return out;
     }
     current = resolve_strict_target("reuse_topology_rebind");
@@ -2816,10 +2927,12 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
 
     // Driver updates can change the topology even when the mode request fails.
     std::string post_topo_log;
+    std::optional<DisplayPathAddress> post_updated_target;
     const std::uint64_t post_topo_begin = now_ns();
     const TopologyEnsureOutcome post_topo_outcome =
         vdd.ensure_extended_topology_checked(post_topo_log, false,
-                                             verified_target);
+                                             verified_target,
+                                             &post_updated_target);
     out.vdd_topology_ns += now_ns() - post_topo_begin;
     emit(post_topo_log);
     if (!is_topology_ensure_success(post_topo_outcome)) {
@@ -2829,6 +2942,9 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
           "模式切换后虚拟屏目标 " + format_target(*verified_target) +
           " 未能确认保持独立扩展" +
           (!post_topo_log.empty() ? ("：" + post_topo_log) : "");
+      return out;
+    }
+    if (!adopt_migrated_target(post_updated_target, "post_mode_topology")) {
       return out;
     }
     current = resolve_strict_target("post_mode_topology_rebind");

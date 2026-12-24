@@ -310,7 +310,8 @@ class VirtualDisplayManager {
   // (e.g. virtual-display reuse) distinguish NoChange/Applied from failures.
   [[nodiscard]] TopologyEnsureOutcome ensure_extended_topology_checked(
       std::string& log_out, bool activate_inactive_targets = false,
-      std::optional<DisplayPathAddress> target_filter = std::nullopt);
+      std::optional<DisplayPathAddress> target_filter = std::nullopt,
+      std::optional<DisplayPathAddress>* updated_target_out = nullptr);
 
   // Attempts to plug in a new virtual monitor for `link_id` and apply its best
   // matching mode. Returns the new HMONITOR handle (as uintptr_t) or 0 if no
@@ -339,6 +340,8 @@ class VirtualDisplayManager {
       std::uint64_t link_id) const;
   [[nodiscard]] std::optional<DisplayPathAddress> capture_target_for_link(
       std::uint64_t link_id) const;
+  [[nodiscard]] bool update_link_target(std::uint64_t link_id,
+                                        const DisplayPathAddress& target);
   [[nodiscard]] std::optional<DisplayPathAddress> reserve_existing_target(
       std::uint64_t link_id, const std::vector<MonitorInfo>& monitors);
   void retry_pending_cleanup(std::string& log_out);

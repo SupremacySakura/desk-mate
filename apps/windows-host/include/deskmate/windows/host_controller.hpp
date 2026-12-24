@@ -216,6 +216,7 @@ class HostController {
         deskmate::protocol::DynamicRangeMode::Sdr8Bit};
     bool unknown_dynamic_range_fallback{false};
     bool runtime_main10_fallback_latched{false};
+    bool runtime_hevc_fallback_attempted{false};
     deskmate::protocol::PixelFormat active_capture_pixel_format{
         deskmate::protocol::PixelFormat::Nv12};
     deskmate::protocol::DynamicRangeMode capture_effective_dynamic_range{

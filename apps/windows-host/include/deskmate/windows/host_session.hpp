@@ -102,6 +102,8 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] bool peer_supports_hdr10() const override;
   [[nodiscard]] bool request_pixel_format_reconfigure(
       deskmate::protocol::PixelFormat target_format) override;
+  [[nodiscard]] bool request_encoder_reconfigure(
+      deskmate::protocol::VideoEncoder target_encoder) override;
   bool send_color_profile_ack(
       deskmate::protocol::ColorProfileMode effective_mode,
       deskmate::protocol::DynamicRangeMode effective_dynamic_range =

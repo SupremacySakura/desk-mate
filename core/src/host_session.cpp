@@ -982,6 +982,16 @@ struct HostSession::Impl final : EndpointCore {
     return SessionCommandStatus::Ok;
   }
 
+  [[nodiscard]] bool cancel_pending_reconfiguration() {
+    if (state() != SessionState::Reconfiguring || !reconfiguration_.has_value() ||
+        reconfiguration_->phase != ReconfigurationPhase::AwaitingFirstIdr ||
+        !pending_config_id_.has_value()) {
+      return false;
+    }
+    abort_reconfiguration(SessionFailure::PrepareFailed, true);
+    return state() == SessionState::Streaming;
+  }
+
   [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration()
       const {
     return reconfiguration_;
@@ -1829,6 +1839,9 @@ SessionCommandStatus HostSession::reconfigure(const StreamProfile& profile,
                                               std::uint32_t config_id,
                                               std::uint32_t video_stream_id) {
   return impl_->reconfigure(profile, config_id, video_stream_id);
+}
+bool HostSession::cancel_pending_reconfiguration() {
+  return impl_->cancel_pending_reconfiguration();
 }
 SessionCommandStatus HostSession::request_clock_sync() {
   return impl_->request_clock_sync();

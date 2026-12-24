@@ -84,6 +84,11 @@ class HostSession {
   [[nodiscard]] SessionCommandStatus reconfigure(
       const StreamProfile& profile, std::uint32_t config_id,
       std::uint32_t video_stream_id);
+  // Aborts an in-flight reconfiguration that is waiting for the host's first
+  // IDR (e.g. when the new hardware encoder fails to initialize), rolling both
+  // host and peer back to the previous stream so the host can immediately
+  // fall back or renegotiate another encoder.
+  [[nodiscard]] bool cancel_pending_reconfiguration();
   [[nodiscard]] SessionCommandStatus request_clock_sync();
   [[nodiscard]] const std::optional<ReconfigurationStatus>& reconfiguration() const;
   [[nodiscard]] const std::optional<ClockEstimate>& clock_estimate() const;

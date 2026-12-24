@@ -251,6 +251,11 @@ class LinkSession {
     (void)target_format;
     return false;
   }
+  [[nodiscard]] virtual bool request_encoder_reconfigure(
+      deskmate::protocol::VideoEncoder target_encoder) {
+    (void)target_encoder;
+    return false;
+  }
   virtual bool send_color_profile_ack(
       deskmate::protocol::ColorProfileMode effective_mode,
       deskmate::protocol::DynamicRangeMode effective_dynamic_range =

@@ -133,6 +133,77 @@ DisplayPathTargetResolution resolve_new_virtual_target(
   return result;
 }
 
+std::optional<DisplayPathAddress> resolve_migrated_virtual_target_after_apply(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& pre_apply,
+    const std::vector<DisplayPathState>& after,
+    const DisplayPathAddress& previous_target) {
+  if (!before.valid || previous_target.target_id == 0) {
+    return std::nullopt;
+  }
+  const std::string prev_key = target_key_for(previous_target);
+  bool prev_existed_pre_apply = false;
+  std::unordered_set<std::string> pre_existing_active =
+      make_target_key_set(before.active_targets);
+  for (const auto& path : pre_apply) {
+    const std::string tkey = target_key_for(path.address);
+    if (tkey == prev_key && path.kind == DisplayPathKind::Virtual &&
+        (path.active || path.target_available)) {
+      prev_existed_pre_apply = true;
+    } else if (path.active) {
+      pre_existing_active.insert(tkey);
+    }
+  }
+  if (!prev_existed_pre_apply) {
+    return std::nullopt;
+  }
+
+  std::unordered_map<std::string, std::size_t> source_group_counts;
+  std::unordered_map<std::string, std::size_t> active_target_counts;
+  for (const auto& path : after) {
+    if (!path.active) {
+      continue;
+    }
+    const std::string tkey = target_key_for(path.address);
+    if (tkey == prev_key) {
+      // Previous target is still active; no migration occurred.
+      return std::nullopt;
+    }
+    ++active_target_counts[tkey];
+    ++source_group_counts[source_adapter_text(path) + "|" +
+                          std::to_string(path.source_id)];
+  }
+
+  std::optional<DisplayPathAddress> migrated;
+  std::unordered_set<std::string> seen_candidates;
+  for (const auto& path : after) {
+    if (!path.active || path.kind != DisplayPathKind::Virtual) {
+      continue;
+    }
+    const std::string tkey = target_key_for(path.address);
+    if (pre_existing_active.count(tkey) != 0) {
+      continue;
+    }
+    if (!seen_candidates.insert(tkey).second) {
+      continue;
+    }
+    if (active_target_counts[tkey] != 1U) {
+      return std::nullopt;
+    }
+    const std::string src_key =
+        source_adapter_text(path) + "|" + std::to_string(path.source_id);
+    if (source_group_counts[src_key] != 1U) {
+      continue;
+    }
+    if (migrated.has_value()) {
+      // Ambiguous: more than one newly active independent virtual target.
+      return std::nullopt;
+    }
+    migrated = path.address;
+  }
+  return migrated;
+}
+
 DisplayTopologyVerification verify_extended_topology_result(
     const DisplayPathSnapshot& before,
     const std::vector<DisplayPathState>& after,

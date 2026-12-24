@@ -1,6 +1,169 @@
 #include "capture_encoder_internal.hpp"
 #include "deskmate/windows/color_convert.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <numeric>
+#include <string_view>
+
+namespace deskmate::windows {
+namespace {
+
+constexpr std::uint32_t kVendorIntel = 0x8086U;
+constexpr std::uint32_t kVendorNvidia = 0x10DEU;
+constexpr std::uint32_t kVendorAmd = 0x1002U;
+constexpr std::uint32_t kVendorAmdAlt = 0x1022U;
+constexpr std::uint32_t kVendorMicrosoft = 0x1414U;
+
+std::string to_lower_ascii(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (unsigned char ch : text) {
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return out;
+}
+
+std::uint32_t normalize_gpu_vendor_id(std::uint32_t vendor_id) noexcept {
+  if (vendor_id == kVendorAmdAlt) {
+    return kVendorAmd;
+  }
+  return vendor_id;
+}
+
+bool is_known_hardware_gpu_vendor(std::uint32_t vendor_id) noexcept {
+  const std::uint32_t v = normalize_gpu_vendor_id(vendor_id);
+  return v == kVendorIntel || v == kVendorNvidia || v == kVendorAmd;
+}
+
+std::uint32_t parse_vendor_id_attr(std::string_view attr) noexcept {
+  const std::string lower = to_lower_ascii(attr);
+  std::size_t pos = lower.find("ven_");
+  if (pos != std::string::npos) {
+    pos += 4U;
+  } else {
+    pos = lower.find("0x");
+    if (pos != std::string::npos) {
+      pos += 2U;
+    } else {
+      pos = 0U;
+    }
+  }
+  std::uint32_t value = 0;
+  std::size_t digits = 0;
+  while (pos < lower.size() && digits < 8U) {
+    const char c = lower[pos++];
+    std::uint32_t nibble = 0;
+    if (c >= '0' && c <= '9') {
+      nibble = static_cast<std::uint32_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      nibble = static_cast<std::uint32_t>(10 + (c - 'a'));
+    } else {
+      break;
+    }
+    value = (value << 4U) | nibble;
+    ++digits;
+  }
+  return digits >= 4U ? normalize_gpu_vendor_id(value) : 0U;
+}
+
+}  // namespace
+
+std::uint32_t infer_mft_vendor_id(const MftCandidateInfo& info) noexcept {
+  if (!info.vendor_id_attr.empty()) {
+    if (const std::uint32_t parsed = parse_vendor_id_attr(info.vendor_id_attr);
+        parsed != 0U) {
+      return parsed;
+    }
+  }
+  const std::string name = to_lower_ascii(info.friendly_name);
+  if (name.find("intel") != std::string::npos ||
+      name.find("qsv") != std::string::npos) {
+    return kVendorIntel;
+  }
+  if (name.find("nvidia") != std::string::npos ||
+      name.find("nvenc") != std::string::npos) {
+    return kVendorNvidia;
+  }
+  if (name.find("amd") != std::string::npos ||
+      name.find("radeon") != std::string::npos ||
+      name.find("amf") != std::string::npos) {
+    return kVendorAmd;
+  }
+  return 0U;
+}
+
+bool is_mft_cross_vendor_mismatch(std::uint32_t adapter_vendor_id,
+                                  const MftCandidateInfo& mft) noexcept {
+  const std::uint32_t adapter_v = normalize_gpu_vendor_id(adapter_vendor_id);
+  const std::uint32_t mft_v = infer_mft_vendor_id(mft);
+  if (adapter_v == kVendorMicrosoft) {
+    return false;
+  }
+  return is_known_hardware_gpu_vendor(adapter_v) &&
+         is_known_hardware_gpu_vendor(mft_v) && adapter_v != mft_v;
+}
+
+std::vector<std::size_t> order_mft_candidate_indices(
+    std::uint32_t adapter_vendor_id, bool has_adapter_luid,
+    std::uint64_t adapter_luid,
+    const std::vector<MftCandidateInfo>& candidates) {
+  std::vector<std::size_t> indices(candidates.size());
+  std::iota(indices.begin(), indices.end(), std::size_t{0});
+  const std::uint32_t adapter_v = normalize_gpu_vendor_id(adapter_vendor_id);
+  auto rank = [&](std::size_t idx) -> int {
+    const auto& c = candidates[idx];
+    if (has_adapter_luid && c.has_adapter_luid &&
+        c.adapter_luid == adapter_luid) {
+      return 3;
+    }
+    const std::uint32_t mft_v = infer_mft_vendor_id(c);
+    if (is_known_hardware_gpu_vendor(adapter_v) && mft_v == adapter_v) {
+      return 2;
+    }
+    if (is_mft_cross_vendor_mismatch(adapter_vendor_id, c)) {
+      return 0;
+    }
+    return 1;
+  };
+  std::stable_sort(indices.begin(), indices.end(),
+                   [&](std::size_t a, std::size_t b) {
+                     return rank(a) > rank(b);
+                   });
+  return indices;
+}
+
+std::vector<MftActivationAttempt> plan_mft_activation_attempts(
+    bool d3d_manager_available, bool p010_input, bool cross_vendor_mismatch) {
+  std::vector<MftActivationAttempt> attempts;
+  if (p010_input) {
+    if (!d3d_manager_available || cross_vendor_mismatch) {
+      return attempts;
+    }
+    attempts.push_back({true, true, "d3d11+pre-codecapi"});
+    attempts.push_back({true, false, "d3d11-post-codecapi"});
+    return attempts;
+  }
+  if (d3d_manager_available && !cross_vendor_mismatch) {
+    attempts.push_back({true, true, "d3d11+pre-codecapi"});
+    attempts.push_back({true, false, "d3d11-post-codecapi"});
+    attempts.push_back({false, false, "cpu-nv12-post-codecapi"});
+    return attempts;
+  }
+  if (cross_vendor_mismatch) {
+    // Never attach a mismatched GPU's D3D11 device manager to a cross-vendor
+    // hardware MFT (which causes MF_E_UNSUPPORTED_D3D_TYPE / 0xC00D6D76).
+    attempts.push_back({false, false, "cpu-nv12-post-codecapi"});
+    attempts.push_back({false, true, "cpu-nv12+pre-codecapi"});
+    return attempts;
+  }
+  attempts.push_back({false, true, "cpu-nv12+pre-codecapi"});
+  attempts.push_back({false, false, "cpu-nv12-post-codecapi"});
+  return attempts;
+}
+
+}  // namespace deskmate::windows
+
 #ifdef _WIN32
 
 #include <algorithm>

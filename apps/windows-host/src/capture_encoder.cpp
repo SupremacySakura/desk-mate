@@ -454,6 +454,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         std::memory_order_release);
     fallback_8bit_.store(false, std::memory_order_release);
     runtime_main10_fallback_.store(false, std::memory_order_release);
+    runtime_hevc_fallback_.store(false, std::memory_order_release);
     parsec_vdd_hdr_limited_.store(false, std::memory_order_release);
 
     {
@@ -534,6 +535,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         fallback_8bit_.store(true, std::memory_order_release);
         active_pixel_format_.store(deskmate::protocol::PixelFormat::Nv12,
                                    std::memory_order_release);
+      } else if (options_.hevc) {
+        runtime_hevc_fallback_.store(true, std::memory_order_release);
       }
       finalize_startup_timings(false);
       cleanup_resources();
@@ -734,6 +737,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return runtime_main10_fallback_.load(std::memory_order_acquire);
   }
 
+  [[nodiscard]] bool runtime_hevc_fallback() const override {
+    return runtime_hevc_fallback_.load(std::memory_order_acquire);
+  }
+
   [[nodiscard]] bool parsec_vdd_hdr_limited() const override {
     return parsec_vdd_hdr_limited_.load(std::memory_order_acquire);
   }
@@ -882,6 +889,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     video_device_.Reset();
     dxgi_manager_.Reset();
     dxgi_reset_token_ = 0;
+    adapter_vendor_id_ = 0;
+    adapter_luid_ = 0;
+    has_adapter_luid_ = false;
     device_context_.Reset();
     device_.Reset();
     target_monitor_ = nullptr;
@@ -1105,6 +1115,20 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
                                         D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL selected{};
+    adapter_vendor_id_ = 0;
+    adapter_luid_ = 0;
+    has_adapter_luid_ = false;
+    DXGI_ADAPTER_DESC1 matched_adapter_desc{};
+    if (matched_adapter != nullptr &&
+        SUCCEEDED(matched_adapter->GetDesc1(&matched_adapter_desc))) {
+      adapter_vendor_id_ = matched_adapter_desc.VendorId;
+      adapter_luid_ =
+          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(
+               matched_adapter_desc.AdapterLuid.HighPart))
+           << 32U) |
+          static_cast<std::uint64_t>(matched_adapter_desc.AdapterLuid.LowPart);
+      has_adapter_luid_ = true;
+    }
     // Create the D3D11 device on the exact adapter that owns the target
     // output (required for hybrid laptops and IddCx virtual display drivers).
     hr = D3D11CreateDevice(
@@ -1531,23 +1555,44 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return true;
   }
 
-  bool try_activate_encoder(IMFActivate* activate, std::string& error) {
-    if (!shutdown_encoder_only()) {
-      error = "previous async MFT callback still draining";
-      return false;
+  MftCandidateInfo read_mft_candidate_info(IMFActivate* activate) const {
+    MftCandidateInfo info;
+    if (activate == nullptr) {
+      return info;
     }
-
-    std::string mft_name = "MF-MFT";
     wchar_t* fname = nullptr;
     UINT32 flen = 0;
     if (SUCCEEDED(activate->GetAllocatedString(kMftFriendlyNameAttr, &fname,
                                                &flen)) &&
         fname != nullptr) {
-      const std::string parsed = wide_to_utf8(fname);
-      if (!parsed.empty()) {
-        mft_name = parsed;
-      }
+      info.friendly_name = wide_to_utf8(fname);
       CoTaskMemFree(fname);
+    }
+    wchar_t* vid = nullptr;
+    UINT32 vlen = 0;
+    if (SUCCEEDED(activate->GetAllocatedString(kMftEnumHardwareVendorIdAttr,
+                                               &vid, &vlen)) &&
+        vid != nullptr) {
+      info.vendor_id_attr = wide_to_utf8(vid);
+      CoTaskMemFree(vid);
+    }
+    UINT64 luid_val = 0;
+    if (SUCCEEDED(activate->GetUINT64(kMftEnumAdapterLuidAttr, &luid_val))) {
+      info.has_adapter_luid = true;
+      info.adapter_luid = static_cast<std::uint64_t>(luid_val);
+    }
+    return info;
+  }
+
+  bool try_activate_encoder_once(IMFActivate* activate,
+                                 const std::string& mft_name,
+                                 const MftActivationAttempt& attempt,
+                                 bool& mft_d3d11_aware_out,
+                                 std::string& error) {
+    mft_d3d11_aware_out = false;
+    if (!shutdown_encoder_only()) {
+      error = "previous async MFT callback still draining";
+      return false;
     }
 
     const bool record_startup_mft = !running_.load(std::memory_order_acquire);
@@ -1603,13 +1648,17 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                                 " async MFT missing IMFMediaEventGenerator");
         }
       }
-      // Enable low-latency mode before media types are locked so hardware MFTs
-      // disable lookahead / B-frame reorder buffers at initialization time.
-      (void)attrs->SetUINT32(kMfLowLatencyAttr, TRUE);
-      if (!disable_d3d11_encoder_ && dxgi_manager_ != nullptr) {
-        UINT32 d3d11_aware = 0;
-        if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) &&
-            d3d11_aware != 0) {
+      if (attempt.apply_pre_type_codec_api) {
+        // Enable low-latency mode before media types are locked so hardware
+        // MFTs disable lookahead / B-frame reorder buffers at init time.
+        (void)attrs->SetUINT32(kMfLowLatencyAttr, TRUE);
+      }
+      UINT32 d3d11_aware = 0;
+      if (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) &&
+          d3d11_aware != 0) {
+        mft_d3d11_aware_out = true;
+        if (attempt.attach_d3d_manager && !disable_d3d11_encoder_ &&
+            dxgi_manager_ != nullptr) {
           if (SUCCEEDED(encoder_->ProcessMessage(
                   MFT_MESSAGE_SET_D3D_MANAGER,
                   reinterpret_cast<ULONG_PTR>(dxgi_manager_.Get())))) {
@@ -1742,9 +1791,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                                       : ("gopErr=" + hex_hr(gop_hr));
     };
 
-    apply_codec_api_pre_type(bitrate);
-    apply_long_gop(
-        static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
+    if (attempt.apply_pre_type_codec_api) {
+      apply_codec_api_pre_type(bitrate);
+      apply_long_gop(
+          static_cast<int>(std::lround(std::max(1.0, options_.refresh_hz))));
+    }
 
     const bool source_wide_gamut =
         advanced_color_enabled_ ||
@@ -1776,23 +1827,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     HRESULT in_hr = E_FAIL;
     const std::uint64_t type_begin_ns =
         record_startup_mft ? steady_now_ns() : 0U;
-    bool configured = try_configure_mft_types(
+    const bool configured = try_configure_mft_types(
         encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
         options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
         &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
         &color_meta_accepted);
-    if (!configured && d3d11_encoder_aware_.load(std::memory_order_acquire)) {
-      (void)encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-      d3d11_encoder_aware_.store(false, std::memory_order_release);
-      capture_gpu_enabled_.store(false, std::memory_order_release);
-      p3_accepted = want_display_p3;
-      color_meta_accepted = want_hdr10_pq;
-      configured = try_configure_mft_types(
-          encoder_.Get(), options_.width, options_.height, options_.refresh_hz,
-          options_.hevc, bitrate, chosen_fps, out_hr, in_hr, want_display_p3,
-          &p3_accepted, active_p010_, resolved_cfg.effective_dynamic_range,
-          &color_meta_accepted);
-    }
     if (record_startup_mft) {
       const std::uint64_t type_end_ns = steady_now_ns();
       std::lock_guard lock(startup_timings_mutex_);
@@ -1828,6 +1867,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         std::max(1, static_cast<int>(std::lround(chosen_fps)));
     encoder_fps_.store(rounded_chosen_fps, std::memory_order_release);
 
+    if (!attempt.apply_pre_type_codec_api && attrs != nullptr) {
+      (void)attrs->SetUINT32(kMfLowLatencyAttr, TRUE);
+    }
     apply_codec_api_pre_type(bitrate);
     apply_long_gop(rounded_chosen_fps);
 
@@ -1855,6 +1897,44 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           "Hz";
     }
     return true;
+  }
+
+  bool try_activate_encoder(IMFActivate* activate,
+                            const MftCandidateInfo& info,
+                            bool cross_vendor_mismatch, std::string& error) {
+    const std::string mft_name =
+        info.friendly_name.empty() ? std::string("MF-MFT") : info.friendly_name;
+    const bool d3d_available =
+        (!disable_d3d11_encoder_ && dxgi_manager_ != nullptr);
+    const auto attempts = plan_mft_activation_attempts(
+        d3d_available, active_p010_, cross_vendor_mismatch);
+    if (attempts.empty()) {
+      error = mft_name + " skipped (cross-vendor D3D11 mismatch)";
+      return false;
+    }
+
+    bool known_not_d3d11_aware = false;
+    bool tried_cpu_post_codecapi = false;
+    for (const auto& attempt : attempts) {
+      if (known_not_d3d11_aware && !attempt.attach_d3d_manager &&
+          !attempt.apply_pre_type_codec_api && tried_cpu_post_codecapi) {
+        continue;
+      }
+      bool d3d11_aware = false;
+      std::string attempt_err;
+      if (try_activate_encoder_once(activate, mft_name, attempt, d3d11_aware,
+                                    attempt_err)) {
+        return true;
+      }
+      error = attempt_err;
+      if (attempt.attach_d3d_manager && !d3d11_aware) {
+        known_not_d3d11_aware = true;
+        if (!attempt.apply_pre_type_codec_api) {
+          tried_cpu_post_codecapi = true;
+        }
+      }
+    }
+    return false;
   }
 
   bool create_encoder(std::string& error, bool sync_only) {
@@ -1902,20 +1982,45 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       if (FAILED(hr) || count == 0 || activates == nullptr) {
         continue;
       }
+      const bool is_hw_pass = (search_flags[fi] & MFT_ENUM_FLAG_HARDWARE) != 0;
+      std::vector<MftCandidateInfo> candidates;
+      candidates.reserve(count);
       for (UINT32 i = 0; i < count; ++i) {
-        std::string attempt_error;
-        const bool ok = try_activate_encoder(activates[i], attempt_error);
-        if (ok) {
-          for (UINT32 j = i; j < count; ++j) {
+        candidates.push_back(read_mft_candidate_info(activates[i]));
+      }
+      std::vector<std::size_t> order;
+      if (is_hw_pass) {
+        order = order_mft_candidate_indices(adapter_vendor_id_,
+                                            has_adapter_luid_, adapter_luid_,
+                                            candidates);
+      } else {
+        order.resize(count);
+        for (UINT32 i = 0; i < count; ++i) {
+          order[i] = i;
+        }
+      }
+      auto release_all = [&]() {
+        for (UINT32 j = 0; j < count; ++j) {
+          if (activates[j] != nullptr) {
             activates[j]->Release();
           }
-          CoTaskMemFree(activates);
+        }
+        CoTaskMemFree(activates);
+      };
+      for (std::size_t idx : order) {
+        const bool cross_vendor =
+            is_hw_pass &&
+            is_mft_cross_vendor_mismatch(adapter_vendor_id_, candidates[idx]);
+        std::string attempt_error;
+        const bool ok = try_activate_encoder(activates[idx], candidates[idx],
+                                             cross_vendor, attempt_error);
+        if (ok) {
+          release_all();
           return true;
         }
         error = attempt_error;
-        activates[i]->Release();
       }
-      CoTaskMemFree(activates);
+      release_all();
     }
     if (error.empty()) {
       error = options_.hevc ? "no usable HEVC Media Foundation encoder"
@@ -5615,6 +5720,9 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   ComPtr<ID3D11DeviceContext> device_context_;
   ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
   UINT dxgi_reset_token_{0};
+  std::uint32_t adapter_vendor_id_{0};
+  std::uint64_t adapter_luid_{0};
+  bool has_adapter_luid_{false};
   ComPtr<IDXGIFactory1> factory_;
   ComPtr<IDXGIOutput> output_;
   ComPtr<IDXGIOutputDuplication> duplication_;
@@ -5631,6 +5739,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       deskmate::protocol::DynamicRangeMode::Sdr8Bit};
   std::atomic<bool> fallback_8bit_{false};
   std::atomic<bool> runtime_main10_fallback_{false};
+  std::atomic<bool> runtime_hevc_fallback_{false};
   std::atomic<bool> parsec_vdd_hdr_limited_{false};
   std::chrono::steady_clock::time_point last_color_poll_{};
   ComPtr<ID3D11VideoDevice> video_device_;

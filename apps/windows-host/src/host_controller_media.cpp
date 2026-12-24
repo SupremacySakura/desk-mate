@@ -1185,6 +1185,7 @@ void HostController::ensure_capture_for_channel(
     (void)ch->pending_first_frame_gen.compare_exchange_strong(
         expected_gen, 0U, std::memory_order_acq_rel);
     const bool main10_start_fallback = capture->runtime_main10_fallback();
+    bool hevc_start_fallback = false;
     {
       std::lock_guard lock(mutex_);
       ch->display_binding_ready = false;
@@ -1200,12 +1201,18 @@ void HostController::ensure_capture_for_channel(
           ch->injector->reset();
         }
       }
+      hevc_start_fallback =
+          !main10_start_fallback && negotiated_hevc &&
+          capture->runtime_hevc_fallback() && !options_.codec_explicit &&
+          !ch->runtime_hevc_fallback_attempted;
       if (main10_start_fallback) {
         if (ch->requested_dynamic_range_mode !=
                 deskmate::protocol::DynamicRangeMode::Sdr8Bit &&
             !ch->unknown_dynamic_range_fallback) {
           ch->runtime_main10_fallback_latched = true;
         }
+      } else if (hevc_start_fallback) {
+        ch->runtime_hevc_fallback_attempted = true;
       } else {
         ch->retry_after =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1228,6 +1235,25 @@ void HostController::ensure_capture_for_channel(
         std::lock_guard lock(mutex_);
         ch->retry_after =
             std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        ch->retry_after_ns.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ch->retry_after.time_since_epoch())
+                .count(),
+            std::memory_order_release);
+      }
+    } else if (hevc_start_fallback) {
+      if (ch->session->request_encoder_reconfigure(
+              deskmate::protocol::VideoEncoder::H264)) {
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] HEVC 编码器启动失败，已自动降级为 H.264 并重新协商");
+        { std::lock_guard wlock(ch->wake_mutex); ch->wakeup = true; }
+        signal_channel(ch);
+        request_capture_sync(ch, true);
+      } else {
+        std::lock_guard lock(mutex_);
+        ch->runtime_hevc_fallback_attempted = false;
+        ch->retry_after =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
         ch->retry_after_ns.store(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 ch->retry_after.time_since_epoch())
@@ -1369,6 +1395,9 @@ void HostController::ensure_capture_for_channel(
     }
     start_dur_ns = ch->capture_diag.last_start_duration_ns;
     ch->capture_active.store(true, std::memory_order_release);
+    if (negotiated_hevc) {
+      ch->runtime_hevc_fallback_attempted = false;
+    }
     ch->capture_error.clear();
     ch->retry_after = {};
     ch->retry_after_ns.store(0, std::memory_order_release);

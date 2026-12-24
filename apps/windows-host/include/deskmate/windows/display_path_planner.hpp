@@ -169,6 +169,20 @@ void apply_display_path_state(
     const std::vector<DisplayPathState>& after,
     const DisplayPathAddress& target);
 
+// Resolves a migrated active virtual target after SetDisplayConfig when
+// Windows detaches an IddCx cross-adapter clone proxy (e.g. physical GPU
+// target 0x07000100) into Extend mode and moves the path onto the IddCx
+// adapter's native target (e.g. target 256).
+// Returns the unique newly-active, non-cloned virtual target in `after` that
+// was not active in `before` or `pre_apply` ONLY when `previous_target`
+// existed in `pre_apply` and is no longer active in `after`.
+[[nodiscard]] std::optional<DisplayPathAddress>
+resolve_migrated_virtual_target_after_apply(
+    const DisplayPathSnapshot& before,
+    const std::vector<DisplayPathState>& pre_apply,
+    const std::vector<DisplayPathState>& after,
+    const DisplayPathAddress& previous_target);
+
 // Returns true when `outcome` means the target topology is verified ready
 // (either no change was needed or explicit changes applied and verified).
 [[nodiscard]] bool is_topology_ensure_success(
