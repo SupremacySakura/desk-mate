@@ -360,14 +360,31 @@ final class VideoEncoderCore {
     private(set) var qualityPreset: StreamQualityPreset
     private(set) var maxBitrateMbps: Int
     private var appliedBitRateBps: Int?
+    private var isHardwareEncoderSession = true
+    private var qualityPropertySupported = true
     /// Optional internal test hook to intercept VTSessionSetProperty calls.
     internal var propertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
     /// Optional init-time property setter hook (e.g. injecting Quality failure during createSession).
     internal let initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)?
+    /// Optional test flag to force a CPU software VideoToolbox session (reproducing Intel VM fallback).
+    internal let forceSoftwareEncoderForTesting: Bool
     internal var hasSyncedBitRateCache: Bool {
         lock.lock()
         defer { lock.unlock() }
         return appliedBitRateBps != nil
+    }
+    internal var isHardwareEncoderSessionForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isHardwareEncoderSession
+    }
+    internal var qualityPropertySupportedForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return qualityPropertySupported
+    }
+    internal static func isQualityUnsupportedStatus(_ status: OSStatus) -> Bool {
+        status == kVTPropertyNotSupportedErr || status == kVTParameterErr
     }
     internal var pendingKeyframeRequestedForTesting: Bool {
         lock.lock()
@@ -560,6 +577,7 @@ final class VideoEncoderCore {
         pixelFormat: StreamPixelFormat = .nv12,
         dynamicRangeMode: DynamicRangeMode = .sdr8Bit,
         initPropertySetterForTesting: ((VTCompressionSession, CFString, CFTypeRef) -> OSStatus)? = nil,
+        forceSoftwareEncoderForTesting: Bool = false,
         onFrame: @escaping (EncodedFrame) -> Void,
         onFailure: @escaping (String) -> Void
     ) throws {
@@ -576,6 +594,7 @@ final class VideoEncoderCore {
         self.pixelFormat = (codec == "hevc" && pixelFormat == .p010) ? .p010 : .nv12
         self.dynamicRangeMode = (self.pixelFormat == .p010) ? dynamicRangeMode : .sdr8Bit
         self.initPropertySetterForTesting = initPropertySetterForTesting
+        self.forceSoftwareEncoderForTesting = forceSoftwareEncoderForTesting
         self.onFrame = onFrame
         self.onFailure = onFailure
         try createSession()
@@ -822,6 +841,14 @@ final class VideoEncoderCore {
             NSLog("DeskMate: VTSessionSetProperty(AverageBitRate=%d) failed: %d", targetBps, Int(avgStatus))
             return false
         }
+        lock.lock()
+        let qualitySupported = qualityPropertySupported
+        let isHardware = isHardwareEncoderSession
+        lock.unlock()
+        let hasTestHook = (propertySetterForTesting != nil)
+        if !hasTestHook && !qualitySupported {
+            return true
+        }
         // Intentionally omit DataRateLimits, ConstantBitRate, and EnableLowLatencyRateControl:
         // on Apple Silicon VideoToolbox, DataRateLimits/CBR engage a 36–85 ms multi-frame lookahead
         // buffer with 50+ ms output gaps. Pairing AverageBitRate with closed-loop dynamic Quality
@@ -832,6 +859,17 @@ final class VideoEncoderCore {
             value: NSNumber(value: targetQuality)
         )
         guard qStatus == noErr else {
+            if !hasTestHook && !isHardware && Self.isQualityUnsupportedStatus(qStatus) {
+                lock.lock()
+                qualityPropertySupported = false
+                lock.unlock()
+                NSLog(
+                    "DeskMate: software fallback encoder rejected Quality=%.3f (%d); disabling Quality rate control",
+                    targetQuality,
+                    Int(qStatus)
+                )
+                return true
+            }
             // AverageBitRate already succeeded while Quality failed:
             // invalidate cache so the next call cannot deduplicate stale state.
             lock.lock()
@@ -848,6 +886,10 @@ final class VideoEncoderCore {
         var pendingQuality: Double?
 
         lock.lock()
+        if !qualityPropertySupported && propertySetterForTesting == nil {
+            lock.unlock()
+            return
+        }
         rateWindowBytes += frameBytes
         if rateWindowStartUptime == 0 {
             rateWindowStartUptime = now
@@ -867,13 +909,20 @@ final class VideoEncoderCore {
                 pendingSession = activeSession
                 pendingQuality = nextQ
             }
+            let isHardware = isHardwareEncoderSession
             lock.unlock()
             if let pendingSession, let pendingQuality {
-                _ = setSessionProperty(
+                let qStatus = setSessionProperty(
                     pendingSession,
                     key: kVTCompressionPropertyKey_Quality,
                     value: NSNumber(value: pendingQuality)
                 )
+                if qStatus != noErr && propertySetterForTesting == nil && !isHardware &&
+                   Self.isQualityUnsupportedStatus(qStatus) {
+                    lock.lock()
+                    qualityPropertySupported = false
+                    lock.unlock()
+                }
             }
             return
         }
@@ -902,14 +951,21 @@ final class VideoEncoderCore {
             pendingSession = activeSession
             pendingQuality = nextQ
         }
+        let isHardware = isHardwareEncoderSession
         lock.unlock()
 
         if let pendingSession, let pendingQuality {
-            _ = setSessionProperty(
+            let qStatus = setSessionProperty(
                 pendingSession,
                 key: kVTCompressionPropertyKey_Quality,
                 value: NSNumber(value: pendingQuality)
             )
+            if qStatus != noErr && propertySetterForTesting == nil && !isHardware &&
+               Self.isQualityUnsupportedStatus(qStatus) {
+                lock.lock()
+                qualityPropertySupported = false
+                lock.unlock()
+            }
         }
     }
 
@@ -1402,20 +1458,43 @@ final class VideoEncoderCore {
         ]
 
         var created: VTCompressionSession?
+        var usedSoftwareFallback = false
         callbackContext.encoder = self
         let retained = Unmanaged.passRetained(callbackContext)
-        var status = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(width),
-            height: Int32(height),
-            codecType: codecType,
-            encoderSpecification: hardwareRequiredSpec as CFDictionary,
-            imageBufferAttributes: sourceAttributes as CFDictionary,
-            compressedDataAllocator: kCFAllocatorDefault,
-            outputCallback: deskMateCompressionCallback,
-            refcon: retained.toOpaque(),
-            compressionSessionOut: &created
-        )
+        var status: OSStatus
+        if forceSoftwareEncoderForTesting && !isP010Main10 {
+            let softwareOnlySpec: [String: Any] = [
+                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: false,
+            ]
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codecType,
+                encoderSpecification: softwareOnlySpec as CFDictionary,
+                imageBufferAttributes: sourceAttributes as CFDictionary,
+                compressedDataAllocator: kCFAllocatorDefault,
+                outputCallback: deskMateCompressionCallback,
+                refcon: retained.toOpaque(),
+                compressionSessionOut: &created
+            )
+            if status == noErr && created != nil {
+                usedSoftwareFallback = true
+            }
+        } else {
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: codecType,
+                encoderSpecification: hardwareRequiredSpec as CFDictionary,
+                imageBufferAttributes: sourceAttributes as CFDictionary,
+                compressedDataAllocator: kCFAllocatorDefault,
+                outputCallback: deskMateCompressionCallback,
+                refcon: retained.toOpaque(),
+                compressionSessionOut: &created
+            )
+        }
         if status != noErr || created == nil {
             let hwStatus = status
             created = nil
@@ -1442,6 +1521,7 @@ final class VideoEncoderCore {
                 compressionSessionOut: &created
             )
             if status == noErr && created != nil {
+                usedSoftwareFallback = true
                 NSLog(
                     "DeskMate VideoEncoder: hardware-only %@ encoder unavailable (OSStatus %d); falling back to software-capable VideoToolbox session",
                     codec,
@@ -1475,6 +1555,7 @@ final class VideoEncoderCore {
         }
 
         var optionalBitrateStateSynced = true
+        var qualitySupported = true
         for (key, value) in optionalProperties {
             let optStatus: OSStatus
             if let hook = initPropertySetterForTesting {
@@ -1483,11 +1564,24 @@ final class VideoEncoderCore {
                 optStatus = VTSessionSetProperty(created, key: key, value: value)
             }
             if key == kVTCompressionPropertyKey_Quality && optStatus != noErr {
-                optionalBitrateStateSynced = false
-                NSLog(
-                    "DeskMate VideoEncoder: initial Quality set failed (%d); leaving appliedBitRateBps cache unset",
-                    Int(optStatus)
-                )
+                if initPropertySetterForTesting == nil && usedSoftwareFallback &&
+                   Self.isQualityUnsupportedStatus(optStatus) {
+                    // Software fallback encoders (e.g. Intel Macs without hardware HEVC
+                    // or CI VMs) reject kVTCompressionPropertyKey_Quality (-12902 / -12900).
+                    // Fall back cleanly to AverageBitRate-only control while keeping
+                    // appliedBitRateBps synced since AverageBitRate succeeded.
+                    qualitySupported = false
+                    NSLog(
+                        "DeskMate VideoEncoder: software fallback encoder does not support Quality property (%d); using AverageBitRate-only rate control",
+                        Int(optStatus)
+                    )
+                } else {
+                    optionalBitrateStateSynced = false
+                    NSLog(
+                        "DeskMate VideoEncoder: initial Quality set failed (%d); leaving appliedBitRateBps cache unset",
+                        Int(optStatus)
+                    )
+                }
             }
         }
 
@@ -1501,8 +1595,10 @@ final class VideoEncoderCore {
         }
         lock.lock()
         session = created
+        isHardwareEncoderSession = !usedSoftwareFallback
+        qualityPropertySupported = qualitySupported
         // Only mark appliedBitRateBps synced when AverageBitRate (required) and
-        // Quality both returned noErr.
+        // Quality (when supported by this encoder) both returned noErr.
         appliedBitRateBps = optionalBitrateStateSynced ? bitRate : nil
         lock.unlock()
     }

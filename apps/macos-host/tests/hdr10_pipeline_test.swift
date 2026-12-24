@@ -864,7 +864,16 @@ private func testAbrAndBitrateHotUpdate() {
         var abrWrites: [CFString] = []
         initFailEncoder.propertySetterForTesting = { session, key, value in
             abrWrites.append(key)
-            return VTSessionSetProperty(session, key: key, value: value)
+            let status = VTSessionSetProperty(session, key: key, value: value)
+            if key == kVTCompressionPropertyKey_Quality && status != noErr &&
+               !initFailEncoder.isHardwareEncoderSessionForTesting &&
+               VideoEncoderCore.isQualityUnsupportedStatus(status) {
+                // Software fallback encoders (e.g. macos-15-intel CI VM) reject
+                // kVTCompressionPropertyKey_Quality (-12902); simulate VT accepting
+                // Quality here so the cache-sync contract is still verified.
+                return noErr
+            }
+            return status
         }
         let initTargetKbps = initFailEncoder.targetBitRateBps / 1000
         expect(initFailEncoder.updateDynamicBitrate(kbps: initTargetKbps),
@@ -1181,6 +1190,51 @@ private func testInitialQualityMonotonicityAndBounds() {
     print("PASS VideoEncoderCore.initialQuality monotonicity and maxQuality bounds")
 }
 
+private func testSoftwareFallbackQualityCompatibility() {
+    expect(VideoEncoderCore.isQualityUnsupportedStatus(kVTPropertyNotSupportedErr),
+           "kVTPropertyNotSupportedErr must be classified as Quality-unsupported")
+    expect(VideoEncoderCore.isQualityUnsupportedStatus(kVTParameterErr),
+           "kVTParameterErr must be classified as Quality-unsupported")
+    expect(!VideoEncoderCore.isQualityUnsupportedStatus(noErr),
+           "noErr must not be classified as Quality-unsupported")
+    do {
+        let swEncoder = try VideoEncoderCore(
+            codec: "hevc",
+            width: 640,
+            height: 360,
+            frameRate: 60.0,
+            qualityPreset: .standard,
+            maxBitrateMbps: 0,
+            effectiveColorSpace: .bt709,
+            pixelFormat: .nv12,
+            dynamicRangeMode: .sdr8Bit,
+            forceSoftwareEncoderForTesting: true,
+            onFrame: { _ in },
+            onFailure: { _ in }
+        )
+        defer { swEncoder.stop() }
+        expect(!swEncoder.isHardwareEncoderSessionForTesting,
+               "forced software encoder must be flagged as non-hardware fallback")
+        expect(swEncoder.hasSyncedBitRateCache,
+               "software fallback encoder must keep appliedBitRateBps synced even when Quality is unsupported")
+        expect(swEncoder.updateStreamBitrateConfig(preset: .standard, maxBitrateMbps: 25),
+               "software fallback bitrate hot update must succeed")
+        expect(swEncoder.targetBitRateBps == 25_000_000,
+               "software fallback targetBitRateBps must update to 25 Mbps")
+        expect(swEncoder.updateDynamicBitrate(kbps: 12_000),
+               "software fallback ABR decrease must succeed")
+        expect(swEncoder.targetBitRateBps == 12_000_000,
+               "software fallback ABR targetBitRateBps must update to 12 Mbps")
+        expect(swEncoder.setIdleBitrateActive(true),
+               "software fallback idle bitrate clamp must succeed")
+        expect(swEncoder.setIdleBitrateActive(false),
+               "software fallback idle bitrate restore must succeed")
+        print("PASS software fallback encoder Quality compatibility (qualitySupported=\(swEncoder.qualityPropertySupportedForTesting))")
+    } catch {
+        expect(false, "software fallback Quality compatibility test failed: \(error)")
+    }
+}
+
 @main
 private enum Hdr10PipelineTest {
     static func main() {
@@ -1195,5 +1249,6 @@ private enum Hdr10PipelineTest {
         testAnnexBLengthPrefixedConversion()
         testAbrAndBitrateHotUpdate()
         testIdleBitrateClamp()
+        testSoftwareFallbackQualityCompatibility()
     }
 }
