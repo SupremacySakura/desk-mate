@@ -3,6 +3,7 @@
 #include "deskmate/windows/lan_link_transport.hpp"
 
 #include "deskmate/platform/lan_socket.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,18 +35,18 @@ std::uint32_t random_lan_u32() {
 
 std::string default_lan_trust_path(const std::string& settings_path) {
   if (!settings_path.empty()) {
-    std::error_code ec;
-    const auto parent = std::filesystem::path(settings_path).parent_path();
+    const auto parent =
+        deskmate::platform::utf8_to_fs_path(settings_path).parent_path();
     if (!parent.empty()) {
-      return (parent / "lan_trust.json").string();
+      return deskmate::platform::fs_path_to_utf8(parent / "lan_trust.json");
     }
   }
 #ifdef _WIN32
-  char buf[MAX_PATH]{};
-  const DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+  wchar_t buf[MAX_PATH]{};
+  const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
   if (len > 0 && len < MAX_PATH) {
-    return (std::filesystem::path(buf) / "DeskMate" / "lan_trust.json")
-        .string();
+    return deskmate::platform::fs_path_to_utf8(
+        std::filesystem::path(buf) / L"DeskMate" / L"lan_trust.json");
   }
 #endif
   return "lan_trust.json";
@@ -65,10 +66,21 @@ std::string resolve_effective_lan_ip(const std::vector<std::string>& ips,
 
 std::string local_windows_host_name() {
 #ifdef _WIN32
-  char name[MAX_COMPUTERNAME_LENGTH + 1]{};
+  wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
   DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
-  if (GetComputerNameA(name, &size) && size > 0) {
-    return std::string(name, size);
+  if (GetComputerNameW(name, &size) && size > 0) {
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, name, static_cast<int>(size), nullptr, 0, nullptr, nullptr);
+    if (needed > 0) {
+      std::string utf8(static_cast<std::size_t>(needed), '\0');
+      const int written =
+          WideCharToMultiByte(CP_UTF8, 0, name, static_cast<int>(size),
+                              utf8.data(), needed, nullptr, nullptr);
+      if (written > 0) {
+        utf8.resize(static_cast<std::size_t>(written));
+        return utf8;
+      }
+    }
   }
 #endif
   return "Windows PC";
@@ -462,8 +474,10 @@ void HostController::start_lan_services() {
 
     lan_trust_store_ = std::make_unique<deskmate::platform::LanIdentityStore>();
     if (!lan_trust_store_->load_or_create(trust_path)) {
+      const std::string detail = lan_trust_store_->last_error();
       lan_error_ = "无法初始化局域网信任存储";
-      append_log("[lan] " + lan_error_);
+      append_log("[lan] " + lan_error_ +
+                 (detail.empty() ? std::string{} : (" (" + detail + ")")));
       return;
     }
 

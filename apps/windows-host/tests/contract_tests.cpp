@@ -5,6 +5,7 @@
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/session_profile.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/capture_sync_worker.hpp"
@@ -13657,6 +13658,95 @@ void test_windows_public_lan_firewall_rule_evaluator() {
   }
 }
 
+void test_windows_unicode_chinese_paths_roundtrip() {
+  using deskmate::platform::fs_path_to_utf8;
+  using deskmate::platform::utf8_to_fs_path;
+  using deskmate::windows::ApplyUpdateArgs;
+  using deskmate::windows::parse_apply_update_args;
+  using deskmate::windows::SavedDisplayWindow;
+  using deskmate::windows::SettingsStore;
+  using deskmate::windows::WindowSnapbackManager;
+  using deskmate::windows::WindowSnapbackStore;
+
+  std::error_code ec;
+  const std::filesystem::path cn_root =
+      std::filesystem::temp_directory_path(ec) /
+      utf8_to_fs_path("deskmate_中文用户名_张三") /
+      utf8_to_fs_path("桌伴副屏目录");
+  std::filesystem::remove_all(cn_root.parent_path(), ec);
+
+  // 1. SettingsStore persists and reloads from a Chinese UTF-8 path.
+  const std::string settings_path = fs_path_to_utf8(cn_root / "settings.json");
+  {
+    SettingsStore store(settings_path);
+    store.prefs().lan_service_enabled = true;
+    store.prefs().lan_tcp_port = 19825;
+    store.prefs().preferred_monitor_name = "副屏测试";
+    CHECK(store.save());
+    CHECK(std::filesystem::exists(utf8_to_fs_path(settings_path), ec));
+  }
+  {
+    SettingsStore reloaded(settings_path);
+    CHECK(reloaded.prefs().lan_tcp_port == 19825);
+    CHECK(reloaded.prefs().preferred_monitor_name == "副屏测试");
+  }
+
+  // 2. WindowSnapbackManager default path & WindowSnapbackStore save/load
+  //    preserve Chinese directory components without ANSI mojibake.
+  const std::string snapback_path =
+      WindowSnapbackManager::default_storage_path_for_settings(settings_path);
+  CHECK(snapback_path.find("deskmate_中文用户名_张三") != std::string::npos);
+  CHECK(snapback_path.find("window-snapback-v1.json") != std::string::npos);
+  {
+    WindowSnapbackStore sb_store(snapback_path);
+    SavedDisplayWindow win{};
+    win.app_id = "notepad.exe";
+    win.title = "中文窗口标题";
+    win.window_handle = 12345;
+    win.rel_x = 0.1;
+    win.rel_y = 0.2;
+    win.rel_w = 0.5;
+    win.rel_h = 0.6;
+    CHECK(sb_store.record_sample("lan:abc", {win}, true, 1798000001));
+    CHECK(std::filesystem::exists(utf8_to_fs_path(snapback_path), ec));
+  }
+  {
+    WindowSnapbackStore sb_reloaded(snapback_path);
+    const auto snap = sb_reloaded.snapshot_for("lan:abc");
+    CHECK(snap.has_value());
+    if (snap.has_value()) {
+      CHECK(snap->windows.size() == 1);
+      CHECK(snap->windows[0].title == "中文窗口标题");
+    }
+  }
+
+  // 3. parse_apply_update_args keeps UTF-8 Chinese --src/--dst/--error-file.
+  const std::string src_utf8 = fs_path_to_utf8(cn_root / "解压源目录");
+  const std::string dst_utf8 = fs_path_to_utf8(cn_root / "安装目标目录");
+  const std::string err_utf8 = fs_path_to_utf8(cn_root / "错误日志.txt");
+  const char* argv_cli[] = {"DeskMateHost.exe",
+                            "--apply-update",
+                            "--src",
+                            src_utf8.c_str(),
+                            "--dst",
+                            dst_utf8.c_str(),
+                            "--version",
+                            "2.1.1",
+                            "--wait-pid",
+                            "0",
+                            "--error-file",
+                            err_utf8.c_str()};
+  ApplyUpdateArgs parsed{};
+  std::string parse_err;
+  CHECK(parse_apply_update_args(
+      static_cast<int>(std::size(argv_cli)), argv_cli, parsed, parse_err));
+  CHECK(fs_path_to_utf8(parsed.src_dir) == src_utf8);
+  CHECK(fs_path_to_utf8(parsed.dst_dir) == dst_utf8);
+  CHECK(fs_path_to_utf8(parsed.error_file) == err_utf8);
+
+  std::filesystem::remove_all(cn_root.parent_path(), ec);
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -13776,6 +13866,7 @@ int main(int argc, char** argv) {
   test_mft_reaper_interrupts_exit_drain();
   test_mft_shutdown_protocol_and_topology_primary_normalization();
   test_windows_public_lan_firewall_rule_evaluator();
+  test_windows_unicode_chinese_paths_roundtrip();
 
   if (failures != 0) {
     return 1;

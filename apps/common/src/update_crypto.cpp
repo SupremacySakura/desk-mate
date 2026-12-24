@@ -1,4 +1,5 @@
 #include "deskmate/platform/update_crypto.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -167,7 +168,7 @@ std::array<std::uint8_t, 32> sha256(
 bool sha256_file(const std::string& path,
                  std::array<std::uint8_t, 32>& out_hash,
                  std::uint64_t& out_size) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(utf8_to_fs_path(path), std::ios::binary);
   if (!in.is_open()) {
     return false;
   }

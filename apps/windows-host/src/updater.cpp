@@ -2,6 +2,7 @@
 
 #include "deskmate/platform/update_crypto.hpp"
 #include "deskmate/platform/update_manifest.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1471,13 +1472,13 @@ bool parse_apply_update_args(int argc, const char* const* argv,
         error_out = "缺少 --src 目录参数";
         return false;
       }
-      out.src_dir = std::filesystem::path(argv[++i]);
+      out.src_dir = deskmate::platform::utf8_to_fs_path(argv[++i]);
     } else if (arg == "--dst") {
       if (i + 1 >= argc || argv[i + 1] == nullptr) {
         error_out = "缺少 --dst 目录参数";
         return false;
       }
-      out.dst_dir = std::filesystem::path(argv[++i]);
+      out.dst_dir = deskmate::platform::utf8_to_fs_path(argv[++i]);
     } else if (arg == "--version") {
       if (i + 1 >= argc || argv[i + 1] == nullptr) {
         error_out = "缺少 --version 参数";
@@ -1513,7 +1514,7 @@ bool parse_apply_update_args(int argc, const char* const* argv,
         error_out = "缺少 --error-file 参数";
         return false;
       }
-      out.error_file = std::filesystem::path(argv[++i]);
+      out.error_file = deskmate::platform::utf8_to_fs_path(argv[++i]);
     } else {
       error_out = "不支持的参数: " + std::string(arg);
       return false;

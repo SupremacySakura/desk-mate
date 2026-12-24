@@ -1,4 +1,5 @@
 #include "deskmate/windows/window_snapback.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -820,7 +821,8 @@ bool WindowSnapbackStore::load() {
   if (storage_path_.empty()) {
     return false;
   }
-  std::ifstream in(storage_path_, std::ios::binary);
+  std::ifstream in(deskmate::platform::utf8_to_fs_path(storage_path_),
+                   std::ios::binary);
   if (!in.is_open()) {
     return false;
   }
@@ -887,7 +889,11 @@ bool WindowSnapbackStore::save() const {
     return false;
   }
   std::error_code ec;
-  const std::filesystem::path target(storage_path_);
+  const std::filesystem::path target =
+      deskmate::platform::utf8_to_fs_path(storage_path_);
+  if (target.empty()) {
+    return false;
+  }
   if (target.has_parent_path()) {
     std::filesystem::create_directories(target.parent_path(), ec);
   }
@@ -935,7 +941,8 @@ bool WindowSnapbackStore::save() const {
   out << "  ]\n}\n";
 
   const std::string text = out.str();
-  const std::filesystem::path tmp_path = target.string() + ".tmp";
+  const std::filesystem::path tmp_path =
+      deskmate::platform::append_fs_suffix(target, ".tmp");
   {
     std::ofstream file(tmp_path, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) {

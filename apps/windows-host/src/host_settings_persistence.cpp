@@ -1,6 +1,7 @@
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/studio_ui_model.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -388,7 +389,8 @@ SettingsStore::SettingsStore(std::string storage_path)
 }
 
 bool SettingsStore::load() {
-  std::ifstream in(storage_path_, std::ios::binary);
+  std::ifstream in(deskmate::platform::utf8_to_fs_path(storage_path_),
+                   std::ios::binary);
   if (!in.is_open()) {
     return false;
   }
@@ -543,7 +545,11 @@ bool SettingsStore::load() {
 
 bool SettingsStore::save() const {
   std::error_code ec;
-  const std::filesystem::path target(storage_path_);
+  const std::filesystem::path target =
+      deskmate::platform::utf8_to_fs_path(storage_path_);
+  if (target.empty()) {
+    return false;
+  }
   if (target.has_parent_path()) {
     std::filesystem::create_directories(target.parent_path(), ec);
   }
@@ -669,7 +675,7 @@ bool SettingsStore::save() const {
   }
   out << "  ]\n}\n";
 
-  std::ofstream file(storage_path_, std::ios::binary | std::ios::trunc);
+  std::ofstream file(target, std::ios::binary | std::ios::trunc);
   if (!file.is_open()) {
     return false;
   }

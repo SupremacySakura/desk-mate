@@ -1,4 +1,5 @@
 #include "deskmate/windows/window_snapback.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -294,8 +295,10 @@ std::string WindowSnapbackManager::default_storage_path_for_settings(
   if (settings_path.empty()) {
     return {};
   }
-  const std::filesystem::path p(settings_path);
-  return (p.parent_path() / "window-snapback-v1.json").string();
+  const std::filesystem::path p =
+      deskmate::platform::utf8_to_fs_path(settings_path);
+  return deskmate::platform::fs_path_to_utf8(p.parent_path() /
+                                             "window-snapback-v1.json");
 }
 
 void WindowSnapbackManager::capture_before_destroy(

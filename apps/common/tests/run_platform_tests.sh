@@ -183,10 +183,14 @@ if [[ -z "$LIBUSB_INC" ]]; then
 fi
 if [[ -n "$LIBUSB_INC" && -f "$LIBUSB_INC/libusb-1.0/libusb.h" ]]; then
   echo "==> windows-host real-libusb syntax check ($LIBUSB_INC)"
+  LIBUSB_ISYSTEM_ARGS=()
+  if [[ "$LIBUSB_INC" != "/usr/include" ]]; then
+    LIBUSB_ISYSTEM_ARGS=(-isystem "$LIBUSB_INC")
+  fi
   for src in "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
              "$ROOT/apps/windows-host/src/libusb_transport.cpp"; do
     "$CXX" "${FLAGS[@]}" -fsyntax-only -DDESKMATE_HAVE_LIBUSB=1 \
-      -isystem "$LIBUSB_INC" \
+      "${LIBUSB_ISYSTEM_ARGS[@]}" \
       -I"$ROOT/apps/windows-host/include" \
       "${INCLUDES[@]}" \
       "$src"

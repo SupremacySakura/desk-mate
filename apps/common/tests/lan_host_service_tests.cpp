@@ -5,6 +5,7 @@
 #include "deskmate/lan_video.hpp"
 #include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/platform/lan_socket.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 #include "deskmate/session.hpp"
 
 #include <array>
@@ -2584,6 +2585,42 @@ void test_parse_proc_net_arp_usb_peers() {
   CHECK(parse_proc_net_arp_usb_peers("", local_ifaces).empty());
 }
 
+void test_lan_identity_store_unicode_paths() {
+  using namespace deskmate::platform;
+  std::error_code ec;
+  const std::filesystem::path base_dir =
+      std::filesystem::temp_directory_path(ec) /
+      utf8_to_fs_path("deskmate_中文用户_张三") /
+      utf8_to_fs_path("配置目录");
+  std::filesystem::remove_all(base_dir.parent_path(), ec);
+
+  const std::string trust_path = fs_path_to_utf8(base_dir / "lan_trust.json");
+  CHECK(!trust_path.empty());
+
+  LanIdentityStore store;
+  CHECK(store.load_or_create(trust_path));
+  CHECK(store.is_loaded());
+  CHECK(store.last_error().empty());
+  CHECK(std::filesystem::exists(utf8_to_fs_path(trust_path), ec));
+
+  deskmate::lan::LanPeerIdentity peer{};
+  peer.device_name = "华为平板 Pro";
+  peer.platform = deskmate::protocol::ClientPlatform::Android;
+  peer.ed25519_public.fill(0x5AU);
+  peer.fingerprint =
+      deskmate::lan::compute_device_fingerprint(peer.ed25519_public);
+  CHECK(store.trust_device(peer, 1798000000));
+  CHECK(store.last_error().empty());
+
+  LanIdentityStore reloaded;
+  CHECK(reloaded.load_or_create(trust_path));
+  CHECK(reloaded.host_fingerprint() == store.host_fingerprint());
+  CHECK(reloaded.trusted_count() == 1);
+  CHECK(reloaded.is_trusted(peer.ed25519_public));
+
+  std::filesystem::remove_all(base_dir.parent_path(), ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2604,6 +2641,7 @@ int main() {
   test_stream_change_first_client_fallback_flag_isolated();
   test_usb_network_detection_and_v2_interleaved_parity_accounting();
   test_parse_proc_net_arp_usb_peers();
+  test_lan_identity_store_unicode_paths();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

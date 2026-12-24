@@ -62,6 +62,7 @@ class LanIdentityStore {
 
   [[nodiscard]] bool is_loaded() const noexcept;
   [[nodiscard]] std::string storage_path() const;
+  [[nodiscard]] std::string last_error() const;
 
   [[nodiscard]] std::array<std::uint8_t, deskmate::lan::kEd25519SeedSize>
   host_seed() const;
@@ -91,6 +92,7 @@ class LanIdentityStore {
       host_public_{};
   std::string host_fingerprint_;
   std::vector<TrustedLanDevice> trusted_devices_;
+  mutable std::string last_error_;
 };
 
 // Manages 6-digit one-time PIN (with 5-attempt lockout) and 128-bit one-time

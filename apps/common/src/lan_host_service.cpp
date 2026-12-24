@@ -1,6 +1,8 @@
 #include "deskmate/platform/lan_host_service.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -413,10 +415,12 @@ bool LanIdentityStore::load_or_create(const std::string& path) {
   std::lock_guard<std::mutex> lock(mutex_);
   path_ = path;
   loaded_ = false;
+  last_error_.clear();
   trusted_devices_.clear();
 
   if (!path_.empty()) {
-    std::ifstream in(path_, std::ios::binary);
+    const std::filesystem::path file_path = utf8_to_fs_path(path_);
+    std::ifstream in(file_path, std::ios::binary);
     if (in.is_open()) {
       std::ostringstream ss;
       ss << in.rdbuf();
@@ -530,6 +534,7 @@ bool LanIdentityStore::load_or_create(const std::string& path) {
 
   // Generate fresh Ed25519 identity.
   if (!fill_os_random(host_seed_)) {
+    last_error_ = "fill_os_random failed";
     return false;
   }
   deskmate::lan::ed25519_derive_public_key(host_seed_, host_public_);
@@ -548,13 +553,23 @@ bool LanIdentityStore::save() const {
 
 bool LanIdentityStore::save_locked() const {
   if (!loaded_ || path_.empty()) {
+    last_error_ = !loaded_ ? "store not loaded" : "empty storage path";
     return false;
   }
 
   std::error_code ec;
-  const std::filesystem::path file_path(path_);
+  const std::filesystem::path file_path = utf8_to_fs_path(path_);
+  if (file_path.empty()) {
+    last_error_ = "invalid storage path";
+    return false;
+  }
   if (file_path.has_parent_path()) {
     std::filesystem::create_directories(file_path.parent_path(), ec);
+    if (ec) {
+      last_error_ = "create_directories failed: " + ec.message() +
+                    " (code=" + std::to_string(ec.value()) + ")";
+      return false;
+    }
   }
 
   const std::string seed_hex = deskmate::lan::hex_encode(host_seed_);
@@ -585,36 +600,45 @@ bool LanIdentityStore::save_locked() const {
   }
   out << "]\n}\n";
 
-  const std::string tmp_path = path_ + ".tmp";
+  const std::filesystem::path tmp_path = append_fs_suffix(file_path, ".tmp");
   {
+    errno = 0;
     std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) {
+      last_error_ =
+          "open temp file failed (errno=" + std::to_string(errno) + ")";
       return false;
     }
     const std::string payload = out.str();
     f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     f.flush();
     if (!f.good()) {
+      last_error_ =
+          "write temp file failed (errno=" + std::to_string(errno) + ")";
       return false;
     }
   }
 #if !defined(_WIN32)
   (void)::chmod(tmp_path.c_str(), 0600);
 #endif
+  ec.clear();
   std::filesystem::rename(tmp_path, file_path, ec);
   if (ec) {
-    // Windows rename fails if destination exists; fall back to copy/replace.
+    // Windows rename fails if destination exists; fall back to remove + rename.
     std::error_code rm_ec;
     std::filesystem::remove(file_path, rm_ec);
     ec.clear();
     std::filesystem::rename(tmp_path, file_path, ec);
     if (ec) {
+      last_error_ = "rename failed: " + ec.message() +
+                    " (code=" + std::to_string(ec.value()) + ")";
       return false;
     }
   }
 #if !defined(_WIN32)
-  (void)::chmod(path_.c_str(), 0600);
+  (void)::chmod(file_path.c_str(), 0600);
 #endif
+  last_error_.clear();
   return true;
 }
 
@@ -626,6 +650,11 @@ bool LanIdentityStore::is_loaded() const noexcept {
 std::string LanIdentityStore::storage_path() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return path_;
+}
+
+std::string LanIdentityStore::last_error() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return last_error_;
 }
 
 std::array<std::uint8_t, deskmate::lan::kEd25519SeedSize>

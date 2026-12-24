@@ -1,5 +1,6 @@
 #include "deskmate/platform/update_crypto.hpp"
 #include "deskmate/platform/update_manifest.hpp"
+#include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -80,6 +81,26 @@ void test_sha256_and_sha512() {
   CHECK(fsize == 3);
   CHECK(fh == abc256);
   std::remove(tmp.c_str());
+
+  // Chinese / non-ASCII UTF-8 file path hashing check
+  std::error_code ec;
+  const std::filesystem::path cn_dir =
+      std::filesystem::temp_directory_path(ec) /
+      deskmate::platform::utf8_to_fs_path("deskmate_中文目录_更新测试");
+  std::filesystem::remove_all(cn_dir, ec);
+  std::filesystem::create_directories(cn_dir, ec);
+  const std::filesystem::path cn_file =
+      cn_dir / deskmate::platform::utf8_to_fs_path("桌伴副屏安装包.zip");
+  {
+    std::ofstream f(cn_file, std::ios::binary);
+    f.write("abc", 3);
+  }
+  fh = {};
+  fsize = 0;
+  CHECK(sha256_file(deskmate::platform::fs_path_to_utf8(cn_file), fh, fsize));
+  CHECK(fsize == 3);
+  CHECK(fh == abc256);
+  std::filesystem::remove_all(cn_dir, ec);
 }
 
 void test_ed25519_rfc8032_vectors() {
