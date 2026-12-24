@@ -1205,10 +1205,19 @@ bool TcpByteIo::connect(
       const int slice_ms = static_cast<int>(
           std::clamp<std::int64_t>(remaining_ms, 1, 50));
 #if defined(_WIN32)
-      WSAPOLLFD pfd{};
-      pfd.fd = static_cast<SOCKET>(fd);
-      pfd.events = POLLOUT;
-      const int pr = ::WSAPoll(&pfd, 1, slice_ms);
+      // Use select() with both writefds and exceptfds for non-blocking connect()
+      // on Windows: WSAPoll has well-known quirks reporting failed connects
+      // (WSAECONNREFUSED), whereas select() reliably signals exceptfds.
+      fd_set write_fds;
+      fd_set except_fds;
+      FD_ZERO(&write_fds);
+      FD_ZERO(&except_fds);
+      FD_SET(static_cast<SOCKET>(fd), &write_fds);
+      FD_SET(static_cast<SOCKET>(fd), &except_fds);
+      timeval tv{};
+      tv.tv_sec = slice_ms / 1000;
+      tv.tv_usec = (slice_ms % 1000) * 1000;
+      const int pr = ::select(0, nullptr, &write_fds, &except_fds, &tv);
       if (pr < 0) {
         if (is_interrupted_error()) {
           continue;
@@ -1235,7 +1244,7 @@ bool TcpByteIo::connect(
         close_native_socket(fd);
         return false;
       }
-      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      if (FD_ISSET(static_cast<SOCKET>(fd), &except_fds)) {
         set_connect_error_detail(out_error_detail, "tcp_connect_failed");
         close_native_socket(fd);
         return false;

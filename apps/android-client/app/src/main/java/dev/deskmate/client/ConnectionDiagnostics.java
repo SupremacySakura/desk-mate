@@ -38,6 +38,9 @@ final class ConnectionDiagnostics {
         long waitingElapsedMs;
         boolean isPhone;
         String hostLabel = "尚未连接";
+        String activeTransport = "";
+        boolean lanIsUsbIp;
+        boolean clientSupportsHevc444;
         String activeCodec = "";
         String activeResolution = "";
         int fps;
@@ -407,6 +410,16 @@ final class ConnectionDiagnostics {
         sb.append("SessionStage: ").append(s.sessionStage.isEmpty() ? "none" : s.sessionStage)
           .append(", FrameReady: ").append(s.frameReady).append("\n");
         sb.append("Host: ").append(s.hostLabel).append("\n");
+        if (s.activeTransport != null && !s.activeTransport.isEmpty()) {
+            sb.append("Transport: ").append(LanClientPolicy.formatTransportLabel(s.activeTransport))
+              .append(" (").append(s.activeTransport);
+            if (s.lanIsUsbIp) {
+                sb.append(", usbIp=true");
+            }
+            sb.append(")\n");
+        }
+        sb.append("Capabilities: hevc444=")
+          .append(s.clientSupportsHevc444 ? "supported" : "unsupported").append("\n");
         sb.append("Stream: codec=").append(codec).append(", res=").append(res)
           .append(", fps=").append(s.fps)
           .append(", bitrate=").append(String.format(Locale.US, "%.1f", s.bitrateMbps)).append("Mbps\n");

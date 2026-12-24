@@ -817,6 +817,114 @@ void test_live_engine_text_input_fifo_and_teardown() {
   CHECK(!engine.send_text_input("after_stop"));
 }
 
+void test_hevc444_discovery_and_three_tier_arbitration() {
+  deskmate::android::ClientEngine engine;
+  CHECK(!engine.snapshot().client_supports_hevc_444);
+  engine.set_client_hevc444_support(true);
+  CHECK(engine.snapshot().client_supports_hevc_444);
+  engine.set_client_hevc444_support(false);
+  CHECK(!engine.snapshot().client_supports_hevc_444);
+
+  // Discovery JSON with extra_ifaces_json (private USB interface + ignored public IP).
+  const std::string disc = deskmate::android::ClientEngine::discover_lan_hosts_json(
+      150,
+      "[{\"name\":\"rndis0\",\"ip\":\"192.168.42.129\",\"mask\":\"255.255.255.0\"},"
+      "{\"name\":\"wan0\",\"ip\":\"8.8.8.8\",\"mask\":\"255.255.255.0\"}]");
+  CHECK(!disc.empty() && disc.front() == '[' && disc.back() == ']');
+
+  // Spin up an active streaming USB session to test 3-tier arbitration.
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.start();
+
+  ANativeWindow fake_window;
+  std::string err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, err));
+
+  bool sent_idr = false;
+  const bool streaming = pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  });
+  CHECK(streaming);
+
+  // Tier 1: Background/non-preempting Wi-Fi LAN must be rejected with usb_active.
+  deskmate::platform::LanConnectRequest lan_req{};
+  lan_req.host_ip = "192.168.250.250";
+  lan_req.tcp_port = 19820;
+  lan_req.connect_timeout_ms = 200;
+  err.clear();
+  CHECK(!engine.start_lan(lan_req, "", &fake_window, 1920, 1200, 60, err,
+                          /*allow_preempt_usb=*/false,
+                          /*target_is_usb_ip_hint=*/false));
+  CHECK(err == "usb_active");
+  CHECK(engine.snapshot().lan_error == "usb_active");
+  CHECK(engine.running());
+
+  // Tier 2: Explicit user-initiated LAN (allow_preempt_usb=true) preempts USB,
+  // and protects against unsolicited USB AOA attach while active.
+  host_io.cancel();
+  ::shutdown(sv[1], SHUT_RDWR);
+  err.clear();
+  // Use a local non-routable private IP with a longer connect timeout so the
+  // LAN worker stays active long enough to verify unsolicited AOA rejection.
+  lan_req.host_ip = "10.255.255.1";
+  lan_req.connect_timeout_ms = 2000;
+  CHECK(engine.start_lan(lan_req, "/tmp/deskmate_test_id_nonexistent_dir/id.json",
+                         &fake_window, 1920, 1200, 60, err,
+                         /*allow_preempt_usb=*/true,
+                         /*target_is_usb_ip_hint=*/false));
+  // Note: if store.load_or_create fails fast on missing dir, use /tmp file.
+  engine.stop_lan();
+
+  const std::string store_path =
+      "/tmp/deskmate_android_arb_test_" + std::to_string(::getpid()) + ".json";
+  lan_req.host_ip = "10.255.255.1";
+  lan_req.connect_timeout_ms = 3000;
+  err.clear();
+  CHECK(engine.start_lan(lan_req, store_path, &fake_window, 1920, 1200, 60, err,
+                         /*allow_preempt_usb=*/true,
+                         /*target_is_usb_ip_hint=*/true));
+  CHECK(engine.lan_running());
+  CHECK(engine.snapshot().lan_is_usb_ip);
+
+  // Unsolicited AOA attach while USB-IP / user-initiated LAN is active must be rejected.
+  err.clear();
+  CHECK(!engine.start(sv[0], &fake_window, 1920, 1200, 60, err));
+  CHECK(err == "usb_ip_active");
+  CHECK(engine.lan_running());
+
+  engine.stop_lan();
+  CHECK(!engine.lan_running());
+  CHECK(!engine.snapshot().lan_is_usb_ip);
+  CHECK(engine.snapshot().transport == "none");
+
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+  ::unlink(store_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -826,6 +934,7 @@ int main() {
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();
   test_live_engine_text_input_fifo_and_teardown();
+  test_hevc444_discovery_and_three_tier_arbitration();
   if (failures != 0) {
     std::fprintf(stderr, "%d Android drawing tablet engine test(s) failed\n",
                  failures);

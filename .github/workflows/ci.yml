@@ -164,6 +164,13 @@ jobs:
           echo "==> aapt2 dump badging"
           "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -5
 
+      - name: Upload packaged APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskmate-android-apk
+          path: apps/android-client/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
+
   windows-host:
     name: Windows Host (compile check)
     runs-on: windows-latest

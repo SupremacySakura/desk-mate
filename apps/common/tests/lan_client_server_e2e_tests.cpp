@@ -8,6 +8,13 @@
 #include "deskmate/platform/lan_socket.hpp"
 #include "deskmate/session.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -2109,14 +2116,28 @@ void test_tailscale_adaptive_params_and_connect_errors() {
 
   // Error code mapping coverage.
   CHECK(format_tcp_connect_error(0) == "tcp_connect_failed");
+#if defined(_WIN32)
+  CHECK(format_tcp_connect_error(WSAECONNREFUSED) == "connect_refused");
+  CHECK(format_tcp_connect_error(WSAENETUNREACH) == "connect_unreachable");
+  CHECK(format_tcp_connect_error(WSAEHOSTUNREACH) == "connect_unreachable");
+  CHECK(format_tcp_connect_error(WSAEACCES) == "connect_permission_denied");
+  CHECK(format_tcp_connect_error(WSAETIMEDOUT) == "connect_timeout");
+#else
   CHECK(format_tcp_connect_error(ECONNREFUSED) == "connect_refused");
   CHECK(format_tcp_connect_error(ENETUNREACH) == "connect_unreachable");
   CHECK(format_tcp_connect_error(EHOSTUNREACH) == "connect_unreachable");
   CHECK(format_tcp_connect_error(EACCES) == "connect_permission_denied");
   CHECK(format_tcp_connect_error(EPERM) == "connect_permission_denied");
+#endif
   CHECK(format_tcp_connect_error(999) == "connect_error_999");
 
   // Real loopback refused port produces connect_refused from both TcpByteIo and LanClientSession.
+  // Windows loopback retries SYN for ~2s before raising WSAECONNREFUSED, so allow 3500ms there.
+#if defined(_WIN32)
+  constexpr int kClosedPortTimeoutMs = 3500;
+#else
+  constexpr int kClosedPortTimeoutMs = 1000;
+#endif
   std::uint16_t closed_port = 0;
   {
     TcpListener probe;
@@ -2129,7 +2150,7 @@ void test_tailscale_adaptive_params_and_connect_errors() {
     TcpByteIo tcp;
     std::string detail;
     const bool ok = TcpByteIo::connect("127.0.0.1", closed_port, tcp, true,
-                                       1000, nullptr, nullptr, &detail);
+                                       kClosedPortTimeoutMs, nullptr, nullptr, &detail);
     CHECK(!ok);
     CHECK(detail == "connect_refused");
   }
@@ -2154,7 +2175,7 @@ void test_tailscale_adaptive_params_and_connect_errors() {
     req.tcp_port = closed_port;
     req.pin = "123456";
     req.allow_loopback = true;
-    req.connect_timeout_ms = 1000;
+    req.connect_timeout_ms = kClosedPortTimeoutMs;
     CHECK(session.connect(req) == LanClientError::ConnectFailed);
     CHECK(session.stats().last_error_detail == "connect_refused");
     std::filesystem::remove(store_path, ec);

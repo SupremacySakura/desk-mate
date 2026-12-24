@@ -2005,6 +2005,7 @@ void test_parsec_failed_display_survives_disconnect_and_reconnects() {
         }
         return monitor;
       },
+      .capture_snapshot = {},
   };
   VirtualDisplayManager manager;
   VirtualDisplayManagerTestAccess::use_driver(manager, hooks);
@@ -2101,6 +2102,7 @@ void test_mtt_failed_cleanup_preserves_count_after_resume() {
         }
         return monitor;
       },
+      .capture_snapshot = {},
   };
   VirtualDisplayManager manager;
   VirtualDisplayManagerTestAccess::use_driver(manager, hooks);

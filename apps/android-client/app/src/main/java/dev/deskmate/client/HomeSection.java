@@ -56,11 +56,21 @@ final class HomeSection {
         final String addressLine;
         final String statusLine;
         final boolean isRecentRecord;
+        final boolean isUsbIp;
 
         PcCardItem(String id, String name, String os, String channel,
                    String ip, int port, String fingerprint,
                    boolean online, boolean paired, boolean activeSession,
                    String addressLine, String statusLine, boolean isRecentRecord) {
+            this(id, name, os, channel, ip, port, fingerprint,
+                online, paired, activeSession, addressLine, statusLine, isRecentRecord, false);
+        }
+
+        PcCardItem(String id, String name, String os, String channel,
+                   String ip, int port, String fingerprint,
+                   boolean online, boolean paired, boolean activeSession,
+                   String addressLine, String statusLine, boolean isRecentRecord,
+                   boolean isUsbIp) {
             this.id = id;
             this.name = name;
             this.os = os;
@@ -74,6 +84,7 @@ final class HomeSection {
             this.addressLine = addressLine != null ? addressLine : "";
             this.statusLine = statusLine != null ? statusLine : "";
             this.isRecentRecord = isRecentRecord;
+            this.isUsbIp = isUsbIp;
         }
     }
 
@@ -89,6 +100,7 @@ final class HomeSection {
         String pcName = "桌伴电脑主机";
         String activeModeId = "";
         String activeTransport = "none"; // "usb" | "lan" | "none"
+        boolean lanIsUsbIp;
         String refreshSummary = "自动";
         boolean threeFingerEnabled = true;
         boolean macFourFingerEnabled = true;
@@ -358,7 +370,8 @@ final class HomeSection {
         metaRow.setGravity(Gravity.CENTER_VERTICAL);
 
         final TextView chBadge = new TextView(activity);
-        chBadge.setText("usb".equals(pc.channel) ? "USB" : "LAN");
+        chBadge.setText(pc.isUsbIp ? "USB 共享网络" : ("usb".equals(pc.channel) ? "USB" : "LAN"));
+        chBadge.setSingleLine(true);
         chBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         chBadge.setTypeface(Typeface.DEFAULT_BOLD);
         chBadge.setTextColor(palette.accentDeep);
@@ -1011,7 +1024,9 @@ final class HomeSection {
 
         final String channelText = "usb".equals(state.activeTransport)
             ? "USB 直连"
-            : ("lan".equals(state.activeTransport) ? "局域网 Wi-Fi" : "待连接");
+            : ("lan".equals(state.activeTransport)
+                ? (state.lanIsUsbIp ? "USB 共享网络" : "局域网 Wi-Fi")
+                : "待连接");
         final String fpsStr = state.fps > 0 ? (" · " + state.fps + "Hz") : "";
         final String resStr = !TextUtils.isEmpty(state.refreshSummary)
             ? (" · " + state.refreshSummary) : "";

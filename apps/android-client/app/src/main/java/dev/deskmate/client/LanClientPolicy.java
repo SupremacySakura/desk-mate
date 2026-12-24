@@ -22,6 +22,7 @@ final class LanClientPolicy {
     static final int FEC_AUTO = 0;
     static final int FEC_OFF = 1;
     static final int FEC_HIGH = 2;
+    static final long HOST_TTL_MS = 12_000L;
 
     static final class ParsedPairingUri {
         final boolean valid;
@@ -57,10 +58,17 @@ final class LanClientPolicy {
         final boolean online;
         final boolean trusted;
         final long lastSeenMs;
+        final boolean isUsbIp;
 
         LanHostEntry(String ip, int port, String hostName, String osTag,
                      String fingerprint, boolean online, boolean trusted,
                      long lastSeenMs) {
+            this(ip, port, hostName, osTag, fingerprint, online, trusted, lastSeenMs, false);
+        }
+
+        LanHostEntry(String ip, int port, String hostName, String osTag,
+                     String fingerprint, boolean online, boolean trusted,
+                     long lastSeenMs, boolean isUsbIp) {
             this.ip = ip != null ? ip.trim() : "";
             this.port = port > 0 && port <= 65535 ? port : DEFAULT_TCP_PORT;
             this.hostName = (hostName != null && !hostName.trim().isEmpty())
@@ -70,6 +78,163 @@ final class LanClientPolicy {
             this.online = online;
             this.trusted = trusted;
             this.lastSeenMs = lastSeenMs;
+            this.isUsbIp = isUsbIp;
+        }
+    }
+
+    /**
+     * Pure-Java 12-second TTL anti-flicker discovery cache with USB-IP priority
+     * and immediate stale IP eviction on connection failure.
+     */
+    static final class LanDiscoveryCache {
+        private static final class CachedEntry {
+            LanHostEntry host;
+            long seenAtMs;
+
+            CachedEntry(LanHostEntry host, long seenAtMs) {
+                this.host = host;
+                this.seenAtMs = seenAtMs;
+            }
+        }
+
+        private final Map<String, CachedEntry> entries = new LinkedHashMap<>();
+
+        synchronized List<LanHostEntry> update(List<LanHostEntry> freshHosts, long nowMs) {
+            final Map<String, LanHostEntry> batch = new LinkedHashMap<>();
+            if (freshHosts != null) {
+                for (final LanHostEntry entry : freshHosts) {
+                    if (entry == null || !entry.online) {
+                        continue;
+                    }
+                    if (!entry.ip.isEmpty() && !isPrivateLanAddress(entry.ip, false)) {
+                        continue;
+                    }
+                    final String key = hostKey(entry);
+                    if (key.isEmpty()) {
+                        continue;
+                    }
+                    final LanHostEntry prev = batch.get(key);
+                    if (prev == null) {
+                        batch.put(key, entry);
+                    } else {
+                        batch.put(key, mergePair(prev, entry));
+                    }
+                }
+            }
+
+            for (final Map.Entry<String, LanHostEntry> item : batch.entrySet()) {
+                final String key = item.getKey();
+                final LanHostEntry incoming = item.getValue();
+                final CachedEntry existing = entries.get(key);
+                if (existing != null
+                        && existing.host.isUsbIp
+                        && !incoming.isUsbIp
+                        && (nowMs - existing.seenAtMs) <= HOST_TTL_MS) {
+                    // Never downgrade an active USB-IP host to Wi-Fi while within TTL.
+                    final String name = (!existing.host.hostName.isEmpty()
+                        && !existing.host.hostName.equals(existing.host.ip))
+                        ? existing.host.hostName : incoming.hostName;
+                    final String os = !"desktop".equals(existing.host.osTag)
+                        ? existing.host.osTag : incoming.osTag;
+                    final String fp = !existing.host.fingerprint.isEmpty()
+                        ? existing.host.fingerprint : incoming.fingerprint;
+                    existing.host = new LanHostEntry(
+                        existing.host.ip,
+                        existing.host.port,
+                        name,
+                        os,
+                        fp,
+                        true,
+                        existing.host.trusted || incoming.trusted,
+                        Math.max(existing.host.lastSeenMs, incoming.lastSeenMs),
+                        true);
+                    continue;
+                }
+                entries.put(key, new CachedEntry(incoming, nowMs));
+            }
+
+            final List<String> expiredKeys = new ArrayList<>();
+            for (final Map.Entry<String, CachedEntry> item : entries.entrySet()) {
+                if (batch.containsKey(item.getKey())) {
+                    continue;
+                }
+                if ((nowMs - item.getValue().seenAtMs) > HOST_TTL_MS) {
+                    expiredKeys.add(item.getKey());
+                }
+            }
+            for (final String k : expiredKeys) {
+                entries.remove(k);
+            }
+            return sortedSnapshotLocked();
+        }
+
+        synchronized List<LanHostEntry> upsert(LanHostEntry host, long nowMs) {
+            if (host != null && host.online
+                    && (host.ip.isEmpty() || isPrivateLanAddress(host.ip, false))) {
+                final String key = hostKey(host);
+                if (!key.isEmpty()) {
+                    final CachedEntry existing = entries.get(key);
+                    if (existing != null && existing.host.isUsbIp && !host.isUsbIp
+                            && (nowMs - existing.seenAtMs) <= HOST_TTL_MS) {
+                        existing.host = mergePair(existing.host, host);
+                    } else {
+                        entries.put(key, new CachedEntry(host, nowMs));
+                    }
+                }
+            }
+            return sortedSnapshotLocked();
+        }
+
+        synchronized boolean evictIp(String rawIp) {
+            return evictHost(rawIp, "");
+        }
+
+        synchronized boolean evictHost(String rawIp, String rawFingerprint) {
+            final String ip = rawIp != null ? rawIp.trim() : "";
+            final String fp = rawFingerprint != null ? rawFingerprint.trim() : "";
+            if (ip.isEmpty() && fp.isEmpty()) {
+                return false;
+            }
+            final List<String> toRemove = new ArrayList<>();
+            for (final Map.Entry<String, CachedEntry> item : entries.entrySet()) {
+                final LanHostEntry h = item.getValue().host;
+                final boolean ipMatch = !ip.isEmpty() && h.ip.equalsIgnoreCase(ip);
+                final boolean fpMatch = !fp.isEmpty() && !h.fingerprint.isEmpty()
+                    && h.fingerprint.equalsIgnoreCase(fp);
+                if (ipMatch || fpMatch) {
+                    toRemove.add(item.getKey());
+                }
+            }
+            for (final String k : toRemove) {
+                entries.remove(k);
+            }
+            return !toRemove.isEmpty();
+        }
+
+        synchronized List<LanHostEntry> snapshot(long nowMs) {
+            final List<String> expiredKeys = new ArrayList<>();
+            for (final Map.Entry<String, CachedEntry> item : entries.entrySet()) {
+                if ((nowMs - item.getValue().seenAtMs) > HOST_TTL_MS) {
+                    expiredKeys.add(item.getKey());
+                }
+            }
+            for (final String k : expiredKeys) {
+                entries.remove(k);
+            }
+            return sortedSnapshotLocked();
+        }
+
+        synchronized void clear() {
+            entries.clear();
+        }
+
+        private List<LanHostEntry> sortedSnapshotLocked() {
+            final List<LanHostEntry> out = new ArrayList<>(entries.size());
+            for (final CachedEntry item : entries.values()) {
+                out.add(item.host);
+            }
+            sortHosts(out);
+            return out;
         }
     }
 
@@ -581,11 +746,19 @@ final class LanClientPolicy {
         mergeInto(byKey, trustedHosts);
 
         final List<LanHostEntry> out = new ArrayList<>(byKey.values());
+        sortHosts(out);
+        return out;
+    }
+
+    private static void sortHosts(List<LanHostEntry> out) {
         Collections.sort(out, new Comparator<LanHostEntry>() {
             @Override
             public int compare(LanHostEntry a, LanHostEntry b) {
                 if (a.online != b.online) {
                     return a.online ? -1 : 1;
+                }
+                if (a.isUsbIp != b.isUsbIp) {
+                    return a.isUsbIp ? -1 : 1;
                 }
                 if (a.trusted != b.trusted) {
                     return a.trusted ? -1 : 1;
@@ -597,7 +770,41 @@ final class LanClientPolicy {
                 return a.ip.compareTo(b.ip);
             }
         });
-        return out;
+    }
+
+    private static LanHostEntry mergePair(LanHostEntry existing, LanHostEntry entry) {
+        final boolean existingOnlineUsb = existing.online && existing.isUsbIp;
+        final boolean entryOnlineUsb = entry.online && entry.isUsbIp;
+        final String ip;
+        final int port;
+        final boolean isUsbIp;
+        if (entryOnlineUsb && !existingOnlineUsb) {
+            ip = !entry.ip.isEmpty() ? entry.ip : existing.ip;
+            port = entry.port;
+            isUsbIp = true;
+        } else if (existingOnlineUsb && !entryOnlineUsb) {
+            ip = !existing.ip.isEmpty() ? existing.ip : entry.ip;
+            port = existing.port;
+            isUsbIp = true;
+        } else {
+            ip = !existing.ip.isEmpty() ? existing.ip : entry.ip;
+            port = existing.online ? existing.port
+                : (entry.online ? entry.port : existing.port);
+            isUsbIp = existing.isUsbIp || entry.isUsbIp;
+        }
+        final String name = (!existing.hostName.isEmpty()
+            && !existing.hostName.equals(existing.ip))
+            ? existing.hostName : entry.hostName;
+        final String os = !"desktop".equals(existing.osTag)
+            ? existing.osTag : entry.osTag;
+        final String fp = !existing.fingerprint.isEmpty()
+            ? existing.fingerprint : entry.fingerprint;
+        return new LanHostEntry(
+            ip, port, name, os, fp,
+            existing.online || entry.online,
+            existing.trusted || entry.trusted,
+            Math.max(existing.lastSeenMs, entry.lastSeenMs),
+            isUsbIp);
     }
 
     private static void mergeInto(Map<String, LanHostEntry> byKey,
@@ -620,21 +827,7 @@ final class LanClientPolicy {
             if (existing == null) {
                 byKey.put(key, entry);
             } else {
-                final String ip = !existing.ip.isEmpty() ? existing.ip : entry.ip;
-                final int port = existing.online ? existing.port
-                    : (entry.online ? entry.port : existing.port);
-                final String name = (!existing.hostName.isEmpty()
-                    && !existing.hostName.equals(existing.ip))
-                    ? existing.hostName : entry.hostName;
-                final String os = !"desktop".equals(existing.osTag)
-                    ? existing.osTag : entry.osTag;
-                final String fp = !existing.fingerprint.isEmpty()
-                    ? existing.fingerprint : entry.fingerprint;
-                byKey.put(key, new LanHostEntry(
-                    ip, port, name, os, fp,
-                    existing.online || entry.online,
-                    existing.trusted || entry.trusted,
-                    Math.max(existing.lastSeenMs, entry.lastSeenMs)));
+                byKey.put(key, mergePair(existing, entry));
             }
         }
     }
@@ -649,21 +842,117 @@ final class LanClientPolicy {
         return "";
     }
 
+    static boolean isUsbInterfaceName(String name) {
+        if (name == null) {
+            return false;
+        }
+        final String lower = name.trim().toLowerCase(Locale.US);
+        if (lower.isEmpty()) {
+            return false;
+        }
+        return lower.contains("rndis")
+            || lower.contains("usb")
+            || lower.contains("ncm")
+            || lower.contains("ecm")
+            || lower.contains("tether")
+            || lower.contains("feth")
+            || lower.contains("hisi");
+    }
+
+    static String prefixLengthToNetmask(int prefixLength) {
+        if (prefixLength < 1 || prefixLength > 32) {
+            return "";
+        }
+        final int mask = prefixLength == 32 ? 0xFFFFFFFF : (0xFFFFFFFF << (32 - prefixLength));
+        return ((mask >>> 24) & 0xFF) + "."
+            + ((mask >>> 16) & 0xFF) + "."
+            + ((mask >>> 8) & 0xFF) + "."
+            + (mask & 0xFF);
+    }
+
+    static boolean isUsbTransport(String transport) {
+        return "lan_usb_ip_udp_fec".equals(transport)
+            || "lan_usb_ip_tcp".equals(transport)
+            || "usb_ip_udp_fec".equals(transport)
+            || "usb_ip_tcp".equals(transport);
+    }
+
     static boolean isLanTransport(String transport) {
-        return "lan_udp".equals(transport) || "lan_tcp".equals(transport);
+        return "lan_udp".equals(transport)
+            || "lan_udp_fec".equals(transport)
+            || "lan_tcp".equals(transport)
+            || isUsbTransport(transport);
+    }
+
+    /**
+     * 3-tier arbitration: IP-over-USB > USB AOA > Wi-Fi LAN, and never let
+     * unsolicited USB AOA clobber an active user-initiated LAN or USB-IP session.
+     */
+    static boolean shouldPreemptLanForUsbAoa(boolean wiredFirst,
+                                             boolean lanActive,
+                                             boolean lanIsUsbIp,
+                                             boolean lanUserInitiated) {
+        if (!lanActive) {
+            return true;
+        }
+        if (lanIsUsbIp || lanUserInitiated) {
+            return false;
+        }
+        return wiredFirst;
+    }
+
+    static boolean shouldEvictOnLanError(String code, String detail) {
+        final String c = code != null ? code.trim().toLowerCase(Locale.US) : "";
+        final String d = detail != null ? detail.trim().toLowerCase(Locale.US) : "";
+        return "connect_failed".equals(c)
+            || "handshake_timeout".equals(c)
+            || "connect_refused".equals(c)
+            || "connect_timeout".equals(c)
+            || "connect_failed".equals(d)
+            || "handshake_timeout".equals(d)
+            || "connect_refused".equals(d)
+            || "connect_timeout".equals(d);
     }
 
     static String formatTransportLabel(String transport) {
-        if ("lan_udp".equals(transport)) {
+        if ("lan_usb_ip_udp_fec".equals(transport) || "usb_ip_udp_fec".equals(transport)) {
+            return "USB 共享网络 (UDP+FEC)";
+        }
+        if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
+            return "USB 共享网络 (TCP)";
+        }
+        if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
             return "局域网 UDP+FEC";
         }
         if ("lan_tcp".equals(transport)) {
             return "局域网 TCP";
         }
+        if ("lan_connecting".equals(transport)) {
+            return "局域网连接中";
+        }
         if ("usb".equals(transport)) {
             return "USB 直连";
         }
         return "未连接";
+    }
+
+    static String formatHudTransportLabel(String transport) {
+        if ("lan_usb_ip_udp_fec".equals(transport) || "usb_ip_udp_fec".equals(transport)) {
+            return "USB-IP UDP";
+        }
+        if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
+            return "USB-IP TCP";
+        }
+        if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
+            return "Wi-Fi UDP";
+        }
+        if ("lan_tcp".equals(transport)) {
+            return "Wi-Fi TCP";
+        }
+        if ("lan_connecting".equals(transport)) {
+            return "Wi-Fi 连接中";
+        }
+        return "";
     }
 
     static int normalizeFecMode(int mode) {
@@ -714,8 +1003,8 @@ final class LanClientPolicy {
         }
         if (detailLower.equals("connect_timeout") || combined.contains("connect_timeout")) {
             return isTailscale
-                ? "连接 Tailscale 节点超时，请检查节点延迟或确认电脑防火墙已放行 TCP 19820"
-                : "连接超时，请检查网络连通性或确认电脑防火墙已放行 TCP 19820";
+                ? "连接 Tailscale 节点超时，请检查节点延迟或确认 Windows 防火墙公用网络（Public）已放行入站 TCP 19820 / UDP 19821–19822"
+                : "连接超时，请检查网络连通性，并确认 Windows 防火墙「公用网络（Public）」已放行入站 TCP 19820 / UDP 19821–19822（USB 共享网络通常被识别为公用网络）";
         }
         if (detailLower.equals("connect_refused") || combined.contains("connect_refused")) {
             return "目标电脑拒绝连接，请确认电脑端已开启桌伴副屏局域网服务";

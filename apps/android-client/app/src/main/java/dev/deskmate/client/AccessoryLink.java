@@ -71,6 +71,7 @@ final class AccessoryLink {
     private boolean receiverRegistered;
     private boolean permissionPending;
     private boolean retryRequired;
+    private boolean autoStartSuspended;
     private String hostSerial = "";
     private String hostDescription = "";
     private Snapshot currentSnapshot = new Snapshot(State.SEARCHING, "waiting for USB host", -1);
@@ -82,6 +83,7 @@ final class AccessoryLink {
                 return;
             }
             if (descriptor == null && !permissionPending && !retryRequired &&
+                !autoStartSuspended &&
                 currentSnapshot.state != State.ERROR &&
                 currentSnapshot.state != State.DISCONNECTED) {
                 openAccessory();
@@ -128,7 +130,9 @@ final class AccessoryLink {
                     listener.onDetached();
                 } else if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(action)) {
                     retryRequired = false;
-                    openAccessory();
+                    if (!autoStartSuspended) {
+                        openAccessory();
+                    }
                 }
             }
         };
@@ -190,8 +194,12 @@ final class AccessoryLink {
         handler.postDelayed(this::openAccessory, 250L);
     }
 
+    void setAutoStartSuspended(boolean suspended) {
+        autoStartSuspended = suspended;
+    }
+
     void openAccessory() {
-        if (!started || descriptor != null || manager == null) {
+        if (!started || descriptor != null || manager == null || autoStartSuspended) {
             return;
         }
         final UsbAccessory[] accessories = manager.getAccessoryList();

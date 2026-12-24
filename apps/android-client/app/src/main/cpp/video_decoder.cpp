@@ -228,7 +228,8 @@ bool VideoDecoder::configure(const DecoderConfig& config, ANativeWindow* window,
   window_ = window;
   config_ = config;
   apply_window_frame_rate(window_, config_.frame_rate);
-  last_render_target_ns_ = 0;
+  frame_pacer_.Reset();
+  queued_depth_.store(0, std::memory_order_relaxed);
   last_push_ns_.store(0, std::memory_order_relaxed);
   win_push_max_ns_.store(0, std::memory_order_relaxed);
   {
@@ -264,6 +265,7 @@ void VideoDecoder::close() {
   {
     std::lock_guard lock(mutex_);
     queued_.clear();
+    queued_depth_.store(0, std::memory_order_relaxed);
   }
   {
     std::lock_guard lock(timing_mutex_);
@@ -283,7 +285,7 @@ void VideoDecoder::close() {
     codec_ = nullptr;
   }
   window_ = nullptr;
-  last_render_target_ns_ = 0;
+  frame_pacer_.Reset();
   needs_keyframe_request_.store(false, std::memory_order_release);
   pending_keyframe_reason_.store(0, std::memory_order_release);
   last_idr_request_ns_.store(0, std::memory_order_release);
@@ -323,6 +325,9 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
   }
   {
     std::lock_guard lock(mutex_);
+    if (!open_.load(std::memory_order_acquire)) {
+      return false;
+    }
     if (!keyframe && awaiting_keyframe_.load(std::memory_order_acquire)) {
       if (last_idr_request_ns_.load(std::memory_order_relaxed) != 0) {
         request_keyframe_if_cooled(now_ns, KeyframeRequestReason::FirstFrame);
@@ -351,6 +356,7 @@ bool VideoDecoder::push(std::vector<std::uint8_t> access_unit,
       return false;
     }
     queued_.push_back(Pending{std::move(access_unit), pts_us, keyframe});
+    queued_depth_.store(queued_.size(), std::memory_order_relaxed);
   }
   counters_->submitted.fetch_add(1, std::memory_order_relaxed);
   cv_.notify_one();
@@ -373,6 +379,7 @@ void VideoDecoder::input_loop() {
       }
       frame = std::move(queued_.front());
       queued_.pop_front();
+      queued_depth_.store(queued_.size(), std::memory_order_relaxed);
     }
     if (codec_ == nullptr) {
       return;
@@ -461,16 +468,10 @@ void VideoDecoder::output_loop() {
     if (output >= 0) {
       if ((info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) == 0) {
         const std::int64_t now_ns = monotonic_now_ns();
-        const std::int64_t period_ns = static_cast<std::int64_t>(
-            std::llround(1'000'000'000.0 / std::max(30.0, config_.frame_rate)));
-        const std::int64_t min_step_ns = (period_ns * 65) / 100;
-        std::int64_t target_ns = now_ns;
-        if (last_render_target_ns_ > 0 &&
-            target_ns < last_render_target_ns_ + min_step_ns) {
-          target_ns = std::min(last_render_target_ns_ + min_step_ns,
-                               now_ns + period_ns);
-        }
-        last_render_target_ns_ = target_ns;
+        const std::size_t q_depth =
+            queued_depth_.load(std::memory_order_relaxed);
+        const std::int64_t target_ns = frame_pacer_.NextRenderTargetNs(
+            now_ns, config_.frame_rate, config_.lan_mode, q_depth);
         AMediaCodec_releaseOutputBufferAtTime(
             codec_, static_cast<std::size_t>(output), target_ns);
         const std::uint64_t rendered =

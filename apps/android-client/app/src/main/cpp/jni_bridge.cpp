@@ -160,12 +160,12 @@ static std::string jstring_to_std_string(JNIEnv* env, jstring jstr) {
   return out;
 }
 
-JNIEXPORT jboolean JNICALL
-Java_dev_deskmate_client_NativeBridge_startLan(
-    JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
-    jstring pin, jstring qr_uri, jstring expected_fingerprint,
-    jstring trust_store_path, jstring device_name, jint fec_mode,
-    jobject surface, jint width, jint height, jint refresh_hz) {
+static jboolean start_lan_impl(
+    JNIEnv* env, jlong handle, jstring host_ip, jint tcp_port, jstring pin,
+    jstring qr_uri, jstring expected_fingerprint, jstring trust_store_path,
+    jstring device_name, jint fec_mode, jboolean allow_preempt_usb,
+    jboolean target_is_usb_ip_hint, jobject surface, jint width, jint height,
+    jint refresh_hz) {
   auto* engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
@@ -193,12 +193,38 @@ Java_dev_deskmate_client_NativeBridge_startLan(
     window = ANativeWindow_fromSurface(env, surface);
   }
   std::string error;
-  const bool ok = engine->start_lan(req, trust_path, window, width, height,
-                                    refresh_hz, error);
+  const bool ok = engine->start_lan(
+      req, trust_path, window, width, height, refresh_hz, error,
+      allow_preempt_usb == JNI_TRUE, target_is_usb_ip_hint == JNI_TRUE);
   if (!ok) {
     LOGI("startLan failed: %s", error.c_str());
   }
   return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_startLan(
+    JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
+    jstring pin, jstring qr_uri, jstring expected_fingerprint,
+    jstring trust_store_path, jstring device_name, jint fec_mode,
+    jobject surface, jint width, jint height, jint refresh_hz) {
+  return start_lan_impl(env, handle, host_ip, tcp_port, pin, qr_uri,
+                        expected_fingerprint, trust_store_path, device_name,
+                        fec_mode, JNI_FALSE, JNI_FALSE, surface, width, height,
+                        refresh_hz);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_startLanWithOptions(
+    JNIEnv* env, jobject, jlong handle, jstring host_ip, jint tcp_port,
+    jstring pin, jstring qr_uri, jstring expected_fingerprint,
+    jstring trust_store_path, jstring device_name, jint fec_mode,
+    jboolean allow_preempt_usb, jboolean target_is_usb_ip_hint,
+    jobject surface, jint width, jint height, jint refresh_hz) {
+  return start_lan_impl(env, handle, host_ip, tcp_port, pin, qr_uri,
+                        expected_fingerprint, trust_store_path, device_name,
+                        fec_mode, allow_preempt_usb, target_is_usb_ip_hint,
+                        surface, width, height, refresh_hz);
 }
 
 JNIEXPORT void JNICALL
@@ -212,7 +238,16 @@ JNIEXPORT jstring JNICALL
 Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
                                                        jint timeout_ms) {
   const std::string json =
-      deskmate::android::ClientEngine::discover_lan_hosts_json(timeout_ms);
+      deskmate::android::ClientEngine::discover_lan_hosts_json(timeout_ms, "");
+  return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_discoverLanHostsWithIfaces(
+    JNIEnv* env, jobject, jint timeout_ms, jstring extra_ifaces_json) {
+  const std::string json =
+      deskmate::android::ClientEngine::discover_lan_hosts_json(
+          timeout_ms, jstring_to_std_string(env, extra_ifaces_json));
   return env->NewStringUTF(json.c_str());
 }
 
@@ -468,6 +503,16 @@ Java_dev_deskmate_client_NativeBridge_setClientHdrCapabilities(
   engine->set_client_hdr_capabilities(supports_hevc_main10 == JNI_TRUE,
                                       supports_hdr10_display == JNI_TRUE,
                                       codec_name);
+}
+
+JNIEXPORT void JNICALL
+Java_dev_deskmate_client_NativeBridge_setClientHevc444Support(
+    JNIEnv*, jobject, jlong handle, jboolean supported) {
+  auto* engine = from_handle(handle);
+  if (engine == nullptr) {
+    return;
+  }
+  engine->set_client_hevc444_support(supported == JNI_TRUE);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -966,6 +1011,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.client_supports_hevc_main10);
   append_json_bool_field(json, "clientSupportsHdr10Display",
                          snapshot.client_supports_hdr10_display);
+  append_json_bool_field(json, "clientSupportsHevc444",
+                         snapshot.client_supports_hevc_444);
   append_json_u64_field(json, "dynamicRangeMode",
                         static_cast<std::uint64_t>(std::max(0, snapshot.dynamic_range_mode)));
   append_json_u64_field(json, "activeDynamicRange",
@@ -1002,6 +1049,7 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);
   append_json_bool_field(json, "audioActive", snapshot.audio_active);
   append_json_str_field(json, "transport", snapshot.transport);
+  append_json_bool_field(json, "lanIsUsbIp", snapshot.lan_is_usb_ip);
   append_json_str_field(json, "lanIp", snapshot.lan_ip);
   append_json_str_field(json, "lanHostName", snapshot.lan_host_name);
   append_json_str_field(json, "lanFingerprint", snapshot.lan_fingerprint);

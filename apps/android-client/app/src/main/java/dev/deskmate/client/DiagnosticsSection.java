@@ -38,6 +38,9 @@ final class DiagnosticsSection {
         boolean streaming;
         boolean usbConnected;
         boolean lanActive;
+        boolean lanIsUsbIp;
+        String transportTag = "none";
+        boolean clientSupportsHevc444;
         boolean needsRetry;
         String retryLabel = "重新握手 USB 连接";
         String hostName = "未连接电脑";
@@ -283,6 +286,7 @@ final class DiagnosticsSection {
             ? ThemeTokens.resolveActiveTransport(data.usbConnected, data.lanActive)
             : "none";
         final boolean isLan = "lan".equals(activeTransport);
+        final boolean isUsbIp = isLan && (data.lanIsUsbIp || LanClientPolicy.isUsbTransport(data.transportTag));
         final boolean effectiveConnected = data.connected && !"none".equals(activeTransport);
 
         final ThemeTokens.StabilityLevel level = ThemeTokens.gradeStability(
@@ -314,7 +318,9 @@ final class DiagnosticsSection {
                 ? (data.hostName + " 当前未连接，点击下方重连或在首页选择配对")
                 : "请使用 USB 数据线直连，或在首页通过局域网配对电脑";
         } else {
-            final String ch = isLan ? "局域网高速直连" : "USB 有线直连";
+            final String ch = isUsbIp
+                ? "USB 共享网络"
+                : (isLan ? "局域网高速直连" : "USB 有线直连");
             subtitleText = (data.streaming && data.fps > 0)
                 ? (ch + " · " + data.fps + " FPS 流畅运行")
                 : (ch + " · 正在同步画面参数");
@@ -322,7 +328,9 @@ final class DiagnosticsSection {
         UiModels.setTextIfChanged(heroSubtitle, subtitleText);
 
         // Card 1: 连接方式
-        UiModels.setTextIfChanged(cardValues[0], ThemeTokens.consumerTransportLabel(activeTransport));
+        UiModels.setTextIfChanged(
+            cardValues[0],
+            isUsbIp ? "USB 共享网络" : ThemeTokens.consumerTransportLabel(activeTransport));
 
         // Card 2: 画面流畅度
         final String fpsText = (effectiveConnected && data.streaming && data.fps > 0)

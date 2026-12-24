@@ -20,6 +20,9 @@ public final class LanClientPolicyTest {
         testPrivateLanIpv6Guard();
         testPairingUriParser();
         testHostMergeAndDedup();
+        testUsbIpDedupAndSorting();
+        testDiscoveryCacheTtlAndEviction();
+        testUsbAoaArbitration();
         testLabelsAndErrors();
         testFecModes();
         testManualProbeStateMachine();
@@ -125,13 +128,134 @@ public final class LanClientPolicyTest {
         check(!merged.get(1).online && merged.get(1).trusted, "offline trusted flags");
     }
 
+    private static void testUsbIpDedupAndSorting() {
+        // Wi-Fi entry arrives before USB-IP entry for the same fingerprint -> USB-IP wins
+        final LanClientPolicy.LanHostEntry wifiSameHost = new LanClientPolicy.LanHostEntry(
+            "192.168.1.20", 19820, "Workstation", "windows", "fp-shared", true, true, 5000L, false);
+        final LanClientPolicy.LanHostEntry usbIpSameHost = new LanClientPolicy.LanHostEntry(
+            "192.168.42.10", 19820, "Workstation", "windows", "fp-shared", true, false, 4500L, true);
+        final LanClientPolicy.LanHostEntry wifiOtherHost = new LanClientPolicy.LanHostEntry(
+            "192.168.1.30", 19820, "Alpha Mac", "macos", "fp-wifi-only", true, true, 6000L, false);
+
+        final List<LanClientPolicy.LanHostEntry> merged = LanClientPolicy.mergeHosts(
+            Collections.singletonList(wifiSameHost),
+            Arrays.asList(wifiOtherHost, usbIpSameHost),
+            Collections.emptyList());
+
+        check(merged.size() == 2, "same fingerprint merged across Wi-Fi and USB-IP");
+        check("fp-shared".equals(merged.get(0).fingerprint), "USB-IP host sorts ahead of alphabetically earlier Wi-Fi host");
+        check(merged.get(0).isUsbIp, "USB-IP flag preserved");
+        check("192.168.42.10".equals(merged.get(0).ip), "USB-IP address wins over Wi-Fi");
+        check(merged.get(0).trusted, "trusted flag merged from Wi-Fi/trusted source");
+
+        // Slower Wi-Fi reply after USB-IP must never overwrite USB-IP
+        final List<LanClientPolicy.LanHostEntry> reversed = LanClientPolicy.mergeHosts(
+            Collections.singletonList(wifiSameHost),
+            Collections.singletonList(usbIpSameHost),
+            Collections.emptyList());
+        check(reversed.size() == 1, "single deduplicated host");
+        check(reversed.get(0).isUsbIp && "192.168.42.10".equals(reversed.get(0).ip),
+            "slower Wi-Fi NSD reply cannot clobber USB-IP entry");
+    }
+
+    private static void testDiscoveryCacheTtlAndEviction() {
+        final LanClientPolicy.LanDiscoveryCache cache = new LanClientPolicy.LanDiscoveryCache();
+        final LanClientPolicy.LanHostEntry usbHost = new LanClientPolicy.LanHostEntry(
+            "172.20.10.2", 19820, "Dev Mac", "macos", "fp-usb-1", true, true, 1000L, true);
+        final LanClientPolicy.LanHostEntry wifiHost = new LanClientPolicy.LanHostEntry(
+            "192.168.1.50", 19820, "Office Win", "windows", "fp-wifi-1", true, false, 1000L, false);
+
+        final List<LanClientPolicy.LanHostEntry> t0 = cache.update(Arrays.asList(wifiHost, usbHost), 10_000L);
+        check(t0.size() == 2, "both hosts cached at t0");
+        check(t0.get(0).isUsbIp, "USB-IP sorted first in cache snapshot");
+
+        // Weak scan returns empty at t0 + 11.9s -> both preserved within 12s TTL
+        final List<LanClientPolicy.LanHostEntry> tWithinTtl = cache.update(Collections.emptyList(), 21_999L);
+        check(tWithinTtl.size() == 2, "hosts preserved within 12s TTL anti-flicker window");
+
+        // Wi-Fi reply for same fingerprint within 12s TTL must NOT downgrade USB-IP host
+        final LanClientPolicy.LanHostEntry wifiReplySame = new LanClientPolicy.LanHostEntry(
+            "192.168.1.99", 19820, "Dev Mac", "macos", "fp-usb-1", true, true, 15_000L, false);
+        final List<LanClientPolicy.LanHostEntry> tNoDowngrade =
+            cache.update(Collections.singletonList(wifiReplySame), 15_000L);
+        check(tNoDowngrade.size() == 2, "cache keeps both hosts");
+        check(tNoDowngrade.get(0).isUsbIp && "172.20.10.2".equals(tNoDowngrade.get(0).ip),
+            "USB-IP entry protected from Wi-Fi downgrade within TTL");
+
+        // Immediate stale IP eviction on connect_failed
+        check(cache.evictIp("172.20.10.2"), "evictIp returns true for present IP");
+        check(!cache.evictIp("172.20.10.2"), "evictIp returns false on second call");
+        final List<LanClientPolicy.LanHostEntry> afterEvict = cache.snapshot(15_500L);
+        check(afterEvict.size() == 1 && "192.168.1.50".equals(afterEvict.get(0).ip),
+            "evicted USB-IP removed immediately while other host stays");
+
+        // Expiry after 12s TTL (t0=10_000 -> at 22_001ms elapsed > 12_000ms)
+        final List<LanClientPolicy.LanHostEntry> tExpired = cache.update(Collections.emptyList(), 22_001L);
+        check(tExpired.isEmpty(), "host expires after 12s TTL");
+
+        // Error eviction classifier
+        check(LanClientPolicy.shouldEvictOnLanError("connect_failed", ""), "evict on connect_failed");
+        check(LanClientPolicy.shouldEvictOnLanError("handshake_timeout", ""), "evict on handshake_timeout");
+        check(LanClientPolicy.shouldEvictOnLanError("connect_failed", "connect_refused"), "evict on connect_refused");
+        check(LanClientPolicy.shouldEvictOnLanError("", "connect_timeout"), "evict on connect_timeout");
+        check(!LanClientPolicy.shouldEvictOnLanError("pairing_required", ""), "do not evict on pairing_required");
+        check(!LanClientPolicy.shouldEvictOnLanError("auth_failed", ""), "do not evict on auth_failed");
+    }
+
+    private static void testUsbAoaArbitration() {
+        // No LAN active -> USB AOA may always start
+        check(LanClientPolicy.shouldPreemptLanForUsbAoa(true, false, false, false), "no LAN active -> allow AOA");
+        check(LanClientPolicy.shouldPreemptLanForUsbAoa(false, false, false, false), "no LAN active even wiredFirst=false -> allow AOA");
+
+        // Tier 1: IP-over-USB > USB AOA (never preempt USB-IP even with wiredFirst=true)
+        check(!LanClientPolicy.shouldPreemptLanForUsbAoa(true, true, true, false), "USB-IP never preempted by AOA");
+        check(!LanClientPolicy.shouldPreemptLanForUsbAoa(true, true, true, true), "user USB-IP never preempted by AOA");
+
+        // User-initiated LAN session must never be clobbered by unsolicited AOA
+        check(!LanClientPolicy.shouldPreemptLanForUsbAoa(true, true, false, true), "user-initiated LAN protected from AOA");
+
+        // Background/auto Wi-Fi LAN: preempt only when wiredFirst is enabled
+        check(LanClientPolicy.shouldPreemptLanForUsbAoa(true, true, false, false), "wiredFirst preempts background Wi-Fi LAN");
+        check(!LanClientPolicy.shouldPreemptLanForUsbAoa(false, true, false, false), "wiredFirst=false protects Wi-Fi LAN");
+
+        // USB interface name & prefix mask helpers
+        check(LanClientPolicy.isUsbInterfaceName("rndis0"), "rndis0 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("usb0"), "usb0 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("ncm0"), "ncm0 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("ecm0"), "ecm0 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("tether0"), "tether0 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("feth1"), "feth1 is USB iface");
+        check(LanClientPolicy.isUsbInterfaceName("hisi_rndis0"), "hisi is USB iface");
+        check(!LanClientPolicy.isUsbInterfaceName("wlan0"), "wlan0 is not USB iface");
+        check(!LanClientPolicy.isUsbInterfaceName("eth0"), "eth0 is not USB iface");
+        check("255.255.255.0".equals(LanClientPolicy.prefixLengthToNetmask(24)), "/24 netmask");
+        check("255.255.0.0".equals(LanClientPolicy.prefixLengthToNetmask(16)), "/16 netmask");
+        check("255.255.255.255".equals(LanClientPolicy.prefixLengthToNetmask(32)), "/32 netmask");
+        check("".equals(LanClientPolicy.prefixLengthToNetmask(0)), "/0 invalid");
+    }
+
     private static void testLabelsAndErrors() {
         check(LanClientPolicy.isLanTransport("lan_udp"), "lan_udp is LAN");
+        check(LanClientPolicy.isLanTransport("lan_udp_fec"), "lan_udp_fec is LAN");
         check(LanClientPolicy.isLanTransport("lan_tcp"), "lan_tcp is LAN");
+        check(LanClientPolicy.isLanTransport("lan_usb_ip_udp_fec"), "lan_usb_ip_udp_fec is LAN");
+        check(LanClientPolicy.isLanTransport("lan_usb_ip_tcp"), "lan_usb_ip_tcp is LAN");
+        check(LanClientPolicy.isUsbTransport("lan_usb_ip_udp_fec"), "lan_usb_ip_udp_fec is USB-IP");
+        check(LanClientPolicy.isUsbTransport("lan_usb_ip_tcp"), "lan_usb_ip_tcp is USB-IP");
+        check(LanClientPolicy.isUsbTransport("usb_ip_udp_fec"), "usb_ip_udp_fec is USB-IP");
+        check(LanClientPolicy.isUsbTransport("usb_ip_tcp"), "usb_ip_tcp is USB-IP");
+        check(!LanClientPolicy.isUsbTransport("lan_udp_fec"), "lan_udp_fec is not USB-IP");
         check(!LanClientPolicy.isLanTransport("lan_connecting"), "lan_connecting is not connected LAN");
         check(!LanClientPolicy.isLanTransport("usb"), "usb is not LAN");
         check("局域网 UDP+FEC".equals(LanClientPolicy.formatTransportLabel("lan_udp")), "udp label");
+        check("局域网 UDP+FEC".equals(LanClientPolicy.formatTransportLabel("lan_udp_fec")), "udp_fec label");
         check("局域网 TCP".equals(LanClientPolicy.formatTransportLabel("lan_tcp")), "tcp label");
+        check("USB 共享网络 (UDP+FEC)".equals(LanClientPolicy.formatTransportLabel("lan_usb_ip_udp_fec")), "usb-ip udp label");
+        check("USB 共享网络 (TCP)".equals(LanClientPolicy.formatTransportLabel("lan_usb_ip_tcp")), "usb-ip tcp label");
+        check("USB-IP UDP".equals(LanClientPolicy.formatHudTransportLabel("lan_usb_ip_udp_fec")), "HUD usb-ip udp");
+        check("USB-IP TCP".equals(LanClientPolicy.formatHudTransportLabel("lan_usb_ip_tcp")), "HUD usb-ip tcp");
+        check("Wi-Fi UDP".equals(LanClientPolicy.formatHudTransportLabel("lan_udp_fec")), "HUD wifi udp");
+        check("Wi-Fi TCP".equals(LanClientPolicy.formatHudTransportLabel("lan_tcp")), "HUD wifi tcp");
         check(LanClientPolicy.formatLanError("pairing_required").contains("配对"), "pairing error msg");
         check(LanClientPolicy.formatLanError("invalid_lan_address").contains("私网"), "private IP error msg");
         check(LanClientPolicy.formatLanError("non_private_address").contains("100.64-127.x"), "non_private Tailscale hint");

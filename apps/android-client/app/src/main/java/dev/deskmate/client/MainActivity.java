@@ -45,8 +45,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -153,13 +158,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private LanNsdDiscovery lanNsdDiscovery;
     private boolean lanSessionActive;
     private boolean lanConnecting;
+    private boolean lanIsUsbIp;
+    private boolean lanUserInitiated;
     private String lanActiveTransport = "none";
     private String lanTargetIp = "";
     private int lanTargetPort = LanClientPolicy.DEFAULT_TCP_PORT;
     private String lanTargetHostName = "";
+    private String lanTargetFingerprint = "";
     private String lanStatusNotice = "";
     private int lanFecMode = LanClientPolicy.FEC_AUTO;
     private boolean lanScanning;
+    private final LanClientPolicy.LanDiscoveryCache lanDiscoveryCache =
+        new LanClientPolicy.LanDiscoveryCache();
     private final List<LanClientPolicy.LanHostEntry> lanNsdHosts = new ArrayList<>();
     private final List<LanClientPolicy.LanHostEntry> lanUdpHosts = new ArrayList<>();
     private final List<LanClientPolicy.LanHostEntry> lanTrustedHosts = new ArrayList<>();
@@ -233,6 +243,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String activePixelFormat = "nv12";
     private boolean clientSupportsHevcMain10;
     private boolean clientSupportsHdr10Display;
+    private boolean clientSupportsHevc444;
     private String hevcHwCodecName = "";
     private int currentWorkMode = 1;
     private int lastDisplayWorkMode = 1;
@@ -390,6 +401,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final HardwareHdrProbe.Result hdrProbe = HardwareHdrProbe.probe(this);
         clientSupportsHevcMain10 = hdrProbe.supportsHevcMain10;
         clientSupportsHdr10Display = hdrProbe.supportsHdr10Display;
+        clientSupportsHevc444 = hdrProbe.supportsHevc444;
         hevcHwCodecName = hdrProbe.hevcHwCodecName != null ? hdrProbe.hevcHwCodecName : "";
         preferredRefreshHz = UiModels.normalizeRefreshHz(prefs.getInt(KEY_REFRESH_HZ, 0));
         preferredResolution = UiModels.normalizeResolutionKey(prefs.getString(KEY_RESOLUTION, "auto"));
@@ -533,6 +545,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setClientHdrCapabilities(
             nativeHandle, clientSupportsHevcMain10, clientSupportsHdr10Display, hevcHwCodecName);
+        NativeBridge.setClientHevc444Support(nativeHandle, clientSupportsHevc444);
         NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
         NativeBridge.setDynamicRangeMode(nativeHandle, dynamicRangeMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
@@ -636,6 +649,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         accessoryLink = new AccessoryLink(this, new AccessoryLink.Listener() {
             @Override
             public void onStateChanged(AccessoryLink.Snapshot snapshot) {
+                // Protect active LAN / USB-IP session from unsolicited USB state transitions.
+                if (lanSessionActive
+                        && (snapshot.state != AccessoryLink.State.CONNECTED
+                            || !LanClientPolicy.shouldPreemptLanForUsbAoa(
+                                wiredFirst, true, lanIsUsbIp, lanUserInitiated))) {
+                    return;
+                }
                 final boolean wasConnected = (link.state == AccessoryLink.State.CONNECTED);
                 final boolean becameConnected =
                     (snapshot.state == AccessoryLink.State.CONNECTED && !wasConnected);
@@ -670,8 +690,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onAccessory(ParcelFileDescriptor descriptor, UsbAccessory accessory) {
                 if (lanSessionActive) {
-                    if (!wiredFirst) {
-                        if (descriptor != null) {
+                    if (!LanClientPolicy.shouldPreemptLanForUsbAoa(
+                            wiredFirst, true, lanIsUsbIp, lanUserInitiated)) {
+                        if (accessoryLink != null) {
+                            accessoryLink.close();
+                        } else if (descriptor != null) {
                             try { descriptor.close(); } catch (Exception ignored) {}
                         }
                         return;
@@ -967,13 +990,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return isTransportConnected() ? AccessoryLink.State.CONNECTED : link.state;
     }
 
+    private void syncAccessoryPreemptionPolicy() {
+        if (accessoryLink != null) {
+            final boolean protectLan = lanSessionActive
+                && !LanClientPolicy.shouldPreemptLanForUsbAoa(
+                    wiredFirst, true, lanIsUsbIp, lanUserInitiated);
+            accessoryLink.setAutoStartSuspended(protectLan);
+        }
+    }
+
     private String activeTransportTag() {
+        if (lanSessionActive) {
+            if (LanClientPolicy.isLanTransport(lanActiveTransport)
+                    || "lan_connecting".equals(lanActiveTransport)) {
+                return lanActiveTransport;
+            }
+            return lanIsUsbIp ? "lan_usb_ip_udp_fec" : "lan_udp_fec";
+        }
         if (link.state == AccessoryLink.State.CONNECTED) {
             return "usb";
-        }
-        if (lanSessionActive) {
-            return LanClientPolicy.isLanTransport(lanActiveTransport)
-                ? lanActiveTransport : "lan_udp";
         }
         return "none";
     }
@@ -1733,13 +1768,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             engine = UiModels.parseEngine(json);
         }
         final boolean onKeyboardPage = (page == UiModels.Page.KEYBOARD);
-        if (lanSessionActive && engine != null && link.state != AccessoryLink.State.CONNECTED) {
+        if (lanSessionActive && engine != null) {
             if (LanClientPolicy.isLanTransport(engine.transport)) {
                 lanActiveTransport = engine.transport;
                 lanConnecting = false;
             }
+            final boolean snapUsbIp =
+                engine.lanIsUsbIp || LanClientPolicy.isUsbTransport(engine.transport);
+            if (snapUsbIp != lanIsUsbIp
+                    && (snapUsbIp || LanClientPolicy.isLanTransport(engine.transport))) {
+                lanIsUsbIp = snapUsbIp;
+                syncAccessoryPreemptionPolicy();
+            }
             if (engine.lanHostName != null && !engine.lanHostName.isEmpty()) {
                 lanTargetHostName = engine.lanHostName;
+            }
+            if (engine.lanFingerprint != null && !engine.lanFingerprint.isEmpty()) {
+                lanTargetFingerprint = engine.lanFingerprint;
+            }
+            if (engine.hasClientSupportsHevc444) {
+                clientSupportsHevc444 = engine.clientSupportsHevc444;
             }
             if ("streaming".equals(engine.session)) {
                 lanConnecting = false;
@@ -1757,11 +1805,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final String failedIp = lanTargetIp;
                 final int failedPort = lanTargetPort;
                 final String failedName = lanTargetHostName;
+                final String failedFp = lanTargetFingerprint;
+                final boolean shouldEvict = LanClientPolicy.shouldEvictOnLanError(engine.lanError, engine.error);
                 lanSessionActive = false;
                 lanConnecting = false;
+                lanIsUsbIp = false;
+                lanUserInitiated = false;
                 lanActiveTransport = "none";
+                lanTargetFingerprint = "";
                 started = false;
                 lanStatusNotice = friendlyErr;
+                syncAccessoryPreemptionPolicy();
+                if (shouldEvict) {
+                    evictStaleLanHost(failedIp, failedFp);
+                }
                 resetSessionUiState();
                 refreshLanHosts();
                 if (needPair && !failedIp.isEmpty()) {
@@ -2185,6 +2242,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String prevResolution = activeResolution;
         activeCodec = parsed.codec != null ? parsed.codec : "";
         activeResolution = parsed.resolution != null ? parsed.resolution : "";
+        if (parsed.hasClientSupportsHevc444) {
+            clientSupportsHevc444 = parsed.clientSupportsHevc444;
+        }
         final boolean workModeRejected = parsed.workModeRejectionCount > lastWorkModeRejectionCount;
         if (workModeRejected) {
             lastWorkModeRejectionCount = parsed.workModeRejectionCount;
@@ -2937,7 +2997,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + canvasGestureActivation + "|" + penFingerGestureString()
             + "|" + host.id + "|" + host.name + "|" + host.os
             + "|" + recentHostsJson.hashCode()
-            + "|" + lanScanning + "|" + lanFecMode + "|" + lanStatusNotice.hashCode()
+            + "|" + lanScanning + "|" + lanFecMode + "|" + lanIsUsbIp + "|" + lanStatusNotice.hashCode()
             + "|" + mergedLanHosts.size()
             + "|" + isPhone;
         if (!structureKey.equals(lastStructureKey)) {
@@ -3085,7 +3145,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (!diag.connected) {
                 detail = "尚未连接电脑";
             } else {
-                final String ch = "lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连";
+                final String ch = diag.lanIsUsbIp
+                    ? "USB 共享网络"
+                    : ("lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连");
                 final String fpsStr = diag.fps > 0 ? (" · " + diag.fps + " FPS") : "";
                 final String rttStr = diag.rttMs >= 0.0 ? String.format(Locale.US, " · %.1f ms", diag.rttMs) : "";
                 detail = ch + fpsStr + rttStr;
@@ -3101,30 +3163,42 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         state.lanStatusNotice = lanStatusNotice;
         final Set<String> seenKeys = new HashSet<>();
 
-        // 1. Active connected host (USB or LAN)
+        // 1. Active connected host (USB or LAN / USB-IP)
         final String activeTransport = ThemeTokens.resolveActiveTransport(
-            link.state == AccessoryLink.State.CONNECTED, lanSessionActive);
+            link.state == AccessoryLink.State.CONNECTED && !lanSessionActive, lanSessionActive);
         if (!"none".equals(activeTransport)) {
             final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
             final boolean isLan = "lan".equals(activeTransport);
+            final boolean activeIsUsbIp = isLan
+                && (lanIsUsbIp || LanClientPolicy.isUsbTransport(lanActiveTransport));
             final double rtt = (isLan && engine != null && engine.lanRttMs >= 0.0)
                 ? engine.lanRttMs : linkRttMs;
             final String rttStr = rtt >= 0.0 ? String.format(Locale.US, " · %.1f ms", rtt) : "";
             final String fpsStr = (frameReady && fps > 0) ? (" · " + fps + "Hz") : "";
             final String addrLine = isLan
-                ? (!lanTargetIp.isEmpty() ? (lanTargetIp + ":" + lanTargetPort) : "局域网直连")
+                ? (!lanTargetIp.isEmpty()
+                    ? (lanTargetIp + ":" + lanTargetPort)
+                    : LanClientPolicy.formatTransportLabel(lanActiveTransport))
                 : "USB 直连通道";
             final boolean isLanConnecting = isLan && (lanConnecting || "lan_connecting".equals(lanActiveTransport));
             final String statusLine = frameReady
                 ? ("已就绪" + fpsStr + rttStr)
-                : (isLan ? (isLanConnecting ? "正在连接…" : "局域网已连接 · 协商中") : "USB 已连接 · 准备中");
+                : (isLan
+                    ? (isLanConnecting
+                        ? "正在连接…"
+                        : (activeIsUsbIp ? "USB 共享网络已连接 · 协商中" : "局域网已连接 · 协商中"))
+                    : "USB 已连接 · 准备中");
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, isLan ? "lan" : "usb",
                 isLan ? lanTargetIp : "", isLan ? lanTargetPort : 0,
-                "", true, true, true, addrLine, statusLine, false));
+                isLan ? lanTargetFingerprint : "", true, true, true,
+                addrLine, statusLine, false, activeIsUsbIp));
             seenKeys.add(host.id.toLowerCase(Locale.US));
             if (isLan && !lanTargetIp.isEmpty()) {
                 seenKeys.add("ip:" + lanTargetIp.toLowerCase(Locale.US));
+            }
+            if (isLan && !lanTargetFingerprint.isEmpty()) {
+                seenKeys.add("fp:" + lanTargetFingerprint.toLowerCase(Locale.US));
             }
             seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
         } else if (!lanSessionActive
@@ -3136,7 +3210,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, "usb",
                 "", 0, "", false, true, false,
-                "上次连接记录", statusLine, false));
+                "上次连接记录", statusLine, false, false));
             seenKeys.add(host.id.toLowerCase(Locale.US));
             seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
         }
@@ -3146,11 +3220,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             final LanClientPolicy.LanHostEntry entry = mergedLanHosts.get(i);
             if (entry == null) continue;
             final String ipKey = !entry.ip.isEmpty() ? ("ip:" + entry.ip.toLowerCase(Locale.US)) : "";
+            final String fpKey = !entry.fingerprint.isEmpty()
+                ? ("fp:" + entry.fingerprint.toLowerCase(Locale.US)) : "";
             final String nameKey = "name:" + entry.hostName.toLowerCase(Locale.US);
-            if ((!ipKey.isEmpty() && seenKeys.contains(ipKey)) || seenKeys.contains(nameKey)) {
+            if ((!ipKey.isEmpty() && seenKeys.contains(ipKey))
+                    || (!fpKey.isEmpty() && seenKeys.contains(fpKey))
+                    || seenKeys.contains(nameKey)) {
                 continue;
             }
             if (!ipKey.isEmpty()) seenKeys.add(ipKey);
+            if (!fpKey.isEmpty()) seenKeys.add(fpKey);
             seenKeys.add(nameKey);
             final String addrLine;
             if (!entry.ip.isEmpty()) {
@@ -3160,9 +3239,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             } else {
                 addrLine = "已配对主机";
             }
-            final String statusLine = entry.online
-                ? (entry.trusted ? "局域网在线 · 已配对" : "待配对 · 点击输入 6 位码")
-                : "离线";
+            final boolean isUsbIpHost = entry.online && entry.isUsbIp;
+            final String statusLine;
+            if (entry.online) {
+                if (isUsbIpHost) {
+                    statusLine = entry.trusted
+                        ? "USB 共享网络在线 · 已配对"
+                        : "USB 共享网络 · 点击配对";
+                } else {
+                    statusLine = entry.trusted
+                        ? "局域网在线 · 已配对"
+                        : "待配对 · 点击输入 6 位码";
+                }
+            } else {
+                statusLine = "离线";
+            }
             state.pcs.add(new HomeSection.PcCardItem(
                 !entry.fingerprint.isEmpty() ? ("lan:" + entry.fingerprint) : ("lan:" + entry.ip),
                 entry.hostName,
@@ -3176,7 +3267,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 false,
                 addrLine,
                 statusLine,
-                false));
+                false,
+                isUsbIpHost));
         }
 
         // 3. Offline recent hosts
@@ -3215,7 +3307,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
         s.pcName = !selectedPcNameForModes.isEmpty() ? selectedPcNameForModes : host.name;
         s.activeTransport = ThemeTokens.resolveActiveTransport(
-            link.state == AccessoryLink.State.CONNECTED, lanSessionActive);
+            link.state == AccessoryLink.State.CONNECTED && !lanSessionActive, lanSessionActive);
+        s.lanIsUsbIp = "lan".equals(s.activeTransport)
+            && (lanIsUsbIp || LanClientPolicy.isUsbTransport(activeTransportTag()));
         s.connected = !"none".equals(s.activeTransport);
         if (s.connected) {
             if (currentWorkMode == 3) {
@@ -3307,7 +3401,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!diag.connected) {
             s.stabilityDetail = "尚未连接电脑";
         } else {
-            final String ch = "lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连";
+            final String ch = diag.lanIsUsbIp
+                ? "USB 共享网络"
+                : ("lan".equals(activeTransport) ? "局域网高速直连" : "USB 有线直连");
             final String fpsStr = diag.fps > 0 ? (" · " + diag.fps + " FPS") : "";
             final String rttStr = diag.rttMs >= 0.0 ? String.format(Locale.US, " · %.1f ms", diag.rttMs) : "";
             s.stabilityDetail = ch + fpsStr + rttStr;
@@ -3337,12 +3433,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             d.decodeMs = -1.0;
             d.bitrateMbps = 0.0;
             d.copied = diagnosticsCopiedFlag;
+            d.clientSupportsHevc444 = clientSupportsHevc444;
             d.detailRows.add(new String[] { "目标主机", diagnosticsInspectTarget.name });
-            d.detailRows.add(new String[] { "通道类型", "lan".equals(diagnosticsInspectTarget.channel) ? "局域网" : "USB 直连" });
+            final String targetCh = diagnosticsInspectTarget.isUsbIp
+                ? "USB 共享网络"
+                : ("lan".equals(diagnosticsInspectTarget.channel) ? "局域网" : "USB 直连");
+            d.detailRows.add(new String[] { "通道类型", targetCh });
             d.detailRows.add(new String[] { "状态", diagnosticsInspectTarget.statusLine });
             if (!diagnosticsInspectTarget.addressLine.isEmpty()) {
                 d.detailRows.add(new String[] { "地址 / 摘要", diagnosticsInspectTarget.addressLine });
             }
+            d.detailRows.add(new String[] { "HEVC 4:4:4 硬件解码", clientSupportsHevc444 ? "支持" : "不支持" });
             return d;
         }
         return buildDiagnosticsDataForActive();
@@ -3350,7 +3451,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private DiagnosticsSection.Data buildDiagnosticsDataForActive() {
         final DiagnosticsSection.Data d = new DiagnosticsSection.Data();
-        d.usbConnected = (link.state == AccessoryLink.State.CONNECTED);
+        d.usbConnected = (link.state == AccessoryLink.State.CONNECTED && !lanSessionActive);
         d.lanActive = lanSessionActive;
         d.connected = d.usbConnected || d.lanActive;
         d.streaming = d.connected && engine != null && "streaming".equals(engine.session);
@@ -3363,6 +3464,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             : "--";
         d.fps = fps;
         final boolean isLan = "lan".equals(ThemeTokens.resolveActiveTransport(d.usbConnected, d.lanActive));
+        final String transportTag = activeTransportTag();
+        d.transportTag = transportTag;
+        d.lanIsUsbIp = isLan && (lanIsUsbIp || LanClientPolicy.isUsbTransport(transportTag));
+        d.clientSupportsHevc444 = clientSupportsHevc444;
         d.rttMs = (isLan && engine != null && engine.lanRttMs >= 0.0) ? engine.lanRttMs : linkRttMs;
         d.decodeMs = decodeAvgMs;
         d.bitrateMbps = bitrateMbps;
@@ -3371,10 +3476,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.lanUnrecoverable = engine != null ? engine.lanUnrecoverable : 0L;
         d.framesDropped = engine != null ? (engine.framesDropped + engine.decoderDropped) : 0L;
         d.copied = diagnosticsCopiedFlag;
-        d.detailRows.add(new String[] { "传输通道", isLan ? "局域网 UDP+FEC" : (d.usbConnected ? "USB AOA" : "未连接") });
+        d.detailRows.add(new String[] {
+            "传输通道",
+            isLan ? LanClientPolicy.formatTransportLabel(transportTag)
+                  : (d.usbConnected ? "USB AOA" : "未连接")
+        });
         d.detailRows.add(new String[] { "主机名称", d.hostName });
         d.detailRows.add(new String[] { "当前分辨率", d.resolution });
         d.detailRows.add(new String[] { "视频编码", d.codec });
+        d.detailRows.add(new String[] { "HEVC 4:4:4 硬件解码", clientSupportsHevc444 ? "支持" : "不支持" });
         d.detailRows.add(new String[] { "实时帧率", d.fps > 0 ? (d.fps + " FPS") : "--" });
         d.detailRows.add(new String[] { "往返延迟", d.rttMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.rttMs) : "--" });
         d.detailRows.add(new String[] { "解码耗时", d.decodeMs >= 0.0 ? String.format(Locale.US, "%.1f ms", d.decodeMs) : "--" });
@@ -3510,18 +3620,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onOpenPcModes(HomeSection.PcCardItem pc) {
-                if ("lan".equals(pc.channel) && !pc.activeSession
-                        && link.state == AccessoryLink.State.CONNECTED) {
-                    showToast("当前已通过 USB 有线连接，请先断开 USB 再切换局域网");
-                    return;
-                }
                 selectedPcNameForModes = pc.name;
                 if (pc.activeSession) {
                     navigate(UiModels.Page.PC_MODES);
                     return;
                 }
                 if ("lan".equals(pc.channel) && !pc.ip.isEmpty() && pc.paired) {
-                    startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name);
+                    startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name, pc.isUsbIp, true);
                     navigate(UiModels.Page.PC_MODES);
                     return;
                 }
@@ -3530,11 +3635,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onQuickLaunchPc(HomeSection.PcCardItem pc) {
-                if ("lan".equals(pc.channel) && !pc.activeSession
-                        && link.state == AccessoryLink.State.CONNECTED) {
-                    showToast("当前已通过 USB 有线连接，请先断开 USB 再切换局域网");
-                    return;
-                }
                 selectedPcNameForModes = pc.name;
                 if (pc.activeSession) {
                     handleSelectWorkModeById(UiModels.WORK_MODE_EXTEND_DISPLAY);
@@ -3542,7 +3642,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
                 if ("lan".equals(pc.channel) && !pc.ip.isEmpty() && pc.paired) {
                     pendingQuickLaunchExtend = true;
-                    startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name);
+                    startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name, pc.isUsbIp, true);
                     return;
                 }
                 showPcOptionsDialog(pc);
@@ -3730,6 +3830,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleWiredFirst(boolean enabled) {
                 wiredFirst = enabled;
                 prefs.edit().putBoolean(KEY_WIRED_FIRST, enabled).apply();
+                syncAccessoryPreemptionPolicy();
             }
 
             @Override
@@ -4189,12 +4290,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final long nowMs = System.currentTimeMillis();
         final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
         final String activeTransport = ThemeTokens.resolveActiveTransport(
-            link.state == AccessoryLink.State.CONNECTED, lanSessionActive);
+            link.state == AccessoryLink.State.CONNECTED && !lanSessionActive, lanSessionActive);
         final boolean isLan = "lan".equals(activeTransport);
         final boolean hasHost = !"none".equals(activeTransport)
             || isDisconnected() || link.state == AccessoryLink.State.ERROR;
         s.linkState = isLan ? "connected" : link.state.name().toLowerCase(Locale.ROOT);
         s.linkMessage = isLan ? ("lan:" + activeTransportTag()) : (link.message != null ? link.message : "");
+        s.activeTransport = activeTransportTag();
+        s.lanIsUsbIp = isLan && (lanIsUsbIp || LanClientPolicy.isUsbTransport(s.activeTransport));
+        s.clientSupportsHevc444 = clientSupportsHevc444;
         s.frameReady = frameReady;
         s.disconnected = isDisconnected();
         s.peerDisconnected = isPeerDisconnected();
@@ -4313,6 +4417,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setClientHdrCapabilities(
             nativeHandle, clientSupportsHevcMain10, clientSupportsHdr10Display, hevcHwCodecName);
+        NativeBridge.setClientHevc444Support(nativeHandle, clientSupportsHevc444);
         NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
         NativeBridge.setDynamicRangeMode(nativeHandle, dynamicRangeMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
@@ -4620,6 +4725,90 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
     }
 
+    private String collectLocalNetHintsJson() {
+        final JSONArray hints = new JSONArray();
+        try {
+            final Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            if (ifaces == null) {
+                return "[]";
+            }
+            final Set<String> seenIps = new HashSet<>();
+            while (ifaces.hasMoreElements()) {
+                final NetworkInterface iface = ifaces.nextElement();
+                if (iface == null) {
+                    continue;
+                }
+                try {
+                    if (!iface.isUp() || iface.isLoopback()) {
+                        continue;
+                    }
+                } catch (Exception ignored) {
+                    continue;
+                }
+                final String ifName = iface.getName() != null ? iface.getName().trim() : "";
+                final List<InterfaceAddress> addrs = iface.getInterfaceAddresses();
+                if (addrs == null) {
+                    continue;
+                }
+                for (int i = 0; i < addrs.size(); i++) {
+                    final InterfaceAddress ifaceAddr = addrs.get(i);
+                    if (ifaceAddr == null) {
+                        continue;
+                    }
+                    final InetAddress inet = ifaceAddr.getAddress();
+                    if (!(inet instanceof Inet4Address)) {
+                        continue;
+                    }
+                    final String ip = inet.getHostAddress();
+                    if (ip == null || !LanClientPolicy.isPrivateLanIpv4(ip, false)
+                            || !seenIps.add(ip)) {
+                        continue;
+                    }
+                    final String mask = LanClientPolicy.prefixLengthToNetmask(
+                        ifaceAddr.getNetworkPrefixLength());
+                    final JSONObject item = new JSONObject();
+                    item.put("name", ifName);
+                    item.put("ip", ip);
+                    item.put("mask", mask);
+                    hints.put(item);
+                }
+            }
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+        return hints.toString();
+    }
+
+    private void evictStaleLanHost(String ip, String fingerprint) {
+        final String trimmedIp = ip != null ? ip.trim() : "";
+        final String trimmedFp = fingerprint != null ? fingerprint.trim() : "";
+        if (trimmedIp.isEmpty() && trimmedFp.isEmpty()) {
+            return;
+        }
+        lanDiscoveryCache.evictHost(trimmedIp, trimmedFp);
+        for (int i = lanUdpHosts.size() - 1; i >= 0; i--) {
+            final LanClientPolicy.LanHostEntry cur = lanUdpHosts.get(i);
+            if (cur == null) continue;
+            final boolean ipMatch = !trimmedIp.isEmpty() && cur.ip.equalsIgnoreCase(trimmedIp);
+            final boolean fpMatch = !trimmedFp.isEmpty() && !cur.fingerprint.isEmpty()
+                && cur.fingerprint.equalsIgnoreCase(trimmedFp);
+            if (ipMatch || fpMatch) {
+                lanUdpHosts.remove(i);
+            }
+        }
+        for (int i = lanNsdHosts.size() - 1; i >= 0; i--) {
+            final LanClientPolicy.LanHostEntry cur = lanNsdHosts.get(i);
+            if (cur == null) continue;
+            final boolean ipMatch = !trimmedIp.isEmpty() && cur.ip.equalsIgnoreCase(trimmedIp);
+            final boolean fpMatch = !trimmedFp.isEmpty() && !cur.fingerprint.isEmpty()
+                && cur.fingerprint.equalsIgnoreCase(trimmedFp);
+            if (ipMatch || fpMatch) {
+                lanNsdHosts.remove(i);
+            }
+        }
+        rebuildMergedLanHosts();
+    }
+
     private void refreshLanHosts() {
         if (lanScanning) {
             return;
@@ -4629,7 +4818,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
         final String trustPath = lanTrustStorePath();
         new Thread(() -> {
-            final String discoveredJson = NativeBridge.discoverLanHosts(800);
+            final String extraIfacesJson = collectLocalNetHintsJson();
+            final String discoveredJson =
+                NativeBridge.discoverLanHostsWithIfaces(800, extraIfacesJson);
             final String trustedJson = NativeBridge.getLanTrustedHosts(trustPath);
             final List<LanClientPolicy.LanHostEntry> udpParsed = parseLanHostsJson(discoveredJson, true, false);
             final List<LanClientPolicy.LanHostEntry> trustedParsed = parseLanHostsJson(trustedJson, false, true);
@@ -4638,8 +4829,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     return;
                 }
                 lanScanning = false;
+                final List<LanClientPolicy.LanHostEntry> cached =
+                    lanDiscoveryCache.update(udpParsed, System.currentTimeMillis());
                 lanUdpHosts.clear();
-                lanUdpHosts.addAll(udpParsed);
+                lanUdpHosts.addAll(cached);
                 lanTrustedHosts.clear();
                 lanTrustedHosts.addAll(trustedParsed);
                 rebuildMergedLanHosts();
@@ -4668,7 +4861,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final String os = obj.optString("osTag", obj.optString("os", "desktop"));
                 final String fp = obj.optString("fingerprint", "");
                 final long lastSeen = obj.optLong("lastSeenMs", obj.optLong("lastSeenAt", 0L));
-                out.add(new LanClientPolicy.LanHostEntry(ip, port, name, os, fp, online, trusted, lastSeen));
+                boolean isUsbIp = obj.optBoolean("isUsbIp", false);
+                if (!isUsbIp && !ip.isEmpty()) {
+                    final JSONArray usbIps = obj.optJSONArray("usbIps");
+                    if (usbIps != null) {
+                        for (int j = 0; j < usbIps.length(); j++) {
+                            if (ip.equals(usbIps.optString(j, "").trim())) {
+                                isUsbIp = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                out.add(new LanClientPolicy.LanHostEntry(
+                    ip, port, name, os, fp, online, trusted, lastSeen, isUsbIp));
             }
         } catch (Exception ignored) {
         }
@@ -4677,18 +4883,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     private void startLanConnection(String hostIp, int port, String pin, String qrUri,
                                     String expectedFingerprint, String hostName) {
+        startLanConnection(hostIp, port, pin, qrUri, expectedFingerprint, hostName, false, true);
+    }
+
+    private void startLanConnection(String hostIp, int port, String pin, String qrUri,
+                                    String expectedFingerprint, String hostName,
+                                    boolean isUsbIpHint, boolean userInitiated) {
         if (nativeHandle == 0L) {
             return;
         }
-        if (link.state == AccessoryLink.State.CONNECTED) {
-            pendingQuickLaunchExtend = false;
-            showToast("当前已通过 USB 有线连接，无需切换局域网");
-            return;
-        }
-        NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
-        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
-        resetDisplayStallWatchdog();
-        lanStreamingTrustRefreshed = false;
         String resolvedIp = hostIp != null ? hostIp.trim() : "";
         int resolvedPort = port > 0 && port <= 65535 ? port : LanClientPolicy.DEFAULT_TCP_PORT;
         String resolvedName = hostName != null ? hostName.trim() : "";
@@ -4697,6 +4900,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!trimmedQr.isEmpty()) {
             final LanClientPolicy.ParsedPairingUri parsed = LanClientPolicy.parsePairingUri(trimmedQr, false);
             if (!parsed.valid) {
+                pendingQuickLaunchExtend = false;
                 lanStatusNotice = parsed.error;
                 showToast(parsed.error);
                 renderAll();
@@ -4711,11 +4915,49 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 resolvedName = !parsed.hostName.isEmpty() ? parsed.hostName : parsed.ip;
             }
         } else if (!LanClientPolicy.isPrivateLanAddress(resolvedIp, false)) {
+            pendingQuickLaunchExtend = false;
             lanStatusNotice = "仅允许连接局域网私网 IP 地址";
             showToast(lanStatusNotice);
             renderAll();
             return;
         }
+        boolean targetIsUsbIp = isUsbIpHint;
+        if (!targetIsUsbIp) {
+            for (int i = 0; i < mergedLanHosts.size(); i++) {
+                final LanClientPolicy.LanHostEntry h = mergedLanHosts.get(i);
+                if (h == null || !h.online) continue;
+                final boolean fpHit = !resolvedFingerprint.isEmpty()
+                    && !h.fingerprint.isEmpty()
+                    && resolvedFingerprint.equalsIgnoreCase(h.fingerprint);
+                final boolean ipHit = !resolvedIp.isEmpty() && resolvedIp.equalsIgnoreCase(h.ip);
+                if ((fpHit || ipHit) && h.isUsbIp) {
+                    targetIsUsbIp = true;
+                    break;
+                }
+            }
+        }
+        final boolean usbConnected = (link.state == AccessoryLink.State.CONNECTED && !lanSessionActive);
+        final boolean usbStreaming = usbConnected && frameReady
+            && engine != null && "streaming".equals(engine.session);
+        if (usbStreaming && !userInitiated && !targetIsUsbIp) {
+            pendingQuickLaunchExtend = false;
+            showToast("当前已通过 USB 有线连接，无需切换局域网");
+            return;
+        }
+        final boolean allowPreemptUsb = userInitiated || targetIsUsbIp || !usbStreaming;
+        if (!lanSessionActive && accessoryLink != null) {
+            if (userInitiated || targetIsUsbIp) {
+                accessoryLink.setAutoStartSuspended(true);
+            }
+            if (usbConnected || link.state == AccessoryLink.State.AUTHORIZING) {
+                stopSession();
+                accessoryLink.disconnectSession();
+            }
+        }
+        NativeBridge.setAudioPlaybackEnabled(nativeHandle, audioPlayback);
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        resetDisplayStallWatchdog();
+        lanStreamingTrustRefreshed = false;
         if (lanSessionActive) {
             NativeBridge.stopLan(nativeHandle);
             lanSessionActive = false;
@@ -4730,6 +4972,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         NativeBridge.setStreamQuality(nativeHandle, streamQualityPreset, maxBitrateMbps);
         NativeBridge.setClientHdrCapabilities(
             nativeHandle, clientSupportsHevcMain10, clientSupportsHdr10Display, hevcHwCodecName);
+        NativeBridge.setClientHevc444Support(nativeHandle, clientSupportsHevc444);
         NativeBridge.setColorProfile(nativeHandle, colorProfileMode);
         NativeBridge.setDynamicRangeMode(nativeHandle, dynamicRangeMode);
         NativeBridge.setPreferredRefreshHz(nativeHandle, preferredRefreshHz);
@@ -4737,12 +4980,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         syncDisplayTrackpadTuning();
         NativeBridge.setDisplayMetrics(
             nativeHandle, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
-        final boolean ok = NativeBridge.startLan(
+        final boolean ok = NativeBridge.startLanWithOptions(
             nativeHandle, resolvedIp, resolvedPort,
             pin != null ? pin.trim() : "", trimmedQr, resolvedFingerprint,
             lanTrustStorePath(), localDeviceLabel(), lanFecMode,
+            allowPreemptUsb, targetIsUsbIp,
             surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         if (!ok) {
+            pendingQuickLaunchExtend = false;
+            lanIsUsbIp = false;
+            lanUserInitiated = false;
+            syncAccessoryPreemptionPolicy();
             lanStatusNotice = "无法启动局域网会话，请检查网络与私网地址";
             showToast(lanStatusNotice);
             renderAll();
@@ -4755,12 +5003,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         lanSessionActive = true;
         lanConnecting = true;
+        lanIsUsbIp = targetIsUsbIp;
+        lanUserInitiated = userInitiated;
         started = true;
         lanTargetIp = resolvedIp;
         lanTargetPort = resolvedPort;
         lanTargetHostName = !resolvedName.isEmpty() ? resolvedName : resolvedIp;
+        lanTargetFingerprint = resolvedFingerprint;
         lanActiveTransport = "lan_connecting";
         lanStatusNotice = "正在连接 " + lanTargetHostName + " (" + resolvedIp + ")…";
+        syncAccessoryPreemptionPolicy();
         lastStructureKey = "";
         renderAll();
     }
@@ -4771,10 +5023,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         lanSessionActive = false;
         lanConnecting = false;
+        lanIsUsbIp = false;
+        lanUserInitiated = false;
         lanActiveTransport = "none";
+        lanTargetFingerprint = "";
         started = false;
         pendingQuickLaunchExtend = false;
         lanStreamingTrustRefreshed = false;
+        syncAccessoryPreemptionPolicy();
         resetSessionUiState();
         refreshLanHosts();
         lastStructureKey = "";
@@ -4879,26 +5135,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             }
                             mergedHit = new LanClientPolicy.LanHostEntry(
                                 hit.ip, hit.port, hit.hostName, hit.osTag, hit.fingerprint,
-                                true, trusted, hit.lastSeenMs);
+                                true, trusted, hit.lastSeenMs, hit.isUsbIp);
                         }
                         if (!probeState.applyProbeResult(token, gate.getCurrentIp(), mergedHit)) {
                             return;
                         }
                         if (mergedHit != null) {
-                            boolean replaced = false;
-                            for (int i = 0; i < lanUdpHosts.size(); i++) {
-                                final LanClientPolicy.LanHostEntry cur = lanUdpHosts.get(i);
-                                if (cur != null && (mergedHit.ip.equals(cur.ip)
-                                        || (!mergedHit.fingerprint.isEmpty()
-                                            && mergedHit.fingerprint.equalsIgnoreCase(cur.fingerprint)))) {
-                                    lanUdpHosts.set(i, mergedHit);
-                                    replaced = true;
-                                    break;
-                                }
-                            }
-                            if (!replaced) {
-                                lanUdpHosts.add(mergedHit);
-                            }
+                            final List<LanClientPolicy.LanHostEntry> cached =
+                                lanDiscoveryCache.upsert(mergedHit, System.currentTimeMillis());
+                            lanUdpHosts.clear();
+                            lanUdpHosts.addAll(cached);
                             rebuildMergedLanHosts();
                         }
                         listener.onResult(mergedHit);

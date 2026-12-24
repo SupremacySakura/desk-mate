@@ -27,9 +27,19 @@ final class NativeBridge {
                                    int fecMode, Surface surface,
                                    int width, int height, int refreshHz);
 
+    static native boolean startLanWithOptions(long handle, String hostIp, int tcpPort,
+                                              String pin, String qrUri,
+                                              String expectedFingerprint,
+                                              String trustStorePath, String deviceName,
+                                              int fecMode, boolean allowPreemptUsb,
+                                              boolean targetIsUsbIpHint, Surface surface,
+                                              int width, int height, int refreshHz);
+
     static native void stopLan(long handle);
 
     static native String discoverLanHosts(int timeoutMs);
+
+    static native String discoverLanHostsWithIfaces(int timeoutMs, String extraIfacesJson);
 
     static native String probeLanHost(String targetIp, int timeoutMs);
 
@@ -84,6 +94,9 @@ final class NativeBridge {
                                                 boolean supportsHevcMain10,
                                                 boolean supportsHdr10Display,
                                                 String hevcHwCodecName);
+
+    static native void setClientHevc444Support(long handle,
+                                               boolean supportsHevc444);
 
     static native boolean sendInput(long handle, int kind, int pointerId,
                                     int flags, float x, float y, float dx,

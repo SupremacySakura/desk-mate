@@ -187,6 +187,7 @@ if [[ -n "$JDK_HOME" && -x "$JDK_HOME/bin/javac" ]]; then
     "$JAVA_SRC/DisplayAutoReconnectPolicy.java" \
     "$JAVA_SRC/BackgroundKeepAlivePolicy.java" \
     "$JAVA_SRC/DefaultConnectModePolicy.java" \
+    "$JAVA_SRC/LanClientPolicy.java" \
     "$JAVA_SRC/ConnectionDiagnostics.java" \
     "$JAVA_SRC/ThemeTokens.java" \
     "$JAVA_SRC/DisplayKeyboardHelper.java" \

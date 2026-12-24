@@ -14,15 +14,15 @@
 
 ### ✨ 新增功能
 
-- **IP-over-USB（USB 共享网络）高速通道（macOS / Windows / HarmonyOS）**：支持通过 USB 网络共享承载加密控制与 UDP+FEC 视频流（最高 120 Mbps 上限），建立 `IP-over-USB > USB AOA > Wi-Fi LAN` 三级仲裁；双桌面端自动识别 USB 共享网络接口（含 macOS `feth*` 虚拟网卡与 Windows RNDIS/CDC NCM）并跳过 AOA 抢占，在发现回包中通告 `usbIps`；macOS 检测到未分配 IP 的 RNDIS 设备时提供 TetherKit 外链入口；Windows 原生免驱支持 USB 网络共享，不再强制要求安装 AOA 驱动。
+- **IP-over-USB（USB 共享网络）高速通道（四端）**：支持通过 USB 网络共享承载加密控制与 UDP+FEC 视频流（最高 120 Mbps 上限），建立 `IP-over-USB > USB AOA > Wi-Fi LAN` 三级仲裁；双桌面端自动识别 USB 共享网络接口（含 macOS `feth*` 虚拟网卡与 Windows RNDIS/CDC NCM）并跳过 AOA 抢占，在发现回包中通告 `usbIps`；鸿蒙与 Android 端均支持 USB 共享网络频道/HUD 标识与三级仲裁；macOS 检测到未分配 IP 的 RNDIS 设备时提供 TetherKit 外链入口；Windows 原生免驱支持 USB 网络共享，不再强制要求安装 AOA 驱动。
 - **Windows 公用网络防火墙自检与一键放行**：自动校验本进程在 Windows「公用网络（Public）」配置文件下的 TCP 19820 / UDP 19821–19822 入站规则，管理员权限下自动补齐，普通权限下提供「一键放行防火墙」（`--ensure-lan-firewall`）。
-- **HEVC 4:4:4 硬件能力探测与诊断展示（macOS / HarmonyOS）**：macOS 新增 `HEVC Main 4:4:4` 硬件编码能力探测并写入诊断快照，鸿蒙端同步新增 `HEVC Main 4:4:4` 硬件解码能力探测。
+- **HEVC 4:4:4 硬件能力探测与诊断展示（macOS / HarmonyOS / Android）**：macOS 新增 `HEVC Main 4:4:4` 硬件编码能力探测并写入诊断快照，鸿蒙与 Android 端同步新增 `HEVC Main 4:4:4` 硬件解码能力探测。
 
 ### ⚡ 性能与体验优化
 
-- **无线 UDP v2 传输与抗抖动重构（四端 / 共享核心）**：升级至 UDP v2 多块小矩阵 FEC（默认 1260 B 分片、P 帧保底 2 校验片、12 ms 乱序重组宽限窗、NEON/SSSE3 SIMD FEC 与向量化 ChaCha20），支持纯 UDP+FEC 传输恢复关键帧；移除易引发路由器队列丢包的 UDP QoS 标记；macOS 与鸿蒙端改用事件驱动自管道 / 多 fd `poll()` 唤醒，鸿蒙端新增独立高优先级 UDP 收包线程、抖动感知帧调度（`LanFramePacer`）与瞬时断链自动重连。
+- **无线 UDP v2 传输与抗抖动重构（四端 / 共享核心）**：升级至 UDP v2 多块小矩阵 FEC（默认 1260 B 分片、P 帧保底 2 校验片、12 ms 乱序重组宽限窗、NEON/SSSE3 SIMD FEC 与向量化 ChaCha20），支持纯 UDP+FEC 传输恢复关键帧；移除易引发路由器队列丢包的 UDP QoS 标记；macOS、鸿蒙与 Android 端改用事件驱动自管道 / 多 fd `poll()` 唤醒，鸿蒙与 Android 端同步新增独立高优先级 UDP 收包线程、抖动感知帧调度（`LanFramePacer`）与瞬时断链自动重连。
 - **macOS Apple Silicon 编码与 120 Hz 静止补帧优化**：`VideoToolbox` 改用 `AverageBitRate` 配合闭环动态 `Quality` 码率控制（移除易引起编码缓冲抖动的 `DataRateLimits`、`ConstantBitRate` 与 `EnableLowLatencyRateControl`），消除高帧率帧间隔抖动并贴合客户端最高码率上限；静止补帧相位锁定重复节拍网格，稳定跟随 120 Hz 副屏刷新率。
-- **多网卡扫描与首页连接体验优化（HarmonyOS）**：发现流程支持分网卡绑定广播、`usbIps` 单播验证、`SIOCGIFCONF` 网卡枚举兜底、`/proc/net/arp` 活跃 USB 邻接探测与 `@kit.NetworkKit`（`ohos.permission.GET_NETWORK_INFO`）网段采集；列表增加 12 秒 TTL 防抖保活与稳定卡片更新，连接超时立即清除失效缓存；用户主动点击局域网或 USB-IP 主机时优先于空闲或异常的 USB 链路。
+- **多网卡扫描与首页连接体验优化（HarmonyOS / Android）**：发现流程支持分网卡绑定广播、`usbIps` 单播验证、`SIOCGIFCONF` 网卡枚举兜底、`/proc/net/arp` 活跃 USB 邻接探测与系统网络接口采集（鸿蒙 `@kit.NetworkKit` / Android `NetworkInterface`）；列表增加 12 秒 TTL 防抖保活与稳定卡片更新，连接超时立即清除失效缓存；用户主动点击局域网或 USB-IP 主机时优先于空闲或异常的 USB 链路。
 
 ### 🐛 问题修复
 

@@ -134,11 +134,18 @@ public final class ConnectionDiagnosticsTest {
             s.reconnectLastDurationMs = 740L;
             s.reconnectMaxDurationMs = 910L;
             s.reconnectLastSource = "usb_user";
+            s.activeTransport = "lan_usb_ip_udp_fec";
+            s.lanIsUsbIp = true;
+            s.clientSupportsHevc444 = true;
             ConnectionDiagnostics.Attribution a =
                 ConnectionDiagnostics.classify(s);
             check(a.kind == ConnectionDiagnostics.FaultKind.NONE,
                 "streaming diagnostic sample should have no fault");
             final String summary = ConnectionDiagnostics.buildDiagnosticSummary(s, a);
+            check(summary.contains("Transport: USB 共享网络 (UDP+FEC) (lan_usb_ip_udp_fec, usbIp=true)"),
+                "summary includes USB-IP transport label");
+            check(summary.contains("Capabilities: hevc444=supported"),
+                "summary includes HEVC 4:4:4 probe capability");
             check(summary.contains("measured=18450.0kbps, targetCap=25000kbps"),
                 "summary separates measured bitrate from client target cap");
             check(summary.contains("receive=59.5fps, submit=58.0fps, render=57.5fps"),

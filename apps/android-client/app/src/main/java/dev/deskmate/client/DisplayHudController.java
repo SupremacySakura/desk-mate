@@ -308,6 +308,12 @@ final class DisplayHudController {
         if (transport == null) {
             return "";
         }
+        if ("lan_usb_ip_udp_fec".equals(transport) || "usb_ip_udp_fec".equals(transport)) {
+            return "USB-IP UDP";
+        }
+        if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
+            return "USB-IP TCP";
+        }
         if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
             return "Wi-Fi UDP";
         }
@@ -317,7 +323,7 @@ final class DisplayHudController {
         if ("lan_connecting".equals(transport)) {
             return "Wi-Fi 连接中";
         }
-        return "";
+        return LanClientPolicy.formatHudTransportLabel(transport);
     }
 
     void update(boolean controlsExpanded,

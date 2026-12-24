@@ -3,7 +3,8 @@
 Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用
 `core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`、`AAudio` 播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
 
-局域网与 IP-over-USB UDP 模式下，采用事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`，消除 1–4 ms 定时器轮询抖动）且每次唤醒最多排空 `1024` 个 UDP 数据报；支持 UDP v2 多块小矩阵 FEC（`kLanVideoConfigFlagMultiBlockUdp = 0x04`，单帧纯 UDP 最高约 `2.7 MiB`），分片足够重组时立即送入 MediaCodec。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
+局域网与 IP-over-USB（USB 共享网络）UDP 模式下，采用独立高优先级 UDP 收包线程 + 抖动感知帧调度（`LanFramePacer`）+ 事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`，消除 1–4 ms 定时器轮询抖动）且每次唤醒最多排空 `1024` 个 UDP 数据报；支持 UDP v2 多块小矩阵 FEC（`kLanVideoConfigFlagMultiBlockUdp = 0x04`，单帧纯 UDP 最高约 `2.7 MiB`），分片足够重组时立即送入 MediaCodec；瞬时无线断链支持最多 3 次基于已配对指纹的自动重连。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
+多网卡发现通过 Java `NetworkInterface` 枚举本机私网/USB 网卡（含 `rndis*`/`usb*`/`ncm*`）传给原生发现层做定向广播与单播探测，并在首页提供 12 秒 TTL 防抖缓存、失效 IP 即时剔除、`USB 共享网络` 频道/HUD 徽章与 `IP-over-USB > USB AOA > Wi-Fi LAN` 三级仲裁；诊断层同步上报 `HEVC Main 4:4:4` 硬件解码探测结果。
 参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频。
 无线会话收到重连请求时，客户端按原主机指纹重新验证信任关系并协商当前显示设置。重连不复用配对码或二维码。
 

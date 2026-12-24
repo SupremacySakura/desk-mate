@@ -630,6 +630,60 @@ void test_color_profile_media_format_signaling() {
   decoder.close();
 }
 
+void test_lan_frame_pacer_usb_and_wireless_jitter() {
+  constexpr std::int64_t kMs = 1'000'000LL;
+  constexpr std::int64_t kPeriod60 = 16'666'667LL;
+
+  // 1) USB mode (!lan_mode): 30% anti-collapse spacing, capped at +period/2.
+  {
+    deskmate::android::LanFramePacer pacer;
+    const std::int64_t t0 = 1'000 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t0, 60.0, false, 0) == t0);
+    // Burst frame arriving 1ms later is spaced by 30% of 16.67ms = 5ms.
+    const std::int64_t t1 = pacer.NextRenderTargetNs(t0 + 1 * kMs, 60.0, false, 0);
+    CHECK(t1 == t0 + (kPeriod60 * 30) / 100);
+    // Evenly arriving frame passes through with zero added delay.
+    const std::int64_t t2 = pacer.NextRenderTargetNs(t0 + 20 * kMs, 60.0, false, 0);
+    CHECK(t2 == t0 + 20 * kMs);
+  }
+
+  // 2) LAN mode, steady arrivals: zero added latency.
+  {
+    deskmate::android::LanFramePacer pacer;
+    const std::int64_t t0 = 2'000 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t0, 60.0, true, 0) == t0);
+    CHECK(pacer.NextRenderTargetNs(t0 + kPeriod60, 60.0, true, 0) ==
+          t0 + kPeriod60);
+  }
+
+  // 3) LAN mode, Wi-Fi burst delivery (queued_depth <= 2): 75% smooth step.
+  {
+    deskmate::android::LanFramePacer pacer;
+    const std::int64_t t0 = 3'000 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t0, 60.0, true, 1) == t0);
+    const std::int64_t t1 = pacer.NextRenderTargetNs(t0 + 2 * kMs, 60.0, true, 1);
+    CHECK(t1 == t0 + (kPeriod60 * 75) / 100);
+  }
+
+  // 4) LAN mode, backlog catch-up (queued_depth >= 3): 45% step, <= period/2 ahead.
+  {
+    deskmate::android::LanFramePacer pacer;
+    const std::int64_t t0 = 4'000 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t0, 60.0, true, 3) == t0);
+    const std::int64_t t1 = pacer.NextRenderTargetNs(t0 + 1 * kMs, 60.0, true, 3);
+    CHECK(t1 == t0 + (kPeriod60 * 45) / 100);
+  }
+
+  // 5) LAN mode, stale target (> 4 * period elapsed) resets cleanly to now_ns.
+  {
+    deskmate::android::LanFramePacer pacer;
+    const std::int64_t t0 = 5'000 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t0, 60.0, true, 0) == t0);
+    const std::int64_t t_late = t0 + 100 * kMs;
+    CHECK(pacer.NextRenderTargetNs(t_late, 60.0, true, 0) == t_late);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -639,6 +693,7 @@ int main() {
   test_dequeue_error_triggers_awaiting_keyframe_and_idr_request();
   test_recovery_pframe_retries_idr_request_after_cooldown();
   test_color_profile_media_format_signaling();
+  test_lan_frame_pacer_usb_and_wireless_jitter();
   if (failures != 0) {
     std::fprintf(stderr, "%d video decoder test(s) failed\n", failures);
     return 1;

@@ -271,6 +271,8 @@ final class UiModels {
         String activePixelFormat = "nv12";
         boolean clientSupportsHevcMain10;
         boolean clientSupportsHdr10Display;
+        boolean clientSupportsHevc444;
+        boolean hasClientSupportsHevc444;
         boolean hostSupportsMirrorDisplay;
         boolean hostSupportsStreamQuality;
         boolean hostSupportsStylusPen;
@@ -293,6 +295,7 @@ final class UiModels {
         long inputCapabilities;
         boolean audioActive;
         String transport = "none";
+        boolean lanIsUsbIp;
         String lanIp = "";
         String lanHostName = "";
         String lanFingerprint = "";
@@ -465,6 +468,8 @@ final class UiModels {
             snap.activePixelFormat = obj.optString("activePixelFormat", "nv12");
             snap.clientSupportsHevcMain10 = obj.optBoolean("clientSupportsHevcMain10", false);
             snap.clientSupportsHdr10Display = obj.optBoolean("clientSupportsHdr10Display", false);
+            snap.hasClientSupportsHevc444 = obj.has("clientSupportsHevc444");
+            snap.clientSupportsHevc444 = obj.optBoolean("clientSupportsHevc444", false);
             snap.hostSupportsMirrorDisplay = obj.optBoolean("hostSupportsMirrorDisplay", false);
             snap.hostSupportsStreamQuality = obj.optBoolean("hostSupportsStreamQuality", false);
             snap.hostSupportsStylusPen = obj.optBoolean("hostSupportsStylusPen", false);
@@ -487,6 +492,7 @@ final class UiModels {
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
             snap.audioActive = obj.optBoolean("audioActive", false);
             snap.transport = obj.optString("transport", "none");
+            snap.lanIsUsbIp = obj.optBoolean("lanIsUsbIp", false);
             snap.lanIp = obj.optString("lanIp", "");
             snap.lanHostName = obj.optString("lanHostName", "");
             snap.lanFingerprint = obj.optString("lanFingerprint", "");

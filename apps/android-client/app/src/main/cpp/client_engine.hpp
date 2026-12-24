@@ -39,7 +39,9 @@ class ClientEngine {
              int refresh_hz, std::string& error);
   bool start_lan(const deskmate::platform::LanConnectRequest& req,
                  const std::string& trust_store_path, ANativeWindow* window,
-                 int width, int height, int refresh_hz, std::string& error);
+                 int width, int height, int refresh_hz, std::string& error,
+                 bool allow_preempt_usb = false,
+                 bool target_is_usb_ip_hint = false);
   void stop_lan();
   // Non-blocking. Java must close the accessory after this returns to wake
   // poll() with POLLHUP on platforms where the driver blocks reads.
@@ -54,7 +56,8 @@ class ClientEngine {
     return lan_running_.load(std::memory_order_acquire);
   }
 
-  static std::string discover_lan_hosts_json(int timeout_ms);
+  static std::string discover_lan_hosts_json(
+      int timeout_ms, const std::string& extra_ifaces_json = "");
   static std::string probe_lan_host_json(const std::string& target_ip,
                                          int timeout_ms);
   static std::string get_lan_trusted_hosts_json(
@@ -79,6 +82,7 @@ class ClientEngine {
   void set_client_hdr_capabilities(bool supports_hevc_main10,
                                    bool supports_hdr10_display,
                                    const std::string& hevc_hw_codec_name);
+  void set_client_hevc444_support(bool supported);
   bool send_input(std::uint8_t kind, std::uint8_t pointer_id,
                   std::uint16_t flags, float x, float y, float dx, float dy,
                   std::uint32_t keycode);
@@ -173,6 +177,7 @@ class ClientEngine {
     int active_color_profile{0};
     bool client_supports_hevc_main10{false};
     bool client_supports_hdr10_display{false};
+    bool client_supports_hevc_444{false};
     int dynamic_range_mode{0};
     int active_dynamic_range{0};
     std::string active_pixel_format;
@@ -198,6 +203,7 @@ class ClientEngine {
     std::uint32_t input_capabilities{0};
     bool audio_active{false};
     std::string transport{"none"};
+    bool lan_is_usb_ip{false};
     std::string lan_ip;
     std::string lan_host_name;
     std::string lan_fingerprint;
@@ -303,6 +309,8 @@ class ClientEngine {
   void drain_video();
   void drain_lan_video(deskmate::platform::LanClientSession& lan_session,
                        std::vector<deskmate::lan::LanReassembledFrame>& frames);
+  bool push_lan_udp_frame(deskmate::lan::LanReassembledFrame&& frame);
+  void close_and_reset_decoder();
   void drain_audio();
   void drain_touchbar();
   void drain_clipboard();
@@ -364,7 +372,7 @@ class ClientEngine {
   std::mutex io_mutex_;
   std::unique_ptr<AccessoryIo> io_;
   std::unique_ptr<deskmate::protocol::DeviceSession> session_;
-  std::unique_ptr<VideoDecoder> decoder_;
+  std::shared_ptr<VideoDecoder> decoder_;
   std::unique_ptr<AudioPlayer> audio_player_;
   std::shared_ptr<VideoDecoder::Counters> decoder_counters_;
   // Pending window handed over by Java; adopted by the worker thread, which is
@@ -402,6 +410,7 @@ class ClientEngine {
   std::optional<deskmate::protocol::StreamProfile> decoder_open_profile_;
   int decoder_open_color_mode_{0};
   int decoder_open_dynamic_range_{0};
+  bool decoder_open_lan_mode_{false};
   int accessory_fd_{-1};
   int width_{1920};
   int height_{1200};
@@ -449,6 +458,7 @@ class ClientEngine {
   std::atomic<bool> runtime_main10_fallback_{false};
   std::atomic<bool> client_supports_hevc_main10_{false};
   std::atomic<bool> client_supports_hdr10_display_{false};
+  std::atomic<bool> client_supports_hevc_444_{false};
   std::string hevc_hw_codec_name_;
   std::uint64_t last_color_profile_rev_{0};
   int work_mode_{1};
@@ -460,6 +470,10 @@ class ClientEngine {
   std::atomic<bool> audio_playback_enabled_{true};
   bool audio_active_{false};
   std::string active_transport_{"none"};
+  bool lan_is_usb_ip_{false};
+  bool lan_user_initiated_{false};
+  int lan_auto_reconnect_attempts_{0};
+  std::atomic<bool> lan_session_paused_{false};
   std::string lan_ip_;
   std::string lan_host_name_;
   std::string lan_fingerprint_;

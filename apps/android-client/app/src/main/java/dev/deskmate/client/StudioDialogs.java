@@ -837,7 +837,8 @@ final class StudioDialogs {
                         portEdit.setText(String.valueOf(host.port));
                         titleTv.setText("配对 " + host.hostName);
                         probeStatusTv.setTextColor(palette.positive);
-                        probeStatusTv.setText("已探测到 " + host.hostName + "（" + host.ip + ":" + host.port
+                        final String linkTag = host.isUsbIp ? "USB 共享网络 · " : "";
+                        probeStatusTv.setText("已探测到 " + host.hostName + "（" + linkTag + host.ip + ":" + host.port
                             + " · " + (host.trusted ? "已配对" : "待配对") + "）");
                     } else if (targetIp.equals(currentIp)) {
                         probeStatusTv.setTextColor(palette.inkSecondary);
