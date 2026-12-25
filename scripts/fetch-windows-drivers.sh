@@ -23,7 +23,10 @@ USBDK_URL="https://github.com/daynix/UsbDk/releases/download/v1.00-22/UsbDk_1.0.
 USBDK_SHA256="91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5"
 
 GPL_NAME="GPL-3.0.txt"
-GPL_URL="https://www.gnu.org/licenses/gpl-3.0.txt"
+GPL_URLS=(
+  "https://www.gnu.org/licenses/gpl-3.0.txt"
+  "https://raw.githubusercontent.com/spdx/license-list-data/main/text/GPL-3.0-only.txt"
+)
 
 sha256_of() {
   if command -v shasum >/dev/null 2>&1; then
@@ -72,13 +75,19 @@ fetch_gpl_text() {
   fi
   echo "==> Downloading $GPL_NAME"
   local tmp="$cached.tmp.$$"
-  curl -fsSL --retry 3 --retry-delay 2 -o "$tmp" "$GPL_URL"
-  if ! grep -q "GNU GENERAL PUBLIC LICENSE" "$tmp"; then
+  local url
+  for url in "${GPL_URLS[@]}"; do
     rm -f "$tmp"
-    echo "error: downloaded $GPL_NAME does not look like GPL-3.0 text" >&2
-    exit 1
-  fi
-  mv "$tmp" "$cached"
+    if curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-delay 2 -o "$tmp" "$url" && \
+       grep -q "GNU GENERAL PUBLIC LICENSE" "$tmp"; then
+      mv "$tmp" "$cached"
+      return 0
+    fi
+    echo "==> Warning: failed to fetch $GPL_NAME from $url, trying fallback" >&2
+  done
+  rm -f "$tmp"
+  echo "error: failed to download valid $GPL_NAME from all configured URLs" >&2
+  exit 1
 }
 
 fetch_and_verify "$PARSEC_NAME" "$PARSEC_URL" "$PARSEC_SHA256"
