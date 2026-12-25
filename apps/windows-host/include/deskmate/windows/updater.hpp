@@ -12,7 +12,7 @@
 
 namespace deskmate::windows {
 
-inline constexpr const char* kWindowsHostVersion = "2.2.0";
+inline constexpr const char* kWindowsHostVersion = "2.3.0";
 inline constexpr const char* kWindowsInstallerAppId =
     "{9C7A3E4F-5E1B-4D88-9F42-8B2E6E2B1190}";
 inline constexpr const wchar_t* kStudioMainWindowClass =

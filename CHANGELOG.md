@@ -8,6 +8,33 @@
 
 ---
 
+## [2.3.0] - 2026-12-25
+
+相对 `v2.2.0` 的主要差异如下。
+
+### ✨ 新增功能
+
+- **Android 客户端应用内签名自动更新与固定正式签名**：在「设置 → 关于 → 应用更新」支持从 GitHub Releases 检查更新、展示下载进度与更新日志、切换 GitHub HTTPS 加速线路（直连 / `ghfast.top` / `gh-proxy.com` / 自定义 HTTPS 前缀），并通过 JNI 复用 `apps/common` 的 SHA-256 + Ed25519 双重验签与 `PackageInstaller.Session` 拉起系统更新安装（启动自动检查默认关闭，仅在首页空闲态静默检查；更新前确认并断开活跃会话，提供复制链接与浏览器降级入口）；自本版本起 Android 官方安装包启用固定 Release 签名密钥，后续版本可直接应用内平滑覆盖升级。
+- **Windows 混合显卡 WGC 采集回退与采集看门狗**：新增零 C++/WinRT 依赖的 `Windows.Graphics.Capture` 采集链路，建立 `DuplicateOutput1` → 经典 `DuplicateOutput`（重建 D3D11 设备）→ 严格虚拟目标核验的 WGC 单调递进回退机制，在双显卡笔记本上优先选择主核显、镜像模式优先采用 WGC 替代 GDI；同步补齐虚拟屏首帧看门狗、异步 MFT 三阶段停滞恢复、会话级重启兜底与扩展采集诊断指标。
+
+### ⚡ 性能与体验优化
+
+- **Windows 扩展屏拓扑持久化与模式切换重构**：将虚拟扩展屏拆分、多屏布局与分辨率/旋转提交统一迁至 CCD `SetDisplayConfig`（`SDC_SAVE_TO_DATABASE`），完整保留原有物理屏复制组，不再触发 `ChangeDisplaySettingsExW(nullptr)` 导致副屏回弹复制模式。
+- **全端安全边界与 LAN v3 握手加固**：局域网配对升级至 v3 握手（客户端先行 `PairProof`、单次在途 PIN 限流、重连签名元数据与 `ReconnectConfirm 0x05`）；锁定 macOS 虚拟麦克风安装目录权限并校验 RNDIS 私有网段；Windows 启用 `SetDefaultDllDirectories(SYSTEM32)`、提权更新阶段二次校验 ZIP 哈希与 Ed25519 签名、收紧安装器权限并固定驱动与依赖 SHA-256；统一密钥与信任库文件权限（`0600` / 所有者 DACL / 原子落盘）。
+
+### 🐛 问题修复
+
+- **Windows 自动更新旧进程优雅退出与卸载版本号同步**：修复应用内更新重启后偶发新旧双窗/双托盘并存，以及安装版升级后系统卸载列表 `DisplayVersion` 未同步的问题（兼容从 `v2.0.0–v2.2.0` 升级）。
+- **四端跨线程生命周期与稳定性修复**：修复 macOS RNDIS 异步 `libusb` 释放竞态、虚拟麦克风实时音频边界与桌面端多处跨线程生命周期隐患；修复 Windows 触控板触点对账与非 ASCII 路径兼容；修复 Android / 鸿蒙 JNI UTF-16 字符串编解码、`ANativeWindow`/`OHNativeWindow` 同步解绑、`MediaCodec`/`AVCodec` 缓冲归还、扫码手电筒及键盘局域网重连等问题，并修正官网 Apple Silicon 浏览器识别。
+
+### ⚠️ 升级说明
+
+- **Android 首次切换正式签名**：由于 `v2.2.0` 及此前发布的 Android 安装包采用临时调试签名，**首次安装 `v2.3.0` 前请先手动卸载旧版 Android 客户端**；安装 `v2.3.0` 后，后续新版本即可直接通过应用内自动更新原地覆盖升级并保留本地配置。
+
+安装、驱动说明与下载请见 [README.md](./README.md) 与 [官方宣传站](https://supremacysakura.github.io/desk-mate/)。
+
+---
+
 ## [2.2.0] - 2026-12-24
 
 相对 `v2.1.0` 的主要差异如下。
