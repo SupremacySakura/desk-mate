@@ -30,6 +30,38 @@ android {
         }
     }
 
+    signingConfigs {
+        val releaseStorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+            ?: System.getenv("RELEASE_KEYSTORE")
+        val releaseStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            ?: System.getenv("RELEASE_KEYSTORE_PASS")
+        val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            ?: System.getenv("RELEASE_KEY_ALIAS")
+        val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            ?: System.getenv("RELEASE_KEY_PASS")
+            ?: releaseStorePassword
+        if (!releaseStorePath.isNullOrBlank()
+            && !releaseStorePassword.isNullOrBlank()
+            && !releaseKeyAlias.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            val releaseSigning = signingConfigs.findByName("release")
+            if (releaseSigning != null) {
+                signingConfig = releaseSigning
+            }
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")

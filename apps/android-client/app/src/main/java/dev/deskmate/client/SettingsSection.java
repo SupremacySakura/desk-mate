@@ -74,6 +74,15 @@ final class SettingsSection {
         void onCopyDiagnostics();
         void onOpenDiagnosticsPage();
         void onReconnectSession();
+        void onCheckUpdate();
+        void onStartUpdate();
+        void onOpenInstallPermission();
+        void onCancelUpdate();
+        void onCopyUpdateDownloadUrl();
+        void onOpenUpdateReleasesPage();
+        void onToggleUpdateAutoCheck(boolean enabled);
+        void onSelectUpdateMirrorPreset(String prefix);
+        void onSaveUpdateCustomMirror(String prefix);
     }
 
     static final class State {
@@ -153,6 +162,9 @@ final class SettingsSection {
         int versionCode = 1;
         String packageName = "dev.deskmate.client";
         boolean isPhone;
+        UpdatePolicy.Snapshot updateSnapshot = UpdatePolicy.Snapshot.idle();
+        boolean updateAutoCheck;
+        String updateMirrorPrefix = "";
     }
 
     static final String TAG_TABLET_NAV_SCROLL = "settings_tablet_nav_scroll";
@@ -168,12 +180,12 @@ final class SettingsSection {
             "桌伴副屏不收集、不上传、不存储您的个人信息。应用不接入广告、统计分析或第三方 SDK。"
         },
         {
-            "2. 本地处理的数据",
-            "为实现有线或局域网扩展屏、键鼠触控与音频同步功能，应用仅在本地 USB 配件或局域网私网直连通道中实时处理画面与输入，不上传公网、不写入外部存储。"
+            "2. 本地处理的数据与按需更新",
+            "核心画面、触控、音频与剪贴板仍 100% 在本地 USB 配件或私有局域网直连通道中实时处理，不经云端、不上传公网。应用内更新仅在您主动检查或开启自动检查时，访问 GitHub Releases（或自选 HTTPS 镜像）拉取公开的 Ed25519 签名清单与安装包。"
         },
         {
             "3. 设备与权限",
-            "USB 配件接口仅在您确认系统弹窗后用于本地直连；摄像头权限（CAMERA）仅在您主动点击扫码配对时按需申请用于本地离线识别二维码；麦克风权限（RECORD_AUDIO）仅在主动开启平板麦克风时前台按需申请，零后台录音。"
+            "USB 配件接口仅在您确认系统弹窗后用于本地直连；安装未知应用权限（REQUEST_INSTALL_PACKAGES）仅在应用内更新时按需引导授权；摄像头权限（CAMERA）仅在您主动点击扫码配对时按需申请用于本地离线识别二维码；麦克风权限（RECORD_AUDIO）仅在主动开启平板麦克风时前台按需申请，零后台录音。"
         },
         {
             "4. 联系我们",
@@ -1179,10 +1191,11 @@ final class SettingsSection {
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setTextColor(p.ink);
+        name.setFontFeatureSettings("tnum");
         tCol.addView(name, UiModels.bottomMarginLp(activity, 2f));
 
         final TextView verSub = new TextView(activity);
-        verSub.setText("纯本地与局域网直连，无公网通信");
+        verSub.setText("核心功能本地直连 · 更新按需签名校验");
         verSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         verSub.setTextColor(p.inkMuted);
         tCol.addView(verSub);
@@ -1190,7 +1203,7 @@ final class SettingsSection {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final TextView badge = new TextView(activity);
-        badge.setText("纯局域网无公网");
+        badge.setText("核心本地直连");
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         badge.setTextColor(p.onlineText);
@@ -1200,6 +1213,25 @@ final class SettingsSection {
         badge.setBackground(StudioDrawables.pill(activity, p.positiveSoft, Color.TRANSPARENT, 0f));
         header.addView(badge);
         card.addView(header);
+
+        SettingsRows.addDivider(activity, p, card);
+
+        UpdateSectionCard.buildIntoCard(
+            activity, p, card,
+            s.versionName, s.versionCode,
+            s.updateSnapshot, s.updateAutoCheck, s.updateMirrorPrefix,
+            compact,
+            new UpdateSectionCard.Callbacks() {
+                @Override public void onCheckUpdate() { cb.onCheckUpdate(); }
+                @Override public void onStartUpdate() { cb.onStartUpdate(); }
+                @Override public void onOpenInstallPermission() { cb.onOpenInstallPermission(); }
+                @Override public void onCancelUpdate() { cb.onCancelUpdate(); }
+                @Override public void onCopyDownloadUrl() { cb.onCopyUpdateDownloadUrl(); }
+                @Override public void onOpenReleasesPage() { cb.onOpenUpdateReleasesPage(); }
+                @Override public void onToggleAutoCheck(boolean enabled) { cb.onToggleUpdateAutoCheck(enabled); }
+                @Override public void onSelectMirrorPreset(String prefix) { cb.onSelectUpdateMirrorPreset(prefix); }
+                @Override public void onSaveCustomMirror(String prefix) { cb.onSaveUpdateCustomMirror(prefix); }
+            });
 
         SettingsRows.addDivider(activity, p, card);
 
@@ -1216,7 +1248,7 @@ final class SettingsSection {
         SettingsRows.addDisclosureRow(
             activity, p, card,
             "隐私说明",
-            "画面、触控与音频仅在本地直连中实时处理，零公网上传",
+            "核心数据本地直连，更新仅按需拉取公开签名包",
             s.privacyExpanded,
             cb::onTogglePrivacyExpanded,
             s.privacyExpanded ? buildPrivacyPanel(activity, p) : null);

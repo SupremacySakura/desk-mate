@@ -1,4 +1,6 @@
 #include "client_engine.hpp"
+#include "deskmate/platform/update_crypto.hpp"
+#include "deskmate/platform/update_manifest.hpp"
 #include "jni_helpers.hpp"
 #include "qr_decoder.hpp"
 
@@ -6,8 +8,11 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -151,6 +156,78 @@ void remove_clipboard_target_locked(
     env->DeleteGlobalRef(it->second.listener_global);
   }
   g_clipboard_targets.erase(it);
+}
+
+std::string to_lower_ascii(std::string_view sv) {
+  std::string out(sv);
+  for (char& ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+bool has_ctrl_or_ws(std::string_view sv) {
+  for (unsigned char ch : sv) {
+    if (ch < 0x20u || ch == 0x7Fu || std::isspace(ch) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_allowed_artifact_url(std::string_view url) {
+  if (url.rfind("https://", 0) != 0 || has_ctrl_or_ws(url) ||
+      url.find('\\') != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view rest = url.substr(8);
+  const std::size_t slash = rest.find('/');
+  const std::string host = to_lower_ascii(
+      slash == std::string_view::npos ? rest : rest.substr(0, slash));
+  if (slash != std::string_view::npos) {
+    std::string_view path = rest.substr(slash);
+    const std::size_t q = path.find_first_of("?#");
+    if (q != std::string_view::npos) {
+      path = path.substr(0, q);
+    }
+    const std::string lower_path = to_lower_ascii(path);
+    if (lower_path.find("/../") != std::string::npos ||
+        lower_path.find("%2e%2e") != std::string::npos ||
+        (lower_path.size() >= 3 &&
+         lower_path.compare(lower_path.size() - 3, 3, "/..") == 0)) {
+      return false;
+    }
+  }
+  if (host == "github.com") {
+    return url.rfind(deskmate::platform::kAllowedReleasesUrlPrefix, 0) == 0;
+  }
+  return host == "objects.githubusercontent.com" ||
+         host == "release-assets.githubusercontent.com";
+}
+
+bool is_hex_string_of_len(std::string_view sv, std::size_t expected_len) {
+  if (sv.size() != expected_len) {
+    return false;
+  }
+  for (unsigned char ch : sv) {
+    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+          (ch >= 'A' && ch <= 'F'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string make_update_error_json(const std::string& error_message) {
+  std::string json;
+  json.reserve(error_message.size() + 64);
+  json.push_back('{');
+  json += "\"ok\":false";
+  append_json_str_field(json, "error", error_message);
+  append_json_bool_field(json, "hasUpdate", false);
+  append_json_bool_field(json, "hasArtifact", false);
+  json.push_back('}');
+  return json;
 }
 
 }  // namespace
@@ -329,6 +406,137 @@ Java_dev_deskmate_client_NativeBridge_parseLanPairingUri(JNIEnv* env, jobject,
       deskmate::android::ClientEngine::parse_lan_pairing_uri_json(
           jstring_to_std_string(env, uri));
   return utf8_to_jstring(env, json);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_parseAndVerifyUpdateManifest(
+    JNIEnv* env, jclass, jstring manifest_json, jstring current_version,
+    jstring platform_key) {
+  const std::string json_str = jstring_to_std_string(env, manifest_json);
+  const std::string current_ver = jstring_to_std_string(env, current_version);
+  std::string plat = jstring_to_std_string(env, platform_key);
+  if (plat.empty()) {
+    plat = "android";
+  }
+  if (json_str.empty()) {
+    return utf8_to_jstring(env, make_update_error_json("更新清单内容为空"));
+  }
+
+  deskmate::platform::UpdateManifest manifest{};
+  std::string parse_error;
+  if (!deskmate::platform::parse_update_manifest(json_str, plat, manifest,
+                                                   parse_error)) {
+    return utf8_to_jstring(
+        env, make_update_error_json(parse_error.empty() ? "更新清单解析失败"
+                                                        : parse_error));
+  }
+
+  const bool has_artifact = manifest.artifact.has_value();
+  if (has_artifact) {
+    const auto& art = *manifest.artifact;
+    if (!is_allowed_artifact_url(art.url)) {
+      return utf8_to_jstring(
+          env, make_update_error_json("安装包下载地址不在官方 HTTPS 白名单内"));
+    }
+    if (!deskmate::platform::verify_artifact_signature(manifest.version, plat,
+                                                       art)) {
+      return utf8_to_jstring(
+          env, make_update_error_json("更新清单 Ed25519 数字签名校验失败"));
+    }
+  }
+
+  const bool has_update =
+      deskmate::platform::is_newer_version(manifest.version, current_ver);
+
+  std::string out;
+  out.reserve(512 + manifest.notes.size());
+  out.push_back('{');
+  out += "\"ok\":true";
+  append_json_str_field(out, "error", "");
+  append_json_bool_field(out, "hasUpdate", has_update);
+  append_json_bool_field(out, "hasArtifact", has_artifact);
+  append_json_str_field(out, "version", manifest.version);
+  append_json_str_field(out, "tag", manifest.tag);
+  append_json_str_field(out, "publishedAt", manifest.published_at);
+  append_json_str_field(out, "releaseUrl", manifest.release_url);
+  append_json_str_field(out, "notes", manifest.notes);
+  if (has_artifact) {
+    const auto& art = *manifest.artifact;
+    append_json_str_field(out, "url", art.url);
+    append_json_str_field(out, "sha256", art.sha256);
+    append_json_u64_field(out, "size", art.size);
+    append_json_str_field(out, "signature", art.signature);
+  } else {
+    append_json_str_field(out, "url", "");
+    append_json_str_field(out, "sha256", "");
+    append_json_u64_field(out, "size", 0);
+    append_json_str_field(out, "signature", "");
+  }
+  out.push_back('}');
+  return utf8_to_jstring(env, out);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_verifyUpdateArtifactFile(
+    JNIEnv* env, jclass, jstring file_path, jstring version,
+    jstring platform_key, jstring expected_sha256, jlong expected_size,
+    jstring signature_hex) {
+  const std::string path = jstring_to_std_string(env, file_path);
+  const std::string ver = jstring_to_std_string(env, version);
+  std::string plat = jstring_to_std_string(env, platform_key);
+  if (plat.empty()) {
+    plat = "android";
+  }
+  const std::string want_sha =
+      to_lower_ascii(jstring_to_std_string(env, expected_sha256));
+  const std::string sig_hex =
+      to_lower_ascii(jstring_to_std_string(env, signature_hex));
+
+  if (path.empty() || ver.empty()) {
+    return utf8_to_jstring(env, "安装包校验参数不完整");
+  }
+  if (expected_size <= 0 ||
+      static_cast<std::uint64_t>(expected_size) >
+          deskmate::platform::kMaxUpdateArtifactBytes) {
+    return utf8_to_jstring(env, "安装包声明大小超出安全限制");
+  }
+  if (!is_hex_string_of_len(want_sha, 64)) {
+    return utf8_to_jstring(env, "安装包 SHA-256 摘要格式无效");
+  }
+  if (!is_hex_string_of_len(sig_hex, 128)) {
+    return utf8_to_jstring(env, "安装包 Ed25519 签名格式无效");
+  }
+
+  std::array<std::uint8_t, 32> actual_hash{};
+  std::uint64_t actual_size = 0;
+  if (!deskmate::platform::sha256_file(path, actual_hash, actual_size)) {
+    return utf8_to_jstring(env, "无法读取已下载的安装包文件");
+  }
+  if (actual_size != static_cast<std::uint64_t>(expected_size)) {
+    return utf8_to_jstring(env, "安装包文件大小与清单不一致，可能下载不完整");
+  }
+  const std::string actual_sha = deskmate::platform::hex_encode(actual_hash);
+  if (actual_sha != want_sha) {
+    return utf8_to_jstring(env, "安装包 SHA-256 校验失败，文件可能已损坏或被篡改");
+  }
+
+  deskmate::platform::UpdateArtifact art{};
+  art.sha256 = want_sha;
+  art.size = static_cast<std::uint64_t>(expected_size);
+  art.signature = sig_hex;
+  if (!deskmate::platform::verify_artifact_signature(ver, plat, art)) {
+    return utf8_to_jstring(env, "安装包 Ed25519 数字签名校验失败");
+  }
+  return utf8_to_jstring(env, "");
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_deskmate_client_NativeBridge_applyUpdateMirrorPrefix(
+    JNIEnv* env, jclass, jstring url, jstring mirror_prefix) {
+  const std::string u = jstring_to_std_string(env, url);
+  const std::string p = jstring_to_std_string(env, mirror_prefix);
+  const std::string result = deskmate::platform::apply_mirror_prefix(u, p);
+  return utf8_to_jstring(env, result);
 }
 
 JNIEXPORT jstring JNICALL

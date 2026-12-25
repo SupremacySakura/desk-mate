@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an installable debug APK without Gradle.
+# Builds an installable debug or release-signed APK without Gradle.
 #
 # Gradle would normally drive AGP, which needs network access to Maven for AGP
 # and the AndroidX plugins. This script instead uses the SDK build-tools
@@ -7,8 +7,12 @@
 # only an installed SDK + NDK can produce a signed APK offline.
 #
 # Usage:
+#   # Default debug APK (CI compatible):
 #   ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
 #     bash apps/android-client/package_apk.sh
+#
+#   # Release-signed APK (reads macOS Keychain automatically when unset):
+#   SIGN_MODE=release bash apps/android-client/package_apk.sh
 #
 # Works on macOS and Linux hosts (GitHub Actions ubuntu-latest included): the
 # NDK prebuilt toolchain directory is picked from `uname -s`, and the JDK comes
@@ -108,7 +112,24 @@ export PATH="$JAVA_HOME/bin:$PATH"
 # ABIs are packaged.
 ABIS="${ABIS:-arm64-v8a x86_64}"
 API="${API:-26}"
-OUT="$ROOT/app/build/outputs/apk/debug"
+VERSION_NAME="${VERSION_NAME:-2.2.0}"
+VERSION_CODE="${VERSION_CODE:-27}"
+SIGN_MODE="${SIGN_MODE:-}"
+if [[ -z "$SIGN_MODE" ]]; then
+  if [[ -n "${RELEASE_KEYSTORE:-}" ]]; then
+    SIGN_MODE="release"
+  else
+    SIGN_MODE="debug"
+  fi
+fi
+case "$SIGN_MODE" in
+  debug|release) ;;
+  *)
+    echo "unsupported SIGN_MODE: $SIGN_MODE (expected debug or release)" >&2
+    exit 1
+    ;;
+esac
+OUT="$ROOT/app/build/outputs/apk/$SIGN_MODE"
 WORK="$ROOT/app/build/manual"
 
 for required in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" \
@@ -148,7 +169,7 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|&|'
   --java "$WORK/gen" \
   --min-sdk-version "$API" \
   --target-sdk-version 35 \
-  --version-code "${VERSION_CODE:-27}" --version-name "${VERSION_NAME:-2.2.0}" \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
   "$WORK/res.zip"
 
 echo "==> javac"
@@ -196,26 +217,96 @@ cd - >/dev/null
 
 "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
-# Keep the key outside WORK: WORK is wiped every run, and a fresh key would
-# make the new APK fail to install over a previously installed build.
-KEYSTORE="$ROOT/app/build/debug.keystore"
-if [[ ! -f "$KEYSTORE" ]]; then
-  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEYSTORE" \
-    -storepass android -keypass android -alias androiddebugkey \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
-fi
-
-"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --ks-key-alias androiddebugkey \
-  --out "$OUT/app-debug.apk" "$WORK/aligned.apk"
-
 DIST_ANDROID="$REPO/dist/android"
-DIST_APK="$DIST_ANDROID/DeskMate-v${VERSION_NAME:-2.2.0}-android-debug.apk"
 mkdir -p "$DIST_ANDROID"
-cp -f "$OUT/app-debug.apk" "$DIST_APK"
 
-echo
-echo "APK: $OUT/app-debug.apk"
-echo "Dist APK: $DIST_APK"
-"$BUILD_TOOLS/aapt2" dump badging "$OUT/app-debug.apk" | head -3
+sha256_file() {
+  local target="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print $1}'
+  else
+    sha256sum "$target" | awk '{print $1}'
+  fi
+}
+
+if [[ "$SIGN_MODE" == "release" ]]; then
+  KEYSTORE="${RELEASE_KEYSTORE:-$HOME/deskmate-signing/android/deskmate-android-release.jks}"
+  KEY_ALIAS="${RELEASE_KEY_ALIAS:-deskmate-release}"
+  KEYCHAIN_SERVICE="dev.deskmate.android.release-keystore"
+  if [[ ! -f "$KEYSTORE" ]]; then
+    echo "release keystore not found: $KEYSTORE" >&2
+    exit 1
+  fi
+
+  KS_PASS="${RELEASE_KEYSTORE_PASS:-}"
+  if [[ -z "$KS_PASS" && "$(uname -s)" == "Darwin" ]] && command -v security >/dev/null 2>&1; then
+    KS_PASS="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEY_ALIAS" -w 2>/dev/null || true)"
+  fi
+  if [[ -z "$KS_PASS" ]]; then
+    echo "missing release keystore password: set RELEASE_KEYSTORE_PASS or store it in macOS Keychain ($KEYCHAIN_SERVICE / $KEY_ALIAS)" >&2
+    exit 1
+  fi
+  KEY_PASS="${RELEASE_KEY_PASS:-$KS_PASS}"
+
+  FINAL_APK="$OUT/app-release.apk"
+  echo "==> apksigner (release)"
+  APKSIGNER_KS_PASS="$KS_PASS" APKSIGNER_KEY_PASS="$KEY_PASS" \
+    "$BUILD_TOOLS/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-pass env:APKSIGNER_KS_PASS \
+    --key-pass env:APKSIGNER_KEY_PASS \
+    --ks-key-alias "$KEY_ALIAS" \
+    --out "$FINAL_APK" "$WORK/aligned.apk"
+  unset APKSIGNER_KS_PASS APKSIGNER_KEY_PASS KS_PASS KEY_PASS
+
+  echo "==> apksigner verify"
+  CERT_OUT="$("$BUILD_TOOLS/apksigner" verify --print-certs "$FINAL_APK")"
+  printf '%s\n' "$CERT_OUT"
+  ACTUAL_SHA256="$(printf '%s\n' "$CERT_OUT" \
+    | sed -n 's/.*SHA-256 digest: *\([0-9a-fA-F:]*\).*/\1/p' \
+    | head -1 | tr -d ':' | tr 'A-F' 'a-f')"
+  if [[ -n "${EXPECTED_CERT_SHA256:-}" ]]; then
+    WANT_SHA256="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+    if [[ -z "$ACTUAL_SHA256" || "$ACTUAL_SHA256" != "$WANT_SHA256" ]]; then
+      echo "release certificate SHA-256 mismatch: expected $WANT_SHA256, got ${ACTUAL_SHA256:-<empty>}" >&2
+      exit 1
+    fi
+    echo "Verified certificate SHA-256 matches EXPECTED_CERT_SHA256."
+  fi
+
+  DIST_APK_NAME="DeskMate-v${VERSION_NAME}-android.apk"
+  DIST_APK="$DIST_ANDROID/$DIST_APK_NAME"
+  DIST_SHA="$DIST_APK.sha256"
+  cp -f "$FINAL_APK" "$DIST_APK"
+  APK_SHA256="$(sha256_file "$DIST_APK")"
+  printf '%s  %s\n' "$APK_SHA256" "$DIST_APK_NAME" > "$DIST_SHA"
+
+  echo
+  echo "APK: $FINAL_APK"
+  echo "Dist APK: $DIST_APK"
+  echo "SHA-256: $DIST_SHA ($APK_SHA256)"
+  "$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK" | head -3
+else
+  # Keep the key outside WORK: WORK is wiped every run, and a fresh key would
+  # make the new APK fail to install over a previously installed build.
+  KEYSTORE="$ROOT/app/build/debug.keystore"
+  if [[ ! -f "$KEYSTORE" ]]; then
+    "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEYSTORE" \
+      -storepass android -keypass android -alias androiddebugkey \
+      -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+  fi
+
+  FINAL_APK="$OUT/app-debug.apk"
+  "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
+    --key-pass pass:android --ks-key-alias androiddebugkey \
+    --out "$FINAL_APK" "$WORK/aligned.apk"
+
+  DIST_APK="$DIST_ANDROID/DeskMate-v${VERSION_NAME}-android-debug.apk"
+  cp -f "$FINAL_APK" "$DIST_APK"
+
+  echo
+  echo "APK: $FINAL_APK"
+  echo "Dist APK: $DIST_APK"
+  "$BUILD_TOOLS/aapt2" dump badging "$FINAL_APK" | head -3
+fi

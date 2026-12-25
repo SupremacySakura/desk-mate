@@ -17,6 +17,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.hardware.display.DisplayManager;
 import android.hardware.usb.UsbAccessory;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -196,6 +197,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private String appVersionName = "2.2.0";
     private int appVersionCode = 27;
     private String appPackageName = "dev.deskmate.client";
+    private AppUpdater appUpdater;
+    private UpdatePolicy.Snapshot updateSnapshot = UpdatePolicy.Snapshot.idle();
+    private boolean updateAutoCheck;
+    private String updateMirrorPrefix = "";
+    private boolean autoUpdateCheckScheduled;
 
     private WindowInsets lastWindowInsets;
     private DeviceLayout.SafeInsets safeInsets = new DeviceLayout.SafeInsets(0, 0, 0, 0);
@@ -429,6 +435,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         micNoiseSuppression = prefs.getBoolean(KEY_MIC_NOISE_SUPPRESSION, true);
         reduceMotion = prefs.getBoolean(KEY_REDUCE_MOTION, false);
         modesGridLayout = prefs.getBoolean(KEY_MODES_GRID_LAYOUT, true);
+        updateAutoCheck = prefs.getBoolean(
+            UpdatePolicy.PREF_AUTO_CHECK, UpdatePolicy.DEFAULT_AUTO_CHECK);
+        updateMirrorPrefix = UpdatePolicy.normalizeMirrorPrefix(
+            prefs.getString(UpdatePolicy.PREF_MIRROR_PREFIX, ""));
         UiModels.setReduceMotion(reduceMotion);
         micCapturer.setNoiseSuppressionEnabled(micNoiseSuppression);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
@@ -742,7 +752,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         refreshLanHosts();
 
         DeviceLayout.applyWindowPresentation(this, isPhone, false, effectiveOrientationMode(), false);
+        appUpdater = new AppUpdater(this, appVersionName, appVersionCode, this::onUpdateSnapshot);
+        appUpdater.setMirrorPrefix(updateMirrorPrefix);
         renderAll();
+        scheduleAutoUpdateCheckIfEligible();
         accessoryLink.start();
         handler.post(refreshTick);
     }
@@ -803,6 +816,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
             keyboardTrackpadView.onActivated();
+        }
+        if (appUpdater != null) {
+            appUpdater.onHostResumed();
         }
         syncBackgroundKeepAlive();
     }
@@ -3011,7 +3027,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + recentHostsJson.hashCode()
             + "|" + lanScanning + "|" + lanFecMode + "|" + lanIsUsbIp + "|" + lanStatusNotice.hashCode()
             + "|" + mergedLanHosts.size()
-            + "|" + isPhone;
+            + "|" + isPhone
+            + "|" + updateSnapshot.state.name()
+            + "|" + (updateSnapshot.manifest != null ? updateSnapshot.manifest.version : "")
+            + "|" + updateSnapshot.signatureMismatch
+            + "|" + updateSnapshot.errorMessage.hashCode()
+            + "|" + updateAutoCheck
+            + "|" + updateMirrorPrefix.hashCode();
         if (!structureKey.equals(lastStructureKey)) {
             lastStructureKey = structureKey;
             rebuildShellViews();
@@ -3166,6 +3188,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             SettingsSection.updateDiagnosticsSummary(
                 pageHost, palette, level, headline, detail, diagnosticsCopiedFlag);
+            UpdateSectionCard.updateLiveProgress(pageHost, updateSnapshot, appVersionName);
         }
     }
 
@@ -3173,6 +3196,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final HomeSection.PcListState state = new HomeSection.PcListState();
         state.lanScanning = lanScanning;
         state.lanStatusNotice = lanStatusNotice;
+        if (updateSnapshot.hasActionableUpdate() && !isTransportConnected()) {
+            state.updateBannerVersion = updateSnapshot.manifest.version;
+        }
         final Set<String> seenKeys = new HashSet<>();
 
         // 1. Active connected host (USB or LAN / USB-IP)
@@ -3425,6 +3451,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.versionCode = appVersionCode;
         s.packageName = appPackageName;
         s.isPhone = isPhone;
+        s.updateSnapshot = updateSnapshot;
+        s.updateAutoCheck = updateAutoCheck;
+        s.updateMirrorPrefix = updateMirrorPrefix;
         return s;
     }
 
@@ -3614,6 +3643,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onReconnectUsb() {
                 displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
+            }
+
+            @Override
+            public void onOpenUpdateSettings() {
+                settingsCategory = UiModels.SettingsCategory.ABOUT;
+                expandedPhoneCategory = UiModels.SettingsCategory.ABOUT;
+                resetSettingsRightScrollOnRebuild = true;
+                navigate(UiModels.Page.SETTINGS);
             }
 
             @Override
@@ -3985,7 +4022,193 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
                 triggerReconnect();
             }
+
+            @Override
+            public void onCheckUpdate() {
+                if (appUpdater != null) {
+                    appUpdater.checkForUpdates(updateMirrorPrefix, false);
+                }
+            }
+
+            @Override
+            public void onStartUpdate() {
+                requestStartAppUpdate();
+            }
+
+            @Override
+            public void onOpenInstallPermission() {
+                requestOpenInstallPermission();
+            }
+
+            @Override
+            public void onCancelUpdate() {
+                if (appUpdater != null) {
+                    appUpdater.cancel();
+                }
+            }
+
+            @Override
+            public void onCopyUpdateDownloadUrl() {
+                copyUpdateDownloadUrl();
+            }
+
+            @Override
+            public void onOpenUpdateReleasesPage() {
+                openUpdateReleasesPage();
+            }
+
+            @Override
+            public void onToggleUpdateAutoCheck(boolean enabled) {
+                updateAutoCheck = enabled;
+                prefs.edit().putBoolean(UpdatePolicy.PREF_AUTO_CHECK, enabled).apply();
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onSelectUpdateMirrorPreset(String prefix) {
+                saveUpdateMirrorPrefix(prefix);
+            }
+
+            @Override
+            public void onSaveUpdateCustomMirror(String prefix) {
+                saveUpdateMirrorPrefix(prefix);
+            }
         };
+    }
+
+    private void onUpdateSnapshot(UpdatePolicy.Snapshot next) {
+        final UpdatePolicy.Snapshot prev = updateSnapshot;
+        updateSnapshot = next != null ? next : UpdatePolicy.Snapshot.idle();
+        if (prev.state == UpdatePolicy.State.DOWNLOADING
+                && updateSnapshot.state == UpdatePolicy.State.DOWNLOADING) {
+            if ((page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT) && pageHost != null) {
+                UpdateSectionCard.updateLiveProgress(pageHost, updateSnapshot, appVersionName);
+            }
+            return;
+        }
+        if (updateSnapshot.silentCheck
+                && updateSnapshot.state == UpdatePolicy.State.AVAILABLE
+                && updateSnapshot.hasActionableUpdate()
+                && page == UiModels.Page.HOME) {
+            showToast("发现新版本 v" + updateSnapshot.manifest.version);
+        }
+        renderAll();
+    }
+
+    private void scheduleAutoUpdateCheckIfEligible() {
+        if (!updateAutoCheck || autoUpdateCheckScheduled || appUpdater == null) {
+            return;
+        }
+        autoUpdateCheckScheduled = true;
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || appUpdater == null) {
+                return;
+            }
+            // Only silently check on the idle Home page to avoid disturbing active sessions.
+            if (page == UiModels.Page.HOME && !isTransportConnected() && updateAutoCheck) {
+                appUpdater.checkForUpdates(updateMirrorPrefix, true);
+            }
+        }, 1500L);
+    }
+
+    private void disconnectAllTransportsForUpdate() {
+        if (lanSessionActive) {
+            stopLanSession(true);
+        }
+        if (link.state == AccessoryLink.State.CONNECTED || started) {
+            stopSession();
+            if (accessoryLink != null) {
+                accessoryLink.disconnectSession();
+            }
+        }
+    }
+
+    private void requestStartAppUpdate() {
+        if (appUpdater == null) {
+            return;
+        }
+        if (isTransportConnected()) {
+            StudioDialogs.showConfirmDialog(
+                this, palette,
+                "断开连接并更新？",
+                "安装更新将短暂断开当前已连接的电脑会话，完成后可重新连接。",
+                "断开并更新",
+                false,
+                () -> {
+                    disconnectAllTransportsForUpdate();
+                    if (appUpdater != null) {
+                        appUpdater.startDownloadAndInstall(updateMirrorPrefix);
+                    }
+                });
+            return;
+        }
+        appUpdater.startDownloadAndInstall(updateMirrorPrefix);
+    }
+
+    private void requestOpenInstallPermission() {
+        if (appUpdater == null) {
+            return;
+        }
+        if (isTransportConnected()) {
+            StudioDialogs.showConfirmDialog(
+                this, palette,
+                "前往授权安装权限",
+                "更新安装将短暂断开当前连接。请在系统设置中允许「桌伴副屏」安装未知应用，返回后将自动继续安装。",
+                "断开并前往授权",
+                false,
+                () -> {
+                    disconnectAllTransportsForUpdate();
+                    if (appUpdater != null && !appUpdater.openInstallPermissionSettings(this)) {
+                        showToast("无法打开安装权限设置，请在系统设置中手动开启");
+                    }
+                });
+            return;
+        }
+        if (!appUpdater.openInstallPermissionSettings(this)) {
+            showToast("无法打开安装权限设置，请在系统设置中手动开启");
+        }
+    }
+
+    private void saveUpdateMirrorPrefix(String prefix) {
+        if (!UpdatePolicy.isValidMirrorPrefix(prefix)) {
+            showToast("加速前缀必须为合法的 https:// 地址");
+            return;
+        }
+        updateMirrorPrefix = UpdatePolicy.normalizeMirrorPrefix(prefix);
+        prefs.edit().putString(UpdatePolicy.PREF_MIRROR_PREFIX, updateMirrorPrefix).apply();
+        if (appUpdater != null) {
+            appUpdater.setMirrorPrefix(updateMirrorPrefix);
+        }
+        showToast(updateMirrorPrefix.isEmpty() ? "已切换为 GitHub 官方直连" : "已保存 GitHub 加速线路");
+        lastStructureKey = "";
+        renderAll();
+    }
+
+    private void copyUpdateDownloadUrl() {
+        final String url = updateSnapshot.bestDownloadUrl(updateMirrorPrefix);
+        try {
+            final ClipboardManager cm =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("DeskMate 更新链接", url));
+                showToast("已复制下载链接");
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        showToast("复制失败，请前往 Releases 页面下载");
+    }
+
+    private void openUpdateReleasesPage() {
+        final String url = updateSnapshot.bestReleaseUrl();
+        try {
+            final Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable ignored) {
+            copyUpdateDownloadUrl();
+        }
     }
 
     private void showCustomAccentDialog() {
@@ -5252,6 +5475,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (lanSessionActive && handle != 0L) {
             NativeBridge.stopLan(handle);
             lanSessionActive = false;
+        }
+        if (appUpdater != null) {
+            appUpdater.dispose();
+            appUpdater = null;
         }
         hideDisplayGestureToastImmediate();
         clearKeyboardReconnectState();

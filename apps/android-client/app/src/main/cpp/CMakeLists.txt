@@ -44,6 +44,10 @@ if(NOT TARGET deskmate_platform_common)
         ${DESKMATE_COMMON_DIR}/src/lan_socket.cpp
         ${DESKMATE_COMMON_DIR}/src/performance_diagnostics.cpp
         ${DESKMATE_COMMON_DIR}/src/session_profile.cpp
+        ${DESKMATE_COMMON_DIR}/src/update_crypto.cpp
+        ${DESKMATE_COMMON_DIR}/src/update_json.cpp
+        ${DESKMATE_COMMON_DIR}/src/update_manifest.cpp
+        ${DESKMATE_COMMON_DIR}/src/update_semver.cpp
     )
     target_include_directories(deskmate_platform_common PUBLIC
         ${DESKMATE_COMMON_DIR}/include)

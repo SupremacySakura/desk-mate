@@ -49,6 +49,19 @@ final class NativeBridge {
 
     static native String parseLanPairingUri(String uri);
 
+    static native String parseAndVerifyUpdateManifest(String manifestJson,
+                                                      String currentVersion,
+                                                      String platformKey);
+
+    static native String verifyUpdateArtifactFile(String filePath,
+                                                  String version,
+                                                  String platformKey,
+                                                  String expectedSha256,
+                                                  long expectedSize,
+                                                  String signatureHex);
+
+    static native String applyUpdateMirrorPrefix(String url, String mirrorPrefix);
+
     static native String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride);
 
     static native boolean isRunning(long handle);

@@ -72,6 +72,7 @@ DEFAULT_ICONS = (
     "copy",
     "edit",
     "trash",
+    "update",
 )
 
 # Settings categories are the primary navigation hierarchy on tablets and

@@ -18,14 +18,14 @@ import android.widget.TextView;
 final class AboutSection {
     static final String APP_DISPLAY_NAME = "桌伴副屏";
     static final String CONTACT_EMAIL = "3118654731@qq.com";
-    static final String PRIVACY_UPDATED_DATE = "2026-12-22";
+    static final String PRIVACY_UPDATED_DATE = "2026-12-25";
     static final String PRIVACY_ONE_LINE_COMMITMENT =
-        "画面、触控与音频仅在设备与您自己的电脑之间经 USB 或私有局域网（含 Tailscale 私网地址）点对点实时传输，不经过云端、不上传公网、不存储。";
+        "核心画面、触控、音频与剪贴板仍 100% 在设备与您的电脑之间经 USB 或私有局域网直连传输，不经云端；应用内更新仅在您主动检查或开启自动检查时访问 GitHub Releases（或自选 HTTPS 镜像）拉取公开签名清单与安装包，不上传设备或个人信息。";
 
     private static final String[][] PRIVACY_SECTIONS = {
         {
             "1. 我们收集的信息",
-            "桌伴副屏不收集、不上传、不存储您的个人信息。应用不接入广告、统计分析或第三方 SDK。网络权限仅用于与您自己的电脑在私有局域网或 Tailscale 私网内直连（配对、加密控制与视频传输），不访问公网服务。"
+            "桌伴副屏不收集、不上传、不存储您的个人信息。应用不接入广告、统计分析或第三方 SDK。核心串流功能仅在 USB 或私有局域网（含 Tailscale 私网）内直连；仅在您主动点击检查更新或开启「启动时自动检查更新」时，才会向 GitHub Releases（或您自行配置的 HTTPS 加速前缀）请求公开的签名更新清单与安装包。"
         },
         {
             "2. 本地处理的数据",
@@ -33,7 +33,7 @@ final class AboutSection {
         },
         {
             "3. 设备与权限",
-            "USB 配件访问仅在您确认系统弹窗后启用。网络权限（INTERNET、ACCESS_NETWORK_STATE、ACCESS_WIFI_STATE、CHANGE_WIFI_MULTICAST_STATE）仅用于私有局域网（含 Tailscale 私网）发现、配对与直连；摄像头权限（CAMERA）仅在您主动点击扫码配对时按需申请，用于本地离线识别二维码；麦克风权限（RECORD_AUDIO）仅在您主动开启「平板 / 手机变电脑麦克风」时前台按需申请，无后台录音，音频仅经 USB 或局域网直连传输至您自己的电脑，不存储、不上传公网。振动、唤醒锁、通知与前台服务权限（VIBRATE、WAKE_LOCK、POST_NOTIFICATIONS、FOREGROUND_SERVICE、FOREGROUND_SERVICE_CONNECTED_DEVICE、FOREGROUND_SERVICE_MEDIA_PLAYBACK）用于触控反馈、会话保活与前台服务通知。应用不申请位置、通讯录、相册等权限。"
+            "USB 配件访问仅在您确认系统弹窗后启用。网络权限（INTERNET、ACCESS_NETWORK_STATE、ACCESS_WIFI_STATE、CHANGE_WIFI_MULTICAST_STATE）用于私有局域网（含 Tailscale 私网）发现、配对直连，以及按需拉取公开的 Ed25519 签名更新包；安装应用权限（REQUEST_INSTALL_PACKAGES）仅在应用内更新安装时按需引导授权；摄像头权限（CAMERA）仅在您主动点击扫码配对时按需申请，用于本地离线识别二维码；麦克风权限（RECORD_AUDIO）仅在您主动开启「平板 / 手机变电脑麦克风」时前台按需申请，无后台录音，音频仅经 USB 或局域网直连传输至您自己的电脑，不存储、不上传公网。振动、唤醒锁、通知与前台服务权限（VIBRATE、WAKE_LOCK、POST_NOTIFICATIONS、FOREGROUND_SERVICE、FOREGROUND_SERVICE_CONNECTED_DEVICE、FOREGROUND_SERVICE_MEDIA_PLAYBACK）用于触控反馈、会话保活与前台服务通知。应用不申请位置、通讯录、相册等权限。"
         },
         {
             "4. 数据共享与跨境传输",
@@ -210,7 +210,7 @@ final class AboutSection {
         final String[][] rows = {
             { "当前版本", "v" + versionName + " (" + versionCode + ")" },
             { "联系邮箱", CONTACT_EMAIL },
-            { "联网与权限", "私有局域网 / USB 直连 · 仅必要权限" }
+            { "联网与权限", "核心功能本地直连 · 更新按需访问 GitHub" }
         };
         final LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);

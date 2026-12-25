@@ -33,6 +33,13 @@ cd apps/android-client
 ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
   bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/debug/app-debug.apk
+# -> dist/android/DeskMate-v2.2.0-android-debug.apk
+
+# 正式 Release 签名（默认从 ~/deskmate-signing/android/deskmate-android-release.jks
+# 与 macOS 钥匙串 dev.deskmate.android.release-keystore 静默读取密码）：
+SIGN_MODE=release bash apps/android-client/package_apk.sh
+# -> apps/android-client/app/build/outputs/apk/release/app-release.apk
+# -> dist/android/DeskMate-v2.2.0-android.apk (+ .sha256)
 ```
 
 脚本依次执行 `aapt2 compile/link` → `javac` → `d8` → NDK clang++ → `zip`
@@ -48,8 +55,18 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 （不再依赖 `__int128` 扩展），但默认仍只打 `arm64-v8a` 与 `x86_64`
 （真机用前者，模拟器用后者）。
 
+`app/build.gradle.kts` 同样支持可选的 `signingConfigs.create("release")`（读取环境变量 `ANDROID_KEYSTORE_PATH` / `RELEASE_KEYSTORE`、`ANDROID_KEYSTORE_PASSWORD` / `RELEASE_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS` / `RELEASE_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` / `RELEASE_KEY_PASS`），未配置时不改变 debug 构建行为。
+
 调试密钥保存在 `app/build/debug.keystore` 并跨构建复用；删除它会导致新包
-无法覆盖安装已安装的旧版本，需先卸载。
+无法覆盖安装已安装的旧版本，需先卸载。若设备此前安装的是旧版 debug 签名测试包，
+切换到正式 Release 签名后需先卸载一次再安装正式版，此后即可通过应用内自动更新平滑覆盖。
+
+### 应用内 Ed25519 签名自动更新
+
+- 在「设置 → 关于 → 应用更新」中支持检查更新、下载进度展示、取消下载、可选 GitHub HTTPS 加速前缀（直连 / `ghfast.top` / `gh-proxy.com` / 自定义 HTTPS 前缀）以及「启动时自动检查更新」（**默认关闭**，开启后仅在首页空闲态静默检查）。
+- 通过 JNI 复用 `apps/common` 的 `parse_update_manifest`、`is_newer_version`、`sha256_file`、`verify_artifact_signature`（SHA-256 + Ed25519 双重校验，兼容 Android 8.0–12）；手动处理最多 5 跳重定向并逐跳校验 HTTPS 白名单，严禁 HTTPS → HTTP 降级。
+- 安装前通过 `PackageManager.getPackageArchiveInfo` 校验包名、`versionCode` 递增与签名证书 SHA-256 一致性，再经 `PackageInstaller.Session`（显式 `UpdateInstallReceiver` + `FLAG_MUTABLE`）拉起系统安装器；若尚未授予「安装未知应用」权限（`REQUEST_INSTALL_PACKAGES`），返回应用后自动续装。
+- 核心画面、触控、音频与剪贴板仍 100% 在 USB / 私有局域网内直连处理，不上传公网或个人信息。
 
 ## 宿主侧契约与逻辑单元测试
 

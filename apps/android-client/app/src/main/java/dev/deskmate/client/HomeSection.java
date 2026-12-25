@@ -35,6 +35,7 @@ final class HomeSection {
         void onQuickLaunchPc(PcCardItem pc);
         void onOpenPcOptions(PcCardItem pc);
         void onReconnectUsb();
+        void onOpenUpdateSettings();
         void onBackFromModes();
         void onToggleModesViewStyle();
         void onSelectWorkMode(String modeId);
@@ -94,6 +95,7 @@ final class HomeSection {
         int totalCount;
         boolean lanScanning;
         String lanStatusNotice = "";
+        String updateBannerVersion = "";
     }
 
     static final class ModesState {
@@ -148,6 +150,12 @@ final class HomeSection {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(padH, UiModels.dp(activity, 2f), padH, UiModels.dp(activity, 16f));
 
+        if (!TextUtils.isEmpty(state.updateBannerVersion)) {
+            content.addView(
+                buildUpdateAvailableBanner(activity, palette, state.updateBannerVersion, cb),
+                UiModels.bottomMarginLp(activity, 12f));
+        }
+
         if (!TextUtils.isEmpty(state.lanStatusNotice)) {
             content.addView(buildStatusNoticeBanner(activity, palette, state.lanStatusNotice),
                 UiModels.bottomMarginLp(activity, 12f));
@@ -196,6 +204,47 @@ final class HomeSection {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         return shell;
+    }
+
+    private static View buildUpdateAvailableBanner(Activity activity,
+                                                   StudioDrawables.Palette palette,
+                                                   String version,
+                                                   Callbacks cb) {
+        final LinearLayout banner = new LinearLayout(activity);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setClickable(true);
+        banner.setFocusable(true);
+        banner.setPadding(
+            UiModels.dp(activity, 12f), UiModels.dp(activity, 10f),
+            UiModels.dp(activity, 10f), UiModels.dp(activity, 10f));
+        banner.setBackground(StudioDrawables.card(
+            activity, palette.accentSoft, palette.accentBorder, 14f, 0.8f));
+
+        final ImageView icon = UiIcons.decorativeImage(
+            activity, R.drawable.ic_quiet_update, palette.accent, 17f);
+        final int iconPx = UiModels.dp(activity, 17f);
+        final LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconPx, iconPx);
+        iconLp.rightMargin = UiModels.dp(activity, 9f);
+        banner.addView(icon, iconLp);
+
+        final TextView tv = new TextView(activity);
+        tv.setText("发现新版本 v" + version + "，点击前往更新");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(palette.accentDeep);
+        tv.setFontFeatureSettings("tnum");
+        banner.addView(tv, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final ImageView chev = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, palette.accentDeep, 15f);
+        banner.addView(chev, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 15f), UiModels.dp(activity, 15f)));
+
+        UiModels.attachPressScale(banner);
+        banner.setOnClickListener(v -> cb.onOpenUpdateSettings());
+        return banner;
     }
 
     private static View buildStatusNoticeBanner(Activity activity,
