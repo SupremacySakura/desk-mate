@@ -7,6 +7,17 @@
 #include <thread>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#endif
+
 namespace deskmate::windows {
 
 // Dedicated per-link async coordinator that runs slow display/encoder setup
@@ -96,6 +107,10 @@ class CaptureSyncWorker {
 
  private:
   void run() {
+#ifdef _WIN32
+    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_owned = SUCCEEDED(com_hr);
+#endif
     for (;;) {
       std::function<void()> fn;
       {
@@ -121,6 +136,11 @@ class CaptureSyncWorker {
       }
       idle_cv_.notify_all();
     }
+#ifdef _WIN32
+    if (com_owned) {
+      CoUninitialize();
+    }
+#endif
   }
 
   mutable std::mutex mutex_;

@@ -25,6 +25,307 @@ namespace deskmate::windows {
 
 inline constexpr std::string_view kStrictVirtualOutputUnavailable =
     "strict_virtual_output_unavailable";
+inline constexpr std::string_view kStrictVirtualNoPresent =
+    "strict_virtual_no_present";
+inline constexpr std::string_view kEncoderStalled = "encoder_stalled";
+inline constexpr const char* kStrictVirtualNoPresentHint =
+    "虚拟屏未出画面，请在 Windows 显示设置中选择『扩展这些显示器』后重试";
+inline constexpr const char* kDxgiNotAvailableHint =
+    "请关闭录屏或远程桌面类软件";
+inline constexpr const char* kOptimusHybridGpuHint =
+    "请在 Windows 图形设置中将『桌伴副屏.exe』设为『节能（核显）』后重试";
+
+// Formats a DXGI/HRESULT duplication failure with a concise reason label.
+[[nodiscard]] std::string format_duplication_failure_reason(std::uint32_t hr);
+
+// Formats the user-facing hint when a strict virtual display presents 0 frames.
+// Appends the hybrid-GPU setting guidance only after repeated AcquireNextFrame
+// failures on a non-primary DXGI adapter.
+[[nodiscard]] std::string format_strict_no_present_hint(
+    std::uint64_t dupl_lost_count, bool non_primary_adapter);
+
+// Returns a concise Windows OS version string (e.g. "Windows 11 10.0.26300").
+[[nodiscard]] std::string describe_windows_os_version();
+
+// Active screen-capture backend identifier for diagnostics and escalation.
+enum class CaptureBackend {
+  Dxgi1 = 0,  // IDXGIOutput5::DuplicateOutput1
+  Dxgi0 = 1,  // IDXGIOutput1::DuplicateOutput (classic BGRA)
+  Wgc = 2,    // Windows.Graphics.Capture (CreateForMonitor)
+  Gdi = 3,    // GDI BitBlt (non-strict fallback only)
+};
+
+[[nodiscard]] const char* capture_backend_name(CaptureBackend backend) noexcept;
+
+// Breakdown of fatal AcquireNextFrame HRESULTs observed during capture.
+struct AcquireFailureCounts {
+  std::uint64_t access_lost{0};    // DXGI_ERROR_ACCESS_LOST (0x887A0026)
+  std::uint64_t invalid_call{0};   // DXGI_ERROR_INVALID_CALL (0x887A0001)
+  std::uint64_t access_denied{0};  // E_ACCESSDENIED (0x80070005)
+  std::uint64_t other{0};
+
+  void record(std::uint32_t hr) noexcept {
+    switch (hr) {
+      case 0x887A0026U:
+        ++access_lost;
+        break;
+      case 0x887A0001U:
+        ++invalid_call;
+        break;
+      case 0x80070005U:
+        ++access_denied;
+        break;
+      default:
+        ++other;
+        break;
+    }
+  }
+
+  void reset() noexcept {
+    access_lost = 0;
+    invalid_call = 0;
+    access_denied = 0;
+    other = 0;
+  }
+};
+
+[[nodiscard]] std::string format_acquire_diagnostics(
+    CaptureBackend backend, std::uint32_t last_acquire_hr,
+    const AcquireFailureCounts& counts);
+
+// Monotonic escalation state machine for DXGI hybrid-GPU (Optimus) failures:
+//   dxgi1 --(3 fatal AcquireNextFrame with cap=0)--> dxgi0 (recreate device)
+//   dxgi0 --(3 fatal AcquireNextFrame with cap=0)--> wgc
+// Non-strict mirror mode skips straight to wgc when initial DuplicateOutput
+// fails, and falls back to gdi only if wgc is unavailable. Once any frame is
+// received, the backend is locked for the rest of the capture lifetime.
+enum class CaptureEscalationAction {
+  None = 0,
+  DowngradeToDxgi0AndRecreateDevice = 1,
+  EscalateToWgc = 2,
+  FallbackToGdi = 3,
+};
+
+struct DxgiCaptureEscalationPolicy {
+  static constexpr std::uint32_t kFatalAcquireThreshold = 3;
+
+  CaptureBackend backend{CaptureBackend::Dxgi1};
+  bool strict_mode{false};
+  bool locked{false};
+  std::uint32_t consecutive_fatal_acquire_failures{0};
+
+  void reset(bool is_strict,
+             CaptureBackend initial = CaptureBackend::Dxgi1) noexcept {
+    backend = initial;
+    strict_mode = is_strict;
+    locked = (initial == CaptureBackend::Gdi);
+    consecutive_fatal_acquire_failures = 0;
+  }
+
+  void on_frame_received() noexcept {
+    locked = true;
+    consecutive_fatal_acquire_failures = 0;
+  }
+
+  [[nodiscard]] bool duplicate_output1_disabled() const noexcept {
+    return backend != CaptureBackend::Dxgi1;
+  }
+
+  [[nodiscard]] CaptureEscalationAction on_acquire_fatal_failure(
+      std::uint64_t received_frames) noexcept {
+    if (received_frames > 0 || locked) {
+      return CaptureEscalationAction::None;
+    }
+    ++consecutive_fatal_acquire_failures;
+    if (consecutive_fatal_acquire_failures < kFatalAcquireThreshold) {
+      return CaptureEscalationAction::None;
+    }
+    if (backend == CaptureBackend::Dxgi1) {
+      backend = CaptureBackend::Dxgi0;
+      consecutive_fatal_acquire_failures = 0;
+      return CaptureEscalationAction::DowngradeToDxgi0AndRecreateDevice;
+    }
+    if (backend == CaptureBackend::Dxgi0) {
+      backend = CaptureBackend::Wgc;
+      consecutive_fatal_acquire_failures = 0;
+      return CaptureEscalationAction::EscalateToWgc;
+    }
+    return CaptureEscalationAction::None;
+  }
+
+  [[nodiscard]] CaptureEscalationAction
+  on_initial_duplication_failure() noexcept {
+    if (strict_mode || locked) {
+      return CaptureEscalationAction::None;
+    }
+    if (backend == CaptureBackend::Dxgi1 || backend == CaptureBackend::Dxgi0) {
+      backend = CaptureBackend::Wgc;
+      consecutive_fatal_acquire_failures = 0;
+      return CaptureEscalationAction::EscalateToWgc;
+    }
+    return CaptureEscalationAction::None;
+  }
+
+  [[nodiscard]] CaptureEscalationAction on_wgc_unavailable() noexcept {
+    if (strict_mode || locked) {
+      return CaptureEscalationAction::None;
+    }
+    if (backend == CaptureBackend::Wgc) {
+      backend = CaptureBackend::Gdi;
+      consecutive_fatal_acquire_failures = 0;
+      locked = true;
+      return CaptureEscalationAction::FallbackToGdi;
+    }
+    return CaptureEscalationAction::None;
+  }
+};
+
+// Pure P4 watchdog: after a strict virtual display starts capturing, wait 2.5s
+// (giving dxgi1 -> dxgi0 -> wgc escalation room to run) for the first captured
+// frame. Tracks valid duplication, repeated duplLost loops (duplNull=true), and
+// active WGC capture. Triggers a single topology re-ensure + reopen; if still
+// 0 frames after 2.5s more, reports strict_virtual_no_present.
+enum class StrictWatchdogAction {
+  None = 0,
+  RecoverTopologyAndReopen = 1,
+  FailNoPresent = 2,
+};
+
+struct StrictFirstFrameWatchdog {
+  static constexpr std::int64_t kRecoveryDelayMs = 2500;
+  static constexpr std::int64_t kPostRecoveryFailDelayMs = 2500;
+
+  bool armed{false};
+  bool recovery_attempted{false};
+  bool failed{false};
+  std::int64_t armed_at_ms{0};
+  std::int64_t recovery_at_ms{0};
+
+  void reset() noexcept {
+    armed = false;
+    recovery_attempted = false;
+    failed = false;
+    armed_at_ms = 0;
+    recovery_at_ms = 0;
+  }
+
+  void arm(std::int64_t now_ms) noexcept {
+    armed = true;
+    recovery_attempted = false;
+    failed = false;
+    armed_at_ms = now_ms;
+    recovery_at_ms = 0;
+  }
+
+  [[nodiscard]] StrictWatchdogAction evaluate(
+      std::int64_t now_ms, bool strict_target, bool duplication_valid,
+      std::uint64_t received_frames, std::uint64_t dupl_lost_count = 0,
+      bool wgc_active = false) noexcept {
+    if (!strict_target || !armed || failed) {
+      return StrictWatchdogAction::None;
+    }
+    if (received_frames > 0) {
+      reset();
+      return StrictWatchdogAction::None;
+    }
+    if (!duplication_valid && dupl_lost_count == 0 && !wgc_active) {
+      return StrictWatchdogAction::None;
+    }
+    if (!recovery_attempted) {
+      if (now_ms >= armed_at_ms && (now_ms - armed_at_ms) >= kRecoveryDelayMs) {
+        recovery_attempted = true;
+        recovery_at_ms = now_ms;
+        return StrictWatchdogAction::RecoverTopologyAndReopen;
+      }
+      return StrictWatchdogAction::None;
+    }
+    if (now_ms >= recovery_at_ms &&
+        (now_ms - recovery_at_ms) >= kPostRecoveryFailDelayMs) {
+      failed = true;
+      return StrictWatchdogAction::FailNoPresent;
+    }
+    return StrictWatchdogAction::None;
+  }
+};
+
+// Pure P5 watchdog for mid-stream async MFT stalls (no longer limited to
+// encoded_frames == 0). Advances monotonically through three bounded recovery
+// tiers without infinite rebuild loops:
+//   1. Force keyframe + recreate same MFT
+//   2. Fall back to sync MFT
+//   3. Switch to software encoder
+//   4. Emit encoder_stalled so the host/client can reconnect cleanly
+enum class AsyncMftStallAction {
+  None = 0,
+  ForceKeyframeAndRecreate = 1,
+  FallbackToSyncMft = 2,
+  FallbackToSoftwareEncoder = 3,
+  FailEncoderStalled = 4,
+};
+
+struct AsyncMftStallWatchdog {
+  static constexpr std::int64_t kStallThresholdMs = 2000;
+
+  int recovery_stage{0};
+  std::int64_t last_progress_ms{0};
+  std::uint64_t last_encoded_frames{0};
+  bool initialized{false};
+
+  void reset(std::int64_t now_ms, std::uint64_t encoded_frames) noexcept {
+    recovery_stage = 0;
+    last_progress_ms = now_ms;
+    last_encoded_frames = encoded_frames;
+    initialized = true;
+  }
+
+  void on_output(std::int64_t now_ms, std::uint64_t encoded_frames) noexcept {
+    if (!initialized || encoded_frames > last_encoded_frames) {
+      last_encoded_frames = encoded_frames;
+      last_progress_ms = now_ms;
+      initialized = true;
+    }
+  }
+
+  void reset_timer(std::int64_t now_ms, std::uint64_t encoded_frames) noexcept {
+    last_progress_ms = now_ms;
+    last_encoded_frames = encoded_frames;
+    initialized = true;
+  }
+
+  [[nodiscard]] AsyncMftStallAction evaluate(
+      std::int64_t now_ms, bool has_pending_or_inflight,
+      std::uint64_t encoded_frames) noexcept {
+    if (!initialized) {
+      reset(now_ms, encoded_frames);
+      return AsyncMftStallAction::None;
+    }
+    if (encoded_frames > last_encoded_frames) {
+      last_encoded_frames = encoded_frames;
+      last_progress_ms = now_ms;
+      return AsyncMftStallAction::None;
+    }
+    if (recovery_stage >= 4 || !has_pending_or_inflight) {
+      return AsyncMftStallAction::None;
+    }
+    if (now_ms < last_progress_ms ||
+        (now_ms - last_progress_ms) < kStallThresholdMs) {
+      return AsyncMftStallAction::None;
+    }
+    last_progress_ms = now_ms;
+    ++recovery_stage;
+    switch (recovery_stage) {
+      case 1:
+        return AsyncMftStallAction::ForceKeyframeAndRecreate;
+      case 2:
+        return AsyncMftStallAction::FallbackToSyncMft;
+      case 3:
+        return AsyncMftStallAction::FallbackToSoftwareEncoder;
+      default:
+        recovery_stage = 4;
+        return AsyncMftStallAction::FailEncoderStalled;
+    }
+  }
+};
 
 struct CaptureOptions {
   std::uint16_t width{1920};
@@ -60,6 +361,8 @@ struct CaptureOptions {
   // Automatic extended displays require a fresh, unambiguous DisplayConfig
   // mapping at each duplication attempt.
   std::optional<DisplayPathAddress> strict_virtual_target;
+  // Probe/test flag: start directly on Windows.Graphics.Capture.
+  bool prefer_wgc_for_test{false};
 };
 
 struct EncodedAccessUnit {
@@ -95,6 +398,14 @@ struct MonitorInfo {
 [[nodiscard]] const MonitorInfo* resolve_strict_virtual_capture_source(
     const std::vector<MonitorInfo>& monitors, const DisplayPathAddress& target);
 
+// Validates that a strict WGC capture session is still bound to the unique,
+// independent virtual HMONITOR for `strict_target` and has not closed/drifted.
+[[nodiscard]] bool validate_strict_wgc_target(
+    const std::vector<MonitorInfo>& monitors,
+    const std::optional<DisplayPathAddress>& strict_target,
+    std::uintptr_t active_monitor_handle, std::string_view active_device_name,
+    bool item_closed) noexcept;
+
 // One capture+encoder instance per virtual display/device link. The callback is
 // invoked on the encoder's worker thread; implementations must not block there.
 class CaptureEncoder {
@@ -127,6 +438,26 @@ class CaptureEncoder {
   [[nodiscard]] virtual std::uint64_t encoded_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t received_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t duplication_attempt_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t duplication_lost_count() const { return 0; }
+  [[nodiscard]] virtual bool duplication_null() const { return false; }
+  [[nodiscard]] virtual bool gdi_fallback_active() const { return false; }
+  [[nodiscard]] virtual bool wgc_active() const { return false; }
+  [[nodiscard]] virtual std::string capture_backend_label() const { return {}; }
+  [[nodiscard]] virtual std::uint32_t last_acquire_hr() const { return 0; }
+  [[nodiscard]] virtual AcquireFailureCounts acquire_fail_counts() const {
+    return {};
+  }
+  [[nodiscard]] virtual std::string wgc_adapter_name() const { return {}; }
+  [[nodiscard]] virtual bool capture_on_non_primary_adapter() const {
+    return false;
+  }
+  [[nodiscard]] virtual bool dupl_not_currently_available() const { return false; }
+  [[nodiscard]] virtual std::uint64_t acquire_timeout_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t pointer_only_count() const { return 0; }
+  [[nodiscard]] virtual std::string last_duplication_error() const { return {}; }
+  [[nodiscard]] virtual std::string diagnostic_snapshot() const { return {}; }
+  virtual std::vector<std::string> drain_diagnostic_logs() { return {}; }
+  virtual void request_reopen_duplication() {}
   [[nodiscard]] virtual std::uint64_t dropped_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t keyframe_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t mft_congestion_skips() const { return 0; }

@@ -238,6 +238,14 @@ class HostController {
     std::atomic<std::uint64_t> pending_first_frame_gen{0};
     std::uint64_t capture_startup_timings_gen{0};
     std::uint64_t early_first_frame_log_gen{0};
+    StrictFirstFrameWatchdog strict_watchdog{};
+    std::atomic<bool> strict_watchdog_recover_pending{false};
+    std::uint64_t session_stall_last_captured{0};
+    std::uint64_t session_stall_started_ns{0};
+    std::uint64_t session_stall_last_restart_ns{0};
+    int session_stall_restarts{0};
+    std::atomic<bool> dupl_not_available_hint_active{false};
+    std::string terminal_override_reason;
     std::uint16_t extended_native_width{0};
     std::uint16_t extended_native_height{0};
     std::uint16_t extended_native_refresh_hz{0};

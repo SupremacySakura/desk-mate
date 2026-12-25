@@ -1038,7 +1038,14 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->injector->reset();
       }
       const auto fail_code = ch->session->failure();
-      const std::string fail_reason = ch->session->failure_reason();
+      std::string fail_reason = ch->session->failure_reason();
+      {
+        std::lock_guard lock(mutex_);
+        if (!ch->terminal_override_reason.empty()) {
+          fail_reason = ch->terminal_override_reason;
+          ch->terminal_override_reason.clear();
+        }
+      }
       const std::uint64_t terminal_generation =
           ch->session->session_generation();
       const bool is_system_sleep =
@@ -1223,7 +1230,16 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       std::uint64_t end_captured = 0;
       std::uint64_t end_encoded = 0;
       std::uint64_t end_cap_dropped = 0;
+      std::uint64_t end_dupl_attempts = 0;
+      std::uint64_t end_dupl_lost = 0;
+      int end_dupl_null = 0;
+      int end_gdi = 0;
+      std::uint64_t end_acq_timeouts = 0;
+      std::uint64_t end_ptr_only = 0;
       std::string end_enc;
+      std::string end_cap_snap;
+      bool end_non_primary_adapter = false;
+      std::vector<std::string> end_diag_logs;
       {
         std::lock_guard lock(mutex_);
         if (is_system_sleep) {
@@ -1241,8 +1257,34 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           end_captured = ch->capture->received_frame_count();
           end_encoded = ch->capture->encoded_frame_count();
           end_cap_dropped = ch->capture->dropped_frame_count();
+          end_dupl_attempts = ch->capture->duplication_attempt_count();
+          end_dupl_lost = ch->capture->duplication_lost_count();
+          end_dupl_null = ch->capture->duplication_null() ? 1 : 0;
+          end_gdi = ch->capture->gdi_fallback_active() ? 1 : 0;
+          end_acq_timeouts = ch->capture->acquire_timeout_count();
+          end_ptr_only = ch->capture->pointer_only_count();
           end_enc = ch->capture->status_summary();
+          end_cap_snap = ch->capture->diagnostic_snapshot();
+          end_non_primary_adapter =
+              ch->capture->capture_on_non_primary_adapter();
+          end_diag_logs = ch->capture->drain_diagnostic_logs();
         }
+      }
+      for (const auto& dlog : end_diag_logs) {
+        append_log("[link " + std::to_string(ch->link_id) + "] " + dlog);
+      }
+      if (fail_reason == "initial_idr_timeout" ||
+          fail_reason == kStrictVirtualNoPresent) {
+        const std::string gpu_hint =
+            (end_dupl_lost >= 5U && end_non_primary_adapter)
+                ? (std::string(" hint=\"") + kOptimusHybridGpuHint + "\"")
+                : std::string{};
+        append_log("[link " + std::to_string(ch->link_id) +
+                   "] 首帧超时快照: activePaths=" +
+                   summarize_current_active_display_paths() +
+                   (end_cap_snap.empty() ? std::string{}
+                                         : (" " + end_cap_snap)) +
+                   gpu_hint);
       }
       append_log(
           "[link " + std::to_string(ch->link_id) +
@@ -1253,6 +1295,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           " cap=" + std::to_string(end_captured) +
           " enc=" + std::to_string(end_encoded) +
           " capDrop=" + std::to_string(end_cap_dropped) +
+          " duplAttempts=" + std::to_string(end_dupl_attempts) +
+          " duplLost=" + std::to_string(end_dupl_lost) +
+          " duplNull=" + std::to_string(end_dupl_null) +
+          " gdi=" + std::to_string(end_gdi) +
+          " acquireTimeouts=" + std::to_string(end_acq_timeouts) +
+          " pointerOnly=" + std::to_string(end_ptr_only) +
           " tx=" + std::to_string(end_stats.tx_bytes) +
           "B rx=" + std::to_string(end_stats.rx_bytes) +
           "B bulkErr=" + std::to_string(end_stats.bulk_errors) +
@@ -1690,139 +1738,243 @@ void HostController::update_channel_metrics(
           .count());
   const auto st = ch->session->stats();
   const auto lan = ch->session->lan_metrics();
-  std::lock_guard lock(mutex_);
-  // Snapshot capture metrics under the same mutex_ that guards publishing and
-  // detaching ch->capture so mode switching cannot race with dereference.
-  const CaptureMetricSnapshot cap_snap =
-      read_capture_metrics_guarded(ch->capture.get());
-  const std::uint64_t captured = cap_snap.received_frames;
-  const std::uint64_t encoded = cap_snap.encoded_frames;
-  const std::uint64_t keyframes = cap_snap.keyframes;
-  const std::uint64_t mft_congestion = cap_snap.mft_congestion_skips;
-  const std::uint64_t usb_congestion = cap_snap.usb_congestion_skips;
-  if (ch->session_generation != 0 &&
-      ch->session_generation != ch->session->session_generation()) {
-    ch->session_generation = ch->session->session_generation();
-    ch->capture_window.rebase(captured, now_ns);
-    ch->encode_window.rebase(encoded, now_ns);
-    ch->send_window.rebase(st.frames_sent, now_ns);
-    ch->udp_frames_window.rebase(lan.udp_frames_sent, now_ns);
-    ch->tcp_frames_written_window.rebase(
-        ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
-    ch->usb_submit_accepted_window.rebase(
-        ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
-    ch->scheduler_enqueued_window.rebase(st.scheduler_video_frames_enqueued,
-                                         now_ns);
-    ch->udp_bytes_window.rebase(lan.udp_bytes_sent, now_ns);
-    ch->tcp_bytes_window.rebase(ch->is_lan ? st.tx_bytes : 0U, now_ns);
-    ch->fec_window.rebase(lan.fec_recovered_frames, now_ns);
-    ch->unrecoverable_window.rebase(lan.unrecoverable_frames, now_ns);
-    ch->keyframe_window.rebase(keyframes, now_ns);
-    ch->idr_reject_window.rebase(st.idr_wait_rejects, now_ns);
-    ch->mft_congestion_window.rebase(mft_congestion, now_ns);
-    ch->usb_congestion_window.rebase(usb_congestion, now_ns);
-    ch->last_write_blocked_count = ch->write_blocked_events;
-    ch->send_backpressure_window.rebase(ch->write_blocked_events, now_ns);
-    ch->dropped_window.rebase(st.frames_dropped, now_ns);
-    ch->reconnect_window.rebase(ch->session->reconnect_count(), now_ns);
-    ch->previous_udp_bytes = lan.udp_bytes_sent;
-    ch->previous_tcp_bytes = ch->is_lan ? st.tx_bytes : 0U;
-    ch->previous_keyframes = keyframes;
-    ch->previous_mft_congestion = mft_congestion;
-    ch->previous_send_backpressure = ch->write_blocked_events;
-    ch->last_mft_congestion = mft_congestion;
-    ch->last_metric_captured = captured;
-    ch->last_metric_encoded = encoded;
-  }
-  (void)ch->capture_window.observe(captured, now_ns);
-  (void)ch->encode_window.observe(encoded, now_ns);
-  (void)ch->send_window.observe(st.frames_sent, now_ns);
-  (void)ch->udp_frames_window.observe(lan.udp_frames_sent, now_ns);
-  (void)ch->tcp_frames_written_window.observe(
-      ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
-  (void)ch->usb_submit_accepted_window.observe(
-      ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
-  (void)ch->scheduler_enqueued_window.observe(
-      st.scheduler_video_frames_enqueued, now_ns);
-  (void)ch->udp_bytes_window.observe(lan.udp_bytes_sent, now_ns);
-  (void)ch->tcp_bytes_window.observe(ch->is_lan ? st.tx_bytes : 0U, now_ns);
-  (void)ch->fec_window.observe(lan.fec_recovered_frames, now_ns);
-  (void)ch->unrecoverable_window.observe(lan.unrecoverable_frames, now_ns);
-  (void)ch->keyframe_window.observe(keyframes, now_ns);
-  (void)ch->idr_reject_window.observe(st.idr_wait_rejects, now_ns);
-  (void)ch->mft_congestion_window.observe(mft_congestion, now_ns);
-  (void)ch->usb_congestion_window.observe(usb_congestion, now_ns);
-  if (ch->write_blocked_events < ch->last_write_blocked_count) {
-    ch->last_write_blocked_count = ch->write_blocked_events;
-  }
-  (void)ch->send_backpressure_window.observe(ch->write_blocked_events, now_ns);
-  (void)ch->dropped_window.observe(st.frames_dropped, now_ns);
-  ch->last_write_blocked_count = ch->write_blocked_events;
-  (void)ch->reconnect_window.observe(ch->session->reconnect_count(), now_ns);
-  ch->last_mft_congestion = mft_congestion;
-  ch->mft_congestion_active = mft_congestion > ch->previous_mft_congestion;
-  ch->previous_mft_congestion = mft_congestion;
-  ch->previous_send_backpressure = ch->write_blocked_events;
-  ch->send_backpressure_active = false;
-  ch->previous_reconnects = ch->session->reconnect_count();
-  const double dt =
-      std::chrono::duration<double>(now - ch->last_metric_time).count();
-  if (dt < 0.45) {
-    return;
-  }
-  const std::uint64_t sent = st.frames_sent;
-  const std::uint64_t tx = st.tx_bytes;
-  if (ch->capture != nullptr && captured >= ch->last_metric_captured) {
-    ch->live_capture_fps = static_cast<int>(
-        std::lround(static_cast<double>(captured - ch->last_metric_captured) /
-                    dt));
-  } else {
-    ch->live_capture_fps = 0;
-  }
-  if (ch->capture != nullptr && encoded >= ch->last_metric_encoded) {
-    ch->live_encode_fps = static_cast<int>(
-        std::lround(static_cast<double>(encoded - ch->last_metric_encoded) /
-                    dt));
-  } else {
-    ch->live_encode_fps = 0;
-  }
-  if (ch->capture != nullptr && sent >= ch->last_metric_frames) {
-    const double inst_fps =
-        static_cast<double>(sent - ch->last_metric_frames) / dt;
-    const int smoothed =
-        (ch->live_fps > 0 && inst_fps > 0.5)
-            ? static_cast<int>(
-                  std::lround(0.65 * inst_fps + 0.35 * ch->live_fps))
-            : static_cast<int>(std::lround(inst_fps));
-    ch->live_fps = smoothed;
-  } else {
-    ch->live_fps = 0;
-  }
-  if (tx >= ch->last_metric_tx_bytes) {
-    ch->live_bitrate_mbps =
-        static_cast<double>(tx - ch->last_metric_tx_bytes) * 8.0 /
-        (dt * 1'000'000.0);
-  } else {
-    ch->live_bitrate_mbps = 0.0;
-  }
-  ch->last_metric_time = now;
-  ch->last_metric_frames = sent;
-  ch->last_metric_tx_bytes = tx;
-  ch->last_metric_captured = captured;
-  ch->last_metric_encoded = encoded;
-  if (ch->is_lan && ch->capture != nullptr && ch->session != nullptr) {
-    const std::uint32_t target_kbps =
-        ch->session->lan_metrics().target_bitrate_kbps;
-    if (target_kbps > 0) {
-      const std::uint32_t prev_kbps = ch->last_applied_abr_bitrate_kbps;
-      const std::uint32_t diff = (target_kbps > prev_kbps)
-                                     ? (target_kbps - prev_kbps)
-                                     : (prev_kbps - target_kbps);
-      if (prev_kbps == 0 || diff >= 250U) {
-        ch->last_applied_abr_bitrate_kbps = target_kbps;
-        ch->capture->set_dynamic_bitrate_kbps(target_kbps);
+  std::vector<std::string> pending_diag;
+  StrictWatchdogAction strict_action = StrictWatchdogAction::None;
+  std::string watchdog_snap;
+  bool trigger_session_stall_restart = false;
+  std::string stall_snap;
+  {
+    std::lock_guard lock(mutex_);
+    // Snapshot capture metrics under the same mutex_ that guards publishing and
+    // detaching ch->capture so mode switching cannot race with dereference.
+    const CaptureMetricSnapshot cap_snap =
+        read_capture_metrics_guarded(ch->capture.get());
+    const std::uint64_t captured = cap_snap.received_frames;
+    const std::uint64_t encoded = cap_snap.encoded_frames;
+    const std::uint64_t keyframes = cap_snap.keyframes;
+    const std::uint64_t mft_congestion = cap_snap.mft_congestion_skips;
+    const std::uint64_t usb_congestion = cap_snap.usb_congestion_skips;
+
+    // P0/P4/P5: Drain capture diagnostic logs, refresh DXGI availability hint,
+    // evaluate P4 strict first-frame watchdog and P5 session stall safeguard.
+    if (ch->capture != nullptr) {
+      pending_diag = ch->capture->drain_diagnostic_logs();
+      const bool not_avail_now =
+          ch->capture->gdi_fallback_active() &&
+          ch->capture->dupl_not_currently_available();
+      const bool prev_not_avail = ch->dupl_not_available_hint_active.exchange(
+          not_avail_now, std::memory_order_release);
+      if (not_avail_now && ch->capture_error.empty()) {
+        ch->capture_error = kDxgiNotAvailableHint;
+      } else if (!not_avail_now && prev_not_avail &&
+                 ch->capture_error == kDxgiNotAvailableHint) {
+        ch->capture_error.clear();
+      }
+      const bool strict_target =
+          ch->owns_virtual_display &&
+          ch->capture_work_mode ==
+              deskmate::protocol::WorkMode::ExtendedDisplay;
+      const bool dup_valid = !ch->capture->duplication_null() &&
+                             !ch->capture->gdi_fallback_active();
+      const std::uint64_t dupl_lost_now = ch->capture->duplication_lost_count();
+      const bool wgc_now = ch->capture->wgc_active();
+      strict_action = ch->strict_watchdog.evaluate(
+          static_cast<std::int64_t>(now_ns / 1'000'000ULL), strict_target,
+          dup_valid, captured, dupl_lost_now, wgc_now);
+      if (strict_action != StrictWatchdogAction::None) {
+        watchdog_snap = ch->capture->diagnostic_snapshot();
+      }
+      if (strict_action == StrictWatchdogAction::FailNoPresent) {
+        const std::string hint = format_strict_no_present_hint(
+            dupl_lost_now, ch->capture->capture_on_non_primary_adapter());
+        ch->capture_error = hint;
+        ch->last_error = std::string(kStrictVirtualNoPresent) + ": " + hint;
+        ch->terminal_override_reason = std::string(kStrictVirtualNoPresent);
+      }
+
+      const std::uint64_t last_enc_ns =
+          ch->last_encoded_frame_ns.load(std::memory_order_acquire);
+      const bool in_streaming =
+          ch->session != nullptr &&
+          ch->session->state() == deskmate::protocol::SessionState::Streaming &&
+          ch->capture_active.load(std::memory_order_acquire);
+      if (in_streaming && last_enc_ns > 0 && now_ns > last_enc_ns &&
+          (now_ns - last_enc_ns) >= 5'000'000'000ULL) {
+        if (ch->session_stall_started_ns == 0) {
+          ch->session_stall_started_ns = now_ns;
+          ch->session_stall_last_captured = captured;
+        } else if (captured > ch->session_stall_last_captured &&
+                   ch->session_stall_restarts < 3 &&
+                   (ch->session_stall_last_restart_ns == 0 ||
+                    (now_ns - ch->session_stall_last_restart_ns) >=
+                        10'000'000'000ULL)) {
+          ch->session_stall_last_restart_ns = now_ns;
+          ch->session_stall_last_captured = captured;
+          ++ch->session_stall_restarts;
+          stall_snap = ch->capture->diagnostic_snapshot();
+          trigger_session_stall_restart = true;
+        }
+      } else {
+        ch->session_stall_started_ns = 0;
+        ch->session_stall_last_captured = captured;
       }
     }
+
+    if (ch->session_generation != 0 &&
+        ch->session_generation != ch->session->session_generation()) {
+      ch->session_generation = ch->session->session_generation();
+      ch->capture_window.rebase(captured, now_ns);
+      ch->encode_window.rebase(encoded, now_ns);
+      ch->send_window.rebase(st.frames_sent, now_ns);
+      ch->udp_frames_window.rebase(lan.udp_frames_sent, now_ns);
+      ch->tcp_frames_written_window.rebase(
+          ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
+      ch->usb_submit_accepted_window.rebase(
+          ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
+      ch->scheduler_enqueued_window.rebase(st.scheduler_video_frames_enqueued,
+                                           now_ns);
+      ch->udp_bytes_window.rebase(lan.udp_bytes_sent, now_ns);
+      ch->tcp_bytes_window.rebase(ch->is_lan ? st.tx_bytes : 0U, now_ns);
+      ch->fec_window.rebase(lan.fec_recovered_frames, now_ns);
+      ch->unrecoverable_window.rebase(lan.unrecoverable_frames, now_ns);
+      ch->keyframe_window.rebase(keyframes, now_ns);
+      ch->idr_reject_window.rebase(st.idr_wait_rejects, now_ns);
+      ch->mft_congestion_window.rebase(mft_congestion, now_ns);
+      ch->usb_congestion_window.rebase(usb_congestion, now_ns);
+      ch->last_write_blocked_count = ch->write_blocked_events;
+      ch->send_backpressure_window.rebase(ch->write_blocked_events, now_ns);
+      ch->dropped_window.rebase(st.frames_dropped, now_ns);
+      ch->reconnect_window.rebase(ch->session->reconnect_count(), now_ns);
+      ch->previous_udp_bytes = lan.udp_bytes_sent;
+      ch->previous_tcp_bytes = ch->is_lan ? st.tx_bytes : 0U;
+      ch->previous_keyframes = keyframes;
+      ch->previous_mft_congestion = mft_congestion;
+      ch->previous_send_backpressure = ch->write_blocked_events;
+      ch->last_mft_congestion = mft_congestion;
+      ch->last_metric_captured = captured;
+      ch->last_metric_encoded = encoded;
+    }
+    (void)ch->capture_window.observe(captured, now_ns);
+    (void)ch->encode_window.observe(encoded, now_ns);
+    (void)ch->send_window.observe(st.frames_sent, now_ns);
+    (void)ch->udp_frames_window.observe(lan.udp_frames_sent, now_ns);
+    (void)ch->tcp_frames_written_window.observe(
+        ch->is_lan ? st.scheduler_video_frames_completed : 0U, now_ns);
+    (void)ch->usb_submit_accepted_window.observe(
+        ch->is_lan ? 0U : st.scheduler_video_frames_completed, now_ns);
+    (void)ch->scheduler_enqueued_window.observe(
+        st.scheduler_video_frames_enqueued, now_ns);
+    (void)ch->udp_bytes_window.observe(lan.udp_bytes_sent, now_ns);
+    (void)ch->tcp_bytes_window.observe(ch->is_lan ? st.tx_bytes : 0U, now_ns);
+    (void)ch->fec_window.observe(lan.fec_recovered_frames, now_ns);
+    (void)ch->unrecoverable_window.observe(lan.unrecoverable_frames, now_ns);
+    (void)ch->keyframe_window.observe(keyframes, now_ns);
+    (void)ch->idr_reject_window.observe(st.idr_wait_rejects, now_ns);
+    (void)ch->mft_congestion_window.observe(mft_congestion, now_ns);
+    (void)ch->usb_congestion_window.observe(usb_congestion, now_ns);
+    if (ch->write_blocked_events < ch->last_write_blocked_count) {
+      ch->last_write_blocked_count = ch->write_blocked_events;
+    }
+    (void)ch->send_backpressure_window.observe(ch->write_blocked_events, now_ns);
+    (void)ch->dropped_window.observe(st.frames_dropped, now_ns);
+    ch->last_write_blocked_count = ch->write_blocked_events;
+    (void)ch->reconnect_window.observe(ch->session->reconnect_count(), now_ns);
+    ch->last_mft_congestion = mft_congestion;
+    ch->mft_congestion_active = mft_congestion > ch->previous_mft_congestion;
+    ch->previous_mft_congestion = mft_congestion;
+    ch->previous_send_backpressure = ch->write_blocked_events;
+    ch->send_backpressure_active = false;
+    ch->previous_reconnects = ch->session->reconnect_count();
+    const double dt =
+        std::chrono::duration<double>(now - ch->last_metric_time).count();
+    if (dt >= 0.45) {
+      const std::uint64_t sent = st.frames_sent;
+      const std::uint64_t tx = st.tx_bytes;
+      if (ch->capture != nullptr && captured >= ch->last_metric_captured) {
+        ch->live_capture_fps = static_cast<int>(
+            std::lround(static_cast<double>(captured - ch->last_metric_captured) /
+                        dt));
+      } else {
+        ch->live_capture_fps = 0;
+      }
+      if (ch->capture != nullptr && encoded >= ch->last_metric_encoded) {
+        ch->live_encode_fps = static_cast<int>(
+            std::lround(static_cast<double>(encoded - ch->last_metric_encoded) /
+                        dt));
+      } else {
+        ch->live_encode_fps = 0;
+      }
+      if (ch->capture != nullptr && sent >= ch->last_metric_frames) {
+        const double inst_fps =
+            static_cast<double>(sent - ch->last_metric_frames) / dt;
+        const int smoothed =
+            (ch->live_fps > 0 && inst_fps > 0.5)
+                ? static_cast<int>(
+                      std::lround(0.65 * inst_fps + 0.35 * ch->live_fps))
+                : static_cast<int>(std::lround(inst_fps));
+        ch->live_fps = smoothed;
+      } else {
+        ch->live_fps = 0;
+      }
+      if (tx >= ch->last_metric_tx_bytes) {
+        ch->live_bitrate_mbps =
+            static_cast<double>(tx - ch->last_metric_tx_bytes) * 8.0 /
+            (dt * 1'000'000.0);
+      } else {
+        ch->live_bitrate_mbps = 0.0;
+      }
+      ch->last_metric_time = now;
+      ch->last_metric_frames = sent;
+      ch->last_metric_tx_bytes = tx;
+      ch->last_metric_captured = captured;
+      ch->last_metric_encoded = encoded;
+      if (ch->is_lan && ch->capture != nullptr && ch->session != nullptr) {
+        const std::uint32_t target_kbps =
+            ch->session->lan_metrics().target_bitrate_kbps;
+        if (target_kbps > 0) {
+          const std::uint32_t prev_kbps = ch->last_applied_abr_bitrate_kbps;
+          const std::uint32_t diff = (target_kbps > prev_kbps)
+                                         ? (target_kbps - prev_kbps)
+                                         : (prev_kbps - target_kbps);
+          if (prev_kbps == 0 || diff >= 250U) {
+            ch->last_applied_abr_bitrate_kbps = target_kbps;
+            ch->capture->set_dynamic_bitrate_kbps(target_kbps);
+          }
+        }
+      }
+    }
+  }
+  for (const auto& dlog : pending_diag) {
+    append_log("[link " + std::to_string(ch->link_id) + "] " + dlog);
+  }
+  if (strict_action == StrictWatchdogAction::RecoverTopologyAndReopen) {
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 严格模式首帧看门狗：启动 2.5s 仍 0 帧，执行 1 次拓扑复核与重开 "
+               "activePaths=" +
+               summarize_current_active_display_paths() + " " + watchdog_snap);
+    ch->strict_watchdog_recover_pending.store(true, std::memory_order_release);
+    request_capture_sync(ch, true);
+  } else if (strict_action == StrictWatchdogAction::FailNoPresent) {
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 严格模式首帧看门狗：恢复后仍无画面，原因=" +
+               std::string(kStrictVirtualNoPresent) + " activePaths=" +
+               summarize_current_active_display_paths() + " " + watchdog_snap);
+    if (ch->session != nullptr) {
+      ch->session->request_disconnect();
+      {
+        std::lock_guard wlock(ch->wake_mutex);
+        ch->wakeup = true;
+      }
+      signal_channel(ch);
+    }
+  }
+  if (trigger_session_stall_restart) {
+    append_log("[link " + std::to_string(ch->link_id) +
+               "] 会话层停摆兜底：超过 5s 无编码帧且采集仍在推进，触发采集重启 "
+               "activePaths=" +
+               summarize_current_active_display_paths() + " " + stall_snap);
+    ch->capture_force_restart.store(true, std::memory_order_release);
+    request_capture_sync(ch, true);
   }
 }
 

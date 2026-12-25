@@ -1257,7 +1257,12 @@ HostUiState HostController::snapshot_ui_state() {
       view.badge = "数位板";
       view.video = "已暂停（数位板）";
     } else if (s.streaming) {
-      if (view.mirroring_primary) {
+      if (target != nullptr &&
+          target->dupl_not_available_hint_active.load(
+              std::memory_order_acquire)) {
+        view.title = "正在向「" + s.device_name + "」镜像主屏（GDI 回退）";
+        view.guidance = kDxgiNotAvailableHint;
+      } else if (view.mirroring_primary) {
         view.title = "正在向「" + s.device_name + "」镜像主屏";
         view.guidance =
             "未检测到 Parsec VDD / MttVDD 虚拟屏驱动，当前暂时镜像主屏；安装虚拟屏驱动后将自动创建独立扩展副屏。";
@@ -1423,6 +1428,8 @@ HostUiState HostController::snapshot_ui_state() {
 
 std::string HostController::build_diagnostic_locked() const {
   std::ostringstream ss;
+  ss << "版本：DeskMate Windows Host v" << kWindowsHostVersion
+     << " | 系统：" << describe_windows_os_version() << "\n";
   ss << "服务：" << (service_running_ ? "运行中" : "已停止")
      << "（开机启动="
      << (startup_status_.launch_at_login_enabled ? "true" : "false")

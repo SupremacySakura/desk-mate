@@ -1,5 +1,6 @@
 #include "capture_encoder_internal.hpp"
 #include "capture_encoder_async.hpp"
+#include "winrt_wgc_abi.hpp"
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/windows/color_convert.hpp"
 #include "deskmate/windows/virtual_display.hpp"
@@ -390,6 +391,27 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     cache_fail_count_.store(0, std::memory_order_relaxed);
     dupl_null_.store(false, std::memory_order_relaxed);
     gdi_active_.store(false, std::memory_order_relaxed);
+    wgc_active_.store(false, std::memory_order_relaxed);
+    active_backend_.store(options_.prefer_wgc_for_test ? CaptureBackend::Wgc
+                                                       : CaptureBackend::Dxgi1,
+                          std::memory_order_release);
+    last_acquire_hr_.store(0, std::memory_order_release);
+    on_non_primary_adapter_.store(false, std::memory_order_release);
+    pause_encoder_for_rebind_.store(false, std::memory_order_release);
+    encoder_paused_ = false;
+    escalation_policy_.reset(options_.strict_virtual_target.has_value(),
+                             options_.prefer_wgc_for_test
+                                 ? CaptureBackend::Wgc
+                                 : CaptureBackend::Dxgi1);
+    wgc_target_handle_ = 0;
+    wgc_target_device_name_.clear();
+    last_wgc_guard_check_ = {};
+    {
+      std::lock_guard lock(name_mutex_);
+      acquire_fail_counts_.reset();
+      wgc_adapter_name_.clear();
+      dxgi_adapters_summary_.clear();
+    }
     wait_max_us_.store(0, std::memory_order_relaxed);
     loop_max_us_.store(0, std::memory_order_relaxed);
     wait_win_start_us_ = 0;
@@ -491,7 +513,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       return false;
     }
     const std::uint64_t d3d_begin_ns = steady_now_ns();
-    const bool d3d_ok = create_device_and_duplication(error);
+    const bool d3d_ok = options_.prefer_wgc_for_test
+                            ? start_wgc_backend(error, /*prefer_primary=*/true)
+                            : create_device_and_duplication(error);
     const std::uint64_t d3d_end_ns = steady_now_ns();
     {
       std::lock_guard lock(startup_timings_mutex_);
@@ -572,6 +596,21 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     finalize_startup_timings(true);
     running_.store(true, std::memory_order_release);
+    stall_watchdog_.reset(steady_now_ms(), 0);
+    last_reopen_log_ms_ = 0;
+    {
+      std::lock_guard lock(name_mutex_);
+      dup_fail_not_available_ = 0;
+      dup_fail_access_denied_ = 0;
+      dup_fail_access_lost_ = 0;
+      dup_fail_unsupported_ = 0;
+      dup_fail_other_ = 0;
+      last_dup_hr_ = 0;
+      last_dup_error_.clear();
+    }
+    dupl_not_available_.store(false, std::memory_order_release);
+    acquire_timeout_count_.store(0, std::memory_order_relaxed);
+    pointer_only_count_.store(0, std::memory_order_relaxed);
     encoder_thread_ = std::thread([this] { encoder_loop(); });
     capture_thread_ = std::thread([this] { capture_loop(); });
     return true;
@@ -670,6 +709,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   void stop() override {
     running_.store(false, std::memory_order_release);
+    pause_encoder_for_rebind_.store(false, std::memory_order_release);
+    rebind_cv_.notify_all();
     if (capture_wait_event_ != nullptr) {
       (void)SetEvent(capture_wait_event_.get());
     }
@@ -698,6 +739,158 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   [[nodiscard]] std::uint64_t duplication_attempt_count() const override {
     return duplication_attempts_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t duplication_lost_count() const override {
+    return dupl_lost_count_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool duplication_null() const override {
+    return dupl_null_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool gdi_fallback_active() const override {
+    return gdi_active_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool wgc_active() const override {
+    return wgc_active_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::string capture_backend_label() const override {
+    return capture_backend_name(
+        active_backend_.load(std::memory_order_acquire));
+  }
+
+  [[nodiscard]] std::uint32_t last_acquire_hr() const override {
+    return last_acquire_hr_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] AcquireFailureCounts acquire_fail_counts() const override {
+    std::lock_guard lock(name_mutex_);
+    return acquire_fail_counts_;
+  }
+
+  [[nodiscard]] std::string wgc_adapter_name() const override {
+    std::lock_guard lock(name_mutex_);
+    return wgc_adapter_name_;
+  }
+
+  [[nodiscard]] bool capture_on_non_primary_adapter() const override {
+    return on_non_primary_adapter_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] bool dupl_not_currently_available() const override {
+    return dupl_not_available_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t acquire_timeout_count() const override {
+    return acquire_timeout_count_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t pointer_only_count() const override {
+    return pointer_only_count_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::string last_duplication_error() const override {
+    std::lock_guard lock(name_mutex_);
+    return last_dup_error_;
+  }
+
+  [[nodiscard]] std::string diagnostic_snapshot() const override {
+    std::string out_name;
+    std::string adapter_name;
+    std::string wgc_ad_name;
+    std::string adapters_sum;
+    std::string dup_err;
+    AcquireFailureCounts acq_counts{};
+    std::uint64_t f_na = 0, f_ad = 0, f_al = 0, f_un = 0, f_ot = 0;
+    {
+      std::lock_guard lock(name_mutex_);
+      out_name = matched_output_name_;
+      adapter_name = matched_adapter_name_;
+      wgc_ad_name = wgc_adapter_name_;
+      adapters_sum = dxgi_adapters_summary_;
+      dup_err = last_dup_error_;
+      acq_counts = acquire_fail_counts_;
+      f_na = dup_fail_not_available_;
+      f_ad = dup_fail_access_denied_;
+      f_al = dup_fail_access_lost_;
+      f_un = dup_fail_unsupported_;
+      f_ot = dup_fail_other_;
+    }
+    const auto backend = active_backend_.load(std::memory_order_acquire);
+    const auto last_acq_hr = last_acquire_hr_.load(std::memory_order_acquire);
+    const auto dupl_lost = dupl_lost_count_.load(std::memory_order_relaxed);
+    const bool dupl_null = dupl_null_.load(std::memory_order_relaxed);
+    const bool gdi_on = gdi_active_.load(std::memory_order_relaxed);
+    const bool wgc_on = wgc_active_.load(std::memory_order_acquire);
+    std::string mode_str = "unknown";
+    if (!target_device_name_w_.empty()) {
+      DEVMODEW dm{};
+      dm.dmSize = sizeof(dm);
+      if (EnumDisplaySettingsW(target_device_name_w_.c_str(),
+                               ENUM_CURRENT_SETTINGS, &dm) != FALSE) {
+        char mbuf[96]{};
+        std::snprintf(mbuf, sizeof(mbuf), "%lux%lu@%luHz orient=%lu",
+                      static_cast<unsigned long>(dm.dmPelsWidth),
+                      static_cast<unsigned long>(dm.dmPelsHeight),
+                      static_cast<unsigned long>(dm.dmDisplayFrequency),
+                      static_cast<unsigned long>(dm.dmDisplayOrientation));
+        mode_str = mbuf;
+      }
+    }
+    char rect_buf[96]{};
+    std::snprintf(rect_buf, sizeof(rect_buf), "(%ld,%ld,%ld,%ld)",
+                  static_cast<long>(monitor_rect_.left),
+                  static_cast<long>(monitor_rect_.top),
+                  static_cast<long>(monitor_rect_.right),
+                  static_cast<long>(monitor_rect_.bottom));
+    std::string snap =
+        format_acquire_diagnostics(backend, last_acq_hr, acq_counts) +
+        " dxgiOut=" + (out_name.empty() ? std::string("none") : out_name) +
+        " adapter=\"" +
+        (adapter_name.empty() ? std::string("none") : adapter_name) + "\"" +
+        (wgc_ad_name.empty() ? std::string{}
+                             : (" wgcAdapter=\"" + wgc_ad_name + "\"")) +
+        " desktopRect=" + rect_buf + " curMode=\"" + mode_str +
+        "\" duplAttempts=" +
+        std::to_string(duplication_attempts_.load(std::memory_order_relaxed)) +
+        " duplLost=" + std::to_string(dupl_lost) +
+        " duplNull=" + std::to_string(dupl_null ? 1 : 0) +
+        " gdi=" + std::to_string(gdi_on ? 1 : 0) +
+        " wgc=" + std::to_string(wgc_on ? 1 : 0) +
+        " acquireTimeouts=" +
+        std::to_string(acquire_timeout_count_.load(std::memory_order_relaxed)) +
+        " pointerOnly=" +
+        std::to_string(pointer_only_count_.load(std::memory_order_relaxed)) +
+        " dupFail{na=" + std::to_string(f_na) +
+        ",ad=" + std::to_string(f_ad) + ",al=" + std::to_string(f_al) +
+        ",un=" + std::to_string(f_un) + ",ot=" + std::to_string(f_ot) + "}";
+    if (!dup_err.empty()) {
+      snap += " lastDupErr=\"" + dup_err + "\"";
+    }
+    if ((dupl_lost > 0 || gdi_on || wgc_on || dupl_null) &&
+        !adapters_sum.empty()) {
+      snap += " " + adapters_sum;
+    }
+    return snap;
+  }
+
+  std::vector<std::string> drain_diagnostic_logs() override {
+    std::lock_guard lock(diag_log_mutex_);
+    std::vector<std::string> out;
+    out.reserve(pending_diag_logs_.size());
+    while (!pending_diag_logs_.empty()) {
+      out.push_back(std::move(pending_diag_logs_.front()));
+      pending_diag_logs_.pop_front();
+    }
+    return out;
+  }
+
+  void request_reopen_duplication() override {
+    reopen_now_.store(true, std::memory_order_release);
+    signal_work();
   }
 
   [[nodiscard]] std::uint64_t dropped_frame_count() const override {
@@ -791,6 +984,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const auto usb_cong = usb_cong_skips_.load(std::memory_order_relaxed);
     const auto mft_cong = mft_cong_skips_.load(std::memory_order_relaxed);
     const auto dupl_lost = dupl_lost_count_.load(std::memory_order_relaxed);
+    const auto acq_to = acquire_timeout_count_.load(std::memory_order_relaxed);
+    const auto ptr_only = pointer_only_count_.load(std::memory_order_relaxed);
     const auto cache_fail = cache_fail_count_.load(std::memory_order_relaxed);
     const int need_in = need_input_count_.load(std::memory_order_relaxed);
     const int dupl_null = dupl_null_.load(std::memory_order_relaxed) ? 1 : 0;
@@ -800,17 +995,22 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       std::lock_guard lock(name_mutex_);
       gop = gop_status_;
     }
-    char buf[320]{};
+    char buf[384]{};
     std::snprintf(
         buf, sizeof(buf),
         "kf=%llu capGapMax=%.1fms encGapMax=%.1fms maxKB=%llu "
         "waitMax=%.1fms loopMax=%.1fms usbCong=%llu mftCong=%llu needIn=%d "
-        "duplLost=%llu duplNull=%d gdi=%d cacheFail=%llu",
+        "duplAttempts=%llu duplLost=%llu duplNull=%d gdi=%d "
+        "acquireTimeouts=%llu pointerOnly=%llu cacheFail=%llu",
         static_cast<unsigned long long>(kf), cap_ms, enc_ms,
         static_cast<unsigned long long>(max_kb), wait_ms, loop_ms,
         static_cast<unsigned long long>(usb_cong),
         static_cast<unsigned long long>(mft_cong), need_in,
+        static_cast<unsigned long long>(
+            duplication_attempts_.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(dupl_lost), dupl_null, gdi,
+        static_cast<unsigned long long>(acq_to),
+        static_cast<unsigned long long>(ptr_only),
         static_cast<unsigned long long>(cache_fail));
     if (!gop.empty()) {
       return std::string(buf) + " " + gop;
@@ -821,6 +1021,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
  private:
   void cleanup_resources() {
     (void)shutdown_encoder_only();
+    wgc_.stop();
+    wgc_active_.store(false, std::memory_order_release);
     duplication_.Reset();
     output_.Reset();
     factory_.Reset();
@@ -974,6 +1176,430 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return matched_output != nullptr && factory->IsCurrent();
   }
 
+  static std::uint64_t pack_luid(const LUID& luid) noexcept {
+    return (static_cast<std::uint64_t>(
+                static_cast<std::uint32_t>(luid.HighPart))
+            << 32U) |
+           static_cast<std::uint64_t>(luid.LowPart);
+  }
+
+  // Enumerates all DXGI adapters, detects the adapter owning the primary
+  // monitor, and returns a concise single-line summary for diagnostics.
+  static std::string enumerate_dxgi_adapters_summary(
+      IDXGIFactory1* factory, ComPtr<IDXGIAdapter1>& primary_adapter_out,
+      std::uint64_t& primary_luid_out, bool& has_primary_luid_out,
+      std::string& primary_adapter_name_out) {
+    primary_adapter_out.Reset();
+    primary_luid_out = 0;
+    has_primary_luid_out = false;
+    primary_adapter_name_out.clear();
+    if (factory == nullptr) {
+      return {};
+    }
+    HMONITOR primary_mon =
+        MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    std::string out = "adapters=[";
+    bool first = true;
+    for (UINT ai = 0;; ++ai) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        break;
+      }
+      DXGI_ADAPTER_DESC1 ad{};
+      if (FAILED(adapter->GetDesc1(&ad))) {
+        continue;
+      }
+      bool is_primary = false;
+      for (UINT oi = 0;; ++oi) {
+        ComPtr<IDXGIOutput> output;
+        if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) {
+          break;
+        }
+        DXGI_OUTPUT_DESC od{};
+        if (SUCCEEDED(output->GetDesc(&od)) && od.AttachedToDesktop != FALSE) {
+          if ((primary_mon != nullptr && od.Monitor == primary_mon) ||
+              (od.DesktopCoordinates.left <= 0 &&
+               od.DesktopCoordinates.right > 0 &&
+               od.DesktopCoordinates.top <= 0 &&
+               od.DesktopCoordinates.bottom > 0)) {
+            is_primary = true;
+            break;
+          }
+        }
+      }
+      const std::string ad_name = wide_to_utf8(ad.Description);
+      if (is_primary && primary_adapter_out == nullptr) {
+        primary_adapter_out = adapter;
+        primary_luid_out = pack_luid(ad.AdapterLuid);
+        has_primary_luid_out = true;
+        primary_adapter_name_out = ad_name;
+      }
+      char entry[256]{};
+      std::snprintf(
+          entry, sizeof(entry),
+          "%s{name=\"%s\" ven=0x%04X luid=%lu:%ld primary=%d}",
+          first ? "" : ", ", ad_name.c_str(),
+          static_cast<unsigned>(ad.VendorId),
+          static_cast<unsigned long>(ad.AdapterLuid.LowPart),
+          static_cast<long>(ad.AdapterLuid.HighPart), is_primary ? 1 : 0);
+      out += entry;
+      first = false;
+    }
+    out += "]";
+    return out;
+  }
+
+  bool init_d3d_device_on_adapter(IDXGIAdapter1* adapter,
+                                  std::string& adapter_name_out,
+                                  std::string& error) {
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
+                                        D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL selected{};
+    adapter_vendor_id_ = 0;
+    adapter_luid_ = 0;
+    has_adapter_luid_ = false;
+    adapter_name_out.clear();
+    if (adapter != nullptr) {
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+        adapter_vendor_id_ = desc.VendorId;
+        adapter_luid_ = pack_luid(desc.AdapterLuid);
+        has_adapter_luid_ = true;
+        adapter_name_out = wide_to_utf8(desc.Description);
+      }
+    }
+    const D3D_DRIVER_TYPE driver_type =
+        adapter != nullptr ? D3D_DRIVER_TYPE_UNKNOWN
+                           : D3D_DRIVER_TYPE_HARDWARE;
+    HRESULT hr = D3D11CreateDevice(
+        adapter, driver_type, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+        &device_, &selected, &device_context_);
+    if (FAILED(hr)) {
+      hr = D3D11CreateDevice(adapter, driver_type, nullptr,
+                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                             static_cast<UINT>(std::size(levels)),
+                             D3D11_SDK_VERSION, &device_, &selected,
+                             &device_context_);
+    }
+    if (FAILED(hr) || device_ == nullptr) {
+      error = "D3D11CreateDevice failed: " + hex_hr(hr);
+      return false;
+    }
+    ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread)) && multithread != nullptr) {
+      multithread->SetMultithreadProtected(TRUE);
+    }
+    dxgi_manager_.Reset();
+    dxgi_reset_token_ = 0;
+    if (SUCCEEDED(
+            MFCreateDXGIDeviceManager(&dxgi_reset_token_, &dxgi_manager_)) &&
+        dxgi_manager_ != nullptr) {
+      if (FAILED(
+              dxgi_manager_->ResetDevice(device_.Get(), dxgi_reset_token_))) {
+        dxgi_manager_.Reset();
+      }
+    }
+    return true;
+  }
+
+  // Starts Windows.Graphics.Capture after strict virtual-target validation.
+  // When `prefer_primary` is true (e.g. escalating from a secondary discrete
+  // GPU like MX130), creates the D3D11 device on the primary iGPU adapter so
+  // WGC textures and Intel QSV MFT share the same healthy adapter.
+  bool start_wgc_backend(std::string& error, bool prefer_primary) {
+    const auto monitors = enumerate_monitors();
+    HMONITOR target_hmon = nullptr;
+    std::string target_name;
+    RECT target_rect{};
+    int target_hz = 60;
+    if (options_.strict_virtual_target) {
+      const auto* source = resolve_strict_virtual_capture_source(
+          monitors, *options_.strict_virtual_target);
+      if (source == nullptr || !source->independent_virtual_source ||
+          source->handle == 0) {
+        error = "strict virtual target unavailable for WGC";
+        return false;
+      }
+      target_hmon = reinterpret_cast<HMONITOR>(source->handle);
+      target_name = source->name;
+      target_rect = RECT{source->left, source->top, source->left + source->width,
+                         source->top + source->height};
+      target_hz = source->refresh_hz > 1 ? source->refresh_hz : 60;
+    } else {
+      const MonitorInfo* resolved = nullptr;
+      if (options_.monitor_target_id != 0) {
+        resolved = find_monitor_by_identity(
+            monitors, options_.monitor_adapter_low,
+            options_.monitor_adapter_high, options_.monitor_target_id,
+            options_.monitor_device_name, options_.monitor_handle);
+      }
+      if (resolved == nullptr && options_.monitor_handle != 0) {
+        for (const auto& m : monitors) {
+          if (m.handle == options_.monitor_handle) {
+            resolved = &m;
+            break;
+          }
+        }
+      }
+      if (resolved == nullptr) {
+        for (const auto& m : monitors) {
+          if (m.primary) {
+            resolved = &m;
+            break;
+          }
+        }
+      }
+      if (resolved != nullptr && resolved->handle != 0) {
+        target_hmon = reinterpret_cast<HMONITOR>(resolved->handle);
+        target_name = resolved->name;
+        target_rect =
+            RECT{resolved->left, resolved->top, resolved->left + resolved->width,
+                 resolved->top + resolved->height};
+        target_hz = resolved->refresh_hz > 1 ? resolved->refresh_hz : 60;
+      } else {
+        target_hmon =
+            options_.monitor_handle != 0
+                ? reinterpret_cast<HMONITOR>(options_.monitor_handle)
+                : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (target_hmon == nullptr || GetMonitorInfoW(target_hmon, &mi) == 0) {
+          error = "wgc: target monitor not found";
+          return false;
+        }
+        target_name = wide_to_utf8(mi.szDevice);
+        target_rect = mi.rcMonitor;
+      }
+    }
+
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || factory == nullptr) {
+      error = "wgc: CreateDXGIFactory1 failed: " + hex_hr(hr);
+      return false;
+    }
+    ComPtr<IDXGIAdapter1> primary_adapter;
+    std::uint64_t primary_luid = 0;
+    bool has_primary_luid = false;
+    std::string primary_adapter_name;
+    const std::string adapters_summary = enumerate_dxgi_adapters_summary(
+        factory.Get(), primary_adapter, primary_luid, has_primary_luid,
+        primary_adapter_name);
+
+    ComPtr<IDXGIAdapter1> chosen_adapter =
+        prefer_primary ? primary_adapter : ComPtr<IDXGIAdapter1>{};
+    std::string dev_adapter_name;
+    std::string dev_err;
+    if (!init_d3d_device_on_adapter(chosen_adapter.Get(), dev_adapter_name,
+                                    dev_err)) {
+      if (chosen_adapter != nullptr) {
+        if (!init_d3d_device_on_adapter(nullptr, dev_adapter_name, dev_err)) {
+          error = "wgc: " + dev_err;
+          return false;
+        }
+      } else {
+        error = "wgc: " + dev_err;
+        return false;
+      }
+    }
+
+    // Re-verify strict virtual target immediately before CreateForMonitor.
+    if (options_.strict_virtual_target &&
+        !validate_strict_wgc_target(
+            enumerate_monitors(), options_.strict_virtual_target,
+            reinterpret_cast<std::uintptr_t>(target_hmon), target_name,
+            false)) {
+      error = std::string(kStrictVirtualOutputUnavailable);
+      return false;
+    }
+
+    if (!wgc_.start_for_monitor(device_.Get(), target_hmon, error)) {
+      {
+        std::lock_guard lock(name_mutex_);
+        dxgi_adapters_summary_ = adapters_summary;
+      }
+      return false;
+    }
+
+    factory_ = factory;
+    target_monitor_ = target_hmon;
+    target_device_name_w_ = utf8_to_wide(target_name);
+    monitor_rect_ = target_rect;
+    monitor_refresh_hz_ = target_hz;
+    monitor_dpi_ = query_monitor_effective_dpi(target_monitor_);
+    output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+    wgc_target_handle_ = reinterpret_cast<std::uintptr_t>(target_hmon);
+    wgc_target_device_name_ = target_name;
+    last_wgc_guard_check_ = std::chrono::steady_clock::now();
+    gdi_fallback_mode_ = false;
+    gdi_active_.store(false, std::memory_order_relaxed);
+    dupl_null_.store(false, std::memory_order_relaxed);
+    dupl_not_available_.store(false, std::memory_order_release);
+    wgc_active_.store(true, std::memory_order_release);
+    active_backend_.store(CaptureBackend::Wgc, std::memory_order_release);
+    on_non_primary_adapter_.store(
+        has_primary_luid && has_adapter_luid_ &&
+            adapter_luid_ != primary_luid,
+        std::memory_order_release);
+    {
+      std::lock_guard lock(name_mutex_);
+      wgc_adapter_name_ = dev_adapter_name;
+      dxgi_adapters_summary_ = adapters_summary;
+      if (matched_output_name_.empty()) {
+        matched_output_name_ = target_name;
+      }
+      if (matched_adapter_name_.empty()) {
+        matched_adapter_name_ = dev_adapter_name;
+      }
+    }
+    push_diag_log("WGC 采集已启动 (output=" + target_name +
+                  " wgcAdapter=\"" + dev_adapter_name +
+                  "\" cursorCap=" +
+                  std::to_string(wgc_.cursor_capture_enabled ? 1 : 0) +
+                  " borderOff=" +
+                  std::to_string(wgc_.border_disabled ? 1 : 0) + ") " +
+                  adapters_summary);
+    return true;
+  }
+
+  void pause_encoder_and_discard_pending() {
+    pause_encoder_for_rebind_.store(true, std::memory_order_release);
+    signal_work();
+    {
+      std::unique_lock rlock(rebind_mutex_);
+      (void)rebind_cv_.wait_for(rlock, std::chrono::seconds(2), [&] {
+        return encoder_paused_ || !running_.load(std::memory_order_acquire);
+      });
+    }
+    pending_frames_.discard();
+  }
+
+  void resume_encoder_after_rebind() {
+    pause_encoder_for_rebind_.store(false, std::memory_order_release);
+    rebind_cv_.notify_all();
+    signal_work();
+  }
+
+  bool escalate_to_dxgi0_in_capture_loop(HRESULT trigger_hr) {
+    std::string adapters_sum;
+    {
+      std::lock_guard lock(name_mutex_);
+      adapters_sum = dxgi_adapters_summary_;
+    }
+    push_diag_log(
+        "DXGI DuplicateOutput1 连续 3 次 AcquireNextFrame 失败 (cap=0, lastHr=" +
+        hex_hr(trigger_hr) + ")，降级至经典 DuplicateOutput 并重建 D3D11Device " +
+        adapters_sum);
+    pause_encoder_and_discard_pending();
+    cleanup_resources();
+    std::string err;
+    const bool dup_ok = create_device_and_duplication(err);
+    if (!dup_ok) {
+      resume_encoder_after_rebind();
+      if (options_.strict_virtual_target) {
+        push_diag_log("降级至 dxgi0 失败，严格目标不可用: " + err);
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_(std::string(kStrictVirtualOutputUnavailable));
+        }
+      }
+      return false;
+    }
+    std::string enc_err;
+    if (!create_encoder(enc_err, false)) {
+      resume_encoder_after_rebind();
+      push_diag_log("降级至 dxgi0 后重建编码器失败: " + enc_err);
+      running_.store(false, std::memory_order_release);
+      signal_work();
+      if (on_failure_) {
+        on_failure_("dxgi0_encoder_recreate_failed: " + enc_err);
+      }
+      return false;
+    }
+    reset_encoder_runtime_state();
+    strict_reopen_attempts_ = 0;
+    access_denied_streak_ = 0;
+    resume_encoder_after_rebind();
+    return true;
+  }
+
+  bool escalate_to_wgc_in_capture_loop(HRESULT trigger_hr) {
+    std::string adapters_sum;
+    {
+      std::lock_guard lock(name_mutex_);
+      adapters_sum = dxgi_adapters_summary_;
+    }
+    push_diag_log(
+        "经典 DXGI DuplicateOutput 仍连续 3 次 AcquireNextFrame 失败 "
+        "(cap=0, lastHr=" +
+        hex_hr(trigger_hr) + ")，切换至 Windows.Graphics.Capture (WGC) 兜底 " +
+        adapters_sum);
+    if (options_.strict_virtual_target) {
+      const auto monitors = enumerate_monitors();
+      const auto* source = resolve_strict_virtual_capture_source(
+          monitors, *options_.strict_virtual_target);
+      if (source == nullptr || !source->independent_virtual_source ||
+          source->handle == 0) {
+        push_diag_log("WGC 兜底中止：严格虚拟目标已失效，拒绝回退物理屏");
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_(std::string(kStrictVirtualOutputUnavailable));
+        }
+        return false;
+      }
+    }
+    pause_encoder_and_discard_pending();
+    cleanup_resources();
+    std::string wgc_err;
+    const bool wgc_ok = start_wgc_backend(wgc_err, /*prefer_primary=*/true);
+    if (!wgc_ok) {
+      push_diag_log("WGC 启动失败: " + wgc_err);
+      if (options_.strict_virtual_target) {
+        resume_encoder_after_rebind();
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_(std::string(kStrictVirtualOutputUnavailable));
+        }
+        return false;
+      }
+      // Non-strict mode: fall back to GDI if WGC is unavailable.
+      (void)escalation_policy_.on_wgc_unavailable();
+      std::string dev_name;
+      std::string dev_err;
+      if (!init_d3d_device_on_adapter(nullptr, dev_name, dev_err)) {
+        resume_encoder_after_rebind();
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_("wgc_and_gdi_fallback_failed: " + dev_err);
+        }
+        return false;
+      }
+      gdi_fallback_mode_ = true;
+      gdi_active_.store(true, std::memory_order_relaxed);
+      active_backend_.store(CaptureBackend::Gdi, std::memory_order_release);
+    }
+    std::string enc_err;
+    if (!create_encoder(enc_err, false)) {
+      resume_encoder_after_rebind();
+      push_diag_log("WGC 切换后重建编码器失败: " + enc_err);
+      running_.store(false, std::memory_order_release);
+      signal_work();
+      if (on_failure_) {
+        on_failure_("wgc_encoder_recreate_failed: " + enc_err);
+      }
+      return false;
+    }
+    reset_encoder_runtime_state();
+    resume_encoder_after_rebind();
+    return true;
+  }
+
   bool create_device_and_duplication(std::string& error) {
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
@@ -1116,61 +1742,37 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       monitor_refresh_hz_ = 60;
     }
 
-    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1,
-                                        D3D_FEATURE_LEVEL_11_0};
-    D3D_FEATURE_LEVEL selected{};
-    adapter_vendor_id_ = 0;
-    adapter_luid_ = 0;
-    has_adapter_luid_ = false;
-    DXGI_ADAPTER_DESC1 matched_adapter_desc{};
-    if (matched_adapter != nullptr &&
-        SUCCEEDED(matched_adapter->GetDesc1(&matched_adapter_desc))) {
-      adapter_vendor_id_ = matched_adapter_desc.VendorId;
-      adapter_luid_ =
-          (static_cast<std::uint64_t>(static_cast<std::uint32_t>(
-               matched_adapter_desc.AdapterLuid.HighPart))
-           << 32U) |
-          static_cast<std::uint64_t>(matched_adapter_desc.AdapterLuid.LowPart);
-      has_adapter_luid_ = true;
-    }
-    // Create the D3D11 device on the exact adapter that owns the target
-    // output (required for hybrid laptops and IddCx virtual display drivers).
-    hr = D3D11CreateDevice(
-        matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-        &device_, &selected, &device_context_);
-    if (FAILED(hr)) {
-      hr = D3D11CreateDevice(matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
-                             nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
-                             static_cast<UINT>(std::size(levels)),
-                             D3D11_SDK_VERSION, &device_, &selected,
-                             &device_context_);
-    }
-    if (FAILED(hr)) {
-      error = "D3D11CreateDevice failed: " + hex_hr(hr);
+    ComPtr<IDXGIAdapter1> primary_adapter;
+    std::uint64_t primary_luid = 0;
+    bool has_primary_luid = false;
+    std::string primary_adapter_name;
+    const std::string adapters_summary = enumerate_dxgi_adapters_summary(
+        factory.Get(), primary_adapter, primary_luid, has_primary_luid,
+        primary_adapter_name);
+
+    std::string matched_adapter_name;
+    std::string dev_err;
+    if (!init_d3d_device_on_adapter(matched_adapter.Get(), matched_adapter_name,
+                                    dev_err)) {
+      error = dev_err;
       return false;
     }
-
-    ComPtr<ID3D10Multithread> multithread;
-    if (SUCCEEDED(device_.As(&multithread)) && multithread != nullptr) {
-      multithread->SetMultithreadProtected(TRUE);
-    }
-    dxgi_manager_.Reset();
-    dxgi_reset_token_ = 0;
-    if (SUCCEEDED(
-            MFCreateDXGIDeviceManager(&dxgi_reset_token_, &dxgi_manager_)) &&
-        dxgi_manager_ != nullptr) {
-      if (FAILED(
-              dxgi_manager_->ResetDevice(device_.Get(), dxgi_reset_token_))) {
-        dxgi_manager_.Reset();
-      }
+    on_non_primary_adapter_.store(
+        has_primary_luid && has_adapter_luid_ &&
+            adapter_luid_ != primary_luid,
+        std::memory_order_release);
+    {
+      std::lock_guard lock(name_mutex_);
+      matched_adapter_name_ = matched_adapter_name;
+      matched_output_name_ = wide_to_utf8(matched_desc.DeviceName);
+      dxgi_adapters_summary_ = adapters_summary;
     }
 
     hr = duplicate_output_for_capture(matched_output.Get(), duplication_);
     output_rotation_ = matched_desc.Rotation;
     if (FAILED(hr)) {
       duplication_.Reset();
+      record_duplication_failure(hr, false);
       if (options_.strict_virtual_target) {
         gdi_fallback_mode_ = false;
         gdi_active_.store(false, std::memory_order_relaxed);
@@ -1178,11 +1780,56 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         error = "strict virtual output duplication failed: " + hex_hr(hr);
         return false;
       }
+      // Non-strict mirror mode: prefer WGC (GPU 60 fps) before CPU GDI BitBlt.
+      std::string out_n, ad_n;
+      {
+        std::lock_guard lock(name_mutex_);
+        out_n = matched_output_name_;
+        ad_n = matched_adapter_name_;
+      }
+      const std::string reason =
+          format_duplication_failure_reason(static_cast<std::uint32_t>(hr));
+      if (escalation_policy_.on_initial_duplication_failure() ==
+          CaptureEscalationAction::EscalateToWgc) {
+        ComPtr<IDXGIFactory1> saved_factory = factory_;
+        std::string wgc_err;
+        push_diag_log("DXGI 初始复制失败，优先尝试 WGC (hr=" + hex_hr(hr) +
+                      " reason=" + reason + " output=" + out_n +
+                      " adapter=\"" + ad_n + "\") " + adapters_summary);
+        cleanup_resources();
+        if (start_wgc_backend(wgc_err, /*prefer_primary=*/true)) {
+          return true;
+        }
+        push_diag_log("WGC 不可用，回退至 GDI: " + wgc_err);
+        (void)escalation_policy_.on_wgc_unavailable();
+        // Restore a basic D3D11 device for preprocessing/encoder if possible.
+        std::string restore_name;
+        std::string restore_err;
+        (void)init_d3d_device_on_adapter(nullptr, restore_name, restore_err);
+        factory_ = saved_factory;
+        target_device_name_w_ = matched_desc.DeviceName;
+        monitor_rect_ = matched_desc.DesktopCoordinates;
+        {
+          std::lock_guard lock(name_mutex_);
+          matched_output_name_ = out_n;
+          matched_adapter_name_ = ad_n;
+          dxgi_adapters_summary_ = adapters_summary;
+        }
+      }
       // Hybrid GPUs, Remote Desktop and IddCx can reject duplication.
       // Explicitly selected monitors can use the legacy GDI fallback.
       gdi_fallback_mode_ = true;
       gdi_active_.store(true, std::memory_order_relaxed);
+      active_backend_.store(CaptureBackend::Gdi, std::memory_order_release);
+      std::string msg = "DXGI 桌面复制失败，已进入 GDI 回退 (hr=" + hex_hr(hr) +
+                        " reason=" + reason + " output=" + out_n +
+                        " adapter=\"" + ad_n + "\") " + adapters_summary;
+      if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+        msg += std::string("：") + kDxgiNotAvailableHint;
+      }
+      push_diag_log(std::move(msg));
     } else if (duplication_ != nullptr) {
+      dupl_not_available_.store(false, std::memory_order_release);
       DXGI_OUTDUPL_DESC dupl_desc{};
       duplication_->GetDesc(&dupl_desc);
       if (dupl_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
@@ -1206,30 +1853,35 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     }
     // Prefer IDXGIOutput5::DuplicateOutput1 so Windows HDR / ACM physical
     // monitors deliver native scRGB FP16 or 10-bit PQ instead of DWM's
-    // clamped/washed-out 8-bit fallback.
-    ComPtr<IDXGIOutput5> output5;
-    if (SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&output5))) &&
-        output5 != nullptr) {
-      static constexpr DXGI_FORMAT kFormats[] = {
-          DXGI_FORMAT_R16G16B16A16_FLOAT,
-          DXGI_FORMAT_R10G10B10A2_UNORM,
-          DXGI_FORMAT_B8G8R8A8_UNORM,
-      };
-      if (options_.strict_virtual_target && !strict_output_is_current(out)) {
-        return DXGI_ERROR_ACCESS_LOST;
-      }
-      duplication_attempts_.fetch_add(1, std::memory_order_relaxed);
-      const HRESULT hr1 = output5->DuplicateOutput1(
-          device_.Get(), 0U, static_cast<UINT>(std::size(kFormats)), kFormats,
-          &dup_out);
-      if (SUCCEEDED(hr1) && dup_out != nullptr) {
+    // clamped/washed-out 8-bit fallback. Skipped once downgraded to dxgi0.
+    if (!escalation_policy_.duplicate_output1_disabled()) {
+      ComPtr<IDXGIOutput5> output5;
+      if (SUCCEEDED(out->QueryInterface(IID_PPV_ARGS(&output5))) &&
+          output5 != nullptr) {
+        static constexpr DXGI_FORMAT kFormats[] = {
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
         if (options_.strict_virtual_target && !strict_output_is_current(out)) {
-          dup_out.Reset();
           return DXGI_ERROR_ACCESS_LOST;
         }
-        return hr1;
+        duplication_attempts_.fetch_add(1, std::memory_order_relaxed);
+        const HRESULT hr1 = output5->DuplicateOutput1(
+            device_.Get(), 0U, static_cast<UINT>(std::size(kFormats)), kFormats,
+            &dup_out);
+        if (SUCCEEDED(hr1) && dup_out != nullptr) {
+          if (options_.strict_virtual_target &&
+              !strict_output_is_current(out)) {
+            dup_out.Reset();
+            return DXGI_ERROR_ACCESS_LOST;
+          }
+          active_backend_.store(CaptureBackend::Dxgi1,
+                                std::memory_order_release);
+          return hr1;
+        }
+        dup_out.Reset();
       }
-      dup_out.Reset();
     }
     ComPtr<IDXGIOutput1> output1;
     HRESULT hr = out->QueryInterface(IID_PPV_ARGS(&output1));
@@ -1245,6 +1897,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         !strict_output_is_current(out)) {
       dup_out.Reset();
       return DXGI_ERROR_ACCESS_LOST;
+    }
+    if (SUCCEEDED(hr) && dup_out != nullptr) {
+      active_backend_.store(CaptureBackend::Dxgi0, std::memory_order_release);
     }
     return hr;
   }
@@ -1344,6 +1999,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       refresh_output_color_state(out);
       access_denied_streak_ = 0;
       dupl_null_.store(false, std::memory_order_relaxed);
+      dupl_not_available_.store(false, std::memory_order_release);
       if (check_hdr_mode_flip_and_notify()) {
         return true;
       }
@@ -1412,11 +2068,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       if (access_denied_streak_ < 3) {
         ++access_denied_streak_;
       }
+      record_duplication_failure(first_hr, true);
       duplication_.Reset();
       dupl_null_.store(true, std::memory_order_relaxed);
       return;
     }
     access_denied_streak_ = 0;
+    HRESULT last_hr = first_hr;
     ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
         factory != nullptr) {
@@ -1429,11 +2087,13 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (try_dup(output_.Get(), second_hr)) {
           return;
         }
+        last_hr = second_hr;
         if (second_hr == E_ACCESSDENIED && access_denied_streak_ < 3) {
           ++access_denied_streak_;
         }
       }
     }
+    record_duplication_failure(last_hr, true);
     duplication_.Reset();
     dupl_null_.store(true, std::memory_order_relaxed);
   }
@@ -1943,8 +2603,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     return false;
   }
 
-  bool create_encoder(std::string& error, bool sync_only) {
-    if (active_p010_ && sync_only) {
+  bool create_encoder(std::string& error, bool sync_only,
+                      bool software_only = false) {
+    if (active_p010_ && (sync_only || software_only)) {
       error = "HEVC Main10 (P010) does not allow software sync fallback";
       return false;
     }
@@ -1967,9 +2628,26 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
     };
     const UINT32* search_flags =
-        active_p010_ ? hw_only_flags : (sync_only ? sync_flags : all_flags);
+        active_p010_
+            ? hw_only_flags
+            : ((sync_only || software_only) ? sync_flags : all_flags);
     const std::size_t search_count =
-        active_p010_ ? 1U : (sync_only ? 1U : 3U);
+        active_p010_ ? 1U : ((sync_only || software_only) ? 1U : 3U);
+
+    const bool prev_disable_d3d11 = disable_d3d11_encoder_;
+    if (software_only) {
+      disable_d3d11_encoder_ = true;
+    }
+    struct RestoreD3dFlag {
+      bool& flag;
+      bool prev;
+      bool keep{false};
+      ~RestoreD3dFlag() {
+        if (!keep) {
+          flag = prev;
+        }
+      }
+    } restore_d3d{disable_d3d11_encoder_, prev_disable_d3d11, false};
 
     for (std::size_t fi = 0; fi < search_count; ++fi) {
       IMFActivate** activates = nullptr;
@@ -2014,6 +2692,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         CoTaskMemFree(activates);
       };
       for (std::size_t idx : order) {
+        if (software_only && (candidates[idx].has_adapter_luid ||
+                              !candidates[idx].vendor_id_attr.empty())) {
+          continue;
+        }
         const bool cross_vendor =
             is_hw_pass &&
             is_mft_cross_vendor_mismatch(adapter_vendor_id_, candidates[idx]);
@@ -2021,6 +2703,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         const bool ok = try_activate_encoder(activates[idx], candidates[idx],
                                              cross_vendor, attempt_error);
         if (ok) {
+          if (software_only) {
+            restore_d3d.keep = true;
+          }
           release_all();
           return true;
         }
@@ -2135,6 +2820,153 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
       }
 
+      if (wgc_active_.load(std::memory_order_acquire)) {
+        auto abort_wgc_strict = [&]() {
+          push_diag_log("严格 WGC 保护触发：虚拟目标关闭、漂移或不再独立，立即停止");
+          pending_frames_.discard();
+          wgc_.stop();
+          wgc_active_.store(false, std::memory_order_release);
+          running_.store(false, std::memory_order_release);
+          signal_work();
+          if (on_failure_) {
+            on_failure_(std::string(kStrictVirtualOutputUnavailable));
+          }
+        };
+        if (options_.strict_virtual_target) {
+          if (wgc_.is_item_closed()) {
+            abort_wgc_strict();
+            break;
+          }
+          const auto now_tp = std::chrono::steady_clock::now();
+          if (last_wgc_guard_check_.time_since_epoch().count() == 0 ||
+              (now_tp - last_wgc_guard_check_) >=
+                  std::chrono::milliseconds(250)) {
+            last_wgc_guard_check_ = now_tp;
+            const auto monitors = enumerate_monitors();
+            if (!validate_strict_wgc_target(
+                    monitors, options_.strict_virtual_target,
+                    wgc_target_handle_, wgc_target_device_name_,
+                    wgc_.is_item_closed())) {
+              abort_wgc_strict();
+              break;
+            }
+            if (const auto* source = resolve_strict_virtual_capture_source(
+                    monitors, *options_.strict_virtual_target);
+                source != nullptr) {
+              monitor_rect_ = RECT{source->left, source->top,
+                                   source->left + source->width,
+                                   source->top + source->height};
+              monitor_dpi_ = query_monitor_effective_dpi(
+                  reinterpret_cast<HMONITOR>(source->handle));
+            }
+          }
+        }
+        const bool no_cached_frame_wgc =
+            (!capture_gpu_enabled_.load(std::memory_order_acquire) ||
+             (!has_valid_vp_input_ && !has_latest_nv12_ &&
+              !has_cached_slot())) &&
+            last_nv12_.empty();
+        const std::uint32_t wgc_wait_ms =
+            (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
+             no_cached_frame_wgc)
+                ? 8U
+                : 0U;
+        ComPtr<ID3D11Texture2D> wgc_tex;
+        bool pool_recreated = false;
+        const bool got_wgc_frame =
+            wgc_.try_acquire_frame(wgc_tex, pool_recreated, wgc_wait_ms);
+        if (options_.strict_virtual_target && wgc_.is_item_closed()) {
+          abort_wgc_strict();
+          break;
+        }
+        if (pool_recreated) {
+          if (options_.strict_virtual_target) {
+            const auto monitors = enumerate_monitors();
+            if (!validate_strict_wgc_target(
+                    monitors, options_.strict_virtual_target,
+                    wgc_target_handle_, wgc_target_device_name_,
+                    wgc_.is_item_closed())) {
+              abort_wgc_strict();
+              break;
+            }
+            if (const auto* source = resolve_strict_virtual_capture_source(
+                    monitors, *options_.strict_virtual_target);
+                source != nullptr) {
+              monitor_rect_ = RECT{source->left, source->top,
+                                   source->left + source->width,
+                                   source->top + source->height};
+              monitor_dpi_ = query_monitor_effective_dpi(
+                  reinterpret_cast<HMONITOR>(source->handle));
+            }
+          }
+          continue;
+        }
+        if (got_wgc_frame && wgc_tex != nullptr) {
+          if (options_.strict_virtual_target) {
+            const auto monitors = enumerate_monitors();
+            if (!validate_strict_wgc_target(
+                    monitors, options_.strict_virtual_target,
+                    wgc_target_handle_, wgc_target_device_name_,
+                    wgc_.is_item_closed())) {
+              wgc_tex.Reset();
+              abort_wgc_strict();
+              break;
+            }
+          }
+          output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+          D3D11_TEXTURE2D_DESC src_desc{};
+          bool used_gpu_vp = false;
+          const bool copied =
+              copy_source_for_readback(wgc_tex.Get(), src_desc, used_gpu_vp);
+          wgc_tex.Reset();
+          if (copied) {
+            escalation_policy_.on_frame_received();
+            received_frames_.fetch_add(1, std::memory_order_relaxed);
+            record_first_capture_frame();
+            if (!congested && (need_immediate || spacing_ok)) {
+              if (record_capture_submit_result(
+                      last_submit_us, now_i64,
+                      encode_copied_frame(src_desc, used_gpu_vp, now_us))) {
+                vp_frame_unencoded_ = false;
+                cursor_dirty = false;
+              } else if (used_gpu_vp) {
+                vp_frame_unencoded_ = true;
+              }
+            } else if (used_gpu_vp) {
+              vp_frame_unencoded_ = true;
+            }
+          }
+          continue;
+        }
+        if (!wgc_.cursor_capture_enabled && poll_cursor_changed()) {
+          cursor_dirty = true;
+        }
+        if (!congested && (need_immediate || spacing_ok)) {
+          if (vp_frame_unencoded_ && has_valid_vp_input_) {
+            if (!wgc_.cursor_capture_enabled && cursor_dirty) {
+              restore_prev_cursor_patch();
+              draw_cursor_on_vp_input();
+            }
+            if (record_capture_submit_result(
+                    last_submit_us, now_i64,
+                    encode_copied_frame(last_vp_src_desc_, true, now_us))) {
+              vp_frame_unencoded_ = false;
+              cursor_dirty = false;
+            }
+          } else if (!wgc_.cursor_capture_enabled && cursor_dirty &&
+                     record_capture_submit_result(
+                         last_submit_us, now_i64,
+                         encode_cursor_only_frame(now_us))) {
+            cursor_dirty = false;
+          } else if (!record_capture_submit_result(
+                         last_submit_us, now_i64,
+                         submit_cached_frame(now_us))) {
+            cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        continue;
+      }
+
       if (gdi_fallback_mode_) {
         // Periodically try to recover DXGI duplication so a transient startup
         // or mode-switch error never permanently traps the stream in ~20 FPS
@@ -2202,6 +3034,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         got_image =
             (info.LastPresentTime.QuadPart != 0 || info.AccumulatedFrames > 0);
         if (!got_image) {
+          pointer_only_count_.fetch_add(1, std::memory_order_relaxed);
           if (poll_cursor_changed()) {
             cursor_dirty = true;
           }
@@ -2213,6 +3046,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             got_image = (info.LastPresentTime.QuadPart != 0 ||
                          info.AccumulatedFrames > 0);
             if (!got_image) {
+              pointer_only_count_.fetch_add(1, std::memory_order_relaxed);
               if (poll_cursor_changed()) {
                 cursor_dirty = true;
               }
@@ -2221,6 +3055,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
             }
           }
         }
+      }
+      if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        acquire_timeout_count_.fetch_add(1, std::memory_order_relaxed);
       }
 
       if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) {
@@ -2235,12 +3072,29 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
         // Treat any mid-stream AcquireNextFrame failure (ACCESS_LOST,
         // INVALID_CALL, SESSION_DISCONNECTED, etc. during virtual display
-        // add/move/mode changes) as a recoverable duplication loss: reopen
-        // DXGI duplication and keep streaming cached GPU frames at full rate
-        // instead of permanently falling back to slow CPU GDI capture.
+        // add/move/mode changes) as a recoverable duplication loss: record the
+        // exact HRESULT and escalate dxgi1 -> dxgi0 (recreate device) -> wgc
+        // when cap=0 keeps looping on hybrid-GPU laptops.
+        const std::uint32_t hr_u = static_cast<std::uint32_t>(hr);
+        last_acquire_hr_.store(hr_u, std::memory_order_release);
+        {
+          std::lock_guard lock(name_mutex_);
+          acquire_fail_counts_.record(hr_u);
+        }
         dupl_lost_count_.fetch_add(1, std::memory_order_relaxed);
         duplication_.Reset();
         dupl_null_.store(true, std::memory_order_relaxed);
+        const auto esc_action = escalation_policy_.on_acquire_fatal_failure(
+            received_frames_.load(std::memory_order_relaxed));
+        if (esc_action ==
+            CaptureEscalationAction::DowngradeToDxgi0AndRecreateDevice) {
+          (void)escalate_to_dxgi0_in_capture_loop(hr);
+          continue;
+        }
+        if (esc_action == CaptureEscalationAction::EscalateToWgc) {
+          (void)escalate_to_wgc_in_capture_loop(hr);
+          continue;
+        }
         (void)reopen_duplication();
         if (device_ != nullptr && device_->GetDeviceRemovedReason() != S_OK) {
           running_.store(false, std::memory_order_release);
@@ -2261,6 +3115,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
 
       if (got_image) {
+        escalation_policy_.on_frame_received();
         if (poll_cursor_changed()) {
           cursor_dirty = true;
         }
@@ -2432,9 +3287,29 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_owned = SUCCEEDED(com_hr);
     while (running_.load(std::memory_order_acquire)) {
+      if (pause_encoder_for_rebind_.load(std::memory_order_acquire)) {
+        std::unique_lock rlock(rebind_mutex_);
+        encoder_paused_ = true;
+        rebind_cv_.notify_all();
+        rebind_cv_.wait(rlock, [&] {
+          return !pause_encoder_for_rebind_.load(std::memory_order_acquire) ||
+                 !running_.load(std::memory_order_acquire);
+        });
+        encoder_paused_ = false;
+        continue;
+      }
       auto pending = pending_frames_.take();
       if (!pending.has_value()) {
         pump_async_events(0);
+        if (is_async_mft_.load(std::memory_order_acquire) &&
+            running_.load(std::memory_order_acquire)) {
+          const bool has_inflight =
+              static_cast<std::uint64_t>(submitted_frames_) >
+              encoded_frames_.load(std::memory_order_relaxed);
+          if (has_inflight) {
+            (void)check_async_mft_stall(true);
+          }
+        }
         if (!pending_frames_.empty()) {
           continue;
         }
@@ -3720,6 +4595,10 @@ float4 main_ps(VSOut i) : SV_Target {
   }
 
   void draw_cursor_on_vp_input() {
+    if (wgc_active_.load(std::memory_order_acquire) &&
+        wgc_.cursor_capture_enabled) {
+      return;
+    }
     if (cursor_backup_ == nullptr || vp_input_ == nullptr ||
         vp_input_rtv_ == nullptr || output_width_ == 0 ||
         output_height_ == 0 || !ensure_cursor_pipeline()) {
@@ -5137,10 +6016,186 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     });
   }
 
-  bool fallback_to_sync_encoder() {
-    if (sync_fallback_attempted_ ||
-        !is_async_mft_.load(std::memory_order_acquire)) {
+  static std::int64_t steady_now_ms() {
+    return static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
+  void push_diag_log(std::string line) {
+    if (line.empty()) {
+      return;
+    }
+    std::lock_guard lock(diag_log_mutex_);
+    if (pending_diag_logs_.size() >= 16U) {
+      pending_diag_logs_.pop_front();
+    }
+    pending_diag_logs_.push_back(std::move(line));
+  }
+
+  void record_duplication_failure(HRESULT hr, bool throttled_log) {
+    const std::uint32_t hr_u = static_cast<std::uint32_t>(hr);
+    const std::string reason = format_duplication_failure_reason(hr_u);
+    std::string out_n, ad_n;
+    std::uint64_t count = 0;
+    {
+      std::lock_guard lock(name_mutex_);
+      last_dup_hr_ = hr_u;
+      last_dup_error_ = hex_hr(hr) + " (" + reason + ")";
+      if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+        count = ++dup_fail_not_available_;
+      } else if (hr == E_ACCESSDENIED) {
+        count = ++dup_fail_access_denied_;
+      } else if (hr == DXGI_ERROR_ACCESS_LOST) {
+        count = ++dup_fail_access_lost_;
+      } else if (hr == DXGI_ERROR_UNSUPPORTED) {
+        count = ++dup_fail_unsupported_;
+      } else {
+        count = ++dup_fail_other_;
+      }
+      out_n = matched_output_name_;
+      ad_n = matched_adapter_name_;
+    }
+    if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+      dupl_not_available_.store(true, std::memory_order_release);
+    }
+    if (throttled_log) {
+      const std::int64_t now_ms = steady_now_ms();
+      if (last_reopen_log_ms_ == 0 || (now_ms - last_reopen_log_ms_) >= 10000) {
+        last_reopen_log_ms_ = now_ms;
+        std::string msg = "DXGI 桌面复制重开失败 (hr=" + hex_hr(hr) +
+                          " reason=" + reason + " count=" +
+                          std::to_string(count) + " output=" + out_n +
+                          " adapter=\"" + ad_n + "\")";
+        if (hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+          msg += std::string("：") + kDxgiNotAvailableHint;
+        }
+        push_diag_log(std::move(msg));
+      }
+    }
+  }
+
+  void reset_encoder_runtime_state() {
+    submitted_frames_ = 0;
+    first_submit_time_ = {};
+    consecutive_process_input_errors_ = 0;
+    encode_pts_index_ = 0;
+    submitted_timestamps_us_.clear();
+    reset_slot_bookkeeping();
+    {
+      std::lock_guard lock(pool_mutex_);
+      transient_gpu_texture_.Reset();
+    }
+    force_keyframe_.store(true, std::memory_order_release);
+    stall_watchdog_.reset_timer(
+        steady_now_ms(), encoded_frames_.load(std::memory_order_relaxed));
+  }
+
+  // P5: Bounded 3-tier recovery for mid-stream async MFT stalls (2s without
+  // output while input is pending or in-flight). Never loops indefinitely.
+  bool check_async_mft_stall(bool has_pending_or_inflight) {
+    if (!is_async_mft_.load(std::memory_order_acquire) ||
+        !running_.load(std::memory_order_acquire)) {
       return false;
+    }
+    const std::int64_t now_ms = steady_now_ms();
+    const std::uint64_t encoded =
+        encoded_frames_.load(std::memory_order_relaxed);
+    AsyncMftStallAction action =
+        stall_watchdog_.evaluate(now_ms, has_pending_or_inflight, encoded);
+    while (action != AsyncMftStallAction::None) {
+      const std::string stalled_name = status_summary();
+      if (action == AsyncMftStallAction::ForceKeyframeAndRecreate) {
+        push_diag_log("异步编码器停摆超过 2s (encoded=" +
+                      std::to_string(encoded) + "，MFT=" + stalled_name +
+                      ")，第 1 步：强制关键帧并重建当前 MFT");
+        force_keyframe_.store(true, std::memory_order_release);
+        std::string err;
+        if (create_encoder(err, false, false)) {
+          reset_encoder_runtime_state();
+          push_diag_log("异步编码器第 1 步重建成功：" + status_summary());
+          return true;
+        }
+        push_diag_log("异步编码器第 1 步重建失败: " + err);
+        if (active_p010_) {
+          runtime_main10_fallback_.store(true, std::memory_order_release);
+          fallback_8bit_.store(true, std::memory_order_release);
+          running_.store(false, std::memory_order_release);
+          if (on_failure_) {
+            on_failure_("main10_hw_encoder_stalled: " + stalled_name);
+          }
+          return false;
+        }
+        stall_watchdog_.recovery_stage = 2;
+        action = AsyncMftStallAction::FallbackToSyncMft;
+        continue;
+      }
+      if (action == AsyncMftStallAction::FallbackToSyncMft) {
+        push_diag_log("异步编码器停摆 (encoded=" + std::to_string(encoded) +
+                      "，MFT=" + stalled_name + ")，第 2 步：回退同步 MFT");
+        if (active_p010_) {
+          runtime_main10_fallback_.store(true, std::memory_order_release);
+          fallback_8bit_.store(true, std::memory_order_release);
+          running_.store(false, std::memory_order_release);
+          if (on_failure_) {
+            on_failure_("main10_hw_encoder_stalled: " + stalled_name);
+          }
+          return false;
+        }
+        std::string err;
+        if (create_encoder(err, true, false)) {
+          sync_fallback_attempted_ = true;
+          reset_encoder_runtime_state();
+          push_diag_log("异步编码器第 2 步同步 MFT 回退成功：" +
+                        status_summary());
+          return true;
+        }
+        push_diag_log("异步编码器第 2 步同步 MFT 回退失败: " + err);
+        stall_watchdog_.recovery_stage = 3;
+        action = AsyncMftStallAction::FallbackToSoftwareEncoder;
+        continue;
+      }
+      if (action == AsyncMftStallAction::FallbackToSoftwareEncoder) {
+        push_diag_log("异步编码器停摆 (encoded=" + std::to_string(encoded) +
+                      "，MFT=" + stalled_name + ")，第 3 步：切换软件编码器");
+        std::string err;
+        if (create_encoder(err, true, true)) {
+          sync_fallback_attempted_ = true;
+          reset_encoder_runtime_state();
+          push_diag_log("异步编码器第 3 步软件编码器切换成功：" +
+                        status_summary());
+          return true;
+        }
+        push_diag_log("异步编码器第 3 步软件编码器切换失败: " + err);
+        stall_watchdog_.recovery_stage = 4;
+        action = AsyncMftStallAction::FailEncoderStalled;
+        continue;
+      }
+      if (action == AsyncMftStallAction::FailEncoderStalled) {
+        last_encode_error_ = std::string(kEncoderStalled) +
+                             " (encoded=" + std::to_string(encoded) +
+                             ", mft=" + stalled_name + ")";
+        push_diag_log("编码器 3 级恢复均失败，上报 " +
+                      std::string(kEncoderStalled) + " 以允许客户端重连");
+        running_.store(false, std::memory_order_release);
+        signal_work();
+        if (on_failure_) {
+          on_failure_(std::string(kEncoderStalled));
+        }
+        return false;
+      }
+      break;
+    }
+    return false;
+  }
+
+  bool fallback_to_sync_encoder() {
+    if (!is_async_mft_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (sync_fallback_attempted_) {
+      return check_async_mft_stall(true);
     }
     sync_fallback_attempted_ = true;
     const std::string stalled_name = status_summary();
@@ -5153,24 +6208,14 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       return false;
     }
     std::string fb_error;
-    if (!create_encoder(fb_error, true)) {
-      if (on_failure_) {
-        on_failure_("异步编码器未出帧 (" + stalled_name +
-                    ")，且同步回退失败: " + fb_error);
-      }
-      return false;
+    if (!create_encoder(fb_error, true, false)) {
+      push_diag_log("异步编码器启动阶段同步回退失败 (" + stalled_name +
+                    "): " + fb_error);
+      stall_watchdog_.recovery_stage = 2;
+      return check_async_mft_stall(true);
     }
-    submitted_frames_ = 0;
-    first_submit_time_ = {};
-    consecutive_process_input_errors_ = 0;
-    encode_pts_index_ = 0;
-    submitted_timestamps_us_.clear();
-    reset_slot_bookkeeping();
-    {
-      std::lock_guard lock(pool_mutex_);
-      transient_gpu_texture_.Reset();
-    }
-    force_keyframe_.store(true, std::memory_order_release);
+    stall_watchdog_.recovery_stage = std::max(stall_watchdog_.recovery_stage, 2);
+    reset_encoder_runtime_state();
     return true;
   }
 
@@ -5358,6 +6403,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
         if (encoded_frames_.load(std::memory_order_relaxed) == 0 &&
             now - first_submit_time_ >= std::chrono::milliseconds(1500)) {
           (void)fallback_to_sync_encoder();
+        } else {
+          (void)check_async_mft_stall(true);
         }
         return false;
       }
@@ -5489,6 +6536,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
           (submitted_frames_ >= 20 ||
            (now - first_submit_time_) >= std::chrono::milliseconds(1500))) {
         (void)fallback_to_sync_encoder();
+      } else {
+        (void)check_async_mft_stall(true);
       }
     } else {
       (void)drain_output(timestamp_us);
@@ -5622,7 +6671,9 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       }
       last_emitted_timestamp_us_ = out_timestamp_us;
 
-      encoded_frames_.fetch_add(1, std::memory_order_relaxed);
+      const std::uint64_t new_enc_count =
+          encoded_frames_.fetch_add(1, std::memory_order_relaxed) + 1U;
+      stall_watchdog_.on_output(steady_now_ms(), new_enc_count);
       if (keyframe) {
         keyframe_count_.fetch_add(1, std::memory_order_relaxed);
       }
@@ -5692,9 +6743,41 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::atomic<std::uint64_t> mft_cong_skips_{0};
   std::atomic<std::uint64_t> duplication_attempts_{0};
   std::atomic<std::uint64_t> dupl_lost_count_{0};
+  std::atomic<std::uint64_t> acquire_timeout_count_{0};
+  std::atomic<std::uint64_t> pointer_only_count_{0};
   std::atomic<std::uint64_t> cache_fail_count_{0};
   std::atomic<bool> dupl_null_{false};
   std::atomic<bool> gdi_active_{false};
+  std::atomic<bool> wgc_active_{false};
+  std::atomic<CaptureBackend> active_backend_{CaptureBackend::Dxgi1};
+  std::atomic<std::uint32_t> last_acquire_hr_{0};
+  std::atomic<bool> on_non_primary_adapter_{false};
+  std::atomic<bool> dupl_not_available_{false};
+  DxgiCaptureEscalationPolicy escalation_policy_{};
+  wgc_abi::WgcCaptureSession wgc_{};
+  std::uintptr_t wgc_target_handle_{0};
+  std::string wgc_target_device_name_;
+  std::chrono::steady_clock::time_point last_wgc_guard_check_{};
+  std::atomic<bool> pause_encoder_for_rebind_{false};
+  std::mutex rebind_mutex_;
+  std::condition_variable rebind_cv_;
+  bool encoder_paused_{false};
+  AsyncMftStallWatchdog stall_watchdog_{};
+  std::int64_t last_reopen_log_ms_{0};
+  std::uint32_t last_dup_hr_{0};
+  std::string last_dup_error_;
+  std::string matched_adapter_name_;
+  std::string matched_output_name_;
+  std::string wgc_adapter_name_;
+  std::string dxgi_adapters_summary_;
+  AcquireFailureCounts acquire_fail_counts_{};
+  std::uint64_t dup_fail_not_available_{0};
+  std::uint64_t dup_fail_access_denied_{0};
+  std::uint64_t dup_fail_access_lost_{0};
+  std::uint64_t dup_fail_unsupported_{0};
+  std::uint64_t dup_fail_other_{0};
+  mutable std::mutex diag_log_mutex_;
+  std::deque<std::string> pending_diag_logs_;
   std::atomic<std::uint64_t> cap_gap_max_us_{0};
   std::atomic<std::uint64_t> enc_gap_max_us_{0};
   std::atomic<std::uint64_t> max_frame_bytes_{0};

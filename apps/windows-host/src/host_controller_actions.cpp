@@ -853,6 +853,9 @@ void HostController::apply_display_layout(
                                              : apply_result.summary));
     return;
   }
+  if (!apply_result.summary.empty()) {
+    append_log("[topology] 多屏拓扑布局复核告警: " + apply_result.summary);
+  }
 
   std::lock_guard lock(mutex_);
   refresh_monitors_locked();

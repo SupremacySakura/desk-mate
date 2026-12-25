@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,47 @@ namespace deskmate::windows {
 // DisplayConfig uses 0xFFFFFFFF to mean "no mode index supplied"; the driver
 // then picks a mode from the database (with SDC_ALLOW_CHANGES).
 inline constexpr std::uint32_t kDisplayPathModeIndexInvalid = 0xFFFFFFFFU;
+
+// Win32-free mirrors of SetDisplayConfig flags (verified via static_assert on
+// _WIN32 builds against the Windows SDK).
+inline constexpr std::uint32_t kSdcTopologyInternal = 0x00000001U;
+inline constexpr std::uint32_t kSdcTopologyClone = 0x00000002U;
+inline constexpr std::uint32_t kSdcTopologyExtend = 0x00000004U;
+inline constexpr std::uint32_t kSdcTopologyExternal = 0x00000008U;
+inline constexpr std::uint32_t kSdcTopologySupplied = 0x00000010U;
+inline constexpr std::uint32_t kSdcTopologyMask = 0x0000001FU;
+inline constexpr std::uint32_t kSdcUseSuppliedDisplayConfig = 0x00000020U;
+inline constexpr std::uint32_t kSdcValidate = 0x00000040U;
+inline constexpr std::uint32_t kSdcApply = 0x00000080U;
+inline constexpr std::uint32_t kSdcSaveToDatabase = 0x00000200U;
+inline constexpr std::uint32_t kSdcAllowChanges = 0x00000400U;
+
+// Validation never writes to the CCD database; apply persists the supplied
+// explicit topology/layout/mode without using any SDC_TOPOLOGY_* preset.
+inline constexpr std::uint32_t kSdcValidateFlags =
+    kSdcValidate | kSdcUseSuppliedDisplayConfig | kSdcAllowChanges;
+inline constexpr std::uint32_t kSdcApplyPersistFlags =
+    kSdcApply | kSdcUseSuppliedDisplayConfig | kSdcAllowChanges |
+    kSdcSaveToDatabase;
+
+// Injectable seam around SetDisplayConfig so P1/P2/P3 flag invariants can be
+// verified identically in macOS/Linux/Windows contract tests.
+struct DisplayConfigApi {
+  std::function<std::int32_t(std::uint32_t flags)> set_display_config;
+};
+
+struct DisplayConfigTransactionResult {
+  bool ok{false};
+  std::string stage;  // "" | "validate" | "apply"
+  std::uint32_t win32_error{0};
+  std::uint32_t validate_flags{0};
+  std::uint32_t apply_flags{0};
+};
+
+// Executes SDC_VALIDATE (never saving) followed by SDC_APPLY (with
+// SDC_SAVE_TO_DATABASE when `persist` is true). Rejects missing callbacks.
+[[nodiscard]] DisplayConfigTransactionResult run_display_config_transaction(
+    const DisplayConfigApi& api, bool persist = true);
 
 enum class DisplayPathKind {
   Unknown = 0,
@@ -25,6 +67,122 @@ struct DisplayPathAddress {
   friend bool operator==(const DisplayPathAddress&,
                          const DisplayPathAddress&) = default;
 };
+
+struct CcdSourceIdentity {
+  std::uint32_t adapter_low{};
+  std::int32_t adapter_high{};
+  std::uint32_t source_id{};
+
+  friend bool operator==(const CcdSourceIdentity&,
+                         const CcdSourceIdentity&) = default;
+};
+
+struct CcdLayoutPathEntry {
+  DisplayPathAddress target;
+  CcdSourceIdentity source;
+  std::string source_device_name;
+  bool active{false};
+  DisplayPathKind kind{DisplayPathKind::Unknown};
+  std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+  bool has_source_mode{false};
+  std::int32_t pos_x{};
+  std::int32_t pos_y{};
+  std::uint32_t width{};
+  std::uint32_t height{};
+};
+
+struct CcdLayoutRequest {
+  bool has_strict_virtual_target{false};
+  DisplayPathAddress strict_virtual_target;
+  std::string device_name;
+  std::uintptr_t handle{};
+  std::int32_t left{};
+  std::int32_t top{};
+  bool primary{false};
+};
+
+enum class CcdLayoutItemStatus {
+  Unchanged = 0,
+  Staged = 1,
+  ResolveFailed = 2,
+  ModeMissing = 3,
+  Conflict = 4,
+};
+
+struct CcdLayoutItemResult {
+  std::string device_name;
+  std::uintptr_t handle{};
+  std::int32_t left{};
+  std::int32_t top{};
+  CcdLayoutItemStatus status{CcdLayoutItemStatus::Unchanged};
+  std::string reason;
+};
+
+struct CcdLayoutSourceUpdate {
+  CcdSourceIdentity source;
+  std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+  std::int32_t pos_x{};
+  std::int32_t pos_y{};
+};
+
+struct CcdLayoutPlan {
+  bool ok{false};
+  bool changed{false};
+  std::vector<CcdLayoutItemResult> item_results;
+  std::vector<CcdLayoutSourceUpdate> source_updates;
+};
+
+// Pure planner for P2 CCD monitor layout. Resolves strict virtual targets by
+// (adapterId, targetId) and physical/non-strict displays by source GDI name.
+// Clone groups sharing the same source mode are rewritten at most once;
+// conflicting positions targeting the same shared source fail deterministically.
+[[nodiscard]] CcdLayoutPlan plan_ccd_monitor_layout(
+    const std::vector<CcdLayoutPathEntry>& active_paths,
+    const std::vector<CcdLayoutRequest>& requests);
+
+enum class CcdRotation : std::uint32_t {
+  Identity = 1,
+  Rotate90 = 2,
+  Rotate180 = 3,
+  Rotate270 = 4,
+};
+
+struct CcdModePathInfo {
+  DisplayPathAddress target;
+  bool active{false};
+  DisplayPathKind kind{DisplayPathKind::Unknown};
+  std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+  std::uint32_t target_mode_index{kDisplayPathModeIndexInvalid};
+  bool has_source_mode{false};
+  std::uint32_t cur_width{};
+  std::uint32_t cur_height{};
+  std::uint32_t cur_refresh_num{};
+  std::uint32_t cur_refresh_den{1};
+  CcdRotation cur_rotation{CcdRotation::Identity};
+};
+
+struct CcdModeChangePlan {
+  bool ok{false};
+  bool changed{false};
+  bool rejected_physical{false};
+  std::string reason;
+  std::size_t path_index{};
+  std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+  std::uint32_t width{};
+  std::uint32_t height{};
+  std::uint32_t refresh_hz{};
+  CcdRotation rotation{CcdRotation::Identity};
+  std::uint32_t new_target_mode_index{kDisplayPathModeIndexInvalid};
+};
+
+// Pure planner for P3 CCD virtual display mode changes (resolution, refresh
+// rate, and rotation). Always rejects physical targets and clears target
+// modeInfoIdx to INVALID so SetDisplayConfig(SDC_ALLOW_CHANGES) re-selects a
+// matching target mode cleanly.
+[[nodiscard]] CcdModeChangePlan plan_ccd_virtual_display_mode(
+    const std::vector<CcdModePathInfo>& active_paths,
+    const DisplayPathAddress& target, int chosen_w, int chosen_h, int chosen_hz,
+    bool want_portrait);
 
 struct DisplaySourceModeSnapshot {
   bool valid{false};

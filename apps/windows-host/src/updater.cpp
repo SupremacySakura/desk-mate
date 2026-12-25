@@ -565,7 +565,7 @@ bool extract_zip_archive(const std::filesystem::path& zip_path,
     error = "无法定位系统目录 System32，已中止解压";
     return false;
   }
-  const std::filesystem::path sys_root(sys_dir, sys_len);
+  const std::filesystem::path sys_root(sys_dir, sys_dir + sys_len);
   const std::filesystem::path tar_exe = sys_root / L"tar.exe";
 
   DWORD exit_code = 1;
@@ -2516,7 +2516,8 @@ int run_elevated_apply_update_cli(int argc, char** argv) {
   std::error_code ec;
   const std::filesystem::path self_dir =
       std::filesystem::weakly_canonical(
-          std::filesystem::path(self_buf, self_len).parent_path(), ec);
+          std::filesystem::path(self_buf, self_buf + self_len).parent_path(),
+          ec);
   if (ec || self_dir.empty()) {
     return 11;
   }

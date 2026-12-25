@@ -183,7 +183,7 @@ Windows has no built-in user-space API equivalent to macOS `CGVirtualDisplay`. W
    - Automatically destroys the virtual display when the device disconnects or DeskMate closes.
 4. Open DeskMate **Settings → System & Drivers** and confirm **Virtual Display Driver** shows **Parsec VDD ready** (green).
 
-In automatic extended mode, each connection keeps its assigned virtual display. If the display temporarily disappears, DeskMate waits for it to return and verifies that it is independently extended before resuming video and reverse touch. An existing virtual display selected manually can use the negotiated resolution and refresh rate and your chosen scaling.
+In automatic extended mode, each connection keeps its assigned virtual display; connecting a tablet sets that monitor combination to **Extend** (only the tablet's virtual display is split out, any existing clone group between physical displays is preserved, and unplugging the tablet restores your physical-only setup). If the display temporarily disappears, DeskMate waits for it to return and verifies that it is independently extended before resuming video and reverse touch. An existing virtual display selected manually can use the negotiated resolution and refresh rate and your chosen scaling.
 
 ---
 
@@ -365,7 +365,7 @@ desk-mate/
 - **Windows: Stays stuck on "Waiting for USB connection" or negotiation after tapping Allow**:
   Bind **WinUSB** in **[Zadig](#step-1-install-usb-aoa-winusb-driver-via-zadig)** to the device's `18D1:2D00` / `18D1:2D01` (`Interface 0`) endpoint (or install **UsbDk**), and close any running `hdc`, `adb`, or vendor phone-assistant process.
 - **Windows: No new extended display is created (or only a manually selected physical monitor is shown)**:
-  Install **[Parsec VDD](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** and verify **Virtual Display Driver** is green in DeskMate **Settings**. Also close any manually opened `ParsecVDisplay` tray window and reconnect the cable.
+  Install **[Parsec VDD](#step-2-install-parsec-vdd-for-standalone-virtual-extended-displays)** and verify **Virtual Display Driver** is green in DeskMate **Settings**. Also close any manually opened `ParsecVDisplay` tray window and reconnect the cable. On hybrid-GPU (Optimus) laptops, the host automatically escalates `dxgi1 → dxgi0 → strict WGC`; if frames still do not arrive, set **`桌伴副屏.exe`** to **Power saving (integrated GPU)** in Windows Graphics Settings and retry.
 - **Device stays in "Waiting for confirmation" (`awaiting_client_hello`)**:
   Make sure **DeskMate** is open in the foreground on your phone/tablet and tap **Allow** on the USB accessory permission dialog. The Android client reads the host serial number after permission is granted.
 - **macOS: Black screen or no video frames after connecting**:

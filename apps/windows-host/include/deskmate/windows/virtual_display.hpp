@@ -278,6 +278,10 @@ void clear_mirror_source_identity_cache(std::uintptr_t& monitor_handle,
     const std::vector<DisplayModeCandidate>& modes, int target_w, int target_h,
     int target_hz);
 
+// Returns a concise summary of currently active DisplayConfig paths
+// (QDC_ONLY_ACTIVE_PATHS) for diagnostics; empty on non-Windows hosts.
+[[nodiscard]] std::string summarize_current_active_display_paths();
+
 // Writes a custom Parsec VDD mode slot directly to HKLM\SOFTWARE\Parsec\vdd\<slot>
 // (slots 0..4). Used both in-process (when elevated) and by `--register-parsec-mode`.
 bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
@@ -319,8 +323,10 @@ class VirtualDisplayManager {
   [[nodiscard]] std::uintptr_t create_display(
       std::uint64_t link_id, int width, int height, int refresh_hz,
       std::string& log_out, std::string_view device_scope = {});
-  bool apply_display_mode(std::uintptr_t monitor_handle, int width, int height,
-                          int refresh_hz, std::string& log_out);
+  bool apply_display_mode(
+      std::uintptr_t monitor_handle, int width, int height, int refresh_hz,
+      std::string& log_out,
+      std::optional<DisplayPathAddress> target_override = std::nullopt);
   [[nodiscard]] std::optional<MonitorDpiScaleInfo> query_dpi_scale(
       std::uintptr_t monitor_handle) const;
   bool apply_dpi_scale_preset(std::uintptr_t monitor_handle,

@@ -29,6 +29,47 @@ void HostController::ensure_capture_for_channel(
     return;
   }
   std::lock_guard cap_lock(ch->capture_mutex);
+  if (ch->strict_watchdog_recover_pending.exchange(false,
+                                                   std::memory_order_acq_rel)) {
+    // P4: single topology re-ensure + DXGI reopen for strict virtual displays
+    // that reported 0 presented frames within 1.5s of starting capture.
+    std::optional<DisplayPathAddress> target =
+        vdd_.target_for_link(ch->link_id);
+    if (!target.has_value()) {
+      std::lock_guard lock(mutex_);
+      if (ch->monitor_target_id != 0) {
+        target = DisplayPathAddress{ch->monitor_adapter_low,
+                                    ch->monitor_adapter_high,
+                                    ch->monitor_target_id};
+      }
+    }
+    if (target.has_value() && target->target_id != 0) {
+      std::string topo_log;
+      std::optional<DisplayPathAddress> updated_target;
+      const auto outcome = vdd_.ensure_extended_topology_checked(
+          topo_log, false, target, &updated_target);
+      if (updated_target.has_value() && updated_target->target_id != 0 &&
+          !(*updated_target == *target)) {
+        if (vdd_.update_link_target(ch->link_id, *updated_target)) {
+          std::lock_guard lock(mutex_);
+          ch->monitor_adapter_low = updated_target->adapter_low;
+          ch->monitor_adapter_high = updated_target->adapter_high;
+          ch->monitor_target_id = updated_target->target_id;
+        }
+      }
+      append_log("[link " + std::to_string(ch->link_id) +
+                 "] 严格首帧看门狗执行拓扑恢复: outcome=" +
+                 std::to_string(static_cast<int>(outcome)) +
+                 (topo_log.empty() ? std::string{} : (" " + topo_log)));
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (ch->capture != nullptr) {
+        ch->capture->request_reopen_duplication();
+      }
+    }
+    return;
+  }
   const bool force_restart =
       ch->capture_force_restart.exchange(false, std::memory_order_acq_rel);
   const bool want_video =
@@ -1133,10 +1174,15 @@ void HostController::ensure_capture_for_channel(
               }
               trigger_nv12_reconfig = true;
             } else {
-              if (msg == kStrictVirtualOutputUnavailable) {
+              if (msg == kStrictVirtualOutputUnavailable ||
+                  msg == kEncoderStalled) {
                 locked->capture_active.store(false, std::memory_order_release);
                 locked->capture_effective_config.valid = false;
                 locked->display_binding_ready = false;
+                if (msg == kEncoderStalled) {
+                  locked->terminal_override_reason =
+                      std::string(kEncoderStalled);
+                }
                 std::lock_guard ilock(locked->injector_mutex);
                 locked->input_target_mode.reset();
                 if (locked->injector != nullptr) {
@@ -1152,7 +1198,11 @@ void HostController::ensure_capture_for_channel(
                   std::memory_order_release);
             }
           }
-          if (trigger_nv12_reconfig && locked->session != nullptr) {
+          if (msg == kEncoderStalled && locked->session != nullptr) {
+            locked->session->request_disconnect();
+            { std::lock_guard wlock(locked->wake_mutex); locked->wakeup = true; }
+            signal_channel(locked);
+          } else if (trigger_nv12_reconfig && locked->session != nullptr) {
             (void)locked->session->request_pixel_format_reconfigure(
                 deskmate::protocol::PixelFormat::Nv12);
             { std::lock_guard wlock(locked->wake_mutex); locked->wakeup = true; }
@@ -1330,6 +1380,10 @@ void HostController::ensure_capture_for_channel(
   // Snapshot encoder summary and negotiated resolution outside mutex_ so
   // ch->capture is never dereferenced without mutex_ protection.
   const std::string encoder_summary = capture->status_summary();
+  const bool gdi_fallback_now = capture->gdi_fallback_active();
+  const bool not_avail_now =
+      gdi_fallback_now && capture->dupl_not_currently_available();
+  const auto startup_diag_logs = capture->drain_diagnostic_logs();
   const EffectiveColorSpace active_color = capture->effective_color_space();
   const auto active_pix_fmt = capture->active_pixel_format();
   const auto active_dr = capture->effective_dynamic_range();
@@ -1395,10 +1449,22 @@ void HostController::ensure_capture_for_channel(
     }
     start_dur_ns = ch->capture_diag.last_start_duration_ns;
     ch->capture_active.store(true, std::memory_order_release);
+    ch->dupl_not_available_hint_active.store(not_avail_now,
+                                             std::memory_order_release);
+    ch->session_stall_started_ns = 0;
+    ch->session_stall_last_captured = 0;
+    if (cap_opts.strict_virtual_target.has_value()) {
+      const auto arm_ms = static_cast<std::int64_t>(start_done_ns / 1'000'000ULL);
+      ch->strict_watchdog.arm(arm_ms);
+    } else {
+      ch->strict_watchdog.reset();
+    }
+    ch->strict_watchdog_recover_pending.store(false, std::memory_order_release);
     if (negotiated_hevc) {
       ch->runtime_hevc_fallback_attempted = false;
     }
-    ch->capture_error.clear();
+    ch->capture_error =
+        not_avail_now ? std::string(kDxgiNotAvailableHint) : std::string{};
     ch->retry_after = {};
     ch->retry_after_ns.store(0, std::memory_order_release);
     store_.record_seen_device(ch->device_id, ch->device_name,
@@ -1407,6 +1473,9 @@ void HostController::ensure_capture_for_channel(
   }
   if (!deferred_first_frame_log.empty()) {
     append_log(deferred_first_frame_log);
+  }
+  for (const auto& dlog : startup_diag_logs) {
+    append_log("[link " + std::to_string(ch->link_id) + "] " + dlog);
   }
   const bool ack_sent =
       ch->session->send_color_profile_ack(ack_mode, active_dr, active_fb8);
@@ -1451,7 +1520,9 @@ void HostController::ensure_capture_for_channel(
   append_log("[link " + std::to_string(ch->link_id) + "] 开始采集与编码 " +
              std::to_string(cap_opts.width) + "x" +
              std::to_string(cap_opts.height) + "@" +
-             std::to_string(target_hz_int) + "Hz (" + monitor_label +
+             std::to_string(target_hz_int) + "Hz " +
+             (gdi_fallback_now ? std::string("[GDI 回退] ") : std::string{}) +
+             "(" + monitor_label +
              (encoder_summary.empty() ? std::string{}
                                       : (", " + encoder_summary)) +
              ", reason=" + capture_restart_reason_name(start_reason) +
@@ -1471,6 +1542,11 @@ void HostController::stop_capture_for_channel_locked(
     ch->capture_effective_config.valid = false;
     ch->pending_first_frame_gen.store(0U, std::memory_order_release);
     ch->capture_active.store(false, std::memory_order_release);
+    ch->strict_watchdog.reset();
+    ch->strict_watchdog_recover_pending.store(false, std::memory_order_release);
+    ch->dupl_not_available_hint_active.store(false, std::memory_order_release);
+    ch->session_stall_started_ns = 0;
+    ch->session_stall_last_captured = 0;
     ch->live_fps = 0;
     ch->live_bitrate_mbps = 0.0;
     ch->last_applied_abr_bitrate_kbps = 0;

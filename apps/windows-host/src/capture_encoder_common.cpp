@@ -2,7 +2,9 @@
 #include "deskmate/platform/annex_b.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -337,6 +339,133 @@ bool annex_b_has_vcl_nal(std::span<const std::uint8_t> annex_b,
     }
   }
   return false;
+}
+
+std::string format_duplication_failure_reason(std::uint32_t hr) {
+  switch (hr) {
+    case 0x887A0022U:  // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+      return "not_currently_available";
+    case 0x887A0026U:  // DXGI_ERROR_ACCESS_LOST
+      return "access_lost";
+    case 0x887A0001U:  // DXGI_ERROR_INVALID_CALL
+      return "invalid_call";
+    case 0x80070005U:  // E_ACCESSDENIED
+      return "access_denied";
+    case 0x887A0004U:  // DXGI_ERROR_UNSUPPORTED
+      return "unsupported";
+    case 0x887A0027U:  // DXGI_ERROR_SESSION_DISCONNECTED
+      return "session_disconnected";
+    case 0x887A0005U:  // DXGI_ERROR_DEVICE_REMOVED
+      return "device_removed";
+    case 0x887A0007U:  // DXGI_ERROR_DEVICE_RESET
+      return "device_reset";
+    case 0x80070057U:  // E_INVALIDARG
+      return "invalid_arg";
+    default:
+      return "other";
+  }
+}
+
+const char* capture_backend_name(CaptureBackend backend) noexcept {
+  switch (backend) {
+    case CaptureBackend::Dxgi1:
+      return "dxgi1";
+    case CaptureBackend::Dxgi0:
+      return "dxgi0";
+    case CaptureBackend::Wgc:
+      return "wgc";
+    case CaptureBackend::Gdi:
+      return "gdi";
+  }
+  return "unknown";
+}
+
+std::string format_acquire_diagnostics(CaptureBackend backend,
+                                       std::uint32_t last_acquire_hr,
+                                       const AcquireFailureCounts& counts) {
+  char buf[160]{};
+  std::snprintf(buf, sizeof(buf),
+                "backend=%s lastAcquireHr=0x%08lX "
+                "acqFail{al=%llu,ic=%llu,ad=%llu,ot=%llu}",
+                capture_backend_name(backend),
+                static_cast<unsigned long>(last_acquire_hr),
+                static_cast<unsigned long long>(counts.access_lost),
+                static_cast<unsigned long long>(counts.invalid_call),
+                static_cast<unsigned long long>(counts.access_denied),
+                static_cast<unsigned long long>(counts.other));
+  return buf;
+}
+
+std::string format_strict_no_present_hint(std::uint64_t dupl_lost_count,
+                                          bool non_primary_adapter) {
+  std::string out(kStrictVirtualNoPresentHint);
+  if (dupl_lost_count >= 5U && non_primary_adapter) {
+    out += "；";
+    out += kOptimusHybridGpuHint;
+  }
+  return out;
+}
+
+bool validate_strict_wgc_target(
+    const std::vector<MonitorInfo>& monitors,
+    const std::optional<DisplayPathAddress>& strict_target,
+    std::uintptr_t active_monitor_handle, std::string_view active_device_name,
+    bool item_closed) noexcept {
+  if (!strict_target.has_value()) {
+    return true;
+  }
+  if (item_closed || active_monitor_handle == 0) {
+    return false;
+  }
+  const MonitorInfo* source =
+      resolve_strict_virtual_capture_source(monitors, *strict_target);
+  if (source == nullptr || !source->independent_virtual_source ||
+      source->handle != active_monitor_handle) {
+    return false;
+  }
+  if (!active_device_name.empty()) {
+    if (source->name.size() != active_device_name.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < source->name.size(); ++i) {
+      const unsigned char a = static_cast<unsigned char>(source->name[i]);
+      const unsigned char b = static_cast<unsigned char>(active_device_name[i]);
+      if (std::tolower(a) != std::tolower(b)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::string describe_windows_os_version() {
+#ifdef _WIN32
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (ntdll != nullptr) {
+    auto fn = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion")));
+    if (fn != nullptr) {
+      OSVERSIONINFOEXW info{};
+      info.dwOSVersionInfoSize = sizeof(info);
+      if (fn(&info) == 0) {
+        const char* marketing =
+            (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000)
+                ? "Windows 11"
+                : (info.dwMajorVersion == 10 ? "Windows 10" : "Windows");
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "%s %lu.%lu.%lu", marketing,
+                      static_cast<unsigned long>(info.dwMajorVersion),
+                      static_cast<unsigned long>(info.dwMinorVersion),
+                      static_cast<unsigned long>(info.dwBuildNumber));
+        return buf;
+      }
+    }
+  }
+  return "Windows (version unknown)";
+#else
+  return "non-Windows";
+#endif
 }
 
 }  // namespace deskmate::windows

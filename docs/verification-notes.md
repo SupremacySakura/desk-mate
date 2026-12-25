@@ -194,6 +194,69 @@ Windows 交互桌面上的首次 DXGI 探针发现，Parsec 虚拟屏的 Display
 - **#71 / #72 空载基线**：UsbDk 运行中空载连续观测 120 s，`BT_PNP_REENUM_EVENTS=0`、`ALL_PNP_EVENTS_120S=0`、全部蓝牙设备保持 `OK`；空载内存稳定在 `68.0 → 67.8 MB`、`Handles=635`、`Threads=19`。
 - **真机端到端复验**：用户已在实机完成端到端连接与交互测试并通过（官方 CI 原生 MSVC + CTest 随 PR 门禁运行；#67 另立需求未实施）。
 
+### Windows 复制拓扑持久化、CCD 统一提交与看门狗修复（P0–P5，2026-12-25）
+
+背景与决策见 [ADR 0008](./adr/0008-windows-persist-extended-topology.md)。本次在 `59d94ec` 基线上实施 P0–P5，并修复了两处 Windows 构建阻塞（`apps/common/src/lan_socket.cpp` 补充 `<mswsock.h>` 以声明 `SIO_UDP_CONNRESET`；`apps/windows-host/src/updater.cpp` 修复两处 `std::filesystem::path(buf, len)` 为迭代器区间 `std::filesystem::path(buf, buf + len)`）及一处 `contract_tests.cpp` CP936 窄字符路径拼接异常（`cn_root / utf8_to_fs_path(...)`）：
+
+| 编号 | 改动要点 | 验证状态 |
+| --- | --- | --- |
+| P0 | 会话统计追加 `duplAttempts / duplLost / duplNull / gdi / acquireTimeouts / pointerOnly`；`initial_idr_timeout` 与 `strict_virtual_no_present` 输出活动路径与 DXGI/模式快照；`resolve_strict_target` 失败附活动路径摘要；诊断头补充版本号与 `RtlGetVersion` 系统版本；GDI 回退记录 `HRESULT`/原因/输出名/适配器并在启动日志标注 `[GDI 回退]`，重开失败 10 s 节流记录 | **macOS + Windows Session 2 契约测试通过**；探针实测输出 `OS=Windows 11 10.0.26300` |
+| P1 | `ensure_extended_topology_impl` 改用 `run_display_config_transaction(api, true)`：`SDC_VALIDATE` 不带 `SAVE`、`SDC_APPLY` 带 `SDC_SAVE_TO_DATABASE`（新建与复用均适用，禁用 `SDC_TOPOLOGY_*`，保留物理复制组）；迁移后重查并补执行持久化保存；日志含 `saved=1` 与「复制改为扩展」提示 | **macOS + Windows 契约测试与 seam 断言通过**；单物理屏构建机实测 `saved=1` / `CREATE2` 直接复用独立路径且记忆位置与模式（**`P+V` 真机复制组与双物理屏混合拓扑待测**） |
+| P2 | `apply_monitor_layout` 与 `arrange_extended_monitors` 统一改用 `apply_monitor_layout_ccd()`（复制组共享 source 只改写一次、冲突/缺失拒绝、应用后复核拓扑），移除 `ChangeDisplaySettingsExW(nullptr)` 统一提交 | **macOS + Windows 契约测试 + 构建机实测通过**（左移 `rect=(-1333,0)` / 右移 `rect=(1707,0)` 均 `ok=1 staged=1 unchanged=1 failed=0`，主屏与 `indep=1` 保持不变） |
+| P3 | `apply_best_mode_for_monitor` 改用 CCD `SetDisplayConfig` 提交（`sourceMode.width/height`、`IDENTITY`/`ROTATE90`、`refreshRate`、`modeInfoIdx=INVALID`），不再回退 `CDS_UPDATEREGISTRY`；保留 Parsec 自定义模式注册与 `VDD_IOCTL_UPDATE` | **macOS + Windows 契约测试 + 构建机实测通过**（`2000x1200@60 [CCD IDENTITY] (ccd=0 saved=1)`、`1200x2000@60 [CCD ROTATE90] (ccd=0 saved=1)`、`1920x1080@60 [CCD IDENTITY] (ccd=0 saved=1)` 均成功） |
+| P4 | 严格模式 `StrictFirstFrameWatchdog`：启动 1.5 s 仍 0 帧且 duplication 有效时记录快照并经 `capture_sync` 执行 1 次拓扑复核与 `reopen_now_`；恢复 2 s 后仍无帧以 `strict_virtual_no_present` 断开并提示用户在 Windows 显示设置中选择「扩展这些显示器」 | **macOS + Windows 契约测试通过**；待用户复制模式真机触发验证 |
+| P5 | 异步 MFT 停摆看门狗扩展至中途（有待编/在途帧且 2 s 无新输出），按「强制关键帧并重建当前 MFT → 回退同步 MFT → 切换软件编码器」三级有界恢复，全部失败上报 `encoder_stalled`；会话层 `streaming` 超过 5 s 无编码帧且采集推进触发有界重启（最多 3 次、冷却 10 s）；`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` 提示「请关闭录屏或远程桌面类软件」 | **macOS + Windows 契约测试通过**；镜像 10 分钟稳定性长跑与人工注入 MFT 停摆待真机补测 |
+
+Windows 远程构建与交互桌面实测结果（`PC-20261122RWRQ` / Windows 11 `10.0.26300.10251` / Session 2 / LLVM-MinGW `20261117` / libusb `1.0.30` / Inno Setup 6 / Parsec VDD 0.45）：
+
+| 命令 / 测试项 | 退出码 | 结果 |
+| --- | --- | --- |
+| `env -u SSH_AUTH_SOCK DM_WIN_HOST=Administrator@100.65.120.57 bash scripts/build-windows-remote.sh --verify` | `0` | 全量便携编译应用源码 **0 错误 0 警告**，`wdi-bind.exe`、`verify-win.ps1`（`pe_machine=0x8664`、`pe_subsystem=2`、`pe_opt_magic=0x020B`、`launch=running_after_8s`）、ZIP 与 Inno Setup 安装器均通过 |
+| Windows Session 2 `C:\dm\buildwork\contract_tests.exe` | `0` | `CT_EXIT_CODE=0`，`all Windows contract tests passed`（含 P0–P5 全部新用例、`#ifdef _WIN32` SDK `static_assert` 及中文路径测试） |
+| Windows Session 2 `C:\dm\buildwork\contract_tests.exe --strict-dxgi-probe` | `0` | 建屏 `1280x720@60 [CCD IDENTITY] (ccd=0 saved=1)`、首帧出画、切 `1920x1080@60 [CCD IDENTITY] (ccd=0 saved=1)`、移除后 `duplicate_calls=0` 上报 `strict_virtual_output_unavailable`、重建同目标换句柄 `28512293 → 203952577` 恢复出帧 |
+| Windows Session 2 `C:\dm\buildwork\clone_probe.exe --clone-first` | `0` | `CREATE1`（`2000x1200@60`）→ `LAYOUT_LEFT`（`-1333,0`）→ `MODE_PORTRAIT`（`1200x2000@60 ROTATE90`）→ `MODE_LANDSCAPE`（`2000x1200@60 IDENTITY`）→ `LAYOUT_RIGHT`（`1707,0`）→ `DESTROY1` 回单屏 → `CREATE2` 直接独立且记忆位置 `(1707,0)` 与模式 → `DESTROY2` 恢复单物理屏 `1707x1067@240` |
+
+最新 `dist/windows/` 产物校验和：
+- `dist/windows/桌伴副屏.exe`（6,543,872 B）：SHA-256 `d663338cf6e4ed5f6ab3b19dcb8ada50bb3d0e66fbe35b4c1a0ef524458de0cf`
+- `dist/windows/DeskMate-v2.2.0-windows-x64.zip`：SHA-256 `1302ed133a9fa3c29cb09de0de0ec4e430881a2cac693de119d3737ece0ea15e`
+- `dist/windows/DeskMate-v2.2.0-windows-x64-setup.exe`（14.98 MB）：SHA-256 `78fe267a0644168cbf87a30850861b16fe33bf60ed665643a47e2a17cddf230d`
+
+**未测边界（如实标注，待硬件/用户真机补测）**：
+- 构建机仅接入单块物理屏（`70384:0/4354`），`DisplaySwitch.exe /clone` 未能在建屏前形成物理复制组，因此「**双物理屏复制组 + 平板独立扩展**」混合拓扑、「**拔出平板后两块物理屏仍保持复制**」以及「**用户机 Intel 核显 + 复制模式初次 `ADD` 进复制组 → 迁移 → `migration_saved=1` → 二次直入独立扩展**」尚未在真机复现验证。
+- 镜像模式连续 10 分钟稳定性压测与中途人工注入异步 MFT 停摆实机测试待补测。
+- 构建机无 `cl.exe` / `cmake` / `ninja`，官方 MSVC CTest 依赖 GitHub Actions CI `windows-host` 任务验证。
+
+### Windows 双显卡（Optimus / MX130）DXGI 分级降级与严格 WGC 兜底（Phase A–D，2026-12-25）
+
+背景与决策见 [ADR 0009](./adr/0009-windows-hybrid-gpu-dxgi-to-wgc-fallback.md)。在保留上述全部未提交 P0–P5 改动与 `59d94ec` 线程安全约束的前提下，实施 Phase A–D（同时为 `CaptureSyncWorker::run()` 补充 Windows `CoInitializeEx(COINIT_MULTITHREADED)` / `CoUninitialize()`，确保从工作线程调用 WGC 激活工厂不会触发 `CO_E_NOTINITIALIZED`）：
+
+| 阶段 | 改动要点 | 验证状态 |
+| --- | --- | --- |
+| Phase A | `diagnostic_snapshot()` 与首帧超时/看门狗日志追加 `backend=dxgi1\|dxgi0\|wgc\|gdi`、`lastAcquireHr=0x...`、`acqFail{al,ic,ad,ot}`、`wgcAdapter` 及降级/失败时的本机 DXGI 适配器摘要（名称 + `VendorId` + `LUID` + `primary`） | **macOS + Windows Session 2 契约测试与 `--strict-wgc-probe` 实测通过** |
+| Phase B | 新增跨平台纯状态机 `DxgiCaptureEscalationPolicy`：`dxgi1` 在 `cap=0` 下连续 3 次 `AcquireNextFrame` 致命失败 → `dxgi0`（禁用 `DuplicateOutput1`、暂停编码线程、释放全部 D3D11/MFT 资源后重建设备并走经典 `IDXGIOutput1::DuplicateOutput`）→ 再连续 3 次 → `wgc`；非严格镜像模式初始 DXGI 失败优先尝试 `wgc`，不可用才退回 `gdi`；收到首帧即锁定后端 | **macOS + Windows Session 2 契约测试通过**；**Win10 19045 + MX130 真机自动升级链路待用户侧验证** |
+| Phase C | 新增零 C++/WinRT 纯 COM ABI 头 `apps/windows-host/src/winrt_wgc_abi.hpp`（动态加载 `combase.dll`/`d3d11.dll`，零额外静态链接库，所有 IID 与 vtable 槽位对照 `llvm-mingw` 工具链 IDL 核验）：`CreateForMonitor` + `CreateFreeThreaded` + `FrameArrived` + `Recreate`；切换 WGC 时优先在主屏核显适配器重建 `ID3D11Device` / `dxgi_manager_` / 纹理池 / 编码器；监听 `Item::Closed` 并每 250 ms 复核 `validate_strict_wgc_target`，失效立即中止（0 物理屏泄漏，严格模式绝不回退 GDI）；回调仅持 `std::shared_ptr<WgcCallbackState>` + 原子 `closed` | **构建机 Session 2 `--strict-wgc-probe` 实机通过**（真机出帧、切模式 `Recreate` 出新帧、移除即停 `strict_virtual_output_unavailable`、缺失拒绝启动、重建换句柄恢复出帧） |
+| Phase D | 修复 `StrictFirstFrameWatchdog::evaluate()` 在 `duplNull=true && duplLost>0`（及 `wgc_active`）时不计时的盲区，恢复窗口调为 2.5 s + 2.5 s；`duplLost >= 5` 且采集位于非主屏适配器时提示「请在 Windows 图形设置中将『桌伴副屏.exe』设为『节能（核显）』后重试」（不修改 `HKLM`） | **macOS + Windows Session 2 契约测试通过**；待用户 MX130 真机验证 |
+
+本地门禁与 Windows 远程全量验证结果（`PC-20261122RWRQ` / Windows 11 `10.0.26300` / Session 2 / LLVM-MinGW `20261117` / libusb `1.0.30` / Inno Setup 6 / Parsec VDD 0.45）：
+
+| 命令 / 测试项 | 退出码 | 结果 |
+| --- | --- | --- |
+| `make test && bash apps/common/tests/run_platform_tests.sh` | `0` | 共享核心、LAN、契约测试与跨平台套件全部通过 |
+| `env -u SSH_AUTH_SOCK DM_WIN_HOST=Administrator@100.65.120.57 bash scripts/build-windows-remote.sh --verify` | `0` | DeskMate 源码 **0 错误 0 警告**，`wdi-bind.exe`、`verify-win.ps1`（`pe_machine=0x8664`、`pe_subsystem=2`、`pe_opt_magic=0x020B`、`launch=running_after_8s`）、ZIP 与 Inno Setup 安装包均通过 |
+| Windows Session 2 `C:\dm\buildwork\contract_tests.exe` | `0` | `all Windows contract tests passed`（含 Phase A–D 新增单测） |
+| Windows Session 2 `C:\dm\buildwork\contract_tests.exe --strict-dxgi-probe` | `0` | 建屏 `162401977`、首帧、切 `1920x1080@60`、销毁 `duplicate_calls=0` 上报 `strict_virtual_output_unavailable`、缺失拒绝启动、重建换句柄 `292818567` 恢复出帧 |
+| Windows Session 2 `C:\dm\buildwork\contract_tests.exe --strict-wgc-probe` | `0` | `backend=wgc wgc=1 cursorCap=1 borderOff=1 wgcAdapter="NVIDIA GeForce RTX 4080 Laptop GPU"`、`duplAttempts=0`、首帧 `cap=2 enc=2`、切 `1920x1080@60` 触发 `Recreate` 恢复 `cap=9 enc=19`、销毁后停流报 `strict_virtual_output_unavailable`、缺失拒绝启动、重建换句柄 `378801457` 恢复出帧；探针末尾即时 `WGC_PROBE_FINAL monitors=2`，随后 `Get-PnpDevice -Class Monitor -Status OK` 确认仅剩 1 块物理屏 `Integrated Monitor (NE180QDM-NZ2)` |
+
+最新 `dist/windows/` 产物校验和：
+- `dist/windows/桌伴副屏.exe`（6,588,928 B）：SHA-256 `8df6c771840b12381081621ce6e32b53125f2ea56d1aebdea050ce4b7bbf29de`
+- `dist/windows/DeskMate-v2.2.0-windows-x64.zip`（14,589,499 B）：SHA-256 `595aea054abb0937e3851b2cf284a99e63ad6d33ed7de3bc6d5d98e2b6793914`
+- `dist/windows/DeskMate-v2.2.0-windows-x64-setup.exe`（15,719,773 B）：SHA-256 `085e40ad700250c4e79dc673a2b361e5bb43ff098bb73742fc9f66a253e00d2b`
+
+**未测边界（如实标注）**：
+- **`Windows 10 19045 + Intel 核显 + NVIDIA GeForce MX130` 双显卡真机**尚未运行本版本实测（自动 `dxgi1 → dxgi0 → 严格 WGC` 升级路径、跨卡重建至核显设备后的 Intel QSV 编码、以及 Win10 19045 上 `Session3::put_IsBorderRequired(false)` 跳过后的实际视觉边框仍待用户真机验证）。
+- 构建机 `PC-20261122RWRQ` 主屏与 Parsec 虚拟屏均在 Windows 11 26300 上运行，因此 `--strict-wgc-probe` 直接验证了 `prefer_wgc_for_test` 路径（`cursorCap=1 borderOff=1`），未在构建机复现 MX130 的 `AcquireNextFrame` 连续失帧。
+- 构建机无 `cl.exe` / `cmake` / `ninja`，官方 MSVC CTest 依赖 GitHub Actions CI `windows-host` 任务验证。
+
 
 ---
 

@@ -13890,6 +13890,202 @@ void test_round5_real_dxgi_recovery() {
   capture->stop();
   CHECK(vdd.destroy_display(link_id, detail) == VirtualDisplayDestroyResult::Removed);
 }
+
+// Opt-in real Windows.Graphics.Capture probe (requires interactive desktop).
+void test_real_strict_wgc_probe() {
+  using namespace deskmate::windows;
+  using namespace std::chrono_literals;
+  const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_owned = SUCCEEDED(com_hr);
+  struct ComGuard {
+    bool owned;
+    ~ComGuard() {
+      if (owned) CoUninitialize();
+    }
+  } com_guard{com_owned};
+
+  VirtualDisplayManager vdd;
+  constexpr std::uint64_t link_id = 0x444D5747;  // "DMWG"
+  std::string detail;
+  const auto handle = vdd.create_display(link_id, 1280, 720, 60, detail);
+  std::printf("WGC_PROBE_CREATE handle=%llu %s\n",
+              static_cast<unsigned long long>(handle), detail.c_str());
+  std::fflush(stdout);
+  CHECK(handle != 0);
+  const auto target = vdd.target_for_link(link_id);
+  CHECK(target.has_value());
+  if (handle == 0 || !target.has_value()) {
+    return;
+  }
+
+  auto monitors = enumerate_monitors();
+  const auto* selected = resolve_strict_virtual_capture_source(monitors, *target);
+  CHECK(selected != nullptr);
+  if (selected == nullptr) {
+    (void)vdd.destroy_display(link_id, detail);
+    return;
+  }
+  const auto old_name = selected->name;
+  const auto old_handle = selected->handle;
+
+  CaptureOptions options;
+  options.width = 1280;
+  options.height = 720;
+  options.hevc = false;
+  options.is_virtual_display = true;
+  options.prefer_wgc_for_test = true;
+  options.strict_virtual_target = target;
+  options.monitor_adapter_low = target->adapter_low;
+  options.monitor_adapter_high = target->adapter_high;
+  options.monitor_target_id = target->target_id;
+  for (const auto& m : monitors) {
+    if (!m.is_virtual && m.primary) {
+      // Deliberately pass stale physical hints; strict WGC must resolve target.
+      options.monitor_handle = m.handle;
+      options.monitor_device_name = m.name;
+      break;
+    }
+  }
+
+  auto capture = make_capture_encoder();
+  std::mutex failure_mu;
+  std::string last_failure;
+  const auto on_failure = [&](std::string error) {
+    {
+      std::lock_guard lock(failure_mu);
+      last_failure = error;
+    }
+    std::printf("WGC_PROBE_ENCODER %s\n", error.c_str());
+    std::fflush(stdout);
+  };
+  const auto wait_frames = [&](std::uint64_t previous) {
+    const auto deadline = std::chrono::steady_clock::now() + 8s;
+    while (capture->received_frame_count() <= previous &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(25ms);
+    }
+    return capture->received_frame_count() > previous;
+  };
+
+  const bool started =
+      capture->start(options, [](EncodedAccessUnit) {}, on_failure, detail);
+  std::printf("WGC_PROBE_START ok=%d backend=%s wgc=%d wgcAdapter=\"%s\" %s\n",
+              started, capture->capture_backend_label().c_str(),
+              capture->wgc_active() ? 1 : 0,
+              capture->wgc_adapter_name().c_str(), detail.c_str());
+  for (const auto& d : capture->drain_diagnostic_logs()) {
+    std::printf("WGC_PROBE_DIAG %s\n", d.c_str());
+  }
+  std::fflush(stdout);
+  CHECK(started);
+  if (!started) {
+    (void)vdd.destroy_display(link_id, detail);
+    return;
+  }
+  CHECK(capture->wgc_active());
+  CHECK(capture->capture_backend_label() == "wgc");
+  CHECK(capture->duplication_attempt_count() == 0);
+
+  const bool first_frame = wait_frames(0);
+  std::printf("WGC_PROBE_INITIAL frame=%d cap=%llu enc=%llu %s\n", first_frame,
+              static_cast<unsigned long long>(capture->received_frame_count()),
+              static_cast<unsigned long long>(capture->encoded_frame_count()),
+              capture->diagnostic_snapshot().c_str());
+  std::fflush(stdout);
+  CHECK(first_frame);
+
+  // Switch resolution -> must trigger WGC frame pool Recreate and keep capturing.
+  const auto frames_before_mode = capture->received_frame_count();
+  const bool changed = vdd.apply_display_mode(old_handle, 1920, 1080, 60, detail);
+  std::printf("WGC_PROBE_MODE ok=%d %s\n", changed, detail.c_str());
+  std::fflush(stdout);
+  CHECK(changed);
+  const bool recovered = wait_frames(frames_before_mode);
+  std::printf("WGC_PROBE_RECOVERY frame=%d cap=%llu enc=%llu\n", recovered,
+              static_cast<unsigned long long>(capture->received_frame_count()),
+              static_cast<unsigned long long>(capture->encoded_frame_count()));
+  std::fflush(stdout);
+  CHECK(recovered);
+
+  // Destroy virtual display -> strict WGC guard must abort with 0 physical leaks.
+  const auto destroyed = vdd.destroy_display(link_id, detail);
+  std::printf("WGC_PROBE_DESTROY result=%d %s\n",
+              static_cast<int>(destroyed), detail.c_str());
+  std::fflush(stdout);
+  CHECK(destroyed == VirtualDisplayDestroyResult::Removed);
+  if (destroyed != VirtualDisplayDestroyResult::Removed) {
+    capture->stop();
+    return;
+  }
+  const auto stop_deadline = std::chrono::steady_clock::now() + 6s;
+  while (capture->running() &&
+         std::chrono::steady_clock::now() < stop_deadline) {
+    std::this_thread::sleep_for(50ms);
+  }
+  CHECK(!capture->running());
+  {
+    std::lock_guard lock(failure_mu);
+    CHECK(last_failure == kStrictVirtualOutputUnavailable);
+    std::printf("WGC_PROBE_REMOVED stopped=%d failure=%s\n",
+                !capture->running(), last_failure.c_str());
+  }
+  std::fflush(stdout);
+  capture->stop();
+
+  // Starting WGC while target is missing must fail immediately.
+  CHECK(!capture->start(options, [](EncodedAccessUnit) {}, on_failure, detail));
+  CHECK(!capture->wgc_active());
+  CHECK(capture->duplication_attempt_count() == 0);
+  std::printf("WGC_PROBE_REMOVED_START rejected=1 %s\n", detail.c_str());
+  std::fflush(stdout);
+
+  // Recreate virtual display (possibly new handle) -> WGC resumes cleanly.
+  const auto recreated_handle = vdd.create_display(link_id, 1280, 720, 60, detail);
+  std::printf("WGC_PROBE_RECREATE handle=%llu %s\n",
+              static_cast<unsigned long long>(recreated_handle), detail.c_str());
+  std::fflush(stdout);
+  CHECK(recreated_handle != 0);
+  const auto recreated_target = vdd.target_for_link(link_id);
+  CHECK(recreated_target.has_value());
+  if (recreated_handle == 0 || !recreated_target.has_value()) {
+    return;
+  }
+  monitors = enumerate_monitors();
+  const auto* recreated =
+      resolve_strict_virtual_capture_source(monitors, *recreated_target);
+  CHECK(recreated != nullptr);
+  if (recreated == nullptr) {
+    (void)vdd.destroy_display(link_id, detail);
+    return;
+  }
+  CaptureOptions reattach = options;
+  reattach.strict_virtual_target = recreated_target;
+  reattach.monitor_adapter_low = recreated_target->adapter_low;
+  reattach.monitor_adapter_high = recreated_target->adapter_high;
+  reattach.monitor_target_id = recreated_target->target_id;
+  reattach.monitor_handle = old_handle;
+  reattach.monitor_device_name = old_name;
+  const bool restarted =
+      capture->start(reattach, [](EncodedAccessUnit) {}, on_failure, detail);
+  const bool resumed = restarted && wait_frames(0);
+  std::printf(
+      "WGC_PROBE_REATTACH ok=%d frame=%d same_target=%d handle_changed=%d "
+      "cap=%llu enc=%llu %s\n",
+      restarted, resumed, recreated_target == target,
+      recreated->handle != old_handle,
+      static_cast<unsigned long long>(capture->received_frame_count()),
+      static_cast<unsigned long long>(capture->encoded_frame_count()),
+      capture->status_summary().c_str());
+  std::fflush(stdout);
+  CHECK(restarted);
+  CHECK(resumed);
+  capture->stop();
+  CHECK(vdd.destroy_display(link_id, detail) ==
+        VirtualDisplayDestroyResult::Removed);
+  const auto final_monitors = enumerate_monitors();
+  std::printf("WGC_PROBE_FINAL monitors=%zu\n", final_monitors.size());
+  std::fflush(stdout);
+}
 #endif
 
 void test_windows_public_lan_firewall_rule_evaluator() {
@@ -14074,8 +14270,10 @@ void test_windows_unicode_chinese_paths_roundtrip() {
   }
 
   // 3. parse_apply_update_args keeps UTF-8 Chinese --zip/--dst paths.
-  const std::string zip_utf8 = fs_path_to_utf8(cn_root / "更新包.zip");
-  const std::string dst_utf8 = fs_path_to_utf8(cn_root / "安装目标目录");
+  const std::string zip_utf8 =
+      fs_path_to_utf8(cn_root / utf8_to_fs_path("更新包.zip"));
+  const std::string dst_utf8 =
+      fs_path_to_utf8(cn_root / utf8_to_fs_path("安装目标目录"));
   const std::string test_sha(64, 'c');
   const std::string test_sig(128, 'd');
   const char* argv_cli[] = {"DeskMateHost.exe",
@@ -14735,10 +14933,405 @@ void test_windows_phase4_regressions() {
   }
 }
 
+void test_windows_clone_topology_and_watchdogs_p0_p5() {
+  using namespace deskmate::windows;
+  // P0 helpers
+  CHECK(format_duplication_failure_reason(0x887A0022U) ==
+        "not_currently_available");
+  CHECK(format_duplication_failure_reason(0x887A0026U) == "access_lost");
+  CHECK(format_duplication_failure_reason(0x80070005U) == "access_denied");
+  CHECK(format_duplication_failure_reason(0x887A0004U) == "unsupported");
+  CHECK(format_duplication_failure_reason(0x80004005U) == "other");
+  CHECK(!describe_windows_os_version().empty());
+  CHECK(kStrictVirtualNoPresent == "strict_virtual_no_present");
+  CHECK(kEncoderStalled == "encoder_stalled");
+  CHECK(std::string_view(kStrictVirtualNoPresentHint).find("扩展这些显示器") !=
+        std::string_view::npos);
+  CHECK(std::string_view(kDxgiNotAvailableHint).find("录屏或远程桌面") !=
+        std::string_view::npos);
+
+  // P1 DisplayConfigApi seam: VALIDATE never saves, APPLY saves, never uses
+  // SDC_TOPOLOGY_*.
+  {
+    std::vector<std::uint32_t> calls;
+    DisplayConfigApi api;
+    api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+      calls.push_back(flags);
+      return 0;
+    };
+    const auto tx = run_display_config_transaction(api, true);
+    CHECK(tx.ok);
+    CHECK(calls.size() == 2U);
+    CHECK((calls[0] & kSdcValidate) != 0U);
+    CHECK((calls[0] & kSdcSaveToDatabase) == 0U);
+    CHECK((calls[0] & kSdcTopologyMask) == 0U);
+    CHECK((calls[1] & kSdcApply) != 0U);
+    CHECK((calls[1] & kSdcUseSuppliedDisplayConfig) != 0U);
+    CHECK((calls[1] & kSdcAllowChanges) != 0U);
+    CHECK((calls[1] & kSdcSaveToDatabase) != 0U);
+    CHECK((calls[1] & kSdcTopologyMask) == 0U);
+  }
+  {
+    std::vector<std::uint32_t> calls;
+    DisplayConfigApi api;
+    api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+      calls.push_back(flags);
+      return 87;  // ERROR_INVALID_PARAMETER on validate
+    };
+    const auto tx = run_display_config_transaction(api, true);
+    CHECK(!tx.ok);
+    CHECK(tx.stage == "validate");
+    CHECK(tx.win32_error == 87U);
+    CHECK(calls.size() == 1U);
+  }
+  {
+    std::vector<std::uint32_t> calls;
+    DisplayConfigApi api;
+    api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+      calls.push_back(flags);
+      return (flags & kSdcApply) != 0U ? 50 : 0;
+    };
+    const auto tx = run_display_config_transaction(api, true);
+    CHECK(!tx.ok);
+    CHECK(tx.stage == "apply");
+    CHECK(tx.win32_error == 50U);
+    CHECK(calls.size() == 2U);
+  }
+
+  // P1 hybrid topology: two physical screens cloned + virtual target cloned ->
+  // detach ONLY the virtual target while preserving the physical clone group.
+  {
+    const DisplayPathAddress phys_a{78399U, 0, 1001U};
+    const DisplayPathAddress phys_b{78399U, 0, 1002U};
+    const DisplayPathAddress virt{78399U, 0, 100663552U};
+    std::vector<DisplayPathState> before_paths = {
+        {phys_a, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 0U,
+         {true, 1920U, 1080U, 0, 0, true}},
+        {phys_b, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 1U,
+         {true, 1920U, 1080U, 0, 0, true}},
+    };
+    const auto before_snap = build_display_path_snapshot(before_paths);
+    std::vector<DisplayPathState> add_paths = before_paths;
+    add_paths.push_back(
+        {virt, 78399U, 0, 0U, true, true, DisplayPathKind::Virtual, 0U, 2U,
+         {true, 1920U, 1080U, 0, 0, true}});
+    DisplayPathPlanOptions opts;
+    opts.strict_target_whitelist = true;
+    opts.target_whitelist = {virt};
+    opts.protected_targets = before_snap.active_targets;
+    opts.protected_physical_bindings = before_snap.active_physical_bindings;
+    const auto plan = plan_display_path_activation(add_paths, opts);
+    CHECK(plan.changed);
+    CHECK(plan.paths[0].source_id == plan.paths[1].source_id);
+    CHECK(plan.paths[2].source_id != plan.paths[0].source_id);
+    const auto verify =
+        verify_extended_topology_result(before_snap, plan.paths, virt);
+    CHECK(verify.ok);
+  }
+
+  // P2 regression: after migration to native IddCx target 117527:0/256, CCD
+  // layout preserves independent virtual target & physical clone group.
+  {
+    const DisplayPathAddress phys_a{78399U, 0, 1001U};
+    const DisplayPathAddress phys_b{78399U, 0, 1002U};
+    const DisplayPathAddress virt_native{117527U, 0, 256U};
+    const std::vector<CcdLayoutPathEntry> entries = {
+        {phys_a, {78399U, 0, 0U}, R"(\\.\DISPLAY1)", true,
+         DisplayPathKind::Physical, 0U, true, 0, 0, 1920U, 1080U},
+        {phys_b, {78399U, 0, 0U}, R"(\\.\DISPLAY1)", true,
+         DisplayPathKind::Physical, 0U, true, 0, 0, 1920U, 1080U},
+        {virt_native, {117527U, 0, 0U}, R"(\\.\DISPLAY5)", true,
+         DisplayPathKind::Virtual, 1U, true, 1920, 0, 2000U, 1200U},
+    };
+    const std::vector<CcdLayoutRequest> reqs = {
+        {false, {}, R"(\\.\DISPLAY1)", 1, 0, 0, true},
+        {true, virt_native, R"(\\.\OLD_NAME)", 99, -2000, 0, false},
+    };
+    const auto plan = plan_ccd_monitor_layout(entries, reqs);
+    CHECK(plan.ok);
+    CHECK(plan.changed);
+    CHECK(plan.source_updates.size() == 1U);
+    CHECK(plan.source_updates[0].source_mode_index == 1U);
+    CHECK(plan.source_updates[0].pos_x == -2000);
+    CHECK(plan.source_updates[0].pos_y == 0);
+
+    // Verify both cloned physical paths sharing source_mode_index 0 only emit
+    // ONE source update when moved together.
+    const std::vector<CcdLayoutRequest> clone_move = {
+        {false, {}, R"(\\.\DISPLAY1)", 1, 100, 200, false},
+        {false, {}, R"(\\.\DISPLAY1)", 2, 100, 200, false},
+    };
+    const auto clone_plan = plan_ccd_monitor_layout(entries, clone_move);
+    CHECK(clone_plan.ok);
+    CHECK(clone_plan.changed);
+    CHECK(clone_plan.source_updates.size() == 1U);
+    CHECK(clone_plan.source_updates[0].source_mode_index == 0U);
+    CHECK(clone_plan.source_updates[0].pos_x == 100);
+    CHECK(clone_plan.source_updates[0].pos_y == 200);
+
+    // Conflicting shared source position is rejected.
+    const std::vector<CcdLayoutRequest> clone_conflict = {
+        {false, {}, R"(\\.\DISPLAY1)", 1, 100, 200, false},
+        {false, {}, R"(\\.\DISPLAY1)", 2, 300, 400, false},
+    };
+    const auto conflict_plan = plan_ccd_monitor_layout(entries, clone_conflict);
+    CHECK(!conflict_plan.ok);
+    CHECK(!conflict_plan.changed);
+    CHECK(conflict_plan.source_updates.empty());
+
+    // Missing strict virtual target is rejected.
+    const std::vector<CcdLayoutRequest> missing = {
+        {true, {117527U, 0, 999U}, R"(\\.\DISPLAY5)", 99, 1920, 0, false},
+    };
+    const auto miss_plan = plan_ccd_monitor_layout(entries, missing);
+    CHECK(!miss_plan.ok);
+    CHECK(!miss_plan.changed);
+    CHECK(miss_plan.item_results[0].status ==
+          CcdLayoutItemStatus::ResolveFailed);
+
+    // Verify target 117527:0/256 remains independently active after layout.
+    const std::vector<DisplayPathState> pre = {
+        {phys_a, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 0U,
+         {true, 1920U, 1080U, 0, 0, true}},
+        {phys_b, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 1U,
+         {true, 1920U, 1080U, 0, 0, true}},
+    };
+    const std::vector<DisplayPathState> post = {
+        {phys_a, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 0U,
+         {true, 1920U, 1080U, 0, 0, true}},
+        {phys_b, 78399U, 0, 0U, true, true, DisplayPathKind::Physical, 0U, 1U,
+         {true, 1920U, 1080U, 0, 0, true}},
+        {virt_native, 117527U, 0, 0U, true, true, DisplayPathKind::Virtual, 1U,
+         2U, {true, 2000U, 1200U, -2000, 0, false}},
+    };
+    CHECK(verify_extended_topology_result(build_display_path_snapshot(pre),
+                                          post, virt_native)
+              .ok);
+  }
+
+  // P3 CCD virtual display mode pure planner
+  {
+    const DisplayPathAddress phys{78399U, 0, 1001U};
+    const DisplayPathAddress virt{117527U, 0, 256U};
+    const std::vector<CcdModePathInfo> mode_paths = {
+        {phys, true, DisplayPathKind::Physical, 0U, 0U, true, 1920U, 1080U,
+         60U, 1U, CcdRotation::Identity},
+        {virt, true, DisplayPathKind::Virtual, 1U, 1U, true, 1280U, 720U, 60U,
+         1U, CcdRotation::Identity},
+    };
+    // Landscape
+    const auto land = plan_ccd_virtual_display_mode(mode_paths, virt, 2000,
+                                                    1200, 60, false);
+    CHECK(land.ok);
+    CHECK(land.changed);
+    CHECK(land.width == 2000U);
+    CHECK(land.height == 1200U);
+    CHECK(land.refresh_hz == 60U);
+    CHECK(land.rotation == CcdRotation::Identity);
+    CHECK(land.new_target_mode_index == kDisplayPathModeIndexInvalid);
+
+    // Portrait swaps width/height and sets Rotate90 + INVALID target mode index
+    const auto port = plan_ccd_virtual_display_mode(mode_paths, virt, 2000,
+                                                    1200, 60, true);
+    CHECK(port.ok);
+    CHECK(port.changed);
+    CHECK(port.width == 1200U);
+    CHECK(port.height == 2000U);
+    CHECK(port.rotation == CcdRotation::Rotate90);
+    CHECK(port.new_target_mode_index == kDisplayPathModeIndexInvalid);
+
+    // Unchanged mode
+    const auto same = plan_ccd_virtual_display_mode(mode_paths, virt, 1280,
+                                                    720, 60, false);
+    CHECK(same.ok);
+    CHECK(!same.changed);
+
+    // Physical target is strictly rejected
+    const auto rej = plan_ccd_virtual_display_mode(mode_paths, phys, 2000,
+                                                   1200, 60, false);
+    CHECK(!rej.ok);
+    CHECK(rej.rejected_physical);
+  }
+
+  // P4 strict first-frame watchdog (updated for Phase D: 2.5s + 2.5s and
+  // duplNull=true && duplLost>0 blind-spot fix + WGC active tracking)
+  {
+    StrictFirstFrameWatchdog wd;
+    wd.arm(1000);
+    CHECK(wd.evaluate(3499, true, true, 0) == StrictWatchdogAction::None);
+    CHECK(wd.evaluate(3500, true, true, 0) ==
+          StrictWatchdogAction::RecoverTopologyAndReopen);
+    // Does not re-trigger recovery
+    CHECK(wd.evaluate(4500, true, true, 0) == StrictWatchdogAction::None);
+    CHECK(wd.evaluate(5999, true, true, 0) == StrictWatchdogAction::None);
+    CHECK(wd.evaluate(6000, true, true, 0) ==
+          StrictWatchdogAction::FailNoPresent);
+    CHECK(wd.evaluate(10000, true, true, 0) == StrictWatchdogAction::None);
+
+    // Frame arriving clears watchdog
+    wd.arm(1000);
+    CHECK(wd.evaluate(2000, true, true, 1) == StrictWatchdogAction::None);
+    CHECK(wd.evaluate(6000, true, true, 1) == StrictWatchdogAction::None);
+
+    // Truly invalid duplication (no lost events, no WGC) suppresses failure
+    wd.arm(1000);
+    CHECK(wd.evaluate(4000, true, false, 0, 0, false) ==
+          StrictWatchdogAction::None);
+
+    // Optimus MX130 regression: duplNull=true with duplLost>0 MUST advance timer
+    wd.arm(1000);
+    CHECK(wd.evaluate(3499, true, false, 0, 31, false) ==
+          StrictWatchdogAction::None);
+    CHECK(wd.evaluate(3500, true, false, 0, 31, false) ==
+          StrictWatchdogAction::RecoverTopologyAndReopen);
+    CHECK(wd.evaluate(5999, true, false, 0, 31, false) ==
+          StrictWatchdogAction::None);
+    CHECK(wd.evaluate(6000, true, false, 0, 31, false) ==
+          StrictWatchdogAction::FailNoPresent);
+
+    // WGC active with 0 frames also advances timer
+    wd.arm(1000);
+    CHECK(wd.evaluate(3500, true, false, 0, 0, true) ==
+          StrictWatchdogAction::RecoverTopologyAndReopen);
+    CHECK(wd.evaluate(6000, true, false, 0, 0, true) ==
+          StrictWatchdogAction::FailNoPresent);
+  }
+
+  // Phase A-D: Escalation policy, acquire diagnostics, WGC strict guard, hints
+  {
+    // Strict mode: dxgi1 -(3 fatal)-> dxgi0 -(3 fatal)-> wgc (monotonic)
+    DxgiCaptureEscalationPolicy p;
+    p.reset(true, CaptureBackend::Dxgi1);
+    CHECK(!p.duplicate_output1_disabled());
+    CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    CHECK(p.on_acquire_fatal_failure(0) ==
+          CaptureEscalationAction::DowngradeToDxgi0AndRecreateDevice);
+    CHECK(p.backend == CaptureBackend::Dxgi0);
+    CHECK(p.duplicate_output1_disabled());
+    CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    CHECK(p.on_acquire_fatal_failure(0) ==
+          CaptureEscalationAction::EscalateToWgc);
+    CHECK(p.backend == CaptureBackend::Wgc);
+    CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    CHECK(p.on_wgc_unavailable() == CaptureEscalationAction::None);
+
+    // Receiving a frame locks backend and suppresses future escalation
+    p.reset(true, CaptureBackend::Dxgi1);
+    p.on_frame_received();
+    for (int i = 0; i < 10; ++i) {
+      CHECK(p.on_acquire_fatal_failure(1) == CaptureEscalationAction::None);
+      CHECK(p.on_acquire_fatal_failure(0) == CaptureEscalationAction::None);
+    }
+    CHECK(p.backend == CaptureBackend::Dxgi1);
+
+    // Non-strict mirror mode: initial DXGI failure -> WGC -> GDI if unavailable
+    p.reset(false, CaptureBackend::Dxgi1);
+    CHECK(p.on_initial_duplication_failure() ==
+          CaptureEscalationAction::EscalateToWgc);
+    CHECK(p.backend == CaptureBackend::Wgc);
+    CHECK(p.on_wgc_unavailable() == CaptureEscalationAction::FallbackToGdi);
+    CHECK(p.backend == CaptureBackend::Gdi);
+
+    // Strict mode: initial duplication failure never falls back to GDI
+    p.reset(true, CaptureBackend::Dxgi1);
+    CHECK(p.on_initial_duplication_failure() == CaptureEscalationAction::None);
+    CHECK(p.backend == CaptureBackend::Dxgi1);
+
+    // Acquire failure breakdown + formatting
+    AcquireFailureCounts counts;
+    counts.record(0x887A0026U);  // ACCESS_LOST
+    counts.record(0x887A0001U);  // INVALID_CALL
+    counts.record(0x80070005U);  // E_ACCESSDENIED
+    counts.record(0x887A0027U);  // SESSION_DISCONNECTED -> other
+    const std::string diag =
+        format_acquire_diagnostics(CaptureBackend::Dxgi0, 0x887A0026U, counts);
+    CHECK(diag ==
+          "backend=dxgi0 lastAcquireHr=0x887A0026 acqFail{al=1,ic=1,ad=1,ot=1}");
+
+    // Hybrid GPU hint appended only on repeated duplLost + non-primary adapter
+    const std::string plain_hint = format_strict_no_present_hint(4, true);
+    CHECK(plain_hint.find("节能") == std::string::npos);
+    const std::string same_gpu_hint = format_strict_no_present_hint(10, false);
+    CHECK(same_gpu_hint.find("节能") == std::string::npos);
+    const std::string hybrid_hint = format_strict_no_present_hint(5, true);
+    CHECK(hybrid_hint.find("节能") != std::string::npos);
+    CHECK(hybrid_hint.find("扩展这些显示器") != std::string::npos);
+
+    // WGC strict target guard
+    const DisplayPathAddress target{5391273U, 0, 256U};
+    MonitorInfo valid_virt;
+    valid_virt.handle = 0x1234;
+    valid_virt.name = R"(\\.\DISPLAY17)";
+    valid_virt.is_virtual = true;
+    valid_virt.independent_virtual_source = true;
+    valid_virt.adapter_low = target.adapter_low;
+    valid_virt.adapter_high = target.adapter_high;
+    valid_virt.target_id = target.target_id;
+    MonitorInfo phys;
+    phys.handle = 0x9999;
+    phys.name = R"(\\.\DISPLAY1)";
+    phys.primary = true;
+    phys.is_virtual = false;
+    phys.adapter_low = 80230U;
+    phys.target_id = 1U;
+    CHECK(validate_strict_wgc_target({phys, valid_virt}, target, 0x1234,
+                                     R"(\\.\display17)", false));
+    // Closed item -> reject
+    CHECK(!validate_strict_wgc_target({phys, valid_virt}, target, 0x1234,
+                                      R"(\\.\DISPLAY17)", true));
+    // Missing target -> reject
+    CHECK(!validate_strict_wgc_target({phys}, target, 0x1234,
+                                      R"(\\.\DISPLAY17)", false));
+    // Handle drifted -> reject
+    CHECK(!validate_strict_wgc_target({phys, valid_virt}, target, 0x5678,
+                                      R"(\\.\DISPLAY17)", false));
+    // Non-independent (cloned) -> reject
+    MonitorInfo cloned_virt = valid_virt;
+    cloned_virt.independent_virtual_source = false;
+    CHECK(!validate_strict_wgc_target({phys, cloned_virt}, target, 0x1234,
+                                      R"(\\.\DISPLAY17)", false));
+    // Device name mismatch -> reject
+    CHECK(!validate_strict_wgc_target({phys, valid_virt}, target, 0x1234,
+                                      R"(\\.\DISPLAY1)", false));
+    // Non-strict mode always allowed
+    CHECK(validate_strict_wgc_target({phys}, std::nullopt, 0x9999,
+                                     R"(\\.\DISPLAY1)", false));
+  }
+
+  // P5 mid-stream async MFT stall watchdog (3-tier recovery + bounded fail)
+  {
+    AsyncMftStallWatchdog mft;
+    mft.reset(0, 0);
+    // Normal streaming up to frame 135 (matches user report #4)
+    mft.on_output(14500, 135);
+    CHECK(mft.evaluate(16499, true, 135) == AsyncMftStallAction::None);
+    // Idle (no pending/in-flight) never triggers
+    CHECK(mft.evaluate(20000, false, 135) == AsyncMftStallAction::None);
+    // Pending input with 2s stall triggers step 1 -> step 2 -> step 3 -> fail
+    CHECK(mft.evaluate(16500, true, 135) ==
+          AsyncMftStallAction::ForceKeyframeAndRecreate);
+    CHECK(mft.evaluate(18499, true, 135) == AsyncMftStallAction::None);
+    CHECK(mft.evaluate(18500, true, 135) ==
+          AsyncMftStallAction::FallbackToSyncMft);
+    CHECK(mft.evaluate(20500, true, 135) ==
+          AsyncMftStallAction::FallbackToSoftwareEncoder);
+    CHECK(mft.evaluate(22500, true, 135) ==
+          AsyncMftStallAction::FailEncoderStalled);
+    // Bounded: never loops again
+    CHECK(mft.evaluate(30000, true, 135) == AsyncMftStallAction::None);
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
     test_round5_real_dxgi_recovery();
+    return failures != 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--strict-wgc-probe") {
+    test_real_strict_wgc_probe();
     return failures != 0;
   }
 #else
@@ -14861,6 +15454,7 @@ int main(int argc, char** argv) {
   test_session_link_hevc_encoder_reconfigure_fallback();
   test_windows_phase1b_security_contracts();
   test_windows_phase4_regressions();
+  test_windows_clone_topology_and_watchdogs_p0_p5();
 
   if (failures != 0) {
     return 1;

@@ -696,33 +696,48 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
   }
 
   const std::string pre_validate_summary = summarize_active_paths(paths);
-
-  // Validate before applying with separate, non-persisting flags so rejected
-  // candidate layouts never touch the user's displays or database.
-  const LONG validate_rc = SetDisplayConfig(
-      static_cast<UINT32>(paths.size()), paths.data(),
-      static_cast<UINT32>(modes.size()), modes.empty() ? nullptr : modes.data(),
-      SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-  if (validate_rc != ERROR_SUCCESS) {
-    stage_out = "validate";
-    win32_error_out = static_cast<std::uint32_t>(validate_rc);
-    log_out += "；验证前=" + pre_validate_summary +
-               "；SetDisplayConfig 校验失败 (stage=validate Win32=" +
-               std::to_string(validate_rc) + ")，已保持现有显示器拓扑不变";
-    return TopologyEnsureOutcome::ValidateFailed;
+  bool split_from_clone = false;
+  for (const auto& line : plan.log) {
+    if (line.find("拆分复制路径") != std::string::npos) {
+      split_from_clone = true;
+      break;
+    }
   }
 
-  const LONG apply_rc = SetDisplayConfig(
-      static_cast<UINT32>(paths.size()), paths.data(),
-      static_cast<UINT32>(modes.size()), modes.empty() ? nullptr : modes.data(),
-      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-  if (apply_rc != ERROR_SUCCESS) {
-    stage_out = "apply";
-    win32_error_out = static_cast<std::uint32_t>(apply_rc);
+  static_assert(kSdcValidate == SDC_VALIDATE);
+  static_assert(kSdcApply == SDC_APPLY);
+  static_assert(kSdcSaveToDatabase == SDC_SAVE_TO_DATABASE);
+  static_assert(kSdcAllowChanges == SDC_ALLOW_CHANGES);
+  static_assert(kSdcUseSuppliedDisplayConfig ==
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+  static_assert(kSdcTopologyInternal == SDC_TOPOLOGY_INTERNAL);
+  static_assert(kSdcTopologyClone == SDC_TOPOLOGY_CLONE);
+  static_assert(kSdcTopologyExtend == SDC_TOPOLOGY_EXTEND);
+  static_assert(kSdcTopologyExternal == SDC_TOPOLOGY_EXTERNAL);
+  static_assert(kSdcTopologySupplied == SDC_TOPOLOGY_SUPPLIED);
+
+  // P1: Validate without saving; apply persists the explicit extended layout
+  // (keeping any pre-existing physical-physical clone group untouched) so
+  // Windows remembers "Extend" for this monitor combination instead of rolling
+  // back to Duplicate on subsequent mode/layout calls.
+  DisplayConfigApi api;
+  api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+    return static_cast<std::int32_t>(SetDisplayConfig(
+        static_cast<UINT32>(paths.size()), paths.data(),
+        static_cast<UINT32>(modes.size()),
+        modes.empty() ? nullptr : modes.data(), flags));
+  };
+  const auto tx = run_display_config_transaction(api, true);
+  if (!tx.ok) {
+    stage_out = tx.stage;
+    win32_error_out = tx.win32_error;
     log_out += "；验证前=" + pre_validate_summary +
-               "；SetDisplayConfig 应用失败 (stage=apply Win32=" +
-               std::to_string(apply_rc) + ")，已保持现有显示器拓扑不变";
-    return TopologyEnsureOutcome::ApplyFailed;
+               "；SetDisplayConfig " +
+               (tx.stage == "validate" ? "校验" : "应用") +
+               "失败 (stage=" + tx.stage + " Win32=" +
+               std::to_string(tx.win32_error) + ")，已保持现有显示器拓扑不变";
+    return tx.stage == "validate" ? TopologyEnsureOutcome::ValidateFailed
+                                  : TopologyEnsureOutcome::ApplyFailed;
   }
 
   std::vector<DISPLAYCONFIG_PATH_INFO> after_paths;
@@ -732,11 +747,14 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
       after_paths.empty()) {
     stage_out = "verify_query";
     win32_error_out = static_cast<std::uint32_t>(after_rc);
-    log_out += "；validate=0 apply=0；应用后重查询失败 (stage=verify_query Win32=" +
-               std::to_string(after_rc) + ")";
+    log_out +=
+        "；validate=0 apply=0 saved=1；应用后重查询失败 "
+        "(stage=verify_query Win32=" +
+        std::to_string(after_rc) + ")";
     return TopologyEnsureOutcome::VerifyFailed;
   }
   const std::string post_apply_summary = summarize_active_paths(after_paths);
+  bool migrated_target = false;
   if (verify_required && resolved_target_inout.has_value()) {
     const auto after_states = to_path_states(after_paths, after_modes);
     auto verify = verify_extended_topology_result(
@@ -750,6 +768,7 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
         if (migrated_verify.ok) {
           const auto prev = *resolved_target_inout;
           *resolved_target_inout = *migrated;
+          migrated_target = true;
           log_out += "；目标已迁移 " + std::to_string(prev.adapter_low) + ":" +
                      std::to_string(prev.adapter_high) + "/" +
                      std::to_string(prev.target_id) + " -> " +
@@ -762,12 +781,50 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
     }
     if (!verify.ok) {
       stage_out = "verify";
-      log_out += "；validate=0 apply=0；应用后=" + post_apply_summary +
+      log_out += "；validate=0 apply=0 saved=1；应用后=" + post_apply_summary +
                  "；拓扑核验失败 (" + verify.reason + ")";
       return TopologyEnsureOutcome::VerifyFailed;
     }
   }
-  log_out += "；validate=0 apply=0 verify=ok；应用后=" + post_apply_summary;
+  if (migrated_target) {
+    // When Windows migrates a clone proxy onto an IddCx native target during
+    // apply, re-save the post-migration active configuration so subsequent
+    // attaches land directly on the independent extended path.
+    UINT32 ap_count = 0;
+    UINT32 am_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &ap_count,
+                                    &am_count) == ERROR_SUCCESS &&
+        ap_count > 0) {
+      std::vector<DISPLAYCONFIG_PATH_INFO> cur_paths(ap_count);
+      std::vector<DISPLAYCONFIG_MODE_INFO> cur_modes(am_count);
+      if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &ap_count, cur_paths.data(),
+                             &am_count, cur_modes.data(),
+                             nullptr) == ERROR_SUCCESS &&
+          ap_count > 0) {
+        cur_paths.resize(ap_count);
+        cur_modes.resize(am_count);
+        DisplayConfigApi save_api;
+        save_api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+          return static_cast<std::int32_t>(SetDisplayConfig(
+              static_cast<UINT32>(cur_paths.size()), cur_paths.data(),
+              static_cast<UINT32>(cur_modes.size()),
+              cur_modes.empty() ? nullptr : cur_modes.data(), flags));
+        };
+        const auto save_tx = run_display_config_transaction(save_api, true);
+        log_out += save_tx.ok
+                       ? "；迁移后已持久化保存 (migration_saved=1)"
+                       : ("；迁移后持久化警告 (stage=" + save_tx.stage +
+                          " Win32=" + std::to_string(save_tx.win32_error) +
+                          ")");
+      }
+    }
+  }
+  log_out += "；validate=0 apply=0 saved=1 verify=ok；应用后=" +
+             post_apply_summary;
+  if (split_from_clone) {
+    log_out +=
+        "；已将 Windows 多显示器模式由复制改为扩展（仅影响接入平板时的显示器组合）";
+  }
   return TopologyEnsureOutcome::Applied;
 }
 
@@ -855,9 +912,14 @@ void annotate_monitors_with_display_config_impl(
 }
 
 // Returns the refresh rate actually applied, or 0 when nothing changed.
-int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
-                                int target_h, int target_hz,
-                                std::string& log_out) {
+// P3: Commits virtual display resolution, refresh rate, and orientation via
+// CCD SetDisplayConfig (VALIDATE without SAVE, then APPLY with
+// SDC_SAVE_TO_DATABASE) and never falls back to ChangeDisplaySettingsExW on
+// automatic virtual display paths.
+int apply_best_mode_for_monitor(
+    std::uintptr_t monitor_handle, int target_w, int target_h, int target_hz,
+    std::string& log_out,
+    const DisplayPathAddress* expected_target = nullptr) {
   if (monitor_handle == 0) {
     return 0;
   }
@@ -922,7 +984,6 @@ int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
 
   std::optional<DisplayModeCandidate> picked =
       pick_best_display_mode(oriented_candidates, target_w, target_h, target_hz);
-  DWORD target_orientation = desired_orientation;
   if (!picked.has_value()) {
     const int land_w = std::max(target_w, target_h);
     const int land_h = std::min(target_w, target_h);
@@ -942,50 +1003,185 @@ int apply_best_mode_for_monitor(std::uintptr_t monitor_handle, int target_w,
   }
   const DisplayModeCandidate chosen = *picked;
 
-  DEVMODEW cur{};
-  cur.dmSize = sizeof(cur);
-  const bool has_cur =
-      EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur) != FALSE;
-  if (has_cur &&
-      static_cast<int>(cur.dmPelsWidth) == chosen.width &&
-      static_cast<int>(cur.dmPelsHeight) == chosen.height &&
-      static_cast<int>(cur.dmDisplayFrequency) == chosen.refresh_hz &&
-      cur.dmDisplayOrientation == target_orientation) {
-    return chosen.refresh_hz;
+  // Query active DisplayConfig paths so we commit resolution, refresh rate, and
+  // rotation atomically via CCD.
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  LONG query_rc = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    query_rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                           &mode_count);
+    if (query_rc != ERROR_SUCCESS || path_count == 0) {
+      break;
+    }
+    paths.assign(path_count, DISPLAYCONFIG_PATH_INFO{});
+    modes.assign(mode_count, DISPLAYCONFIG_MODE_INFO{});
+    query_rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                  paths.data(), &mode_count, modes.data(),
+                                  nullptr);
+    if (query_rc == ERROR_SUCCESS) {
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      break;
+    }
+    if (query_rc != ERROR_INSUFFICIENT_BUFFER) {
+      break;
+    }
   }
-  DEVMODEW apply{};
-  if (has_cur) {
-    apply = cur;
+  if (query_rc != ERROR_SUCCESS || paths.empty()) {
+    log_out += " mode=" + std::to_string(chosen.width) + "x" +
+               std::to_string(chosen.height) + "@" +
+               std::to_string(chosen.refresh_hz) +
+               " [CCD 查询失败 Win32=" + std::to_string(query_rc) + "]";
+    return 0;
   }
-  apply.dmSize = sizeof(apply);
-  apply.dmDriverExtra = 0;
-  apply.dmPelsWidth = static_cast<DWORD>(chosen.width);
-  apply.dmPelsHeight = static_cast<DWORD>(chosen.height);
-  apply.dmDisplayFrequency = static_cast<DWORD>(chosen.refresh_hz);
-  apply.dmDisplayOrientation = target_orientation;
-  apply.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY |
-                   DM_DISPLAYORIENTATION;
-  const LONG chg =
-      ChangeDisplaySettingsExW(mi.szDevice, &apply, nullptr, CDS_UPDATEREGISTRY,
-                               nullptr);
-  log_out += " mode=" + std::to_string(chosen.width) + "x" +
-             std::to_string(chosen.height) + "@" +
-             std::to_string(chosen.refresh_hz) +
-             (target_orientation == DMDO_90 ? " [DMDO_90]" : " [DMDO_DEFAULT]") +
-             " (rc=" + std::to_string(chg) + ")";
-  if (chg != DISP_CHANGE_SUCCESSFUL) {
+
+  DisplayPathAddress target_addr{};
+  if (expected_target != nullptr && expected_target->target_id != 0) {
+    target_addr = *expected_target;
+  } else {
+    for (const auto& path : paths) {
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+      src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+      src_name.header.size = sizeof(src_name);
+      src_name.header.adapterId = path.sourceInfo.adapterId;
+      src_name.header.id = path.sourceInfo.id;
+      if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+          _wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) == 0) {
+        target_addr = DisplayPathAddress{path.targetInfo.adapterId.LowPart,
+                                         path.targetInfo.adapterId.HighPart,
+                                         path.targetInfo.id};
+        break;
+      }
+    }
+  }
+
+  static_assert(static_cast<std::uint32_t>(CcdRotation::Identity) ==
+                static_cast<std::uint32_t>(DISPLAYCONFIG_ROTATION_IDENTITY));
+  static_assert(static_cast<std::uint32_t>(CcdRotation::Rotate90) ==
+                static_cast<std::uint32_t>(DISPLAYCONFIG_ROTATION_ROTATE90));
+  static_assert(static_cast<std::uint32_t>(CcdRotation::Rotate180) ==
+                static_cast<std::uint32_t>(DISPLAYCONFIG_ROTATION_ROTATE180));
+  static_assert(static_cast<std::uint32_t>(CcdRotation::Rotate270) ==
+                static_cast<std::uint32_t>(DISPLAYCONFIG_ROTATION_ROTATE270));
+
+  std::vector<CcdModePathInfo> mode_paths;
+  mode_paths.reserve(paths.size());
+  for (const auto& p : paths) {
+    CcdModePathInfo mp;
+    mp.target = DisplayPathAddress{p.targetInfo.adapterId.LowPart,
+                                   p.targetInfo.adapterId.HighPart,
+                                   p.targetInfo.id};
+    mp.active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+    mp.kind = display_target_is_virtual(p) ? DisplayPathKind::Virtual
+                                           : DisplayPathKind::Physical;
+    mp.source_mode_index = p.sourceInfo.modeInfoIdx;
+    mp.target_mode_index = p.targetInfo.modeInfoIdx;
+    mp.cur_refresh_num = p.targetInfo.refreshRate.Numerator;
+    mp.cur_refresh_den = p.targetInfo.refreshRate.Denominator > 0
+                             ? p.targetInfo.refreshRate.Denominator
+                             : 1U;
+    mp.cur_rotation = static_cast<CcdRotation>(p.targetInfo.rotation);
+    if (p.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+        p.sourceInfo.modeInfoIdx < modes.size() &&
+        modes[p.sourceInfo.modeInfoIdx].infoType ==
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+      mp.has_source_mode = true;
+      mp.cur_width = modes[p.sourceInfo.modeInfoIdx].sourceMode.width;
+      mp.cur_height = modes[p.sourceInfo.modeInfoIdx].sourceMode.height;
+    }
+    mode_paths.push_back(mp);
+  }
+
+  const auto mode_plan = plan_ccd_virtual_display_mode(
+      mode_paths, target_addr, chosen.width, chosen.height, chosen.refresh_hz,
+      want_portrait);
+  if (!mode_plan.ok) {
+    log_out += " mode=" + std::to_string(chosen.width) + "x" +
+               std::to_string(chosen.height) + "@" +
+               std::to_string(chosen.refresh_hz) + " [CCD 模式规划失败: " +
+               mode_plan.reason + "]";
+    return 0;
+  }
+  if (!mode_plan.changed) {
+    return static_cast<int>(mode_plan.refresh_hz);
+  }
+
+  auto& src_mode = modes[mode_plan.source_mode_index].sourceMode;
+  src_mode.width = mode_plan.width;
+  src_mode.height = mode_plan.height;
+  auto& dst_path = paths[mode_plan.path_index];
+  dst_path.targetInfo.rotation =
+      static_cast<DISPLAYCONFIG_ROTATION>(mode_plan.rotation);
+  dst_path.targetInfo.refreshRate.Numerator = mode_plan.refresh_hz;
+  dst_path.targetInfo.refreshRate.Denominator = 1U;
+  dst_path.targetInfo.modeInfoIdx = mode_plan.new_target_mode_index;
+
+  DisplayConfigApi api;
+  api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+    return static_cast<std::int32_t>(SetDisplayConfig(
+        static_cast<UINT32>(paths.size()), paths.data(),
+        static_cast<UINT32>(modes.size()),
+        modes.empty() ? nullptr : modes.data(), flags));
+  };
+  const auto tx = run_display_config_transaction(api, true);
+  log_out += " mode=" + std::to_string(mode_plan.width) + "x" +
+             std::to_string(mode_plan.height) + "@" +
+             std::to_string(mode_plan.refresh_hz) +
+             (mode_plan.rotation == CcdRotation::Rotate90
+                  ? " [CCD ROTATE90]"
+                  : " [CCD IDENTITY]") +
+             (tx.ok ? " (ccd=0 saved=1)"
+                    : (" (stage=" + tx.stage + " Win32=" +
+                       std::to_string(tx.win32_error) + ")"));
+  if (!tx.ok) {
     log_out += " [模式切换失败]";
     return 0;
   }
-  if (chosen.refresh_hz < target_hz) {
+  if (static_cast<int>(mode_plan.refresh_hz) < target_hz) {
     log_out += " [驱动不支持 " + std::to_string(target_hz) + "Hz，实际 " +
-               std::to_string(chosen.refresh_hz) + "Hz]";
+               std::to_string(mode_plan.refresh_hz) + "Hz]";
   }
-  return chosen.refresh_hz;
+  return static_cast<int>(mode_plan.refresh_hz);
 }
 #endif
 
 }  // namespace
+
+std::string summarize_current_active_display_paths() {
+#ifdef _WIN32
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    const LONG sz_rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,
+                                                   &path_count, &mode_count);
+    if (sz_rc != ERROR_SUCCESS) {
+      return "active_paths_query_err=" + std::to_string(sz_rc);
+    }
+    if (path_count == 0) {
+      return "active=0";
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    const LONG rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                       paths.data(), &mode_count, modes.data(),
+                                       nullptr);
+    if (rc == ERROR_INSUFFICIENT_BUFFER) {
+      continue;
+    }
+    if (rc != ERROR_SUCCESS) {
+      return "active_paths_query_err=" + std::to_string(rc);
+    }
+    paths.resize(path_count);
+    return summarize_active_paths(paths);
+  }
+  return "active_paths_query_err=insufficient_buffer";
+#else
+  return {};
+#endif
+}
 
 bool write_parsec_custom_mode_direct(int width, int height, int refresh_hz,
                                      std::string& error, int slot) {
@@ -1819,7 +2015,8 @@ std::uintptr_t VirtualDisplayManager::create_display(
       }
     }
     const int applied_hz = apply_best_mode_for_monitor(
-        new_handle, width, height, refresh_hz, log_out);
+        new_handle, width, height, refresh_hz, log_out,
+        resolved_target.has_value() ? &(*resolved_target) : nullptr);
     if (applied_hz == 0) {
       log_out += " [警告：虚拟屏未能应用 " + std::to_string(refresh_hz) +
                  "Hz 模式]";
@@ -1893,17 +2090,28 @@ void VirtualDisplayManager::reset_create_backoff() {
   create_backoff_.record_success();
 }
 
-bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
-                                                 int width, int height,
-                                                 int refresh_hz,
-                                                 std::string& log_out) {
+bool VirtualDisplayManager::apply_display_mode(
+    std::uintptr_t monitor_handle, int width, int height, int refresh_hz,
+    std::string& log_out,
+    std::optional<DisplayPathAddress> target_override) {
   log_out.clear();
 #ifdef _WIN32
   if (monitor_handle == 0 || width <= 0 || height <= 0 || refresh_hz <= 0) {
     return false;
   }
+  std::optional<DisplayPathAddress> resolved_target = target_override;
   {
     std::lock_guard lock(mutex_);
+    if (!resolved_target.has_value()) {
+      for (const auto& [id, md] : managed_) {
+        (void)id;
+        if (md.monitor_handle == monitor_handle && md.target_id != 0) {
+          resolved_target = DisplayPathAddress{md.adapter_low, md.adapter_high,
+                                               md.target_id};
+          break;
+        }
+      }
+    }
     if (parsec_handle_ != nullptr) {
       int vdd_index = -1;
       std::uint64_t matched_link_id = 0;
@@ -1920,7 +2128,7 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
       }
       if (vdd_index >= 0) {
         // Always register landscape dimensions in Parsec VDD; orientation flips
-        // reuse the existing mode slot and only rotate via ChangeDisplaySettingsExW.
+        // reuse the existing mode slot and only rotate via CCD SetDisplayConfig.
         const int reg_w = std::max(width, height);
         const int reg_h = std::min(width, height);
         const int existing_slot =
@@ -1947,7 +2155,8 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
     }
   }
   const int applied_hz = apply_best_mode_for_monitor(
-      monitor_handle, width, height, refresh_hz, log_out);
+      monitor_handle, width, height, refresh_hz, log_out,
+      resolved_target.has_value() ? &(*resolved_target) : nullptr);
   if (applied_hz == 0) {
     return false;
   }
@@ -1957,6 +2166,7 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
   (void)width;
   (void)height;
   (void)refresh_hz;
+  (void)target_override;
   return false;
 #endif
 }
@@ -2836,9 +3046,13 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
     }
     ch_state.monitor_handle = 0;
     out.failure_stage = stage;
+    const std::string active_summary = summarize_current_active_display_paths();
     out.error_detail = "期望虚拟屏目标 " + format_target(*verified_target) +
                        " 在阶段 " + stage +
-                       " 不可用或已消失，已拒绝回退到同名/同句柄的其他显示器";
+                       " 不可用或已消失，已拒绝回退到同名/同句柄的其他显示器" +
+                       (active_summary.empty()
+                            ? std::string{}
+                            : ("（当前活动路径=" + active_summary + "）"));
     return std::nullopt;
   };
 
@@ -2914,7 +3128,7 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
                             params.target_hz_int, mode_log)
             : vdd.apply_display_mode(current->handle, params.width,
                                      params.height, params.target_hz_int,
-                                     mode_log);
+                                     mode_log, verified_target);
     out.mode_applied = mode_ok;
     if (!mode_log.empty()) {
       emit("切换虚拟屏模式" + mode_log);

@@ -1,9 +1,12 @@
 #include "capture_encoder_internal.hpp"
+#include "deskmate/windows/display_path_planner.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace deskmate::windows {
@@ -341,39 +344,176 @@ bool arrange_extended_monitors(
     return false;
   }
 
-  bool any_changed = false;
+  std::vector<MonitorPlacement> ccd_placements;
+  ccd_placements.reserve(monitors.size());
+  std::unordered_map<std::uintptr_t, std::pair<int, int>> overrides;
   for (const auto& item : placements) {
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(reinterpret_cast<HMONITOR>(item.info->handle), &mi)) {
-      continue;
-    }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
-      continue;
-    }
-    if (dm.dmPosition.x == item.x && dm.dmPosition.y == item.y) {
-      continue;
-    }
-    dm.dmFields = DM_POSITION;
-    dm.dmPosition.x = item.x;
-    dm.dmPosition.y = item.y;
-    const LONG res = ChangeDisplaySettingsExW(
-        mi.szDevice, &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
-    if (res == DISP_CHANGE_SUCCESSFUL) {
-      any_changed = true;
-    }
+    overrides[item.info->handle] = {item.x, item.y};
   }
-  if (!any_changed) {
-    return true;
+  for (const auto& m : monitors) {
+    MonitorPlacement mp;
+    mp.handle = m.handle;
+    mp.device_name = m.name;
+    mp.primary = m.primary;
+    if (auto it = overrides.find(m.handle); it != overrides.end()) {
+      mp.left = it->second.first;
+      mp.top = it->second.second;
+    } else {
+      mp.left = m.left;
+      mp.top = m.top;
+    }
+    if (m.is_virtual && m.target_id != 0) {
+      mp.strict_virtual_target =
+          DisplayPathAddress{m.adapter_low, m.adapter_high, m.target_id};
+    }
+    ccd_placements.push_back(std::move(mp));
   }
-  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
-         DISP_CHANGE_SUCCESSFUL;
+  return apply_monitor_layout(ccd_placements, nullptr);
 }
 
-bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
-                          MonitorLayoutApplyResult* out_result) {
+namespace {
+
+bool query_active_display_config(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                                 std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+                                 LONG& query_rc_out) {
+  query_rc_out = ERROR_SUCCESS;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    UINT32 path_count = 0;
+    UINT32 mode_count = 0;
+    query_rc_out = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,
+                                               &path_count, &mode_count);
+    if (query_rc_out != ERROR_SUCCESS) {
+      return false;
+    }
+    if (path_count == 0) {
+      paths.clear();
+      modes.clear();
+      return true;
+    }
+    paths.assign(path_count, DISPLAYCONFIG_PATH_INFO{});
+    modes.assign(mode_count, DISPLAYCONFIG_MODE_INFO{});
+    query_rc_out = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                      paths.data(), &mode_count, modes.data(),
+                                      nullptr);
+    if (query_rc_out == ERROR_SUCCESS) {
+      paths.resize(path_count);
+      modes.resize(mode_count);
+      return true;
+    }
+    if (query_rc_out != ERROR_INSUFFICIENT_BUFFER) {
+      return false;
+    }
+  }
+  return false;
+}
+
+std::string query_source_gdi_name(const DISPLAYCONFIG_PATH_INFO& path) {
+  DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+  src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+  src_name.header.size = sizeof(src_name);
+  src_name.header.adapterId = path.sourceInfo.adapterId;
+  src_name.header.id = path.sourceInfo.id;
+  if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS ||
+      src_name.viewGdiDeviceName[0] == L'\0') {
+    return {};
+  }
+  return capture_detail::wide_to_utf8(src_name.viewGdiDeviceName);
+}
+
+bool ccd_path_is_virtual(const DISPLAYCONFIG_PATH_INFO& path,
+                         const std::string& gdi_name) {
+  DISPLAYCONFIG_TARGET_DEVICE_NAME target_name{};
+  target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+  target_name.header.size = sizeof(target_name);
+  target_name.header.adapterId = path.targetInfo.adapterId;
+  target_name.header.id = path.targetInfo.id;
+  if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
+    if (is_virtual_display_adapter_name(capture_detail::wide_to_utf8(
+            target_name.monitorFriendlyDeviceName)) ||
+        is_virtual_display_adapter_name(
+            capture_detail::wide_to_utf8(target_name.monitorDevicePath))) {
+      return true;
+    }
+  }
+  DISPLAYCONFIG_ADAPTER_NAME adapter_name{};
+  adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+  adapter_name.header.size = sizeof(adapter_name);
+  adapter_name.header.adapterId = path.targetInfo.adapterId;
+  if (DisplayConfigGetDeviceInfo(&adapter_name.header) == ERROR_SUCCESS &&
+      is_virtual_display_adapter_name(
+          capture_detail::wide_to_utf8(adapter_name.adapterDevicePath))) {
+    return true;
+  }
+  if (!gdi_name.empty()) {
+    const std::wstring wname = capture_detail::utf8_to_wide(gdi_name);
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(nullptr, 0, &dd, 0)) {
+      for (DWORD idx = 0; EnumDisplayDevicesW(nullptr, idx, &dd, 0); ++idx) {
+        if (_wcsicmp(dd.DeviceName, wname.c_str()) == 0) {
+          if (is_virtual_display_adapter_name(
+                  capture_detail::wide_to_utf8(dd.DeviceString)) ||
+              is_virtual_display_adapter_name(
+                  capture_detail::wide_to_utf8(dd.DeviceID))) {
+            return true;
+          }
+          break;
+        }
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<DisplayPathState> to_layout_path_states(
+    const std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+    const std::vector<DISPLAYCONFIG_MODE_INFO>& modes) {
+  std::vector<DisplayPathState> out;
+  out.reserve(paths.size());
+  for (const auto& path : paths) {
+    DisplayPathState state;
+    state.address.adapter_low = path.targetInfo.adapterId.LowPart;
+    state.address.adapter_high = path.targetInfo.adapterId.HighPart;
+    state.address.target_id = path.targetInfo.id;
+    state.source_adapter_low = path.sourceInfo.adapterId.LowPart;
+    state.source_adapter_high = path.sourceInfo.adapterId.HighPart;
+    state.source_id = path.sourceInfo.id;
+    state.active = (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+    state.target_available = path.targetInfo.targetAvailable != 0;
+    state.kind = ccd_path_is_virtual(path, query_source_gdi_name(path))
+                     ? DisplayPathKind::Virtual
+                     : DisplayPathKind::Physical;
+    state.source_mode_index = path.sourceInfo.modeInfoIdx;
+    state.target_mode_index = path.targetInfo.modeInfoIdx;
+    if (state.active &&
+        path.sourceInfo.modeInfoIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID &&
+        path.sourceInfo.modeInfoIdx < modes.size() &&
+        modes[path.sourceInfo.modeInfoIdx].infoType ==
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+      const auto& sm = modes[path.sourceInfo.modeInfoIdx].sourceMode;
+      state.source_mode.valid = true;
+      state.source_mode.width = sm.width;
+      state.source_mode.height = sm.height;
+      state.source_mode.pos_x = sm.position.x;
+      state.source_mode.pos_y = sm.position.y;
+      state.source_mode.is_primary = (sm.position.x == 0 && sm.position.y == 0);
+    }
+    out.push_back(state);
+  }
+  return out;
+}
+
+bool apply_monitor_layout_ccd(const std::vector<MonitorPlacement>& placements,
+                              MonitorLayoutApplyResult* out_result) {
+  static_assert(kSdcValidate == SDC_VALIDATE);
+  static_assert(kSdcApply == SDC_APPLY);
+  static_assert(kSdcSaveToDatabase == SDC_SAVE_TO_DATABASE);
+  static_assert(kSdcAllowChanges == SDC_ALLOW_CHANGES);
+  static_assert(kSdcUseSuppliedDisplayConfig ==
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+
   if (placements.empty()) {
     const auto summary = summarize_monitor_layout_apply({}, false, 0);
     if (out_result != nullptr) {
@@ -381,99 +521,193 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
     }
     return summary.ok;
   }
+
   const auto normalized =
       normalize_monitor_placements_primary_origin(placements);
-  const auto monitors = enumerate_monitors();
-  std::vector<MonitorPlacementItemResult> item_results;
-  item_results.reserve(normalized.size());
-  bool has_staged = false;
-  bool has_failed = false;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  LONG query_rc = ERROR_SUCCESS;
+  if (!query_active_display_config(paths, modes, query_rc) || paths.empty()) {
+    MonitorLayoutApplyResult result;
+    result.ok = false;
+    result.failed_count = normalized.size();
+    result.summary = "ccd_query_failed code=" + std::to_string(query_rc);
+    result.errors.push_back(result.summary);
+    if (out_result != nullptr) {
+      *out_result = result;
+    }
+    return false;
+  }
 
+  const auto before_states = to_layout_path_states(paths, modes);
+  const auto before_snapshot = build_display_path_snapshot(before_states);
+
+  std::vector<CcdLayoutPathEntry> entries;
+  entries.reserve(paths.size());
+  for (std::size_t i = 0; i < paths.size(); ++i) {
+    const auto& p = paths[i];
+    CcdLayoutPathEntry e;
+    e.target = DisplayPathAddress{p.targetInfo.adapterId.LowPart,
+                                  p.targetInfo.adapterId.HighPart,
+                                  p.targetInfo.id};
+    e.source = CcdSourceIdentity{p.sourceInfo.adapterId.LowPart,
+                                 p.sourceInfo.adapterId.HighPart,
+                                 p.sourceInfo.id};
+    e.source_device_name = query_source_gdi_name(p);
+    e.active = (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+    e.kind = before_states[i].kind;
+    e.source_mode_index = p.sourceInfo.modeInfoIdx;
+    if (before_states[i].source_mode.valid) {
+      e.has_source_mode = true;
+      e.pos_x = before_states[i].source_mode.pos_x;
+      e.pos_y = before_states[i].source_mode.pos_y;
+      e.width = before_states[i].source_mode.width;
+      e.height = before_states[i].source_mode.height;
+    }
+    entries.push_back(std::move(e));
+  }
+
+  const auto monitors = enumerate_monitors();
+  std::vector<CcdLayoutRequest> requests;
+  requests.reserve(normalized.size());
+  std::vector<DisplayPathAddress> strict_targets;
   for (const auto& p : normalized) {
-    std::wstring dev_name_w;
-    if (p.strict_virtual_target) {
-      if (const auto* monitor = resolve_strict_virtual_capture_source(
-              monitors, *p.strict_virtual_target)) {
-        dev_name_w = capture_detail::utf8_to_wide(monitor->name);
-      }
-    } else if (!p.device_name.empty()) {
-      dev_name_w = capture_detail::utf8_to_wide(p.device_name);
-    } else if (p.handle != 0) {
+    CcdLayoutRequest req;
+    req.handle = p.handle;
+    req.left = p.left;
+    req.top = p.top;
+    req.primary = p.primary;
+    req.device_name = p.device_name;
+    if (p.strict_virtual_target.has_value()) {
+      req.has_strict_virtual_target = true;
+      req.strict_virtual_target = *p.strict_virtual_target;
+      strict_targets.push_back(*p.strict_virtual_target);
+    } else if (req.device_name.empty() && p.handle != 0) {
       MONITORINFOEXW mi{};
       mi.cbSize = sizeof(mi);
       if (GetMonitorInfoW(reinterpret_cast<HMONITOR>(p.handle), &mi)) {
-        dev_name_w = mi.szDevice;
-      }
-    }
-    if (dev_name_w.empty() && !p.strict_virtual_target) {
-      for (const auto& m : monitors) {
-        if (m.handle == p.handle && !m.name.empty()) {
-          dev_name_w = capture_detail::utf8_to_wide(m.name);
-          break;
+        req.device_name = capture_detail::wide_to_utf8(mi.szDevice);
+      } else {
+        for (const auto& m : monitors) {
+          if (m.handle == p.handle && !m.name.empty()) {
+            req.device_name = m.name;
+            break;
+          }
         }
       }
     }
-    const std::string resolved_dev_name =
-        !p.device_name.empty() ? p.device_name
-                               : capture_detail::wide_to_utf8(dev_name_w.c_str());
-    if (dev_name_w.empty()) {
-      has_failed = true;
-      item_results.push_back(MonitorPlacementItemResult{
-          resolved_dev_name, p.handle, p.left, p.top,
-          MonitorPlacementStageStatus::ResolveFailed, 0});
-      continue;
+    requests.push_back(std::move(req));
+  }
+
+  const auto plan = plan_ccd_monitor_layout(entries, requests);
+  std::vector<MonitorPlacementItemResult> item_results;
+  item_results.reserve(plan.item_results.size());
+  for (const auto& ir : plan.item_results) {
+    MonitorPlacementStageStatus status = MonitorPlacementStageStatus::Unchanged;
+    switch (ir.status) {
+      case CcdLayoutItemStatus::Unchanged:
+        status = MonitorPlacementStageStatus::Unchanged;
+        break;
+      case CcdLayoutItemStatus::Staged:
+        status = MonitorPlacementStageStatus::Staged;
+        break;
+      case CcdLayoutItemStatus::ResolveFailed:
+        status = MonitorPlacementStageStatus::ResolveFailed;
+        break;
+      case CcdLayoutItemStatus::ModeMissing:
+        status = MonitorPlacementStageStatus::QuerySettingsFailed;
+        break;
+      case CcdLayoutItemStatus::Conflict:
+        status = MonitorPlacementStageStatus::StageFailed;
+        break;
     }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (!EnumDisplaySettingsW(dev_name_w.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
-      has_failed = true;
-      item_results.push_back(MonitorPlacementItemResult{
-          resolved_dev_name, p.handle, p.left, p.top,
-          MonitorPlacementStageStatus::QuerySettingsFailed,
-          static_cast<std::int32_t>(GetLastError())});
-      continue;
+    item_results.push_back(MonitorPlacementItemResult{
+        ir.device_name, ir.handle, ir.left, ir.top, status, 0});
+  }
+
+  if (!plan.ok || !plan.changed) {
+    const auto summary = summarize_monitor_layout_apply(item_results, false, 0);
+    if (out_result != nullptr) {
+      *out_result = summary;
     }
-    if (dm.dmPosition.x == p.left && dm.dmPosition.y == p.top) {
-      item_results.push_back(MonitorPlacementItemResult{
-          resolved_dev_name, p.handle, p.left, p.top,
-          MonitorPlacementStageStatus::Unchanged, 0});
-      continue;
-    }
-    dm.dmFields = DM_POSITION;
-    dm.dmPosition.x = p.left;
-    dm.dmPosition.y = p.top;
-    const LONG res = ChangeDisplaySettingsExW(
-        dev_name_w.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET,
-        nullptr);
-    if (res == DISP_CHANGE_SUCCESSFUL) {
-      has_staged = true;
-      item_results.push_back(MonitorPlacementItemResult{
-          resolved_dev_name, p.handle, p.left, p.top,
-          MonitorPlacementStageStatus::Staged, 0});
-    } else {
-      has_failed = true;
-      item_results.push_back(MonitorPlacementItemResult{
-          resolved_dev_name, p.handle, p.left, p.top,
-          MonitorPlacementStageStatus::StageFailed,
-          static_cast<std::int32_t>(res)});
+    return summary.ok;
+  }
+
+  for (const auto& upd : plan.source_updates) {
+    if (upd.source_mode_index < modes.size() &&
+        modes[upd.source_mode_index].infoType ==
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+      modes[upd.source_mode_index].sourceMode.position.x = upd.pos_x;
+      modes[upd.source_mode_index].sourceMode.position.y = upd.pos_y;
     }
   }
 
-  bool global_apply_attempted = false;
-  std::int32_t global_apply_code = 0;
-  // Avoid committing a partial layout when any display failed resolution or
-  // staging.
-  if (has_staged && !has_failed) {
-    global_apply_attempted = true;
-    global_apply_code = static_cast<std::int32_t>(
-        ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr));
+  DisplayConfigApi api;
+  api.set_display_config = [&](std::uint32_t flags) -> std::int32_t {
+    return static_cast<std::int32_t>(SetDisplayConfig(
+        static_cast<UINT32>(paths.size()), paths.data(),
+        static_cast<UINT32>(modes.size()), modes.empty() ? nullptr : modes.data(),
+        flags));
+  };
+  const auto tx = run_display_config_transaction(api, true);
+  MonitorLayoutApplyResult summary = summarize_monitor_layout_apply(
+      item_results, tx.ok || tx.stage == "apply",
+      static_cast<std::int32_t>(tx.win32_error));
+  if (!tx.ok) {
+    summary.ok = false;
+    summary.errors.push_back("ccd_" + tx.stage + "_failed code=" +
+                             std::to_string(tx.win32_error));
+    summary.summary = "ccd_" + tx.stage + "_failed code=" +
+                      std::to_string(tx.win32_error);
+    if (out_result != nullptr) {
+      *out_result = summary;
+    }
+    return false;
   }
-  const auto summary = summarize_monitor_layout_apply(
-      item_results, global_apply_attempted, global_apply_code);
+
+  // Post-apply check: confirm strict virtual targets stay independently active
+  // and physical active set / primary remain unchanged; log warnings without
+  // rolling back a user-driven layout change.
+  std::vector<DISPLAYCONFIG_PATH_INFO> after_paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> after_modes;
+  LONG after_rc = ERROR_SUCCESS;
+  std::vector<std::string> warnings;
+  if (!query_active_display_config(after_paths, after_modes, after_rc) ||
+      after_paths.empty()) {
+    warnings.push_back("post_layout_query_failed code=" +
+                       std::to_string(after_rc));
+  } else {
+    const auto after_states = to_layout_path_states(after_paths, after_modes);
+    for (const auto& vt : strict_targets) {
+      const auto verify =
+          verify_extended_topology_result(before_snapshot, after_states, vt);
+      if (!verify.ok &&
+          verify.reason.rfind("physical_position_changed:", 0) != 0) {
+        warnings.push_back("post_layout_verify_warn target=" +
+                           std::to_string(vt.target_id) +
+                           " reason=" + verify.reason);
+      }
+    }
+  }
+  if (!warnings.empty()) {
+    for (const auto& w : warnings) {
+      if (!summary.summary.empty()) {
+        summary.summary += "; ";
+      }
+      summary.summary += w;
+    }
+  }
   if (out_result != nullptr) {
     *out_result = summary;
   }
   return summary.ok;
+}
+
+}  // namespace
+
+bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
+                          MonitorLayoutApplyResult* out_result) {
+  return apply_monitor_layout_ccd(placements, out_result);
 }
 
 }  // namespace deskmate::windows

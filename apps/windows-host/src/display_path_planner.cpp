@@ -747,4 +747,276 @@ DisplayPathPlan plan_display_path_activation(
   return plan_display_path_activation(paths, options);
 }
 
+namespace {
+
+bool ascii_iequals(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') {
+      ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    }
+    if (cb >= 'A' && cb <= 'Z') {
+      cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    }
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string ccd_source_key(const CcdSourceIdentity& s) {
+  return std::to_string(s.adapter_low) + ":" +
+         std::to_string(s.adapter_high) + "|" + std::to_string(s.source_id);
+}
+
+}  // namespace
+
+DisplayConfigTransactionResult run_display_config_transaction(
+    const DisplayConfigApi& api, bool persist) {
+  DisplayConfigTransactionResult result;
+  if (!api.set_display_config) {
+    result.stage = "validate";
+    result.win32_error = 87U;  // ERROR_INVALID_PARAMETER
+    return result;
+  }
+  result.validate_flags = kSdcValidateFlags;
+  const std::int32_t validate_rc =
+      api.set_display_config(result.validate_flags);
+  if (validate_rc != 0) {
+    result.stage = "validate";
+    result.win32_error = static_cast<std::uint32_t>(validate_rc);
+    return result;
+  }
+  result.apply_flags =
+      persist ? kSdcApplyPersistFlags
+              : (kSdcApply | kSdcUseSuppliedDisplayConfig | kSdcAllowChanges);
+  const std::int32_t apply_rc = api.set_display_config(result.apply_flags);
+  if (apply_rc != 0) {
+    result.stage = "apply";
+    result.win32_error = static_cast<std::uint32_t>(apply_rc);
+    return result;
+  }
+  result.ok = true;
+  return result;
+}
+
+CcdLayoutPlan plan_ccd_monitor_layout(
+    const std::vector<CcdLayoutPathEntry>& active_paths,
+    const std::vector<CcdLayoutRequest>& requests) {
+  CcdLayoutPlan plan;
+  plan.item_results.reserve(requests.size());
+  if (requests.empty()) {
+    plan.ok = true;
+    return plan;
+  }
+
+  struct DesiredSourceState {
+    CcdSourceIdentity source;
+    std::uint32_t source_mode_index{kDisplayPathModeIndexInvalid};
+    std::int32_t cur_x{};
+    std::int32_t cur_y{};
+    std::int32_t target_x{};
+    std::int32_t target_y{};
+  };
+  std::unordered_map<std::string, DesiredSourceState> desired_by_source;
+  bool any_failed = false;
+
+  for (const auto& req : requests) {
+    const CcdLayoutPathEntry* matched = nullptr;
+    if (req.has_strict_virtual_target) {
+      if (req.strict_virtual_target.target_id == 0) {
+        any_failed = true;
+        plan.item_results.push_back(CcdLayoutItemResult{
+            req.device_name, req.handle, req.left, req.top,
+            CcdLayoutItemStatus::ResolveFailed, "invalid_strict_target"});
+        continue;
+      }
+      std::size_t matches = 0;
+      for (const auto& entry : active_paths) {
+        if (entry.active && entry.kind == DisplayPathKind::Virtual &&
+            entry.target == req.strict_virtual_target) {
+          matched = &entry;
+          ++matches;
+        }
+      }
+      if (matches != 1U || matched == nullptr) {
+        any_failed = true;
+        plan.item_results.push_back(CcdLayoutItemResult{
+            req.device_name, req.handle, req.left, req.top,
+            CcdLayoutItemStatus::ResolveFailed,
+            matches > 1U ? "ambiguous_strict_target" : "target_not_active"});
+        continue;
+      }
+    } else {
+      if (req.device_name.empty()) {
+        any_failed = true;
+        plan.item_results.push_back(CcdLayoutItemResult{
+            req.device_name, req.handle, req.left, req.top,
+            CcdLayoutItemStatus::ResolveFailed, "missing_device_name"});
+        continue;
+      }
+      for (const auto& entry : active_paths) {
+        if (entry.active &&
+            ascii_iequals(entry.source_device_name, req.device_name)) {
+          matched = &entry;
+          break;
+        }
+      }
+      if (matched == nullptr) {
+        any_failed = true;
+        plan.item_results.push_back(CcdLayoutItemResult{
+            req.device_name, req.handle, req.left, req.top,
+            CcdLayoutItemStatus::ResolveFailed, "device_not_active"});
+        continue;
+      }
+    }
+
+    const std::string resolved_name = !req.device_name.empty()
+                                          ? req.device_name
+                                          : matched->source_device_name;
+    if (!matched->has_source_mode ||
+        matched->source_mode_index == kDisplayPathModeIndexInvalid) {
+      any_failed = true;
+      plan.item_results.push_back(CcdLayoutItemResult{
+          resolved_name, req.handle, req.left, req.top,
+          CcdLayoutItemStatus::ModeMissing, "missing_source_mode"});
+      continue;
+    }
+
+    const std::string skey = ccd_source_key(matched->source);
+    auto it = desired_by_source.find(skey);
+    if (it != desired_by_source.end()) {
+      if (it->second.target_x != req.left || it->second.target_y != req.top) {
+        any_failed = true;
+        plan.item_results.push_back(CcdLayoutItemResult{
+            resolved_name, req.handle, req.left, req.top,
+            CcdLayoutItemStatus::Conflict, "conflicting_shared_source_pos"});
+        continue;
+      }
+      const bool unchanged =
+          (it->second.cur_x == req.left && it->second.cur_y == req.top);
+      plan.item_results.push_back(CcdLayoutItemResult{
+          resolved_name, req.handle, req.left, req.top,
+          unchanged ? CcdLayoutItemStatus::Unchanged
+                    : CcdLayoutItemStatus::Staged,
+          {}});
+      continue;
+    }
+
+    desired_by_source.emplace(
+        skey, DesiredSourceState{matched->source, matched->source_mode_index,
+                                 matched->pos_x, matched->pos_y, req.left,
+                                 req.top});
+    const bool unchanged =
+        (matched->pos_x == req.left && matched->pos_y == req.top);
+    plan.item_results.push_back(CcdLayoutItemResult{
+        resolved_name, req.handle, req.left, req.top,
+        unchanged ? CcdLayoutItemStatus::Unchanged
+                  : CcdLayoutItemStatus::Staged,
+        {}});
+    if (!unchanged) {
+      plan.source_updates.push_back(CcdLayoutSourceUpdate{
+          matched->source, matched->source_mode_index, req.left, req.top});
+    }
+  }
+
+  if (any_failed) {
+    plan.ok = false;
+    plan.changed = false;
+    plan.source_updates.clear();
+    return plan;
+  }
+  plan.ok = true;
+  plan.changed = !plan.source_updates.empty();
+  return plan;
+}
+
+CcdModeChangePlan plan_ccd_virtual_display_mode(
+    const std::vector<CcdModePathInfo>& active_paths,
+    const DisplayPathAddress& target, int chosen_w, int chosen_h, int chosen_hz,
+    bool want_portrait) {
+  CcdModeChangePlan plan;
+  if (target.target_id == 0 || chosen_w <= 0 || chosen_h <= 0 ||
+      chosen_hz <= 0) {
+    plan.reason = "invalid_arguments";
+    return plan;
+  }
+
+  const CcdModePathInfo* matched = nullptr;
+  std::size_t matched_idx = 0;
+  std::size_t match_count = 0;
+  for (std::size_t i = 0; i < active_paths.size(); ++i) {
+    const auto& p = active_paths[i];
+    if (!p.active) {
+      continue;
+    }
+    if (p.target == target) {
+      matched = &p;
+      matched_idx = i;
+      ++match_count;
+    }
+  }
+  if (match_count == 0 || matched == nullptr) {
+    plan.reason = "target_not_active";
+    return plan;
+  }
+  if (match_count > 1U) {
+    plan.reason = "ambiguous_target";
+    return plan;
+  }
+  if (matched->kind == DisplayPathKind::Physical) {
+    plan.rejected_physical = true;
+    plan.reason = "physical_display_rejected";
+    return plan;
+  }
+  if (matched->kind != DisplayPathKind::Virtual) {
+    plan.reason = "target_not_virtual";
+    return plan;
+  }
+  if (!matched->has_source_mode ||
+      matched->source_mode_index == kDisplayPathModeIndexInvalid) {
+    plan.reason = "missing_source_mode";
+    return plan;
+  }
+
+  const std::uint32_t long_side =
+      static_cast<std::uint32_t>(std::max(chosen_w, chosen_h));
+  const std::uint32_t short_side =
+      static_cast<std::uint32_t>(std::min(chosen_w, chosen_h));
+  const std::uint32_t target_w = want_portrait ? short_side : long_side;
+  const std::uint32_t target_h = want_portrait ? long_side : short_side;
+  const CcdRotation target_rot =
+      want_portrait ? CcdRotation::Rotate90 : CcdRotation::Identity;
+  const std::uint32_t target_hz = static_cast<std::uint32_t>(chosen_hz);
+
+  plan.ok = true;
+  plan.path_index = matched_idx;
+  plan.source_mode_index = matched->source_mode_index;
+  plan.width = target_w;
+  plan.height = target_h;
+  plan.refresh_hz = target_hz;
+  plan.rotation = target_rot;
+  plan.new_target_mode_index = kDisplayPathModeIndexInvalid;
+
+  const bool refresh_match =
+      matched->cur_refresh_den > 0 &&
+      static_cast<std::uint64_t>(matched->cur_refresh_num) ==
+          static_cast<std::uint64_t>(target_hz) *
+              static_cast<std::uint64_t>(matched->cur_refresh_den);
+  if (matched->cur_width == target_w && matched->cur_height == target_h &&
+      matched->cur_rotation == target_rot && refresh_match) {
+    plan.changed = false;
+    plan.reason = "unchanged";
+    return plan;
+  }
+  plan.changed = true;
+  plan.reason = "update";
+  return plan;
+}
+
 }  // namespace deskmate::windows
