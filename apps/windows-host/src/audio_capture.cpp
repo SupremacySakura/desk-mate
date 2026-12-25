@@ -455,6 +455,7 @@ bool AudioCapture::start(bool mute_host, PcmCallback on_pcm, ErrorCallback on_er
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   if (running_.load(std::memory_order_acquire)) {
     if (mute_host_.load(std::memory_order_acquire) == mute_host) {
+      std::lock_guard<std::mutex> cb_lock(callback_mutex_);
       on_pcm_ = std::move(on_pcm);
       on_error_ = std::move(on_error);
       return true;
@@ -484,8 +485,11 @@ bool AudioCapture::start(bool mute_host, PcmCallback on_pcm, ErrorCallback on_er
 
   stop_requested_.store(false, std::memory_order_release);
   mute_host_.store(mute_host, std::memory_order_release);
-  on_pcm_ = std::move(on_pcm);
-  on_error_ = std::move(on_error);
+  {
+    std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+    on_pcm_ = std::move(on_pcm);
+    on_error_ = std::move(on_error);
+  }
   running_.store(true, std::memory_order_release);
 
   worker_ = std::thread([this]() { worker_loop(); });
@@ -516,8 +520,13 @@ void AudioCapture::worker_loop() {
   HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &avrt_task_index);
 
   auto report_error = [this](const std::string& msg) {
-    if (on_error_) {
-      on_error_(msg);
+    ErrorCallback cb;
+    {
+      std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+      cb = on_error_;
+    }
+    if (cb) {
+      cb(msg);
     }
   };
 
@@ -669,7 +678,12 @@ void AudioCapture::worker_loop() {
         }
 
         const bool is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-        packetizer.push(data, num_frames, is_silent, on_pcm_);
+        PcmCallback pcm_cb;
+        {
+          std::lock_guard<std::mutex> cb_lock(callback_mutex_);
+          pcm_cb = on_pcm_;
+        }
+        packetizer.push(data, num_frames, is_silent, pcm_cb);
 
         capture_client->ReleaseBuffer(num_frames);
         hr = capture_client->GetNextPacketSize(&next_packet_frames);

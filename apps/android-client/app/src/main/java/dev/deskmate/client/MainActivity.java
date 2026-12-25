@@ -182,7 +182,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean micMuted = false;
     private boolean micHeadphoneHintShown = false;
     private boolean askedNotificationPermission;
-    private long nativeHandle;
+    private volatile long nativeHandle;
     private Surface surface;
     private ParcelFileDescriptor pendingDescriptor;
     private boolean started;
@@ -767,6 +767,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStart() {
         super.onStart();
+        if (lanNsdDiscovery != null && (page == UiModels.Page.HOME || page == UiModels.Page.PC_MODES)) {
+            lanNsdDiscovery.start();
+        }
         boolean liveStreaming = false;
         long liveSessionGen = 0L;
         long liveRequestGen = 0L;
@@ -795,6 +798,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         activityResumed = true;
         displayStallSince = 0L;
+        if (lanNsdDiscovery != null && (page == UiModels.Page.HOME || page == UiModels.Page.PC_MODES)) {
+            lanNsdDiscovery.start();
+        }
+        if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
+            keyboardTrackpadView.onActivated();
+        }
         syncBackgroundKeepAlive();
     }
 
@@ -810,7 +819,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayInput.cancelActiveFingers();
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
             if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
-                keyboardTrackpadView.releaseAllTouchBarModifiers();
+                keyboardTrackpadView.onDeactivated();
             }
             if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
                 drawingTabletView.onDeactivated();
@@ -828,6 +837,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     @Override
     protected void onStop() {
         if (!isChangingConfigurations()) {
+            if (lanNsdDiscovery != null) {
+                lanNsdDiscovery.stop();
+            }
             closeDisplayKeyboard(true);
             if (keyboardTrackpadView != null) {
                 keyboardTrackpadView.releaseAllTouchBarModifiers();
@@ -4673,6 +4685,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void stopSession() {
+        stopSessionForHandle(nativeHandle);
+    }
+
+    private void stopSessionForHandle(long handle) {
         closeDisplayKeyboard(true);
         defaultConnectModeController.resetSession();
         clearPendingMirrorAutoEnter();
@@ -4682,13 +4698,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         stopLocalMicCapture(false);
         displayInput.resetSession();
         hideDisplayGestureToastImmediate();
-        if (nativeHandle == 0L) return;
+        if (handle == 0L) return;
         pendingDescriptor = null;
-        NativeBridge.requestStop(nativeHandle);
+        NativeBridge.requestStop(handle);
         if (accessoryLink != null) {
             accessoryLink.close();
         }
-        NativeBridge.stop(nativeHandle);
+        NativeBridge.stop(handle);
         started = false;
     }
 
@@ -5231,8 +5247,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             lanNsdDiscovery.stop();
             lanNsdDiscovery = null;
         }
-        if (lanSessionActive && nativeHandle != 0L) {
-            NativeBridge.stopLan(nativeHandle);
+        final long handle = nativeHandle;
+        nativeHandle = 0L;
+        if (lanSessionActive && handle != 0L) {
+            NativeBridge.stopLan(handle);
             lanSessionActive = false;
         }
         hideDisplayGestureToastImmediate();
@@ -5257,17 +5275,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             displayManager.unregisterDisplayListener(displayListener);
             displayManager = null;
         }
-        if (nativeHandle != 0L) {
-            NativeBridge.setTouchEnabled(nativeHandle, false);
+        if (handle != 0L) {
+            NativeBridge.setTouchEnabled(handle, false);
         }
-        stopSession();
+        stopSessionForHandle(handle);
         if (accessoryLink != null) {
             accessoryLink.stop();
         }
-        if (nativeHandle != 0L) {
-            NativeBridge.setClipboardListener(nativeHandle, null);
-            NativeBridge.destroy(nativeHandle);
-            nativeHandle = 0L;
+        if (handle != 0L) {
+            NativeBridge.setClipboardListener(handle, null);
+            NativeBridge.destroy(handle);
         }
         super.onDestroy();
     }

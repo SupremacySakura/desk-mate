@@ -19,7 +19,46 @@ ARCH="${2:-$(uname -m)}"
 MIN_MACOS="${3:-15.0}"
 LIBUSB_VERSION="${LIBUSB_VERSION:-1.0.30}"
 LIBUSB_URL="${LIBUSB_URL:-https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2}"
+LIBUSB_SHA256="${LIBUSB_SHA256:-fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf}"
 LIBUSB_TARBALL="${LIBUSB_TARBALL:-}"
+
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
+}
+
+validate_out_prefix() {
+  local raw="$1"
+  if [[ -z "$raw" ]]; then
+    echo "error: OUT_PREFIX must not be empty" >&2
+    exit 1
+  fi
+  if [[ -e "$raw" && ( ! -d "$raw" || -L "$raw" ) ]]; then
+    echo "error: OUT_PREFIX exists and is not a real directory: $raw" >&2
+    exit 1
+  fi
+  local resolved
+  resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$raw")"
+  case "$resolved" in
+    ""|"/"|"$HOME"|"/usr"|"/usr/local"|"/opt"|"/opt/homebrew"|"/System"|"/Library"|"/Applications"|"/bin"|"/sbin"|"/etc"|"/var"|"/tmp"|"/private"|"/private/tmp"|"/private/var")
+      echo "error: refusing unsafe OUT_PREFIX: $resolved" >&2
+      exit 1
+      ;;
+  esac
+  if [[ -d "$resolved" ]]; then
+    local base
+    base="$(basename "$resolved")"
+    if [[ "$base" != *libusb* && ! -f "$resolved/.deskmate-libusb-prefix" ]]; then
+      if [[ -n "$(ls -A "$resolved" 2>/dev/null)" ]]; then
+        echo "error: refusing to remove non-empty directory without libusb name or marker: $resolved" >&2
+        exit 1
+      fi
+    fi
+  fi
+}
 
 if [[ -f "$OUT_PREFIX" ]]; then
   DYLIB="$OUT_PREFIX"
@@ -100,6 +139,14 @@ else
   curl -fL --retry 3 --retry-delay 2 "$LIBUSB_URL" -o "$TARBALL"
 fi
 
+if [[ -n "$LIBUSB_SHA256" ]]; then
+  ACTUAL_SHA256="$(sha256_of "$TARBALL")"
+  if [[ "$ACTUAL_SHA256" != "$LIBUSB_SHA256" ]]; then
+    echo "error: SHA-256 mismatch for libusb-${LIBUSB_VERSION}.tar.bz2 (expected ${LIBUSB_SHA256}, got ${ACTUAL_SHA256})" >&2
+    exit 1
+  fi
+fi
+
 tar -xjf "$TARBALL" -C "$WORK_DIR"
 SRC_DIR="$WORK_DIR/libusb-${LIBUSB_VERSION}"
 if [[ ! -x "$SRC_DIR/configure" ]]; then
@@ -107,8 +154,10 @@ if [[ ! -x "$SRC_DIR/configure" ]]; then
   exit 1
 fi
 
+validate_out_prefix "$OUT_PREFIX"
 rm -rf "$OUT_PREFIX"
 mkdir -p "$OUT_PREFIX"
+touch "$OUT_PREFIX/.deskmate-libusb-prefix"
 
 echo "Building libusb ${LIBUSB_VERSION} (arch=${ARCH}, minos=${MIN_MACOS})..."
 (

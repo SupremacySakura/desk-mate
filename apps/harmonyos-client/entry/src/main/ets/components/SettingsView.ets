@@ -2,6 +2,7 @@ import {
   CanvasGestureActivationMode
 } from '../deskmate/CanvasGestureRecognizer';
 import {
+  DEFAULT_CONNECT_MODE_RESTORE_LAST,
   DEFAULT_CONNECT_MODE_STAY_HOME,
   normalizeDefaultConnectModePreference
 } from '../deskmate/DefaultConnectModePolicy';
@@ -98,7 +99,7 @@ const ORIENTATION_PILL_OPTIONS: Array<PillOption> = [
 const DEFAULT_MODE_PILL_OPTIONS: Array<PillOption> = [
   { value: 'stay_home', label: '停留首页' },
   { value: 'extend_display', label: '扩展副屏' },
-  { value: 'last_used', label: '上次模式' }
+  { value: DEFAULT_CONNECT_MODE_RESTORE_LAST, label: '上次模式' }
 ];
 
 const APPEARANCE_PILL_OPTIONS: Array<PillOption> = [

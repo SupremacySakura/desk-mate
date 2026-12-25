@@ -311,7 +311,8 @@ class LanVideoReassembler {
                                           std::uint64_t now_us) const noexcept;
   [[nodiscard]] bool has_newer_held_frame(std::uint32_t seq) const noexcept;
   void commit_released_frame(std::uint32_t released_seq, bool is_keyframe,
-                             std::uint64_t now_us, bool& request_idr) noexcept;
+                             std::uint64_t now_us, bool& request_idr,
+                             std::uint32_t pre_cleared_held = 0) noexcept;
   void append_ready_held_frames(std::uint64_t now_us, bool force_flush_all,
                                 std::vector<LanReassembledFrame>& out,
                                 bool& request_idr);

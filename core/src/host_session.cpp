@@ -1111,7 +1111,7 @@ struct HostSession::Impl final : EndpointCore {
 
     set_negotiated_stream(NegotiatedStream{
         *prepared_profile_, config_.initial_config_id, config_.video_stream_id});
-    reset_decoder_stream(config_.video_stream_id);
+    update_decoder_stream(config_.video_stream_id);
     transition(SessionState::Streaming, std::nullopt);
     begin_liveness();
     pause_deadline_ns_.reset();
@@ -1135,9 +1135,7 @@ struct HostSession::Impl final : EndpointCore {
     } else if (next_mode != prev_mode) {
       sent_initial_idr_ = false;
       scheduler_.discard_unstarted_video_frames();
-      const std::uint32_t resume_recovery_id =
-          0x80000000U | ((++resume_idr_counter_) & 0x7FFFFFFFU);
-      scheduler_.request_idr_local_mode_recovery(resume_recovery_id);
+      scheduler_.request_idr_local_mode_recovery();
       set_capture_intent(!screen_recording_revoked_ && !display_error_);
     }
   }
@@ -1333,7 +1331,7 @@ struct HostSession::Impl final : EndpointCore {
         retired_video_stream_ids_.insert(negotiated_stream()->video_stream_id);
       }
       set_negotiated_stream(*pending_committed_stream_);
-      reset_decoder_stream(*pending_video_stream_id_);
+      update_decoder_stream(*pending_video_stream_id_);
       transition(SessionState::Streaming, std::nullopt);
       begin_liveness();
       pause_deadline_ns_.reset();
@@ -1423,7 +1421,7 @@ struct HostSession::Impl final : EndpointCore {
     pending_committed_stream_.reset();
     scheduler_.discard_pending_video_frames();
     if (negotiated_stream().has_value()) {
-      reset_decoder_stream(negotiated_stream()->video_stream_id);
+      update_decoder_stream(negotiated_stream()->video_stream_id);
       sent_initial_idr_ = false;
     }
     transition(reconfiguration_return_state_, std::nullopt);
@@ -1671,7 +1669,6 @@ struct HostSession::Impl final : EndpointCore {
   bool mirror_available_{true};
   StreamQualityMessage stream_quality_{};
   std::uint64_t stream_quality_revision_{};
-  std::uint32_t resume_idr_counter_{};
   std::optional<CapabilitySet> peer_capabilities_;
   ClientPlatform peer_platform_{ClientPlatform::Unknown};
   std::optional<StreamProfile> prepared_profile_;

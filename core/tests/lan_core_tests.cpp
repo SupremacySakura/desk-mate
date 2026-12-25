@@ -2124,6 +2124,41 @@ void test_lan_reorder_grace_window() {
     CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
   }
 
+  // 5) Keyframe evicting complete held P-frames in reorder_grace_us mode must
+  //    NOT miscount those complete held frames as unrecoverable_frames.
+  {
+    LanVideoReassembler rx(key, 0x12345678U, 9, 1);
+    rx.set_reorder_grace_us(kDefaultLanReorderGraceUs);
+    const std::vector<std::uint8_t> init_idr(800, 0x10);
+    const std::vector<std::uint8_t> p1(4000, 0x20);
+    const std::vector<std::uint8_t> p2(900, 0x30);
+    const std::vector<std::uint8_t> p3(900, 0x40);
+    const std::vector<std::uint8_t> fresh_idr(800, 0x50);
+
+    const auto f0 = tx.fragment_and_encrypt(init_idr, 50, 50000, true, false, 0,
+                                            LanFecMode::Off);
+    const auto f1 = tx.fragment_and_encrypt(p1, 51, 51000, false, false, 0,
+                                            LanFecMode::Off);
+    const auto f2 = tx.fragment_and_encrypt(p2, 52, 52000, false, false, 0,
+                                            LanFecMode::Off);
+    const auto f3 = tx.fragment_and_encrypt(p3, 53, 53000, false, false, 0,
+                                            LanFecMode::Off);
+    const auto f4 = tx.fragment_and_encrypt(fresh_idr, 54, 54000, true, true, 0,
+                                            LanFecMode::Off);
+
+    // Retire seq 50 cleanly so last_retired_seq_ = 50.
+    CHECK(rx.feed_datagram(f0.datagrams[0], 50000).frame.has_value());
+    // Leave seq 51 incomplete; complete seq 52 and 53 so they enter held_frames_.
+    CHECK(!rx.feed_datagram(f1.datagrams[0], 51000).frame.has_value());
+    CHECK(!rx.feed_datagram(f2.datagrams[0], 52000).frame.has_value());
+    CHECK(!rx.feed_datagram(f3.datagrams[0], 53000).frame.has_value());
+    // Keyframe seq 54 arrives: gap=3 (51,52,53), cleared_held=2 (52,53),
+    // incomplete slot=1 (51) => ONLY 1 unrecoverable frame (51), NOT 3!
+    const auto rk = rx.feed_datagram(f4.datagrams[0], 54000);
+    CHECK_EQ(rk.status, LanReassembleStatus::Completed);
+    CHECK_EQ(rx.stats().unrecoverable_frames, 1U);
+  }
+
   // 5) Full hold queue (3 held frames) emits strictly in ascending order.
   {
     LanVideoReassembler rx(key, 0x12345678U, 9, 1);
@@ -2303,8 +2338,9 @@ void test_handshake_final_flush_and_no_steal_read() {
   const auto host_kb = make_keys(0x33);
   const auto dev_kb = make_keys(0x88);
 
-  // 1) Mode A (FirstPairPin): host's final PairProof is throttled to 1..3B
-  //    with alternating WouldBlock while device's PairProof arrives first.
+  // 1) Mode A (FirstPairPin): client proves first; host emits ONLY PairHello
+  //    (69B) until device PairProof arrives and verifies, and then host's
+  //    final PairProof (124B) is throttled to 1..3B with alternating WouldBlock.
   {
     MemoryPipe pipe;
     auto raw_h = pipe.end_a();
@@ -2341,29 +2377,45 @@ void test_handshake_final_flush_and_no_steal_read() {
     h.start();
     d.start();
 
-    // Device sends PairHello (69 bytes), Host receives it and queues
-    // Host PairHello (69B) + Host PairProof (124B). Pump until Device has
-    // received Host PairHello and sent its PairProof, while Host still has
-    // un-flushed PairProof bytes.
+    // Device sends PairHello (69 bytes). Host MUST respond with ONLY PairHello
+    // (69 bytes) and wait for Device's PairProof before emitting Host PairProof.
     d.pump();
-    bool host_saw_dev_proof_while_flushing = false;
+    for (int step = 0; step < 100 && host_io.total_written() < 69U; ++step) {
+      h.pump();
+    }
+    CHECK_EQ(host_io.total_written(), 69U);
+    // Extra host pumps without Device PairProof must not emit more bytes.
+    h.pump();
+    h.pump();
+    CHECK_EQ(host_io.total_written(), 69U);
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    CHECK(!h.session_keys().has_value());
+
+    // Now pump Device so it reads Host PairHello and emits its PairProof.
+    d.pump();
+    CHECK(dev_io.total_written() > 69U);
+
+    // Host verifies Device PairProof, queues Host PairProof (124B), and enters
+    // FlushFinalTx while trickling bytes out.
+    h.pump();
+    CHECK(pipe.b_to_a.empty());
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    CHECK(!h.session_keys().has_value());
+
+    host_io.set_track_reads(true);
     int flush_in_progress_pumps = 0;
     for (int step = 0; step < 500; ++step) {
-      h.pump();
-      d.pump();
-      if (dev_io.total_written() > 69U && pipe.b_to_a.empty() &&
-          h.state() == LanHandshakeState::InProgress) {
-        host_saw_dev_proof_while_flushing = true;
-        host_io.set_track_reads(true);
-        CHECK(!h.session_keys().has_value());
+      if (h.state() == LanHandshakeState::InProgress &&
+          !h.session_keys().has_value()) {
         ++flush_in_progress_pumps;
       }
+      h.pump();
+      d.pump();
       if (h.state() == LanHandshakeState::Completed &&
           d.state() == LanHandshakeState::Completed) {
         break;
       }
     }
-    CHECK(host_saw_dev_proof_while_flushing);
     CHECK(flush_in_progress_pumps > 5);
     // During FlushFinalTx, host must NEVER call io.read().
     CHECK_EQ(host_io.tracked_read_calls(), 0U);
@@ -2395,10 +2447,9 @@ void test_handshake_final_flush_and_no_steal_read() {
                      msg.end()));
   }
 
-  // 2) Mode B (TrustedReconnect): host's ReconnectAck is throttled to 1..3B
-  //    with alternating WouldBlock. Verify InProgress + empty session_keys
-  //    until all ReconnectAck bytes are flushed, zero read() calls during
-  //    FlushFinalTx, and clean decryption of Device's immediate ciphertext.
+  // 2) Mode B (TrustedReconnect v3): host's ReconnectAck is throttled to 1..3B
+  //    and host MUST stay InProgress until BOTH ReconnectAck is flushed AND
+  //    client's ReconnectConfirm (0x05) is received and verified.
   {
     MemoryPipe pipe;
     auto raw_h = pipe.end_a();
@@ -2453,42 +2504,51 @@ void test_handshake_final_flush_and_no_steal_read() {
     constexpr std::size_t kExpectedAckBytes = 173U;
     CHECK(host_io.total_written() < kExpectedAckBytes);
 
-    // Verify zero read() calls while flushing ReconnectAck.
-    host_io.set_track_reads(true);
-    int in_progress_steps = 0;
-    for (int step = 0; step < 500 && h.state() != LanHandshakeState::Completed;
+    // Finish flushing ReconnectAck WITHOUT pumping Device yet: Host MUST
+    // remain InProgress waiting for ReconnectConfirm (0x05).
+    for (int step = 0; step < 500 && host_io.total_written() < kExpectedAckBytes;
          ++step) {
-      if (host_io.total_written() < kExpectedAckBytes) {
-        CHECK_EQ(h.state(), LanHandshakeState::InProgress);
-        CHECK(!h.session_keys().has_value());
-        ++in_progress_steps;
-      }
+      CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+      CHECK(!h.session_keys().has_value());
       h.pump();
+    }
+    CHECK_EQ(host_io.total_written(), kExpectedAckBytes);
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    CHECK(!h.session_keys().has_value());
+
+    // Device reads ReconnectAck, sends ReconnectConfirm (36B), and completes.
+    // Throttle Device's ReconnectConfirm to verify Device waits for full flush.
+    dev_io.set_throttle_writes(true);
+    d.pump();
+    CHECK_EQ(d.state(), LanHandshakeState::InProgress);
+    CHECK(!d.session_keys().has_value());
+    dev_io.set_track_reads(true);
+    for (int step = 0; step < 200 && d.state() != LanHandshakeState::Completed;
+         ++step) {
       d.pump();
     }
-    CHECK(in_progress_steps > 20);
-    CHECK_EQ(host_io.total_written(), kExpectedAckBytes);
-    CHECK_EQ(host_io.tracked_read_calls(), 0U);
-    CHECK_EQ(h.state(), LanHandshakeState::Completed);
-    CHECK(h.session_keys().has_value());
-
-    // Device finishes reading ReconnectAck and immediately writes first
-    // EncryptedByteIo ciphertext record.
-    d.pump();
+    CHECK_EQ(dev_io.tracked_read_calls(), 0U);
     CHECK_EQ(d.state(), LanHandshakeState::Completed);
     CHECK(d.session_keys().has_value());
 
+    // Device immediately writes first EncryptedByteIo ciphertext record.
     const auto& dkeys = *d.session_keys();
-    const auto& hkeys = *h.session_keys();
     EncryptedByteIo enc_d(raw_d, dkeys.k_tcp_c2h, dkeys.k_tcp_h2c,
                           dkeys.session_nonce);
-    EncryptedByteIo enc_h(raw_h, hkeys.k_tcp_h2c, hkeys.k_tcp_c2h,
-                          hkeys.session_nonce);
-
     const auto msg = as_bytes("mode-b-first-encrypted-record");
     const auto wr = enc_d.write(msg);
     CHECK_EQ(wr.status, IoStatus::Ok);
     CHECK_EQ(wr.bytes, msg.size());
+
+    // Host receives ReconnectConfirm, completes without stealing ciphertext.
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Completed);
+    CHECK(h.session_keys().has_value());
+
+    const auto& hkeys = *h.session_keys();
+    EncryptedByteIo enc_h(raw_h, hkeys.k_tcp_h2c, hkeys.k_tcp_c2h,
+                          hkeys.session_nonce);
 
     // Verify EncryptedByteIo decrypts the immediate post-handshake record.
     std::array<std::uint8_t, 64> out{};
@@ -2525,6 +2585,330 @@ void test_handshake_final_flush_and_no_steal_read() {
   }
 }
 
+void test_first_pair_pin_client_first_and_guard_bypasses() {
+  const auto host_kb = make_keys(0x19);
+  const auto dev_kb = make_keys(0x59);
+  ManualClock clock;
+  PinAttemptGuard guard(clock);
+
+  auto make_host_cfg = [&]() {
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::FirstPairPin;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "HostMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.pin = "482913";
+    hc.pbkdf2_iterations = 200;
+    hc.pin_guard = &guard;
+    return hc;
+  };
+  auto make_dev_cfg = [&](std::string pin) {
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::FirstPairPin;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "Tab";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.pin = std::move(pin);
+    dc.pbkdf2_iterations = 200;
+    return dc;
+  };
+
+  // 1) Host MUST emit only PairHello (69B) and NO PairProof before Client proves.
+  //    Disconnecting after PairHello MUST increment failure count (IoError).
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg("000000"));
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    CHECK_EQ(pipe.a_to_b.size(), 69U);  // ONLY PairHello, zero PairProof bytes
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    pipe.closed = true;
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::IoError);
+    CHECK_EQ(guard.failed_attempts(), 1U);
+  }
+
+  // 2) Short / malformed PairProof after PairHello increments failure count.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg("000000"));
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    CHECK_EQ(pipe.a_to_b.size(), 69U);
+    // Inject truncated PairProof frame (len=5, type=0x02, 4 junk bytes).
+    const std::uint8_t bad_proof[] = {0x05, 0x00, 0x02, 0xAA, 0xBB, 0xCC, 0xDD};
+    pipe.b_to_a.insert(pipe.b_to_a.end(), std::begin(bad_proof),
+                       std::end(bad_proof));
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::MalformedMessage);
+    CHECK_EQ(guard.failed_attempts(), 2U);
+  }
+
+  // 3) Timeout abort after PairHello increments failure count.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg("000000"));
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    h.abort(LanHandshakeError::Timeout);
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::Timeout);
+    CHECK_EQ(guard.failed_attempts(), 3U);
+  }
+
+  // 4) cancel_pin_session() (PIN refresh) must NOT charge failure count.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg("000000"));
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    h.cancel_pin_session();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(guard.failed_attempts(), 3U);
+  }
+
+  // 5) Wrong PairProof + another wrong PairProof reach lockout (5 total).
+  for (int i = 0; i < 2; ++i) {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg("999999"));
+    h.start();
+    d.start();
+    pump_handshakes(h, d);
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::AuthenticationFailed);
+  }
+  CHECK_EQ(guard.failed_attempts(), 5U);
+  CHECK(guard.is_locked_out());
+  CHECK(guard.pin_invalidated());
+  CHECK(!guard.can_attempt());
+
+  // 6) Verified PIN followed by write error while flushing Host PairProof must
+  //    NOT increment failure count (settled on record_success()).
+  clock.advance_ns(kPinCooldownNs + 1'000'000ULL);
+  guard.reset_for_new_pin();
+  {
+    MemoryPipe pipe;
+    auto raw_h = pipe.end_a();
+    auto raw_d = pipe.end_b();
+    TrickleWouldBlockIo host_io(raw_h, false);
+    LanHandshake h(host_io, make_host_cfg());
+    LanHandshake d(raw_d, make_dev_cfg("482913"));
+    h.start();
+    d.start();
+    d.pump();  // Device sends PairHello
+    h.pump();  // Host sends PairHello
+    d.pump();  // Device reads PairHello, sends valid PairProof
+    host_io.set_throttle_writes(true);
+    h.pump();  // Host verifies PairProof (record_success), queues Host PairProof
+    CHECK_EQ(guard.failed_attempts(), 0U);
+    pipe.closed = true;
+    h.pump();  // Fails flushing Host PairProof
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::IoError);
+    CHECK_EQ(guard.failed_attempts(), 0U);
+  }
+}
+
+void test_trusted_reconnect_replay_and_metadata_tampering() {
+  const auto host_kb = make_keys(0x2A);
+  const auto dev_kb = make_keys(0x6A);
+
+  auto make_host_cfg = [&]() {
+    LanHandshakeConfig hc;
+    hc.role = LanHandshakeRole::Host;
+    hc.mode = LanHandshakeMode::TrustedReconnect;
+    hc.ed25519_seed = host_kb.ed_seed;
+    hc.ed25519_public = host_kb.ed_pub;
+    hc.ephemeral_x25519_private = host_kb.x_priv;
+    hc.random_nonce = host_kb.nonce;
+    hc.device_name = "MyMac";
+    hc.platform = ClientPlatform::MacOS;
+    hc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), dev_kb.ed_pub.begin());
+        };
+    return hc;
+  };
+  auto make_dev_cfg = [&]() {
+    LanHandshakeConfig dc;
+    dc.role = LanHandshakeRole::Device;
+    dc.mode = LanHandshakeMode::TrustedReconnect;
+    dc.ed25519_seed = dev_kb.ed_seed;
+    dc.ed25519_public = dev_kb.ed_pub;
+    dc.ephemeral_x25519_private = dev_kb.x_priv;
+    dc.random_nonce = dev_kb.nonce;
+    dc.device_name = "MatePad";
+    dc.platform = ClientPlatform::HarmonyOS;
+    dc.trust_verifier =
+        [&](std::span<const std::uint8_t, kEd25519PublicKeySize> pub) {
+          return std::equal(pub.begin(), pub.end(), host_kb.ed_pub.begin());
+        };
+    return dc;
+  };
+
+  // Capture a genuine ReconnectHello frame.
+  std::vector<std::uint8_t> captured_hello;
+  {
+    MemoryPipe pipe;
+    auto io_d = pipe.end_b();
+    LanHandshake d(io_d, make_dev_cfg());
+    d.start();
+    d.pump();
+    captured_hello.assign(pipe.b_to_a.begin(), pipe.b_to_a.end());
+    CHECK(captured_hello.size() > 166U);
+  }
+
+  // 1) Replay ReconnectHello WITHOUT ReconnectConfirm -> Host MUST NOT complete.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    LanHandshake h(io_h, make_host_cfg());
+    h.start();
+    pipe.b_to_a.insert(pipe.b_to_a.end(), captured_hello.begin(),
+                       captured_hello.end());
+    h.pump();
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::InProgress);
+    CHECK(!h.session_keys().has_value());
+    CHECK(!pipe.a_to_b.empty());  // Host sent ReconnectAck
+
+    // Inject bogus ReconnectConfirm (0x05) with flipped tag -> AuthenticationFailed.
+    std::vector<std::uint8_t> bad_confirm(2 + 1 + 1 + kSha256DigestSize, 0);
+    bad_confirm[0] = static_cast<std::uint8_t>(1 + 1 + kSha256DigestSize);
+    bad_confirm[1] = 0;
+    bad_confirm[2] = 0x05;
+    bad_confirm[3] = kLanHandshakeVersion;
+    bad_confirm[4] = 0xFF;
+    pipe.b_to_a.insert(pipe.b_to_a.end(), bad_confirm.begin(),
+                       bad_confirm.end());
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::AuthenticationFailed);
+    CHECK(!h.session_keys().has_value());
+  }
+
+  // 2) Tamper device_name in ReconnectHello -> AuthenticationFailed.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    LanHandshake h(io_h, make_host_cfg());
+    h.start();
+    auto tampered = captured_hello;
+    tampered.back() ^= 0x01;
+    pipe.b_to_a.insert(pipe.b_to_a.end(), tampered.begin(), tampered.end());
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::AuthenticationFailed);
+  }
+
+  // 3) Tamper platform byte in ReconnectHello -> AuthenticationFailed.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    LanHandshake h(io_h, make_host_cfg());
+    h.start();
+    auto tampered = captured_hello;
+    // Frame header: 2B len + 1B type + 161B offset = 164.
+    tampered[164] ^= 0x01;
+    pipe.b_to_a.insert(pipe.b_to_a.end(), tampered.begin(), tampered.end());
+    h.pump();
+    CHECK_EQ(h.state(), LanHandshakeState::Failed);
+    CHECK_EQ(h.error(), LanHandshakeError::AuthenticationFailed);
+  }
+
+  // 4) Tamper device_name in ReconnectAck -> Device fails AuthenticationFailed.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg());
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    CHECK(!pipe.a_to_b.empty());
+    pipe.a_to_b.back() ^= 0x01;
+    d.pump();
+    CHECK_EQ(d.state(), LanHandshakeState::Failed);
+    CHECK_EQ(d.error(), LanHandshakeError::AuthenticationFailed);
+  }
+
+  // 5) Tamper platform byte in ReconnectAck -> Device fails AuthenticationFailed.
+  {
+    MemoryPipe pipe;
+    auto io_h = pipe.end_a();
+    auto io_d = pipe.end_b();
+    LanHandshake h(io_h, make_host_cfg());
+    LanHandshake d(io_d, make_dev_cfg());
+    h.start();
+    d.start();
+    d.pump();
+    h.pump();
+    CHECK(pipe.a_to_b.size() > 164U);
+    pipe.a_to_b[164] ^= 0x01;
+    d.pump();
+    CHECK_EQ(d.state(), LanHandshakeState::Failed);
+    CHECK_EQ(d.error(), LanHandshakeError::AuthenticationFailed);
+  }
+}
+
+void test_sha_empty_update_and_recovery_id_hygiene() {
+  // Empty span updates must be safe under UBSan (no memcpy(dst, nullptr, 0)).
+  Sha256 s256;
+  s256.update(std::span<const std::uint8_t>{});
+  CHECK(s256.finalize() == sha256(std::span<const std::uint8_t>{}));
+  Sha512 s512;
+  s512.update(std::span<const std::uint8_t>{});
+  CHECK(s512.finalize() == sha512(std::span<const std::uint8_t>{}));
+
+  // High-bit unsolicited recovery IDs must not push DeviceRecoveryGate into
+  // the 0x80000000+ namespace.
+  ManualClock clock;
+  DeviceRecoveryGate gate(clock);
+  gate.accept_unsolicited_recovery(0x80000001U);
+  CHECK(gate.begin_recovery());
+  CHECK_EQ(gate.recovery_id().value_or(0U), 1U);
+  // Low-bit unsolicited IDs still advance last_recovery_id_ normally.
+  gate.reset();
+  gate.accept_unsolicited_recovery(10U);
+  CHECK(gate.begin_recovery());
+  CHECK_EQ(gate.recovery_id().value_or(0U), 11U);
+}
+
 }  // namespace
 
 int main() {
@@ -2541,6 +2925,12 @@ int main() {
       {"handshake_and_pin_guard", test_handshake_and_pin_guard},
       {"handshake_final_flush_and_no_steal_read",
        test_handshake_final_flush_and_no_steal_read},
+      {"first_pair_pin_client_first_and_guard_bypasses",
+       test_first_pair_pin_client_first_and_guard_bypasses},
+      {"trusted_reconnect_replay_and_metadata_tampering",
+       test_trusted_reconnect_replay_and_metadata_tampering},
+      {"sha_empty_update_and_recovery_id_hygiene",
+       test_sha_empty_update_and_recovery_id_hygiene},
       {"encrypted_byte_io_and_full_session",
        test_encrypted_byte_io_and_full_session},
       {"rs_fec_and_policy", test_rs_fec_and_policy},

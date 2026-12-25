@@ -76,15 +76,16 @@ void FdByteIo::note_poll_revents(std::uint32_t revents)
     // out of the kernel are served from the staging buffer without touching the
     // descriptor, so a permit granted while staging is non-empty would survive
     // into the next read() and block it on an already-drained message.
-    if ((revents & 0x01U) != 0 && staged_offset_ == staged_length_) {
+    if ((revents & static_cast<std::uint32_t>(POLLIN)) != 0 &&
+        staged_offset_ == staged_length_) {
         read_permits_.store(1);
     }
     std::lock_guard lock(mutex_);
     stats_.last_poll_revents = revents;
-    if ((revents & 0x20U) != 0) {  // POLLHUP
+    if ((revents & static_cast<std::uint32_t>(POLLHUP | POLLERR | POLLNVAL)) != 0) {
         ++stats_.poll_hangups;
+        hung_up_.store(true);
     }
-    hung_up_.store((revents & 0x20U) != 0);
 }
 
 namespace {

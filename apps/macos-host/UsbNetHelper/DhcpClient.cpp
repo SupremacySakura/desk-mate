@@ -283,6 +283,97 @@ bool parse_ipv4_be(const std::string &text, std::uint32_t &ip_be_out) {
   return true;
 }
 
+int ipv4_netmask_prefix_length(std::uint32_t netmask_be) {
+  if (netmask_be == 0u) {
+    return 0;
+  }
+  // A contiguous mask has all 1s in the MSB followed by all 0s in the LSB.
+  // Inverting gives 0...01...1, so (inv & (inv + 1)) == 0.
+  const std::uint32_t inv = ~netmask_be;
+  if ((inv & (inv + 1u)) != 0u) {
+    return -1;
+  }
+  int prefix = 0;
+  std::uint32_t m = netmask_be;
+  while ((m & 0x80000000u) != 0u) {
+    ++prefix;
+    m <<= 1;
+  }
+  return prefix;
+}
+
+namespace {
+
+bool is_allowed_private_unicast_ipv4(std::uint32_t ip_be) {
+  const std::uint32_t first = (ip_be >> 24) & 0xFFu;
+  const std::uint32_t second = (ip_be >> 16) & 0xFFu;
+  // RFC 1918: 10.0.0.0/8
+  if (first == 10u) {
+    return true;
+  }
+  // RFC 1918: 172.16.0.0/12
+  if (first == 172u && second >= 16u && second <= 31u) {
+    return true;
+  }
+  // RFC 1918: 192.168.0.0/16
+  if (first == 192u && second == 168u) {
+    return true;
+  }
+  // RFC 3927: 169.254.0.0/16 (link-local)
+  if (first == 169u && second == 254u) {
+    return true;
+  }
+  // RFC 6598: 100.64.0.0/10 (carrier-grade NAT / shared address space)
+  if (first == 100u && second >= 64u && second <= 127u) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool validate_direct_ipv4_lease(std::uint32_t ip_be, std::uint32_t netmask_be,
+                                const std::vector<Ipv4Subnet> &existing_subnets,
+                                std::string &error_out) {
+  error_out.clear();
+  const int prefix = ipv4_netmask_prefix_length(netmask_be);
+  if (prefix < 0) {
+    error_out = "non-contiguous IPv4 netmask";
+    return false;
+  }
+  if (prefix < 16 || prefix > 30) {
+    error_out = "IPv4 netmask prefix /" + std::to_string(prefix) +
+                " outside allowed /16../30 range";
+    return false;
+  }
+  if (!is_allowed_private_unicast_ipv4(ip_be)) {
+    error_out = "IPv4 address " + format_ipv4_be(ip_be) +
+                " is not in an allowed private/link-local range";
+    return false;
+  }
+  const std::uint32_t network = ip_be & netmask_be;
+  const std::uint32_t broadcast = network | (~netmask_be);
+  if (ip_be == network || ip_be == broadcast) {
+    error_out = "IPv4 address " + format_ipv4_be(ip_be) +
+                " must not be the subnet network or broadcast address";
+    return false;
+  }
+  for (const auto &existing : existing_subnets) {
+    if (ipv4_netmask_prefix_length(existing.netmask_be) < 0 ||
+        existing.netmask_be == 0u) {
+      continue;
+    }
+    const std::uint32_t common_mask = netmask_be & existing.netmask_be;
+    if ((ip_be & common_mask) == (existing.ip_be & common_mask)) {
+      error_out = "DHCP subnet " + format_ipv4_be(network) + "/" +
+                  std::to_string(prefix) + " overlaps existing interface " +
+                  format_ipv4_be(existing.ip_be);
+      return false;
+    }
+  }
+  return true;
+}
+
 std::string DhcpLease::ip_string() const {
   return ip_be == 0u ? std::string{} : format_ipv4_be(ip_be);
 }
@@ -628,11 +719,17 @@ DhcpAction DhcpClient::on_ethernet_frame(std::span<const std::uint8_t> frame,
     if (pkt.yiaddr_be == 0u) {
       return action;
     }
+    const std::uint32_t candidate_mask =
+        pkt.subnet_mask_be != 0u ? pkt.subnet_mask_be : 0xFFFFFF00u;
+    std::string lease_err;
+    if (!validate_direct_ipv4_lease(pkt.yiaddr_be, candidate_mask, {},
+                                    lease_err)) {
+      return action;
+    }
     offered_ip_be_ = pkt.yiaddr_be;
     offered_server_id_be_ =
         pkt.server_id_be != 0u ? pkt.server_id_be : pkt.siaddr_be;
-    offered_netmask_be_ =
-        pkt.subnet_mask_be != 0u ? pkt.subnet_mask_be : 0xFFFFFF00u;
+    offered_netmask_be_ = candidate_mask;
     offered_router_be_ = pkt.router_be;
     offered_server_mac_ = pkt.src_mac;
     state_ = DhcpState::Requesting;
@@ -649,13 +746,18 @@ DhcpAction DhcpClient::on_ethernet_frame(std::span<const std::uint8_t> frame,
     if (pkt.yiaddr_be == 0u) {
       return action;
     }
+    const std::uint32_t candidate_mask =
+        pkt.subnet_mask_be != 0u
+            ? pkt.subnet_mask_be
+            : (offered_netmask_be_ != 0u ? offered_netmask_be_ : 0xFFFFFF00u);
+    std::string lease_err;
+    if (!validate_direct_ipv4_lease(pkt.yiaddr_be, candidate_mask, {},
+                                    lease_err)) {
+      return action;
+    }
     DhcpLease new_lease;
     new_lease.ip_be = pkt.yiaddr_be;
-    new_lease.netmask_be = pkt.subnet_mask_be != 0u
-                               ? pkt.subnet_mask_be
-                               : (offered_netmask_be_ != 0u
-                                      ? offered_netmask_be_
-                                      : 0xFFFFFF00u);
+    new_lease.netmask_be = candidate_mask;
     new_lease.router_be =
         pkt.router_be != 0u ? pkt.router_be : offered_router_be_;
     new_lease.server_id_be = pkt.server_id_be != 0u

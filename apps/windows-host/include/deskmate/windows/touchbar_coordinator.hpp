@@ -11,10 +11,31 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace deskmate::windows {
+
+struct TouchBarLinkPolicy {
+  bool allow_input{true};
+  bool allow_clipboard_write{true};
+  bool screen_locked{false};
+  bool lan_silenced{false};
+};
+
+// Pure policy check enforced before executing any Touch Bar reverse action.
+[[nodiscard]] bool is_touchbar_action_allowed(
+    deskmate::protocol::TouchBarActionKind kind,
+    const TouchBarLinkPolicy& policy) noexcept;
+
+// Validates and normalizes album art URLs: upgrades http://*.music.126.net to
+// https://, enforces HTTPS, and restricts host to the album-art allowlist
+// (music.126.net, *.music.126.net, y.gtimg.cn). Returns empty if rejected.
+[[nodiscard]] std::string validate_touchbar_cover_url(std::string_view url);
+
+// Returns true when `albummid` matches ^[A-Za-z0-9_-]{1,64}$.
+[[nodiscard]] bool is_valid_qq_album_mid(std::string_view albummid) noexcept;
 
 // Coordinates Windows-side Touch Bar collectors (SMTC universal media watcher,
 // multi-source synced lyrics, 64x64 album art + accent color, foreground app +
@@ -29,6 +50,7 @@ class TouchBarCoordinator {
   using SendFn = std::function<void(deskmate::protocol::ControlOpcode,
                                     std::vector<std::uint8_t>)>;
   using SpectrumInterestCallback = std::function<void()>;
+  using ClipboardWriteCallback = std::function<void(const std::string& utf8)>;
 
   TouchBarCoordinator();
   ~TouchBarCoordinator();
@@ -37,10 +59,12 @@ class TouchBarCoordinator {
   TouchBarCoordinator& operator=(const TouchBarCoordinator&) = delete;
 
   void set_spectrum_interest_callback(SpectrumInterestCallback cb);
+  void set_clipboard_write_callback(ClipboardWriteCallback cb);
 
   void handle_incoming(std::uint64_t link_id,
                        const deskmate::protocol::ReceivedTouchBarMessage& msg,
-                       const SendFn& send);
+                       const SendFn& send,
+                       const TouchBarLinkPolicy& policy = {});
 
   void tick(std::uint64_t link_id, const SendFn& send);
 

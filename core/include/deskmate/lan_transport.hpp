@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -18,7 +19,7 @@
 
 namespace deskmate::lan {
 
-inline constexpr std::uint8_t kLanHandshakeVersion = 2;
+inline constexpr std::uint8_t kLanHandshakeVersion = 3;
 inline constexpr std::uint32_t kDefaultPinPbkdf2Iterations = 100'000U;
 inline constexpr std::uint32_t kPinMaxConsecutiveFailures = 5U;
 inline constexpr std::uint64_t kPinCooldownNs = 30'000'000'000ULL;
@@ -37,10 +38,8 @@ class PinAttemptGuard {
 
   [[nodiscard]] bool can_attempt() const noexcept;
   [[nodiscard]] bool is_locked_out() const noexcept;
-  [[nodiscard]] bool pin_invalidated() const noexcept { return pin_invalidated_; }
-  [[nodiscard]] std::uint32_t failed_attempts() const noexcept {
-    return failed_attempts_;
-  }
+  [[nodiscard]] bool pin_invalidated() const noexcept;
+  [[nodiscard]] std::uint32_t failed_attempts() const noexcept;
   [[nodiscard]] std::uint64_t cooldown_remaining_ns() const noexcept;
 
   // Returns true if this failure triggered lockout / PIN invalidation.
@@ -49,6 +48,7 @@ class PinAttemptGuard {
   void reset_for_new_pin() noexcept;
 
  private:
+  mutable std::mutex mutex_;
   deskmate::protocol::MonotonicClock& clock_;
   std::uint32_t max_failures_;
   std::uint64_t cooldown_ns_;
@@ -85,6 +85,7 @@ enum class LanHandshakeError : std::uint8_t {
   AuthenticationFailed = 6,
   UntrustedPeer = 7,
   PinLockedOut = 8,
+  Timeout = 9,
 };
 
 struct LanPeerIdentity {
@@ -137,6 +138,13 @@ struct LanHandshakeConfig {
   // Mode TrustedReconnect:
   std::function<bool(std::span<const std::uint8_t, kEd25519PublicKeySize>)>
       trust_verifier;
+
+  ~LanHandshakeConfig() noexcept;
+  LanHandshakeConfig() = default;
+  LanHandshakeConfig(const LanHandshakeConfig&) = default;
+  LanHandshakeConfig& operator=(const LanHandshakeConfig&) = default;
+  LanHandshakeConfig(LanHandshakeConfig&&) noexcept = default;
+  LanHandshakeConfig& operator=(LanHandshakeConfig&&) noexcept = default;
 };
 
 // Pure ByteIo-driven, non-blocking mutual-authentication handshake state machine.
@@ -150,6 +158,13 @@ class LanHandshake {
 
   void start();
   void pump();
+  // Explicitly aborts an in-progress handshake (e.g. server-side timeout).
+  // For Host FirstPairPin after PairHello was sent, this charges PinAttemptGuard
+  // once unless already settled or cancelled for PIN refresh.
+  void abort(LanHandshakeError err = LanHandshakeError::IoError) noexcept;
+  // Cancels an in-progress FirstPairPin handshake due to a host-side PIN
+  // refresh without charging the new PIN's PinAttemptGuard.
+  void cancel_pin_session() noexcept;
 
   [[nodiscard]] LanHandshakeState state() const noexcept { return state_; }
   [[nodiscard]] LanHandshakeError error() const noexcept { return error_; }
@@ -165,12 +180,14 @@ class LanHandshake {
     WaitPeerProof,
     WaitReconnectHello,
     WaitReconnectAck,
+    WaitReconnectConfirm,
     FlushFinalTx,
     Done,
   };
 
   bool queue_frame(std::uint8_t msg_type,
                    std::span<const std::uint8_t> body);
+  bool queue_local_pair_proof();
   bool flush_tx();
   bool read_next_frame(std::uint8_t& out_type, std::vector<std::uint8_t>& out_body);
   void fail(LanHandshakeError err) noexcept;
@@ -181,6 +198,7 @@ class LanHandshake {
   void begin_reconnect_device();
   void handle_reconnect_hello(std::span<const std::uint8_t> body);
   void handle_reconnect_ack(std::span<const std::uint8_t> body);
+  void handle_reconnect_confirm(std::span<const std::uint8_t> body);
 
   bool compute_first_pair_k_auth(
       std::span<const std::uint8_t, kX25519KeySize> shared,
@@ -196,6 +214,8 @@ class LanHandshake {
   LanHandshakeState state_{LanHandshakeState::Idle};
   LanHandshakeError error_{LanHandshakeError::None};
   Step step_{Step::Idle};
+  bool host_pair_hello_sent_{false};
+  bool pin_attempt_settled_{false};
 
   std::array<std::uint8_t, kX25519KeySize> local_eph_pub_{};
   std::array<std::uint8_t, kX25519KeySize> peer_eph_pub_{};
@@ -203,6 +223,9 @@ class LanHandshake {
   std::array<std::uint8_t, kX25519KeySize> shared_secret_{};
   std::array<std::uint8_t, kSha256DigestSize> th1_{};
   std::array<std::uint8_t, kAeadKeySize> k_auth_{};
+  std::array<std::uint8_t, kSha256DigestSize> pending_reconnect_th_{};
+  std::array<std::uint8_t, kSha256DigestSize> expected_confirm_tag_{};
+  std::optional<LanPeerIdentity> pending_reconnect_peer_;
 
   std::vector<std::uint8_t> tx_buf_;
   std::size_t tx_offset_{0};

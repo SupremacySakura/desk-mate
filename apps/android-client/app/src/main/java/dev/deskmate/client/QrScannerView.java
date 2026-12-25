@@ -71,11 +71,13 @@ final class QrScannerView extends FrameLayout {
     private LinearLayout statusPill;
     private final TextView statusText;
 
+    private final Object cameraLock = new Object();
     private HandlerThread camThread;
     private Handler camHandler;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
+    private Surface previewSurface;
     private Size previewSize = new Size(1280, 720);
     private Size analysisSize = new Size(1280, 720);
     private int sensorOrientation = 90;
@@ -125,6 +127,7 @@ final class QrScannerView extends FrameLayout {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                teardownCameraSession();
                 return true;
             }
 
@@ -299,7 +302,9 @@ final class QrScannerView extends FrameLayout {
         if (camThread == null) {
             camThread = new HandlerThread("DeskMateQrCam");
             camThread.start();
-            camHandler = new Handler(camThread.getLooper());
+            synchronized (cameraLock) {
+                camHandler = new Handler(camThread.getLooper());
+            }
         }
         maskView.startScanAnimation();
         if (textureView.isAvailable()) {
@@ -318,35 +323,58 @@ final class QrScannerView extends FrameLayout {
         if (camThread != null) {
             camThread.quitSafely();
             camThread = null;
-            camHandler = null;
+            synchronized (cameraLock) {
+                camHandler = null;
+            }
+        }
+    }
+
+    private void teardownCameraSession() {
+        final Handler h;
+        synchronized (cameraLock) {
+            h = camHandler;
+        }
+        if (h != null && Looper.myLooper() != h.getLooper()) {
+            h.post(this::closeCameraResources);
+        } else {
+            closeCameraResources();
         }
     }
 
     private void closeCameraResources() {
-        if (captureSession != null) {
-            try {
-                captureSession.stopRepeating();
-            } catch (Throwable ignored) {
+        synchronized (cameraLock) {
+            if (captureSession != null) {
+                try {
+                    captureSession.stopRepeating();
+                } catch (Throwable ignored) {
+                }
+                try {
+                    captureSession.close();
+                } catch (Throwable ignored) {
+                }
+                captureSession = null;
             }
-            try {
-                captureSession.close();
-            } catch (Throwable ignored) {
+            if (cameraDevice != null) {
+                try {
+                    cameraDevice.close();
+                } catch (Throwable ignored) {
+                }
+                cameraDevice = null;
             }
-            captureSession = null;
-        }
-        if (cameraDevice != null) {
-            try {
-                cameraDevice.close();
-            } catch (Throwable ignored) {
+            if (imageReader != null) {
+                try {
+                    imageReader.close();
+                } catch (Throwable ignored) {
+                }
+                imageReader = null;
             }
-            cameraDevice = null;
-        }
-        if (imageReader != null) {
-            try {
-                imageReader.close();
-            } catch (Throwable ignored) {
+            if (previewSurface != null) {
+                try {
+                    previewSurface.release();
+                } catch (Throwable ignored) {
+                }
+                previewSurface = null;
             }
-            imageReader = null;
         }
     }
 
@@ -409,27 +437,33 @@ final class QrScannerView extends FrameLayout {
             cm.openCamera(targetId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
-                    if (closed.get()) {
-                        camera.close();
-                        return;
+                    synchronized (cameraLock) {
+                        if (closed.get()) {
+                            camera.close();
+                            return;
+                        }
+                        cameraDevice = camera;
                     }
-                    cameraDevice = camera;
                     startPreviewSession();
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    camera.close();
-                    if (cameraDevice == camera) {
-                        cameraDevice = null;
+                    synchronized (cameraLock) {
+                        camera.close();
+                        if (cameraDevice == camera) {
+                            cameraDevice = null;
+                        }
                     }
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    camera.close();
-                    if (cameraDevice == camera) {
-                        cameraDevice = null;
+                    synchronized (cameraLock) {
+                        camera.close();
+                        if (cameraDevice == camera) {
+                            cameraDevice = null;
+                        }
                     }
                     mainHandler.post(() -> showHint("相机打开失败，可改用粘贴配对链接"));
                 }
@@ -440,7 +474,16 @@ final class QrScannerView extends FrameLayout {
     }
 
     private void startPreviewSession() {
-        if (closed.get() || cameraDevice == null || !textureView.isAvailable() || camHandler == null) {
+        if (closed.get() || !textureView.isAvailable()) {
+            return;
+        }
+        final Handler handlerRef;
+        final CameraDevice deviceRef;
+        synchronized (cameraLock) {
+            handlerRef = camHandler;
+            deviceRef = cameraDevice;
+        }
+        if (deviceRef == null || handlerRef == null) {
             return;
         }
         final SurfaceTexture st = textureView.getSurfaceTexture();
@@ -448,33 +491,57 @@ final class QrScannerView extends FrameLayout {
             return;
         }
         st.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
-        final Surface previewSurface = new Surface(st);
-
-        imageReader = ImageReader.newInstance(
-            analysisSize.getWidth(), analysisSize.getHeight(),
-            android.graphics.ImageFormat.YUV_420_888, 2);
-        imageReader.setOnImageAvailableListener(this::onAnalysisImage, camHandler);
+        final Surface localPreviewSurface;
+        final ImageReader localReader;
+        synchronized (cameraLock) {
+            if (closed.get() || cameraDevice != deviceRef) {
+                return;
+            }
+            if (previewSurface != null) {
+                try {
+                    previewSurface.release();
+                } catch (Throwable ignored) {
+                }
+                previewSurface = null;
+            }
+            if (imageReader != null) {
+                try {
+                    imageReader.close();
+                } catch (Throwable ignored) {
+                }
+                imageReader = null;
+            }
+            previewSurface = new Surface(st);
+            localPreviewSurface = previewSurface;
+            imageReader = ImageReader.newInstance(
+                analysisSize.getWidth(), analysisSize.getHeight(),
+                android.graphics.ImageFormat.YUV_420_888, 2);
+            imageReader.setOnImageAvailableListener(this::onAnalysisImage, handlerRef);
+            localReader = imageReader;
+        }
 
         try {
             final CaptureRequest.Builder builder =
-                cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            builder.addTarget(previewSurface);
-            builder.addTarget(imageReader.getSurface());
+                deviceRef.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            builder.addTarget(localPreviewSurface);
+            builder.addTarget(localReader.getSurface());
             builder.set(CaptureRequest.CONTROL_AF_MODE,
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
             builder.set(CaptureRequest.CONTROL_AE_MODE,
                 CaptureRequest.CONTROL_AE_MODE_ON);
 
-            cameraDevice.createCaptureSession(
-                Arrays.asList(previewSurface, imageReader.getSurface()),
+            deviceRef.createCaptureSession(
+                Arrays.asList(localPreviewSurface, localReader.getSurface()),
                 new CameraCaptureSession.StateCallback() {
                     @Override
                     public void onConfigured(CameraCaptureSession session) {
-                        if (closed.get() || cameraDevice == null) {
-                            session.close();
-                            return;
+                        synchronized (cameraLock) {
+                            if (closed.get() || cameraDevice != deviceRef) {
+                                session.close();
+                                return;
+                            }
+                            captureSession = session;
                         }
-                        captureSession = session;
                         applyRepeatingRequest(builder);
                     }
 
@@ -482,14 +549,23 @@ final class QrScannerView extends FrameLayout {
                     public void onConfigureFailed(CameraCaptureSession session) {
                         mainHandler.post(() -> showHint("相机预览初始化失败，可改用粘贴配对链接"));
                     }
-                }, camHandler);
+                }, handlerRef);
         } catch (CameraAccessException ex) {
             mainHandler.post(() -> showHint("相机预览启动失败，可改用粘贴配对链接"));
         }
     }
 
     private void applyRepeatingRequest(CaptureRequest.Builder builder) {
-        if (captureSession == null || closed.get()) {
+        final CameraCaptureSession sessionRef;
+        final Handler handlerRef;
+        synchronized (cameraLock) {
+            if (closed.get()) {
+                return;
+            }
+            sessionRef = captureSession;
+            handlerRef = camHandler;
+        }
+        if (sessionRef == null) {
             return;
         }
         try {
@@ -497,14 +573,18 @@ final class QrScannerView extends FrameLayout {
                 builder.set(CaptureRequest.FLASH_MODE,
                     torchOn ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
             }
-            captureSession.setRepeatingRequest(builder.build(), null, camHandler);
+            sessionRef.setRepeatingRequest(builder.build(), null, handlerRef);
         } catch (Throwable ignored) {
         }
     }
 
     private void toggleTorch() {
-        if (!hasFlashUnit || cameraDevice == null || captureSession == null || camHandler == null) {
-            return;
+        final Handler handlerRef;
+        synchronized (cameraLock) {
+            if (!hasFlashUnit || cameraDevice == null || captureSession == null || camHandler == null) {
+                return;
+            }
+            handlerRef = camHandler;
         }
         torchOn = !torchOn;
         flashText.setText(torchOn ? "关闭手电筒" : "手电筒");
@@ -517,17 +597,23 @@ final class QrScannerView extends FrameLayout {
         final ImageView icon = (ImageView) flashBtn.getChildAt(0);
         UiIcons.tint(icon, torchOn ? palette.accentFg : Color.WHITE);
 
-        camHandler.post(() -> {
-            if (closed.get() || cameraDevice == null || imageReader == null || !textureView.isAvailable()) {
-                return;
+        handlerRef.post(() -> {
+            final CameraDevice deviceRef;
+            final ImageReader readerRef;
+            final Surface surfaceRef;
+            synchronized (cameraLock) {
+                if (closed.get() || cameraDevice == null || imageReader == null || previewSurface == null) {
+                    return;
+                }
+                deviceRef = cameraDevice;
+                readerRef = imageReader;
+                surfaceRef = previewSurface;
             }
-            final SurfaceTexture st = textureView.getSurfaceTexture();
-            if (st == null) return;
             try {
                 final CaptureRequest.Builder builder =
-                    cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                builder.addTarget(new Surface(st));
-                builder.addTarget(imageReader.getSurface());
+                    deviceRef.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                builder.addTarget(surfaceRef);
+                builder.addTarget(readerRef.getSurface());
                 builder.set(CaptureRequest.CONTROL_AF_MODE,
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                 applyRepeatingRequest(builder);

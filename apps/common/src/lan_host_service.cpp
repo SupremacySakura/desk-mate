@@ -2,6 +2,7 @@
 #include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -9,11 +10,19 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#include <aclapi.h>
+#include <process.h>
 #endif
 
 namespace deskmate::platform {
@@ -185,18 +194,35 @@ bool parse_json_int64(std::string_view s, std::size_t& pos, std::int64_t& out) {
   if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
     return false;
   }
+  constexpr std::uint64_t kMaxPos =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  const std::uint64_t limit = neg ? (kMaxPos + 1ULL) : kMaxPos;
   std::uint64_t val = 0;
   while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
-    val = val * 10u + static_cast<std::uint64_t>(s[pos] - '0');
+    const std::uint64_t digit = static_cast<std::uint64_t>(s[pos] - '0');
+    if (val > (limit - digit) / 10ULL) {
+      return false;
+    }
+    val = val * 10ULL + digit;
     ++pos;
   }
-  out = neg ? -static_cast<std::int64_t>(val) : static_cast<std::int64_t>(val);
+  if (neg) {
+    out = (val == kMaxPos + 1ULL) ? std::numeric_limits<std::int64_t>::min()
+                                  : -static_cast<std::int64_t>(val);
+  } else {
+    out = static_cast<std::int64_t>(val);
+  }
   return true;
 }
 
-bool skip_json_value(std::string_view s, std::size_t& pos);
+inline constexpr int kMaxJsonDepth = 32;
 
-bool skip_json_object(std::string_view s, std::size_t& pos) {
+bool skip_json_value(std::string_view s, std::size_t& pos, int depth = 0);
+
+bool skip_json_object(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size() || s[pos] != '{') {
     return false;
@@ -217,7 +243,7 @@ bool skip_json_object(std::string_view s, std::size_t& pos) {
       return false;
     }
     ++pos;
-    if (!skip_json_value(s, pos)) {
+    if (!skip_json_value(s, pos, depth + 1)) {
       return false;
     }
     skip_ws(s, pos);
@@ -234,7 +260,10 @@ bool skip_json_object(std::string_view s, std::size_t& pos) {
   return false;
 }
 
-bool skip_json_array(std::string_view s, std::size_t& pos) {
+bool skip_json_array(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size() || s[pos] != '[') {
     return false;
@@ -246,7 +275,7 @@ bool skip_json_array(std::string_view s, std::size_t& pos) {
     return true;
   }
   while (pos < s.size()) {
-    if (!skip_json_value(s, pos)) {
+    if (!skip_json_value(s, pos, depth + 1)) {
       return false;
     }
     skip_ws(s, pos);
@@ -263,7 +292,10 @@ bool skip_json_array(std::string_view s, std::size_t& pos) {
   return false;
 }
 
-bool skip_json_value(std::string_view s, std::size_t& pos) {
+bool skip_json_value(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size()) {
     return false;
@@ -274,10 +306,10 @@ bool skip_json_value(std::string_view s, std::size_t& pos) {
     return parse_json_string(s, pos, tmp);
   }
   if (c == '{') {
-    return skip_json_object(s, pos);
+    return skip_json_object(s, pos, depth);
   }
   if (c == '[') {
-    return skip_json_array(s, pos);
+    return skip_json_array(s, pos, depth);
   }
   if (s.substr(pos, 4) == "true") {
     pos += 4;
@@ -403,6 +435,11 @@ bool generate_6digit_pin(std::string& out_pin) {
   return false;
 }
 
+std::mutex& identity_file_io_mutex() {
+  static std::mutex m;
+  return m;
+}
+
 }  // namespace
 
 // --- LanIdentityStore ---
@@ -420,12 +457,19 @@ bool LanIdentityStore::load_or_create(const std::string& path) {
 
   if (!path_.empty()) {
     const std::filesystem::path file_path = utf8_to_fs_path(path_);
-    std::ifstream in(file_path, std::ios::binary);
-    if (in.is_open()) {
-      std::ostringstream ss;
-      ss << in.rdbuf();
-      const std::string content = ss.str();
-
+    std::string content;
+    bool opened = false;
+    {
+      std::lock_guard<std::mutex> io_lock(identity_file_io_mutex());
+      std::ifstream in(file_path, std::ios::binary);
+      if (in.is_open()) {
+        opened = true;
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        content = ss.str();
+      }
+    }
+    if (opened) {
       std::size_t pos = 0;
       skip_ws(content, pos);
       bool parsed_seed = false;
@@ -541,7 +585,13 @@ bool LanIdentityStore::load_or_create(const std::string& path) {
   host_fingerprint_ = deskmate::lan::compute_device_fingerprint(host_public_);
   loaded_ = true;
   if (!path_.empty()) {
-    return save_locked();
+    if (!save_locked()) {
+      loaded_ = false;
+      deskmate::lan::secure_zero(host_seed_.data(), host_seed_.size());
+      host_public_.fill(0);
+      host_fingerprint_.clear();
+      return false;
+    }
   }
   return true;
 }
@@ -556,6 +606,8 @@ bool LanIdentityStore::save_locked() const {
     last_error_ = !loaded_ ? "store not loaded" : "empty storage path";
     return false;
   }
+
+  std::lock_guard<std::mutex> io_lock(identity_file_io_mutex());
 
   std::error_code ec;
   const std::filesystem::path file_path = utf8_to_fs_path(path_);
@@ -572,70 +624,186 @@ bool LanIdentityStore::save_locked() const {
     }
   }
 
-  const std::string seed_hex = deskmate::lan::hex_encode(host_seed_);
-  std::ostringstream out;
-  out << "{\n";
-  out << "  \"version\": 2,\n";
-  out << "  \"host_ed25519_seed\": \"" << seed_hex << "\",\n";
-  out << "  \"host_fingerprint\": \"" << host_fingerprint_ << "\",\n";
-  out << "  \"trusted_devices\": [";
-  for (std::size_t i = 0; i < trusted_devices_.size(); ++i) {
-    const auto& dev = trusted_devices_[i];
-    if (i > 0) {
-      out << ",";
+  std::string seed_hex = deskmate::lan::hex_encode(host_seed_);
+  std::string payload;
+  struct SecretStringGuard {
+    std::string& s1;
+    std::string& s2;
+    ~SecretStringGuard() {
+      if (!s1.empty()) {
+        deskmate::lan::secure_zero(s1.data(), s1.size());
+      }
+      if (!s2.empty()) {
+        deskmate::lan::secure_zero(s2.data(), s2.size());
+      }
     }
-    out << "\n    {\n";
-    out << "      \"fingerprint\": \"" << json_escape(dev.fingerprint)
-        << "\",\n";
-    out << "      \"ed25519_public\": \""
-        << deskmate::lan::hex_encode(dev.ed25519_public) << "\",\n";
-    out << "      \"device_name\": \"" << json_escape(dev.device_name)
-        << "\",\n";
-    out << "      \"platform\": " << static_cast<int>(dev.platform) << ",\n";
-    out << "      \"last_seen_epoch_s\": " << dev.last_seen_epoch_s << "\n";
-    out << "    }";
-  }
-  if (!trusted_devices_.empty()) {
-    out << "\n  ";
-  }
-  out << "]\n}\n";
+  } secret_guard{seed_hex, payload};
 
-  const std::filesystem::path tmp_path = append_fs_suffix(file_path, ".tmp");
   {
-    errno = 0;
-    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) {
-      last_error_ =
-          "open temp file failed (errno=" + std::to_string(errno) + ")";
-      return false;
+    std::ostringstream out;
+    out << "{\n";
+    out << "  \"version\": 2,\n";
+    out << "  \"host_ed25519_seed\": \"" << seed_hex << "\",\n";
+    out << "  \"host_fingerprint\": \"" << host_fingerprint_ << "\",\n";
+    out << "  \"trusted_devices\": [";
+    for (std::size_t i = 0; i < trusted_devices_.size(); ++i) {
+      const auto& dev = trusted_devices_[i];
+      if (i > 0) {
+        out << ",";
+      }
+      out << "\n    {\n";
+      out << "      \"fingerprint\": \"" << json_escape(dev.fingerprint)
+          << "\",\n";
+      out << "      \"ed25519_public\": \""
+          << deskmate::lan::hex_encode(dev.ed25519_public) << "\",\n";
+      out << "      \"device_name\": \"" << json_escape(dev.device_name)
+          << "\",\n";
+      out << "      \"platform\": " << static_cast<int>(dev.platform) << ",\n";
+      out << "      \"last_seen_epoch_s\": " << dev.last_seen_epoch_s << "\n";
+      out << "    }";
     }
-    const std::string payload = out.str();
-    f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-    f.flush();
-    if (!f.good()) {
-      last_error_ =
-          "write temp file failed (errno=" + std::to_string(errno) + ")";
-      return false;
+    if (!trusted_devices_.empty()) {
+      out << "\n  ";
     }
+    out << "]\n}\n";
+    payload = out.str();
   }
-#if !defined(_WIN32)
-  (void)::chmod(tmp_path.c_str(), 0600);
-#endif
-  ec.clear();
-  std::filesystem::rename(tmp_path, file_path, ec);
-  if (ec) {
-    // Windows rename fails if destination exists; fall back to remove + rename.
-    std::error_code rm_ec;
-    std::filesystem::remove(file_path, rm_ec);
-    ec.clear();
-    std::filesystem::rename(tmp_path, file_path, ec);
-    if (ec) {
-      last_error_ = "rename failed: " + ec.message() +
-                    " (code=" + std::to_string(ec.value()) + ")";
-      return false;
-    }
+
+  static std::atomic<std::uint64_t> tmp_seq{0};
+  const std::uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+#if defined(_WIN32)
+  const std::string suffix = ".tmp." +
+                             std::to_string(static_cast<unsigned long>(_getpid())) +
+                             "." + std::to_string(seq);
+  const std::filesystem::path tmp_path = append_fs_suffix(file_path, suffix);
+  HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                         CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    last_error_ = "create temp file failed (err=" +
+                  std::to_string(GetLastError()) + ")";
+    return false;
   }
-#if !defined(_WIN32)
+  bool ok = true;
+  std::size_t offset = 0;
+  while (offset < payload.size()) {
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(payload.size() - offset, 65536U));
+    DWORD written = 0;
+    if (!WriteFile(h, payload.data() + offset, chunk, &written, nullptr) ||
+        written == 0) {
+      ok = false;
+      break;
+    }
+    offset += static_cast<std::size_t>(written);
+  }
+  if (ok && !FlushFileBuffers(h)) {
+    ok = false;
+  }
+  const DWORD write_err = ok ? 0 : GetLastError();
+  CloseHandle(h);
+  if (!ok) {
+    DeleteFileW(tmp_path.c_str());
+    last_error_ = "write temp file failed (err=" +
+                  std::to_string(write_err) + ")";
+    return false;
+  }
+  // Best-effort restrict file DACL to the current user owner SID.
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed > 0 && needed <= 4096U) {
+      std::vector<std::uint8_t> tok_buf(needed, 0);
+      if (GetTokenInformation(token, TokenUser, tok_buf.data(), needed,
+                              &needed)) {
+        auto* tu = reinterpret_cast<TOKEN_USER*>(tok_buf.data());
+        EXPLICIT_ACCESSW ea{};
+        ea.grfAccessPermissions = GENERIC_ALL;
+        ea.grfAccessMode = SET_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(tu->User.Sid);
+        PACL acl = nullptr;
+        if (SetEntriesInAclW(1, &ea, nullptr, &acl) == ERROR_SUCCESS &&
+            acl != nullptr) {
+          std::wstring p = tmp_path.wstring();
+          (void)SetNamedSecurityInfoW(
+              p.data(), SE_FILE_OBJECT,
+              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+              nullptr, nullptr, acl, nullptr);
+          LocalFree(acl);
+        }
+      }
+    }
+    CloseHandle(token);
+  }
+  if (!MoveFileExW(tmp_path.c_str(), file_path.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD mv_err = GetLastError();
+    DeleteFileW(tmp_path.c_str());
+    last_error_ = "rename failed (err=" + std::to_string(mv_err) + ")";
+    return false;
+  }
+#else
+  const std::string suffix = ".tmp." +
+                             std::to_string(static_cast<unsigned long>(::getpid())) +
+                             "." + std::to_string(seq);
+  const std::filesystem::path tmp_path = append_fs_suffix(file_path, suffix);
+  errno = 0;
+  const int fd =
+      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+             0600);
+  if (fd < 0) {
+    last_error_ =
+        "open temp file failed (errno=" + std::to_string(errno) + ")";
+    return false;
+  }
+  (void)::fchmod(fd, 0600);
+  bool ok = true;
+  int saved_errno = 0;
+  std::size_t offset = 0;
+  while (offset < payload.size()) {
+    const ssize_t n =
+        ::write(fd, payload.data() + offset, payload.size() - offset);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      saved_errno = errno;
+      ok = false;
+      break;
+    }
+    if (n == 0) {
+      saved_errno = EIO;
+      ok = false;
+      break;
+    }
+    offset += static_cast<std::size_t>(n);
+  }
+  if (ok && ::fsync(fd) != 0) {
+    saved_errno = errno;
+    ok = false;
+  }
+  if (::close(fd) != 0 && ok) {
+    saved_errno = errno;
+    ok = false;
+  }
+  if (!ok) {
+    (void)::unlink(tmp_path.c_str());
+    last_error_ =
+        "write temp file failed (errno=" + std::to_string(saved_errno) + ")";
+    return false;
+  }
+  if (::rename(tmp_path.c_str(), file_path.c_str()) != 0) {
+    saved_errno = errno;
+    (void)::unlink(tmp_path.c_str());
+    last_error_ =
+        "rename failed (errno=" + std::to_string(saved_errno) + ")";
+    return false;
+  }
   (void)::chmod(file_path.c_str(), 0600);
 #endif
   last_error_.clear();
@@ -783,6 +951,7 @@ bool LanPairingSessionManager::refresh_pairing() {
   qr_token_ = new_token;
   deskmate::lan::secure_zero(new_token.data(), new_token.size());
   qr_created_ns_ = clock_.now_ns();
+  ++pairing_generation_;
   qr_valid_ = true;
   qr_in_flight_ = false;
   pin_guard_.reset_for_new_pin();
@@ -792,6 +961,22 @@ bool LanPairingSessionManager::refresh_pairing() {
 std::string LanPairingSessionManager::current_pin() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return pin_;
+}
+
+bool LanPairingSessionManager::current_pin_if_valid(
+    std::string& out_pin, std::uint64_t& out_generation) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pin_.empty() || !pin_guard_.can_attempt()) {
+    return false;
+  }
+  out_pin = pin_;
+  out_generation = pairing_generation_;
+  return true;
+}
+
+std::uint64_t LanPairingSessionManager::pairing_generation() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pairing_generation_;
 }
 
 std::array<std::uint8_t, 16> LanPairingSessionManager::current_qr_token()
@@ -851,6 +1036,13 @@ std::uint64_t LanPairingSessionManager::qr_remaining_seconds() const noexcept {
 
 bool LanPairingSessionManager::try_acquire_qr_token(
     std::array<std::uint8_t, 16>& out_token) noexcept {
+  std::uint64_t ignored_generation = 0;
+  return try_acquire_qr_token(out_token, ignored_generation);
+}
+
+bool LanPairingSessionManager::try_acquire_qr_token(
+    std::array<std::uint8_t, 16>& out_token,
+    std::uint64_t& out_generation) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!qr_valid_ || qr_in_flight_) {
     return false;
@@ -861,6 +1053,7 @@ bool LanPairingSessionManager::try_acquire_qr_token(
   }
   qr_in_flight_ = true;
   out_token = qr_token_;
+  out_generation = pairing_generation_;
   return true;
 }
 
@@ -869,8 +1062,28 @@ void LanPairingSessionManager::release_qr_token() noexcept {
   qr_in_flight_ = false;
 }
 
+void LanPairingSessionManager::release_qr_token(
+    std::uint64_t generation) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != pairing_generation_) {
+    return;
+  }
+  qr_in_flight_ = false;
+}
+
 void LanPairingSessionManager::consume_qr_token() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
+  qr_valid_ = false;
+  qr_in_flight_ = false;
+  deskmate::lan::secure_zero(qr_token_.data(), qr_token_.size());
+}
+
+void LanPairingSessionManager::consume_qr_token(
+    std::uint64_t generation) noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (generation != pairing_generation_) {
+    return;
+  }
   qr_valid_ = false;
   qr_in_flight_ = false;
   deskmate::lan::secure_zero(qr_token_.data(), qr_token_.size());
@@ -916,6 +1129,16 @@ bool LanDiscoveryResponder::start(std::uint16_t udp_port, std::string host_name,
 void LanDiscoveryResponder::stop() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   udp_.close();
+}
+
+bool LanDiscoveryResponder::is_running() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return udp_.is_open();
+}
+
+std::uint16_t LanDiscoveryResponder::local_port() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return udp_.local_port();
 }
 
 void LanDiscoveryResponder::update_advertisement(std::string host_name,
@@ -1389,7 +1612,13 @@ void LanUdpVideoSender::check_bind_timeout_locked(
 bool LanUdpVideoSender::start(std::uint16_t preferred_udp_port,
                               bool allow_loopback,
                               std::string_view bind_ip) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
+  stopping_ = true;
+  stopping_flag_.store(true, std::memory_order_release);
+  udp_.shutdown_for_interrupt();
+  send_done_cv_.wait(lock, [this]() { return in_flight_sends_ == 0; });
+  stopping_ = false;
+  stopping_flag_.store(false, std::memory_order_release);
   allow_loopback_ = allow_loopback;
   udp_.close();
   bool opened = udp_.bind(preferred_udp_port, /*allow_broadcast=*/false, bind_ip,
@@ -1418,11 +1647,39 @@ bool LanUdpVideoSender::start(std::uint16_t preferred_udp_port,
 }
 
 void LanUdpVideoSender::stop() noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
+  stopping_ = true;
+  stopping_flag_.store(true, std::memory_order_release);
+  udp_.shutdown_for_interrupt();
+  send_done_cv_.wait(lock, [this]() { return in_flight_sends_ == 0; });
   udp_.close();
   udp_bound_ = false;
   bound_peer_ip_.clear();
   bound_peer_port_ = 0;
+  refresh_udp_state_locked();
+}
+
+bool LanUdpVideoSender::is_open() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return udp_.is_open();
+}
+
+std::uint16_t LanUdpVideoSender::local_port() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return udp_.local_port();
+}
+
+void LanUdpVideoSender::set_expected_peer_ip(std::string peer_ip) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expected_peer_ip_ = std::move(peer_ip);
+}
+
+void LanUdpVideoSender::reset_binding() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  udp_bound_ = false;
+  bound_peer_ip_.clear();
+  bound_peer_port_ = 0;
+  metrics_.udp_bound = false;
   refresh_udp_state_locked();
 }
 
@@ -1534,6 +1791,13 @@ bool LanUdpVideoSender::pump_bind_packets(std::uint64_t now_ns) {
     const auto res = udp_.recv_from(buf, peer_ip, peer_port, allow_loopback_);
     if (res.status != deskmate::protocol::IoStatus::Ok || res.bytes == 0) {
       break;
+    }
+    if (!expected_peer_ip_.empty() && peer_ip != expected_peer_ip_) {
+      continue;
+    }
+    if (udp_bound_ &&
+        (peer_ip != bound_peer_ip_ || peer_port != bound_peer_port_)) {
+      continue;
     }
     if (verify_udp_bind_packet(
             udp_key_, session_nonce_,
@@ -1648,7 +1912,7 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
     std::lock_guard<std::mutex> lock(mutex_);
     check_bind_timeout_locked(now_ns, LanUdpBindTimeoutPath::SendVideoFrame);
 
-    if (!udp_.is_open() || !udp_bound_ || fallback_tcp_) {
+    if (stopping_ || !udp_.is_open() || !udp_bound_ || fallback_tcp_) {
       if (fallback_tcp_) {
         ++metrics_.fallback_config_frames;
         switch (current_fallback_reason_) {
@@ -1701,12 +1965,30 @@ LanVideoSendOutcome LanUdpVideoSender::send_video_frame(
     peer_ip = bound_peer_ip_;
     peer_port = bound_peer_port_;
     allow_loopback = allow_loopback_;
+    ++in_flight_sends_;
   }
+
+  struct InFlightSendGuard {
+    LanUdpVideoSender& self;
+    ~InFlightSendGuard() noexcept {
+      std::lock_guard<std::mutex> lock(self.mutex_);
+      if (self.in_flight_sends_ > 0) {
+        --self.in_flight_sends_;
+      }
+      if (self.in_flight_sends_ == 0) {
+        self.send_done_cv_.notify_all();
+      }
+    }
+  } in_flight_guard{*this};
 
   const LanUdpFrameSendAccounting acc = send_lan_udp_burst_paced_shards(
       datagrams, data_shards, pacing_us, deskmate::lan::kLanPacingBurstSize,
       [&](std::size_t /*shard_index*/,
           std::span<const std::uint8_t> datagram) {
+        if (stopping_flag_.load(std::memory_order_acquire)) {
+          return deskmate::protocol::IoResult{
+              deskmate::protocol::IoStatus::Closed, 0};
+        }
         return udp_.send_to(datagram, peer_ip, peer_port, allow_loopback);
       },
       []() noexcept { return std::chrono::steady_clock::now(); },
@@ -1891,12 +2173,15 @@ struct LanHostServer::PendingConnection {
       deskmate::lan::LanHandshakeMode::FirstPairPin};
   std::uint64_t accepted_ns{0};
   LanPairingSessionManager* qr_owner{nullptr};
+  std::uint64_t qr_generation{0};
+  std::uint64_t pin_generation{0};
   bool holds_qr_token{false};
+  bool holds_pin_slot{false};
   bool done{false};
 
   ~PendingConnection() noexcept {
     if (holds_qr_token && qr_owner != nullptr) {
-      qr_owner->release_qr_token();
+      qr_owner->release_qr_token(qr_generation);
     }
   }
 };
@@ -1918,6 +2203,11 @@ bool LanHostServer::start(const LanHostServerConfig& config) {
 
 void LanHostServer::stop() noexcept {
   listener_.close();
+  for (auto& conn : pending_) {
+    if (conn && conn->handshake && conn->holds_pin_slot) {
+      conn->handshake->cancel_pin_session();
+    }
+  }
   pending_.clear();
   accepted_.clear();
 }
@@ -1982,19 +2272,34 @@ bool LanHostServer::try_initialize_handshake(PendingConnection& conn) {
     if (submode ==
         static_cast<std::uint8_t>(
             deskmate::lan::LanHandshakeMode::FirstPairPin)) {
-      if (!pairing_manager_.is_pin_valid()) {
+      const bool pin_slot_busy = std::any_of(
+          pending_.begin(), pending_.end(),
+          [&conn](const std::unique_ptr<PendingConnection>& other) {
+            return other && other.get() != &conn && !other->done &&
+                   other->holds_pin_slot;
+          });
+      if (pin_slot_busy) {
         conn.done = true;
         return false;
       }
+      std::string current_pin;
+      std::uint64_t current_gen = 0;
+      if (!pairing_manager_.current_pin_if_valid(current_pin, current_gen)) {
+        conn.done = true;
+        return false;
+      }
+      conn.pin_generation = current_gen;
+      conn.holds_pin_slot = true;
       hs_cfg.mode = deskmate::lan::LanHandshakeMode::FirstPairPin;
-      hs_cfg.pin = pairing_manager_.current_pin();
+      hs_cfg.pin = std::move(current_pin);
       hs_cfg.pbkdf2_iterations = config_.pbkdf2_iterations;
       hs_cfg.pin_guard = &pairing_manager_.pin_guard();
     } else if (submode ==
                static_cast<std::uint8_t>(
                    deskmate::lan::LanHandshakeMode::FirstPairQr)) {
       std::array<std::uint8_t, 16> acquired_token{};
-      if (!pairing_manager_.try_acquire_qr_token(acquired_token)) {
+      if (!pairing_manager_.try_acquire_qr_token(acquired_token,
+                                                 conn.qr_generation)) {
         conn.done = true;
         return false;
       }
@@ -2029,8 +2334,19 @@ bool LanHostServer::try_initialize_handshake(PendingConnection& conn) {
 
 void LanHostServer::pump_pending(PendingConnection& conn,
                                  std::uint64_t now_ns) {
+  if (conn.holds_pin_slot &&
+      conn.pin_generation != pairing_manager_.pairing_generation()) {
+    if (conn.handshake) {
+      conn.handshake->cancel_pin_session();
+    }
+    conn.done = true;
+    return;
+  }
   if (now_ns >= conn.accepted_ns &&
       (now_ns - conn.accepted_ns) >= kLanHandshakeTimeoutNs) {
+    if (conn.handshake) {
+      conn.handshake->abort(deskmate::lan::LanHandshakeError::Timeout);
+    }
     conn.done = true;
     return;
   }
@@ -2057,7 +2373,7 @@ void LanHostServer::pump_pending(PendingConnection& conn,
 
   const auto& keys = *maybe_keys;
   if (conn.mode == deskmate::lan::LanHandshakeMode::FirstPairQr) {
-    pairing_manager_.consume_qr_token();
+    pairing_manager_.consume_qr_token(conn.qr_generation);
     conn.holds_qr_token = false;
   }
   (void)identity_store_.trust_device(keys.peer);
@@ -2073,6 +2389,7 @@ void LanHostServer::pump_pending(PendingConnection& conn,
   accepted.udp_video = std::make_unique<LanUdpVideoSender>(
       keys.k_udp_video, keys.session_nonce, config_.initial_bitrate_kbps,
       config_.max_bitrate_kbps, config_.min_bitrate_kbps);
+  accepted.udp_video->set_expected_peer_ip(accepted.peer_ip);
   (void)accepted.udp_video->start(config_.udp_video_port,
                                   config_.allow_loopback, config_.bind_ip);
 
@@ -2103,7 +2420,24 @@ void LanHostServer::pump() {
     pending_.push_back(std::move(conn));
   }
 
+  // Cancel any in-flight FirstPairPin handshakes holding a stale PIN
+  // generation before processing pending connections so a refreshed PIN can
+  // immediately accept a new connection on the same pump tick.
+  const std::uint64_t active_gen = pairing_manager_.pairing_generation();
   for (auto& conn : pending_) {
+    if (conn && !conn->done && conn->holds_pin_slot &&
+        conn->pin_generation != active_gen) {
+      if (conn->handshake) {
+        conn->handshake->cancel_pin_session();
+      }
+      conn->done = true;
+    }
+  }
+
+  for (auto& conn : pending_) {
+    if (!conn || conn->done) {
+      continue;
+    }
     pump_pending(*conn, now_ns);
   }
 

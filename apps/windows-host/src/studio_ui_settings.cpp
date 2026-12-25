@@ -947,8 +947,6 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
     }
     if (target->lan_rtt_us > 0) {
       rtt_ms = static_cast<double>(target->lan_rtt_us) / 1000.0;
-    } else if (state_.linked) {
-      rtt_ms = 2.0;
     }
     fec_recovered = target->lan_fec_recovered;
     if (target->is_lan) {
@@ -960,8 +958,7 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
     }
   }
   const auto stability = evaluate_perf_stability(
-      state_.linked, static_cast<double>(state_.live_fps), rtt_ms, 60.0,
-      static_cast<int>(fec_recovered));
+      state_.linked, static_cast<double>(state_.live_fps), rtt_ms, 60.0, 0);
 
   Tone stab_tone = Tone::Neutral;
   if (stability.grade == PerfStabilityGrade::Excellent) {
@@ -1005,16 +1002,21 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
       state_.live_fps >= 55
           ? "画面丝滑流畅"
           : (state_.live_fps > 0 ? "轻度降帧，建议检查网络或负载" : "等待开始推流");
+  const bool has_rtt = state_.linked && rtt_ms > 0.0;
   char rtt_buf[32]{};
-  if (state_.linked && rtt_ms > 0.0) {
+  if (has_rtt) {
     std::snprintf(rtt_buf, sizeof(rtt_buf), "%.1f ms", rtt_ms);
   }
   const std::string rtt_val = (rtt_buf[0] != '\0') ? std::string(rtt_buf) : "—";
   const std::string rtt_sub =
       !state_.linked
           ? "待连接后测算"
-          : (rtt_ms <= 8.0 ? "跟手无感延迟"
-                           : (rtt_ms <= 20.0 ? "日常办公流畅" : "延迟偏高，建议靠近路由器或改用 USB"));
+          : (!has_rtt ? "当前链路暂未回报 RTT"
+                      : (rtt_ms <= 8.0
+                             ? "跟手无感延迟"
+                             : (rtt_ms <= 20.0
+                                    ? "日常办公流畅"
+                                    : "延迟偏高，建议靠近路由器或改用 USB")));
   const std::string stab_val =
       !state_.linked
           ? "待连接"
@@ -1039,7 +1041,7 @@ float StudioWindowController::draw_settings_diagnostics(const RenderTarget& t,
   const GridCell cells[4] = {
       {"连接方式", transport_lbl, transport_sub, state_.linked},
       {"画面流畅度", fps_val, fps_sub, state_.live_fps >= 55},
-      {"操作延迟", rtt_val, rtt_sub, state_.linked && rtt_ms <= 8.0},
+      {"操作延迟", rtt_val, rtt_sub, has_rtt && rtt_ms <= 8.0},
       {"传输稳定度", stab_val, stab_sub, state_.linked && fec_recovered == 0},
   };
   for (int i = 0; i < 4; ++i) {

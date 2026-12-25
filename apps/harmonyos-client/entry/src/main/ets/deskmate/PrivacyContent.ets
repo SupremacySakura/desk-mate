@@ -25,8 +25,9 @@ export const PRIVACY_POLICY_SECTIONS: Array<PrivacySection> = [
   },
   {
     title: '3. 设备与权限',
-    body: '应用声明以下四项权限。\n' +
+    body: '应用声明以下五项权限。\n' +
       '网络（ohos.permission.INTERNET）用于通过私有局域网或 Tailscale 私网地址与您的电脑直连。\n' +
+      '获取网络信息（ohos.permission.GET_NETWORK_INFO）仅用于检测本机局域网 / USB 共享网络接口，以支持私有局域网发现与直连。\n' +
       '振动（ohos.permission.VIBRATE）用于提供触控反馈。\n' +
       '后台运行（ohos.permission.KEEP_BACKGROUND_RUNNING）用于切到后台时保持设备连接和继续播放已开启的电脑音频。\n' +
       '麦克风（ohos.permission.MICROPHONE）仅在您主动开启「平板变电脑麦克风」时按需申请。应用仅在前台采集声音，切到后台即停止，不做后台录音。音频仅经 USB 或私有局域网直连传至您自己的电脑，不存储、不上传公网。\n' +

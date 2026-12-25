@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -125,12 +126,24 @@ bool parse_json_int64(std::string_view s, std::size_t& pos, std::int64_t& out) {
   if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
     return false;
   }
+  constexpr std::uint64_t kMaxPos =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  const std::uint64_t limit = neg ? (kMaxPos + 1ULL) : kMaxPos;
   std::uint64_t val = 0;
   while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
-    val = val * 10u + static_cast<std::uint64_t>(s[pos] - '0');
+    const std::uint64_t digit = static_cast<std::uint64_t>(s[pos] - '0');
+    if (val > (limit - digit) / 10ULL) {
+      return false;
+    }
+    val = val * 10ULL + digit;
     ++pos;
   }
-  out = neg ? -static_cast<std::int64_t>(val) : static_cast<std::int64_t>(val);
+  if (neg) {
+    out = (val == kMaxPos + 1ULL) ? std::numeric_limits<std::int64_t>::min()
+                                  : -static_cast<std::int64_t>(val);
+  } else {
+    out = static_cast<std::int64_t>(val);
+  }
   return true;
 }
 
@@ -167,9 +180,14 @@ bool parse_json_string_array(std::string_view s, std::size_t& pos,
   return false;
 }
 
-bool skip_json_value(std::string_view s, std::size_t& pos);
+inline constexpr int kMaxJsonDepth = 32;
 
-bool skip_json_object(std::string_view s, std::size_t& pos) {
+bool skip_json_value(std::string_view s, std::size_t& pos, int depth = 0);
+
+bool skip_json_object(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size() || s[pos] != '{') {
     return false;
@@ -190,7 +208,7 @@ bool skip_json_object(std::string_view s, std::size_t& pos) {
       return false;
     }
     ++pos;
-    if (!skip_json_value(s, pos)) {
+    if (!skip_json_value(s, pos, depth + 1)) {
       return false;
     }
     skip_ws(s, pos);
@@ -207,7 +225,10 @@ bool skip_json_object(std::string_view s, std::size_t& pos) {
   return false;
 }
 
-bool skip_json_array(std::string_view s, std::size_t& pos) {
+bool skip_json_array(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size() || s[pos] != '[') {
     return false;
@@ -219,7 +240,7 @@ bool skip_json_array(std::string_view s, std::size_t& pos) {
     return true;
   }
   while (pos < s.size()) {
-    if (!skip_json_value(s, pos)) {
+    if (!skip_json_value(s, pos, depth + 1)) {
       return false;
     }
     skip_ws(s, pos);
@@ -236,7 +257,10 @@ bool skip_json_array(std::string_view s, std::size_t& pos) {
   return false;
 }
 
-bool skip_json_value(std::string_view s, std::size_t& pos) {
+bool skip_json_value(std::string_view s, std::size_t& pos, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws(s, pos);
   if (pos >= s.size()) {
     return false;
@@ -247,10 +271,10 @@ bool skip_json_value(std::string_view s, std::size_t& pos) {
     return parse_json_string(s, pos, tmp);
   }
   if (c == '{') {
-    return skip_json_object(s, pos);
+    return skip_json_object(s, pos, depth);
   }
   if (c == '[') {
-    return skip_json_array(s, pos);
+    return skip_json_array(s, pos, depth);
   }
   if (s.substr(pos, 4) == "true") {
     pos += 4;
@@ -1596,18 +1620,21 @@ void LanClientSession::udp_rx_loop() {
             continue;
           }
           active = true;
-          received_any_udp_ = true;
-          if (renegotiate_in_flight_) {
-            renegotiate_in_flight_ = false;
-            ++udp_renegotiate_successes_;
-            renegotiation_succeeded = true;
-          }
-          win_rx_bytes_ += res.bytes;
-
+          const std::uint64_t prev_accepted =
+              reassembler_->stats().accepted_datagrams;
           auto r = reassembler_->feed_datagram(
               std::span<const std::uint8_t>(dgram_buf.data(), res.bytes),
               pkt_us);
           const auto& rs = reassembler_->stats();
+          if (rs.accepted_datagrams > prev_accepted) {
+            received_any_udp_ = true;
+            if (renegotiate_in_flight_) {
+              renegotiate_in_flight_ = false;
+              ++udp_renegotiate_successes_;
+              renegotiation_succeeded = true;
+            }
+            win_rx_bytes_ += res.bytes;
+          }
           accepted_dgrams = rs.accepted_datagrams;
           accepted_bytes = rs.accepted_bytes;
           accepted_data_bytes = rs.accepted_data_bytes;
@@ -2005,17 +2032,20 @@ LanMediaPumpOutput LanClientSession::pump_media(
       if (peer_ip != host_ip_) {
         continue;
       }
-      received_any_udp_ = true;
-      bool renegotiation_succeeded = false;
-      if (renegotiate_in_flight_) {
-        renegotiate_in_flight_ = false;
-        ++udp_renegotiate_successes_;
-        renegotiation_succeeded = true;
-      }
-      win_rx_bytes_ += res.bytes;
-
+      const std::uint64_t prev_accepted =
+          reassembler_->stats().accepted_datagrams;
       auto r = reassembler_->feed_datagram(
           std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
+      bool renegotiation_succeeded = false;
+      if (reassembler_->stats().accepted_datagrams > prev_accepted) {
+        received_any_udp_ = true;
+        if (renegotiate_in_flight_) {
+          renegotiate_in_flight_ = false;
+          ++udp_renegotiate_successes_;
+          renegotiation_succeeded = true;
+        }
+        win_rx_bytes_ += res.bytes;
+      }
       {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         ++stats_.udp_datagrams_received;

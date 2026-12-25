@@ -293,9 +293,30 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
 
 ClientEngine::ClientEngine()
     : boundary_(std::make_unique<Boundary>(*this)),
-      decoder_counters_(std::make_shared<VideoDecoder::Counters>()) {}
+      decoder_counters_(std::make_shared<VideoDecoder::Counters>()) {
+#ifdef __linux__
+  wake_fd_.store(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC),
+                 std::memory_order_release);
+#endif
+}
 
-ClientEngine::~ClientEngine() { stop(); }
+ClientEngine::~ClientEngine() {
+  stop();
+  const int fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
+  if (fd >= 0) {
+    ::close(fd);
+  }
+}
+
+void ClientEngine::drain_wake_fd() {
+  const int fd = wake_fd_.load(std::memory_order_acquire);
+  if (fd < 0) {
+    return;
+  }
+  std::uint64_t value = 0;
+  while (::read(fd, &value, sizeof(value)) > 0) {
+  }
+}
 
 void ClientEngine::wake_worker() {
   const int fd = wake_fd_.load(std::memory_order_acquire);
@@ -304,6 +325,12 @@ void ClientEngine::wake_worker() {
     const ssize_t written = ::write(fd, &value, sizeof(value));
     (void)written;
   }
+#ifndef __linux__
+  std::lock_guard lock(io_mutex_);
+  if (io_ != nullptr) {
+    io_->wake();
+  }
+#endif
 }
 
 deskmate::protocol::SessionCommandStatus ClientEngine::request_recovery(
@@ -686,7 +713,6 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
     decoder_open_profile_.reset();
     surface_attached_.store(false, std::memory_order_release);
     session_.reset();
-    wake_fd_.store(-1, std::memory_order_release);
     {
       std::lock_guard lock(io_mutex_);
       io_.reset();
@@ -1153,7 +1179,6 @@ void ClientEngine::stop() {
     }
   }
   session_.reset();
-  wake_fd_.store(-1, std::memory_order_release);
   {
     std::lock_guard lock(io_mutex_);
     io_.reset();
@@ -1178,23 +1203,83 @@ void ClientEngine::stop() {
 
 void ClientEngine::set_surface(ANativeWindow* window) {
   ANativeWindow* previous = nullptr;
+  std::uint64_t target_ack = 0;
   {
     std::lock_guard lock(surface_mutex_);
     previous = pending_window_;
     pending_window_ = window;
+    if (window == nullptr) {
+      target_ack = surface_detach_ack_ + 1;
+      surface_detached_.store(true, std::memory_order_release);
+    } else {
+      surface_changed_.store(true, std::memory_order_release);
+    }
   }
   // Java transferred a reference to us; drop the superseded one only after the
   // swap so the decoder never sees a window that is already released.
   if (previous != nullptr) {
     ANativeWindow_release(previous);
   }
-  if (window == nullptr) {
-    surface_detached_.store(true, std::memory_order_release);
-  } else {
-    surface_changed_.store(true, std::memory_order_release);
-  }
   decoder_dirty_.store(true, std::memory_order_release);
+  if (window != nullptr) {
+    wake_worker();
+    return;
+  }
+
+  // Synchronous detach for surfaceDestroyed(): guarantee the decoder is closed
+  // and active_window_ is released before returning to Java.
+  if (!running()) {
+    ANativeWindow* retired = nullptr;
+    {
+      std::lock_guard lifecycle_lock(decoder_lifecycle_mutex_);
+      (void)surface_detached_.exchange(false, std::memory_order_acq_rel);
+      close_and_reset_decoder();
+      decoder_open_profile_.reset();
+      surface_attached_.store(false, std::memory_order_release);
+      std::lock_guard lock(surface_mutex_);
+      retired = active_window_;
+      active_window_ = nullptr;
+      ++surface_detach_ack_;
+    }
+    surface_cv_.notify_all();
+    if (retired != nullptr) {
+      ANativeWindow_release(retired);
+    }
+    return;
+  }
+
   wake_worker();
+  {
+    std::unique_lock lock(surface_mutex_);
+    surface_cv_.wait_for(lock, std::chrono::milliseconds(150), [&] {
+      return surface_detach_ack_ >= target_ack || !running();
+    });
+  }
+  // Ensure teardown is complete even if the worker timed out or is inside
+  // ensure_decoder() when surfaceDestroyed() returned.
+  ANativeWindow* retired = nullptr;
+  bool notified = false;
+  {
+    std::lock_guard lifecycle_lock(decoder_lifecycle_mutex_);
+    if (surface_detached_.exchange(false, std::memory_order_acq_rel)) {
+      close_and_reset_decoder();
+      decoder_open_profile_.reset();
+      surface_attached_.store(false, std::memory_order_release);
+      {
+        std::lock_guard lock(surface_mutex_);
+        retired = active_window_;
+        active_window_ = nullptr;
+        ++surface_detach_ack_;
+      }
+      notified = true;
+    }
+  }
+  if (notified) {
+    surface_cv_.notify_all();
+  }
+  if (retired != nullptr) {
+    ANativeWindow_release(retired);
+  }
 }
 
 void ClientEngine::set_viewport(int width, int height) {
@@ -1966,6 +2051,7 @@ void ClientEngine::flush_mic_uplink() {
 }
 
 bool ClientEngine::ensure_decoder() {
+  std::lock_guard lifecycle_lock(decoder_lifecycle_mutex_);
   std::optional<deskmate::protocol::StreamProfile> profile;
   std::uint32_t target_stream_id = 0;
   std::shared_ptr<VideoDecoder::Counters> counters;
@@ -1985,7 +2071,9 @@ bool ClientEngine::ensure_decoder() {
       std::lock_guard lock(surface_mutex_);
       retired = active_window_;
       active_window_ = nullptr;
+      ++surface_detach_ack_;
     }
+    surface_cv_.notify_all();
     if (retired != nullptr) {
       ANativeWindow_release(retired);
     }
@@ -2195,7 +2283,8 @@ void ClientEngine::drain_audio() {
   }
   if (session_->state() == deskmate::protocol::SessionState::Paused) {
     if (audio_player_ != nullptr) {
-      audio_player_->reset_buffer();
+      audio_player_->close();
+      audio_player_.reset();
     }
     last_audio_frame_at_ = {};
     std::lock_guard lock(mutex_);
@@ -2537,7 +2626,7 @@ void ClientEngine::worker_main() {
     std::lock_guard lock(io_mutex_);
     io_ = std::make_unique<AccessoryIo>(accessory_fd_);
   }
-  wake_fd_.store(io_->wake_fd(), std::memory_order_release);
+  drain_wake_fd();
   deskmate::protocol::SteadyClock clock;
   int rebuilds = 0;
 
@@ -2725,11 +2814,14 @@ void ClientEngine::worker_main() {
       const bool low_latency_input_mode =
           cur_poll_wm == deskmate::protocol::WorkMode::KeyboardTrackpad ||
           cur_poll_wm == deskmate::protocol::WorkMode::DrawingTablet;
-      pollfd fds[2] = {
+      const int persistent_wake_fd = wake_fd_.load(std::memory_order_acquire);
+      pollfd fds[3] = {
           {accessory_fd_, POLLIN, 0},
           {io_->wake_fd(), POLLIN, 0},
+          {persistent_wake_fd, POLLIN, 0},
       };
-      const int ready = ::poll(fds, 2, low_latency_input_mode ? 8 : 16);
+      const nfds_t nfds = persistent_wake_fd >= 0 ? 3 : 2;
+      const int ready = ::poll(fds, nfds, low_latency_input_mode ? 8 : 16);
       if (stop_requested_.load(std::memory_order_acquire)) {
         break;
       }
@@ -2754,6 +2846,9 @@ void ClientEngine::worker_main() {
         std::uint64_t value = 0;
         while (::read(fds[1].fd, &value, sizeof(value)) > 0) {
         }
+      }
+      if (nfds == 3 && (fds[2].revents & POLLIN) != 0) {
+        drain_wake_fd();
       }
 
       if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
@@ -3088,7 +3183,6 @@ void ClientEngine::worker_main() {
   last_audio_frame_at_ = {};
   surface_attached_.store(false, std::memory_order_release);
   session_.reset();
-  wake_fd_.store(-1, std::memory_order_release);
   running_.store(false, std::memory_order_release);
 }
 
@@ -3201,14 +3295,8 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
 bool ClientEngine::run_lan_connection(
     deskmate::platform::LanConnectRequest& req,
     const std::string& trust_store_path) {
-#ifdef __linux__
-  const int local_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-#else
-  const int local_wake_fd = -1;
-#endif
-  if (local_wake_fd >= 0) {
-    wake_fd_.store(local_wake_fd, std::memory_order_release);
-  }
+  drain_wake_fd();
+  const int local_wake_fd = wake_fd_.load(std::memory_order_acquire);
 
   deskmate::platform::LanIdentityStore store;
   if (!store.load_or_create(trust_store_path)) {
@@ -3228,10 +3316,6 @@ bool ClientEngine::run_lan_connection(
     if (!stop_requested_.load(std::memory_order_acquire) &&
         !lan_stop_requested_.load(std::memory_order_acquire)) {
       note_disconnect("identity_store_error");
-    }
-    if (local_wake_fd >= 0) {
-      wake_fd_.store(-1, std::memory_order_release);
-      ::close(local_wake_fd);
     }
     return false;
   }
@@ -3271,10 +3355,6 @@ bool ClientEngine::run_lan_connection(
       note_disconnect(err_code);
     }
     clear_lan_ptr();
-    if (local_wake_fd >= 0) {
-      wake_fd_.store(-1, std::memory_order_release);
-      ::close(local_wake_fd);
-    }
     return false;
   }
 
@@ -3556,6 +3636,15 @@ bool ClientEngine::run_lan_connection(
         decoder_dirty_.store(true, std::memory_order_release);
       }
     }
+    if (decoder_ != nullptr && decoder_open_profile_.has_value() &&
+        decoder_open_profile_->pixel_format ==
+            deskmate::protocol::PixelFormat::P010 &&
+        !runtime_main10_fallback_.load(std::memory_order_acquire)) {
+      const auto st = decoder_->stats();
+      if (st.errors >= 3 && st.rendered == 0) {
+        trigger_runtime_main10_fallback("p010_decode_errors");
+      }
+    }
 
     const auto lan_st = lan_session.stats();
     const bool terminal = session_->is_terminal();
@@ -3725,10 +3814,6 @@ bool ClientEngine::run_lan_connection(
   session_.reset();
   clear_lan_ptr();
   lan_session.disconnect();
-  if (local_wake_fd >= 0) {
-    wake_fd_.store(-1, std::memory_order_release);
-    ::close(local_wake_fd);
-  }
   return reconnect;
 }
 
@@ -3863,6 +3948,8 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
         counters->submitted.load(std::memory_order_relaxed);
     copy.decoder_dropped = counters->dropped.load(std::memory_order_relaxed);
     copy.decoder_errors = counters->errors.load(std::memory_order_relaxed);
+    copy.idr_cooldown_rejects =
+        counters->idr_cooldown_rejects.load(std::memory_order_relaxed);
     copy.decoder_push_max_gap_ms =
         static_cast<double>(
             counters->push_max_gap_us.load(std::memory_order_relaxed)) /
@@ -4044,10 +4131,6 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     copy.recovery_max_wait_ns = recovery_snapshot.max_wait_ns;
     copy.recovery_epoch = recovery_snapshot.epoch;
     copy.recovery_last_source = recovery_snapshot.last_source;
-    copy.idr_cooldown_rejects =
-        counters != nullptr
-            ? counters->idr_cooldown_rejects.load(std::memory_order_relaxed)
-            : 0ULL;
     copy.last_disconnect_valid = last_disconnect.valid;
     copy.last_disconnect_reason = last_disconnect.reason;
     copy.last_disconnect_generation = last_disconnect.generation;

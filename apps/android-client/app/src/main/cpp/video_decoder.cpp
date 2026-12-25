@@ -421,6 +421,8 @@ void VideoDecoder::input_loop() {
             }
           }
         } else {
+          (void)AMediaCodec_queueInputBuffer(
+              codec_, static_cast<std::size_t>(index), 0, 0, 0, 0);
           counters_->errors.fetch_add(1, std::memory_order_relaxed);
           counters_->dropped.fetch_add(1, std::memory_order_relaxed);
           awaiting_keyframe_.store(true, std::memory_order_release);

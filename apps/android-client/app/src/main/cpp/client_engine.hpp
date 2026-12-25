@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -299,6 +300,7 @@ class ClientEngine {
   class Boundary;
 
   void wake_worker();
+  void drain_wake_fd();
   void pump_session_step();
   void worker_main();
   void lan_worker_main(deskmate::platform::LanConnectRequest req,
@@ -375,13 +377,15 @@ class ClientEngine {
   std::shared_ptr<VideoDecoder> decoder_;
   std::unique_ptr<AudioPlayer> audio_player_;
   std::shared_ptr<VideoDecoder::Counters> decoder_counters_;
-  // Pending window handed over by Java; adopted by the worker thread, which is
-  // the only thread that releases the active window (after closing the decoder
-  // that renders into it).
+  // Pending window handed over by Java; adopted by the worker thread.
+  // Release of active_window_ is strictly serialized under
+  // decoder_lifecycle_mutex_ after closing the decoder that renders into it.
   ANativeWindow* pending_window_{};
   ANativeWindow* active_window_{};
   std::thread worker_;
   std::thread lan_worker_;
+  // Persistent eventfd created in constructor and closed only in destructor
+  // after joining all workers, eliminating cross-thread close/write races.
   std::atomic<int> wake_fd_{-1};
   std::atomic<bool> running_{false};
   std::atomic<bool> lan_running_{false};
@@ -417,7 +421,10 @@ class ClientEngine {
   int refresh_hz_{60};
 
   mutable std::mutex mutex_;
+  std::mutex decoder_lifecycle_mutex_;
   std::mutex surface_mutex_;
+  std::condition_variable surface_cv_;
+  std::uint64_t surface_detach_ack_{0};
   std::string state_{"idle"};
   std::string failure_;
   std::string profile_{"none"};

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -20,11 +21,12 @@ inline constexpr const wchar_t* kLegacyStudioMainWindowClass =
     L"DeskMateStudioMainWindow";
 
 struct ApplyUpdateArgs {
-  std::filesystem::path src_dir;
+  std::filesystem::path zip_path;
   std::filesystem::path dst_dir;
   std::string version;
+  std::string sha256;
+  std::string signature;
   std::uint32_t wait_pid{0};
-  std::filesystem::path error_file;
 };
 
 struct SyncInstallerVersionArgs {
@@ -87,7 +89,7 @@ struct UpdateUiState {
 
 class UpdateManager {
  public:
-  UpdateManager() = default;
+  UpdateManager();
   ~UpdateManager();
 
   UpdateManager(const UpdateManager&) = delete;
@@ -102,12 +104,8 @@ class UpdateManager {
   LegacyCleanupSummary cleanup_legacy_artifacts();
 
  private:
-  mutable std::mutex mutex_;
-  UpdateUiState state_;
-  std::string pending_url_;
-  std::string pending_sha256_;
-  std::uint64_t pending_size_{0};
-  std::string pending_signature_;
+  struct Impl;
+  std::shared_ptr<Impl> impl_;
 };
 
 enum class UpdateProcessState {

@@ -10,6 +10,10 @@ final class PowerKeepAliveController {
     private var userActivityAssertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
     private var lastUserActivityWakeUptime: TimeInterval?
 
+    var currentUserActivityAssertionID: IOPMAssertionID {
+        userActivityAssertionID
+    }
+
     func update(shouldPreventSleep: Bool) {
         guard shouldPreventSleep != isHoldingAssertion else { return }
         if shouldPreventSleep {
@@ -54,15 +58,27 @@ final class PowerKeepAliveController {
     }
 
     func release() {
-        guard isHoldingAssertion else { return }
-        let id = assertionID
-        let status = IOPMAssertionRelease(id)
-        assertionID = 0
-        isHoldingAssertion = false
-        if status == kIOReturnSuccess {
-            NSLog("DeskMate: released PreventUserIdleSystemSleep assertion (id=%u)", id)
-        } else {
-            NSLog("DeskMate: failed to release PreventUserIdleSystemSleep assertion (id=%u status=%d)", id, status)
+        if isHoldingAssertion {
+            let id = assertionID
+            let status = IOPMAssertionRelease(id)
+            assertionID = 0
+            isHoldingAssertion = false
+            if status == kIOReturnSuccess {
+                NSLog("DeskMate: released PreventUserIdleSystemSleep assertion (id=%u)", id)
+            } else {
+                NSLog("DeskMate: failed to release PreventUserIdleSystemSleep assertion (id=%u status=%d)", id, status)
+            }
+        }
+        let nullID = IOPMAssertionID(kIOPMNullAssertionID)
+        if userActivityAssertionID != nullID {
+            let uid = userActivityAssertionID
+            let status = IOPMAssertionRelease(uid)
+            userActivityAssertionID = nullID
+            if status == kIOReturnSuccess {
+                NSLog("DeskMate: released user activity assertion (id=%u)", uid)
+            } else {
+                NSLog("DeskMate: failed to release user activity assertion (id=%u status=%d)", uid, status)
+            }
         }
     }
 

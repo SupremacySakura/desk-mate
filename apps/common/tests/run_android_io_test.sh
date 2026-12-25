@@ -159,6 +159,13 @@ clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -pthread \
 
 "$BUILD/android-session-reconnect-policy-tests"
 
+clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror \
+  -I"$ROOT/apps/android-client/app/src/main/cpp" \
+  "$ROOT/apps/android-client/app/src/main/cpp/jni_helpers_test.cpp" \
+  -o "$BUILD/android-jni-helpers-tests"
+
+"$BUILD/android-jni-helpers-tests"
+
 JAVA_SRC="$ROOT/apps/android-client/app/src/main/java/dev/deskmate/client"
 TEST_SRC="$ROOT/apps/android-client/tests"
 JDK_HOME="${JAVA_HOME:-}"

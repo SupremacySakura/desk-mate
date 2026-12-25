@@ -109,6 +109,7 @@ class EndpointCore {
   void record_failure(SessionFailure failure) { failure_ = failure; }
   void set_session_nonce(std::uint32_t nonce,
                          std::uint32_t video_stream_id = 0);
+  void update_decoder_stream(std::uint32_t video_stream_id);
   void reset_decoder_stream(std::uint32_t video_stream_id);
   void retarget_decoder_stream(std::uint32_t video_stream_id);
   [[nodiscard]] const std::optional<Header>& active_video_header()

@@ -31,13 +31,13 @@ struct DriverState {
   std::atomic<UInt32> ref_count{1U};
   AudioServerPlugInHostRef host{nullptr};
   UInt32 io_running_count{0U};
-  UInt32 channels{1U};  // supports 1ch (default) or 2ch
-  Float32 input_volume_scalar{1.0F};
-  bool input_muted{false};
+  std::atomic<UInt32> channels{1U};  // supports 1ch (default) or 2ch
+  std::atomic<Float32> input_volume_scalar{1.0F};
+  std::atomic<bool> input_muted{false};
 
   mach_timebase_info_data_t timebase{1, 1};
   Float64 host_ticks_per_frame{1.0};
-  UInt64 anchor_host_time{0ULL};
+  std::atomic<UInt64> anchor_host_time{0ULL};
   UInt64 number_time_stamps{0ULL};
 
   deskmate::macos_mic::SharedMicRing shm;
@@ -110,7 +110,8 @@ OSStatus dm_Initialize(AudioServerPlugInDriverRef,
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   g_state.host = inHost;
-  (void)g_state.shm.open(false);
+  (void)g_state.shm.open(false, nullptr, std::nullopt, true,
+                         /*non_blocking_lock=*/true);
   return kAudioHardwareNoError;
 }
 
@@ -454,6 +455,17 @@ OSStatus dm_GetPropertyDataSize(AudioServerPlugInDriverRef,
   return kAudioHardwareBadObjectError;
 }
 
+template <typename T>
+OSStatus write_scalar_property(UInt32 inDataSize, UInt32* outDataSize,
+                               void* outData, const T& value) {
+  if (inDataSize < sizeof(T)) {
+    return kAudioHardwareBadPropertySizeError;
+  }
+  *static_cast<T*>(outData) = value;
+  *outDataSize = sizeof(T);
+  return kAudioHardwareNoError;
+}
+
 OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
                             AudioObjectID inObjectID, pid_t,
                             const AudioObjectPropertyAddress* inAddress,
@@ -469,45 +481,42 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
   if (inObjectID == kObjectID_PlugIn) {
     switch (sel) {
       case kAudioObjectPropertyBaseClass:
-        *static_cast<AudioClassID*>(outData) = kAudioObjectClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioObjectClassID);
       case kAudioObjectPropertyClass:
-        *static_cast<AudioClassID*>(outData) = kAudioPlugInClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioPlugInClassID);
       case kAudioObjectPropertyOwner:
-        *static_cast<AudioObjectID*>(outData) = kAudioObjectUnknown;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kAudioObjectUnknown);
       case kAudioObjectPropertyManufacturer:
-        *static_cast<CFStringRef*>(outData) = CFSTR("DeskMate");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(
+            inDataSize, outDataSize, outData, CFSTR("DeskMate"));
       case kAudioObjectPropertyOwnedObjects:
       case kAudioPlugInPropertyDeviceList:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_Device;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_Device);
       case kAudioPlugInPropertyTranslateUIDToDevice: {
+        if (inDataSize < sizeof(AudioObjectID)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         AudioObjectID result = kAudioObjectUnknown;
         if (inQualifierDataSize >= sizeof(CFStringRef) &&
             inQualifierData != nullptr) {
-          const CFStringRef uid = *static_cast<const CFStringRef*>(inQualifierData);
+          const CFStringRef uid =
+              *static_cast<const CFStringRef*>(inQualifierData);
           if (uid != nullptr &&
-              CFStringCompare(uid, CFSTR("dev.deskmate.virtualmic.device"), 0) ==
-                  kCFCompareEqualTo) {
+              CFStringCompare(uid, CFSTR("dev.deskmate.virtualmic.device"),
+                              0) == kCFCompareEqualTo) {
             result = kObjectID_Device;
           }
         }
-        *static_cast<AudioObjectID*>(outData) = result;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(inDataSize, outDataSize,
+                                                    outData, result);
       }
       case kAudioPlugInPropertyResourceBundle:
-        *static_cast<CFStringRef*>(outData) = CFSTR("");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(inDataSize, outDataSize,
+                                                  outData, CFSTR(""));
       default:
         return kAudioHardwareUnknownPropertyError;
     }
@@ -516,85 +525,71 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
   if (inObjectID == kObjectID_Device) {
     switch (sel) {
       case kAudioObjectPropertyBaseClass:
-        *static_cast<AudioClassID*>(outData) = kAudioObjectClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioObjectClassID);
       case kAudioObjectPropertyClass:
-        *static_cast<AudioClassID*>(outData) = kAudioDeviceClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioDeviceClassID);
       case kAudioObjectPropertyOwner:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_PlugIn;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_PlugIn);
       case kAudioObjectPropertyName:
-        *static_cast<CFStringRef*>(outData) =
-            CFSTR("桌伴副屏麦克风 (DeskMate Mic)");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(
+            inDataSize, outDataSize, outData,
+            CFSTR("桌伴副屏麦克风 (DeskMate Mic)"));
       case kAudioObjectPropertyManufacturer:
-        *static_cast<CFStringRef*>(outData) = CFSTR("DeskMate");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(
+            inDataSize, outDataSize, outData, CFSTR("DeskMate"));
       case kAudioDevicePropertyDeviceUID:
-        *static_cast<CFStringRef*>(outData) =
-            CFSTR("dev.deskmate.virtualmic.device");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(
+            inDataSize, outDataSize, outData,
+            CFSTR("dev.deskmate.virtualmic.device"));
       case kAudioDevicePropertyModelUID:
-        *static_cast<CFStringRef*>(outData) =
-            CFSTR("dev.deskmate.virtualmic.model");
-        *outDataSize = sizeof(CFStringRef);
-        return kAudioHardwareNoError;
+        return write_scalar_property<CFStringRef>(
+            inDataSize, outDataSize, outData,
+            CFSTR("dev.deskmate.virtualmic.model"));
       case kAudioDevicePropertyTransportType:
-        *static_cast<UInt32*>(outData) = kAudioDeviceTransportTypeUSB;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(
+            inDataSize, outDataSize, outData, kAudioDeviceTransportTypeUSB);
       case kAudioDevicePropertyRelatedDevices:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_Device;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_Device);
       case kAudioDevicePropertyClockDomain:
-        *static_cast<UInt32*>(outData) = 0U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             0U);
       case kAudioDevicePropertyDeviceIsAlive:
-        *static_cast<UInt32*>(outData) = 1U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             1U);
       case kAudioDevicePropertyDeviceIsRunning: {
         std::lock_guard lock(g_state.mutex);
-        *static_cast<UInt32*>(outData) = g_state.io_running_count > 0U ? 1U : 0U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(
+            inDataSize, outDataSize, outData,
+            g_state.io_running_count > 0U ? 1U : 0U);
       }
       case kAudioDevicePropertyDeviceCanBeDefaultDevice:
       case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-        *static_cast<UInt32*>(outData) =
-            (scope == kAudioObjectPropertyScopeInput) ? 1U : 0U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(
+            inDataSize, outDataSize, outData,
+            (scope == kAudioObjectPropertyScopeInput) ? 1U : 0U);
       case kAudioDevicePropertyLatency:
-        *static_cast<UInt32*>(outData) = kLatencyFrames;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             kLatencyFrames);
       case kAudioDevicePropertySafetyOffset:
-        *static_cast<UInt32*>(outData) = kSafetyOffsetFrames;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             kSafetyOffsetFrames);
       case kAudioDevicePropertyIsHidden:
-        *static_cast<UInt32*>(outData) = 0U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             0U);
       case kAudioDevicePropertyZeroTimeStampPeriod:
-        *static_cast<UInt32*>(outData) = kRingZeroTimeStampPeriod;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             kRingZeroTimeStampPeriod);
       case kAudioDevicePropertyNominalSampleRate:
-        *static_cast<Float64*>(outData) = kSampleRate;
-        *outDataSize = sizeof(Float64);
-        return kAudioHardwareNoError;
+        return write_scalar_property<Float64>(inDataSize, outDataSize, outData,
+                                              kSampleRate);
       case kAudioDevicePropertyAvailableNominalSampleRates: {
+        if (inDataSize < sizeof(AudioValueRange)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         auto* range = static_cast<AudioValueRange*>(outData);
         range->mMinimum = kSampleRate;
         range->mMaximum = kSampleRate;
@@ -619,8 +614,8 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
       case kAudioDevicePropertyStreams: {
         if (scope == kAudioObjectPropertyScopeInput ||
             scope == kAudioObjectPropertyScopeGlobal) {
-          *static_cast<AudioObjectID*>(outData) = kObjectID_Stream_Input;
-          *outDataSize = sizeof(AudioObjectID);
+          return write_scalar_property<AudioObjectID>(
+              inDataSize, outDataSize, outData, kObjectID_Stream_Input);
         } else {
           *outDataSize = 0U;
         }
@@ -641,6 +636,9 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
         return kAudioHardwareNoError;
       }
       case kAudioDevicePropertyPreferredChannelsForStereo: {
+        if (inDataSize < 2U * sizeof(UInt32)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         auto* ch = static_cast<UInt32*>(outData);
         ch[0] = 1U;
         ch[1] = 2U;
@@ -655,45 +653,36 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
   if (inObjectID == kObjectID_Stream_Input) {
     switch (sel) {
       case kAudioObjectPropertyBaseClass:
-        *static_cast<AudioClassID*>(outData) = kAudioObjectClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioObjectClassID);
       case kAudioObjectPropertyClass:
-        *static_cast<AudioClassID*>(outData) = kAudioStreamClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioStreamClassID);
       case kAudioObjectPropertyOwner:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_Device;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_Device);
       case kAudioStreamPropertyIsActive:
-        *static_cast<UInt32*>(outData) = 1U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             1U);
       case kAudioStreamPropertyDirection:
         // 1 = input, 0 = output
-        *static_cast<UInt32*>(outData) = 1U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             1U);
       case kAudioStreamPropertyTerminalType:
-        *static_cast<UInt32*>(outData) = kAudioStreamTerminalTypeMicrophone;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(
+            inDataSize, outDataSize, outData,
+            kAudioStreamTerminalTypeMicrophone);
       case kAudioStreamPropertyStartingChannel:
-        *static_cast<UInt32*>(outData) = 1U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             1U);
       case kAudioStreamPropertyLatency:
-        *static_cast<UInt32*>(outData) = kLatencyFrames;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(inDataSize, outDataSize, outData,
+                                             kLatencyFrames);
       case kAudioStreamPropertyVirtualFormat:
       case kAudioStreamPropertyPhysicalFormat: {
-        std::lock_guard lock(g_state.mutex);
-        *static_cast<AudioStreamBasicDescription*>(outData) =
-            make_stream_asbd(g_state.channels);
-        *outDataSize = sizeof(AudioStreamBasicDescription);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioStreamBasicDescription>(
+            inDataSize, outDataSize, outData,
+            make_stream_asbd(g_state.channels.load(std::memory_order_acquire)));
       }
       case kAudioStreamPropertyAvailableVirtualFormats:
       case kAudioStreamPropertyAvailablePhysicalFormats: {
@@ -717,42 +706,36 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
   if (inObjectID == kObjectID_Volume_Input_Master) {
     switch (sel) {
       case kAudioObjectPropertyBaseClass:
-        *static_cast<AudioClassID*>(outData) = kAudioLevelControlClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioLevelControlClassID);
       case kAudioObjectPropertyClass:
-        *static_cast<AudioClassID*>(outData) = kAudioVolumeControlClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioVolumeControlClassID);
       case kAudioObjectPropertyOwner:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_Device;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_Device);
       case kAudioControlPropertyScope:
-        *static_cast<AudioObjectPropertyScope*>(outData) =
-            kAudioObjectPropertyScopeInput;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectPropertyScope>(
+            inDataSize, outDataSize, outData, kAudioObjectPropertyScopeInput);
       case kAudioControlPropertyElement:
-        *static_cast<AudioObjectPropertyElement*>(outData) =
-            kAudioObjectPropertyElementMain;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectPropertyElement>(
+            inDataSize, outDataSize, outData, kAudioObjectPropertyElementMain);
       case kAudioLevelControlPropertyScalarValue: {
-        std::lock_guard lock(g_state.mutex);
-        *static_cast<Float32*>(outData) = g_state.input_volume_scalar;
-        *outDataSize = sizeof(Float32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<Float32>(
+            inDataSize, outDataSize, outData,
+            g_state.input_volume_scalar.load(std::memory_order_acquire));
       }
       case kAudioLevelControlPropertyDecibelValue: {
-        std::lock_guard lock(g_state.mutex);
-        const Float32 s = g_state.input_volume_scalar;
-        *static_cast<Float32*>(outData) =
-            (s <= 0.0001F) ? -96.0F : (20.0F * std::log10(s));
-        *outDataSize = sizeof(Float32);
-        return kAudioHardwareNoError;
+        const Float32 s =
+            g_state.input_volume_scalar.load(std::memory_order_acquire);
+        const Float32 db = (s <= 0.0001F) ? -96.0F : (20.0F * std::log10(s));
+        return write_scalar_property<Float32>(inDataSize, outDataSize, outData,
+                                              db);
       }
       case kAudioLevelControlPropertyDecibelRange: {
+        if (inDataSize < sizeof(AudioValueRange)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         auto* range = static_cast<AudioValueRange*>(outData);
         range->mMinimum = -96.0;
         range->mMaximum = 0.0;
@@ -760,6 +743,9 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
         return kAudioHardwareNoError;
       }
       case kAudioLevelControlPropertyConvertScalarToDecibels: {
+        if (inDataSize < sizeof(Float32)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         const Float32 s = *static_cast<const Float32*>(outData);
         *static_cast<Float32*>(outData) =
             (s <= 0.0001F) ? -96.0F : (20.0F * std::log10(s));
@@ -767,6 +753,9 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
         return kAudioHardwareNoError;
       }
       case kAudioLevelControlPropertyConvertDecibelsToScalar: {
+        if (inDataSize < sizeof(Float32)) {
+          return kAudioHardwareBadPropertySizeError;
+        }
         const Float32 db = *static_cast<const Float32*>(outData);
         *static_cast<Float32*>(outData) =
             (db <= -96.0F) ? 0.0F : std::pow(10.0F, db / 20.0F);
@@ -781,32 +770,24 @@ OSStatus dm_GetPropertyData(AudioServerPlugInDriverRef,
   if (inObjectID == kObjectID_Mute_Input_Master) {
     switch (sel) {
       case kAudioObjectPropertyBaseClass:
-        *static_cast<AudioClassID*>(outData) = kAudioBooleanControlClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioBooleanControlClassID);
       case kAudioObjectPropertyClass:
-        *static_cast<AudioClassID*>(outData) = kAudioMuteControlClassID;
-        *outDataSize = sizeof(AudioClassID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioClassID>(
+            inDataSize, outDataSize, outData, kAudioMuteControlClassID);
       case kAudioObjectPropertyOwner:
-        *static_cast<AudioObjectID*>(outData) = kObjectID_Device;
-        *outDataSize = sizeof(AudioObjectID);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectID>(
+            inDataSize, outDataSize, outData, kObjectID_Device);
       case kAudioControlPropertyScope:
-        *static_cast<AudioObjectPropertyScope*>(outData) =
-            kAudioObjectPropertyScopeInput;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectPropertyScope>(
+            inDataSize, outDataSize, outData, kAudioObjectPropertyScopeInput);
       case kAudioControlPropertyElement:
-        *static_cast<AudioObjectPropertyElement*>(outData) =
-            kAudioObjectPropertyElementMain;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<AudioObjectPropertyElement>(
+            inDataSize, outDataSize, outData, kAudioObjectPropertyElementMain);
       case kAudioBooleanControlPropertyValue: {
-        std::lock_guard lock(g_state.mutex);
-        *static_cast<UInt32*>(outData) = g_state.input_muted ? 1U : 0U;
-        *outDataSize = sizeof(UInt32);
-        return kAudioHardwareNoError;
+        return write_scalar_property<UInt32>(
+            inDataSize, outDataSize, outData,
+            g_state.input_muted.load(std::memory_order_acquire) ? 1U : 0U);
       }
       default:
         return kAudioHardwareUnknownPropertyError;
@@ -826,36 +807,54 @@ OSStatus dm_SetPropertyData(AudioServerPlugInDriverRef,
   }
   if (inObjectID == kObjectID_Stream_Input &&
       (inAddress->mSelector == kAudioStreamPropertyVirtualFormat ||
-       inAddress->mSelector == kAudioStreamPropertyPhysicalFormat) &&
-      inDataSize >= sizeof(AudioStreamBasicDescription)) {
-    const auto* asbd = static_cast<const AudioStreamBasicDescription*>(inData);
-    if (asbd->mChannelsPerFrame == 1U || asbd->mChannelsPerFrame == 2U) {
-      std::lock_guard lock(g_state.mutex);
-      g_state.channels = asbd->mChannelsPerFrame;
-      return kAudioHardwareNoError;
+       inAddress->mSelector == kAudioStreamPropertyPhysicalFormat)) {
+    if (inDataSize < sizeof(AudioStreamBasicDescription)) {
+      return kAudioHardwareBadPropertySizeError;
     }
-    return kAudioDeviceUnsupportedFormatError;
+    const auto* asbd = static_cast<const AudioStreamBasicDescription*>(inData);
+    if (asbd->mSampleRate != kSampleRate ||
+        asbd->mFormatID != kAudioFormatLinearPCM ||
+        asbd->mBitsPerChannel != 32U ||
+        (asbd->mFormatFlags & kAudioFormatFlagIsFloat) == 0U ||
+        (asbd->mChannelsPerFrame != 1U && asbd->mChannelsPerFrame != 2U)) {
+      return kAudioDeviceUnsupportedFormatError;
+    }
+    std::lock_guard lock(g_state.mutex);
+    if (g_state.io_running_count > 0U) {
+      return kAudioDeviceUnsupportedFormatError;
+    }
+    g_state.channels.store(asbd->mChannelsPerFrame, std::memory_order_release);
+    return kAudioHardwareNoError;
   }
   if (inObjectID == kObjectID_Volume_Input_Master &&
-      inDataSize >= sizeof(Float32)) {
-    std::lock_guard lock(g_state.mutex);
+      (inAddress->mSelector == kAudioLevelControlPropertyScalarValue ||
+       inAddress->mSelector == kAudioLevelControlPropertyDecibelValue)) {
+    if (inDataSize < sizeof(Float32)) {
+      return kAudioHardwareBadPropertySizeError;
+    }
+    const Float32 value = *static_cast<const Float32*>(inData);
+    if (!std::isfinite(value)) {
+      return kAudioHardwareIllegalOperationError;
+    }
     if (inAddress->mSelector == kAudioLevelControlPropertyScalarValue) {
-      g_state.input_volume_scalar =
-          std::clamp(*static_cast<const Float32*>(inData), 0.0F, 1.0F);
+      g_state.input_volume_scalar.store(std::clamp(value, 0.0F, 1.0F),
+                                        std::memory_order_release);
       return kAudioHardwareNoError;
     }
-    if (inAddress->mSelector == kAudioLevelControlPropertyDecibelValue) {
-      const Float32 db = *static_cast<const Float32*>(inData);
-      g_state.input_volume_scalar =
-          (db <= -96.0F) ? 0.0F : std::clamp(std::pow(10.0F, db / 20.0F), 0.0F, 1.0F);
-      return kAudioHardwareNoError;
-    }
+    const Float32 scalar =
+        (value <= -96.0F) ? 0.0F
+                          : std::clamp(std::pow(10.0F, value / 20.0F), 0.0F,
+                                       1.0F);
+    g_state.input_volume_scalar.store(scalar, std::memory_order_release);
+    return kAudioHardwareNoError;
   }
   if (inObjectID == kObjectID_Mute_Input_Master &&
-      inAddress->mSelector == kAudioBooleanControlPropertyValue &&
-      inDataSize >= sizeof(UInt32)) {
-    std::lock_guard lock(g_state.mutex);
-    g_state.input_muted = (*static_cast<const UInt32*>(inData) != 0U);
+      inAddress->mSelector == kAudioBooleanControlPropertyValue) {
+    if (inDataSize < sizeof(UInt32)) {
+      return kAudioHardwareBadPropertySizeError;
+    }
+    g_state.input_muted.store(*static_cast<const UInt32*>(inData) != 0U,
+                              std::memory_order_release);
     return kAudioHardwareNoError;
   }
   return kAudioHardwareUnsupportedOperationError;
@@ -869,8 +868,10 @@ OSStatus dm_StartIO(AudioServerPlugInDriverRef, AudioObjectID inDeviceObjectID,
   ensure_timebase_initialized();
   std::lock_guard lock(g_state.mutex);
   if (g_state.io_running_count == 0U) {
-    (void)g_state.shm.open(false);
-    g_state.anchor_host_time = mach_absolute_time();
+    (void)g_state.shm.open(false, nullptr, std::nullopt, true,
+                           /*non_blocking_lock=*/true);
+    g_state.anchor_host_time.store(mach_absolute_time(),
+                                   std::memory_order_release);
     g_state.number_time_stamps = 0ULL;
   }
   ++g_state.io_running_count;
@@ -901,10 +902,13 @@ OSStatus dm_GetZeroTimeStamp(AudioServerPlugInDriverRef,
   const UInt64 now = mach_absolute_time();
   const Float64 ticks_per_cycle =
       g_state.host_ticks_per_frame * static_cast<Float64>(kRingZeroTimeStampPeriod);
-  UInt64 anchor = g_state.anchor_host_time;
+  UInt64 anchor = g_state.anchor_host_time.load(std::memory_order_acquire);
   if (anchor == 0ULL || now < anchor) {
-    anchor = now;
-    g_state.anchor_host_time = anchor;
+    g_state.anchor_host_time.compare_exchange_strong(anchor, now,
+                                                     std::memory_order_acq_rel);
+    if (anchor == 0ULL || now < anchor) {
+      anchor = now;
+    }
   }
   const UInt64 cycles = static_cast<UInt64>(
       static_cast<Float64>(now - anchor) / ticks_per_cycle);
@@ -946,9 +950,10 @@ OSStatus dm_DoIOOperation(AudioServerPlugInDriverRef,
   if (inOperationID != kAudioServerPlugInIOOperationReadInput) {
     return kAudioHardwareNoError;
   }
-  const UInt32 ch = g_state.channels;
-  const bool muted = g_state.input_muted;
-  const Float32 gain = g_state.input_volume_scalar;
+  const UInt32 ch = g_state.channels.load(std::memory_order_acquire);
+  const bool muted = g_state.input_muted.load(std::memory_order_acquire);
+  const Float32 gain =
+      g_state.input_volume_scalar.load(std::memory_order_acquire);
   auto* out = static_cast<Float32*>(ioMainBuffer);
   if (muted || gain <= 0.0001F) {
     std::memset(out, 0,
@@ -956,9 +961,8 @@ OSStatus dm_DoIOOperation(AudioServerPlugInDriverRef,
                     sizeof(Float32));
     return kAudioHardwareNoError;
   }
-  if (!g_state.shm.is_open()) {
-    (void)g_state.shm.open(false);
-  }
+  // Never call g_state.shm.open() on the real-time IO thread; SHM is opened
+  // only from dm_Initialize / dm_StartIO and read lock-free via atomic pointer.
   g_state.shm.read_float_frames(out, inIOBufferFrameSize, ch);
   if (gain < 0.999F) {
     const std::size_t n = static_cast<std::size_t>(inIOBufferFrameSize) * ch;

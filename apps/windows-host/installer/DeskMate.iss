@@ -164,7 +164,6 @@ begin
     Result := FindParsecUninstallerInRoot(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall');
     if Result <> '' then Exit;
   end;
-  Result := FindParsecUninstallerInRoot(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall');
 end;
 
 function HasParsecRegistryState(): Boolean;
@@ -240,8 +239,8 @@ begin
     end;
   end;
   { Fallback for headless mode or stuck process so file replacement/removal succeeds }
-  Exec('taskkill.exe', '/F /IM 桌伴副屏.exe', '', SW_HIDE, ewWaitUntilTerminated, Rc);
-  Exec('taskkill.exe', '/F /IM DeskMateHost.exe', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM 桌伴副屏.exe', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM DeskMateHost.exe', '', SW_HIDE, ewWaitUntilTerminated, Rc);
   Sleep(250);
 end;
 
@@ -336,26 +335,30 @@ end;
 
 procedure ConfigureLanFirewallRules();
 var
+  NetshPath: String;
   ResultCode: Integer;
 begin
   // Idempotent per-program inbound firewall rules for DeskMate LAN host channel.
   // profile=any ensures Tailscale / Wintun (often classified as Public) works
   // while scoping allowance strictly to the DeskMate executable.
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Control (TCP 19820)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=TCP localport=19820 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Video (UDP 19821)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19821 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Discovery (UDP 19822)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19822 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  NetshPath := ExpandConstant('{sys}\netsh.exe');
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Control (TCP 19820)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=TCP localport=19820 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Video (UDP 19821)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19821 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, ExpandConstant('advfirewall firewall add rule name="DeskMate LAN Discovery (UDP 19822)" dir=in action=allow program="{app}\{#MyAppExeName}" protocol=UDP localport=19822 profile=any enable=yes'), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure RemoveLanFirewallRules();
 var
+  NetshPath: String;
   ResultCode: Integer;
 begin
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('netsh.exe', 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  NetshPath := ExpandConstant('{sys}\netsh.exe');
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Control (TCP 19820)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Video (UDP 19821)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshPath, 'advfirewall firewall delete rule name="DeskMate LAN Discovery (UDP 19822)"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -471,21 +474,80 @@ begin
   end;
 end;
 
+function IsStrictMsiProductCode(const Code: String): Boolean;
+var
+  I: Integer;
+  Ch: Char;
+begin
+  Result := False;
+  if Length(Code) <> 38 then
+    Exit;
+  if (Code[1] <> '{') or (Code[38] <> '}') then
+    Exit;
+  for I := 2 to 37 do
+  begin
+    if (I = 10) or (I = 15) or (I = 20) or (I = 25) then
+    begin
+      if Code[I] <> '-' then
+        Exit;
+    end
+    else
+    begin
+      Ch := Code[I];
+      if not (((Ch >= '0') and (Ch <= '9')) or
+              ((Ch >= 'a') and (Ch <= 'f')) or
+              ((Ch >= 'A') and (Ch <= 'F'))) then
+        Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function ExtractMsiProductCode(const CmdLine: String): String;
+var
+  Remainder: String;
+  OpenPos: Integer;
+  Candidate: String;
+begin
+  Result := '';
+  if Pos('msiexec', Lowercase(CmdLine)) = 0 then
+    Exit;
+  Remainder := CmdLine;
+  while Remainder <> '' do
+  begin
+    OpenPos := Pos('{', Remainder);
+    if OpenPos = 0 then
+      Exit;
+    if OpenPos + 37 <= Length(Remainder) then
+    begin
+      Candidate := Copy(Remainder, OpenPos, 38);
+      if IsStrictMsiProductCode(Candidate) then
+      begin
+        Result := Candidate;
+        Exit;
+      end;
+    end;
+    Delete(Remainder, 1, OpenPos);
+  end;
+end;
+
 procedure RunParsecVddUninstallIfRequested();
 var
-  ExePath: String;
+  ExePath, ProductCode: String;
   Rc: Integer;
 begin
   if (not ShouldUninstallParsecVdd) or (CachedParsecUninstaller = '') then
     Exit;
+  ProductCode := ExtractMsiProductCode(CachedParsecUninstaller);
+  if ProductCode <> '' then
+  begin
+    Exec(ExpandConstant('{sys}\msiexec.exe'), '/x ' + ProductCode + ' /qn /norestart', '', SW_HIDE, ewWaitUntilTerminated, Rc);
+    Exit;
+  end;
   ExePath := ExtractUninstallerExecutable(CachedParsecUninstaller);
-  if (ExePath <> '') and FileExists(ExePath) then
+  if (ExePath <> '') and (ExtractFileName(Lowercase(ExePath)) <> 'msiexec.exe') and FileExists(ExePath) then
   begin
     Exec(ExePath, '/S', ExtractFileDir(ExePath), SW_HIDE, ewWaitUntilTerminated, Rc);
-  end
-  else
-  begin
-    Exec('cmd.exe', '/c "' + CachedParsecUninstaller + '"', '', SW_HIDE, ewWaitUntilTerminated, Rc);
   end;
 end;
 

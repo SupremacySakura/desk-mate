@@ -78,14 +78,36 @@ private func testGeneratedInstallScriptContract() {
   check(cmd.contains("install -d -m 0755 -o root -g wheel '/Library/Application Support/DeskMate'"), "Parent dir must create with 0755 root:wheel")
   check(cmd.contains("chown root:wheel '/Library/Application Support/DeskMate' && chmod 0755 '/Library/Application Support/DeskMate'"), "Existing parent dir must enforce 0755 root:wheel")
 
-  // 5. Inner VirtualMic dir (2770) & SHM file (0660) with `_coreaudiod` group and `%Mp%Lp` exact 4-digit mode verification.
-  check(cmd.contains("chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic'"), "VirtualMic dir must use ownerUid:_coreaudiod")
-  check(cmd.contains("chmod 2770 '/Library/Application Support/DeskMate/VirtualMic'"), "VirtualMic dir must enforce 2770")
-  check(cmd.contains("install -m 0660 -o 501 -g _coreaudiod /dev/null '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
-        "SHM pre-creation must use install -m 0660 -o ownerUid -g _coreaudiod")
-  check(cmd.contains("chmod 0660 '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"), "SHM must enforce 0660")
-  check(cmd.contains("test \"$(stat -f '%u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic')\" = \"501 _coreaudiod 2770\""),
-        "End check must verify VirtualMic uid/_coreaudiod/2770 using %Mp%Lp")
+  // 5. Inner VirtualMic dir locked to root:wheel 0700 while cleanly recreating SHM file (0660)
+  //    without symlink-following chown/chmod on shmPath, then dropped to ownerUid:_coreaudiod 0550.
+  let lockRange = cmd.range(of: "if [ ! -d '/Library/Application Support/DeskMate/VirtualMic' ]; then install -d -m 0700 -o root -g wheel '/Library/Application Support/DeskMate/VirtualMic'; else chown root:wheel '/Library/Application Support/DeskMate/VirtualMic' && chmod 0700 '/Library/Application Support/DeskMate/VirtualMic'; fi")
+  let removeShmRange = cmd.range(of: "if [ -L '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'; elif [ -e '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ] && [ ! -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; elif [ -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' ]; then rm -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'; fi")
+  let installShmRange = cmd.range(of: "install -m 0660 -o 501 -g _coreaudiod /dev/null '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'")
+  let verifyShmInSubshell = cmd.range(of: "test ! -L '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' && test -f '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm' && test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\"")
+  let finalChownDirRange = cmd.range(of: "chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic'")
+  let finalChmodDirRange = cmd.range(of: "chmod 0550 '/Library/Application Support/DeskMate/VirtualMic'")
+
+  check(lockRange != nil, "VirtualMic dir must be locked to root:wheel 0700 before operating on SHM")
+  check(removeShmRange != nil, "Existing symlink/hardlinked/stale SHM must be cleaned inside locked dir")
+  check(installShmRange != nil, "SHM pre-creation must use install -m 0660 -o ownerUid -g _coreaudiod /dev/null")
+  check(verifyShmInSubshell != nil, "SHM metadata must be verified before dropping dir ownership")
+  check(finalChownDirRange != nil && finalChmodDirRange != nil, "VirtualMic dir must finish as ownerUid:_coreaudiod 0550")
+  check(lockRange!.lowerBound < removeShmRange!.lowerBound &&
+        removeShmRange!.lowerBound < installShmRange!.lowerBound &&
+        installShmRange!.lowerBound < verifyShmInSubshell!.lowerBound &&
+        verifyShmInSubshell!.lowerBound < finalChownDirRange!.lowerBound &&
+        finalChownDirRange!.lowerBound < finalChmodDirRange!.lowerBound,
+        "Install sequence must be: lock root:wheel 0700 -> remove stale/symlink -> install 0660 -> verify -> chown ownerUid:_coreaudiod -> chmod 0550")
+
+  // Never perform symlink-following chown/chmod directly on shmPath.
+  check(!cmd.contains("chown 501:_coreaudiod '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
+        "Must never run chown on shmPath")
+  check(!cmd.contains("chmod 0660 '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm'"),
+        "Must never run chmod on shmPath")
+  check(!cmd.contains("chmod 2770"), "VirtualMic dir must no longer remain writable (2770)")
+
+  check(cmd.contains("test \"$(stat -f '%u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic')\" = \"501 _coreaudiod 0550\""),
+        "End check must verify VirtualMic uid/_coreaudiod/0550 using %Mp%Lp")
   check(cmd.contains("test \"$(stat -f '%l %u %Sg %Mp%Lp' '/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm')\" = \"1 501 _coreaudiod 0660\""),
         "End check must verify SHM nlink/uid/_coreaudiod/0660 using %Mp%Lp")
   check(!cmd.contains(" 202 "), "End check must not hardcode GID 202")
@@ -113,7 +135,6 @@ private func testTempDirPermissionsWithoutSudo() {
   let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory())
     .appendingPathComponent("dm_vmic_install_test_\(UUID().uuidString)")
   let fm = FileManager.default
-  defer { try? fm.removeItem(at: tmpBase) }
 
   let srcDriver = tmpBase.appendingPathComponent("src/DeskMateVirtualMic.driver")
   let srcMacOS = srcDriver.appendingPathComponent("Contents/MacOS")
@@ -122,6 +143,10 @@ private func testTempDirPermissionsWithoutSudo() {
   let parentDir = tmpBase.appendingPathComponent("AppSupport/DeskMate")
   let shmDir = parentDir.appendingPathComponent("VirtualMic")
   let shmFile = shmDir.appendingPathComponent("mic_ring_v2.shm")
+  defer {
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shmDir.path)
+    try? fm.removeItem(at: tmpBase)
+  }
 
   do {
     try fm.createDirectory(at: srcMacOS, withIntermediateDirectories: true)
@@ -137,8 +162,9 @@ private func testTempDirPermissionsWithoutSudo() {
   }
 
   // Execute the exact non-privileged permission logic (`umask 022`, driver `chmod -R a+rX,go-w`,
-  // parent `chmod 0755`, subshell `(umask 007 && ...)` for VirtualMic `2770` and shm `0660`),
-  // using BSD `stat -f '%Mp%Lp'` to verify exact 4-digit octal modes including setgid `2770`.
+  // parent `chmod 0755`, subshell `(umask 007 && ...)` locking VirtualMic to `0700` while creating
+  // shm `0660` and dropping VirtualMic to `0550`), using BSD `stat -f '%Mp%Lp'` to verify exact
+  // 4-digit octal modes.
   let script = """
   set -e; umask 022;
   mkdir -p '\(halDir.path)' && chmod 0755 '\(halDir.path)';
@@ -150,24 +176,24 @@ private func testTempDirPermissionsWithoutSudo() {
   (umask 007 && {
     if [ -L '\(shmDir.path)' ] || { [ -e '\(shmDir.path)' ] && [ ! -d '\(shmDir.path)' ]; }; then exit 22; fi;
     mkdir -p '\(shmDir.path)';
+    chmod 0700 '\(shmDir.path)';
+    if [ -L '\(shmFile.path)' ]; then rm -f '\(shmFile.path)'; elif [ -e '\(shmFile.path)' ] && [ ! -f '\(shmFile.path)' ]; then exit 23; elif [ -f '\(shmFile.path)' ]; then rm -f '\(shmFile.path)'; fi;
+    install -m 0660 /dev/null '\(shmFile.path)';
     chgrp "$(id -gn)" '\(shmDir.path)';
-    chmod 2770 '\(shmDir.path)';
-    if [ -L '\(shmFile.path)' ] || { [ -e '\(shmFile.path)' ] && [ ! -f '\(shmFile.path)' ]; }; then exit 23; fi;
-    if [ ! -e '\(shmFile.path)' ]; then install -m 0660 /dev/null '\(shmFile.path)'; fi;
-    chmod 0660 '\(shmFile.path)';
+    chmod 0550 '\(shmDir.path)';
   });
   P_MODE=$(stat -f '%Mp%Lp' '\(parentDir.path)'); [ "$P_MODE" = "0755" ];
-  V_MODE=$(stat -f '%Mp%Lp' '\(shmDir.path)'); [ "$V_MODE" = "2770" ];
+  V_MODE=$(stat -f '%Mp%Lp' '\(shmDir.path)'); [ "$V_MODE" = "0550" ];
   S_MODE=$(stat -f '%Mp%Lp' '\(shmFile.path)'); [ "$S_MODE" = "0660" ];
   D_MODE=$(stat -f '%Lp' '\(dstDriver.path)'); [ $(( 0$D_MODE & 05 )) -eq 5 ];
   I_MODE=$(stat -f '%Lp' '\(dstDriver.path)/Contents/Info.plist'); [ $(( 0$I_MODE & 04 )) -eq 4 ];
   B_MODE=$(stat -f '%Lp' '\(dstDriver.path)/Contents/MacOS/DeskMateVirtualMic'); [ $(( 0$B_MODE & 05 )) -eq 5 ];
-  [ $(( 0$V_MODE & 07 )) -eq 0 ];
+  [ $(( 0$V_MODE & 0227 )) -eq 0 ];
   [ $(( 0$S_MODE & 07 )) -eq 0 ];
   """
   let res = runShell(script)
   check(res.status == 0, "Non-sudo temp dir permission simulation failed (status=\(res.status)): \(res.stderr)")
-  print("PASS VirtualMicManager non-sudo temp-dir permission verification (%Mp%Lp exact 0755/2770/0660)")
+  print("PASS VirtualMicManager non-sudo temp-dir permission verification (%Mp%Lp exact 0755/0550/0660)")
 }
 
 private func testFailurePathsNeverSwallowErrorsOrRestartCoreAudio() {
@@ -187,6 +213,10 @@ private func testFailurePathsNeverSwallowErrorsOrRestartCoreAudio() {
   let parentDir = tmpBase.appendingPathComponent("AppSupport/DeskMate")
   let shmDir = parentDir.appendingPathComponent("VirtualMic")
   let shmFile = shmDir.appendingPathComponent("mic_ring_v2.shm")
+  defer {
+    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shmDir.path)
+    try? fm.removeItem(at: tmpBase)
+  }
   let legacyFile = tmpBase.appendingPathComponent("legacy_v1.shm")
 
   do {

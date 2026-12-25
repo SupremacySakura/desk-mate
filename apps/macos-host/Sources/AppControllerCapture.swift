@@ -87,10 +87,13 @@ extension AppController {
     }
 
     @MainActor
-    private func waitForTargetResolution(_ bridge: OpaquePointer, linkID: UInt64, width: Int, height: Int) async {
+    private func waitForTargetResolution(_ handle: BridgeHandle, linkID: UInt64, width: Int, height: Int) async {
         for _ in 0..<60 {
-            let w = Int(dm_bridge_negotiated_width_for_link(bridge, linkID))
-            let h = Int(dm_bridge_negotiated_height_for_link(bridge, linkID))
+            let dims = handle.withBridge { ptr in
+                (Int(dm_bridge_negotiated_width_for_link(ptr, linkID)),
+                 Int(dm_bridge_negotiated_height_for_link(ptr, linkID)))
+            }
+            guard let (w, h) = dims else { return }
             if w == width && h == height {
                 return
             }
@@ -99,20 +102,22 @@ extension AppController {
     }
 
     func sendTabletTargetInfo(for channel: DeviceChannel) {
-        guard let bridge, channel.linkID > 0 else { return }
-        if let target = resolveMirrorPhysicalDisplay(for: channel),
-           target.pixelWidth > 0, target.pixelHeight > 0 {
-            _ = dm_bridge_send_tablet_target_info_for_link(
-                bridge,
-                channel.linkID,
-                UInt32(target.pixelWidth),
-                UInt32(target.pixelHeight)
-            )
-        } else {
-            let mainID = CGMainDisplayID()
-            let w = UInt32(max(1, CGDisplayPixelsWide(mainID)))
-            let h = UInt32(max(1, CGDisplayPixelsHigh(mainID)))
-            _ = dm_bridge_send_tablet_target_info_for_link(bridge, channel.linkID, w, h)
+        guard channel.linkID > 0 else { return }
+        _ = withBridge { bridge in
+            if let target = resolveMirrorPhysicalDisplay(for: channel),
+               target.pixelWidth > 0, target.pixelHeight > 0 {
+                _ = dm_bridge_send_tablet_target_info_for_link(
+                    bridge,
+                    channel.linkID,
+                    UInt32(target.pixelWidth),
+                    UInt32(target.pixelHeight)
+                )
+            } else {
+                let mainID = CGMainDisplayID()
+                let w = UInt32(max(1, CGDisplayPixelsWide(mainID)))
+                let h = UInt32(max(1, CGDisplayPixelsHigh(mainID)))
+                _ = dm_bridge_send_tablet_target_info_for_link(bridge, channel.linkID, w, h)
+            }
         }
     }
 
@@ -126,8 +131,25 @@ extension AppController {
         if newMode == 2 {
             return
         }
-        for _ in 0..<60 where channel.captureStarting {
-            try? await Task.sleep(nanoseconds: 25_000_000)
+        channel.captureRecoveryTask?.cancel()
+        channel.captureRecoveryTask = nil
+        channel.destroyDisplayTask?.cancel()
+        channel.destroyDisplayTask = nil
+        await channel.waitForCaptureStartToFinish()
+        channel.captureRecoveryTask?.cancel()
+        channel.captureRecoveryTask = nil
+        channel.destroyDisplayTask?.cancel()
+        channel.destroyDisplayTask = nil
+        channel.captureStarting = true
+        var needsRestart = false
+        defer {
+            channel.captureStarting = false
+            if needsRestart && !channel.removedFromBridge && channel.captureWanted && videoEnabled &&
+               !powerPolicy.isCaptureSuspended && channel.capture == nil {
+                Task { @MainActor in
+                    await self.startCaptureIfNeeded(for: channel)
+                }
+            }
         }
         if newMode == 4 {
             let oldPipeline = channel.capture
@@ -165,26 +187,31 @@ extension AppController {
                 }
             }
             if let mirrorTarget = resolveMirrorPhysicalDisplay(for: channel),
-               let bridge, channel.linkID > 0 {
-                let maxW = channel.extendedNativeWidth > 0 ? channel.extendedNativeWidth : Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID))
-                let maxH = channel.extendedNativeHeight > 0 ? channel.extendedNativeHeight : Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
-                if maxW > 0 && maxH > 0 {
+               let handle = bridgeHandle, channel.linkID > 0 {
+                let dims = handle.withBridge { ptr -> (Int, Int) in
+                    let maxW = channel.extendedNativeWidth > 0 ? channel.extendedNativeWidth : Int(dm_bridge_negotiated_width_for_link(ptr, channel.linkID))
+                    let maxH = channel.extendedNativeHeight > 0 ? channel.extendedNativeHeight : Int(dm_bridge_negotiated_height_for_link(ptr, channel.linkID))
+                    return (maxW, maxH)
+                }
+                if let (maxW, maxH) = dims, maxW > 0 && maxH > 0 {
                     let mirrorSize = DisplaySession.mirrorOutputSize(
                         sourceWidth: mirrorTarget.pixelWidth,
                         sourceHeight: mirrorTarget.pixelHeight,
                         maxWidth: maxW,
                         maxHeight: maxH
                     )
-                    let startedReconfig = dm_bridge_request_resolution_for_link(
-                        bridge, channel.linkID,
-                        Int32(mirrorSize.width), Int32(mirrorSize.height), 0
-                    )
+                    let startedReconfig = handle.withBridge { ptr in
+                        dm_bridge_request_resolution_for_link(
+                            ptr, channel.linkID,
+                            Int32(mirrorSize.width), Int32(mirrorSize.height), 0
+                        )
+                    } ?? 0
                     if startedReconfig != 0 {
-                        await waitForTargetResolution(bridge, linkID: channel.linkID, width: mirrorSize.width, height: mirrorSize.height)
+                        await waitForTargetResolution(handle, linkID: channel.linkID, width: mirrorSize.width, height: mirrorSize.height)
                     }
                 }
             }
-            await startCaptureIfNeeded(for: channel)
+            needsRestart = true
         } else if newMode == 1 && (previousMode == 3 || previousMode == 4 || (autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)) {
             let oldPipeline = channel.capture
             channel.capture = nil
@@ -193,24 +220,26 @@ extension AppController {
                 await oldPipeline.stop()
             }
             channel.displaySession = nil
-            if let bridge, channel.linkID > 0,
+            if let handle = bridgeHandle, channel.linkID > 0,
                channel.extendedNativeWidth > 0 && channel.extendedNativeHeight > 0 {
-                let startedReconfig = dm_bridge_request_resolution_for_link(
-                    bridge, channel.linkID,
-                    Int32(channel.extendedNativeWidth),
-                    Int32(channel.extendedNativeHeight),
-                    channel.extendedNativeRefreshRaw
-                )
+                let startedReconfig = handle.withBridge { ptr in
+                    dm_bridge_request_resolution_for_link(
+                        ptr, channel.linkID,
+                        Int32(channel.extendedNativeWidth),
+                        Int32(channel.extendedNativeHeight),
+                        channel.extendedNativeRefreshRaw
+                    )
+                } ?? 0
                 if startedReconfig != 0 {
                     await waitForTargetResolution(
-                        bridge,
+                        handle,
                         linkID: channel.linkID,
                         width: channel.extendedNativeWidth,
                         height: channel.extendedNativeHeight
                     )
                 }
             }
-            await startCaptureIfNeeded(for: channel)
+            needsRestart = true
         }
         syncWindow()
     }
@@ -239,8 +268,8 @@ extension AppController {
 
     @MainActor
     func setWorkMode(_ mode: Int32, for linkID: UInt64) {
-        guard let bridge, let channel = channels[linkID] else { return }
-        let rc = dm_bridge_set_link_work_mode(bridge, linkID, mode)
+        guard let channel = channels[linkID],
+              let rc = withBridge({ dm_bridge_set_link_work_mode($0, linkID, mode) }) else { return }
         if rc == 0 {
             let prevMode = channel.workMode
             channel.workMode = mode
@@ -466,11 +495,20 @@ extension AppController {
               !channel.removedFromBridge, cachedScreenPermission else { return }
 
         let isDryRun = (channel.linkID == 0)
-        let negotiatedW = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_width_for_link($0, channel.linkID)) } : nil) ?? 0
-        let negotiatedH = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_height_for_link($0, channel.linkID)) } : nil) ?? 0
-        let negotiatedRawHz = (!isDryRun ? bridge.map { dm_bridge_negotiated_refresh_hz_for_link($0, channel.linkID) } : nil) ?? 0
-        let negotiatedCodecRaw = (!isDryRun ? bridge.map { Int(dm_bridge_negotiated_codec_for_link($0, channel.linkID)) } : nil) ?? 0
-        let negotiatedPixelFormatRaw = (!isDryRun ? bridge.map { dm_bridge_negotiated_pixel_format_for_link($0, channel.linkID) } : nil) ?? 0
+        let negotiated = (!isDryRun ? withBridge { bridge in
+            (
+                Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID)),
+                Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID)),
+                dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID),
+                Int(dm_bridge_negotiated_codec_for_link(bridge, channel.linkID)),
+                dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
+            )
+        } : nil) ?? (0, 0, 0, 0, 0)
+        let negotiatedW = negotiated.0
+        let negotiatedH = negotiated.1
+        let negotiatedRawHz = negotiated.2
+        let negotiatedCodecRaw = negotiated.3
+        let negotiatedPixelFormatRaw = negotiated.4
 
         let captureWidth = negotiatedW > 0 ? negotiatedW : options.width
         let captureHeight = negotiatedH > 0 ? negotiatedH : options.height
@@ -647,6 +685,7 @@ extension AppController {
         let startDynamicRangeMode = channel.requestedDynamicRangeMode
         let startForceFallback8Bit = channel.unknownDynamicRangeFallback
         let boundLinkID = channel.linkID
+        let boundBridgeHandle = self.bridgeHandle
         weak var weakPipeline: CapturePipeline?
         let pipeline = CapturePipeline(
             displayID: displaySession.info.displayID,
@@ -661,9 +700,11 @@ extension AppController {
             dynamicRangeMode: startDynamicRangeMode,
             forceFallback8Bit: startForceFallback8Bit,
             idleFrameRatePolicy: idleFrameRatePolicy,
-            keyframeRequestIDProvider: isDryRun ? nil : { [weak self] in
-                guard let bridge = self?.bridge else { return 0 }
-                return dm_bridge_keyframe_request_id_for_link(bridge, channel.linkID)
+            keyframeRequestIDProvider: isDryRun ? nil : { [weak self, weak boundBridgeHandle] in
+                let handle = boundBridgeHandle ?? self?.bridgeHandle
+                return handle?.withBridge { ptr in
+                    dm_bridge_keyframe_request_id_for_link(ptr, boundLinkID)
+                } ?? 0
             },
             onColorConfigChanged: { [weak self, weak channel] appliedConfig, runtimeMain10Fallback, appliedRevision in
                 Task { @MainActor [weak self, weak channel] in
@@ -682,25 +723,33 @@ extension AppController {
                        channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                         channel.runtimeMain10FallbackLatched = true
                     }
-                    if let bridge = self.bridge, channel.linkID > 0 {
-                        let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
-                        self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
-                        if appliedConfig.pixelFormat == .nv12 &&
-                           dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
-                           dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
-                            _ = dm_bridge_request_pixel_format_for_link(
-                                bridge,
-                                channel.linkID,
-                                StreamPixelFormat.nv12.rawValue
-                            )
+                    if channel.linkID > 0 {
+                        _ = self.withBridge { bridge in
+                            let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
+                            self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
+                            if appliedConfig.pixelFormat == .nv12 &&
+                               dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                                _ = dm_bridge_request_pixel_format_for_link(
+                                    bridge,
+                                    channel.linkID,
+                                    StreamPixelFormat.nv12.rawValue
+                                )
+                            }
                         }
                     }
                     self.syncWindow()
                 }
             },
-            onFrame: { [weak self] frame, capturedToken in
+            onFrame: { [weak self, weak boundBridgeHandle] frame, capturedToken in
                 guard !isDryRun else { return }
-                self?.submit(frame, linkID: boundLinkID, sourcePipeline: weakPipeline, expectedEncoderToken: capturedToken)
+                self?.submit(
+                    frame,
+                    linkID: boundLinkID,
+                    bridgeHandle: boundBridgeHandle,
+                    sourcePipeline: weakPipeline,
+                    expectedEncoderToken: capturedToken
+                )
             },
             onFailure: { [weak self, weak channel] message, recoverable in
                 Task { @MainActor [weak self, weak channel] in
@@ -777,31 +826,33 @@ extension AppController {
                channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
                 channel.runtimeMain10FallbackLatched = true
             }
-            if let bridge, channel.linkID > 0 {
-                var livePresetRaw: Int32 = 0
-                var liveMaxMbpsRaw: Int32 = 0
-                var liveQualityRev: UInt64 = 0
-                if dm_bridge_quality_state_for_link(bridge, channel.linkID, &livePresetRaw, &liveMaxMbpsRaw, &liveQualityRev) != 0,
-                   liveQualityRev != channel.lastQualityRevision {
-                    channel.lastQualityRevision = liveQualityRev
-                    channel.qualityPreset = StreamQualityPreset(rawValue: livePresetRaw) ?? .standard
-                    channel.maxBitrateMbps = Int(max(0, liveMaxMbpsRaw))
-                }
-                var liveColorModeRaw: Int32 = 0
-                var liveDynamicRangeRaw: Int32 = 0
-                var liveColorRev: UInt64 = 0
-                if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &liveColorModeRaw, &liveDynamicRangeRaw, &liveColorRev) != 0,
-                   liveColorRev != channel.lastColorProfileRevision {
-                    channel.lastColorProfileRevision = liveColorRev
-                    if let pendingAck = channel.pendingColorProfileAck, pendingAck.revision < liveColorRev {
-                        channel.pendingColorProfileAck = nil
+            if channel.linkID > 0 {
+                _ = withBridge { bridge in
+                    var livePresetRaw: Int32 = 0
+                    var liveMaxMbpsRaw: Int32 = 0
+                    var liveQualityRev: UInt64 = 0
+                    if dm_bridge_quality_state_for_link(bridge, channel.linkID, &livePresetRaw, &liveMaxMbpsRaw, &liveQualityRev) != 0,
+                       liveQualityRev != channel.lastQualityRevision {
+                        channel.lastQualityRevision = liveQualityRev
+                        channel.qualityPreset = StreamQualityPreset(rawValue: livePresetRaw) ?? .standard
+                        channel.maxBitrateMbps = Int(max(0, liveMaxMbpsRaw))
                     }
-                    channel.runtimeMain10FallbackLatched = false
-                    channel.colorProfileMode = ColorProfileMode(rawValue: liveColorModeRaw) ?? .auto
-                    channel.requestedDynamicRangeRaw = liveDynamicRangeRaw
-                    let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(liveDynamicRangeRaw)
-                    channel.requestedDynamicRangeMode = decoded.mode
-                    channel.unknownDynamicRangeFallback = decoded.unknownFallback8Bit
+                    var liveColorModeRaw: Int32 = 0
+                    var liveDynamicRangeRaw: Int32 = 0
+                    var liveColorRev: UInt64 = 0
+                    if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &liveColorModeRaw, &liveDynamicRangeRaw, &liveColorRev) != 0,
+                       liveColorRev != channel.lastColorProfileRevision {
+                        channel.lastColorProfileRevision = liveColorRev
+                        if let pendingAck = channel.pendingColorProfileAck, pendingAck.revision < liveColorRev {
+                            channel.pendingColorProfileAck = nil
+                        }
+                        channel.runtimeMain10FallbackLatched = false
+                        channel.colorProfileMode = ColorProfileMode(rawValue: liveColorModeRaw) ?? .auto
+                        channel.requestedDynamicRangeRaw = liveDynamicRangeRaw
+                        let decoded = ResolvedStreamColorConfig.decodeDynamicRangeMode(liveDynamicRangeRaw)
+                        channel.requestedDynamicRangeMode = decoded.mode
+                        channel.unknownDynamicRangeFallback = decoded.unknownFallback8Bit
+                    }
                 }
             }
             let syncPlan = StartupConfigSyncPlan.evaluate(
@@ -822,18 +873,20 @@ extension AppController {
                 startForceFallback8Bit: startForceFallback8Bit,
                 currentForceFallback8Bit: channel.unknownDynamicRangeFallback
             )
-            if let bridge, channel.linkID > 0 {
-                if syncPlan.shouldSendInitialAck {
-                    sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
-                }
-                if appliedConfig.pixelFormat == .nv12 &&
-                   dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
-                   dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
-                    _ = dm_bridge_request_pixel_format_for_link(
-                        bridge,
-                        channel.linkID,
-                        StreamPixelFormat.nv12.rawValue
-                    )
+            if channel.linkID > 0 {
+                _ = withBridge { bridge in
+                    if syncPlan.shouldSendInitialAck {
+                        sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
+                    }
+                    if appliedConfig.pixelFormat == .nv12 &&
+                       dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
+                       dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                        _ = dm_bridge_request_pixel_format_for_link(
+                            bridge,
+                            channel.linkID,
+                            StreamPixelFormat.nv12.rawValue
+                        )
+                    }
                 }
             }
             if syncPlan.qualityChanged {
@@ -843,13 +896,14 @@ extension AppController {
                 )
             }
             if syncPlan.colorChanged {
-                if let bridge, channel.linkID > 0 {
+                let replayedOnBridge = channel.linkID > 0 && withBridge { bridge in
                     applyPendingOrIncomingColorProfile(
                         for: channel,
                         bridge: bridge,
                         dynamicRangeRaw: syncPlan.dynamicRangeRawToReplay
                     )
-                } else {
+                } != nil
+                if !replayedOnBridge {
                     let syncedConfig = pipeline.updateColorProfile(
                         mode: channel.colorProfileMode,
                         dynamicRangeMode: channel.requestedDynamicRangeMode,
@@ -1017,9 +1071,14 @@ extension AppController {
         let destroyNow = destroyAutoDisplay && immediate
         let previousStopTask = channel.captureStopTask
         let retainedChannel: DeviceChannel? = destroyAutoDisplay ? channel : nil
-        channel.captureStopTask = Task { @MainActor [weak self, weak channel] in
+        let stopTask = Task { @MainActor [weak self, weak channel] in
             var keepChannelAlive = retainedChannel
-            defer { keepChannelAlive = nil }
+            defer {
+                if let ch = keepChannelAlive ?? channel {
+                    self?.stoppingChannels.removeAll { $0 === ch }
+                }
+                keepChannelAlive = nil
+            }
             if let previousStopTask {
                 await previousStopTask.value
             }
@@ -1029,7 +1088,6 @@ extension AppController {
             guard let self, let channel = keepChannelAlive ?? channel else { return }
             if destroyNow, let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
-                keepChannelAlive = nil
                 channel.displaySession = nil
                 NSLog("DeskMate: [link %llu] immediately destroying auto-created virtual display %u",
                       channel.linkID, existing.info.displayID)
@@ -1040,35 +1098,38 @@ extension AppController {
             } else if destroyAutoDisplay && !immediate && !channel.captureWanted,
                       let existing = channel.displaySession, existing.info.createdByUs {
                 await self.captureWindowSnapbackBeforeDestroy(for: channel, session: existing)
-                keepChannelAlive = nil
                 self.scheduleDestroyDisplay(for: channel)
             }
             self.syncWindow()
         }
+        channel.captureStopTask = stopTask
     }
 
     func submit(
         _ frame: EncodedFrame,
         linkID: UInt64,
+        bridgeHandle boundBridgeHandle: BridgeHandle?,
         sourcePipeline: CapturePipeline?,
         expectedEncoderToken: UInt64
     ) {
-        guard let bridge, linkID > 0, let sourcePipeline else { return }
+        guard let handle = boundBridgeHandle ?? self.bridgeHandle, linkID > 0, let sourcePipeline else { return }
         let seconds = CMTimeGetSeconds(frame.presentationTime)
         let ptsUs = seconds.isFinite && seconds >= 0
             ? UInt64(seconds * 1_000_000)
             : DispatchTime.now().uptimeNanoseconds / 1_000
-        let submitRc = frame.annexB.withUnsafeBytes { raw -> Int32 in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-            return dm_bridge_submit_video_for_link(
-                bridge,
-                linkID,
-                base,
-                frame.annexB.count,
-                ptsUs,
-                frame.keyframe ? 1 : 0
-            )
-        }
+        let submitRc = handle.withBridge { bridge -> Int32 in
+            frame.annexB.withUnsafeBytes { raw -> Int32 in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                return dm_bridge_submit_video_for_link(
+                    bridge,
+                    linkID,
+                    base,
+                    frame.annexB.count,
+                    ptsUs,
+                    frame.keyframe ? 1 : 0
+                )
+            }
+        } ?? -1
         if submitRc == -2, !frame.keyframe {
             sourcePipeline.requestKeyframeForBacklog(expectedEncoderToken: expectedEncoderToken)
         }

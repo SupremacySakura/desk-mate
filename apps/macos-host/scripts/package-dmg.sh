@@ -200,14 +200,15 @@ DSSTORE_WRITER="$SCRIPT_DIR/write_dmg_dsstore.py"
 APP_BASENAME="$(basename "$APP_PATH")"
 
 STAGE_DIR="$(mktemp -d)"
-MOUNT_DIR="$(mktemp -d)"
-TMP_RW_DMG="$(mktemp -u /tmp/deskmate-rw-XXXXXX).dmg"
+MOUNT_DIR="$(cd "$(mktemp -d)" && pwd -P)"
+TMP_RW_DIR="$(mktemp -d)"
+TMP_RW_DMG="$TMP_RW_DIR/deskmate-rw.dmg"
 
 cleanup() {
   if mount | grep -Fq " on $MOUNT_DIR "; then
     hdiutil detach "$MOUNT_DIR" -force -quiet >/dev/null 2>&1 || true
   fi
-  rm -rf "$STAGE_DIR" "$MOUNT_DIR" "$TMP_RW_DMG"
+  rm -rf "$STAGE_DIR" "$MOUNT_DIR" "$TMP_RW_DIR"
 }
 trap cleanup EXIT
 

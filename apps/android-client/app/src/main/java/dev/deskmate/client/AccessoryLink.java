@@ -121,13 +121,16 @@ final class AccessoryLink {
                         emit(State.ERROR, "USB accessory permission denied", -1);
                     }
                 } else if (UsbManager.ACTION_USB_ACCESSORY_DETACHED.equals(action)) {
-                    close();
                     permissionPending = false;
                     retryRequired = false;
                     hostSerial = "";
                     hostDescription = "";
                     emit(State.SEARCHING, "accessory detached, waiting for USB", -1);
-                    listener.onDetached();
+                    try {
+                        listener.onDetached();
+                    } finally {
+                        close();
+                    }
                 } else if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(action)) {
                     retryRequired = false;
                     if (!autoStartSuspended) {
@@ -188,9 +191,12 @@ final class AccessoryLink {
     void reconnect() {
         permissionPending = false;
         retryRequired = false;
-        close();
         emit(State.SEARCHING, "reconnecting USB accessory", -1);
-        listener.onDetached();
+        try {
+            listener.onDetached();
+        } finally {
+            close();
+        }
         handler.postDelayed(this::openAccessory, 250L);
     }
 

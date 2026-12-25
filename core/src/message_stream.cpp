@@ -67,6 +67,10 @@ void MessageStreamDecoder::reset(StreamDecoderConfig config) {
   active_header_.reset();
   discard_remaining_ = 0;
   resyncing_ = false;
+  reset_video_reassembly();
+}
+
+void MessageStreamDecoder::reset_video_reassembly() noexcept {
   video_header_.reset();
   for (auto& fragment : video_fragments_) {
     fragment.reset();
@@ -77,14 +81,44 @@ void MessageStreamDecoder::reset(StreamDecoderConfig config) {
   ignored_video_seq_.reset();
 }
 
+void MessageStreamDecoder::discard_active_header_if_stream_mismatch(
+    std::uint32_t session_nonce, std::uint32_t video_stream_id) noexcept {
+  if (!active_header_.has_value()) {
+    return;
+  }
+  const bool carries_stream =
+      active_header_->type == static_cast<std::uint8_t>(MessageType::Video) ||
+      active_header_->type == static_cast<std::uint8_t>(MessageType::Input);
+  if (!carries_stream) {
+    return;
+  }
+  const bool nonce_mismatch =
+      session_nonce != 0 && active_header_->session_nonce != session_nonce;
+  const bool stream_mismatch =
+      video_stream_id != 0 &&
+      active_header_->video_stream_id != video_stream_id;
+  if (stream_mismatch || nonce_mismatch) {
+    discard_remaining_ = active_header_->payload_len;
+    active_header_.reset();
+  }
+}
+
+void MessageStreamDecoder::update_stream_filter(
+    std::uint32_t session_nonce, std::uint32_t video_stream_id) {
+  config_.expected_session_nonce = session_nonce;
+  config_.expected_video_stream_id = video_stream_id;
+  discard_active_header_if_stream_mismatch(session_nonce, video_stream_id);
+  reset_video_reassembly();
+}
+
 void MessageStreamDecoder::retarget_video_stream(
     std::uint32_t video_stream_id) {
   config_.expected_video_stream_id = video_stream_id;
   if (active_header_.has_value()) {
-    // The remaining bytes of the abandoned candidate message are still in the
-    // buffer. Drop exactly that payload so the next message starts on a header
-    // boundary.
-    discard_remaining_ = active_header_->payload_len;
+    // Preserve pipelined Control/Clock/Audio headers; only drop an in-flight
+    // Video/Input message belonging to a different stream or session.
+    discard_active_header_if_stream_mismatch(config_.expected_session_nonce,
+                                             video_stream_id);
   } else if (discard_remaining_ == 0 &&
              pending_.size() - read_offset_ > 0) {
     // Only a partial header (1..31 bytes) of the abandoned stream arrived. Its
@@ -93,15 +127,7 @@ void MessageStreamDecoder::retarget_video_stream(
     // stream's header.
     resyncing_ = true;
   }
-  active_header_.reset();
-  video_header_.reset();
-  for (auto& fragment : video_fragments_) {
-    fragment.reset();
-  }
-  video_fragments_received_ = 0;
-  video_payload_bytes_ = 0;
-  last_completed_video_seq_.reset();
-  ignored_video_seq_.reset();
+  reset_video_reassembly();
 }
 
 void MessageStreamDecoder::drain(std::vector<StreamEvent>& events) {

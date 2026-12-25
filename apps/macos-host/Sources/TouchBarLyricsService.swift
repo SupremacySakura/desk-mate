@@ -56,15 +56,193 @@ final class TouchBarLyricsService {
         return true
     }()
 
+    static let maxCoverArtBytes = 2 * 1024 * 1024
+    static let maxJsonResponseBytes = 1 * 1024 * 1024
+    static let maxMemoryCacheEntries = 200
+    static let maxDiskCacheEntries = 500
+
+    static func isAllowedCoverArtHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "music.126.net" || lower.hasSuffix(".music.126.net") || lower == "y.gtimg.cn"
+    }
+
+    static func validateCoverArtURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var components = URLComponents(string: trimmed) else {
+            return nil
+        }
+        guard components.user == nil, components.password == nil,
+              let host = components.host?.lowercased(), !host.isEmpty,
+              isAllowedCoverArtHost(host) else {
+            return nil
+        }
+        let scheme = components.scheme?.lowercased() ?? ""
+        if scheme == "http" && (host == "music.126.net" || host.hasSuffix(".music.126.net")) {
+            components.scheme = "https"
+        }
+        guard components.scheme?.lowercased() == "https" else {
+            return nil
+        }
+        return components.url
+    }
+
+    static func sanitizeQQAlbumMid(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 64 else { return nil }
+        for byte in trimmed.utf8 {
+            let isUpper = (byte >= 0x41 && byte <= 0x5A)
+            let isLower = (byte >= 0x61 && byte <= 0x7A)
+            let isDigit = (byte >= 0x30 && byte <= 0x39)
+            let isSym = (byte == 0x5F || byte == 0x2D) // '_' or '-'
+            if !(isUpper || isLower || isDigit || isSym) {
+                return nil
+            }
+        }
+        return trimmed
+    }
+
+    private final class BoundedFetchDelegate: NSObject, URLSessionDataDelegate {
+        private struct TransferState {
+            let maxBytes: Int
+            let requireCoverHostAllowlist: Bool
+            var data = Data()
+            var rejected = false
+            let semaphore = DispatchSemaphore(value: 0)
+        }
+
+        private let lock = NSLock()
+        private var transfers: [Int: TransferState] = [:]
+
+        func fetch(url: URL, headers: [String: String], timeout: TimeInterval, maxBytes: Int, requireCoverHostAllowlist: Bool, using session: URLSession) -> Data? {
+            var req = URLRequest(url: url, timeoutInterval: timeout)
+            for (k, v) in headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            let task = session.dataTask(with: req)
+            let state = TransferState(maxBytes: maxBytes, requireCoverHostAllowlist: requireCoverHostAllowlist)
+            lock.lock()
+            transfers[task.taskIdentifier] = state
+            lock.unlock()
+            task.resume()
+            let waitResult = state.semaphore.wait(timeout: .now() + timeout + 0.5)
+            lock.lock()
+            let finalState = transfers.removeValue(forKey: task.taskIdentifier)
+            lock.unlock()
+            if waitResult == .timedOut {
+                task.cancel()
+                return nil
+            }
+            guard let finalState, !finalState.rejected, !finalState.data.isEmpty else {
+                return nil
+            }
+            return finalState.data
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            lock.lock()
+            let requireAllowlist = transfers[task.taskIdentifier]?.requireCoverHostAllowlist ?? true
+            lock.unlock()
+            guard let targetURL = request.url,
+                  let scheme = targetURL.scheme?.lowercased(), scheme == "https",
+                  let host = targetURL.host?.lowercased(), !host.isEmpty else {
+                completionHandler(nil)
+                return
+            }
+            if requireAllowlist && !TouchBarLyricsService.isAllowedCoverArtHost(host) {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                lock.lock()
+                transfers[dataTask.taskIdentifier]?.rejected = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            let limit = transfers[dataTask.taskIdentifier]?.maxBytes ?? 0
+            let tooLarge = response.expectedContentLength > 0 && response.expectedContentLength > Int64(limit)
+            if tooLarge {
+                transfers[dataTask.taskIdentifier]?.rejected = true
+            }
+            lock.unlock()
+            completionHandler(tooLarge ? .cancel : .allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            var shouldCancel = false
+            lock.lock()
+            if var state = transfers[dataTask.taskIdentifier] {
+                if state.rejected || state.data.count + data.count > state.maxBytes {
+                    state.rejected = true
+                    state.data.removeAll(keepingCapacity: false)
+                    shouldCancel = true
+                } else {
+                    state.data.append(data)
+                }
+                transfers[dataTask.taskIdentifier] = state
+            }
+            lock.unlock()
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let sem = transfers[task.taskIdentifier]?.semaphore
+            if error != nil {
+                transfers[task.taskIdentifier]?.rejected = true
+            }
+            lock.unlock()
+            sem?.signal()
+        }
+    }
+
     private var lyricLinesByTrack: [UInt32: [TouchBarLyricLine]] = [:]
+    private var lyricCacheOrder: [UInt32] = []
     private var lyricFetchInFlight: Set<UInt32> = []
     private let lyricQueue = DispatchQueue(label: "com.deskmate.touchbar.lyrics", qos: .utility)
     private let stateLock = NSLock()
+    private let fetchDelegate = BoundedFetchDelegate()
+    private lazy var boundedSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: fetchDelegate, delegateQueue: nil)
+    }()
 
     func cachedLines(for trackId: UInt32) -> [TouchBarLyricLine]? {
         stateLock.lock()
         defer { stateLock.unlock() }
         return lyricLinesByTrack[trackId]
+    }
+
+    private func storeMemoryCacheLocked(trackId: UInt32, lines: [TouchBarLyricLine]) {
+        if let existingIdx = lyricCacheOrder.firstIndex(of: trackId) {
+            lyricCacheOrder.remove(at: existingIdx)
+        }
+        lyricLinesByTrack[trackId] = lines
+        lyricCacheOrder.append(trackId)
+        while lyricLinesByTrack.count > Self.maxMemoryCacheEntries, let oldest = lyricCacheOrder.first {
+            lyricCacheOrder.removeFirst()
+            lyricLinesByTrack.removeValue(forKey: oldest)
+        }
     }
 
     func ensureLyricsFetched(
@@ -83,12 +261,13 @@ final class TouchBarLyricsService {
             guard let self else { return }
             let res = self.loadOrFetchLyrics(for: query)
             var fallbackArt: Data? = nil
-            if let artUrlStr = res.fallbackArtUrl, let artUrl = URL(string: artUrlStr) {
+            if let artUrlStr = res.fallbackArtUrl,
+               let artUrl = Self.validateCoverArtURL(artUrlStr) {
                 fallbackArt = self.fetchImageBytesSync(url: artUrl)
             }
             self.stateLock.lock()
             self.lyricFetchInFlight.remove(query.trackId)
-            self.lyricLinesByTrack[query.trackId] = res.lines
+            self.storeMemoryCacheLocked(trackId: query.trackId, lines: res.lines)
             self.stateLock.unlock()
 
             DispatchQueue.main.async {
@@ -401,35 +580,54 @@ final class TouchBarLyricsService {
             return
         }
         try? data.write(to: cacheURL, options: .atomic)
+        pruneDiskCacheIfNeeded(in: cacheURL.deletingLastPathComponent())
+    }
+
+    private func pruneDiskCacheIfNeeded(in dir: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), files.count > Self.maxDiskCacheEntries else {
+            return
+        }
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da < db
+        }
+        let toRemove = sorted.prefix(sorted.count - Self.maxDiskCacheEntries)
+        for url in toRemove {
+            try? fm.removeItem(at: url)
+        }
     }
 
     private func fetchImageBytesSync(url: URL) -> Data? {
-        let req = URLRequest(url: url, timeoutInterval: 3.5)
-        let sem = DispatchSemaphore(value: 0)
-        var result: Data? = nil
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
-            defer { sem.signal() }
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data, !data.isEmpty else { return }
-            result = data
-        }.resume()
-        _ = sem.wait(timeout: .now() + 4.0)
-        return result
+        guard let safeURL = Self.validateCoverArtURL(url.absoluteString) else { return nil }
+        return fetchDelegate.fetch(
+            url: safeURL,
+            headers: [:],
+            timeout: 3.5,
+            maxBytes: Self.maxCoverArtBytes,
+            requireCoverHostAllowlist: true,
+            using: boundedSession
+        )
     }
 
     private func httpGetJson(url: URL, headers: [String: String] = [:]) -> Any? {
-        var req = URLRequest(url: url, timeoutInterval: 3.2)
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
+        guard url.scheme?.lowercased() == "https" else { return nil }
+        guard let data = fetchDelegate.fetch(
+            url: url,
+            headers: headers,
+            timeout: 3.2,
+            maxBytes: Self.maxJsonResponseBytes,
+            requireCoverHostAllowlist: false,
+            using: boundedSession
+        ) else {
+            return nil
         }
-        let sem = DispatchSemaphore(value: 0)
-        var parsed: Any? = nil
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
-            defer { sem.signal() }
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data else { return }
-            parsed = try? JSONSerialization.jsonObject(with: data)
-        }.resume()
-        _ = sem.wait(timeout: .now() + 3.6)
-        return parsed
+        return try? JSONSerialization.jsonObject(with: data)
     }
 
     private func scoreTrackCandidate(
@@ -704,8 +902,10 @@ final class TouchBarLyricsService {
             let cArtist = singers.compactMap { $0["name"] as? String }.joined(separator: " / ")
             let cAlbum = item["albumname"] as? String ?? ""
             let intervalSec = (item["interval"] as? NSNumber)?.intValue ?? 0
-            let albummid = item["albummid"] as? String ?? ""
-            let artUrl = albummid.isEmpty ? nil : "https://y.gtimg.cn/music/photo_new/T002R150x150M000\(albummid).jpg"
+            let albummidRaw = item["albummid"] as? String ?? ""
+            let artUrl = Self.sanitizeQQAlbumMid(albummidRaw).map {
+                "https://y.gtimg.cn/music/photo_new/T002R150x150M000\($0).jpg"
+            }
             let durMsVal = max(0, intervalSec * 1000)
             guard let score = scoreTrackCandidate(
                 candTitle: cTitle,
@@ -823,7 +1023,7 @@ final class TouchBarLyricsService {
             .replacingOccurrences(of: "&gt;", with: ">")
     }
 
-    private func parseRawLrc(_ lrc: String) -> [(UInt32, String)] {
+    func parseRawLrc(_ lrc: String) -> [(UInt32, String)] {
         guard let regex = try? NSRegularExpression(pattern: "\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?\\]") else {
             return []
         }
@@ -831,7 +1031,8 @@ final class TouchBarLyricsService {
         if let offRegex = try? NSRegularExpression(pattern: "\\[offset\\s*:\\s*([+-]?\\d+)\\]", options: [.caseInsensitive]) {
             let nsAll = lrc as NSString
             if let m = offRegex.firstMatch(in: lrc, range: NSRange(location: 0, length: nsAll.length)) {
-                offsetMs = Int64(nsAll.substring(with: m.range(at: 1))) ?? 0
+                let rawOffset = Int64(nsAll.substring(with: m.range(at: 1))) ?? 0
+                offsetMs = max(-3_600_000, min(3_600_000, rawOffset))
             }
         }
 
@@ -858,7 +1059,7 @@ final class TouchBarLyricsService {
                     }
                 }
                 let rawMs = Int64(minVal) * 60_000 + Int64(secVal) * 1000 + Int64(msVal)
-                let adjustedMs = UInt32(max(0, rawMs - offsetMs))
+                let adjustedMs = UInt32(clamping: max(0, rawMs - offsetMs))
                 out.append((adjustedMs, text))
             }
         }

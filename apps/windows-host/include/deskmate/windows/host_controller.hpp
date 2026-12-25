@@ -378,6 +378,7 @@ class HostController {
   void capture_snapback_before_destroy_unlocked(
       const std::shared_ptr<LinkChannel>& ch);
   void show_clipboard_toast(std::string text, bool is_warning = false);
+  [[nodiscard]] std::shared_ptr<LibusbAoaDiscovery> snapshot_discovery() const;
   void append_log(const std::string& line);
   std::string build_diagnostic_locked() const;
 
@@ -392,7 +393,7 @@ class HostController {
   mutable std::mutex log_mutex_;
   std::deque<std::string> logs_;
 
-  std::unique_ptr<LibusbAoaDiscovery> discovery_;
+  std::shared_ptr<LibusbAoaDiscovery> discovery_;
   DisplayOperations display_operations_;
   std::mutex display_layout_mutex_;
   VirtualDisplayManager vdd_;
@@ -526,7 +527,7 @@ class HostController {
   std::shared_ptr<RelaunchLifecycle> relaunch_lifecycle_;
 
   // LAN TCP/UDP-FEC host transport, discovery, pairing & USB-first arbitration
-  bool lan_service_enabled_{true};
+  std::atomic<bool> lan_service_enabled_{true};
   std::uint16_t lan_tcp_port_{deskmate::lan::kDefaultLanControlPort};
   [[maybe_unused]] std::string lan_transport_preference_{"usb_first"};
   mutable std::mutex lan_mutex_;

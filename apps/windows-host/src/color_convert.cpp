@@ -1362,7 +1362,7 @@ void convert_bgra_to_nv12_bt709_limited(const std::uint8_t* src, int src_pitch,
                                         int dst_h,
                                         std::vector<std::uint8_t>& dst) {
   if (src == nullptr || src_pitch < src_w * 4 || src_w <= 0 || src_h <= 0 ||
-      dst_w <= 0 || dst_h <= 0) {
+      dst_w <= 0 || dst_h <= 0 || (dst_w % 2) != 0 || (dst_h % 2) != 0) {
     dst.clear();
     return;
   }
@@ -1573,6 +1573,96 @@ void convert_r10g10b10a2_pq_to_p010_bt2020_pq(const std::uint8_t* src,
             static_cast<float>((packed >> 10U) & 0x3FFU) / 1023.0F,
             static_cast<float>((packed >> 20U) & 0x3FFU) / 1023.0F,
         };
+      },
+      dst);
+}
+
+void convert_r10g10b10a2_to_p010_sdr10(const std::uint8_t* src, int src_pitch,
+                                        int src_w, int src_h, int dst_w,
+                                        int dst_h, CaptureTransferMode mode,
+                                        float sdr_white_nits,
+                                        bool apply_tonemap,
+                                        bool target_display_p3,
+                                        std::vector<std::uint8_t>& dst) {
+  if (src == nullptr || src_pitch < src_w * 4 || src_w <= 0 || src_h <= 0 ||
+      dst_w <= 0 || dst_h <= 0) {
+    dst.clear();
+    return;
+  }
+  const float safe_nits = std::clamp(sdr_white_nits, 80.0F, 1000.0F);
+  const float inv_sdr_nits = 1.0F / safe_nits;
+  convert_rgb_surface_to_p010(
+      src_w, src_h, dst_w, dst_h, false,
+      [&](int x, int y) -> std::array<float, 3> {
+        const std::uint8_t* px = src + static_cast<std::size_t>(y) * src_pitch +
+                                 static_cast<std::size_t>(x) * 4U;
+        std::uint32_t packed = 0U;
+        std::memcpy(&packed, px, sizeof(packed));
+        const float r_raw = static_cast<float>(packed & 0x3FFU) / 1023.0F;
+        const float g_raw =
+            static_cast<float>((packed >> 10U) & 0x3FFU) / 1023.0F;
+        const float b_raw =
+            static_cast<float>((packed >> 20U) & 0x3FFU) / 1023.0F;
+
+        if (mode == CaptureTransferMode::Pq2020) {
+          const float r_nits = pq_to_linear_nits(r_raw) * inv_sdr_nits;
+          const float g_nits = pq_to_linear_nits(g_raw) * inv_sdr_nits;
+          const float b_nits = pq_to_linear_nits(b_raw) * inv_sdr_nits;
+          const auto gamut = target_display_p3
+                                 ? bt2020_to_display_p3_linear(r_nits, g_nits, b_nits)
+                                 : bt2020_to_bt709_linear(r_nits, g_nits, b_nits);
+          const auto mapped = tonemap_hdr_linear_rgb(
+              gamut[0], gamut[1], gamut[2], apply_tonemap);
+          return {
+              linear_to_srgb_channel(mapped[0]),
+              linear_to_srgb_channel(mapped[1]),
+              linear_to_srgb_channel(mapped[2]),
+          };
+        }
+        if (mode == CaptureTransferMode::Sdr2020) {
+          const float r_lin = std::pow(r_raw, 2.2F);
+          const float g_lin = std::pow(g_raw, 2.2F);
+          const float b_lin = std::pow(b_raw, 2.2F);
+          const auto gamut = target_display_p3
+                                 ? bt2020_to_display_p3_linear(r_lin, g_lin, b_lin)
+                                 : bt2020_to_bt709_linear(r_lin, g_lin, b_lin);
+          const auto mapped = tonemap_hdr_linear_rgb(gamut[0], gamut[1],
+                                                     gamut[2], false);
+          return {
+              linear_to_srgb_channel(mapped[0]),
+              linear_to_srgb_channel(mapped[1]),
+              linear_to_srgb_channel(mapped[2]),
+          };
+        }
+        if (mode == CaptureTransferMode::ScRgbLinear) {
+          const float sdr_scale = 80.0F * inv_sdr_nits;
+          float r = r_raw * sdr_scale;
+          float g = g_raw * sdr_scale;
+          float b = b_raw * sdr_scale;
+          if (target_display_p3) {
+            const auto p3 = bt709_to_display_p3_linear(r, g, b);
+            r = p3[0];
+            g = p3[1];
+            b = p3[2];
+          }
+          const auto mapped = tonemap_hdr_linear_rgb(r, g, b, apply_tonemap);
+          return {
+              linear_to_srgb_channel(mapped[0]),
+              linear_to_srgb_channel(mapped[1]),
+              linear_to_srgb_channel(mapped[2]),
+          };
+        }
+        if (target_display_p3) {
+          const auto p3 = bt709_to_display_p3_linear(
+              srgb_to_linear_channel(r_raw), srgb_to_linear_channel(g_raw),
+              srgb_to_linear_channel(b_raw));
+          return {
+              linear_to_srgb_channel(p3[0]),
+              linear_to_srgb_channel(p3[1]),
+              linear_to_srgb_channel(p3[2]),
+          };
+        }
+        return {r_raw, g_raw, b_raw};
       },
       dst);
 }

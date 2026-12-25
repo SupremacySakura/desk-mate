@@ -1,5 +1,6 @@
 #include "deskmate/platform/annex_b.hpp"
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/audio_ring_buffer.hpp"
 #include "deskmate/platform/clipboard_sync.hpp"
 #include "deskmate/platform/connection_diagnostics.hpp"
 #include "deskmate/platform/input_frames.hpp"
@@ -1003,6 +1004,64 @@ void test_performance_recovery_sources_and_elapsed() {
   CHECK(tracker.snapshot().epoch == 4);
 }
 
+void test_audio_ring_buffer_no_deadlock_and_request_reset() {
+  deskmate::platform::AudioPcmRingBuffer rb(8192, 1024);
+  std::vector<std::uint8_t> pcm(1024, 0x5A);
+  std::vector<std::uint8_t> out(512, 0xFF);
+
+  // Before reaching prefill (1024 bytes), consumer outputs silence.
+  CHECK(rb.push(pcm.data(), 512) == 512);
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == 0);
+  CHECK(out[0] == 0);
+
+  // Push remaining prefill bytes; consumer must prime itself strictly inside
+  // pop_or_silence() without needing producer to touch primed_.
+  CHECK(rb.push(pcm.data(), 512) == 512);
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == 512);
+  CHECK(out[0] == 0x5A);
+
+  // Partial read triggers underrun and unprimes consumer.
+  std::vector<std::uint8_t> big_out(1024, 0xFF);
+  CHECK(rb.pop_or_silence(big_out.data(), big_out.size()) == 512);
+  CHECK(big_out[511] == 0x5A);
+  CHECK(big_out[512] == 0);
+
+  // Refilling >= prefill must reliably un-silence (no permanent silence deadlock).
+  CHECK(rb.push(pcm.data(), 1024) == 1024);
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == 512);
+  CHECK(out[0] == 0x5A);
+
+  // request_reset() is honored on the next consumer pop_or_silence().
+  rb.request_reset();
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == 0);
+  CHECK(out[0] == 0);
+  CHECK(rb.available_bytes() == 0);
+}
+
+void test_touch_tracker_unpressed_sample_emits_touch_up() {
+  using deskmate::platform::TouchSample;
+  using deskmate::platform::TouchTracker;
+  using deskmate::protocol::InputKind;
+
+  TouchTracker tracker;
+  tracker.set_viewport(1000, 500);
+
+  const TouchSample down[] = {{7, 200.0F, 100.0F, true}};
+  const auto down_events = tracker.update(down, false);
+  CHECK(down_events.size() == 1U);
+  CHECK(down_events[0].kind == InputKind::TouchDown);
+
+  const TouchSample up[] = {{7, 300.0F, 250.0F, false}};
+  const auto up_events = tracker.update(up, false);
+  CHECK(up_events.size() == 1U);
+  CHECK(up_events[0].kind == InputKind::TouchUp);
+  CHECK(std::fabs(up_events[0].x - 0.3F) < 1e-4F);
+  CHECK(std::fabs(up_events[0].y - 0.5F) < 1e-4F);
+
+  // Slot was cleared, so releasing again emits nothing.
+  CHECK(tracker.release_all(false).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1022,6 +1081,8 @@ int main() {
   test_clipboard_loop_guard_and_utf8_limits();
   test_performance_counter_window_zero_cross_and_rollback();
   test_performance_recovery_sources_and_elapsed();
+  test_audio_ring_buffer_no_deadlock_and_request_reset();
+  test_touch_tracker_unpressed_sample_emits_touch_up();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);
     return 1;

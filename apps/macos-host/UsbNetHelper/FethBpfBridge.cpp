@@ -131,6 +131,8 @@ bool FethBpfBridge::run_exec(const char *path,
   int pipe_fds[2] = {-1, -1};
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                   O_RDONLY, 0);
   if (stdout_out != nullptr) {
     if (::pipe(pipe_fds) != 0) {
       posix_spawn_file_actions_destroy(&actions);
@@ -146,6 +148,10 @@ bool FethBpfBridge::run_exec(const char *path,
   posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null",
                                    O_WRONLY, 0);
 
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+
   std::vector<char *> argv;
   argv.reserve(args.size() + 2);
   argv.push_back(const_cast<char *>(path));
@@ -156,7 +162,8 @@ bool FethBpfBridge::run_exec(const char *path,
 
   pid_t pid = -1;
   const int spawn_rc =
-      ::posix_spawn(&pid, path, &actions, nullptr, argv.data(), environ);
+      ::posix_spawn(&pid, path, &actions, &attr, argv.data(), environ);
+  posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&actions);
 
   if (stdout_out != nullptr) {
@@ -460,6 +467,45 @@ void FethBpfBridge::close() {
   }
 }
 
+namespace {
+
+std::vector<Ipv4Subnet> collect_active_non_feth_subnets() {
+  std::vector<Ipv4Subnet> subnets;
+  struct ifaddrs *ifap = nullptr;
+  if (::getifaddrs(&ifap) != 0 || ifap == nullptr) {
+    return subnets;
+  }
+  for (auto *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+    if (ifa->ifa_name == nullptr || ifa->ifa_addr == nullptr ||
+        ifa->ifa_netmask == nullptr) {
+      continue;
+    }
+    if ((ifa->ifa_flags & IFF_UP) == 0) {
+      continue;
+    }
+    if (is_valid_feth_name(ifa->ifa_name)) {
+      continue;
+    }
+    if (ifa->ifa_addr->sa_family != AF_INET ||
+        ifa->ifa_netmask->sa_family != AF_INET) {
+      continue;
+    }
+    const auto *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
+    const auto *nm =
+        reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_netmask);
+    Ipv4Subnet sub;
+    sub.ip_be = ntohl(sin->sin_addr.s_addr);
+    sub.netmask_be = ntohl(nm->sin_addr.s_addr);
+    if (sub.ip_be != 0u && sub.netmask_be != 0u) {
+      subnets.push_back(sub);
+    }
+  }
+  ::freeifaddrs(ifap);
+  return subnets;
+}
+
+}  // namespace
+
 bool FethBpfBridge::configure_direct_ipv4(const std::string &ip,
                                           const std::string &netmask,
                                           std::string &error_out) {
@@ -471,6 +517,11 @@ bool FethBpfBridge::configure_direct_ipv4(const std::string &ip,
   if (!parse_ipv4_be(ip, tmp_ip) || tmp_ip == 0u ||
       !parse_ipv4_be(netmask, tmp_mask) || tmp_mask == 0u) {
     error_out = "invalid IPv4 address or netmask";
+    return false;
+  }
+  const auto existing_subnets = collect_active_non_feth_subnets();
+  if (!validate_direct_ipv4_lease(tmp_ip, tmp_mask, existing_subnets,
+                                  error_out)) {
     return false;
   }
 

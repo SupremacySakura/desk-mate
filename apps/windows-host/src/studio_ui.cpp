@@ -1749,6 +1749,7 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
       return TRUE;
     case WM_ENDSESSION:
       if (wp != 0) {
+        controller_.stop();
         request_quit();
       }
       return 0;

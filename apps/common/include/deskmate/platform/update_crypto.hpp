@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deskmate/lan_crypto.hpp"
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -11,18 +13,13 @@ namespace deskmate::platform {
 
 class Sha256Hasher {
  public:
-  Sha256Hasher() noexcept;
+  Sha256Hasher() noexcept = default;
 
   void update(std::span<const std::uint8_t> data) noexcept;
   [[nodiscard]] std::array<std::uint8_t, 32> finalize() noexcept;
 
  private:
-  void process_block(const std::uint8_t* block) noexcept;
-
-  std::array<std::uint32_t, 8> state_{};
-  std::uint64_t total_bytes_{0};
-  std::array<std::uint8_t, 64> buffer_{};
-  std::size_t buffer_used_{0};
+  deskmate::lan::Sha256 hasher_{};
 };
 
 [[nodiscard]] std::array<std::uint8_t, 32> sha256(

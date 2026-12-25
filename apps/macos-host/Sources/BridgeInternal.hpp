@@ -157,10 +157,18 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   void cancel() override;
 
  private:
+  struct AsyncState;
+
+  struct TransferCookie {
+    std::shared_ptr<AsyncState> owner{};
+    std::size_t index{0};
+  };
+
   struct OutSlot {
     libusb_transfer *transfer{nullptr};
     std::vector<unsigned char> buffer;
     std::atomic<bool> busy{false};
+    TransferCookie cookie{};
   };
 
   static constexpr std::size_t kInTransferCount = 4;
@@ -168,41 +176,56 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
   static constexpr std::size_t kOutSlotCount = 8;
   static constexpr std::size_t kMaxOutTransferBytes = 16384;
 
+  struct AsyncState {
+    libusb_device_handle *handle{nullptr};
+    libusb_context *context{nullptr};
+    std::uint8_t endpoint_in{0};
+    std::uint8_t endpoint_out{0};
+
+    std::mutex callback_mutex;
+    std::atomic<std::uint64_t> *rx_bytes{nullptr};
+    std::atomic<std::uint64_t> *tx_bytes{nullptr};
+    std::atomic<std::uint64_t> *bulk_errors{nullptr};
+    std::atomic<std::uint64_t> *write_timeouts{nullptr};
+    std::atomic<std::uint64_t> *write_timeout_bytes{nullptr};
+    std::function<void()> on_rx_ready;
+
+    std::atomic<bool> write_blocked{false};
+    std::atomic<bool> out_wake_needed{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> closed{false};
+    std::atomic<bool> in_failed{false};
+    std::atomic<bool> out_failed{false};
+    std::atomic<int> active_transfers{0};
+    std::atomic<int> consecutive_in_errors{0};
+
+    std::mutex transfer_mutex;
+    std::mutex rx_mutex;
+    std::deque<std::uint8_t> rx_buffer;
+    std::array<libusb_transfer *, kInTransferCount> in_transfers{};
+    std::array<TransferCookie, kInTransferCount> in_cookies{};
+    std::array<std::array<unsigned char, kInTransferBytes>, kInTransferCount>
+        in_buffers{};
+    std::array<OutSlot, kOutSlotCount> out_slots{};
+
+    ~AsyncState();
+  };
+
   static void LIBUSB_CALL on_in_complete(libusb_transfer *transfer);
   static void LIBUSB_CALL on_out_complete(libusb_transfer *transfer);
 
-  void notify_wake();
-  void submit_in_transfer(std::size_t index);
-  void handle_in_complete(libusb_transfer *transfer);
-  void handle_out_complete(libusb_transfer *transfer);
+  static void notify_wake(const std::shared_ptr<AsyncState> &state);
+  static void submit_in_transfer(const std::shared_ptr<AsyncState> &state,
+                                 std::size_t index);
+  static void handle_in_complete(const std::shared_ptr<AsyncState> &state,
+                                 libusb_transfer *transfer);
+  static void handle_out_complete(const std::shared_ptr<AsyncState> &state,
+                                  libusb_transfer *transfer);
+  static void cancel_active_transfers_locked(AsyncState &state);
   void event_loop();
-  void free_transfers();
 
-  libusb_device_handle *handle_;
-  libusb_context *context_;
-  std::uint8_t endpoint_in_;
-  std::uint8_t endpoint_out_;
-  std::atomic<std::uint64_t> *rx_bytes_;
-  std::atomic<std::uint64_t> *tx_bytes_;
-  std::atomic<std::uint64_t> *bulk_errors_;
-  std::atomic<std::uint64_t> *write_timeouts_;
-  std::atomic<std::uint64_t> *write_timeout_bytes_;
-  std::function<void()> on_rx_ready_;
-  std::atomic<bool> write_blocked_{false};
-  std::atomic<bool> out_wake_needed_{false};
-  std::atomic<bool> stop_{false};
-  std::atomic<bool> closed_{false};
-  std::atomic<bool> in_failed_{false};
-  std::atomic<bool> out_failed_{false};
-  std::atomic<int> active_transfers_{0};
-  std::atomic<int> consecutive_in_errors_{0};
+  std::shared_ptr<AsyncState> state_;
   std::thread events_thread_;
-  std::mutex rx_mutex_;
-  std::deque<std::uint8_t> rx_buffer_;
-  std::array<libusb_transfer *, kInTransferCount> in_transfers_{};
-  std::array<std::array<unsigned char, kInTransferBytes>, kInTransferCount>
-      in_buffers_{};
-  std::array<OutSlot, kOutSlotCount> out_slots_{};
 };
 
 // BridgeUsbIo.cpp

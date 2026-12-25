@@ -130,7 +130,7 @@ constexpr bool wide_less(WideInt a, WideInt b) {
 constexpr std::int64_t clamp_i64(WideInt value) {
   constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
   constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
-  if (wide_less(value, widen_signed(kMin))) {
+  if (!wide_less(widen_signed(kMin), value)) {
     return kMin;
   }
   if (wide_less(widen_signed(kMax), value)) {

@@ -1257,6 +1257,106 @@ void test_golden_vectors() {
   CHECK(vector_count >= 20U);
 }
 
+void test_update_stream_filter_and_retarget_preserve_pending_and_control() {
+  constexpr std::uint32_t kSession = 0x22223333;
+  constexpr std::uint32_t kOldStream = 0x44445555;
+  constexpr std::uint32_t kNewStream = 0x66667777;
+
+  // 1) update_stream_filter preserves buffered prefix of the next frame and
+  //    in-flight Control header/payload.
+  {
+    MessageStreamDecoder decoder(StreamDecoderConfig{kSession, 0});
+    deskmate::protocol::ControlMessage ctrl;
+    ctrl.opcode = deskmate::protocol::ControlOpcode::StreamCommit;
+    ctrl.config_id = 1;
+    ctrl.body = {0x55, 0x55, 0x44, 0x44};
+    const auto ctrl_payload = encode_control_payload(ctrl);
+    CHECK(ctrl_payload);
+    const auto ctrl_bytes = encode_or_fail(make_packet(
+        MessageType::Control, kSession, kNewStream, 1, ctrl_payload.value()));
+    const auto next_video = encode_or_fail(make_packet(
+        MessageType::Video, kSession, kNewStream, 2, {0xAA, 0xBB}, 0, 1,
+        deskmate::protocol::kFlagKeyFrame, 500));
+
+    std::vector<std::uint8_t> chunk;
+    chunk.insert(chunk.end(), ctrl_bytes.begin(), ctrl_bytes.end());
+    chunk.insert(chunk.end(), next_video.begin(), next_video.begin() + 12);
+
+    auto events = decoder.feed(chunk);
+    CHECK(!decoder.failed());
+    CHECK_EQ(events.size(), 1U);
+    CHECK_EQ(events[0].kind, StreamEventKind::Message);
+
+    // Mid-stream filter update MUST preserve the 12-byte prefix of next_video.
+    decoder.update_stream_filter(kSession, kNewStream);
+    events = decoder.feed(
+        std::span<const std::uint8_t>(next_video).subspan(12));
+    CHECK(!decoder.failed());
+    CHECK_EQ(events.size(), 1U);
+    CHECK_EQ(events[0].kind, StreamEventKind::VideoFrame);
+    CHECK_EQ(events[0].header.video_stream_id, kNewStream);
+    CHECK_EQ(events[0].payload, std::vector<std::uint8_t>({0xAA, 0xBB}));
+  }
+
+  // 2) retarget_video_stream preserves an in-flight Control header/payload
+  //    instead of turning it into discard_remaining_.
+  {
+    MessageStreamDecoder decoder(StreamDecoderConfig{kSession, kNewStream});
+    deskmate::protocol::ControlMessage ctrl;
+    ctrl.opcode = deskmate::protocol::ControlOpcode::StreamCommit;
+    ctrl.config_id = 3;
+    ctrl.body = {0x55, 0x55, 0x44, 0x44};
+    const auto ctrl_payload = encode_control_payload(ctrl);
+    CHECK(ctrl_payload);
+    const auto ctrl_bytes = encode_or_fail(make_packet(
+        MessageType::Control, kSession, 0, 10, ctrl_payload.value()));
+
+    // Feed full Control header + partial Control payload so active_header_ is set.
+    const std::size_t split = deskmate::protocol::kWireHeaderSize + 2;
+    auto events = decoder.feed(
+        std::span<const std::uint8_t>(ctrl_bytes).first(split));
+    CHECK(events.empty());
+    CHECK(!decoder.failed());
+
+    decoder.retarget_video_stream(kOldStream);
+    events = decoder.feed(
+        std::span<const std::uint8_t>(ctrl_bytes).subspan(split));
+    CHECK(!decoder.failed());
+    CHECK_EQ(events.size(), 1U);
+    CHECK_EQ(events[0].kind, StreamEventKind::Message);
+    CHECK_EQ(events[0].header.type,
+             static_cast<std::uint8_t>(MessageType::Control));
+    CHECK_EQ(events[0].payload, ctrl_payload.value());
+  }
+
+  // 3) update_stream_filter discards an in-flight Video message from a stale stream.
+  {
+    MessageStreamDecoder decoder(StreamDecoderConfig{kSession, kOldStream});
+    const auto stale_video = encode_or_fail(make_packet(
+        MessageType::Video, kSession, kOldStream, 30,
+        {1, 2, 3, 4, 5, 6, 7, 8}, 0, 1, deskmate::protocol::kFlagKeyFrame,
+        600));
+    const auto new_video = encode_or_fail(make_packet(
+        MessageType::Video, kSession, kNewStream, 31, {0xDE, 0xAD}, 0, 1,
+        deskmate::protocol::kFlagKeyFrame, 700));
+    const std::size_t split = deskmate::protocol::kWireHeaderSize + 3;
+    auto events = decoder.feed(
+        std::span<const std::uint8_t>(stale_video).first(split));
+    CHECK(events.empty());
+    decoder.update_stream_filter(kSession, kNewStream);
+
+    std::vector<std::uint8_t> rest(stale_video.begin() + static_cast<std::ptrdiff_t>(split),
+                                   stale_video.end());
+    rest.insert(rest.end(), new_video.begin(), new_video.end());
+    events = decoder.feed(rest);
+    CHECK(!decoder.failed());
+    CHECK_EQ(events.size(), 1U);
+    CHECK_EQ(events[0].kind, StreamEventKind::VideoFrame);
+    CHECK_EQ(events[0].header.video_stream_id, kNewStream);
+    CHECK_EQ(events[0].payload, std::vector<std::uint8_t>({0xDE, 0xAD}));
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1274,6 +1374,8 @@ int main(int argc, char** argv) {
       {"video sequence gap is detected", test_video_sequence_gap_is_detected},
       {"retarget video stream drains partial candidate packet",
        test_retarget_video_stream_drains_partial_candidate_packet},
+      {"update stream filter and retarget preserve pending and control",
+       test_update_stream_filter_and_retarget_preserve_pending_and_control},
       {"host and device exchange control echo over fragmented byte I/O",
        test_host_and_device_exchange_control_echo_over_fragmented_byte_io},
       {"test video payload is reassembled end to end",

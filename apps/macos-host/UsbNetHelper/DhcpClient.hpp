@@ -55,6 +55,24 @@ struct DhcpAction {
 std::string format_ipv4_be(std::uint32_t ip_be);
 bool parse_ipv4_be(const std::string &text, std::uint32_t &ip_be_out);
 
+struct Ipv4Subnet {
+  std::uint32_t ip_be = 0;       // network byte order (uint32 MSB=octet 0)
+  std::uint32_t netmask_be = 0;  // network byte order (contiguous mask)
+};
+
+// Returns CIDR prefix length (0..32) if `netmask_be` is contiguous, or -1 if
+// non-contiguous.
+int ipv4_netmask_prefix_length(std::uint32_t netmask_be);
+
+// Pure validation for untrusted USB RNDIS DHCP leases in direct_only mode:
+// - `netmask_be` must be a contiguous CIDR mask in /16../30.
+// - `ip_be` must be a private unicast IPv4 in RFC 1918, RFC 3927, or RFC 6598.
+// - `ip_be` must not be the subnet network or broadcast address.
+// - Subnet must not overlap any entry in `existing_subnets`.
+bool validate_direct_ipv4_lease(std::uint32_t ip_be, std::uint32_t netmask_be,
+                                const std::vector<Ipv4Subnet> &existing_subnets,
+                                std::string &error_out);
+
 // Pure RFC 1071 IPv4 checksum (returns host-order 16-bit value ready to write
 // big-endian).
 std::uint16_t ipv4_checksum(std::span<const std::uint8_t> header);

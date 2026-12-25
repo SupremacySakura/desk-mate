@@ -28,10 +28,18 @@ class AudioPcmRingBuffer {
   AudioPcmRingBuffer(const AudioPcmRingBuffer&) = delete;
   AudioPcmRingBuffer& operator=(const AudioPcmRingBuffer&) = delete;
 
+  // Full reset when the consumer audio callback is stopped.
   void reset() noexcept {
+    reset_requested_.store(false, std::memory_order_release);
     read_pos_.store(0, std::memory_order_release);
     write_pos_.store(0, std::memory_order_release);
-    primed_.store(false, std::memory_order_release);
+    primed_ = false;
+  }
+
+  // Wait-free reset safe to call from any thread while the consumer audio
+  // render callback is running concurrently.
+  void request_reset() noexcept {
+    reset_requested_.store(true, std::memory_order_release);
   }
 
   [[nodiscard]] std::size_t available_bytes() const noexcept {
@@ -43,9 +51,8 @@ class AudioPcmRingBuffer {
   [[nodiscard]] std::size_t capacity_bytes() const noexcept { return capacity_; }
 
   // Called by the producer thread. If incoming audio exceeds free space, drops
-  // the oldest buffered bytes (advancing read_pos_ is avoided from producer;
-  // instead drops incoming excess or trims via reset on severe overflow) to
-  // keep SPSC strict without locks.
+  // incoming excess to keep SPSC strict without locks. Never mutates consumer
+  // priming state (`primed_`).
   std::size_t push(const std::uint8_t* data, std::size_t len) noexcept {
     if (data == nullptr || len == 0) {
       return 0;
@@ -66,11 +73,6 @@ class AudioPcmRingBuffer {
     }
     const std::size_t next_w = (w + to_write) % ring_size();
     write_pos_.store(next_w, std::memory_order_release);
-
-    if (!primed_.load(std::memory_order_relaxed) &&
-        (used + to_write) >= prefill_bytes_) {
-      primed_.store(true, std::memory_order_release);
-    }
     return to_write;
   }
 
@@ -81,7 +83,10 @@ class AudioPcmRingBuffer {
     if (out == nullptr || len == 0) {
       return 0;
     }
-    if (!primed_.load(std::memory_order_acquire)) {
+    if (reset_requested_.exchange(false, std::memory_order_acq_rel)) {
+      const std::size_t w = write_pos_.load(std::memory_order_acquire);
+      read_pos_.store(w, std::memory_order_release);
+      primed_ = false;
       std::memset(out, 0, len);
       return 0;
     }
@@ -89,8 +94,15 @@ class AudioPcmRingBuffer {
     const std::size_t r = read_pos_.load(std::memory_order_relaxed);
     const std::size_t w = write_pos_.load(std::memory_order_acquire);
     const std::size_t avail = (w >= r) ? (w - r) : (ring_size() - r + w);
+    if (!primed_) {
+      if (avail < prefill_bytes_) {
+        std::memset(out, 0, len);
+        return 0;
+      }
+      primed_ = true;
+    }
     if (avail == 0) {
-      primed_.store(false, std::memory_order_release);
+      primed_ = false;
       std::memset(out, 0, len);
       return 0;
     }
@@ -106,7 +118,7 @@ class AudioPcmRingBuffer {
 
     if (to_read < len) {
       std::memset(out + to_read, 0, len - to_read);
-      primed_.store(false, std::memory_order_release);
+      primed_ = false;
     }
     return to_read;
   }
@@ -119,7 +131,8 @@ class AudioPcmRingBuffer {
   std::vector<std::uint8_t> buffer_;
   alignas(64) std::atomic<std::size_t> read_pos_{0};
   alignas(64) std::atomic<std::size_t> write_pos_{0};
-  std::atomic<bool> primed_{false};
+  std::atomic<bool> reset_requested_{false};
+  bool primed_{false};
 };
 
 }  // namespace deskmate::platform

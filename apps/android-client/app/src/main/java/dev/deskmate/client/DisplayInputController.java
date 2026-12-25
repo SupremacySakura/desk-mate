@@ -238,8 +238,7 @@ final class DisplayInputController {
                 NativeBridge.touchFrameWithOptions(
                     host.nativeHandle(), true, displayCanvasTouchActive && host.supportsCanvasTouch(),
                     0, null, null, null);
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
+                clearFingerContacts();
                 displayCanvasTouchActive = false;
             }
             final boolean handled = displayPenInputRouter.handleTouchEvent(
@@ -259,8 +258,7 @@ final class DisplayInputController {
                 || !displayGestureRecognizer.isIdle()) {
             if (hadLegacyDirectFingerContacts) {
                 NativeBridge.touchFrame(host.nativeHandle(), true, 0, null, null, null);
-                hadLegacyDirectFingerContacts = false;
-                hadActiveFingerContacts = false;
+                clearFingerContacts();
             }
             final float density = Math.max(1f, host.density());
             final PenRoutingLogic.SurfaceRect rect = surfaceViewRect(surfaceView);
@@ -287,14 +285,18 @@ final class DisplayInputController {
             if (blocked) {
                 if (hadActiveFingerContacts) {
                     NativeBridge.touchFrame(host.nativeHandle(), true, 0, null, null, null);
-                    hadActiveFingerContacts = false;
-                    hadLegacyDirectFingerContacts = false;
+                    clearFingerContacts();
                 }
                 return true;
             }
         }
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                displayMultiFingerBlocked = false;
+                hadActiveFingerContacts = event.getPointerCount() > 0;
+                hadLegacyDirectFingerContacts = hadActiveFingerContacts;
+                sendPointerFrame(event);
+                break;
             case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_MOVE:
                 hadActiveFingerContacts = event.getPointerCount() > 0;
@@ -308,9 +310,7 @@ final class DisplayInputController {
                 sendPointerFrameExcluding(event, event.getActionIndex());
                 break;
             case MotionEvent.ACTION_CANCEL:
-                hadActiveFingerContacts = false;
-                hadLegacyDirectFingerContacts = false;
-                displayMultiFingerBlocked = false;
+                clearFingerContacts();
                 NativeBridge.touchFrame(host.nativeHandle(), true, 0, null, null, null);
                 break;
             default:

@@ -372,6 +372,12 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
   const float ny = clamp01(event.y);
   const int id = static_cast<int>(event.pointer_id);
 
+  const bool is_mt =
+      (event.flags & deskmate::protocol::kInputFlagMultiTouchFrame) != 0;
+  const int reported_contact_count = static_cast<int>(
+      (event.flags & deskmate::protocol::kInputFlagContactCountMask) >>
+      deskmate::protocol::kInputFlagContactCountShift);
+
   switch (event.kind) {
     case InputKind::TouchDown: {
       // Spec: instant brake on any new TouchDown while momentum is active.
@@ -396,6 +402,9 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
         }
       }
       contacts_[id] = ContactState{id, nx, ny, nx, ny, now_s, 0.0};
+      if (is_mt) {
+        frame_touched_ids_.push_back(id);
+      }
       break;
     }
     case InputKind::TouchMove: {
@@ -411,6 +420,9 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
         }
         contacts_[id] = ContactState{id, nx, ny, nx, ny, now_s, 0.0};
       }
+      if (is_mt) {
+        frame_touched_ids_.push_back(id);
+      }
       break;
     }
     case InputKind::TouchUp: {
@@ -419,6 +431,9 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
         max_lifted_travel_in_gesture_mm_ = std::max(
             max_lifted_travel_in_gesture_mm_, it->second.travel_mm);
         contacts_.erase(it);
+      }
+      if (is_mt) {
+        frame_saw_up_or_cancel_ = true;
       }
       break;
     }
@@ -429,16 +444,56 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
       return false;
   }
 
-  max_fingers_in_gesture_ =
-      std::max(max_fingers_in_gesture_, static_cast<int>(contacts_.size()));
-
-  const bool is_mt =
-      (event.flags & deskmate::protocol::kInputFlagMultiTouchFrame) != 0;
   const bool commit =
       !is_mt || (event.flags & deskmate::protocol::kInputFlagFrameCommit) != 0;
   if (!commit) {
     return true;
   }
+
+  // Reconcile orphaned contacts when a TouchUp was dropped on the wire.
+  if (is_mt) {
+    if (reported_contact_count == 0) {
+      if (frame_saw_up_or_cancel_ && !contacts_.empty()) {
+        for (const auto& [cid, c] : contacts_) {
+          (void)cid;
+          max_lifted_travel_in_gesture_mm_ =
+              std::max(max_lifted_travel_in_gesture_mm_, c.travel_mm);
+        }
+        contacts_.clear();
+      }
+    } else if (reported_contact_count > 0 &&
+               static_cast<int>(contacts_.size()) > reported_contact_count) {
+      auto was_touched_this_frame = [&](int cid) {
+        return std::find(frame_touched_ids_.begin(), frame_touched_ids_.end(),
+                         cid) != frame_touched_ids_.end();
+      };
+      while (static_cast<int>(contacts_.size()) > reported_contact_count) {
+        auto victim = contacts_.end();
+        bool victim_touched = true;
+        for (auto it = contacts_.begin(); it != contacts_.end(); ++it) {
+          const bool touched = was_touched_this_frame(it->first);
+          if (victim == contacts_.end() || (!touched && victim_touched) ||
+              (touched == victim_touched &&
+               it->second.start_time_s < victim->second.start_time_s)) {
+            victim = it;
+            victim_touched = touched;
+          }
+        }
+        if (victim == contacts_.end()) {
+          break;
+        }
+        max_lifted_travel_in_gesture_mm_ =
+            std::max(max_lifted_travel_in_gesture_mm_, victim->second.travel_mm);
+        contacts_.erase(victim);
+      }
+    }
+    frame_touched_ids_.clear();
+    frame_saw_up_or_cancel_ = false;
+  }
+
+  max_fingers_in_gesture_ =
+      std::max(max_fingers_in_gesture_, static_cast<int>(contacts_.size()));
+
   return evaluate_frame(now_s, host_now_s);
 }
 
@@ -1030,6 +1085,8 @@ void TrackpadEngine::reset_touch_only() {
   }
 
   contacts_.clear();
+  frame_touched_ids_.clear();
+  frame_saw_up_or_cancel_ = false;
   has_single_prev_ = false;
   single_contact_id_ = -1;
   two_finger_active_ = false;

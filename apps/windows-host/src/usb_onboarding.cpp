@@ -1,6 +1,7 @@
 #include "deskmate/windows/usb_onboarding.hpp"
 
 #include "deskmate/platform/aoa.hpp"
+#include "deskmate/platform/update_crypto.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -82,16 +83,79 @@ std::wstring utf8_to_wide_local(const std::string& text) {
 }
 
 std::wstring quote_arg_w(const std::wstring& arg) {
-  std::wstring out = L"\"";
-  for (wchar_t ch : arg) {
-    if (ch == L'"') {
-      out += L"\\\"";
-    } else {
-      out.push_back(ch);
+  return quote_windows_cli_arg(arg);
+}
+
+std::wstring system_exe_path_w(const wchar_t* filename) {
+  if (filename == nullptr || filename[0] == L'\0') {
+    return {};
+  }
+  wchar_t sys_dir[MAX_PATH]{};
+  const UINT len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) {
+    return {};
+  }
+  std::wstring path(sys_dir, len);
+  if (!path.empty() && path.back() != L'\\') {
+    path.push_back(L'\\');
+  }
+  path += filename;
+  return path;
+}
+
+std::string query_service_display_name(const std::string& service_name) {
+  if (service_name.empty()) {
+    return {};
+  }
+  SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+  if (scm == nullptr) {
+    return {};
+  }
+  const std::wstring wname = utf8_to_wide_local(service_name);
+  SC_HANDLE svc = OpenServiceW(scm, wname.c_str(), SERVICE_QUERY_CONFIG);
+  std::string disp;
+  if (svc != nullptr) {
+    DWORD needed = 0;
+    QueryServiceConfigW(svc, nullptr, 0, &needed);
+    if (needed > 0 && needed <= 65536U && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+      std::vector<BYTE> buf(needed, 0);
+      auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+      if (QueryServiceConfigW(svc, cfg, needed, &needed) &&
+          cfg->lpDisplayName != nullptr) {
+        disp = wide_to_utf8_local(cfg->lpDisplayName);
+      }
+    }
+    CloseServiceHandle(svc);
+  }
+  CloseServiceHandle(scm);
+  return disp;
+}
+
+std::string extract_filename_utf8(const std::string& path) {
+  const std::size_t pos = path.find_last_of("\\/");
+  return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+bool parse_strict_pid_arg(const char* raw, DWORD& pid_out) {
+  pid_out = 0;
+  if (raw == nullptr || raw[0] == '\0') {
+    return false;
+  }
+  std::uint64_t val = 0;
+  for (const char* p = raw; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9') {
+      return false;
+    }
+    val = val * 10ULL + static_cast<std::uint64_t>(*p - '0');
+    if (val > 0xFFFFFFFFULL) {
+      return false;
     }
   }
-  out.push_back(L'"');
-  return out;
+  if (val == 0) {
+    return false;
+  }
+  pid_out = static_cast<DWORD>(val);
+  return true;
 }
 
 std::filesystem::path current_exe_dir_local() {
@@ -238,6 +302,27 @@ bool stop_windows_service_direct(const std::string& service_name) {
 #endif  // _WIN32
 
 }  // namespace
+
+std::wstring quote_windows_cli_arg(std::wstring_view arg) {
+  std::wstring out = L"\"";
+  std::size_t pending_backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++pending_backslashes;
+    } else if (ch == L'"') {
+      out.append(pending_backslashes * 2U + 1U, L'\\');
+      out.push_back(L'"');
+      pending_backslashes = 0;
+    } else {
+      out.append(pending_backslashes, L'\\');
+      out.push_back(ch);
+      pending_backslashes = 0;
+    }
+  }
+  out.append(pending_backslashes * 2U, L'\\');
+  out.push_back(L'"');
+  return out;
+}
 
 std::optional<UsbConflictInfo> classify_usb_conflict_process(
     std::string_view process_name) {
@@ -576,16 +661,31 @@ int run_elevated_stop_conflicts_cli(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--service" && i + 1 < argc) {
-      if (!stop_windows_service_direct(argv[++i])) {
+      const std::string svc_name = argv[++i];
+      const std::string disp_name = query_service_display_name(svc_name);
+      if (!classify_usb_conflict_service(svc_name, disp_name).has_value()) {
+        all_ok = false;
+        continue;
+      }
+      if (!stop_windows_service_direct(svc_name)) {
         all_ok = false;
       }
     } else if (arg == "--pid" && i + 1 < argc) {
-      const DWORD pid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
-      if (pid != 0) {
-        bool denied = false;
-        if (!terminate_pid_direct(pid, denied)) {
-          all_ok = false;
-        }
+      DWORD pid = 0;
+      if (!parse_strict_pid_arg(argv[++i], pid)) {
+        all_ok = false;
+        continue;
+      }
+      const std::string image_path = query_process_image_path(pid);
+      const std::string image_name = extract_filename_utf8(image_path);
+      if (image_name.empty() ||
+          !classify_usb_conflict_process(image_name).has_value()) {
+        all_ok = false;
+        continue;
+      }
+      bool denied = false;
+      if (!terminate_pid_direct(pid, denied)) {
+        all_ok = false;
       }
     }
   }
@@ -759,17 +859,6 @@ std::string find_bundled_usbdk_installer_path() {
     if (std::filesystem::is_regular_file(exact, ec)) {
       return wide_to_utf8_local(exact.wstring().c_str());
     }
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-      if (!entry.is_regular_file(ec)) {
-        continue;
-      }
-      const std::string name = to_lower_ascii(
-          wide_to_utf8_local(entry.path().filename().wstring().c_str()));
-      if (name.rfind("usbdk", 0) == 0 && name.size() > 4 &&
-          name.compare(name.size() - 4, 4, ".msi") == 0) {
-        return wide_to_utf8_local(entry.path().wstring().c_str());
-      }
-    }
   }
 #endif
   return {};
@@ -782,6 +871,8 @@ bool has_bundled_usbdk_installer() {
 UsbDkInstallResult run_usbdk_installer() {
   UsbDkInstallResult out;
 #ifdef _WIN32
+  constexpr const char* kPinnedUsbDkSha256 =
+      "91f6f695e1e13c656024e6d3b55620bf08d8835ef05ee0496935ba6bb62466a5";
   if (is_usbdk_installed()) {
     out.ok = true;
     out.message = "系统已安装 UsbDk 驱动，正在启用免调试 USB 通道…";
@@ -795,6 +886,21 @@ UsbDkInstallResult run_usbdk_installer() {
     return out;
   }
 
+  std::array<std::uint8_t, 32> actual_hash{};
+  std::uint64_t actual_size = 0;
+  if (!deskmate::platform::sha256_file(msi_utf8, actual_hash, actual_size) ||
+      deskmate::platform::hex_encode(actual_hash) != kPinnedUsbDkSha256) {
+    out.message =
+        "随附 UsbDk 安装包 SHA-256 校验失败，已拒绝启动安装程序；请重新下载官方安装包。";
+    return out;
+  }
+
+  const std::wstring msiexec_w = system_exe_path_w(L"msiexec.exe");
+  if (msiexec_w.empty()) {
+    out.message = "无法定位系统 msiexec.exe，已中止 UsbDk 安装。";
+    return out;
+  }
+
   const std::wstring msi_w = utf8_to_wide_local(msi_utf8);
   const std::wstring dir_w =
       std::filesystem::path(msi_w).parent_path().wstring();
@@ -805,7 +911,7 @@ UsbDkInstallResult run_usbdk_installer() {
   sei.cbSize = sizeof(sei);
   sei.fMask = SEE_MASK_NOCLOSEPROCESS;
   sei.lpVerb = L"runas";
-  sei.lpFile = L"msiexec.exe";
+  sei.lpFile = msiexec_w.c_str();
   sei.lpParameters = params.c_str();
   sei.lpDirectory = dir_w.c_str();
   sei.nShow = SW_SHOWNORMAL;
@@ -1685,17 +1791,7 @@ bool run_silent_command_checked(const std::wstring& exe_path,
 }
 
 std::wstring system_netsh_path_w() {
-  wchar_t sys_dir[MAX_PATH]{};
-  const UINT len = GetSystemDirectoryW(sys_dir, MAX_PATH);
-  if (len > 0 && len < MAX_PATH) {
-    std::wstring path(sys_dir, len);
-    if (!path.empty() && path.back() != L'\\') {
-      path.push_back(L'\\');
-    }
-    path += L"netsh.exe";
-    return path;
-  }
-  return L"netsh.exe";
+  return system_exe_path_w(L"netsh.exe");
 }
 
 bool parse_cli_port_u16(const char* raw, std::uint16_t& out) {
@@ -1937,6 +2033,10 @@ bool apply_lan_firewall_rules_direct(
   }
   const std::wstring exe_path(exe_buf, exe_len);
   const std::wstring netsh = system_netsh_path_w();
+  if (netsh.empty()) {
+    message_out = "无法定位系统 netsh.exe，防火墙规则未更新。";
+    return false;
+  }
 
   struct FirewallRuleSpec {
     const wchar_t* name;

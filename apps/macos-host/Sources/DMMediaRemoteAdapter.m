@@ -1,6 +1,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,6 +42,9 @@ static uint64_t fnv1a64(const uint8_t *bytes, size_t len) {
 }
 
 static void emit_json_line(NSDictionary *dict) {
+    if (!dict || ![NSJSONSerialization isValidJSONObject:dict]) {
+        return;
+    }
     NSError *err = nil;
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:&err];
     if (!json || err) {
@@ -102,6 +106,10 @@ static void fetch_and_emit_state(BOOL forceArtwork) {
             double elapsed = elapsedNum ? elapsedNum.doubleValue : 0.0;
             double rate = rateNum ? rateNum.doubleValue : (isPlaying ? 1.0 : 0.0);
             double tsEpoch = tsDate ? tsDate.timeIntervalSince1970 : [[NSDate date] timeIntervalSince1970];
+            if (!isfinite(duration) || duration < 0.0) duration = 0.0;
+            if (!isfinite(elapsed) || elapsed < 0.0) elapsed = 0.0;
+            if (!isfinite(rate) || rate < 0.0) rate = 0.0;
+            if (!isfinite(tsEpoch) || tsEpoch < 0.0) tsEpoch = 0.0;
             BOOL effectivePlaying = (isPlaying && (!rateNum || rate > 0.01)) || (rate > 0.01);
 
             out[@"empty"] = @(title.length == 0);
@@ -111,8 +119,8 @@ static void fetch_and_emit_state(BOOL forceArtwork) {
             out[@"album"] = album;
             out[@"bundleId"] = bundleId ?: @"";
             out[@"appName"] = appName ?: @"";
-            out[@"duration"] = @(duration > 0.0 ? duration : 0.0);
-            out[@"elapsedTime"] = @(elapsed >= 0.0 ? elapsed : 0.0);
+            out[@"duration"] = @(duration);
+            out[@"elapsedTime"] = @(elapsed);
             out[@"playbackRate"] = @(effectivePlaying ? (rate > 0.01 ? rate : 1.0) : 0.0);
             out[@"timestamp"] = @(tsEpoch);
 
@@ -206,7 +214,10 @@ static void *stdin_command_thread(void *arg) {
             if (g_send_cmd_fn) g_send_cmd_fn(5, NULL);
         } else if (strncmp(line, "CMD:SEEK:", 9) == 0) {
             double sec = strtod(line + 9, NULL);
-            if (sec >= 0.0 && g_set_elapsed_fn) {
+            if (!isfinite(sec) || sec < 0.0) {
+                sec = 0.0;
+            }
+            if (g_set_elapsed_fn) {
                 g_set_elapsed_fn(sec);
                 schedule_refresh(NO);
             }

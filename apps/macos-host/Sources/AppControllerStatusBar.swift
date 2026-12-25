@@ -177,8 +177,9 @@ extension AppController {
     }
 
     @objc func copyStatus() {
+        let report = buildDiagnosticReport(for: windowModel.state)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(windowModel.state.diagnostic, forType: .string)
+        NSPasteboard.general.setString(report, forType: .string)
     }
 
     @objc func showWindow() {
@@ -191,6 +192,7 @@ extension AppController {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        syncWindow()
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
@@ -198,6 +200,7 @@ extension AppController {
                 window.deminiaturize(nil)
             }
             window.makeKeyAndOrderFront(nil)
+            self.syncWindow()
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -313,13 +316,14 @@ extension AppController {
     }
 
     func prepareForAppUpdateExit() async {
-        let state = await MainActor.run { () -> ([DeviceChannel], UInt?) in
+        let state = await MainActor.run { () -> ([DeviceChannel], BridgeHandle?) in
             self.preparedForAppUpdateExit = true
             self.terminationPending = true
             self.powerKeepAlive.release()
             self.performanceMonitorController?.shutdown()
             self.removeStatusItem()
             self.stopAudioCapture()
+            TouchBarCoordinator.shared.reset()
             ClipboardSyncCoordinator.shared.stop()
             self.clipboardToastDismissWorkItem?.cancel()
             self.clipboardToastDismissWorkItem = nil
@@ -332,14 +336,19 @@ extension AppController {
             self.momentumTimer?.cancel()
             self.momentumTimer = nil
             self.serviceRunning = false
-            let activeChannels = self.allActiveChannelsSorted()
+            var seen = Set<ObjectIdentifier>()
+            let activeChannels = (self.allActiveChannelsSorted() + self.stoppingChannels).filter {
+                seen.insert(ObjectIdentifier($0)).inserted
+            }
             self.channels.removeAll()
+            self.stoppingChannels.removeAll()
             self.selectedLinkID = nil
             self.dryRunChannel = nil
             self.manualPreviewSession?.destroy()
             self.manualPreviewSession = nil
             self.windowSnapback.cancelAllPendingRestores()
             for channel in activeChannels {
+                channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
                 if self.windowSnapbackEnabled && channel.workMode == 1 && !channel.deviceID.isEmpty,
                    let session = channel.displaySession, session.info.createdByUs {
                     self.windowSnapback.captureFinalSnapshotSync(deviceId: channel.deviceID, displayID: session.info.displayID)
@@ -353,28 +362,80 @@ extension AppController {
                 channel.captureRecoveryTask?.cancel()
                 channel.captureRecoveryTask = nil
             }
-            let bridgeRaw = self.bridge.map { UInt(bitPattern: $0) }
-            self.bridge = nil
+            let handle = self.bridgeHandle
+            self.bridgeHandle = nil
             if let token = self.activityToken {
                 ProcessInfo.processInfo.endActivity(token)
                 self.activityToken = nil
             }
-            return (activeChannels, bridgeRaw)
+            return (activeChannels, handle)
         }
         let activeChannels = state.0
-        if let bridgeRaw = state.1 {
+        let handle = state.1
+        if let handle {
             // Notify clients off the main thread before ScreenCaptureKit and display teardown can delay exit.
             await Task.detached(priority: .userInitiated) {
-                if let ptr = OpaquePointer(bitPattern: bridgeRaw) {
-                    dm_bridge_stop(ptr)
-                }
+                _ = handle.withBridge { dm_bridge_stop($0) }
             }.value
         }
-        for channel in activeChannels {
-            await channel.capture?.stop()
-            channel.capture = nil
+        var pipelinesToStop: [CapturePipeline] = []
+        var stopTasks: [Task<Void, Never>] = []
+        var createdSessions: [DisplaySession] = []
+        let initialBatch = await MainActor.run { () -> ([Task<Void, Never>], [CapturePipeline], [DisplaySession]) in
+            var tasks: [Task<Void, Never>] = []
+            var pipes: [CapturePipeline] = []
+            var sessions: [DisplaySession] = []
+            for channel in activeChannels {
+                if let stopTask = channel.captureStopTask {
+                    tasks.append(stopTask)
+                }
+                if let capture = channel.capture {
+                    channel.capture = nil
+                    pipes.append(capture)
+                }
+                if let session = channel.displaySession {
+                    if session.info.createdByUs {
+                        sessions.append(session)
+                    }
+                    channel.displaySession = nil
+                }
+            }
+            return (tasks, pipes, sessions)
         }
-        let createdSessions = activeChannels.compactMap { $0.displaySession }.filter { $0.info.createdByUs }
+        stopTasks.append(contentsOf: initialBatch.0)
+        pipelinesToStop.append(contentsOf: initialBatch.1)
+        createdSessions.append(contentsOf: initialBatch.2)
+        for channel in activeChannels {
+            await channel.waitForCaptureStartToFinish()
+            let batch = await MainActor.run { () -> ([Task<Void, Never>], [CapturePipeline], [DisplaySession]) in
+                var tasks: [Task<Void, Never>] = []
+                var pipes: [CapturePipeline] = []
+                var sessions: [DisplaySession] = []
+                if let stopTask = channel.captureStopTask {
+                    tasks.append(stopTask)
+                }
+                if let capture = channel.capture {
+                    channel.capture = nil
+                    pipes.append(capture)
+                }
+                if let session = channel.displaySession {
+                    if session.info.createdByUs {
+                        sessions.append(session)
+                    }
+                    channel.displaySession = nil
+                }
+                return (tasks, pipes, sessions)
+            }
+            stopTasks.append(contentsOf: batch.0)
+            pipelinesToStop.append(contentsOf: batch.1)
+            createdSessions.append(contentsOf: batch.2)
+        }
+        for task in stopTasks {
+            await task.value
+        }
+        for pipeline in pipelinesToStop {
+            await pipeline.stop()
+        }
         if !createdSessions.isEmpty {
             await DisplayConfigCoordinator.shared.run {
                 for session in createdSessions {
@@ -382,14 +443,9 @@ extension AppController {
                 }
             }
         }
-        for channel in activeChannels {
-            channel.displaySession = nil
-        }
-        if let bridgeRaw = state.1 {
+        if let handle {
             await Task.detached(priority: .userInitiated) {
-                if let ptr = OpaquePointer(bitPattern: bridgeRaw) {
-                    dm_bridge_destroy(ptr)
-                }
+                handle.invalidateAndDestroy()
             }.value
         }
     }

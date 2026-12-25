@@ -92,7 +92,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   auto_start_service_ = prefs.auto_start_service;
   auto_connect_on_plug_.store(prefs.auto_connect_on_plug,
                               std::memory_order_relaxed);
-  lan_service_enabled_ = prefs.lan_service_enabled;
+  lan_service_enabled_.store(prefs.lan_service_enabled,
+                             std::memory_order_relaxed);
   lan_tcp_port_ = prefs.lan_tcp_port;
   lan_transport_preference_ = prefs.lan_transport_preference;
   ui_theme_mode_ = normalize_theme_mode(prefs.ui_theme_mode);
@@ -168,6 +169,9 @@ HostController::HostController(HostOptions options, std::string settings_path)
     }
   }
   touch_bar_.set_spectrum_interest_callback([this] { sync_audio_capture(); });
+  touch_bar_.set_clipboard_write_callback([this](const std::string& utf8) {
+    handle_remote_clipboard_text(utf8);
+  });
 }
 
 HostController::~HostController() {
@@ -190,16 +194,28 @@ void HostController::start() {
     start_service_internal();
   }
   if (!options_.dry_run && store_.prefs().auto_check_updates) {
-    std::thread([this]() {
-      std::this_thread::sleep_for(std::chrono::seconds(4));
-      {
-        std::lock_guard lock(mutex_);
-        if (!started_ || !store_.prefs().auto_check_updates) {
+    std::shared_ptr<RelaunchLifecycle> lifecycle;
+    {
+      std::lock_guard lock(mutex_);
+      lifecycle = relaunch_lifecycle_;
+    }
+    if (lifecycle != nullptr) {
+      std::thread([lifecycle = std::move(lifecycle)]() {
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        std::lock_guard life_lock(lifecycle->mutex);
+        if (!lifecycle->alive || lifecycle->owner == nullptr) {
           return;
         }
-      }
-      updater_.check_for_updates(false);
-    }).detach();
+        HostController* owner = lifecycle->owner;
+        {
+          std::lock_guard lock(owner->mutex_);
+          if (!owner->started_ || !owner->store_.prefs().auto_check_updates) {
+            return;
+          }
+        }
+        owner->updater_.check_for_updates(false);
+      }).detach();
+    }
   }
 }
 
@@ -291,7 +307,7 @@ void HostController::start_service_internal() {
     return;
   }
 
-  auto disc = std::make_unique<LibusbAoaDiscovery>();
+  auto disc = std::make_shared<LibusbAoaDiscovery>();
   disc->set_log_callback([this](std::string msg) { append_log(msg); });
   if (!disc->initialized()) {
     {
@@ -302,10 +318,13 @@ void HostController::start_service_internal() {
     start_lan_services();
     return;
   }
-  discovery_ = std::move(disc);
+  const bool usbdk_on = disc->using_usbdk();
+  {
+    std::lock_guard lock(mutex_);
+    discovery_ = std::move(disc);
+  }
   discovery_stop_.store(false, std::memory_order_release);
   discovery_reload_requested_.store(false, std::memory_order_release);
-  const bool usbdk_on = discovery_->using_usbdk();
   discovery_thread_ = std::thread([this] { discovery_loop(); });
   append_log(std::string("[service] USB AOA 发现服务已启动（后端=") +
              (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
@@ -396,9 +415,19 @@ void HostController::stop_service_internal() {
     append_log(vdd_log);
   }
   invalidate_vdd_status();
-  discovery_.reset();
+  std::shared_ptr<LibusbAoaDiscovery> old_disc;
+  {
+    std::lock_guard lock(mutex_);
+    old_disc = std::move(discovery_);
+  }
+  old_disc.reset();
   update_power_assertion();
   append_log("[service] USB AOA 服务已停止");
+}
+
+std::shared_ptr<LibusbAoaDiscovery> HostController::snapshot_discovery() const {
+  std::lock_guard lock(mutex_);
+  return discovery_;
 }
 
 void HostController::release_virtual_display_for_channel(
@@ -1419,7 +1448,9 @@ std::string HostController::build_diagnostic_locked() const {
       }
       usb_ips_str += lan_usb_ips_[i];
     }
-    ss << "局域网服务端：" << (lan_service_enabled_ ? "已启用" : "已关闭")
+    ss << "局域网服务端："
+       << (lan_service_enabled_.load(std::memory_order_acquire) ? "已启用"
+                                                                : "已关闭")
        << "（状态=" << (lan_up ? "监听中" : "未监听")
        << "，IP=" << (lan_local_ip_.empty() ? "none" : lan_local_ip_)
        << "，USB网卡=" << (usb_ips_str.empty() ? "none" : usb_ips_str)

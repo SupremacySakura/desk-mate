@@ -318,7 +318,11 @@ void EndpointCore::clear_outbound() noexcept {
 void EndpointCore::set_session_nonce(std::uint32_t nonce,
                                      std::uint32_t video_stream_id) {
   session_nonce_ = nonce;
-  decoder_.reset(StreamDecoderConfig{nonce, video_stream_id});
+  decoder_.update_stream_filter(nonce, video_stream_id);
+}
+
+void EndpointCore::update_decoder_stream(std::uint32_t video_stream_id) {
+  decoder_.update_stream_filter(session_nonce_, video_stream_id);
 }
 
 void EndpointCore::reset_decoder_stream(std::uint32_t video_stream_id) {

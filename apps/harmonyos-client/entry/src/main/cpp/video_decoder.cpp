@@ -28,6 +28,32 @@
 namespace deskmate::device {
 namespace {
 
+std::int32_t RetainNativeWindow(void *window)
+{
+#if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
+    if (window == nullptr) {
+        return 0;
+    }
+    return OH_NativeWindow_NativeObjectReference(window);
+#else
+    (void)window;
+    return 0;
+#endif
+}
+
+std::int32_t ReleaseNativeWindow(void *window)
+{
+#if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
+    if (window == nullptr) {
+        return 0;
+    }
+    return OH_NativeWindow_NativeObjectUnreference(window);
+#else
+    (void)window;
+    return 0;
+#endif
+}
+
 const char *ErrorName(OH_AVErrCode code)
 {
     switch (code) {
@@ -338,10 +364,20 @@ bool VideoDecoder::DestroyCodec()
     NoteResult("OH_VideoDecoder_Destroy", result);
     codec_ = nullptr;
     needs_recovery_.store(false, std::memory_order_release);
-    attached_window_.store(nullptr, std::memory_order_release);
     consecutive_errors_ = 0;
     surface_set_ = false;
-    native_window_ = nullptr;
+    {
+        // Only unreference the leased OHNativeWindow strictly after
+        // OH_VideoDecoder_Stop / Destroy has finished unbinding it, serialized
+        // under window_mutex_ so ApplySurfaceColorSpace can never use a freed window.
+        std::lock_guard wlock(window_mutex_);
+        attached_window_.store(nullptr, std::memory_order_release);
+        native_window_ = nullptr;
+        if (leased_window_ != nullptr) {
+            (void)ReleaseNativeWindow(leased_window_);
+            leased_window_ = nullptr;
+        }
+    }
     frame_pacer_.Reset();
     {
         std::lock_guard lock(mutex_);
@@ -391,6 +427,7 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool l
     {
         const std::int64_t open_now_ns = NowNs();
         std::lock_guard lock(mutex_);
+        queued_.clear();
         stats_.width = config.width;
         stats_.height = config.height;
         last_error_.clear();
@@ -420,10 +457,26 @@ bool VideoDecoder::Open(const DecoderConfig &config, void *native_window, bool l
 
 bool VideoDecoder::Reconfigure(const DecoderConfig &config)
 {
-    const void *window = native_window_;
+    void *window = nullptr;
+    {
+        std::lock_guard wlock(window_mutex_);
+        if (leased_window_ != nullptr) {
+            window = leased_window_;
+            (void)RetainNativeWindow(window);
+        } else {
+            window = native_window_;
+        }
+    }
     const bool lan_mode = lan_mode_;
     Close();
-    return Open(config, const_cast<void *>(window), lan_mode);
+    const bool ok = Open(config, window, lan_mode);
+    {
+        std::lock_guard wlock(window_mutex_);
+        if (window != nullptr) {
+            (void)ReleaseNativeWindow(window);
+        }
+    }
+    return ok;
 }
 
 void VideoDecoder::Close()
@@ -479,6 +532,14 @@ void VideoDecoder::ApplySurfaceColorSpace(void *native_window)
 #endif
 }
 
+void VideoDecoder::ApplySurfaceColorSpaceOnLeasedWindow()
+{
+    std::lock_guard wlock(window_mutex_);
+    if (leased_window_ != nullptr) {
+        ApplySurfaceColorSpace(leased_window_);
+    }
+}
+
 void VideoDecoder::SetColorMode(int color_mode)
 {
     const int normalized = (color_mode == 1 || color_mode == 2) ? color_mode : 0;
@@ -486,10 +547,7 @@ void VideoDecoder::SetColorMode(int color_mode)
     if (prev == normalized) {
         return;
     }
-    void *window = attached_window_.load(std::memory_order_acquire);
-    if (window != nullptr) {
-        ApplySurfaceColorSpace(window);
-    }
+    ApplySurfaceColorSpaceOnLeasedWindow();
 }
 
 void VideoDecoder::SetDynamicRangeMode(int dynamic_range_mode)
@@ -499,10 +557,7 @@ void VideoDecoder::SetDynamicRangeMode(int dynamic_range_mode)
     if (prev == normalized) {
         return;
     }
-    void *window = attached_window_.load(std::memory_order_acquire);
-    if (window != nullptr) {
-        ApplySurfaceColorSpace(window);
-    }
+    ApplySurfaceColorSpaceOnLeasedWindow();
 }
 
 void VideoDecoder::SetColorProfileState(int color_mode, int dynamic_range_mode, bool is_10bit)
@@ -515,10 +570,7 @@ void VideoDecoder::SetColorProfileState(int color_mode, int dynamic_range_mode, 
     if (prev_color == norm_color && prev_dr == norm_dr && prev_10bit == is_10bit) {
         return;
     }
-    void *window = attached_window_.load(std::memory_order_acquire);
-    if (window != nullptr) {
-        ApplySurfaceColorSpace(window);
-    }
+    ApplySurfaceColorSpaceOnLeasedWindow();
 }
 
 void VideoDecoder::SetSurface(void *native_window)
@@ -526,7 +578,10 @@ void VideoDecoder::SetSurface(void *native_window)
     if (codec_ == nullptr || native_window == nullptr) {
         return;
     }
-    native_window_ = native_window;
+    std::lock_guard wlock(window_mutex_);
+    if (native_window != leased_window_) {
+        (void)RetainNativeWindow(native_window);
+    }
     const std::int32_t geometry = OH_NativeWindow_NativeWindowHandleOpt(
         static_cast<OHNativeWindow *>(native_window), SET_BUFFER_GEOMETRY,
         config_.width, config_.height);
@@ -541,8 +596,19 @@ void VideoDecoder::SetSurface(void *native_window)
         OH_VideoDecoder_SetSurface(codec_, static_cast<OHNativeWindow *>(native_window));
     NoteResult("OH_VideoDecoder_SetSurface", result);
     surface_set_ = result == AV_ERR_OK;
-    attached_window_.store(surface_set_ ? native_window : nullptr,
-                           std::memory_order_release);
+    if (surface_set_) {
+        if (native_window != leased_window_) {
+            void *previous = leased_window_;
+            leased_window_ = native_window;
+            native_window_ = native_window;
+            attached_window_.store(native_window, std::memory_order_release);
+            if (previous != nullptr) {
+                (void)ReleaseNativeWindow(previous);
+            }
+        }
+    } else if (native_window != leased_window_) {
+        (void)ReleaseNativeWindow(native_window);
+    }
     OH_LOG_INFO(LOG_APP,
                 "surface set %{public}dx%{public}d geometry=%{public}d "
                 "result=%{public}d",
@@ -559,6 +625,9 @@ bool VideoDecoder::Push(std::vector<std::uint8_t> access_unit,
     const std::int64_t push_now_ns = NowNs();
     {
         std::lock_guard lock(mutex_);
+        if (!open_.load(std::memory_order_acquire)) {
+            return false;
+        }
         const VideoPushOutcome outcome = ApplyVideoDecoderPush(
             recovery_policy_, push_counters_, queued_.size(), push_now_ns,
             keyframe, lan_mode_);
@@ -655,15 +724,38 @@ bool VideoDecoder::PushOne(const PendingFrame &frame, std::uint32_t index,
     if (capacity < 0 ||
         frame.bytes.size() > static_cast<std::size_t>(capacity)) {
         SetError("input buffer capacity is smaller than the access unit");
+        const std::int64_t now_ns = NowNs();
         std::lock_guard lock(mutex_);
+        // Return the unused input buffer slot so the decoder pool never shrinks.
+        input_ready_.emplace_front(index, buffer);
         ++stats_.output_errors;
+        if (frame.keyframe) {
+            recovery_policy_.EnterWaitingForKeyframe(
+                now_ns, platform::RecoveryRequestSource::InputFailure);
+            const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+            push_counters_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+            push_counters_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+            stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+            stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+        }
         return false;
     }
     std::uint8_t *destination = OH_AVBuffer_GetAddr(buffer);
     if (destination == nullptr) {
         SetError("OH_AVBuffer_GetAddr returned null for input");
+        const std::int64_t now_ns = NowNs();
         std::lock_guard lock(mutex_);
+        input_ready_.emplace_front(index, buffer);
         ++stats_.output_errors;
+        if (frame.keyframe) {
+            recovery_policy_.EnterWaitingForKeyframe(
+                now_ns, platform::RecoveryRequestSource::InputFailure);
+            const VideoQueueRecoveryStats policy_stats = recovery_policy_.stats();
+            push_counters_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+            push_counters_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+            stats_.waiting_for_keyframe = policy_stats.waiting_for_keyframe;
+            stats_.deferred_idr_pending = policy_stats.deferred_idr_pending;
+        }
         return false;
     }
     std::memcpy(destination, frame.bytes.data(), frame.bytes.size());

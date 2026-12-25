@@ -12,10 +12,12 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-dmg:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -28,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install libusb
         run: |
@@ -71,6 +75,11 @@ jobs:
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
+          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" apps/macos-host/Info.plist)"
+          if [[ "$PLIST_VERSION" != "$VERSION" ]]; then
+            echo "error: Info.plist CFBundleShortVersionString ($PLIST_VERSION) does not match release version ($VERSION)" >&2
+            exit 1
+          fi
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
           make -C apps/macos-host dmg VERSION="$VERSION" ARCH="${{ matrix.arch }}" LIBUSB_PREFIX="$LIBUSB_PREFIX"
@@ -100,6 +109,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Render Homebrew Cask from Release checksums
         env:

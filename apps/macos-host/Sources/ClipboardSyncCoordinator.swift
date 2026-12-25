@@ -8,7 +8,7 @@ final class ClipboardSyncCoordinator {
 
     private var guardPtr: OpaquePointer?
     private var pollTimer: Timer?
-    private var bridge: OpaquePointer?
+    private var bridgeHandle: BridgeHandle?
     private var isMonitoring = false
     private var lastObservedChangeCount: Int
 
@@ -26,9 +26,9 @@ final class ClipboardSyncCoordinator {
         }
     }
 
-    func updateMonitoring(enabled: Bool, hasEligibleLink: Bool, bridge: OpaquePointer?) {
-        let shouldMonitor = enabled && hasEligibleLink && (bridge != nil)
-        self.bridge = shouldMonitor ? bridge : nil
+    func updateMonitoring(enabled: Bool, hasEligibleLink: Bool, bridgeHandle: BridgeHandle?) {
+        let shouldMonitor = enabled && hasEligibleLink && (bridgeHandle?.isValid == true)
+        self.bridgeHandle = shouldMonitor ? bridgeHandle : nil
         guard shouldMonitor != isMonitoring else { return }
         isMonitoring = shouldMonitor
 
@@ -47,7 +47,7 @@ final class ClipboardSyncCoordinator {
     }
 
     func stop() {
-        updateMonitoring(enabled: false, hasEligibleLink: false, bridge: nil)
+        updateMonitoring(enabled: false, hasEligibleLink: false, bridgeHandle: nil)
         dm_clipboard_guard_reset(guardPtr)
     }
 
@@ -70,7 +70,7 @@ final class ClipboardSyncCoordinator {
     }
 
     private func pollPasteboard() {
-        guard isMonitoring, let bridge, let guardPtr else { return }
+        guard isMonitoring, let bridgeHandle, let guardPtr else { return }
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
         guard currentCount != lastObservedChangeCount else { return }
@@ -97,7 +97,9 @@ final class ClipboardSyncCoordinator {
 
         utf8.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return }
-            _ = dm_bridge_broadcast_clipboard(bridge, base, utf8.count)
+            _ = bridgeHandle.withBridge { ptr in
+                dm_bridge_broadcast_clipboard(ptr, base, utf8.count)
+            }
         }
     }
 }

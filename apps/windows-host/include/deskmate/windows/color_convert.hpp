@@ -477,6 +477,17 @@ void convert_r10g10b10a2_pq_to_p010_bt2020_pq(const std::uint8_t* src,
                                               int src_h, int dst_w, int dst_h,
                                               std::vector<std::uint8_t>& dst);
 
+// Converts an R10G10B10A2_UNORM frame (SDR 10-bit BT.709, G22 BT.2020, scRGB,
+// or PQ tone-mapped to SDR) to 10-bit SDR P010 (output size = dst_w * dst_h * 3
+// bytes).
+void convert_r10g10b10a2_to_p010_sdr10(const std::uint8_t* src, int src_pitch,
+                                        int src_w, int src_h, int dst_w,
+                                        int dst_h, CaptureTransferMode mode,
+                                        float sdr_white_nits,
+                                        bool apply_tonemap,
+                                        bool target_display_p3,
+                                        std::vector<std::uint8_t>& dst);
+
 // Converts an R16G16B16A16_FLOAT (scRGB linear) frame to 10-bit SDR P010
 // (BT.709 matrix; optionally targeting Display P3 primaries, output size =
 // dst_w * dst_h * 3 bytes).

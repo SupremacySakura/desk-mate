@@ -50,6 +50,7 @@ struct FakeCodecState {
   std::atomic<bool> fail_next_create_by_name{false};
   std::atomic<int> emit_output_count{0};
   std::atomic<int> dequeue_calls{0};
+  std::atomic<int> returned_empty_slots{0};
   std::mutex mutex;
   std::vector<RecordedInput> inputs;
   std::vector<uint8_t> staging_buffer = std::vector<uint8_t>(4096, 0);
@@ -68,6 +69,7 @@ struct FakeCodecState {
     fail_next_create_by_name.store(false);
     emit_output_count.store(0);
     dequeue_calls.store(0);
+    returned_empty_slots.store(0);
     std::lock_guard lock(mutex);
     inputs.clear();
     last_pts_us = 0;
@@ -202,6 +204,10 @@ media_status_t AMediaCodec_queueInputBuffer(AMediaCodec*, size_t, off_t,
                                           uint32_t flags) {
   if (g_codec.fail_next_queue.exchange(false, std::memory_order_acq_rel)) {
     return -10000;
+  }
+  if (size == 0 && time == 0 && flags == 0) {
+    g_codec.returned_empty_slots.fetch_add(1, std::memory_order_relaxed);
+    return AMEDIA_OK;
   }
   std::lock_guard lock(g_codec.mutex);
   g_codec.inputs.push_back(RecordedInput{
@@ -466,6 +472,7 @@ void test_input_error_triggers_keyframe_request_and_close_resets() {
   g_codec.small_next_buffer.store(true, std::memory_order_release);
   CHECK(decoder.push(make_au(0x05), 21, false));
   CHECK(wait_until([&] { return decoder.stats().errors == 1; }));
+  CHECK(g_codec.returned_empty_slots.load(std::memory_order_relaxed) == 1);
   CHECK(wake.drain());
   CHECK(!decoder.push(make_au(0x06), 22, false));
 

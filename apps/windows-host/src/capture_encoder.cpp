@@ -373,8 +373,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         static_cast<std::uint16_t>(std::max<int>(2, options_.width & ~1));
     options_.height =
         static_cast<std::uint16_t>(std::max<int>(2, options_.height & ~1));
-    options_.refresh_hz =
-        static_cast<std::uint16_t>(std::max<int>(1, options_.refresh_hz));
+    options_.refresh_hz = std::isfinite(options_.refresh_hz)
+                              ? std::clamp(options_.refresh_hz, 1.0, 240.0)
+                              : 60.0;
 
     on_frame_ = std::move(on_frame);
     on_failure_ = std::move(on_failure);
@@ -882,7 +883,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     latest_nv12_dirty_ = false;
     last_rendered_slot_ = -1;
     vp_frame_unencoded_ = false;
-    transient_gpu_texture_.Reset();
+    {
+      std::lock_guard lock(pool_mutex_);
+      transient_gpu_texture_.Reset();
+    }
     processor_.Reset();
     enumerator_.Reset();
     video_context_.Reset();
@@ -1526,6 +1530,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
   }
 
   bool shutdown_encoder_only() {
+    encoder_ready_.store(false, std::memory_order_release);
     auto* lifecycle = event_state_ ? &event_state_->lifecycle : nullptr;
     if (!finish_retired_mft_resources(
             lifecycle, kForegroundMftDrainTimeout, [&] {
@@ -1896,6 +1901,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           " @" + std::to_string(encoder_fps_.load(std::memory_order_acquire)) +
           "Hz";
     }
+    encoder_ready_.store(true, std::memory_order_release);
     return true;
   }
 
@@ -2218,6 +2224,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       }
 
       if (FAILED(hr) && hr != DXGI_ERROR_WAIT_TIMEOUT) {
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            (device_ != nullptr && device_->GetDeviceRemovedReason() != S_OK)) {
+          running_.store(false, std::memory_order_release);
+          signal_work();
+          if (on_failure_) {
+            on_failure_("dxgi_device_removed");
+          }
+          break;
+        }
         // Treat any mid-stream AcquireNextFrame failure (ACCESS_LOST,
         // INVALID_CALL, SESSION_DISCONNECTED, etc. during virtual display
         // add/move/mode changes) as a recoverable duplication loss: reopen
@@ -2227,6 +2242,14 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         duplication_.Reset();
         dupl_null_.store(true, std::memory_order_relaxed);
         (void)reopen_duplication();
+        if (device_ != nullptr && device_->GetDeviceRemovedReason() != S_OK) {
+          running_.store(false, std::memory_order_release);
+          signal_work();
+          if (on_failure_) {
+            on_failure_("dxgi_device_removed");
+          }
+          break;
+        }
         if (!options_.strict_virtual_target && !congested &&
             (need_immediate || spacing_ok)) {
           if (!record_capture_submit_result(last_submit_us, now_i64,
@@ -2634,7 +2657,10 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     latest_nv12_dirty_ = false;
     last_rendered_slot_ = -1;
     vp_frame_unencoded_ = false;
-    transient_gpu_texture_.Reset();
+    {
+      std::lock_guard lock(pool_mutex_);
+      transient_gpu_texture_.Reset();
+    }
     readback_.Reset();
     vp_verified_ = false;
     vp_zero_frames_ = 0;
@@ -4905,8 +4931,11 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
             latest_nv12_dirty_ = false;
           }
           device_context_->Flush();
-          transient_gpu_texture_ =
-              slot_index >= 0 ? nullptr : transient_texture;
+          {
+            std::lock_guard lock(pool_mutex_);
+            transient_gpu_texture_ =
+                slot_index >= 0 ? nullptr : transient_texture;
+          }
           const bool queued = submit_gpu_nv12(nv12, timestamp_us, slot_index);
           if (!queued && slot_index >= 0) {
             rollback_slot(slot_index);
@@ -4954,11 +4983,19 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
             static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
             static_cast<int>(desc.Height), options_.width, options_.height,
             last_nv12_);
-      } else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+      } else if (is_hdr10 && desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                 transfer_mode == CaptureTransferMode::Pq2020) {
         convert_r10g10b10a2_pq_to_p010_bt2020_pq(
             static_cast<const std::uint8_t*>(mapped.pData),
             static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
             static_cast<int>(desc.Height), options_.width, options_.height,
+            last_nv12_);
+      } else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        convert_r10g10b10a2_to_p010_sdr10(
+            static_cast<const std::uint8_t*>(mapped.pData),
+            static_cast<int>(mapped.RowPitch), static_cast<int>(desc.Width),
+            static_cast<int>(desc.Height), options_.width, options_.height,
+            transfer_mode, sdr_white_nits_, apply_tonemap, target_display_p3,
             last_nv12_);
       } else if (!is_hdr10 && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         convert_scrgb_fp16_to_p010_sdr10(
@@ -5054,6 +5091,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   }
 
   void retire_async_event_bridge() {
+    encoder_ready_.store(false, std::memory_order_release);
     // A callback or BeginGetEvent is still running. Transfer ownership and
     // let the reaper finish the same shutdown sequence after the drain.
     auto retired = std::make_shared<RetiredMftResources>();
@@ -5128,7 +5166,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     encode_pts_index_ = 0;
     submitted_timestamps_us_.clear();
     reset_slot_bookkeeping();
-    transient_gpu_texture_.Reset();
+    {
+      std::lock_guard lock(pool_mutex_);
+      transient_gpu_texture_.Reset();
+    }
     force_keyframe_.store(true, std::memory_order_release);
     return true;
   }
@@ -5198,8 +5239,15 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       return queued;
     }
     if (capture_gpu_enabled_.load(std::memory_order_acquire) &&
-        !gpu_processor_failed_ && transient_gpu_texture_ != nullptr) {
-      return submit_gpu_nv12(transient_gpu_texture_.Get(), now_us);
+        !gpu_processor_failed_) {
+      ComPtr<ID3D11Texture2D> transient;
+      {
+        std::lock_guard lock(pool_mutex_);
+        transient = transient_gpu_texture_;
+      }
+      if (transient != nullptr) {
+        return submit_gpu_nv12(transient.Get(), now_us);
+      }
     }
     if (last_nv12_.empty() && !options_.strict_virtual_target) {
       capture_gdi_fallback();
@@ -5212,7 +5260,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 
   bool submit_gpu_nv12(ID3D11Texture2D* nv12, std::uint64_t timestamp_us,
                        int pool_slot = -1) {
-    if (nv12 == nullptr || encoder_ == nullptr) {
+    if (nv12 == nullptr || !encoder_ready_.load(std::memory_order_acquire)) {
       return false;
     }
     ComPtr<IMFMediaBuffer> buffer;
@@ -5242,7 +5290,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
 
   bool submit_nv12(const std::vector<std::uint8_t>& nv12,
                    std::uint64_t timestamp_us) {
-    if (nv12.empty() || encoder_ == nullptr ||
+    if (nv12.empty() || !encoder_ready_.load(std::memory_order_acquire) ||
         nv12.size() > (std::numeric_limits<DWORD>::max)()) {
       return false;
     }
@@ -5665,6 +5713,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::uint64_t enc_win_max_bytes_{0};
   std::atomic<bool> is_async_mft_{false};
   std::atomic<bool> d3d11_encoder_aware_{false};
+  std::atomic<bool> encoder_ready_{false};
   std::atomic<bool> capture_gpu_enabled_{false};
   bool disable_d3d11_encoder_{false};
   bool gpu_processor_failed_{false};

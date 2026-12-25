@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -141,12 +142,8 @@ class TcpByteIo final : public deskmate::protocol::ByteIo {
   // Non-destructive shutdown of the underlying socket to wake blocked I/O.
   void shutdown_for_interrupt() noexcept;
   void close() noexcept;
-  [[nodiscard]] bool is_open() const noexcept {
-    return fd_ != kInvalidNativeSocket;
-  }
-  [[nodiscard]] NativeSocketHandle native_handle() const noexcept {
-    return fd_;
-  }
+  [[nodiscard]] bool is_open() const noexcept;
+  [[nodiscard]] NativeSocketHandle native_handle() const noexcept;
   [[nodiscard]] const std::string& peer_ip() const noexcept { return peer_ip_; }
   [[nodiscard]] std::uint16_t peer_port() const noexcept { return peer_port_; }
   [[nodiscard]] std::uint64_t rx_bytes() const noexcept {
@@ -159,6 +156,7 @@ class TcpByteIo final : public deskmate::protocol::ByteIo {
  private:
   void configure_socket() noexcept;
 
+  mutable std::mutex fd_mutex_;
   NativeSocketHandle fd_{kInvalidNativeSocket};
   std::string peer_ip_;
   std::uint16_t peer_port_{0};
@@ -197,6 +195,7 @@ class TcpListener {
   [[nodiscard]] bool accept(TcpByteIo& out, bool allow_loopback = false);
 
  private:
+  mutable std::mutex fd_mutex_;
   NativeSocketHandle fd_{kInvalidNativeSocket};
   std::uint16_t local_port_{0};
 };
@@ -254,6 +253,7 @@ class UdpSocket {
       bool allow_loopback = false);
 
  private:
+  mutable std::mutex fd_mutex_;
   NativeSocketHandle fd_{kInvalidNativeSocket};
   std::uint16_t local_port_{0};
 };

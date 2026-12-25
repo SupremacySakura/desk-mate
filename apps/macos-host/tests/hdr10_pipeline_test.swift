@@ -559,6 +559,39 @@ private func testAnnexBLengthPrefixedConversion() {
         expect(false, "Multi-NAL conversion threw unexpected error: \(error)")
     }
 
+    // Single-pass Annex-B conversion with prefix (keyframe) and without prefix (P-frame)
+    // must match two-pass header + convertLengthPrefixed output bit-for-bit.
+    let vpsSpsPpsHeader = AnnexB.startCode + Data([0x40, 0x01, 0x0C, 0x01]) +
+        AnnexB.startCode + Data([0x42, 0x01, 0x01, 0x01])
+    do {
+        let legacyPFrame = try AnnexB.convertLengthPrefixed(multiInput, nalUnitHeaderLength: 4)
+        let singlePassPFrame = try multiInput.withUnsafeBytes { raw in
+            try AnnexB.convertLengthPrefixed(
+                bytes: raw.bindMemory(to: UInt8.self),
+                nalUnitHeaderLength: 4,
+                prefix: nil
+            )
+        }
+        expect(singlePassPFrame == legacyPFrame,
+               "Single-pass P-frame Annex-B conversion must match bit-for-bit")
+
+        var legacyKeyFrame = Data()
+        legacyKeyFrame.reserveCapacity(vpsSpsPpsHeader.count + legacyPFrame.count)
+        legacyKeyFrame.append(vpsSpsPpsHeader)
+        legacyKeyFrame.append(legacyPFrame)
+        let singlePassKeyFrame = try multiInput.withUnsafeBytes { raw in
+            try AnnexB.convertLengthPrefixed(
+                bytes: raw.bindMemory(to: UInt8.self),
+                nalUnitHeaderLength: 4,
+                prefix: vpsSpsPpsHeader
+            )
+        }
+        expect(singlePassKeyFrame == legacyKeyFrame,
+               "Single-pass keyframe Annex-B conversion with header prefix must match bit-for-bit")
+    } catch {
+        expect(false, "Single-pass Annex-B conversion threw unexpected error: \(error)")
+    }
+
     // Error paths: truncated length prefix, zero-length NAL, out-of-bounds length.
     do {
         _ = try AnnexB.convertLengthPrefixed(Data([0x00, 0x00, 0x01]), nalUnitHeaderLength: 4)

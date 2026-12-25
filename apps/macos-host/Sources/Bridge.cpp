@@ -2855,14 +2855,11 @@ void dm_bridge_handle_system_wake(DMBridge *bridge) {
 }
 
 char *dm_bridge_scan_devices(DMBridge *bridge) {
-  libusb_context *ctx = bridge != nullptr ? bridge->context : nullptr;
   libusb_context *temp_ctx = nullptr;
-  if (ctx == nullptr) {
-    if (libusb_init(&temp_ctx) != LIBUSB_SUCCESS) {
-      temp_ctx = nullptr;
-    }
-    ctx = temp_ctx;
+  if (libusb_init(&temp_ctx) != LIBUSB_SUCCESS) {
+    temp_ctx = nullptr;
   }
+  libusb_context *ctx = temp_ctx;
 
   std::vector<UsbDeviceIdentity> found;
   if (ctx != nullptr) {

@@ -50,6 +50,7 @@ private:
     std::size_t chunk_bytes_ = 1920;  // 20ms @ 48kHz mono S16LE
     bool aec_ns_enabled_ = false;
     std::atomic<bool> muted_{false};
+    std::atomic<bool> reset_accum_{false};
     PcmCallback callback_;
     std::vector<std::uint8_t> accum_;
 };

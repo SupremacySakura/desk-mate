@@ -38,6 +38,7 @@ class AudioCapture {
 #endif
 
   mutable std::mutex lifecycle_mutex_;
+  mutable std::mutex callback_mutex_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> mute_host_{false};

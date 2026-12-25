@@ -68,6 +68,9 @@ export const DEFAULT_CONNECT_MODE_OPTIONS: Array<DefaultConnectModeOption> = [
 
 export function normalizeDefaultConnectModePreference(raw: string): string {
   const trimmed: string = raw.trim();
+  if (trimmed === 'last_used') {
+    return DEFAULT_CONNECT_MODE_RESTORE_LAST;
+  }
   for (let i = 0; i < DEFAULT_CONNECT_MODE_OPTIONS.length; i++) {
     if (DEFAULT_CONNECT_MODE_OPTIONS[i].value === trimmed) {
       return DEFAULT_CONNECT_MODE_OPTIONS[i].value;

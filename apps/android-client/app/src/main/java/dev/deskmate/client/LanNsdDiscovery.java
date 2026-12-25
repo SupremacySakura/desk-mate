@@ -6,7 +6,9 @@ import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
 
 import java.net.InetAddress;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +28,12 @@ final class LanNsdDiscovery {
     private final Context appContext;
     private final Listener listener;
     private final Map<String, LanClientPolicy.LanHostEntry> discovered = new LinkedHashMap<>();
+    private final Deque<NsdServiceInfo> pendingResolves = new ArrayDeque<>();
+    private boolean resolving;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener discoveryListener;
     private WifiManager.MulticastLock multicastLock;
-    private boolean active;
+    private volatile boolean active;
 
     LanNsdDiscovery(Context context, Listener listener) {
         this.appContext = context.getApplicationContext();
@@ -42,6 +46,8 @@ final class LanNsdDiscovery {
         }
         active = true;
         discovered.clear();
+        pendingResolves.clear();
+        resolving = false;
         acquireMulticastLock();
         try {
             nsdManager = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
@@ -68,13 +74,10 @@ final class LanNsdDiscovery {
 
                 @Override
                 public void onServiceFound(NsdServiceInfo serviceInfo) {
-                    if (!active || nsdManager == null || serviceInfo == null) {
+                    if (!active || serviceInfo == null) {
                         return;
                     }
-                    try {
-                        resolveServiceCompat(serviceInfo);
-                    } catch (Throwable ignored) {
-                    }
+                    enqueueResolve(serviceInfo);
                 }
 
                 @Override
@@ -99,58 +102,96 @@ final class LanNsdDiscovery {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private void resolveServiceCompat(NsdServiceInfo serviceInfo) {
-        if (nsdManager == null) {
-            return;
+    private void enqueueResolve(NsdServiceInfo serviceInfo) {
+        final NsdServiceInfo next;
+        final NsdManager manager;
+        synchronized (this) {
+            if (!active || nsdManager == null || serviceInfo == null) {
+                return;
+            }
+            if (resolving) {
+                pendingResolves.addLast(serviceInfo);
+                return;
+            }
+            resolving = true;
+            next = serviceInfo;
+            manager = nsdManager;
         }
-        nsdManager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
-            @Override
-            public void onResolveFailed(NsdServiceInfo info, int errorCode) {
-            }
+        resolveNext(manager, next);
+    }
 
-            @Override
-            public void onServiceResolved(NsdServiceInfo resolved) {
-                if (!active || resolved == null) {
-                    return;
-                }
-                final InetAddress addr = resolved.getHost();
-                if (addr == null) {
-                    return;
-                }
-                final String ip = addr.getHostAddress();
-                if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
-                    return;
-                }
-                final int port = resolved.getPort() > 0
-                    ? resolved.getPort() : LanClientPolicy.DEFAULT_TCP_PORT;
-                final String name = resolved.getServiceName() != null
-                    ? resolved.getServiceName() : ip;
-                String osTag = "desktop";
-                String fp = "";
-                final Map<String, byte[]> attrs = resolved.getAttributes();
-                if (attrs != null) {
-                    final byte[] osBytes = attrs.get("os");
-                    if (osBytes != null && osBytes.length > 0) {
-                        osTag = new String(osBytes);
-                    }
-                    final byte[] fpBytes = attrs.get("fp");
-                    if (fpBytes != null && fpBytes.length > 0) {
-                        fp = new String(fpBytes);
-                    }
-                }
-                final LanClientPolicy.LanHostEntry entry = new LanClientPolicy.LanHostEntry(
-                    ip, port, name, osTag, fp, true, false, System.currentTimeMillis());
-                final List<LanClientPolicy.LanHostEntry> snapshot;
-                synchronized (LanNsdDiscovery.this) {
-                    discovered.put(name, entry);
-                    snapshot = new ArrayList<>(discovered.values());
-                }
-                if (listener != null) {
-                    listener.onHostsUpdated(snapshot);
-                }
+    private void onResolveFinished() {
+        final NsdServiceInfo next;
+        final NsdManager manager;
+        synchronized (this) {
+            if (!active || nsdManager == null || pendingResolves.isEmpty()) {
+                resolving = false;
+                return;
             }
-        });
+            next = pendingResolves.removeFirst();
+            manager = nsdManager;
+        }
+        resolveNext(manager, next);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void resolveNext(NsdManager manager, NsdServiceInfo serviceInfo) {
+        try {
+            manager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                @Override
+                public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                    onResolveFinished();
+                }
+
+                @Override
+                public void onServiceResolved(NsdServiceInfo resolved) {
+                    try {
+                        if (!active || resolved == null) {
+                            return;
+                        }
+                        final InetAddress addr = resolved.getHost();
+                        if (addr == null) {
+                            return;
+                        }
+                        final String ip = addr.getHostAddress();
+                        if (!LanClientPolicy.isPrivateLanAddress(ip, false)) {
+                            return;
+                        }
+                        final int port = resolved.getPort() > 0
+                            ? resolved.getPort() : LanClientPolicy.DEFAULT_TCP_PORT;
+                        final String name = resolved.getServiceName() != null
+                            ? resolved.getServiceName() : ip;
+                        String osTag = "desktop";
+                        String fp = "";
+                        final Map<String, byte[]> attrs = resolved.getAttributes();
+                        if (attrs != null) {
+                            final byte[] osBytes = attrs.get("os");
+                            if (osBytes != null && osBytes.length > 0) {
+                                osTag = new String(osBytes);
+                            }
+                            final byte[] fpBytes = attrs.get("fp");
+                            if (fpBytes != null && fpBytes.length > 0) {
+                                fp = new String(fpBytes);
+                            }
+                        }
+                        final LanClientPolicy.LanHostEntry entry = new LanClientPolicy.LanHostEntry(
+                            ip, port, name, osTag, fp, true, false, System.currentTimeMillis());
+                        final List<LanClientPolicy.LanHostEntry> snapshot;
+                        synchronized (LanNsdDiscovery.this) {
+                            discovered.put(name, entry);
+                            snapshot = new ArrayList<>(discovered.values());
+                        }
+                        if (listener != null) {
+                            listener.onHostsUpdated(snapshot);
+                        }
+                    } finally {
+                        onResolveFinished();
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            onResolveFinished();
+        }
     }
 
     synchronized List<LanClientPolicy.LanHostEntry> currentHosts() {
@@ -163,6 +204,8 @@ final class LanNsdDiscovery {
             return;
         }
         active = false;
+        pendingResolves.clear();
+        resolving = false;
         if (nsdManager != null && discoveryListener != null) {
             try {
                 nsdManager.stopServiceDiscovery(discoveryListener);

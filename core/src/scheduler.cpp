@@ -115,6 +115,8 @@ bool mark_recovery_fragments(ScheduledVideoFrame& frame,
 }  // namespace
 
 struct HostSendScheduler::ObservationState {
+  mutable std::mutex clock_mutex;
+  MonotonicClock* clock{nullptr};
   std::atomic<bool> active{true};
   std::atomic<std::uint64_t> video_frames_enqueued{0};
   std::atomic<std::uint64_t> video_frames_submitted{0};
@@ -541,7 +543,6 @@ struct HostSendScheduler::FrameWriteState {
   std::shared_ptr<ObservationState> observation;
   std::shared_ptr<RecoveryDiagState> diag;
   std::shared_ptr<RecoveryRecord> recovery;
-  MonotonicClock* clock{nullptr};
   std::uint64_t total_bytes{0};
   std::atomic<std::uint64_t> submitted_bytes{0};
   std::atomic<std::uint64_t> completed_bytes{0};
@@ -558,11 +559,15 @@ struct HostSendScheduler::FrameWriteState {
   ~FrameWriteState() { release_recovery_ref(); }
 
   [[nodiscard]] std::uint64_t current_time_ns() const noexcept {
-    if (clock == nullptr || observation == nullptr ||
-        !observation->active.load(std::memory_order_acquire)) {
+    if (observation == nullptr) {
       return 0;
     }
-    return clock->now_ns();
+    std::lock_guard lock(observation->clock_mutex);
+    if (!observation->active.load(std::memory_order_acquire) ||
+        observation->clock == nullptr) {
+      return 0;
+    }
+    return observation->clock->now_ns();
   }
 
   void release_recovery_ref() noexcept {
@@ -713,11 +718,15 @@ HostSendScheduler::HostSendScheduler(ByteIo& io, MonotonicClock& clock,
       clock_(clock),
       config_(config),
       observation_state_(std::make_shared<ObservationState>()),
-      recovery_diag_(std::make_shared<RecoveryDiagState>()) {}
+      recovery_diag_(std::make_shared<RecoveryDiagState>()) {
+  observation_state_->clock = &clock_;
+}
 
 HostSendScheduler::~HostSendScheduler() {
   if (observation_state_ != nullptr) {
+    std::lock_guard lock(observation_state_->clock_mutex);
     observation_state_->active.store(false, std::memory_order_release);
+    observation_state_->clock = nullptr;
   }
   if (recovery_diag_ != nullptr) {
     recovery_diag_->invalidate(/*advance_generation=*/false,
@@ -772,6 +781,18 @@ SchedulerQueueStatus HostSendScheduler::enqueue_video_frame(
     return SchedulerQueueStatus::InvalidArgument;
   }
 
+  if (frame.keyframe && idr_request_.has_value() && frame.recovery_id.has_value() &&
+      *frame.recovery_id != idr_request_->recovery_id) {
+    return SchedulerQueueStatus::InvalidArgument;
+  }
+
+  const std::size_t incoming_bytes = fragment_bytes(frame.fragments, 0);
+  const SchedulerQueueStatus admitted =
+      admit_video_frame(frame.keyframe, incoming_bytes);
+  if (admitted != SchedulerQueueStatus::Queued) {
+    return admitted;
+  }
+
   if (idr_request_.has_value() && frame.keyframe) {
     if (frame.recovery_id.has_value() &&
         *frame.recovery_id != idr_request_->recovery_id) {
@@ -781,13 +802,6 @@ SchedulerQueueStatus HostSendScheduler::enqueue_video_frame(
     if (!mark_recovery_fragments(frame, idr_request_->recovery_id)) {
       return SchedulerQueueStatus::InvalidArgument;
     }
-  }
-
-  const std::size_t incoming_bytes = fragment_bytes(frame.fragments, 0);
-  const SchedulerQueueStatus admitted =
-      admit_video_frame(frame.keyframe, incoming_bytes);
-  if (admitted != SchedulerQueueStatus::Queued) {
-    return admitted;
   }
 
   queue_video_frame(std::move(frame));
@@ -864,7 +878,6 @@ void HostSendScheduler::queue_video_frame(ScheduledVideoFrame frame) {
   auto state = std::make_shared<FrameWriteState>();
   state->observation = observation_state_;
   state->diag = recovery_diag_;
-  state->clock = &clock_;
   state->total_bytes = fragment_bytes(frame.fragments, 0);
   observation_state_->video_frames_enqueued.fetch_add(
       1, std::memory_order_relaxed);
@@ -915,6 +928,18 @@ void HostSendScheduler::request_idr_with_id(std::uint32_t recovery_id,
 
 void HostSendScheduler::request_idr_from_peer(std::uint32_t recovery_id) {
   request_idr_with_id(recovery_id, IdrRequestReason::PeerRequest);
+}
+
+void HostSendScheduler::request_idr_local_mode_recovery() {
+  if (stopping_) {
+    return;
+  }
+  std::uint32_t next_low = (last_recovery_id_ & 0x7FFFFFFFU) + 1U;
+  if (next_low == 0U || next_low == 0x80000000U) {
+    next_low = 1U;
+  }
+  request_idr_with_id(0x80000000U | next_low,
+                      IdrRequestReason::LocalModeRecovery);
 }
 
 void HostSendScheduler::request_idr_local_mode_recovery(

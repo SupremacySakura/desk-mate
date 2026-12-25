@@ -14,6 +14,9 @@ inline constexpr const char* kDefaultUpdateManifestUrl =
 inline constexpr const char* kDefaultReleasesUrl =
     "https://github.com/SupremacySakura/desk-mate/releases/latest";
 
+inline constexpr const char* kAllowedReleasesUrlPrefix =
+    "https://github.com/SupremacySakura/desk-mate/releases/";
+
 inline constexpr const char* kUpdatePublicKeyHex =
     "4a4128a91fed00f0bb0f5f157e56f8fae6749b4575dff2d21bdc8546e0d98391";
 

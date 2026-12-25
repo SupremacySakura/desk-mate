@@ -309,6 +309,10 @@ struct LanFirewallPublicCoverage {
     std::uint16_t tcp_port, std::uint16_t udp_video_port,
     std::uint16_t udp_discovery_port, std::string& message_out);
 
+// Properly quotes a single argument according to Windows CommandLineToArgvW
+// rules (doubling backslashes before embedded quotes and at the trailing end).
+[[nodiscard]] std::wstring quote_windows_cli_arg(std::wstring_view arg);
+
 // Elevated CLI subcommand: --ensure-lan-firewall [--tcp-port N]
 // [--udp-video-port N] [--udp-discovery-port N]
 [[nodiscard]] int run_elevated_ensure_lan_firewall_cli(int argc, char** argv);

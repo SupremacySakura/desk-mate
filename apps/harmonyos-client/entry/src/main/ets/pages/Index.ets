@@ -45,6 +45,7 @@ import {
   ClientFaultAttribution
 } from '../deskmate/ConnectionDiagnostics';
 import {
+  DEFAULT_CONNECT_MODE_RESTORE_LAST,
   DEFAULT_CONNECT_MODE_STAY_HOME,
   DefaultConnectModeDecision,
   DefaultConnectModeSessionController,
@@ -279,6 +280,7 @@ struct Index {
   @State private lanScanning: boolean = false;
   @State private lanStatusNotice: string = '';
   @State private lanHostIp: string = '';
+  private lanHostPort: number = 19820;
   @State private lanHostName: string = '';
   @State private lanFingerprint: string = '';
   @State private lanRttMs: number = -1;
@@ -1521,7 +1523,8 @@ struct Index {
       if (onKeyboardPage) {
         if (parsed.session === 'disconnected' ||
             parsed.session === 'stopped' ||
-            parsed.session === 'failed') {
+            parsed.session === 'failed' ||
+            parsed.session === 'error') {
           this.defaultConnectModeController.resetSession();
           this.micGate.onDisconnect();
           this.micActive = false;
@@ -2253,8 +2256,10 @@ struct Index {
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
     const isLanTransport: boolean =
       this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
-    if (isLanTransport && byteDelta <= 0 && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
+    if (isLanTransport && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
       this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
+    } else if (isLanTransport && parsed.measuredRxBitrateKbps !== undefined && parsed.measuredRxBitrateKbps > 0) {
+      this.bitrateMbps = parsed.measuredRxBitrateKbps / 1000.0;
     } else {
       this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
     }
@@ -2528,6 +2533,7 @@ struct Index {
       }
       const status: number = native.sendClipboardText(primaryText);
       if (status === CLIPBOARD_SEND_QUEUED) {
+        this.clipboardEchoGuard.recordLocalSent(utf8Bytes, Date.now());
         this.showClipboardToast('已发送剪贴板到电脑');
       } else if (status === CLIPBOARD_SEND_TOO_LARGE) {
         this.showClipboardToast('剪贴板文本超过 64 KB，已跳过同步');
@@ -2808,6 +2814,7 @@ struct Index {
     this.lanUserInitiated = true;
     this.bgKeepAliveSuppressedByCancel = false;
     this.lanHostIp = trimmedIp;
+    this.lanHostPort = port > 0 ? port : 19820;
     this.lanFingerprint = fpTrimmed;
     this.lastSyncedLanTrustFp = '';
     this.resetDisplayAutoReconnectBudget();
@@ -2879,6 +2886,9 @@ struct Index {
       const scannedFp: string = scannedFpEarly;
       if (scannedIp.length > 0) {
         this.lanHostIp = scannedIp;
+      }
+      if (parsedUri.port > 0) {
+        this.lanHostPort = parsedUri.port;
       }
       this.lanFingerprint = scannedFp;
       this.lastSyncedLanTrustFp = '';
@@ -3108,7 +3118,19 @@ struct Index {
       return;
     }
     this.keyboardReconnectAttempt += 1;
-    if (this.link.state === 'connected' && native.isRunning()) {
+    if (this.lanSessionActive || this.activeTransport.startsWith('lan')) {
+      if (this.lanHostIp.length > 0) {
+        this.handleConnectLanHost(
+          this.lanHostIp,
+          this.lanHostPort > 0 ? this.lanHostPort : 19820,
+          '',
+          this.lanFingerprint
+        );
+      } else {
+        this.keyboardReconnectState = 'failed';
+        return;
+      }
+    } else if (this.link.state === 'connected' && native.isRunning()) {
       this.triggerReconnect(false);
     } else {
       this.accessoryLink.retry();
@@ -3508,7 +3530,7 @@ struct Index {
     if (pref === 'mirror_display' || pref === 'drawing_tablet' || pref === 'keyboard_trackpad' || pref === 'extend_display') {
       return pref as WorkModeId;
     }
-    if (pref === 'last_used') {
+    if (pref === DEFAULT_CONNECT_MODE_RESTORE_LAST) {
       const last: string = normalizeLastWorkMode(this.lastWorkMode);
       if (last === 'mirror_display' || last === 'drawing_tablet' || last === 'keyboard_trackpad' || last === 'extend_display') {
         return last as WorkModeId;

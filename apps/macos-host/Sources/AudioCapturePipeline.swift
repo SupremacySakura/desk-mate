@@ -12,6 +12,7 @@ final class AudioCapturePipeline {
     static let packetBytes: Int = packetFrames * targetChannels * 2 // 1920 bytes
 
     private let stateLock = NSLock()
+    private let ioQueue = DispatchQueue(label: "dev.deskmate.host.audio.io", qos: .userInteractive)
     private var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
@@ -19,6 +20,7 @@ final class AudioCapturePipeline {
     private var muteLocalSpeakers = false
 
     private var sourceFormat = AudioStreamBasicDescription()
+    // Accessed exclusively on `ioQueue` (after `cleanupCoreAudio` completes in `stop()`).
     private var pendingPCM = Data()
     private var resamplePhase: Double = 0.0
     private var prevSampleL: Float = 0.0
@@ -117,24 +119,28 @@ final class AudioCapturePipeline {
         }
 
         stateLock.lock()
-        self.tapID = createdTapID
-        self.aggregateDeviceID = createdAggID
         self.sourceFormat = format
         self.muteLocalSpeakers = muteLocalSpeakers
-        self.pendingPCM.removeAll(keepingCapacity: true)
-        self.resamplePhase = 0.0
-        self.prevSampleL = 0.0
-        self.prevSampleR = 0.0
-        self.hasPrevSample = false
+        self.running = true
         stateLock.unlock()
 
-        let ioQueue = DispatchQueue(label: "dev.deskmate.host.audio.io", qos: .userInteractive)
+        ioQueue.sync {
+            self.pendingPCM.removeAll(keepingCapacity: true)
+            self.resamplePhase = 0.0
+            self.prevSampleL = 0.0
+            self.prevSampleR = 0.0
+            self.hasPrevSample = false
+        }
+
         var procID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, createdAggID, ioQueue) {
             [weak self] _, inInputData, _, _, _ in
             self?.handleInputBuffers(inInputData)
         }
         guard procStatus == noErr, let validProcID = procID else {
+            stateLock.lock()
+            self.running = false
+            stateLock.unlock()
             cleanupCoreAudio(aggID: createdAggID, tapID: createdTapID, procID: nil)
             let msg = "系统音频 IO 回调注册失败（status=\(procStatus)）"
             NSLog("DeskMate Audio: %@", msg)
@@ -144,6 +150,9 @@ final class AudioCapturePipeline {
 
         let startStatus = AudioDeviceStart(createdAggID, validProcID)
         guard startStatus == noErr else {
+            stateLock.lock()
+            self.running = false
+            stateLock.unlock()
             cleanupCoreAudio(aggID: createdAggID, tapID: createdTapID, procID: validProcID)
             let msg = "系统音频采集启动失败（AudioDeviceStart status=\(startStatus)）"
             NSLog("DeskMate Audio: %@", msg)
@@ -152,8 +161,9 @@ final class AudioCapturePipeline {
         }
 
         stateLock.lock()
+        self.tapID = createdTapID
+        self.aggregateDeviceID = createdAggID
         self.ioProcID = validProcID
-        self.running = true
         stateLock.unlock()
         NSLog("DeskMate Audio: started Process Tap (srcRate=%.0fHz ch=%u muteHost=%d)",
               format.mSampleRate, format.mChannelsPerFrame, muteLocalSpeakers ? 1 : 0)
@@ -169,10 +179,16 @@ final class AudioCapturePipeline {
         tapID = AudioObjectID(kAudioObjectUnknown)
         ioProcID = nil
         running = false
-        pendingPCM.removeAll(keepingCapacity: true)
         stateLock.unlock()
 
         cleanupCoreAudio(aggID: aggID, tapID: tap, procID: proc)
+        ioQueue.sync {
+            self.pendingPCM.removeAll(keepingCapacity: true)
+            self.resamplePhase = 0.0
+            self.prevSampleL = 0.0
+            self.prevSampleR = 0.0
+            self.hasPrevSample = false
+        }
         if wasRunning {
             NSLog("DeskMate Audio: stopped Process Tap (host audio restored)")
         }

@@ -1,4 +1,5 @@
 #include "../src/capture_encoder_async.hpp"
+#include "../src/touchbar_lyrics.hpp"
 #include "deskmate/clock.hpp"
 #include "deskmate/lan_policy.hpp"
 #include "deskmate/platform/aoa.hpp"
@@ -21,6 +22,7 @@
 #include "deskmate/windows/lan_link_transport.hpp"
 #include "deskmate/windows/qr_encoder.hpp"
 #include "deskmate/windows/studio_ui_model.hpp"
+#include "deskmate/windows/touchbar_coordinator.hpp"
 #include "deskmate/windows/trackpad_engine.hpp"
 #include "deskmate/windows/libusb_aoa.hpp"
 #include "deskmate/windows/uipi_guard.hpp"
@@ -3992,35 +3994,43 @@ void test_installer_path_matching_registry_keys_and_apply_update_cli() {
   CHECK(!is_valid_update_version_string("1.19.0/evil"));
 
   {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
     const char* argv[] = {"DeskMate.exe",
                           "--apply-update",
-                          "--src",
-                          "C:\\Temp\\extract",
+                          "--zip",
+                          "C:\\Temp\\update.zip",
                           "--dst",
                           "C:\\Program Files\\DeskMate",
                           "--version",
                           "1.19.0",
+                          "--sha256",
+                          fake_sha.c_str(),
+                          "--signature",
+                          fake_sig.c_str(),
                           "--wait-pid",
-                          "4242",
-                          "--error-file",
-                          "C:\\Temp\\err.txt"};
+                          "4242"};
     ApplyUpdateArgs parsed;
     std::string err;
     CHECK(parse_apply_update_args(
         static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv, parsed, err));
     CHECK(err.empty());
-    CHECK(parsed.src_dir == std::filesystem::path("C:\\Temp\\extract"));
+    CHECK(parsed.zip_path == std::filesystem::path("C:\\Temp\\update.zip"));
     CHECK(parsed.dst_dir ==
           std::filesystem::path("C:\\Program Files\\DeskMate"));
     CHECK(parsed.version == "1.19.0");
+    CHECK(parsed.sha256 == fake_sha);
+    CHECK(parsed.signature == fake_sig);
     CHECK(parsed.wait_pid == 4242U);
-    CHECK(parsed.error_file == std::filesystem::path("C:\\Temp\\err.txt"));
   }
 
   {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
     const char* same_dir_argv[] = {
-        "DeskMate.exe", "--apply-update", "--src", "C:\\DeskMate\\",
-        "--dst",        "c:/deskmate",    "--version", "1.19.0"};
+        "DeskMate.exe", "--apply-update", "--zip", "C:\\DeskMate\\",
+        "--dst",        "c:/deskmate",    "--version", "1.19.0",
+        "--sha256",     fake_sha.c_str(), "--signature", fake_sig.c_str()};
     ApplyUpdateArgs parsed;
     std::string err;
     CHECK(!parse_apply_update_args(
@@ -4030,9 +4040,13 @@ void test_installer_path_matching_registry_keys_and_apply_update_cli() {
   }
 
   {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
     const char* bad_pid_argv[] = {
-        "DeskMate.exe", "--apply-update", "--src", "C:\\Temp\\a", "--dst",
-        "C:\\Temp\\b",  "--version",      "1.19.0", "--wait-pid", "not-a-pid"};
+        "DeskMate.exe", "--apply-update", "--zip", "C:\\Temp\\a.zip", "--dst",
+        "C:\\Temp\\b",  "--version",      "1.19.0",
+        "--sha256",     fake_sha.c_str(), "--signature", fake_sig.c_str(),
+        "--wait-pid",   "not-a-pid"};
     ApplyUpdateArgs parsed;
     std::string err;
     CHECK(!parse_apply_update_args(
@@ -4042,9 +4056,56 @@ void test_installer_path_matching_registry_keys_and_apply_update_cli() {
   }
 
   {
-    const char* unknown_argv[] = {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
+    const char* legacy_src_argv[] = {
         "DeskMate.exe", "--apply-update", "--src", "C:\\Temp\\a",
         "--dst",        "C:\\Temp\\b",    "--version", "1.19.0",
+        "--sha256",     fake_sha.c_str(), "--signature", fake_sig.c_str()};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(legacy_src_argv) / sizeof(legacy_src_argv[0])),
+        legacy_src_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
+    const char* error_file_argv[] = {
+        "DeskMate.exe", "--apply-update", "--zip", "C:\\Temp\\a.zip",
+        "--dst",        "C:\\Temp\\b",    "--version", "1.19.0",
+        "--sha256",     fake_sha.c_str(), "--signature", fake_sig.c_str(),
+        "--error-file", "C:\\Temp\\err.txt"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(error_file_argv) / sizeof(error_file_argv[0])),
+        error_file_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  {
+    const char* missing_sig_argv[] = {
+        "DeskMate.exe", "--apply-update", "--zip", "C:\\Temp\\a.zip",
+        "--dst",        "C:\\Temp\\b",    "--version", "1.19.0",
+        "--sha256",     "0000"};
+    ApplyUpdateArgs parsed;
+    std::string err;
+    CHECK(!parse_apply_update_args(
+        static_cast<int>(sizeof(missing_sig_argv) / sizeof(missing_sig_argv[0])),
+        missing_sig_argv, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  {
+    const std::string fake_sha(64, 'a');
+    const std::string fake_sig(128, 'b');
+    const char* unknown_argv[] = {
+        "DeskMate.exe", "--apply-update", "--zip", "C:\\Temp\\a.zip",
+        "--dst",        "C:\\Temp\\b",    "--version", "1.19.0",
+        "--sha256",     fake_sha.c_str(), "--signature", fake_sig.c_str(),
         "--evil-flag"};
     ApplyUpdateArgs parsed;
     std::string err;
@@ -14012,29 +14073,33 @@ void test_windows_unicode_chinese_paths_roundtrip() {
     }
   }
 
-  // 3. parse_apply_update_args keeps UTF-8 Chinese --src/--dst/--error-file.
-  const std::string src_utf8 = fs_path_to_utf8(cn_root / "解压源目录");
+  // 3. parse_apply_update_args keeps UTF-8 Chinese --zip/--dst paths.
+  const std::string zip_utf8 = fs_path_to_utf8(cn_root / "更新包.zip");
   const std::string dst_utf8 = fs_path_to_utf8(cn_root / "安装目标目录");
-  const std::string err_utf8 = fs_path_to_utf8(cn_root / "错误日志.txt");
+  const std::string test_sha(64, 'c');
+  const std::string test_sig(128, 'd');
   const char* argv_cli[] = {"DeskMateHost.exe",
                             "--apply-update",
-                            "--src",
-                            src_utf8.c_str(),
+                            "--zip",
+                            zip_utf8.c_str(),
                             "--dst",
                             dst_utf8.c_str(),
                             "--version",
                             "2.1.1",
+                            "--sha256",
+                            test_sha.c_str(),
+                            "--signature",
+                            test_sig.c_str(),
                             "--wait-pid",
-                            "0",
-                            "--error-file",
-                            err_utf8.c_str()};
+                            "0"};
   ApplyUpdateArgs parsed{};
   std::string parse_err;
   CHECK(parse_apply_update_args(
       static_cast<int>(std::size(argv_cli)), argv_cli, parsed, parse_err));
-  CHECK(fs_path_to_utf8(parsed.src_dir) == src_utf8);
+  CHECK(fs_path_to_utf8(parsed.zip_path) == zip_utf8);
   CHECK(fs_path_to_utf8(parsed.dst_dir) == dst_utf8);
-  CHECK(fs_path_to_utf8(parsed.error_file) == err_utf8);
+  CHECK(parsed.sha256 == test_sha);
+  CHECK(parsed.signature == test_sig);
 
   std::filesystem::remove_all(cn_root.parent_path(), ec);
 }
@@ -14403,6 +14468,273 @@ void test_session_link_hevc_encoder_reconfigure_fallback() {
   run_scenario(true);
 }
 
+void test_windows_phase1b_security_contracts() {
+  using deskmate::windows::quote_windows_cli_arg;
+  using deskmate::windows::SavedDisplayPlacement;
+  using deskmate::windows::SettingsStore;
+
+  // 1. Windows CLI argument quoting handles trailing backslashes and quotes.
+  CHECK(quote_windows_cli_arg(L"C:\\Program Files\\DeskMate\\") ==
+        L"\"C:\\Program Files\\DeskMate\\\\\"");
+  CHECK(quote_windows_cli_arg(L"a\\\"b\\") == L"\"a\\\\\\\"b\\\\\"");
+  CHECK(quote_windows_cli_arg(L"plain") == L"\"plain\"");
+
+  std::error_code ec;
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path(ec) / "deskmate_phase1b_settings";
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root, ec);
+
+  // 2. Non-finite double coordinates are sanitized to 0.0 on save.
+  const std::string settings_path = (root / "settings.json").string();
+  {
+    SettingsStore store(settings_path);
+    deskmate::windows::PairedDevice dev{};
+    dev.id = "dev-nonfinite";
+    dev.default_name = "Test";
+    SavedDisplayPlacement pl{};
+    pl.anchor_key = "primary";
+    pl.offset_x = std::numeric_limits<double>::quiet_NaN();
+    pl.offset_y = std::numeric_limits<double>::infinity();
+    pl.anchor_width = -std::numeric_limits<double>::infinity();
+    pl.anchor_height = 1080.0;
+    pl.target_width = 1920.0;
+    pl.target_height = 1200.0;
+    dev.preferred_placement = pl;
+    store.prefs().paired_devices.push_back(dev);
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(settings_path);
+    CHECK(reloaded.prefs().paired_devices.size() == 1);
+    const auto& pl = reloaded.prefs().paired_devices[0].preferred_placement;
+    CHECK(pl.has_value());
+    if (pl.has_value()) {
+      CHECK(pl->offset_x == 0.0);
+      CHECK(pl->offset_y == 0.0);
+      CHECK(pl->anchor_width == 0.0);
+      CHECK(pl->anchor_height == 1080.0);
+    }
+  }
+
+  // 3. Deeply nested JSON (> 64) is rejected on load.
+  {
+    const std::string deep_path = (root / "deep.json").string();
+    std::string deep;
+    for (int i = 0; i < 80; ++i) {
+      deep += "{\"a\":";
+    }
+    deep += "1";
+    for (int i = 0; i < 80; ++i) {
+      deep += "}";
+    }
+    {
+      std::ofstream out(deep_path, std::ios::binary | std::ios::trunc);
+      out << deep;
+    }
+    SettingsStore s(deep_path);
+    CHECK(!s.load());
+  }
+
+  std::filesystem::remove_all(root, ec);
+}
+
+void test_windows_phase4_regressions() {
+  using namespace deskmate::windows;
+  using deskmate::protocol::InputEvent;
+  using deskmate::protocol::InputKind;
+  using deskmate::protocol::TouchBarActionKind;
+  using deskmate::protocol::TouchBarActionMessage;
+
+  // 1. Touch Bar policy matrix, SSRF cover URL validation & albummid validation.
+  {
+    TouchBarLinkPolicy normal{};
+    CHECK(is_touchbar_action_allowed(TouchBarActionKind::SetVolumeAbsolute, normal));
+    CHECK(is_touchbar_action_allowed(TouchBarActionKind::MediaPlayPause, normal));
+    CHECK(is_touchbar_action_allowed(TouchBarActionKind::CopyTextToClipboard, normal));
+
+    TouchBarLinkPolicy no_input{};
+    no_input.allow_input = false;
+    no_input.allow_clipboard_write = true;
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::SetVolumeAbsolute, no_input));
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::LockScreen, no_input));
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::TriggerScreenshot, no_input));
+    CHECK(is_touchbar_action_allowed(TouchBarActionKind::CopyTextToClipboard, no_input));
+
+    TouchBarLinkPolicy no_clip{};
+    no_clip.allow_input = true;
+    no_clip.allow_clipboard_write = false;
+    CHECK(is_touchbar_action_allowed(TouchBarActionKind::MediaPlayPause, no_clip));
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::CopyTextToClipboard, no_clip));
+
+    TouchBarLinkPolicy locked{};
+    locked.screen_locked = true;
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::MediaPlayPause, locked));
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::CopyTextToClipboard, locked));
+
+    TouchBarLinkPolicy silenced{};
+    silenced.lan_silenced = true;
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::SetVolumeAbsolute, silenced));
+    CHECK(!is_touchbar_action_allowed(TouchBarActionKind::CopyTextToClipboard, silenced));
+
+    // Verify coordinator routes CopyTextToClipboard via callback and enforces policy.
+    TouchBarCoordinator tb;
+    std::vector<std::string> clips;
+    tb.set_clipboard_write_callback([&](const std::string& utf8) {
+      clips.push_back(utf8);
+    });
+    TouchBarActionMessage act{};
+    act.action_kind = TouchBarActionKind::CopyTextToClipboard;
+    act.payload = "hello-tb";
+    const auto encoded = deskmate::protocol::encode_touch_bar_action(act);
+    CHECK(encoded.has_value());
+    deskmate::protocol::ReceivedTouchBarMessage rx{};
+    rx.opcode = deskmate::protocol::ControlOpcode::TouchBarAction;
+    rx.body = encoded.value();
+    tb.handle_incoming(1, rx, {}, no_clip);
+    CHECK(clips.empty());
+    tb.handle_incoming(1, rx, {}, locked);
+    CHECK(clips.empty());
+    tb.handle_incoming(1, rx, {}, silenced);
+    CHECK(clips.empty());
+    tb.handle_incoming(1, rx, {}, no_input);
+    CHECK(clips.size() == 1U && clips[0] == "hello-tb");
+
+    // Cover URL allowlist & HTTPS upgrade.
+    CHECK(validate_touchbar_cover_url("http://p1.music.126.net/abc/123.jpg") ==
+          "https://p1.music.126.net/abc/123.jpg");
+    CHECK(validate_touchbar_cover_url("https://music.126.net/cover.png") ==
+          "https://music.126.net/cover.png");
+    CHECK(validate_touchbar_cover_url("https://y.gtimg.cn/music/photo_new/T002R150x150M000001.jpg") ==
+          "https://y.gtimg.cn/music/photo_new/T002R150x150M000001.jpg");
+    CHECK(validate_touchbar_cover_url("http://y.gtimg.cn/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("http://127.0.0.1/secret").empty());
+    CHECK(validate_touchbar_cover_url("https://evil.example/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("https://music.126.net.evil.com/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("https://evil.com@music.126.net/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("https://p1.music.126.net:8443/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("http://p1.music.126.net:8080/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("https://p1.music.126.net\\evil/a.jpg").empty());
+    CHECK(validate_touchbar_cover_url("file:///etc/passwd").empty());
+
+    // QQ album MID validation.
+    CHECK(is_valid_qq_album_mid("001AbC_9-z"));
+    CHECK(!is_valid_qq_album_mid(""));
+    CHECK(!is_valid_qq_album_mid("../secret"));
+    CHECK(!is_valid_qq_album_mid("abc?x=1"));
+    CHECK(!is_valid_qq_album_mid("abc/def"));
+    CHECK(!is_valid_qq_album_mid(std::string(65, 'a')));
+  }
+
+  // 2. parse_lrc() overflow/non-finite safety (no UB under UBSan).
+  {
+    const auto neg_off = touchbar_detail::parse_lrc(
+        "[offset:-99999999999999999999]\n[00:10.00]Hello\n");
+    CHECK(neg_off.size() == 1U);
+    CHECK(neg_off[0].time_ms == 3'610'000U);
+
+    const auto pos_off = touchbar_detail::parse_lrc(
+        "[offset:99999999999999999999]\n[00:10.00]ClampedZero\n");
+    CHECK(pos_off.size() == 1U);
+    CHECK(pos_off[0].time_ms == 0U);
+
+    const auto bad_ts = touchbar_detail::parse_lrc(
+        "[00:inf]BadInf\n[00:nan]BadNan\n[00:-1.0]BadNeg\n"
+        "[99999:00.00]BadMm\n[01:02.50]Good\n");
+    CHECK(bad_ts.size() == 1U);
+    CHECK(bad_ts[0].text == "Good");
+    CHECK(bad_ts[0].time_ms == 62'500U);
+  }
+
+  // 3. TrackpadEngine multi-touch frame reconciliation evicts dropped TouchUp.
+  {
+    MockTouchSink sink;
+
+    auto mt_flags = [](std::uint32_t count, bool commit) -> std::uint32_t {
+      return deskmate::protocol::kInputFlagTrackpadSurface |
+             deskmate::protocol::kInputFlagMultiTouchFrame |
+             ((count << deskmate::protocol::kInputFlagContactCountShift) &
+              deskmate::protocol::kInputFlagContactCountMask) |
+             (commit ? deskmate::protocol::kInputFlagFrameCommit : 0U);
+    };
+
+    TrackpadEngine engine(&sink);
+    // Two fingers down.
+    InputEvent d0{};
+    d0.kind = InputKind::TouchDown;
+    d0.pointer_id = 0;
+    d0.x = 0.2F;
+    d0.y = 0.5F;
+    d0.flags = mt_flags(2, false);
+    CHECK(engine.process_event(d0, 1.0));
+    InputEvent d1{};
+    d1.kind = InputKind::TouchDown;
+    d1.pointer_id = 1;
+    d1.x = 0.4F;
+    d1.y = 0.5F;
+    d1.flags = mt_flags(2, true);
+    CHECK(engine.process_event(d1, 1.0));
+    CHECK(engine.has_active_touch_or_momentum());
+
+    // Drop TouchUp for pointer 0; next committed frame reports only pointer 1
+    // (contact count == 1). Engine must evict orphaned pointer 0.
+    InputEvent m1{};
+    m1.kind = InputKind::TouchMove;
+    m1.pointer_id = 1;
+    m1.x = 0.42F;
+    m1.y = 0.5F;
+    m1.flags = mt_flags(1, true);
+    CHECK(engine.process_event(m1, 1.02));
+
+    // Now pointer 1 lifts cleanly with reported count 0 -> zero contacts left!
+    InputEvent u1{};
+    u1.kind = InputKind::TouchUp;
+    u1.pointer_id = 1;
+    u1.x = 0.42F;
+    u1.y = 0.5F;
+    u1.flags = mt_flags(0, true);
+    CHECK(engine.process_event(u1, 1.04));
+    CHECK(!engine.has_active_touch_or_momentum());
+  }
+
+  // 4. convert_bgra_to_nv12_bt709_limited rejects odd dimensions.
+  {
+    const std::vector<std::uint8_t> bgra(4U * 4U * 4U, 128U);
+    std::vector<std::uint8_t> out(16U, 0xAAU);
+    convert_bgra_to_nv12_bt709_limited(bgra.data(), 16, 4, 4, 3, 4, out);
+    CHECK(out.empty());
+    out.assign(16U, 0xAAU);
+    convert_bgra_to_nv12_bt709_limited(bgra.data(), 16, 4, 4, 4, 3, out);
+    CHECK(out.empty());
+    convert_bgra_to_nv12_bt709_limited(bgra.data(), 16, 4, 4, 4, 4, out);
+    CHECK(out.size() == 24U);
+
+    // SDR 10-bit R10G10B10A2 -> P010 produces valid MSB-aligned P010 buffer.
+    const std::uint32_t mid_gray =
+        (512U) | (512U << 10U) | (512U << 20U) | (3U << 30U);
+    std::vector<std::uint32_t> r10(4U * 4U, mid_gray);
+    std::vector<std::uint8_t> p010;
+    convert_r10g10b10a2_to_p010_sdr10(
+        reinterpret_cast<const std::uint8_t*>(r10.data()), 16, 4, 4, 4, 4,
+        CaptureTransferMode::SdrSrgb, 80.0F, false, false, p010);
+    CHECK(p010.size() == 4U * 4U * 3U);
+    const std::uint16_t y0 = static_cast<std::uint16_t>(p010[0]) |
+                             (static_cast<std::uint16_t>(p010[1]) << 8U);
+    CHECK((y0 & 0x3FU) == 0U);
+    CHECK((y0 >> 6U) > 400U && (y0 >> 6U) < 600U);
+  }
+
+  // 5. Short-lived UpdateManager check_for_updates + immediate destruction.
+  {
+    for (int i = 0; i < 8; ++i) {
+      UpdateManager mgr;
+      mgr.set_preferences(true, {});
+      mgr.check_for_updates(i % 2 == 0);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -14527,6 +14859,8 @@ int main(int argc, char** argv) {
   test_virtual_display_clone_proxy_to_native_iddcx_target_migration();
   test_mft_vendor_ranking_and_fresh_instance_activation_plan();
   test_session_link_hevc_encoder_reconfigure_fallback();
+  test_windows_phase1b_security_contracts();
+  test_windows_phase4_regressions();
 
   if (failures != 0) {
     return 1;

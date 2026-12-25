@@ -69,7 +69,8 @@ void HostController::reap_finished_channels() {
 void HostController::discovery_loop() {
   while (!discovery_stop_.load(std::memory_order_acquire)) {
     reap_finished_channels();
-    if (discovery_ == nullptr) {
+    auto disc = snapshot_discovery();
+    if (disc == nullptr) {
       break;
     }
 
@@ -149,24 +150,28 @@ void HostController::discovery_loop() {
       if (standby_empty &&
           discovery_reload_requested_.exchange(false,
                                                std::memory_order_acq_rel)) {
-        auto reloaded = std::make_unique<LibusbAoaDiscovery>();
+        auto reloaded = std::make_shared<LibusbAoaDiscovery>();
         reloaded->set_log_callback([this](std::string msg) { append_log(msg); });
         if (reloaded->initialized()) {
           const bool usbdk_on = reloaded->using_usbdk();
-          discovery_ = std::move(reloaded);
+          {
+            std::lock_guard lock(mutex_);
+            discovery_ = reloaded;
+          }
+          disc = std::move(reloaded);
           append_log(std::string("[discovery] 已热重载 USB 发现服务（后端=") +
                      (usbdk_on ? "WinUSB+UsbDk兜底）" : "WinUSB）"));
         }
       }
     }
 
-    const auto scanned = discovery_->scan_all_devices(owned_bus_addrs);
+    const auto scanned = disc->scan_all_devices(owned_bus_addrs);
     std::string pnp_summary;
     bool pnp_driver_missing = false;
     std::string pnp_driver_hint;
     if (!has_active_channels) {
-      discovery_->probe_pnp_aoa_status(pnp_summary, pnp_driver_missing,
-                                       pnp_driver_hint);
+      disc->probe_pnp_aoa_status(pnp_summary, pnp_driver_missing,
+                                 pnp_driver_hint);
     }
 
     std::string usb_summary;
@@ -350,7 +355,7 @@ void HostController::discovery_loop() {
         bool busy = false;
         deskmate::platform::AoaIdentity resolved_id = dev.identity;
         auto transport =
-            discovery_->open_accessory(dev, err, missing, &resolved_id, &busy);
+            disc->open_accessory(dev, err, missing, &resolved_id, &busy);
         if (transport == nullptr) {
           if (busy) {
             port_busy_now = true;
@@ -521,15 +526,15 @@ void HostController::discovery_loop() {
         });
         ch->worker = std::thread([this, ch] { link_worker_loop(ch); });
       } else {
-        if (discovery_->is_in_switch_cooldown(dev)) {
+        if (disc->is_in_switch_cooldown(dev)) {
           continue;
         }
         std::string err;
         bool missing = false;
         bool protocol_unsupported = false;
         bool busy = false;
-        if (!discovery_->trigger_aoa_switch(dev, err, missing,
-                                            &protocol_unsupported, &busy)) {
+        if (!disc->trigger_aoa_switch(dev, err, missing,
+                                      &protocol_unsupported, &busy)) {
           if (busy) {
             port_busy_now = true;
           }
@@ -546,11 +551,11 @@ void HostController::discovery_loop() {
       }
     }
 
-    discovery_->prune_protocol_failures(scanned);
+    disc->prune_protocol_failures(scanned);
     const auto [max_proto_failures, suspected_label] =
-        discovery_->max_protocol_failure_info();
+        disc->max_protocol_failure_info();
 
-    const bool usb_tether_present = discovery_->usb_tether_device_present();
+    const bool usb_tether_present = disc->usb_tether_device_present();
     bool need_conflict_scan = false;
     {
       std::lock_guard lock(mutex_);
@@ -821,8 +826,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           allowed = store_.is_allowed(ch->device_id);
         }
         if (!allowed || ch->session == nullptr ||
-            !ch->session->transport_alive() || discovery_ == nullptr ||
-            !discovery_->is_accessory_present(ch->identity)) {
+            !ch->session->transport_alive()) {
+          break;
+        }
+        auto disc_standby = snapshot_discovery();
+        if (disc_standby == nullptr ||
+            !disc_standby->is_accessory_present(ch->identity)) {
           break;
         }
         if (ch->reconnect_requested.exchange(false,
@@ -854,6 +863,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         standby_channels_.erase(
             std::remove(standby_channels_.begin(), standby_channels_.end(), ch),
             standby_channels_.end());
+        finished_channels_.push_back(ch);
         break;
       }
 
@@ -1037,12 +1047,13 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           system_sleeping_.load(std::memory_order_acquire);
       const bool device_answered =
           ch->session->rx_bytes() > handshake_rx_baseline;
+      const auto disc_restart = snapshot_discovery();
       const bool same_link_restart =
           !ch->is_lan && !is_system_sleep && fail_code.has_value() &&
           deskmate::protocol::should_restart_session_on_same_link(
               *fail_code, device_answered) &&
-          discovery_ != nullptr &&
-          discovery_->is_accessory_present(ch->identity);
+          disc_restart != nullptr &&
+          disc_restart->is_accessory_present(ch->identity);
       if (same_link_restart) {
         const bool handshake_retry =
             !device_answered &&
@@ -1450,14 +1461,23 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->session->submit_touch_bar(op, std::move(body));
       };
       const auto tb_batch = ch->session->take_touch_bar_messages();
+      TouchBarLinkPolicy tb_policy{};
+      tb_policy.allow_input = allow_input_.load(std::memory_order_acquire);
+      tb_policy.allow_clipboard_write =
+          clipboard_sync_enabled_.load(std::memory_order_acquire);
+      tb_policy.screen_locked =
+          screen_locked_.load(std::memory_order_acquire);
+      tb_policy.lan_silenced = ch->session->is_lan_silenced();
       for (const auto& tb_msg : tb_batch) {
-        touch_bar_.handle_incoming(ch->link_id, tb_msg, send_tb);
+        touch_bar_.handle_incoming(ch->link_id, tb_msg, send_tb, tb_policy);
       }
       touch_bar_.tick(ch->link_id, send_tb);
 
       const auto clip_batch = ch->session->take_clipboard_texts();
       if (!clip_batch.empty() &&
-          clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+          clipboard_sync_enabled_.load(std::memory_order_acquire) &&
+          !screen_locked_.load(std::memory_order_acquire) &&
+          !ch->session->is_lan_silenced()) {
         for (const auto& clip : clip_batch) {
           handle_remote_clipboard_text(clip.text);
         }

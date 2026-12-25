@@ -109,12 +109,6 @@ final class MicCapturer {
             }
         }
         releaseEffects();
-        if (rec != null) {
-            try {
-                rec.release();
-            } catch (Throwable ignored) {
-            }
-        }
         aecNsEnabled = false;
     }
 
@@ -207,20 +201,27 @@ final class MicCapturer {
 
     private void captureLoop(AudioRecord record, Listener listener) {
         final byte[] buf = new byte[CHUNK_BYTES];
-        while (running.get()) {
-            int offset = 0;
-            while (running.get() && offset < CHUNK_BYTES) {
-                final int read = record.read(buf, offset, CHUNK_BYTES - offset);
-                if (read <= 0) {
+        try {
+            while (running.get()) {
+                int offset = 0;
+                while (running.get() && offset < CHUNK_BYTES) {
+                    final int read = record.read(buf, offset, CHUNK_BYTES - offset);
+                    if (read <= 0) {
+                        break;
+                    }
+                    offset += read;
+                }
+                if (!running.get()) {
                     break;
                 }
-                offset += read;
+                if (offset > 0 && !muted.get()) {
+                    listener.onPcmChunk(buf, offset, SAMPLE_RATE_HZ, CHANNELS);
+                }
             }
-            if (!running.get()) {
-                break;
-            }
-            if (offset > 0 && !muted.get()) {
-                listener.onPcmChunk(buf, offset, SAMPLE_RATE_HZ, CHANNELS);
+        } finally {
+            try {
+                record.release();
+            } catch (Throwable ignored) {
             }
         }
     }

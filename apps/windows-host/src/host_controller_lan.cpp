@@ -87,11 +87,21 @@ std::string local_windows_host_name() {
 }
 
 #ifdef _WIN32
+using FnDnsServiceRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
+                                            PDNS_SERVICE_CANCEL);
+using FnDnsServiceDeRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
+                                              PDNS_SERVICE_CANCEL);
+using FnDnsServiceFreeInstance = VOID(WINAPI*)(PDNS_SERVICE_INSTANCE);
+
 struct WinMdnsState {
   HMODULE dnsapi{nullptr};
   DNS_SERVICE_INSTANCE* instance{nullptr};
   DNS_SERVICE_CANCEL cancel{};
+  HANDLE register_done{nullptr};
+  HANDLE deregister_done{nullptr};
+  FnDnsServiceFreeInstance fn_free_instance{nullptr};
   bool registered{false};
+  bool register_pending{false};
   std::wstring instance_name;
   std::wstring host_name;
   std::vector<std::wstring> keys;
@@ -99,11 +109,6 @@ struct WinMdnsState {
   std::vector<PWSTR> key_ptrs;
   std::vector<PWSTR> value_ptrs;
 };
-
-using FnDnsServiceRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
-                                            PDNS_SERVICE_CANCEL);
-using FnDnsServiceDeRegister = DWORD(WINAPI*)(PDNS_SERVICE_REGISTER_REQUEST,
-                                              PDNS_SERVICE_CANCEL);
 
 std::wstring utf8_to_wide(const std::string& s) {
   if (s.empty()) {
@@ -120,8 +125,29 @@ std::wstring utf8_to_wide(const std::string& s) {
   return out;
 }
 
-void WINAPI mdns_register_callback(DWORD /*status*/, PVOID /*query_context*/,
-                                   PDNS_SERVICE_INSTANCE /*instance*/) {}
+void WINAPI mdns_register_callback(DWORD /*status*/, PVOID query_context,
+                                   PDNS_SERVICE_INSTANCE instance) {
+  auto* state = static_cast<WinMdnsState*>(query_context);
+  if (instance != nullptr && state != nullptr &&
+      state->fn_free_instance != nullptr && instance != state->instance) {
+    state->fn_free_instance(instance);
+  }
+  if (state != nullptr && state->register_done != nullptr) {
+    SetEvent(state->register_done);
+  }
+}
+
+void WINAPI mdns_deregister_callback(DWORD /*status*/, PVOID query_context,
+                                     PDNS_SERVICE_INSTANCE instance) {
+  auto* state = static_cast<WinMdnsState*>(query_context);
+  if (instance != nullptr && state != nullptr &&
+      state->fn_free_instance != nullptr && instance != state->instance) {
+    state->fn_free_instance(instance);
+  }
+  if (state != nullptr && state->deregister_done != nullptr) {
+    SetEvent(state->deregister_done);
+  }
+}
 #endif
 
 }  // namespace
@@ -131,10 +157,10 @@ void HostController::set_lan_service_enabled(bool enabled) {
   bool should_stop = false;
   {
     std::lock_guard lock(mutex_);
-    if (lan_service_enabled_ == enabled) {
+    if (lan_service_enabled_.load(std::memory_order_acquire) == enabled) {
       return;
     }
-    lan_service_enabled_ = enabled;
+    lan_service_enabled_.store(enabled, std::memory_order_release);
     store_.prefs().lan_service_enabled = enabled;
     store_.save();
     should_start = service_running_ && enabled && !options_.dry_run;
@@ -343,7 +369,8 @@ void HostController::register_win_mdns(std::uint16_t tcp_port,
                                        const std::string& host_fp) {
 #ifdef _WIN32
   unregister_win_mdns();
-  HMODULE dnsapi = LoadLibraryW(L"dnsapi.dll");
+  HMODULE dnsapi =
+      LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (dnsapi == nullptr) {
     lan_mdns_status_ = "mDNS 不可用，已启用 UDP 19822 局域网发现";
     return;
@@ -358,6 +385,22 @@ void HostController::register_win_mdns(std::uint16_t tcp_port,
 
   auto* state = new WinMdnsState();
   state->dnsapi = dnsapi;
+  state->fn_free_instance = reinterpret_cast<FnDnsServiceFreeInstance>(
+      GetProcAddress(dnsapi, "DnsServiceFreeInstance"));
+  state->register_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  state->deregister_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (state->register_done == nullptr || state->deregister_done == nullptr) {
+    if (state->register_done != nullptr) {
+      CloseHandle(state->register_done);
+    }
+    if (state->deregister_done != nullptr) {
+      CloseHandle(state->deregister_done);
+    }
+    FreeLibrary(dnsapi);
+    delete state;
+    lan_mdns_status_ = "mDNS 初始化失败，已回退 UDP 19822 局域网发现";
+    return;
+  }
   state->instance_name =
       utf8_to_wide(host_name + "._deskmate._tcp.local");
   state->host_name = utf8_to_wide(host_name + ".local");
@@ -403,10 +446,13 @@ void HostController::register_win_mdns(std::uint16_t tcp_port,
   const DWORD rc = fn_register(&req, &state->cancel);
   if (rc == DNS_REQUEST_PENDING || rc == ERROR_SUCCESS) {
     state->registered = true;
+    state->register_pending = (rc == DNS_REQUEST_PENDING);
     lan_mdns_handle_ = state;
     lan_mdns_status_ = "mDNS (_deskmate._tcp.local) + UDP 19822";
   } else {
     delete inst;
+    CloseHandle(state->register_done);
+    CloseHandle(state->deregister_done);
     FreeLibrary(dnsapi);
     delete state;
     lan_mdns_status_ = "mDNS 注册失败，已回退 UDP 19822 局域网发现";
@@ -426,20 +472,52 @@ void HostController::unregister_win_mdns() {
   }
   auto* state = static_cast<WinMdnsState*>(lan_mdns_handle_);
   lan_mdns_handle_ = nullptr;
-  if (state->registered && state->dnsapi != nullptr &&
+  constexpr DWORD kMdnsWaitMs = 2000;
+  bool timed_out = false;
+  if (state->register_pending && state->register_done != nullptr) {
+    const DWORD wait_rc = WaitForSingleObject(state->register_done, kMdnsWaitMs);
+    if (wait_rc != WAIT_OBJECT_0) {
+      timed_out = true;
+    } else {
+      state->register_pending = false;
+    }
+  }
+  if (!timed_out && state->registered && state->dnsapi != nullptr &&
       state->instance != nullptr) {
     auto fn_deregister = reinterpret_cast<FnDnsServiceDeRegister>(
         GetProcAddress(state->dnsapi, "DnsServiceDeRegister"));
     if (fn_deregister != nullptr) {
+      if (state->deregister_done != nullptr) {
+        ResetEvent(state->deregister_done);
+      }
       DNS_SERVICE_REGISTER_REQUEST req{};
       req.Version = DNS_QUERY_REQUEST_VERSION1;
       req.pServiceInstance = state->instance;
-      req.pRegisterCompletionCallback = mdns_register_callback;
+      req.pRegisterCompletionCallback = mdns_deregister_callback;
       req.pQueryContext = state;
-      fn_deregister(&req, nullptr);
+      const DWORD rc = fn_deregister(&req, nullptr);
+      if (rc == DNS_REQUEST_PENDING) {
+        if (state->deregister_done == nullptr ||
+            WaitForSingleObject(state->deregister_done, kMdnsWaitMs) !=
+                WAIT_OBJECT_0) {
+          timed_out = true;
+        }
+      }
     }
   }
+  if (timed_out) {
+    // An async DNS callback may still reference state/dnsapi; avoid UAF or
+    // unloading the DLL underneath the in-flight callback.
+    lan_mdns_status_ = "未启动";
+    return;
+  }
   delete state->instance;
+  if (state->register_done != nullptr) {
+    CloseHandle(state->register_done);
+  }
+  if (state->deregister_done != nullptr) {
+    CloseHandle(state->deregister_done);
+  }
   if (state->dnsapi != nullptr) {
     FreeLibrary(state->dnsapi);
   }
@@ -454,7 +532,7 @@ void HostController::start_lan_services() {
   std::uint16_t tcp_port = deskmate::lan::kDefaultLanControlPort;
   {
     std::lock_guard lock(mutex_);
-    enabled = lan_service_enabled_;
+    enabled = lan_service_enabled_.load(std::memory_order_acquire);
     tcp_port = lan_tcp_port_;
   }
   if (!enabled || options_.dry_run) {
@@ -629,6 +707,7 @@ void HostController::stop_lan_services() {
 void HostController::lan_worker_loop() {
   auto last_iface_refresh = std::chrono::steady_clock::now();
   while (!lan_stop_.load(std::memory_order_acquire)) {
+    reap_finished_channels();
     std::vector<deskmate::platform::AcceptedLanPeer> accepted;
     {
       std::lock_guard llock(lan_mutex_);
@@ -928,7 +1007,7 @@ void HostController::sync_lan_silence_states() {
 
 void HostController::populate_lan_ui_state(HostUiState& view) const {
   std::lock_guard llock(lan_mutex_);
-  view.lan_enabled = lan_service_enabled_;
+  view.lan_enabled = lan_service_enabled_.load(std::memory_order_acquire);
   view.lan_running = (lan_server_ != nullptr && lan_server_->is_running());
   view.lan_local_ips = lan_local_ips_;
   view.lan_usb_ips = lan_usb_ips_;

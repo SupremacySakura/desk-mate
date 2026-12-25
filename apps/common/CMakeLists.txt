@@ -14,11 +14,9 @@ add_library(deskmate_platform_common STATIC
     src/performance_diagnostics.cpp
     src/session_profile.cpp
     src/update_crypto.cpp
-    src/update_ed25519.cpp
     src/update_json.cpp
     src/update_manifest.cpp
     src/update_semver.cpp
-    src/update_sha512.cpp
 )
 
 target_compile_features(deskmate_platform_common PUBLIC cxx_std_20)
@@ -32,6 +30,7 @@ if(WIN32)
         ws2_32
         iphlpapi
         bcrypt
+        advapi32
     )
 elseif(APPLE)
     target_link_libraries(deskmate_platform_common PUBLIC

@@ -30,6 +30,8 @@ struct JsonVal {
 
 class MiniJsonParser {
  public:
+  static constexpr int kMaxJsonDepth = 32;
+
   explicit MiniJsonParser(std::string_view src) : src_(src) {}
 
   bool parse(JsonVal& out);
@@ -37,12 +39,12 @@ class MiniJsonParser {
  private:
   void skip_ws();
   bool consume(char expected);
-  bool parse_value(JsonVal& out);
+  bool parse_value(JsonVal& out, int depth);
   bool parse_hex4(unsigned& code);
   bool parse_string(std::string& out);
   bool parse_number(JsonVal& out);
-  bool parse_array(JsonVal& out);
-  bool parse_object(JsonVal& out);
+  bool parse_array(JsonVal& out, int depth);
+  bool parse_object(JsonVal& out, int depth);
 
   std::string_view src_;
   std::size_t pos_{0};

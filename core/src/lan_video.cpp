@@ -561,17 +561,16 @@ bool LanVideoReassembler::has_newer_held_frame(
   return false;
 }
 
-void LanVideoReassembler::commit_released_frame(std::uint32_t released_seq,
-                                                bool is_keyframe,
-                                                std::uint64_t now_us,
-                                                bool& request_idr) noexcept {
+void LanVideoReassembler::commit_released_frame(
+    std::uint32_t released_seq, bool is_keyframe, std::uint64_t now_us,
+    bool& request_idr, std::uint32_t pre_cleared_held) noexcept {
   // A whole lost frame has no slot and no known shard count. A newer
   // authenticated frame commits the gap once released from the reorder hold.
   const std::uint32_t gap = !tcp_since_last_udp_ && last_retired_seq_ &&
                                     seq_is_older(*last_retired_seq_, released_seq)
                                 ? released_seq - *last_retired_seq_ - 1U
                                 : 0U;
-  std::uint32_t missing = gap;
+  std::uint32_t missing = gap > pre_cleared_held ? (gap - pre_cleared_held) : 0U;
   tcp_since_last_udp_ = false;
   retire(released_seq);
 
@@ -1035,17 +1034,31 @@ LanReassembleResult LanVideoReassembler::feed_datagram(
   if (frame.is_keyframe) {
     // Keyframe starts a fresh GOP: drop any older held frames immediately
     // (zero-HOL preserved for keyframes) and evict older incomplete slots.
+    // Track complete held frames cleared inside (*last_retired_seq_, completed_seq)
+    // so they are not miscounted as unrecoverable packet loss.
+    std::uint32_t cleared_held = 0;
     if (!held_frames_.empty()) {
+      const std::optional<std::uint32_t> prev_retired =
+          !tcp_since_last_udp_ ? last_retired_seq_ : std::nullopt;
       held_frames_.erase(
           std::remove_if(held_frames_.begin(), held_frames_.end(),
-                         [completed_seq](const HeldFrame& hf) {
-                           return seq_is_older(hf.frame.frame_seq,
-                                               completed_seq);
+                         [completed_seq, prev_retired,
+                          &cleared_held](const HeldFrame& hf) {
+                           if (!seq_is_older(hf.frame.frame_seq,
+                                             completed_seq)) {
+                             return false;
+                           }
+                           if (prev_retired &&
+                               seq_is_older(*prev_retired,
+                                            hf.frame.frame_seq)) {
+                             ++cleared_held;
+                           }
+                           return true;
                          }),
           held_frames_.end());
     }
     commit_released_frame(completed_seq, /*is_keyframe=*/true, now_us,
-                          result.should_request_idr);
+                          result.should_request_idr, cleared_held);
     emitted.push_back(std::move(frame));
     if (!held_frames_.empty()) {
       append_ready_held_frames(now_us, /*force_flush_all=*/false, emitted,

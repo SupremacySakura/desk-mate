@@ -45,6 +45,7 @@ MULTI_FINGER_GESTURE_TEST := $(OBJ_DIR)/multi-finger-gesture-test
 MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
+VIRTUAL_MIC_DRIVER_TEST := $(OBJ_DIR)/virtual-mic-driver-test
 RNDIS_PROTOCOL_TEST := $(OBJ_DIR)/rndis-protocol-test
 DHCP_CLIENT_TEST := $(OBJ_DIR)/dhcp-client-test
 USB_NET_HELPER_INSTALL_TEST := $(OBJ_DIR)/usb-net-helper-install-test
@@ -52,10 +53,12 @@ IDLE_FRAME_PACER_TEST := $(OBJ_DIR)/idle-frame-pacer-test
 HDR10_PIPELINE_TEST := $(OBJ_DIR)/hdr10-pipeline-test
 DOCK_POWER_POLICY_TEST := $(OBJ_DIR)/dock-power-policy-test
 TOUCH_BAR_ACTION_ROUTER_TEST := $(OBJ_DIR)/touch-bar-action-router-test
+TOUCH_BAR_LYRICS_TEST := $(OBJ_DIR)/touch-bar-lyrics-test
 WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
 LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
 OINK_UI_TEST := $(OBJ_DIR)/oink-ui-test
 TEXT_INPUT_TEST := $(OBJ_DIR)/text-input-test
+UPDATE_MANAGER_TEST := $(OBJ_DIR)/update-manager-test
 
 SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 INPUT_TEST_SOURCES := \
@@ -338,6 +341,13 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 $(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
 
+$(VIRTUAL_MIC_DRIVER_TEST): $(ROOT)/tests/virtual_mic_driver_test.cpp $(VIRTUAL_MIC_SRC) $(VIRTUAL_MIC_SHM) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -O2 \
+		-arch "$(ARCH)" -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot "$(SDK)" \
+		-I"$(ROOT)/AudioDriver" \
+		-framework CoreFoundation \
+		"$(ROOT)/tests/virtual_mic_driver_test.cpp" "$(VIRTUAL_MIC_SRC)" -o "$@"
+
 $(RNDIS_PROTOCOL_TEST): $(ROOT)/tests/rndis_protocol_test.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.cpp $(USB_NET_HELPER_DIR)/RndisProtocol.hpp $(USB_NET_HELPER_DIR)/FethBpfBridge.cpp $(USB_NET_HELPER_DIR)/FethBpfBridge.hpp $(USB_NET_HELPER_DIR)/DhcpClient.cpp $(USB_NET_HELPER_DIR)/DhcpClient.hpp | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -Wpedantic -O2 \
 		-arch "$(ARCH)" -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot "$(SDK)" \
@@ -378,11 +388,14 @@ $(HDR10_PIPELINE_TEST): $(ROOT)/tests/hdr10_pipeline_test.swift $(ROOT)/Sources/
 		"$(ROOT)/Sources/CapturePipeline.swift" \
 		"$(OBJC_OBJECT)" "$<"
 
-$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift $(ROOT)/Sources/LanDiscoveryPublisher.swift | $(OBJ_DIR)
-	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+$(DOCK_POWER_POLICY_TEST): $(ROOT)/tests/dock_power_policy_test.swift $(ROOT)/Sources/DockVisibilityPolicy.swift $(ROOT)/Sources/MacSystemPowerPolicy.swift $(ROOT)/Sources/LanDiscoveryPublisher.swift $(ROOT)/Sources/PowerKeepAliveController.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -framework IOKit -parse-as-library $^ -o "$@"
 
 $(TOUCH_BAR_ACTION_ROUTER_TEST): $(ROOT)/tests/touch_bar_action_router_test.swift $(ROOT)/Sources/TouchBarActionRouter.swift | $(OBJ_DIR)
 	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+
+$(TOUCH_BAR_LYRICS_TEST): $(ROOT)/tests/touch_bar_lyrics_test.swift $(ROOT)/Sources/TouchBarLyricsService.swift | $(OBJ_DIR)
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -framework Foundation -parse-as-library $^ -o "$@"
 
 $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Sources/WindowSnapbackPlanner.swift | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
@@ -420,7 +433,16 @@ $(TEXT_INPUT_TEST): $(ROOT)/tests/text_input_test.swift $(INPUT_TEST_SOURCES) $(
 		$(INPUT_TEST_SOURCES) \
 		"$(HID_OBJC_OBJECT)" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(RNDIS_PROTOCOL_TEST) $(DHCP_CLIENT_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST)
+$(UPDATE_MANAGER_TEST): $(ROOT)/tests/update_manager_test.swift $(ROOT)/Sources/UpdateManager.swift | $(OBJ_DIR) $(MODULE_CACHE)
+	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
+		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
+		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
+		-module-cache-path "$(MODULE_CACHE)/swift" -O \
+		-framework AppKit -framework CryptoKit -framework Foundation \
+		-parse-as-library -o "$@" \
+		"$(ROOT)/Sources/UpdateManager.swift" "$<"
+
+test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(VIRTUAL_MIC_DRIVER_TEST) $(RNDIS_PROTOCOL_TEST) $(DHCP_CLIENT_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(TOUCH_BAR_LYRICS_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST) $(UPDATE_MANAGER_TEST)
 	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 	@"$(USB_BYTE_IO_TEST)"
 	@"$(LAN_BRIDGE_TEST)"
@@ -430,6 +452,7 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
+	@"$(VIRTUAL_MIC_DRIVER_TEST)"
 	@"$(RNDIS_PROTOCOL_TEST)"
 	@"$(DHCP_CLIENT_TEST)"
 	@"$(USB_NET_HELPER_INSTALL_TEST)"
@@ -437,9 +460,11 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(HDR10_PIPELINE_TEST)"
 	@"$(DOCK_POWER_POLICY_TEST)"
 	@"$(TOUCH_BAR_ACTION_ROUTER_TEST)"
+	@"$(TOUCH_BAR_LYRICS_TEST)"
 	@"$(WINDOW_SNAPBACK_TEST)"
 	@"$(OINK_UI_TEST)"
 	@"$(TEXT_INPUT_TEST)"
+	@"$(UPDATE_MANAGER_TEST)"
 
 list-displays: app
 	@"$(BIN)" --list-displays

@@ -1902,12 +1902,12 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
   if (monitor_handle == 0 || width <= 0 || height <= 0 || refresh_hz <= 0) {
     return false;
   }
-  if (parsec_handle_ != nullptr) {
-    int vdd_index = -1;
-    std::uint64_t matched_link_id = 0;
-    std::unordered_set<int> pinned_slots;
-    {
-      std::lock_guard lock(mutex_);
+  {
+    std::lock_guard lock(mutex_);
+    if (parsec_handle_ != nullptr) {
+      int vdd_index = -1;
+      std::uint64_t matched_link_id = 0;
+      std::unordered_set<int> pinned_slots;
       for (const auto& [id, md] : managed_) {
         if (md.backend == VirtualDisplayBackend::ParsecVdd &&
             md.monitor_handle == monitor_handle) {
@@ -1918,32 +1918,31 @@ bool VirtualDisplayManager::apply_display_mode(std::uintptr_t monitor_handle,
           pinned_slots.insert(md.parsec_mode_slot);
         }
       }
-    }
-    if (vdd_index >= 0) {
-      // Always register landscape dimensions in Parsec VDD; orientation flips
-      // reuse the existing mode slot and only rotate via ChangeDisplaySettingsExW.
-      const int reg_w = std::max(width, height);
-      const int reg_h = std::min(width, height);
-      const int existing_slot =
-          find_parsec_custom_resolution_slot(reg_w, reg_h, refresh_hz);
-      if (existing_slot < 0) {
-        int mode_slot = -1;
-        std::string reg_error;
-        if (!register_parsec_custom_resolution(reg_w, reg_h, refresh_hz,
-                                               pinned_slots, mode_slot,
-                                               reg_error)) {
-          log_out = reg_error + "；";
-        } else if (mode_slot >= 0 && matched_link_id != 0) {
-          std::lock_guard lock(mutex_);
-          auto it = managed_.find(matched_link_id);
-          if (it != managed_.end()) {
-            it->second.parsec_mode_slot = mode_slot;
+      if (vdd_index >= 0) {
+        // Always register landscape dimensions in Parsec VDD; orientation flips
+        // reuse the existing mode slot and only rotate via ChangeDisplaySettingsExW.
+        const int reg_w = std::max(width, height);
+        const int reg_h = std::min(width, height);
+        const int existing_slot =
+            find_parsec_custom_resolution_slot(reg_w, reg_h, refresh_hz);
+        if (existing_slot < 0) {
+          int mode_slot = -1;
+          std::string reg_error;
+          if (!register_parsec_custom_resolution(reg_w, reg_h, refresh_hz,
+                                                 pinned_slots, mode_slot,
+                                                 reg_error)) {
+            log_out = reg_error + "；";
+          } else if (mode_slot >= 0 && matched_link_id != 0) {
+            auto it = managed_.find(matched_link_id);
+            if (it != managed_.end()) {
+              it->second.parsec_mode_slot = mode_slot;
+            }
           }
+          // The driver only re-reads the registry custom-mode table on
+          // VDD_IOCTL_UPDATE, so a hot resolution/refresh change needs both calls.
+          std::uint32_t ignored_error = 0;
+          (void)update_parsec_locked(ignored_error);
         }
-        // The driver only re-reads the registry custom-mode table on
-        // VDD_IOCTL_UPDATE, so a hot resolution/refresh change needs both calls.
-        (void)parsec_vdd_ioctl(static_cast<HANDLE>(parsec_handle_),
-                               kVddIoctlUpdate, nullptr, 0, nullptr);
       }
     }
   }
@@ -3009,7 +3008,19 @@ AutoVirtualDisplayPrepareResult prepare_auto_virtual_display_for_capture(
 
 void VirtualDisplayManager::ensure_keepalive_started_locked() {
   if (keepalive_thread_.joinable()) {
-    return;
+    if (!keepalive_stop_.load(std::memory_order_acquire)) {
+      return;
+    }
+    std::thread exiting = std::move(keepalive_thread_);
+    mutex_.unlock();
+    struct RelockGuard {
+      std::mutex& m;
+      ~RelockGuard() { m.lock(); }
+    } relock{mutex_};
+    exiting.join();
+    if (keepalive_thread_.joinable()) {
+      return;
+    }
   }
   keepalive_stop_.store(false, std::memory_order_release);
   keepalive_thread_ = std::thread([this] { keepalive_loop(); });

@@ -4,7 +4,9 @@
 #include "deskmate/platform/utf8_path.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -17,6 +19,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace deskmate::windows {
@@ -135,7 +141,10 @@ class JsonParser {
     return false;
   }
 
-  bool parse_value(JsonValue& out) {
+  bool parse_value(JsonValue& out, int depth = 0) {
+    if (depth >= kMaxJsonDepth) {
+      return false;
+    }
     skip_ws();
     if (pos_ >= src_.size()) {
       return false;
@@ -146,10 +155,10 @@ class JsonParser {
       return parse_string(out.str_val);
     }
     if (ch == '{') {
-      return parse_object(out);
+      return parse_object(out, depth + 1);
     }
     if (ch == '[') {
-      return parse_array(out);
+      return parse_array(out, depth + 1);
     }
     if (ch == 't' && src_.compare(pos_, 4, "true") == 0) {
       pos_ += 4;
@@ -291,8 +300,8 @@ class JsonParser {
     return true;
   }
 
-  bool parse_array(JsonValue& out) {
-    if (!consume('[')) {
+  bool parse_array(JsonValue& out, int depth) {
+    if (depth > kMaxJsonDepth || !consume('[')) {
       return false;
     }
     out.type = JsonValue::Type::Array;
@@ -304,7 +313,7 @@ class JsonParser {
     }
     for (;;) {
       JsonValue elem;
-      if (!parse_value(elem)) {
+      if (!parse_value(elem, depth)) {
         return false;
       }
       out.arr_val.push_back(std::move(elem));
@@ -317,8 +326,8 @@ class JsonParser {
     }
   }
 
-  bool parse_object(JsonValue& out) {
-    if (!consume('{')) {
+  bool parse_object(JsonValue& out, int depth) {
+    if (depth > kMaxJsonDepth || !consume('{')) {
       return false;
     }
     out.type = JsonValue::Type::Object;
@@ -338,7 +347,7 @@ class JsonParser {
         return false;
       }
       JsonValue val;
-      if (!parse_value(val)) {
+      if (!parse_value(val, depth)) {
         return false;
       }
       out.obj_val.emplace_back(std::move(key),
@@ -352,9 +361,101 @@ class JsonParser {
     }
   }
 
+  static constexpr int kMaxJsonDepth = 64;
   std::string src_;
   std::size_t pos_{0};
 };
+
+double finite_or_zero(double value) noexcept {
+  return std::isfinite(value) ? value : 0.0;
+}
+
+bool write_file_atomic(const std::filesystem::path& target,
+                       const std::string& content) {
+  static std::atomic<std::uint64_t> tmp_seq{0};
+  const std::uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+#ifdef _WIN32
+  const std::filesystem::path tmp(target.wstring() + L".tmp." +
+                                  std::to_wstring(GetCurrentProcessId()) +
+                                  L"." + std::to_wstring(seq));
+  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool ok = true;
+  std::size_t offset = 0;
+  while (offset < content.size()) {
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(content.size() - offset, 65536U));
+    DWORD written = 0;
+    if (!WriteFile(h, content.data() + offset, chunk, &written, nullptr) ||
+        written == 0) {
+      ok = false;
+      break;
+    }
+    offset += static_cast<std::size_t>(written);
+  }
+  if (ok) {
+    ok = FlushFileBuffers(h) != FALSE;
+  }
+  CloseHandle(h);
+  if (!ok) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return true;
+#else
+  const std::filesystem::path tmp(
+      target.string() + ".tmp." + std::to_string(::getpid()) + "." +
+      std::to_string(seq));
+  const int fd =
+      ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+             0600);
+  if (fd < 0) {
+    return false;
+  }
+  bool ok = true;
+  std::size_t offset = 0;
+  while (offset < content.size()) {
+    const ssize_t n =
+        ::write(fd, content.data() + offset, content.size() - offset);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ok = false;
+      break;
+    }
+    if (n == 0) {
+      ok = false;
+      break;
+    }
+    offset += static_cast<std::size_t>(n);
+  }
+  if (ok && ::fsync(fd) != 0) {
+    ok = false;
+  }
+  if (::close(fd) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  if (::rename(tmp.c_str(), target.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+#endif
+}
 
 std::string default_settings_path() {
 #ifdef _WIN32
@@ -389,15 +490,27 @@ SettingsStore::SettingsStore(std::string storage_path)
 }
 
 bool SettingsStore::load() {
-  std::ifstream in(deskmate::platform::utf8_to_fs_path(storage_path_),
-                   std::ios::binary);
+  constexpr std::uint64_t kMaxSettingsFileBytes = 4ULL * 1024ULL * 1024ULL;
+  const std::filesystem::path file_path =
+      deskmate::platform::utf8_to_fs_path(storage_path_);
+  std::error_code ec;
+  const auto file_size = std::filesystem::file_size(file_path, ec);
+  if (ec || file_size > kMaxSettingsFileBytes) {
+    return false;
+  }
+  std::ifstream in(file_path, std::ios::binary);
   if (!in.is_open()) {
     return false;
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
+  std::string content(static_cast<std::size_t>(file_size), '\0');
+  in.read(content.data(), static_cast<std::streamsize>(file_size));
+  const auto bytes_read = in.gcount();
+  if (bytes_read < 0) {
+    return false;
+  }
+  content.resize(static_cast<std::size_t>(bytes_read));
   JsonValue root;
-  JsonParser parser(ss.str());
+  JsonParser parser(std::move(content));
   if (!parser.parse(root) || root.type != JsonValue::Type::Object) {
     return false;
   }
@@ -654,12 +767,16 @@ bool SettingsStore::save() const {
       out << "      \"preferred_placement\": {\n";
       out << "        \"anchor_key\": \"" << json_escape(pl.anchor_key)
           << "\",\n";
-      out << "        \"offset_x\": " << pl.offset_x << ",\n";
-      out << "        \"offset_y\": " << pl.offset_y << ",\n";
-      out << "        \"anchor_width\": " << pl.anchor_width << ",\n";
-      out << "        \"anchor_height\": " << pl.anchor_height << ",\n";
-      out << "        \"target_width\": " << pl.target_width << ",\n";
-      out << "        \"target_height\": " << pl.target_height << ",\n";
+      out << "        \"offset_x\": " << finite_or_zero(pl.offset_x) << ",\n";
+      out << "        \"offset_y\": " << finite_or_zero(pl.offset_y) << ",\n";
+      out << "        \"anchor_width\": " << finite_or_zero(pl.anchor_width)
+          << ",\n";
+      out << "        \"anchor_height\": " << finite_or_zero(pl.anchor_height)
+          << ",\n";
+      out << "        \"target_width\": " << finite_or_zero(pl.target_width)
+          << ",\n";
+      out << "        \"target_height\": " << finite_or_zero(pl.target_height)
+          << ",\n";
       out << "        \"cardinal_fallback\": " << pl.cardinal_fallback
           << "\n";
       out << "      },\n";
@@ -675,13 +792,7 @@ bool SettingsStore::save() const {
   }
   out << "  ]\n}\n";
 
-  std::ofstream file(target, std::ios::binary | std::ios::trunc);
-  if (!file.is_open()) {
-    return false;
-  }
-  const std::string text = out.str();
-  file.write(text.data(), static_cast<std::streamsize>(text.size()));
-  return file.good();
+  return write_file_atomic(target, out.str());
 }
 
 }  // namespace deskmate::windows

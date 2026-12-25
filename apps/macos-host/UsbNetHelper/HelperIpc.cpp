@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <poll.h>
 #include <sstream>
@@ -268,6 +269,10 @@ bool HelperIpcServer::start(std::string &error_out) {
     error_out = std::string("socket() failed: ") + std::strerror(errno);
     return false;
   }
+  const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+  if (fd_flags >= 0) {
+    (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+  }
 
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
@@ -337,6 +342,10 @@ void HelperIpcServer::accept_loop() {
     const int client_fd = ::accept(listen_fd_, nullptr, nullptr);
     if (client_fd < 0) {
       continue;
+    }
+    const int client_flags = ::fcntl(client_fd, F_GETFD, 0);
+    if (client_flags >= 0) {
+      (void)::fcntl(client_fd, F_SETFD, client_flags | FD_CLOEXEC);
     }
     handle_client(client_fd);
     ::close(client_fd);

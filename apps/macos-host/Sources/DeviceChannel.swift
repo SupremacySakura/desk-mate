@@ -206,12 +206,24 @@ final class DeviceChannel {
     var captureWanted: Bool = false
     var capturePausedForSystemState: Bool = false
     var inputWanted: Bool = false
-    var startFinishedOnQuit: CheckedContinuation<Void, Never>?
+    private var startFinishedContinuations: [CheckedContinuation<Void, Never>] = []
     var captureStarting: Bool = false {
         didSet {
-            if !captureStarting {
-                startFinishedOnQuit?.resume()
-                startFinishedOnQuit = nil
+            if !captureStarting && !startFinishedContinuations.isEmpty {
+                let continuations = startFinishedContinuations
+                startFinishedContinuations.removeAll()
+                for continuation in continuations {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func waitForCaptureStartToFinish() async {
+        while captureStarting {
+            await withCheckedContinuation { continuation in
+                startFinishedContinuations.append(continuation)
             }
         }
     }

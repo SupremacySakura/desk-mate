@@ -66,7 +66,11 @@ extension AppController {
         let channel = DeviceChannel(
             linkID: linkID,
             position: pos,
-            inputEngine: InputInjector.makeEngine(mode: touchInputMode, multiFingerGestureMode: multiFingerGestureMode)
+            inputEngine: InputInjector.makeEngine(
+                mode: touchInputMode,
+                multiFingerGestureMode: multiFingerGestureMode,
+                hostPointerSpeedGain: pointerSpeedGain
+            )
         )
         if let devID = hint?.deviceId, !devID.isEmpty {
             channel.savedPlacement = pairedStore.preferredPlacement(for: devID, serial: hint?.deviceSerial ?? "")
@@ -152,72 +156,74 @@ extension AppController {
             }
         }
 
-        if let bridge, channel.linkID > 0 {
-            var presetRaw: Int32 = 0
-            var maxMbpsRaw: Int32 = 0
-            var revision: UInt64 = 0
-            if dm_bridge_quality_state_for_link(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
-               (revision != channel.lastQualityRevision || (channel.capture?.hasPendingQualityMismatch ?? false)) {
-                channel.lastQualityRevision = revision
-                channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
-                channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
-                channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
-            }
-            var colorModeRaw: Int32 = 0
-            var dynamicRangeRaw: Int32 = 0
-            var colorRev: UInt64 = 0
-            if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
-               colorRev != channel.lastColorProfileRevision {
-                channel.lastColorProfileRevision = colorRev
-                if let pendingAck = channel.pendingColorProfileAck,
-                   !ColorProfileAckRetryPolicy.shouldRetry(
-                       pendingRevision: pendingAck.revision,
-                       currentRevision: colorRev
-                   ) {
-                    channel.pendingColorProfileAck = nil
+        if channel.linkID > 0 {
+            _ = withBridge { bridge in
+                var presetRaw: Int32 = 0
+                var maxMbpsRaw: Int32 = 0
+                var revision: UInt64 = 0
+                if dm_bridge_quality_state_for_link(bridge, channel.linkID, &presetRaw, &maxMbpsRaw, &revision) != 0,
+                   (revision != channel.lastQualityRevision || (channel.capture?.hasPendingQualityMismatch ?? false)) {
+                    channel.lastQualityRevision = revision
+                    channel.qualityPreset = StreamQualityPreset(rawValue: presetRaw) ?? .standard
+                    channel.maxBitrateMbps = Int(max(0, maxMbpsRaw))
+                    channel.capture?.updateStreamQuality(preset: channel.qualityPreset, maxBitrateMbps: channel.maxBitrateMbps)
                 }
-                channel.runtimeMain10FallbackLatched = false
-                channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
-                channel.requestedDynamicRangeRaw = dynamicRangeRaw
-                applyPendingOrIncomingColorProfile(
-                    for: channel,
-                    bridge: bridge,
-                    dynamicRangeRaw: dynamicRangeRaw
-                )
-            }
-            var micEnabledRaw: Int32 = 0
-            var micMutedRaw: Int32 = 0
-            var micDeniedRaw: Int32 = 0
-            var micRmsRaw: Float = 0.0
-            if dm_bridge_link_mic_state(bridge, channel.linkID, &micEnabledRaw, &micMutedRaw, &micDeniedRaw, &micRmsRaw) != 0 {
-                channel.micEnabled = micEnabledRaw != 0
-                channel.micMuted = micMutedRaw != 0
-                channel.micRmsLevel = micRmsRaw
-                if micDeniedRaw != 0 {
-                    if !channel.micPermissionDenied {
-                        channel.micPermissionDenied = true
-                        showClipboardToast("设备端未授予麦克风权限，已自动关闭", isWarning: true)
+                var colorModeRaw: Int32 = 0
+                var dynamicRangeRaw: Int32 = 0
+                var colorRev: UInt64 = 0
+                if dm_bridge_color_profile_state_for_link(bridge, channel.linkID, &colorModeRaw, &dynamicRangeRaw, &colorRev) != 0,
+                   colorRev != channel.lastColorProfileRevision {
+                    channel.lastColorProfileRevision = colorRev
+                    if let pendingAck = channel.pendingColorProfileAck,
+                       !ColorProfileAckRetryPolicy.shouldRetry(
+                           pendingRevision: pendingAck.revision,
+                           currentRevision: colorRev
+                       ) {
+                        channel.pendingColorProfileAck = nil
                     }
-                } else {
-                    channel.micPermissionDenied = false
+                    channel.runtimeMain10FallbackLatched = false
+                    channel.colorProfileMode = ColorProfileMode(rawValue: colorModeRaw) ?? .auto
+                    channel.requestedDynamicRangeRaw = dynamicRangeRaw
+                    applyPendingOrIncomingColorProfile(
+                        for: channel,
+                        bridge: bridge,
+                        dynamicRangeRaw: dynamicRangeRaw
+                    )
                 }
-            }
-            let runtimeMicErr = takeBridgeMicError(bridge)
-            if !runtimeMicErr.isEmpty {
-                let msg = "虚拟麦克风共享内存异常（\(runtimeMicErr)），已自动关闭，请重新安装或修复虚拟麦克风插件"
-                virtualMicStatusMessage = msg
-                showClipboardToast(msg, isWarning: true)
-            }
-            let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
-            if liveMode != channel.workMode {
-                let prevMode = channel.workMode
-                channel.workMode = liveMode
-                let needsModeTransition = (liveMode == 3) || (liveMode == 4) ||
-                    ((prevMode == 3 || prevMode == 4) && liveMode == 1) ||
-                    (liveMode == 1 && autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)
-                if needsModeTransition {
-                    Task { @MainActor in
-                        await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: liveMode)
+                var micEnabledRaw: Int32 = 0
+                var micMutedRaw: Int32 = 0
+                var micDeniedRaw: Int32 = 0
+                var micRmsRaw: Float = 0.0
+                if dm_bridge_link_mic_state(bridge, channel.linkID, &micEnabledRaw, &micMutedRaw, &micDeniedRaw, &micRmsRaw) != 0 {
+                    channel.micEnabled = micEnabledRaw != 0
+                    channel.micMuted = micMutedRaw != 0
+                    channel.micRmsLevel = micRmsRaw
+                    if micDeniedRaw != 0 {
+                        if !channel.micPermissionDenied {
+                            channel.micPermissionDenied = true
+                            showClipboardToast("设备端未授予麦克风权限，已自动关闭", isWarning: true)
+                        }
+                    } else {
+                        channel.micPermissionDenied = false
+                    }
+                }
+                let runtimeMicErr = takeBridgeMicError(bridge)
+                if !runtimeMicErr.isEmpty {
+                    let msg = "虚拟麦克风共享内存异常（\(runtimeMicErr)），已自动关闭，请重新安装或修复虚拟麦克风插件"
+                    virtualMicStatusMessage = msg
+                    showClipboardToast(msg, isWarning: true)
+                }
+                let liveMode = snap.workMode ?? dm_bridge_link_work_mode(bridge, channel.linkID)
+                if liveMode != channel.workMode {
+                    let prevMode = channel.workMode
+                    channel.workMode = liveMode
+                    let needsModeTransition = (liveMode == 3) || (liveMode == 4) ||
+                        ((prevMode == 3 || prevMode == 4) && liveMode == 1) ||
+                        (liveMode == 1 && autoVirtualDisplay && channel.displaySession?.info.createdByUs == false)
+                    if needsModeTransition {
+                        Task { @MainActor in
+                            await self.handleWorkModeChanged(for: channel, previousMode: prevMode, newMode: liveMode)
+                        }
                     }
                 }
             }
@@ -225,7 +231,8 @@ extension AppController {
     }
 
     func refreshSnapshotFromBridge() {
-        guard let bridge, let raw = dm_bridge_snapshot(bridge) else { return }
+        let rawOpt: UnsafeMutablePointer<CChar>? = withBridge { dm_bridge_snapshot($0) } ?? nil
+        guard let raw = rawOpt else { return }
         lastRawSnapshot = String(cString: raw)
         free(raw)
         if let data = lastRawSnapshot.data(using: .utf8),
@@ -236,14 +243,15 @@ extension AppController {
     }
 
     func refreshLanStatusFromBridge() {
-        guard let bridge, serviceRunning, !options.dryRun else {
+        guard serviceRunning, !options.dryRun,
+              let rawOpt = withBridge({ dm_bridge_lan_status_json($0) }) else {
             lanDiscoveryPublisher.stop()
             latestLanState.enabled = lanEnabled
             latestLanState.running = false
             latestLanState.bonjourStatus = lanDiscoveryPublisher.state.summaryText
             return
         }
-        guard let raw = dm_bridge_lan_status_json(bridge) else { return }
+        guard let raw = rawOpt else { return }
         let jsonText = String(cString: raw)
         free(raw)
         guard let data = jsonText.data(using: .utf8),
@@ -385,6 +393,9 @@ extension AppController {
                 removed.pendingColorProfileSync = false
                 removed.pendingColorProfileAck = nil
                 removed.inputEngine.reset(displayBounds: removed.displaySession?.bounds())
+                if !stoppingChannels.contains(where: { $0 === removed }) {
+                    stoppingChannels.append(removed)
+                }
                 stopCapture(for: removed, destroyAutoDisplay: true, immediate: false)
             }
         }
@@ -429,6 +440,11 @@ extension AppController {
     }
 
     func syncWindow() {
+        if let window, !window.isVisible {
+            syncStatusBarMenu()
+            return
+        }
+        refreshTrackpadPreferences()
         let snapshot = latestSnapshot
         let sortedChannels = channels.values.sorted { $0.linkID < $1.linkID }
         let targetChannel = (selectedLinkID.flatMap { channels[$0] }) ?? sortedChannels.first ?? dryRunChannel
@@ -545,7 +561,7 @@ extension AppController {
         view.multiFingerGestureMode = multiFingerGestureMode
         view.resolvedMultiFingerPolicySummary = ResolvedMultiFingerPolicy.resolve(
             mode: multiFingerGestureMode,
-            preferences: SystemMacTrackpadPreferencesProvider().currentPreferences()
+            preferences: cachedTrackpadPreferences
         ).summary
         view.touchCapability = touchCapability
         view.pointerSpeedGain = pointerSpeedGain
@@ -554,8 +570,8 @@ extension AppController {
         view.autoVirtualDisplay = autoVirtualDisplay
         view.windowSnapbackEnabled = windowSnapbackEnabled
         view.position = targetChannel?.position ?? displayPosition
-        if let targetChannel, targetChannel.linkID > 0, let bridge {
-            let rawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, targetChannel.linkID)
+        if let targetChannel, targetChannel.linkID > 0,
+           let rawHz = withBridge({ dm_bridge_negotiated_refresh_hz_for_link($0, targetChannel.linkID) }) {
             view.negotiatedRefreshLabel = Self.formatRefreshHz(Self.decodeRefreshHz(rawHz))
         } else {
             view.negotiatedRefreshLabel = ""
@@ -742,6 +758,29 @@ extension AppController {
         if !videoEnabled { view.video = "已关闭" }
         if anyStreaming && view.video == "等待连接" { view.video = "正在发送" }
 
+        let shouldBuildDiagnostics =
+            (windowModel.navMode == .settings && windowModel.settingsSection == .diagnostics) ||
+            windowModel.showDiagnostics
+        view.diagnostic = shouldBuildDiagnostics
+            ? buildDiagnosticReport(for: view, sortedChannels: sortedChannels, activeSessions: activeSessions, totalInputs: totalInputs)
+            : ""
+
+        if windowModel.state != view {
+            windowModel.state = view
+        }
+        syncStatusBarMenu()
+    }
+
+    func buildDiagnosticReport(
+        for view: HostWindowState,
+        sortedChannels overrideChannels: [DeviceChannel]? = nil,
+        activeSessions overrideSessions: [ActiveDisplaySessionState]? = nil,
+        totalInputs overrideTotalInputs: Int? = nil
+    ) -> String {
+        let sortedChannels = overrideChannels ?? channels.values.sorted { $0.linkID < $1.linkID }
+        let activeSessions = overrideSessions ?? view.activeSessions
+        let totalInputs = overrideTotalInputs ?? activeSessions.reduce(0) { $0 + $1.inputEventCount }
+        let snapshot = latestSnapshot
         var channelDiagnostics = ""
         for channel in sortedChannels {
             let boundsText = channel.displaySession.map { NSStringFromRect($0.bounds()) } ?? "none"
@@ -953,13 +992,8 @@ extension AppController {
             : ""
         let lanDiag = "局域网：enabled=\(view.lan.enabled) running=\(view.lan.running) addr=\(view.lan.localIp.isEmpty ? "none" : "\(view.lan.localIp):\(view.lan.tcpPort)") trusted=\(view.lan.trustedCount) bonjour=\(view.lan.bonjourStatus)" + (view.lan.error.isEmpty ? "" : " error=\(view.lan.error)") + (ifacesText.isEmpty ? "" : "\n本机网卡：\(ifacesText)") + usbTetherDiag + usbNetDiag
         let summaryBlock = view.faultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-        view.diagnostic = (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
+        return (summaryBlock.isEmpty ? "" : "\(summaryBlock)\n\n") +
             "服务：\(serviceRunning ? "运行中" : "已停止")（登录启动=\(view.launchAtLogin)，自动启动=\(autoStartService)，剪贴板同步=\(clipboardSyncEnabled)，窗口归位=\(windowSnapbackEnabled)，HEVC Main10 硬件编码=\(VideoEncoderCore.supportsHardwareMain10())，HEVC 4:4:4 硬件编码=\(VideoEncoderCore.supportsHardwareHevc444())，帧率=由客户端控制，不活跃帧率=\(idleFrameRatePolicy.diagnosticDescription)）\n\(lanDiag)\n在线连接数：\(activeSessions.count)（已记录 \(view.pairedDevices.count) 台）\n显示来源：\(view.source)\(channelDiagnostics)\n触控：mode=\(touchInputMode.rawValue) multiFinger=\(multiFingerGestureMode.rawValue)(\(view.resolvedMultiFingerPolicySummary)) backend=\(touchCapability.activeBackendLabel) allow=\(allowInput) ax=\(cachedAXPermission) postEvent=\(cachedPostEventPermission) totalEvents=\(totalInputs)\n\(fatalError ?? "")\n\(lastRawSnapshot)"
-
-        if windowModel.state != view {
-            windowModel.state = view
-        }
-        syncStatusBarMenu()
     }
 
     func createBridge() {
@@ -982,7 +1016,7 @@ extension AppController {
             fail("failed to create USB bridge")
             return
         }
-        self.bridge = bridge
+        self.bridgeHandle = BridgeHandle(bridge)
         windowModel.state.hostName.withCString { dm_bridge_set_host_name(bridge, $0) }
         let hidTrackpadAvailable = InputInjector.hasVirtualTrackpadHID
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
@@ -1021,8 +1055,10 @@ extension AppController {
             guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
             let controller = Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue()
             DispatchQueue.main.async {
-                guard let liveBridge = controller.bridge,
-                      dm_bridge_is_lan_input_generation_valid(liveBridge, linkID, arbiterGen) != 0,
+                let valid = controller.withBridge { liveBridge in
+                    dm_bridge_is_lan_input_generation_valid(liveBridge, linkID, arbiterGen) != 0
+                } ?? false
+                guard valid,
                       let channel = controller.channels[linkID],
                       channel.inputWanted,
                       controller.allowInput,
@@ -1039,14 +1075,15 @@ extension AppController {
 
         if dm_bridge_start(bridge) != 0 {
             fail("failed to start USB bridge")
-            dm_bridge_destroy(bridge)
-            self.bridge = nil
+            let handle = self.bridgeHandle
+            self.bridgeHandle = nil
+            handle?.invalidateAndDestroy()
         }
     }
 
     func applyIntent(linkID: UInt64, capture: Int32, input: Int32) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, let bridge = self.bridge else { return }
+            guard let self, self.bridgeHandle?.isValid == true else { return }
             self.refreshSnapshotFromBridge()
             let linkSnap = self.latestSnapshot?.links.first(where: { $0.linkId == linkID })
             guard let channel = self.channels[linkID] ?? linkSnap.map({ self.getOrCreateChannel(linkID: linkID, hint: $0) }) else {
@@ -1056,10 +1093,18 @@ extension AppController {
             var liveCap: Int32 = capture
             var liveInp: Int32 = input
             var liveIntentGen: UInt64 = 0
-            let hasAuthoritativeIntent = dm_bridge_current_link_intent_for_link(
-                bridge, linkID, &liveCap, &liveInp, &liveIntentGen
-            ) != 0
-            let liveArbiterGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+            let intentState = self.withBridge { bridge -> (Bool, UInt64, Bool, Int32) in
+                let hasAuth = dm_bridge_current_link_intent_for_link(
+                    bridge, linkID, &liveCap, &liveInp, &liveIntentGen
+                ) != 0
+                let arbiterGen = dm_bridge_arbiter_generation_for_link(bridge, linkID)
+                let silenced = dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0
+                let mode = dm_bridge_link_work_mode(bridge, linkID)
+                return (hasAuth, arbiterGen, silenced, mode)
+            }
+            guard let (hasAuthoritativeIntent, liveArbiterGen, bridgeSilenced, liveWorkMode) = intentState else {
+                return
+            }
             // If an arbiter switch occurred after this authoritative intent was
             // published, this callback is stale; wait for the newer generation.
             if hasAuthoritativeIntent && liveArbiterGen > liveIntentGen {
@@ -1073,9 +1118,8 @@ extension AppController {
             // When authoritative intent is available, never OR with a stale
             // linkSnap.lanSilenced snapshot value.
             let isLanSilenced = hasAuthoritativeIntent
-                ? (dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0)
-                : ((dm_bridge_is_lan_silenced_for_link(bridge, linkID) != 0) ||
-                    (linkSnap?.lanSilenced ?? false))
+                ? bridgeSilenced
+                : (bridgeSilenced || (linkSnap?.lanSilenced ?? false))
             let baseCap: Int32 = hasAuthoritativeIntent ? liveCap : capture
             let baseInp: Int32 = hasAuthoritativeIntent ? liveInp : input
             let effectiveInput: Int32 = isLanSilenced ? 0 : baseInp
@@ -1105,7 +1149,7 @@ extension AppController {
                     }
                 } else {
                     channel.capturePausedForSystemState = false
-                    let activeMode = self.bridge.map { dm_bridge_link_work_mode($0, linkID) } ?? channel.workMode
+                    let activeMode = liveWorkMode
                     let isDrawingTabletMode = (activeMode == 4)
                     let isKeyboardTrackpadMode = !isDrawingTabletMode && ((activeMode == 2) || channel.inputWanted)
                     // Preserve the virtual display during Keyboard & Trackpad mode (<300ms return),
@@ -1137,16 +1181,17 @@ extension AppController {
                 let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                 channel.inputEngine.tick(displayBounds: bounds)
             }
-            guard let bridge else {
+            guard let needsKF = withBridge({ bridge -> Bool in
+                if channel.linkID > 0 {
+                    TouchBarCoordinator.shared.tickLyricsIfDue(bridge: bridge, linkID: channel.linkID)
+                    TouchBarCoordinator.shared.tickSpectrumFallbackIfDue(bridge: bridge, linkID: channel.linkID)
+                }
+                return dm_bridge_needs_keyframe_for_link(bridge, channel.linkID) != 0
+            }) else {
                 channel.nextKeyframeRetry = 0
                 continue
             }
-            if channel.linkID > 0 {
-                TouchBarCoordinator.shared.tickLyricsIfDue(bridge: bridge, linkID: channel.linkID)
-                TouchBarCoordinator.shared.tickSpectrumFallbackIfDue(bridge: bridge, linkID: channel.linkID)
-            }
-            guard let capture = channel.capture,
-                  dm_bridge_needs_keyframe_for_link(bridge, channel.linkID) != 0 else {
+            guard let capture = channel.capture, needsKF else {
                 channel.nextKeyframeRetry = 0
                 continue
             }
@@ -1186,44 +1231,67 @@ extension AppController {
 
     func tick() {
         refreshPermissions()
-        if let bridge {
-            dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
+        if bridgeHandle?.isValid == true {
+            _ = withBridge { dm_bridge_set_mirror_available($0, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1) }
             refreshSnapshotFromBridge()
             refreshLanStatusFromBridge()
             pollUsbNetHelperStatus(force: false)
             let activeLinks = allActiveChannelsSorted().filter { $0.linkID > 0 }
-            for channel in activeLinks {
-                drainInput(bridge, for: channel)
-                if let snap = channel.lastBridgeLinkSnapshot,
-                   snap.isLan == true,
-                   !(snap.lanSilenced ?? false),
-                   let targetKbps = snap.lanTargetBitrateKbps,
-                   targetKbps > 0 {
-                    // The encoder enforces maxBitrateMbps/preset caps and deduplicates.
-                    // A channel can outlive (or still be waiting for) its encoder.
-                    channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
+            let isLocked = powerPolicy.screenLocked || powerPolicy.sessionInactive
+            _ = withBridge { bridge in
+                var policies: [UInt64: TouchBarLinkPolicy] = [:]
+                for channel in activeLinks {
+                    drainInput(bridge, for: channel)
+                    if let snap = channel.lastBridgeLinkSnapshot,
+                       snap.isLan == true,
+                       !(snap.lanSilenced ?? false),
+                       let targetKbps = snap.lanTargetBitrateKbps,
+                       targetKbps > 0 {
+                        // The encoder enforces maxBitrateMbps/preset caps and deduplicates.
+                        // A channel can outlive (or still be waiting for) its encoder.
+                        channel.capture?.updateDynamicBitrate(kbps: Int(targetKbps))
+                    }
+                    let isLanSilenced = (dm_bridge_is_lan_silenced_for_link(bridge, channel.linkID) != 0) ||
+                        (channel.lastBridgeLinkSnapshot?.lanSilenced ?? false)
+                    policies[channel.linkID] = TouchBarLinkPolicy(
+                        allowInput: allowInput && cachedInputPermission && !powerPolicy.isInputBlocked,
+                        allowClipboardWrite: clipboardSyncEnabled && !powerPolicy.isClipboardBlocked,
+                        isLocked: isLocked,
+                        isLanSilenced: isLanSilenced
+                    )
                 }
-            }
-            TouchBarCoordinator.shared.tick(bridge: bridge, linkIDs: activeLinks.map(\.linkID))
-        }
-        for channel in allActiveChannelsSorted() {
-            if let bridge, channel.linkID > 0, channel.pendingColorProfileSync,
-               !channel.captureStarting,
-               dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
-                applyPendingOrIncomingColorProfile(
-                    for: channel,
+                TouchBarCoordinator.shared.tick(
                     bridge: bridge,
-                    dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
+                    linkIDs: activeLinks.map(\.linkID),
+                    policies: policies,
+                    onWriteClipboard: { [weak self] text in
+                        self?.handleRemoteClipboardText(text)
+                    }
                 )
             }
-            if let bridge, channel.linkID > 0,
+        }
+        for channel in allActiveChannelsSorted() {
+            if channel.linkID > 0, channel.pendingColorProfileSync, !channel.captureStarting {
+                _ = withBridge { bridge in
+                    if dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
+                        applyPendingOrIncomingColorProfile(
+                            for: channel,
+                            bridge: bridge,
+                            dynamicRangeRaw: channel.pendingColorProfileDynamicRangeRaw
+                        )
+                    }
+                }
+            }
+            if channel.linkID > 0,
                channel.bridgeState == "streaming",
                let pendingAck = channel.pendingColorProfileAck {
                 if ColorProfileAckRetryPolicy.shouldRetry(
                     pendingRevision: pendingAck.revision,
                     currentRevision: channel.lastColorProfileRevision
                 ) {
-                    sendColorProfileAck(pendingAck.config, revision: pendingAck.revision, for: channel, bridge: bridge)
+                    _ = withBridge { bridge in
+                        sendColorProfileAck(pendingAck.config, revision: pendingAck.revision, for: channel, bridge: bridge)
+                    }
                 } else {
                     channel.pendingColorProfileAck = nil
                 }
@@ -1234,40 +1302,47 @@ extension AppController {
                (autoVirtualDisplay || channel.workMode == 3 || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
             } else if let capture = channel.capture, !channel.captureStarting &&
-                      channel.captureWanted && videoEnabled && channel.linkID > 0,
-                      let bridge {
-                let negotiatedW = Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID))
-                let negotiatedH = Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID))
-                let negotiatedRawHz = dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID)
-                let negotiatedPixelRaw = dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID)
-                let isReconfiguring = dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
-                let desiredRate = Self.effectiveFrameRate(
-                    negotiatedRawHz: negotiatedRawHz,
-                    explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
-                    fallbackHz: targetFrameRate(for: channel),
-                    sourceDisplayRefreshHz: channel.displaySession?.info.refreshRate
-                )
-                let sizeChanged = (negotiatedW > 0 && negotiatedH > 0) &&
-                    (capture.width != negotiatedW || capture.height != negotiatedH)
-                let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
-                    abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
-                let tickPixelAction = PixelFormatTransitionPlanner.planTick(
-                    negotiatedPixelFormat: negotiatedPixelRaw > 0 ? StreamPixelFormat(rawValue: negotiatedPixelRaw) : nil,
-                    activeCapturePixelFormat: channel.activeCapturePixelFormat,
-                    requestedDynamicRange: channel.requestedDynamicRangeMode,
-                    isReconfiguring: isReconfiguring,
-                    runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched
-                )
-                if tickPixelAction == .requestLinkDowngradeToNv12 {
-                    _ = dm_bridge_request_pixel_format_for_link(
-                        bridge,
-                        channel.linkID,
-                        StreamPixelFormat.nv12.rawValue
+                      channel.captureWanted && videoEnabled && channel.linkID > 0 {
+                let tickState = withBridge { bridge -> (Int, Int, Int32, Int32, Bool) in
+                    (
+                        Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID)),
+                        Int(dm_bridge_negotiated_height_for_link(bridge, channel.linkID)),
+                        dm_bridge_negotiated_refresh_hz_for_link(bridge, channel.linkID),
+                        dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID),
+                        dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) != 0
                     )
                 }
-                if sizeChanged || rateChanged || tickPixelAction == .restartCapture {
-                    Task { @MainActor in
-                        await self.restartCapture(for: channel)
+                if let (negotiatedW, negotiatedH, negotiatedRawHz, negotiatedPixelRaw, isReconfiguring) = tickState {
+                    let desiredRate = Self.effectiveFrameRate(
+                        negotiatedRawHz: negotiatedRawHz,
+                        explicitFrameRate: options.frameRateExplicit ? options.frameRate : nil,
+                        fallbackHz: targetFrameRate(for: channel),
+                        sourceDisplayRefreshHz: channel.displaySession?.info.refreshRate
+                    )
+                    let sizeChanged = (negotiatedW > 0 && negotiatedH > 0) &&
+                        (capture.width != negotiatedW || capture.height != negotiatedH)
+                    let rateChanged = desiredRate > 0 && channel.activeCaptureFrameRate > 0 &&
+                        abs(desiredRate - channel.activeCaptureFrameRate) > 0.02
+                    let tickPixelAction = PixelFormatTransitionPlanner.planTick(
+                        negotiatedPixelFormat: negotiatedPixelRaw > 0 ? StreamPixelFormat(rawValue: negotiatedPixelRaw) : nil,
+                        activeCapturePixelFormat: channel.activeCapturePixelFormat,
+                        requestedDynamicRange: channel.requestedDynamicRangeMode,
+                        isReconfiguring: isReconfiguring,
+                        runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched
+                    )
+                    if tickPixelAction == .requestLinkDowngradeToNv12 {
+                        _ = withBridge { bridge in
+                            dm_bridge_request_pixel_format_for_link(
+                                bridge,
+                                channel.linkID,
+                                StreamPixelFormat.nv12.rawValue
+                            )
+                        }
+                    }
+                    if sizeChanged || rateChanged || tickPixelAction == .restartCapture {
+                        Task { @MainActor in
+                            await self.restartCapture(for: channel)
+                        }
                     }
                 }
             }
@@ -1375,10 +1450,11 @@ extension AppController {
             self.pendingInputDrainLinks.removeAll()
             self.inputDrainScheduled = false
             self.inputDrainLock.unlock()
-            guard let bridge = self.bridge else { return }
-            for id in linkIDs {
-                if let channel = self.channels[id] {
-                    self.drainInput(bridge, for: channel)
+            _ = self.withBridge { bridge in
+                for id in linkIDs {
+                    if let channel = self.channels[id] {
+                        self.drainInput(bridge, for: channel)
+                    }
                 }
             }
         }

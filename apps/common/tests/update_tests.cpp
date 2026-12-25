@@ -224,7 +224,72 @@ void test_manifest_and_mirror() {
         "https://ghfast.top/" + gh);
   CHECK(apply_mirror_prefix("https://ghfast.top/" + gh, "https://ghfast.top/") ==
         "https://ghfast.top/" + gh);
+  CHECK(apply_mirror_prefix(gh, "http://insecure.example") == gh);
+  CHECK(apply_mirror_prefix(gh, "https://evil.example/\r\nX: 1") == gh);
   CHECK(apply_mirror_prefix(gh, "javascript:alert(1)") == gh);
+
+  // Non-canonical release_url must fall back to kDefaultReleasesUrl.
+  const std::string evil_rel = R"({
+    "schema": 1,
+    "version": "1.3.0",
+    "release_url": "https://evil.example/phish",
+    "artifacts": {}
+  })";
+  UpdateManifest m_rel{};
+  CHECK(parse_update_manifest(evil_rel, "windows-x64", m_rel, err));
+  CHECK(m_rel.release_url == deskmate::platform::kDefaultReleasesUrl);
+
+  // Control chars/whitespace in artifact URL must fail.
+  const std::string ctrl_url = R"({
+    "schema": 1,
+    "version": "1.3.0",
+    "artifacts": {
+      "windows-x64": {
+        "url": "https://github.com/SupremacySakura/desk-mate/a b.zip",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "size": 100,
+        "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  })";
+  CHECK(!parse_update_manifest(ctrl_url, "windows-x64", m_rel, err));
+}
+
+void test_manifest_json_hardening() {
+  UpdateManifest m{};
+  std::string err;
+
+  // Deeply nested JSON (> 32) must be rejected.
+  std::string deep;
+  for (int i = 0; i < 40; ++i) {
+    deep += "{\"a\":";
+  }
+  deep += "1";
+  for (int i = 0; i < 40; ++i) {
+    deep += "}";
+  }
+  CHECK(!parse_update_manifest(deep, "windows-x64", m, err));
+
+  // Duplicate keys must be rejected.
+  const std::string dup = R"({"schema":1,"schema":1,"version":"1.3.0","artifacts":{}})";
+  CHECK(!parse_update_manifest(dup, "windows-x64", m, err));
+
+  // \u0000 must be rejected.
+  const std::string nul = R"({"schema":1,"version":"1.3.0","notes":"a\u0000b","artifacts":{}})";
+  CHECK(!parse_update_manifest(nul, "windows-x64", m, err));
+
+  // Lone high and low UTF-16 surrogates must be rejected.
+  const std::string lone_hi = R"({"schema":1,"version":"1.3.0","notes":"\uD83D","artifacts":{}})";
+  const std::string lone_lo = R"({"schema":1,"version":"1.3.0","notes":"\uDE00","artifacts":{}})";
+  const std::string bad_pair = R"({"schema":1,"version":"1.3.0","notes":"\uD83D\u0041","artifacts":{}})";
+  CHECK(!parse_update_manifest(lone_hi, "windows-x64", m, err));
+  CHECK(!parse_update_manifest(lone_lo, "windows-x64", m, err));
+  CHECK(!parse_update_manifest(bad_pair, "windows-x64", m, err));
+
+  // Valid surrogate pair must succeed.
+  const std::string good_pair = R"({"schema":1,"version":"1.3.0","notes":"\uD83D\uDE00","artifacts":{}})";
+  CHECK(parse_update_manifest(good_pair, "windows-x64", m, err));
+  CHECK(m.notes == "\xF0\x9F\x98\x80");
 }
 
 }  // namespace
@@ -234,6 +299,7 @@ int main() {
   test_ed25519_rfc8032_vectors();
   test_semver();
   test_manifest_and_mirror();
+  test_manifest_json_hardening();
   std::printf("all update crypto & manifest tests passed\n");
   return 0;
 }

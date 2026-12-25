@@ -60,7 +60,9 @@ std::optional<std::uint32_t> DeviceRecoveryGate::retry_if_due() {
 void DeviceRecoveryGate::accept_unsolicited_recovery(
     std::uint32_t recovery_id) noexcept {
   gated_ = false;
-  last_recovery_id_ = std::max(last_recovery_id_, recovery_id);
+  if ((recovery_id & 0x80000000U) == 0U) {
+    last_recovery_id_ = std::max(last_recovery_id_, recovery_id);
+  }
   recovery_id_.reset();
   next_retry_ns_.reset();
 }

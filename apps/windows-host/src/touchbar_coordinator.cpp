@@ -21,6 +21,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -39,11 +40,152 @@
 #include <wbemidl.h>
 #include <wincodec.h>
 #include <winhttp.h>
+#ifndef WINHTTP_OPTION_REDIRECT_POLICY
+#define WINHTTP_OPTION_REDIRECT_POLICY 88
+#endif
+#ifndef WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+#define WINHTTP_OPTION_REDIRECT_POLICY_NEVER 0
+#endif
+#ifndef WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+#define WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP 1
+#endif
 
 #include "winrt_smtc_abi.hpp"
 #endif
 
 namespace deskmate::windows {
+
+bool is_touchbar_action_allowed(deskmate::protocol::TouchBarActionKind kind,
+                                const TouchBarLinkPolicy& policy) noexcept {
+  if (policy.screen_locked || policy.lan_silenced) {
+    return false;
+  }
+  if (kind == deskmate::protocol::TouchBarActionKind::CopyTextToClipboard) {
+    return policy.allow_clipboard_write;
+  }
+  return policy.allow_input;
+}
+
+bool is_valid_qq_album_mid(std::string_view albummid) noexcept {
+  if (albummid.empty() || albummid.size() > 64U) {
+    return false;
+  }
+  for (unsigned char c : albummid) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string validate_touchbar_cover_url(std::string_view url) {
+  if (url.empty() || url.size() > 2048U) {
+    return {};
+  }
+  for (unsigned char c : url) {
+    if (c <= 0x20U || c == 0x7FU || c == '\\') {
+      return {};
+    }
+  }
+  std::string normalized(url);
+  auto starts_with_ci = [](std::string_view sv, std::string_view prefix) {
+    if (sv.size() < prefix.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+      char a = sv[i];
+      if (a >= 'A' && a <= 'Z') {
+        a = static_cast<char>(a - 'A' + 'a');
+      }
+      if (a != prefix[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto is_music_126_host = [](std::string_view host_lower) {
+    constexpr std::string_view kSuffix = ".music.126.net";
+    if (host_lower == "music.126.net") {
+      return true;
+    }
+    return host_lower.size() > kSuffix.size() &&
+           host_lower.compare(host_lower.size() - kSuffix.size(),
+                              kSuffix.size(), kSuffix) == 0;
+  };
+  auto extract_host_lower = [](std::string_view after_scheme,
+                               bool& valid_authority) -> std::string {
+    valid_authority = false;
+    const std::size_t end = after_scheme.find_first_of("/?#");
+    const std::string_view authority =
+        end == std::string_view::npos ? after_scheme
+                                      : after_scheme.substr(0, end);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+      return {};
+    }
+    std::string_view host = authority;
+    const std::size_t colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+      const std::string_view port = authority.substr(colon + 1);
+      if (port != "443" && port != "80") {
+        return {};
+      }
+      host = authority.substr(0, colon);
+    }
+    if (host.empty()) {
+      return {};
+    }
+    valid_authority = true;
+    std::string out(host);
+    for (char& ch : out) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    return out;
+  };
+
+  if (starts_with_ci(normalized, "http://")) {
+    bool valid_auth = false;
+    const std::string_view rest = std::string_view(normalized).substr(7);
+    const std::string host = extract_host_lower(rest, valid_auth);
+    if (!valid_auth || !is_music_126_host(host)) {
+      return {};
+    }
+    const std::size_t colon = rest.find(':');
+    const std::size_t slash = rest.find_first_of("/?#");
+    if (colon != std::string_view::npos &&
+        (slash == std::string_view::npos || colon < slash)) {
+      return {};
+    }
+    normalized = "https://" + std::string(rest);
+  } else if (!starts_with_ci(normalized, "https://")) {
+    return {};
+  } else {
+    normalized.replace(0, 8, "https://");
+  }
+
+  const std::string_view rest = std::string_view(normalized).substr(8);
+  bool valid_auth = false;
+  const std::string host = extract_host_lower(rest, valid_auth);
+  if (!valid_auth) {
+    return {};
+  }
+  const std::size_t end = rest.find_first_of("/?#");
+  const std::string_view authority =
+      end == std::string_view::npos ? rest : rest.substr(0, end);
+  if (const std::size_t colon = authority.find(':');
+      colon != std::string_view::npos && authority.substr(colon + 1) != "443") {
+    return {};
+  }
+  const bool allowed = is_music_126_host(host) || host == "y.gtimg.cn";
+  if (!allowed) {
+    return {};
+  }
+  return normalized;
+}
+
 using namespace touchbar_detail;
 namespace {
 #if defined(__GNUC__) || defined(__clang__)
@@ -190,12 +332,71 @@ std::filesystem::path lyrics_cache_dir() {
   return dir;
 }
 
-std::string http_get_utf8(const std::wstring& host, const std::wstring& path,
+struct HttpCancelState {
+  std::atomic<bool>* stop_flag{nullptr};
+  std::mutex mutex;
+  std::unordered_set<HINTERNET> active_sessions;
+
+  HINTERNET open_session() {
+    if (stop_flag != nullptr && stop_flag->load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    HINTERNET session = WinHttpOpen(
+        L"DeskMate-TouchBar/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (session == nullptr) {
+      return nullptr;
+    }
+    bool abort_now = false;
+    {
+      std::lock_guard lock(mutex);
+      if (stop_flag != nullptr && stop_flag->load(std::memory_order_acquire)) {
+        abort_now = true;
+      } else {
+        active_sessions.insert(session);
+      }
+    }
+    if (abort_now) {
+      WinHttpCloseHandle(session);
+      return nullptr;
+    }
+    return session;
+  }
+
+  void close_session(HINTERNET session) {
+    if (session == nullptr) {
+      return;
+    }
+    bool should_close = false;
+    {
+      std::lock_guard lock(mutex);
+      if (active_sessions.erase(session) > 0) {
+        should_close = true;
+      }
+    }
+    if (should_close) {
+      WinHttpCloseHandle(session);
+    }
+  }
+
+  void abort_all() {
+    std::vector<HINTERNET> to_close;
+    {
+      std::lock_guard lock(mutex);
+      to_close.assign(active_sessions.begin(), active_sessions.end());
+      active_sessions.clear();
+    }
+    for (HINTERNET h : to_close) {
+      WinHttpCloseHandle(h);
+    }
+  }
+};
+
+std::string http_get_utf8(HttpCancelState& cancel, const std::wstring& host,
+                          const std::wstring& path,
                           const std::wstring& extra_headers = {}) {
   std::string response;
-  HINTERNET session = WinHttpOpen(
-      L"DeskMate-TouchBar/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET session = cancel.open_session();
   if (session == nullptr) {
     return response;
   }
@@ -207,6 +408,9 @@ std::string http_get_utf8(const std::wstring& host, const std::wstring& path,
         connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
         WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (request != nullptr) {
+      DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+      WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
+                       sizeof(redir));
       if (!extra_headers.empty()) {
         WinHttpAddRequestHeaders(request, extra_headers.c_str(),
                                  static_cast<DWORD>(-1),
@@ -223,7 +427,9 @@ std::string http_get_utf8(const std::wstring& host, const std::wstring& path,
             WINHTTP_NO_HEADER_INDEX);
         if (status_code == 200) {
           DWORD avail = 0;
-          while (WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
+          while ((cancel.stop_flag == nullptr ||
+                  !cancel.stop_flag->load(std::memory_order_acquire)) &&
+                 WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
             if (response.size() + avail > 512 * 1024) {
               break;
             }
@@ -244,77 +450,102 @@ std::string http_get_utf8(const std::wstring& host, const std::wstring& path,
     }
     WinHttpCloseHandle(connect);
   }
-  WinHttpCloseHandle(session);
+  cancel.close_session(session);
   return response;
 }
 
-bool http_get_url_bytes(const std::string& url,
+bool http_get_url_bytes(HttpCancelState& cancel, const std::string& url,
                         std::vector<std::uint8_t>& out_bytes) {
   out_bytes.clear();
-  const std::wstring wurl = utf8_to_wide(url);
-  if (wurl.empty()) {
-    return false;
-  }
-  URL_COMPONENTS uc{};
-  uc.dwStructSize = sizeof(uc);
-  wchar_t host_buf[256]{};
-  wchar_t path_buf[2048]{};
-  uc.lpszHostName = host_buf;
-  uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
-  uc.lpszUrlPath = path_buf;
-  uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
-  if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc) ||
-      uc.dwHostNameLength == 0) {
-    return false;
-  }
-  const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-  HINTERNET session = WinHttpOpen(
-      L"DeskMate-TouchBar/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (session == nullptr) {
-    return false;
-  }
-  WinHttpSetTimeouts(session, 3000, 3000, 3000, 4000);
-  HINTERNET connect = WinHttpConnect(session, host_buf, uc.nPort, 0);
-  if (connect != nullptr) {
-    HINTERNET request = WinHttpOpenRequest(
-        connect, L"GET", uc.dwUrlPathLength > 0 ? path_buf : L"/", nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-        is_https ? WINHTTP_FLAG_SECURE : 0);
-    if (request != nullptr) {
-      if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-          WinHttpReceiveResponse(request, nullptr)) {
-        DWORD status_code = 0;
-        DWORD status_size = sizeof(status_code);
-        WinHttpQueryHeaders(
-            request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
-            WINHTTP_NO_HEADER_INDEX);
-        if (status_code == 200) {
-          DWORD avail = 0;
-          while (WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
-            if (out_bytes.size() + avail > 2 * 1024 * 1024) {
-              break;
+  std::string current_url = validate_touchbar_cover_url(url);
+  for (int hop = 0; hop < 3 && !current_url.empty(); ++hop) {
+    if (cancel.stop_flag != nullptr &&
+        cancel.stop_flag->load(std::memory_order_acquire)) {
+      return false;
+    }
+    const std::wstring wurl = utf8_to_wide(current_url);
+    if (wurl.empty()) {
+      return false;
+    }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host_buf[256]{};
+    wchar_t path_buf[2048]{};
+    uc.lpszHostName = host_buf;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(host_buf));
+    uc.lpszUrlPath = path_buf;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path_buf));
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0,
+                         &uc) ||
+        uc.dwHostNameLength == 0 || uc.nScheme != INTERNET_SCHEME_HTTPS) {
+      return false;
+    }
+    HINTERNET session = cancel.open_session();
+    if (session == nullptr) {
+      return false;
+    }
+    WinHttpSetTimeouts(session, 3000, 3000, 3000, 4000);
+    std::string next_redirect;
+    HINTERNET connect = WinHttpConnect(session, host_buf, uc.nPort, 0);
+    if (connect != nullptr) {
+      HINTERNET request = WinHttpOpenRequest(
+          connect, L"GET", uc.dwUrlPathLength > 0 ? path_buf : L"/", nullptr,
+          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+          WINHTTP_FLAG_SECURE);
+      if (request != nullptr) {
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
+                         sizeof(redir));
+        if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                               WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(request, nullptr)) {
+          DWORD status_code = 0;
+          DWORD status_size = sizeof(status_code);
+          WinHttpQueryHeaders(
+              request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+              WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size,
+              WINHTTP_NO_HEADER_INDEX);
+          if (status_code == 200) {
+            DWORD avail = 0;
+            while ((cancel.stop_flag == nullptr ||
+                    !cancel.stop_flag->load(std::memory_order_acquire)) &&
+                   WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
+              if (out_bytes.size() + avail > 2 * 1024 * 1024) {
+                break;
+              }
+              const std::size_t old_size = out_bytes.size();
+              out_bytes.resize(old_size + avail);
+              DWORD read = 0;
+              if (!WinHttpReadData(request, out_bytes.data() + old_size, avail,
+                                   &read) ||
+                  read == 0) {
+                out_bytes.resize(old_size);
+                break;
+              }
+              out_bytes.resize(old_size + read);
             }
-            const std::size_t old_size = out_bytes.size();
-            out_bytes.resize(old_size + avail);
-            DWORD read = 0;
-            if (!WinHttpReadData(request, out_bytes.data() + old_size, avail,
-                                 &read) ||
-                read == 0) {
-              out_bytes.resize(old_size);
-              break;
+          } else if (status_code == 301 || status_code == 302 ||
+                     status_code == 303 || status_code == 307 ||
+                     status_code == 308) {
+            wchar_t loc_buf[2048]{};
+            DWORD loc_size = sizeof(loc_buf);
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION,
+                                    WINHTTP_HEADER_NAME_BY_INDEX, loc_buf,
+                                    &loc_size, WINHTTP_NO_HEADER_INDEX)) {
+              next_redirect = validate_touchbar_cover_url(wide_to_utf8(loc_buf));
             }
-            out_bytes.resize(old_size + read);
           }
         }
+        WinHttpCloseHandle(request);
       }
-      WinHttpCloseHandle(request);
+      WinHttpCloseHandle(connect);
     }
-    WinHttpCloseHandle(connect);
+    cancel.close_session(session);
+    if (!out_bytes.empty()) {
+      return true;
+    }
+    current_url = std::move(next_redirect);
   }
-  WinHttpCloseHandle(session);
   return !out_bytes.empty();
 }
 
@@ -973,20 +1204,38 @@ struct TouchBarCoordinator::Impl {
     bool fetched{false};
   };
 
-  Impl() = default;
+  Impl() {
+#ifdef _WIN32
+    http_cancel_.stop_flag = &stop_flag_;
+#endif
+  }
   ~Impl() { stop(); }
 
   void stop() {
     stop_flag_.store(true, std::memory_order_release);
     brightness_cv_.notify_all();
-    if (smtc_thread_.joinable()) {
-      smtc_thread_.join();
+#ifdef _WIN32
+    http_cancel_.abort_all();
+#endif
+    std::thread smtc, lyrics, brightness;
+    {
+      std::lock_guard lock(worker_mutex_);
+      smtc = std::move(smtc_thread_);
+      lyrics = std::move(lyrics_thread_);
+      brightness = std::move(brightness_thread_);
     }
-    if (lyrics_thread_.joinable()) {
-      lyrics_thread_.join();
+    if (smtc.joinable()) {
+      smtc.join();
     }
-    if (brightness_thread_.joinable()) {
-      brightness_thread_.join();
+    if (lyrics.joinable()) {
+      lyrics.join();
+    }
+    if (brightness.joinable()) {
+      brightness.join();
+    }
+    {
+      std::lock_guard lock(worker_mutex_);
+      workers_started_ = false;
     }
   }
 
@@ -1591,13 +1840,14 @@ struct TouchBarCoordinator::Impl {
                                media_art_->track_id != target_id);
         }
       }
-      if (need_art_fallback) {
-        std::string fetch_url = fallback_cover_url;
-        if (fetch_url.find('?') == std::string::npos) {
-          fetch_url += "?param=128y128";
-        }
-        std::vector<std::uint8_t> raw;
-        if (http_get_url_bytes(fetch_url, raw)) {
+      if (need_art_fallback && !stop_flag_.load(std::memory_order_acquire)) {
+        std::string fetch_url = validate_touchbar_cover_url(fallback_cover_url);
+        if (!fetch_url.empty()) {
+          if (fetch_url.find('?') == std::string::npos) {
+            fetch_url += "?param=128y128";
+          }
+          std::vector<std::uint8_t> raw;
+          if (http_get_url_bytes(http_cancel_, fetch_url, raw)) {
           TouchBarMediaArtMessage art{};
           art.track_id = target_id;
           if (compress_thumbnail_to_64px_jpeg(raw, 64, art)) {
@@ -1610,6 +1860,7 @@ struct TouchBarCoordinator::Impl {
               media_version_++;
             }
           }
+        }
         }
       }
     }
@@ -2054,7 +2305,7 @@ struct TouchBarCoordinator::Impl {
         q += "&duration=" + std::to_string(duration_ms / 1000U);
       }
       const std::string body =
-          http_get_utf8(L"lrclib.net", utf8_to_wide(q), headers);
+          http_get_utf8(http_cancel_, L"lrclib.net", utf8_to_wide(q), headers);
       if (!body.empty()) {
         if (auto synced = extract_json_string(body, "syncedLyrics");
             synced.has_value() && parse_lrc(*synced).size() >= 2) {
@@ -2093,8 +2344,11 @@ struct TouchBarCoordinator::Impl {
 
       std::optional<ScoredLyricCandidate> best;
       for (const auto& spath : search_paths) {
+        if (stop_flag_.load(std::memory_order_acquire)) {
+          break;
+        }
         const std::string sbody =
-            http_get_utf8(L"lrclib.net", utf8_to_wide(spath), headers);
+            http_get_utf8(http_cancel_, L"lrclib.net", utf8_to_wide(spath), headers);
         for (std::string_view obj : extract_array_objects(sbody, 10)) {
           auto synced = extract_json_string(obj, "syncedLyrics");
           if (!synced.has_value() || synced->empty()) continue;
@@ -2130,13 +2384,14 @@ struct TouchBarCoordinator::Impl {
       const std::wstring headers =
           L"Referer: https://music.163.com/\r\nUser-Agent: Mozilla/5.0\r\n";
       std::string search_body = http_get_utf8(
-          L"music.163.com",
+          http_cancel_, L"music.163.com",
           utf8_to_wide("/api/cloudsearch/pc?s=" + url_encode(query_str) +
                        "&type=1&limit=10"),
           headers);
-      if (search_body.find("\"songs\"") == std::string::npos) {
+      if (search_body.find("\"songs\"") == std::string::npos &&
+          !stop_flag_.load(std::memory_order_acquire)) {
         search_body = http_get_utf8(
-            L"music.163.com",
+            http_cancel_, L"music.163.com",
             utf8_to_wide("/api/search/get?s=" + url_encode(query_str) +
                          "&type=1&limit=10"),
             headers);
@@ -2164,7 +2419,10 @@ struct TouchBarCoordinator::Impl {
         const std::string cal =
             al_obj.empty() ? std::string{} : extract_json_string(al_obj, "name").value_or("");
         const std::string pic_url =
-            al_obj.empty() ? std::string{} : extract_json_string(al_obj, "picUrl").value_or("");
+            al_obj.empty()
+                ? std::string{}
+                : validate_touchbar_cover_url(
+                      extract_json_string(al_obj, "picUrl").value_or(""));
         auto sc = score_candidate(ct, ca, cal, dt_ms.value_or(0),
                                   LyricSource::NetEase);
         if (!sc.has_value()) continue;
@@ -2177,10 +2435,13 @@ struct TouchBarCoordinator::Impl {
                   return a.score > b.score;
                 });
       for (std::size_t i = 0; i < std::min<std::size_t>(3, cands.size()); ++i) {
+        if (stop_flag_.load(std::memory_order_acquire)) {
+          break;
+        }
         const std::string lyric_path =
             "/api/song/lyric?id=" + std::to_string(cands[i].id) + "&lv=1&tv=1";
         const std::string lyric_body =
-            http_get_utf8(L"music.163.com", utf8_to_wide(lyric_path), headers);
+            http_get_utf8(http_cancel_, L"music.163.com", utf8_to_wide(lyric_path), headers);
         const std::size_t lrc_pos = lyric_body.find("\"lrc\"");
         if (lrc_pos != std::string::npos) {
           if (auto lrc = extract_json_string(lyric_body, "lyric", lrc_pos);
@@ -2207,7 +2468,7 @@ struct TouchBarCoordinator::Impl {
       const std::wstring headers =
           L"Referer: https://y.qq.com/\r\nUser-Agent: Mozilla/5.0\r\n";
       const std::string sbody = http_get_utf8(
-          L"c.y.qq.com",
+          http_cancel_, L"c.y.qq.com",
           utf8_to_wide("/soso/fcgi-bin/client_search_cp?w=" +
                        url_encode(query_str) + "&format=json&n=8"),
           headers);
@@ -2233,7 +2494,7 @@ struct TouchBarCoordinator::Impl {
         const std::string albummid =
             extract_json_string(item, "albummid").value_or("");
         const std::string cover =
-            albummid.empty()
+            !is_valid_qq_album_mid(albummid)
                 ? std::string{}
                 : ("https://y.gtimg.cn/music/photo_new/T002R150x150M000" +
                    albummid + ".jpg");
@@ -2249,8 +2510,11 @@ struct TouchBarCoordinator::Impl {
                   return a.score > b.score;
                 });
       for (std::size_t i = 0; i < std::min<std::size_t>(3, cands.size()); ++i) {
+        if (stop_flag_.load(std::memory_order_acquire)) {
+          break;
+        }
         const std::string lbody = http_get_utf8(
-            L"c.y.qq.com",
+            http_cancel_, L"c.y.qq.com",
             utf8_to_wide("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=" +
                          url_encode(cands[i].mid) + "&format=json&nobase64=1"),
             headers);
@@ -2283,7 +2547,7 @@ struct TouchBarCoordinator::Impl {
         spath += "&duration=" + std::to_string(duration_ms);
       }
       const std::string sbody =
-          http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(spath));
+          http_get_utf8(http_cancel_, L"lyrics.kugou.com", utf8_to_wide(spath));
       const std::string_view cands_arr =
           extract_key_container(sbody, "candidates", '[', ']');
       struct KgCand {
@@ -2312,12 +2576,15 @@ struct TouchBarCoordinator::Impl {
                   return a.score > b.score;
                 });
       for (std::size_t i = 0; i < std::min<std::size_t>(2, cands.size()); ++i) {
+        if (stop_flag_.load(std::memory_order_acquire)) {
+          break;
+        }
         const std::string dpath =
             "/download?ver=1&client=pc&id=" + url_encode(cands[i].id) +
             "&accesskey=" + url_encode(cands[i].key) +
             "&fmt=lrc&charset=utf8";
         const std::string dbody =
-            http_get_utf8(L"lyrics.kugou.com", utf8_to_wide(dpath));
+            http_get_utf8(http_cancel_, L"lyrics.kugou.com", utf8_to_wide(dpath));
         if (auto b64 = extract_json_string(dbody, "content");
             b64.has_value() && !b64->empty()) {
           std::string decoded = base64_decode_utf8(*b64);
@@ -2358,7 +2625,7 @@ struct TouchBarCoordinator::Impl {
     auto winner = run_parallel_stage(raw_title, main_artist);
 
     // Stage 2: fallback to sanitized title only if Stage 1 had no passing match.
-    if (!winner.has_value() &&
+    if (!winner.has_value() && !stop_flag_.load(std::memory_order_acquire) &&
         to_lower_ascii(clean_title) != to_lower_ascii(raw_title)) {
       winner = run_parallel_stage(clean_title, main_artist);
     }
@@ -2461,6 +2728,15 @@ struct TouchBarCoordinator::Impl {
   }
 
   TouchBarSystemStateMessage collect_system_state() {
+    const std::uint64_t sample_now_us = steady_now_us();
+    {
+      std::lock_guard lock(sys_state_mutex_);
+      if (has_cached_sys_state_ && sample_now_us >= cached_sys_state_at_us_ &&
+          (sample_now_us - cached_sys_state_at_us_) < 100'000ULL) {
+        return cached_sys_state_;
+      }
+    }
+
     TouchBarSystemStateMessage msg{};
     msg.host_epoch_ms = epoch_now_ms();
 
@@ -2493,11 +2769,20 @@ struct TouchBarCoordinator::Impl {
         bool native_mode = true;
         HWND ime_wnd = ImmGetDefaultIMEWnd(fg);
         if (ime_wnd != nullptr) {
-          const LRESULT open =
-              SendMessageW(ime_wnd, WM_IME_CONTROL, 0x0005 /* IMC_GETOPENSTATUS */, 0);
-          const LRESULT conv =
-              SendMessageW(ime_wnd, WM_IME_CONTROL, 0x0001 /* IMC_GETCONVERSIONMODE */, 0);
-          native_mode = (open != 0) && ((conv & IME_CMODE_NATIVE) != 0);
+          DWORD_PTR open_res = 0;
+          DWORD_PTR conv_res = 0;
+          const bool open_ok =
+              SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL,
+                                  0x0005 /* IMC_GETOPENSTATUS */, 0,
+                                  SMTO_ABORTIFHUNG | SMTO_BLOCK, 30,
+                                  &open_res) != 0;
+          const bool conv_ok =
+              SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL,
+                                  0x0001 /* IMC_GETCONVERSIONMODE */, 0,
+                                  SMTO_ABORTIFHUNG | SMTO_BLOCK, 30,
+                                  &conv_res) != 0;
+          native_mode = open_ok && conv_ok && (open_res != 0) &&
+                        ((conv_res & IME_CMODE_NATIVE) != 0);
         }
         msg.ime_mode =
             native_mode ? TouchBarImeMode::Zh : TouchBarImeMode::Ascii;
@@ -2544,6 +2829,7 @@ struct TouchBarCoordinator::Impl {
       };
       const std::uint64_t idle = to_u64(idle_ft);
       const std::uint64_t total = to_u64(kernel_ft) + to_u64(user_ft);
+      std::lock_guard lock(sys_state_mutex_);
       if (prev_cpu_total_ > 0 && total > prev_cpu_total_) {
         const std::uint64_t d_total = total - prev_cpu_total_;
         const std::uint64_t d_idle =
@@ -2556,8 +2842,11 @@ struct TouchBarCoordinator::Impl {
       }
       prev_cpu_idle_ = idle;
       prev_cpu_total_ = total;
+      msg.cpu_pct = cached_cpu_pct_;
+    } else {
+      std::lock_guard lock(sys_state_mutex_);
+      msg.cpu_pct = cached_cpu_pct_;
     }
-    msg.cpu_pct = cached_cpu_pct_;
 
     // RAM usage
     MEMORYSTATUSEX mem{};
@@ -2578,10 +2867,20 @@ struct TouchBarCoordinator::Impl {
       }
     }
 
+    {
+      std::lock_guard lock(sys_state_mutex_);
+      cached_sys_state_ = msg;
+      cached_sys_state_at_us_ = sample_now_us;
+      has_cached_sys_state_ = true;
+    }
     return msg;
   }
 
-  void execute_action(const TouchBarActionMessage& act) {
+  void execute_action(const TouchBarActionMessage& act,
+                      const TouchBarLinkPolicy& policy) {
+    if (!is_touchbar_action_allowed(act.action_kind, policy)) {
+      return;
+    }
     switch (act.action_kind) {
       case TouchBarActionKind::SetVolumeAbsolute:
         set_master_volume_pct(act.param_i32);
@@ -2593,14 +2892,27 @@ struct TouchBarCoordinator::Impl {
       case TouchBarActionKind::MediaNext:
       case TouchBarActionKind::MediaPrev:
       case TouchBarActionKind::MediaSeekMs: {
+        constexpr std::size_t kMaxPendingSmtcActions = 32;
         std::lock_guard lock(action_mutex_);
+        if (pending_smtc_actions_.size() >= kMaxPendingSmtcActions) {
+          pending_smtc_actions_.pop_front();
+        }
         pending_smtc_actions_.push_back(SmtcAction{act.action_kind,
                                                    act.param_i32});
         break;
       }
       case TouchBarActionKind::CopyTextToClipboard:
         if (!act.payload.empty()) {
-          copy_utf8_to_clipboard(act.payload);
+          ClipboardWriteCallback cb;
+          {
+            std::lock_guard lock(cb_mutex_);
+            cb = clipboard_cb_;
+          }
+          if (cb) {
+            cb(act.payload);
+          } else {
+            copy_utf8_to_clipboard(act.payload);
+          }
         }
         break;
       case TouchBarActionKind::SwitchInputMethod:
@@ -2639,7 +2951,23 @@ struct TouchBarCoordinator::Impl {
     msg.host_epoch_ms = epoch_now_ms();
     return msg;
   }
-  void execute_action(const TouchBarActionMessage&) {}
+  void execute_action(const TouchBarActionMessage& act,
+                      const TouchBarLinkPolicy& policy) {
+    if (!is_touchbar_action_allowed(act.action_kind, policy)) {
+      return;
+    }
+    if (act.action_kind == TouchBarActionKind::CopyTextToClipboard &&
+        !act.payload.empty()) {
+      ClipboardWriteCallback cb;
+      {
+        std::lock_guard lock(cb_mutex_);
+        cb = clipboard_cb_;
+      }
+      if (cb) {
+        cb(act.payload);
+      }
+    }
+  }
 #endif
 
   std::mutex sub_mutex_;
@@ -2649,10 +2977,14 @@ struct TouchBarCoordinator::Impl {
 
   std::mutex cb_mutex_;
   SpectrumInterestCallback spectrum_cb_;
+  ClipboardWriteCallback clipboard_cb_;
 
   std::mutex worker_mutex_;
   bool workers_started_{false};
   std::atomic<bool> stop_flag_{false};
+#ifdef _WIN32
+  HttpCancelState http_cancel_;
+#endif
   std::thread smtc_thread_;
   std::thread lyrics_thread_;
   std::thread brightness_thread_;
@@ -2683,6 +3015,10 @@ struct TouchBarCoordinator::Impl {
   std::uint32_t pending_lyrics_duration_ms_{0};
 
   AudioSpectrumAnalyzer spectrum_;
+  std::mutex sys_state_mutex_;
+  TouchBarSystemStateMessage cached_sys_state_{};
+  std::uint64_t cached_sys_state_at_us_{0};
+  bool has_cached_sys_state_{false};
   std::uint64_t prev_cpu_idle_{0};
   std::uint64_t prev_cpu_total_{0};
   std::uint8_t cached_cpu_pct_{0};
@@ -2698,9 +3034,16 @@ void TouchBarCoordinator::set_spectrum_interest_callback(
   impl_->spectrum_cb_ = std::move(cb);
 }
 
+void TouchBarCoordinator::set_clipboard_write_callback(
+    ClipboardWriteCallback cb) {
+  std::lock_guard lock(impl_->cb_mutex_);
+  impl_->clipboard_cb_ = std::move(cb);
+}
+
 void TouchBarCoordinator::handle_incoming(std::uint64_t link_id,
                                           const ReceivedTouchBarMessage& msg,
-                                          const SendFn& send) {
+                                          const SendFn& send,
+                                          const TouchBarLinkPolicy& policy) {
   if (msg.opcode == ControlOpcode::TouchBarSubscribe) {
     const auto decoded = deskmate::protocol::decode_touch_bar_subscribe(msg.body);
     if (!decoded) {
@@ -2739,7 +3082,7 @@ void TouchBarCoordinator::handle_incoming(std::uint64_t link_id,
     if (!decoded) {
       return;
     }
-    impl_->execute_action(decoded.value());
+    impl_->execute_action(decoded.value(), policy);
   }
 }
 

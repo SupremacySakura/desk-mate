@@ -34,7 +34,7 @@ SRC="${DM_WIN_SRC:-C:\\dm\\src}"
 SRC_SCP="${SRC//\\//}"
 UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
 
-SSH_OPTS=(-o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=10)
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
 SSH_KEY="${DM_WIN_SSH_KEY:-}"
 if [[ -z "$SSH_KEY" && -f "$HOME/.ssh/windows_ed25519" ]]; then
   SSH_KEY="$HOME/.ssh/windows_ed25519"
@@ -42,7 +42,9 @@ fi
 if [[ -n "$SSH_KEY" ]]; then
   SSH_OPTS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
 fi
-ARCHIVE=/tmp/dm-src.zip
+ARCHIVE_DIR="$(mktemp -d)"
+ARCHIVE="$ARCHIVE_DIR/dm-src.zip"
+trap 'rm -rf "$ARCHIVE_DIR"' EXIT
 
 # Quote a string as a PowerShell single-quoted literal ('...').
 ps_sq() {
@@ -100,16 +102,51 @@ rm -f "$ARCHIVE"
     -x '*/build/*' -x '*.o' )
 
 echo "==> Uploading to $HOST"
-scp "${SSH_OPTS[@]}" "$ARCHIVE" "$HOST:C:/Users/Administrator/dm-src.zip"
+UPLOAD_SCP="${UPLOAD//\\//}"
+UPLOAD_DIR_WIN="${UPLOAD%\\*}"
+LIBWDI_PARENT_WIN="${LIBWDI%\\*}"
+LIBWDI_TAR_REMOTE_WIN="${UPLOAD_DIR_WIN}\\libwdi-1.5.1.tar.gz"
+LIBWDI_TAR_REMOTE_SCP="${LIBWDI_TAR_REMOTE_WIN//\\//}"
+scp "${SSH_OPTS[@]}" "$ARCHIVE" "$HOST:${UPLOAD_SCP}"
 
 # Ensure libwdi-1.5.1 source tree is staged on the Windows build machine.
 LIBWDI_TARBALL="$REPO/build/windows-drivers/libwdi-1.5.1.tar.gz"
+LIBWDI_SHA256="a695e93db0977dfdc5c6a99a4ea91b22f9027547d0177b2a0f3075078643c929"
+LIBWDI_URL="https://github.com/pbatard/libwdi/archive/refs/tags/v1.5.1.tar.gz"
 if ! run_remote_ps "if (Test-Path -LiteralPath $(ps_sq "$LIBWDI\\libwdi\\libwdi.c")) { exit 0 } else { exit 1 }"; then
+  mkdir -p "$(dirname "$LIBWDI_TARBALL")"
+  if [[ -f "$LIBWDI_TARBALL" ]]; then
+    if command -v shasum >/dev/null 2>&1; then
+      actual_sha="$(shasum -a 256 "$LIBWDI_TARBALL" | awk '{print $1}')"
+    else
+      actual_sha="$(sha256sum "$LIBWDI_TARBALL" | awk '{print $1}')"
+    fi
+    if [[ "$actual_sha" != "$LIBWDI_SHA256" ]]; then
+      echo "==> Cached libwdi-1.5.1.tar.gz checksum mismatch, re-downloading"
+      rm -f "$LIBWDI_TARBALL"
+    fi
+  fi
+  if [[ ! -f "$LIBWDI_TARBALL" ]]; then
+    echo "==> Downloading libwdi-1.5.1.tar.gz"
+    tmp_libwdi="${LIBWDI_TARBALL}.tmp.$$"
+    curl -fsSL --retry 3 --retry-delay 2 -o "$tmp_libwdi" "$LIBWDI_URL"
+    if command -v shasum >/dev/null 2>&1; then
+      actual_sha="$(shasum -a 256 "$tmp_libwdi" | awk '{print $1}')"
+    else
+      actual_sha="$(sha256sum "$tmp_libwdi" | awk '{print $1}')"
+    fi
+    if [[ "$actual_sha" != "$LIBWDI_SHA256" ]]; then
+      rm -f "$tmp_libwdi"
+      echo "error: SHA-256 mismatch for libwdi-1.5.1.tar.gz (expected $LIBWDI_SHA256, got $actual_sha)" >&2
+      exit 1
+    fi
+    mv "$tmp_libwdi" "$LIBWDI_TARBALL"
+  fi
   echo "==> Uploading libwdi-1.5.1 source to $HOST"
-  scp "${SSH_OPTS[@]}" "$LIBWDI_TARBALL" "$HOST:C:/Users/Administrator/libwdi-1.5.1.tar.gz"
-  run_remote_ps '
-New-Item -ItemType Directory -Force -Path "C:\dm" | Out-Null
-& tar -xzf "C:\Users\Administrator\libwdi-1.5.1.tar.gz" -C "C:\dm"
+  scp "${SSH_OPTS[@]}" "$LIBWDI_TARBALL" "$HOST:${LIBWDI_TAR_REMOTE_SCP}"
+  run_remote_ps "\$parent = $(ps_sq "$LIBWDI_PARENT_WIN"); \$tarball = $(ps_sq "$LIBWDI_TAR_REMOTE_WIN")"$'\n''
+New-Item -ItemType Directory -Force -Path $parent | Out-Null
+& tar -xzf $tarball -C $parent
 exit $LASTEXITCODE
 '
 fi

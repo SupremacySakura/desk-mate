@@ -136,7 +136,7 @@ std::int32_t AudioPlayer::OnInterruptEvent(OH_AudioRenderer *, void *user_data,
     }
     if (hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE ||
         hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) {
-        self->ring_buffer_.reset();
+        self->ring_buffer_.request_reset();
     } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) {
         self->needs_restart_.store(true, std::memory_order_release);
     }

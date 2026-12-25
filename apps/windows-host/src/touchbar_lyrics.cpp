@@ -1,9 +1,11 @@
 #include "touchbar_lyrics.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 
 namespace deskmate::windows::touchbar_detail {
 
@@ -159,9 +161,16 @@ std::vector<LyricLine> parse_lrc(std::string_view raw_lrc) {
       if (close != std::string::npos && close > num_start) {
         const std::string off_str = lower.substr(num_start, close - num_start);
         char* endp = nullptr;
+        errno = 0;
         const long long parsed = std::strtoll(off_str.c_str(), &endp, 10);
         if (endp != off_str.c_str()) {
-          offset_ms = parsed;
+          if (errno == ERANGE) {
+            offset_ms = (off_str.find('-') != std::string::npos)
+                            ? -3'600'000LL
+                            : 3'600'000LL;
+          } else {
+            offset_ms = std::clamp<std::int64_t>(parsed, -3'600'000LL, 3'600'000LL);
+          }
         }
       }
     }
@@ -189,19 +198,25 @@ std::vector<LyricLine> parse_lrc(std::string_view raw_lrc) {
       const std::string_view tag = row.substr(cursor + 1, close - cursor - 1);
       const std::size_t colon = tag.find(':');
       if (colon != std::string_view::npos && colon > 0 && colon + 1 < tag.size()) {
-        int mm = 0;
-        double ss = 0.0;
         const std::string m_str(tag.substr(0, colon));
         const std::string s_str(tag.substr(colon + 1));
         char* m_end = nullptr;
         char* s_end = nullptr;
-        mm = static_cast<int>(std::strtol(m_str.c_str(), &m_end, 10));
-        ss = std::strtod(s_str.c_str(), &s_end);
-        if (m_end != m_str.c_str() && *m_end == '\0' && s_end != s_str.c_str() &&
-            *s_end == '\0' && mm >= 0 && ss >= 0.0) {
+        errno = 0;
+        const long parsed_mm = std::strtol(m_str.c_str(), &m_end, 10);
+        const int m_errno = errno;
+        errno = 0;
+        const double ss = std::strtod(s_str.c_str(), &s_end);
+        const int s_errno = errno;
+        if (m_end != m_str.c_str() && *m_end == '\0' && m_errno != ERANGE &&
+            s_end != s_str.c_str() && *s_end == '\0' && s_errno != ERANGE &&
+            parsed_mm >= 0 && parsed_mm <= 9999 && std::isfinite(ss) &&
+            ss >= 0.0 && ss < 600.0) {
           const std::int64_t raw_ms =
-              std::llround(static_cast<double>(mm) * 60000.0 + ss * 1000.0);
-          const std::int64_t adj_ms = std::max<std::int64_t>(0, raw_ms - offset_ms);
+              std::llround(static_cast<double>(parsed_mm) * 60000.0 + ss * 1000.0);
+          const std::int64_t adj_ms = std::clamp<std::int64_t>(
+              raw_ms - offset_ms, 0,
+              static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()));
           stamps.push_back(static_cast<std::uint32_t>(adj_ms));
         }
       }

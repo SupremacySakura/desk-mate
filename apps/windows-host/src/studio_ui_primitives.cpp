@@ -205,7 +205,8 @@ std::optional<std::filesystem::path> find_bundled_tool(
 }  // namespace
 
 bool has_bundled_parsec_vdd() {
-  return find_bundled_tool({L"drivers\\parsec-vdd-setup.exe",
+  return find_bundled_tool({L"drivers\\parsec-vdd-0.45.0.0-setup.exe",
+                            L"drivers\\parsec-vdd-setup.exe",
                             L"drivers\\parsec-vdd.exe",
                             L"parsec-vdd-setup.exe"})
       .has_value();
@@ -222,7 +223,8 @@ bool has_bundled_usbdk() {
 }
 
 void launch_parsec_vdd_or_web() {
-  if (const auto p = find_bundled_tool({L"drivers\\parsec-vdd-setup.exe",
+  if (const auto p = find_bundled_tool({L"drivers\\parsec-vdd-0.45.0.0-setup.exe",
+                                        L"drivers\\parsec-vdd-setup.exe",
                                         L"drivers\\parsec-vdd.exe",
                                         L"parsec-vdd-setup.exe"});
       p.has_value()) {

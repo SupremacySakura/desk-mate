@@ -23,6 +23,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <winhttp.h>
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -30,6 +32,9 @@
 #endif
 #ifndef WINHTTP_OPTION_REDIRECT_POLICY
 #define WINHTTP_OPTION_REDIRECT_POLICY 88
+#endif
+#ifndef WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+#define WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP 1
 #endif
 #ifndef WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
 #define WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS 2
@@ -358,6 +363,10 @@ bool winhttp_get(
     error = "无法解析更新 URL (err=" + std::to_string(GetLastError()) + ")";
     return false;
   }
+  if (uc.nScheme != INTERNET_SCHEME_HTTPS) {
+    error = "更新请求仅允许 HTTPS 协议";
+    return false;
+  }
 
   const std::wstring ua =
       utf8_to_wide(std::string("DeskMate-Windows-Host/") + kWindowsHostVersion);
@@ -384,17 +393,15 @@ bool winhttp_get(
     return false;
   }
 
-  const DWORD flags =
-      (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
   ScopedHInternet request(WinHttpOpenRequest(
       connect.handle, L"GET", path[0] != L'\0' ? path : L"/", nullptr,
-      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
   if (request.handle == nullptr) {
     error = "创建 HTTP 请求失败 (err=" + std::to_string(GetLastError()) + ")";
     return false;
   }
 
-  DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
   WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
                    sizeof(redir));
 
@@ -455,22 +462,74 @@ bool winhttp_get(
   return true;
 }
 
-bool run_hidden_command(const std::wstring& cmdline, DWORD& exit_code) {
+bool run_hidden_command_with_app(
+    const wchar_t* app_path, const std::wstring& cmdline, void* env_block,
+    DWORD creation_flags, DWORD& exit_code) {
   std::wstring mutable_cmd = cmdline;
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
   PROCESS_INFORMATION pi{};
-  if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
-                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+  if (!CreateProcessW(app_path, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW | creation_flags, env_block, nullptr,
+                      &si, &pi)) {
     return false;
   }
-  WaitForSingleObject(pi.hProcess, 120000);
-  GetExitCodeProcess(pi.hProcess, &exit_code);
+  const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 120000);
+  if (wait_rc == WAIT_TIMEOUT) {
+    TerminateProcess(pi.hProcess, 1);
+    exit_code = 1;
+  } else {
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+  }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
-  return true;
+  return wait_rc == WAIT_OBJECT_0;
+}
+
+std::vector<wchar_t> build_env_block_with_overrides(
+    const std::vector<std::pair<std::wstring, std::wstring>>& overrides) {
+  std::vector<std::wstring> entries;
+  if (LPWCH raw = GetEnvironmentStringsW(); raw != nullptr) {
+    const wchar_t* p = raw;
+    while (*p != L'\0') {
+      std::wstring entry(p);
+      p += entry.size() + 1;
+      const std::size_t eq = entry.find(L'=');
+      if (eq == std::wstring::npos || eq == 0) {
+        entries.push_back(std::move(entry));
+        continue;
+      }
+      const std::wstring key_low = to_lower_ascii_wstr(entry.substr(0, eq));
+      bool replaced = false;
+      for (const auto& [k, v] : overrides) {
+        if (to_lower_ascii_wstr(k) == key_low) {
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        entries.push_back(std::move(entry));
+      }
+    }
+    FreeEnvironmentStringsW(raw);
+  }
+  for (const auto& [k, v] : overrides) {
+    entries.push_back(k + L"=" + v);
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const std::wstring& a, const std::wstring& b) {
+              return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) ==
+                     CSTR_LESS_THAN;
+            });
+  std::vector<wchar_t> block;
+  for (const auto& e : entries) {
+    block.insert(block.end(), e.begin(), e.end());
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
 }
 
 std::wstring quote_arg(const std::wstring& arg) {
@@ -501,28 +560,46 @@ bool extract_zip_archive(const std::filesystem::path& zip_path,
   std::filesystem::create_directories(dest_dir, ec);
 
   wchar_t sys_dir[MAX_PATH]{};
-  GetSystemDirectoryW(sys_dir, MAX_PATH);
-  const std::filesystem::path tar_exe =
-      std::filesystem::path(sys_dir) / L"tar.exe";
+  const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (sys_len == 0 || sys_len >= MAX_PATH) {
+    error = "无法定位系统目录 System32，已中止解压";
+    return false;
+  }
+  const std::filesystem::path sys_root(sys_dir, sys_len);
+  const std::filesystem::path tar_exe = sys_root / L"tar.exe";
 
   DWORD exit_code = 1;
-  if (std::filesystem::exists(tar_exe, ec)) {
+  if (std::filesystem::is_regular_file(tar_exe, ec)) {
     const std::wstring cmd = quote_arg(tar_exe.wstring()) + L" -xf " +
                              quote_arg(zip_path.wstring()) + L" -C " +
                              quote_arg(dest_dir.wstring());
-    if (run_hidden_command(cmd, exit_code) && exit_code == 0) {
+    if (run_hidden_command_with_app(tar_exe.c_str(), cmd, nullptr, 0,
+                                    exit_code) &&
+        exit_code == 0) {
       return true;
     }
   }
 
-  // Fallback to PowerShell Expand-Archive on older Windows 10 builds.
-  const std::wstring ps_cmd =
-      L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden "
-      L"-Command \"Expand-Archive -LiteralPath '" +
-      zip_path.wstring() + L"' -DestinationPath '" + dest_dir.wstring() +
-      L"' -Force\"";
-  if (run_hidden_command(ps_cmd, exit_code) && exit_code == 0) {
-    return true;
+  // Fallback to PowerShell Expand-Archive on older Windows 10 builds. Pass
+  // paths exclusively via child environment variables so special characters
+  // (quotes, $, backticks, semicolons) can never inject commands.
+  const std::filesystem::path ps_exe =
+      sys_root / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+  if (std::filesystem::is_regular_file(ps_exe, ec)) {
+    auto env_block = build_env_block_with_overrides({
+        {L"DM_ZIP_SRC", zip_path.wstring()},
+        {L"DM_ZIP_DST", dest_dir.wstring()},
+    });
+    const std::wstring ps_cmd =
+        quote_arg(ps_exe.wstring()) +
+        L" -NoProfile -NonInteractive -WindowStyle Hidden "
+        L"-Command \"Expand-Archive -LiteralPath $env:DM_ZIP_SRC "
+        L"-DestinationPath $env:DM_ZIP_DST -Force\"";
+    if (run_hidden_command_with_app(ps_exe.c_str(), ps_cmd, env_block.data(),
+                                    CREATE_UNICODE_ENVIRONMENT, exit_code) &&
+        exit_code == 0) {
+      return true;
+    }
   }
 
   error = "解压更新压缩包失败 (exit=" + std::to_string(exit_code) + ")";
@@ -565,6 +642,112 @@ bool validate_pe_executable(const std::filesystem::path& exe_path) {
   return in.gcount() == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
 }
 
+void reset_inherited_dacl(const std::filesystem::path& path) {
+  std::wstring p = path.wstring();
+  (void)SetNamedSecurityInfoW(
+      p.data(), SE_FILE_OBJECT,
+      DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+      nullptr, nullptr, nullptr, nullptr);
+}
+
+bool create_admin_only_directory(const std::filesystem::path& dir) {
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  // Protected DACL granting full access strictly to SYSTEM (SY) and
+  // BUILTIN\Administrators (BA) with container/object inheritance.
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd,
+          nullptr)) {
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
+  const BOOL ok = CreateDirectoryW(dir.c_str(), &sa);
+  LocalFree(sd);
+  return ok != FALSE;
+}
+
+bool copy_regular_non_reparse_file_bounded(const std::filesystem::path& src,
+                                           const std::filesystem::path& dst,
+                                           std::uint64_t max_bytes) {
+  HANDLE in = CreateFileW(
+      src.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
+          FILE_FLAG_SEQUENTIAL_SCAN,
+      nullptr);
+  if (in == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(in, &info) ||
+      (info.dwFileAttributes &
+       (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    CloseHandle(in);
+    return false;
+  }
+  const std::uint64_t file_size =
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32ULL) |
+      static_cast<std::uint64_t>(info.nFileSizeLow);
+  if (file_size == 0 || file_size > max_bytes) {
+    CloseHandle(in);
+    return false;
+  }
+
+  HANDLE out = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
+  if (out == INVALID_HANDLE_VALUE) {
+    CloseHandle(in);
+    return false;
+  }
+
+  std::array<char, 65536> buf{};
+  std::uint64_t copied = 0;
+  bool ok = true;
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(in, buf.data(), static_cast<DWORD>(buf.size()), &got,
+                  nullptr)) {
+      ok = false;
+      break;
+    }
+    if (got == 0) {
+      break;
+    }
+    if (copied + got > max_bytes) {
+      ok = false;
+      break;
+    }
+    DWORD off = 0;
+    while (off < got) {
+      DWORD put = 0;
+      if (!WriteFile(out, buf.data() + off, got - off, &put, nullptr) ||
+          put == 0) {
+        ok = false;
+        break;
+      }
+      off += put;
+    }
+    if (!ok) {
+      break;
+    }
+    copied += got;
+  }
+  if (ok && copied == 0) {
+    ok = false;
+  }
+  if (ok) {
+    (void)FlushFileBuffers(out);
+  }
+  CloseHandle(out);
+  CloseHandle(in);
+  if (!ok) {
+    DeleteFileW(dst.c_str());
+  }
+  return ok;
+}
+
 bool apply_extracted_update_to_dir(const std::filesystem::path& extract_dir,
                                    const std::filesystem::path& new_exe,
                                    const std::filesystem::path& install_dir,
@@ -581,15 +764,19 @@ bool apply_extracted_update_to_dir(const std::filesystem::path& extract_dir,
                 ")；若位于系统受保护目录，请确认管理员权限。";
     return false;
   }
-  if (!MoveFileExW(new_exe.c_str(), target_exe.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-    const DWORD move_err = GetLastError();
+  // Use CopyFileExW instead of cross-directory MoveFileExW so the new binary
+  // is created inside install_dir and inherits install_dir's ACL instead of
+  // retaining any staging/temp DACL.
+  if (!CopyFileExW(new_exe.c_str(), target_exe.c_str(), nullptr, nullptr,
+                   nullptr, 0)) {
+    const DWORD copy_err = GetLastError();
     MoveFileExW(backup_exe.c_str(), target_exe.c_str(),
                 MOVEFILE_REPLACE_EXISTING);
     error_out = "写入新版 桌伴副屏.exe 失败 (err=" +
-                std::to_string(move_err) + ")，已自动恢复原版本。";
+                std::to_string(copy_err) + ")，已自动恢复原版本。";
     return false;
   }
+  reset_inherited_dacl(target_exe);
 
   if (schedule_reboot_delete_backup) {
     (void)MoveFileExW(backup_exe.c_str(), nullptr,
@@ -603,34 +790,46 @@ bool apply_extracted_update_to_dir(const std::filesystem::path& extract_dir,
   if (std::filesystem::is_directory(bundled_drivers, drv_ec)) {
     const auto target_drivers = install_dir / L"drivers";
     std::filesystem::create_directories(target_drivers, drv_ec);
+    reset_inherited_dacl(target_drivers);
     std::filesystem::copy(
         bundled_drivers, target_drivers,
         std::filesystem::copy_options::overwrite_existing |
             std::filesystem::copy_options::recursive,
         drv_ec);
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             target_drivers,
+             std::filesystem::directory_options::skip_permission_denied,
+             drv_ec)) {
+      reset_inherited_dacl(entry.path());
+    }
   }
 
   (void)sync_installer_display_version(install_dir, version);
   return true;
 }
 
-std::string read_utf8_file_trimmed(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in.is_open()) {
-    return {};
+std::string apply_update_exit_code_message(DWORD code) {
+  switch (code) {
+    case 10:
+      return "提权更新参数无效，当前版本保持不变。";
+    case 11:
+      return "目标安装目录校验失败，已拒绝写入非本程序目录。";
+    case 12:
+      return "无法创建受保护的更新暂存目录，当前版本保持不变。";
+    case 13:
+      return "安装包拷贝或 SHA-256 / Ed25519 二次校验失败，已中止更新。";
+    case 14:
+      return "受保护目录内解压更新包失败，当前版本保持不变。";
+    case 15:
+      return "更新包中未找到有效的 桌伴副屏.exe，当前版本保持不变。";
+    case 16:
+      return "目标安装目录中未找到已安装的 桌伴副屏.exe。";
+    case 17:
+      return "替换目标程序失败，已尝试恢复原版本。";
+    default:
+      return "提权更新失败 (exit=" + std::to_string(code) +
+             ")，当前版本保持不变。";
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  std::string text = ss.str();
-  while (!text.empty() &&
-         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
-    text.pop_back();
-  }
-  while (!text.empty() &&
-         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    text.erase(text.begin());
-  }
-  return text;
 }
 
 void write_utf8_file_best_effort(const std::filesystem::path& path,
@@ -638,60 +837,95 @@ void write_utf8_file_best_effort(const std::filesystem::path& path,
   if (path.empty()) {
     return;
   }
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (out.is_open()) {
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES &&
+      (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+    return;
   }
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                         nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  DWORD written = 0;
+  (void)WriteFile(h, content.data(), static_cast<DWORD>(content.size()),
+                  &written, nullptr);
+  (void)FlushFileBuffers(h);
+  CloseHandle(h);
 }
 
 #endif  // _WIN32
 
 }  // namespace
 
-UpdateManager::~UpdateManager() = default;
+struct UpdateManager::Impl {
+  mutable std::mutex mutex;
+  UpdateUiState state;
+  std::string pending_url;
+  std::string pending_sha256;
+  std::uint64_t pending_size{0};
+  std::string pending_signature;
+  std::atomic<bool> destroyed{false};
+};
+
+UpdateManager::UpdateManager() : impl_(std::make_shared<Impl>()) {}
+
+UpdateManager::~UpdateManager() {
+  if (impl_ != nullptr) {
+    impl_->destroyed.store(true, std::memory_order_release);
+  }
+}
 
 void UpdateManager::set_preferences(bool auto_check,
                                     std::string mirror_prefix) {
-  std::lock_guard lock(mutex_);
-  state_.auto_check_updates = auto_check;
-  state_.mirror_prefix = std::move(mirror_prefix);
+  std::lock_guard lock(impl_->mutex);
+  impl_->state.auto_check_updates = auto_check;
+  impl_->state.mirror_prefix = std::move(mirror_prefix);
 }
 
 UpdateUiState UpdateManager::snapshot() const {
-  std::lock_guard lock(mutex_);
-  return state_;
+  std::lock_guard lock(impl_->mutex);
+  return impl_->state;
 }
 
 void UpdateManager::check_for_updates(bool manual) {
+  auto impl = impl_;
   std::string mirror;
   {
-    std::lock_guard lock(mutex_);
-    if (state_.phase == UpdatePhase::Checking ||
-        state_.phase == UpdatePhase::Downloading ||
-        state_.phase == UpdatePhase::Verifying ||
-        state_.phase == UpdatePhase::Installing) {
+    std::lock_guard lock(impl->mutex);
+    if (impl->destroyed.load(std::memory_order_acquire) ||
+        impl->state.phase == UpdatePhase::Checking ||
+        impl->state.phase == UpdatePhase::Downloading ||
+        impl->state.phase == UpdatePhase::Verifying ||
+        impl->state.phase == UpdatePhase::Installing) {
       return;
     }
-    state_.phase = UpdatePhase::Checking;
-    state_.error_message.clear();
-    state_.status_text = "正在从 GitHub 检查最新版本...";
-    mirror = state_.mirror_prefix;
+    impl->state.phase = UpdatePhase::Checking;
+    impl->state.error_message.clear();
+    impl->state.status_text = "正在从 GitHub 检查最新版本...";
+    mirror = impl->state.mirror_prefix;
   }
 
-  std::thread([this, manual, mirror]() {
+  std::thread([impl = std::move(impl), manual, mirror]() {
 #ifndef _WIN32
     (void)mirror;
-    std::lock_guard lock(mutex_);
+    std::lock_guard lock(impl->mutex);
+    if (impl->destroyed.load(std::memory_order_acquire)) {
+      return;
+    }
     if (!manual) {
-      state_.phase = UpdatePhase::Idle;
-      state_.status_text = "点击检查更新以获取最新版本";
+      impl->state.phase = UpdatePhase::Idle;
+      impl->state.status_text = "点击检查更新以获取最新版本";
     } else {
-      state_.phase = UpdatePhase::UpToDate;
-      state_.status_text =
+      impl->state.phase = UpdatePhase::UpToDate;
+      impl->state.status_text =
           std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
     }
 #else
+    if (impl->destroyed.load(std::memory_order_acquire)) {
+      return;
+    }
     const std::string manifest_url = deskmate::platform::apply_mirror_prefix(
         deskmate::platform::kDefaultUpdateManifestUrl, mirror);
     std::string body;
@@ -700,6 +934,10 @@ void UpdateManager::check_for_updates(bool manual) {
     const bool ok = winhttp_get(
         manifest_url,
         [&](const std::uint8_t* data, std::size_t len, std::uint64_t) {
+          if (impl->destroyed.load(std::memory_order_acquire)) {
+            err = "更新检查已取消";
+            return false;
+          }
           if (body.size() + len > kMaxManifestBytes) {
             err = "更新清单体积过大";
             return false;
@@ -709,16 +947,19 @@ void UpdateManager::check_for_updates(bool manual) {
         },
         err);
 
+    if (impl->destroyed.load(std::memory_order_acquire)) {
+      return;
+    }
     if (!ok) {
-      std::lock_guard lock(mutex_);
-      if (!manual && state_.phase == UpdatePhase::Checking) {
-        state_.phase = UpdatePhase::Idle;
-        state_.status_text = "自动检查失败，可稍后手动重试";
-        state_.error_message.clear();
+      std::lock_guard lock(impl->mutex);
+      if (!manual && impl->state.phase == UpdatePhase::Checking) {
+        impl->state.phase = UpdatePhase::Idle;
+        impl->state.status_text = "自动检查失败，可稍后手动重试";
+        impl->state.error_message.clear();
       } else {
-        state_.phase = UpdatePhase::Failed;
-        state_.status_text = "检查更新失败";
-        state_.error_message = err;
+        impl->state.phase = UpdatePhase::Failed;
+        impl->state.status_text = "检查更新失败";
+        impl->state.error_message = err;
       }
       return;
     }
@@ -727,70 +968,75 @@ void UpdateManager::check_for_updates(bool manual) {
     std::string parse_err;
     if (!deskmate::platform::parse_update_manifest(body, kWindowsPlatformKey,
                                                    manifest, parse_err)) {
-      std::lock_guard lock(mutex_);
-      state_.phase = manual ? UpdatePhase::Failed : UpdatePhase::Idle;
-      state_.status_text = manual ? "解析更新清单失败" : "点击检查更新以获取最新版本";
-      state_.error_message = manual ? parse_err : std::string{};
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = manual ? UpdatePhase::Failed : UpdatePhase::Idle;
+      impl->state.status_text = manual ? "解析更新清单失败" : "点击检查更新以获取最新版本";
+      impl->state.error_message = manual ? parse_err : std::string{};
       return;
     }
 
     if (!deskmate::platform::is_newer_version(manifest.version,
                                               kWindowsHostVersion)) {
-      std::lock_guard lock(mutex_);
-      pending_url_.clear();
-      pending_sha256_.clear();
-      pending_size_ = 0;
-      pending_signature_.clear();
-      state_.phase = UpdatePhase::UpToDate;
-      state_.available_version.clear();
-      state_.release_notes.clear();
-      state_.release_url = manifest.release_url;
-      state_.status_text =
+      std::lock_guard lock(impl->mutex);
+      impl->pending_url.clear();
+      impl->pending_sha256.clear();
+      impl->pending_size = 0;
+      impl->pending_signature.clear();
+      impl->state.phase = UpdatePhase::UpToDate;
+      impl->state.available_version.clear();
+      impl->state.release_notes.clear();
+      impl->state.status_text =
           std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
-      state_.error_message.clear();
+      impl->state.error_message.clear();
       return;
     }
 
     if (!manifest.artifact.has_value()) {
-      std::lock_guard lock(mutex_);
-      state_.phase = UpdatePhase::UpToDate;
-      state_.available_version = manifest.version;
-      state_.release_url = manifest.release_url;
-      state_.status_text =
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = UpdatePhase::UpToDate;
+      impl->state.available_version = manifest.version;
+      impl->state.status_text =
           "发现 v" + manifest.version + "，但暂未包含 windows-x64 安装包";
-      state_.error_message.clear();
+      impl->state.error_message.clear();
       return;
     }
 
     if (!deskmate::platform::verify_artifact_signature(
             manifest.version, kWindowsPlatformKey, *manifest.artifact)) {
-      std::lock_guard lock(mutex_);
-      state_.phase = UpdatePhase::Failed;
-      state_.status_text = "更新清单签名校验失败";
-      state_.error_message = "Ed25519 数字签名校验不通过，已拒绝此更新";
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = UpdatePhase::Failed;
+      impl->state.status_text = "更新清单签名校验失败";
+      impl->state.error_message = "Ed25519 数字签名校验不通过，已拒绝此更新";
       return;
     }
 
-    std::lock_guard lock(mutex_);
-    pending_url_ = manifest.artifact->url;
-    pending_sha256_ = manifest.artifact->sha256;
-    pending_size_ = manifest.artifact->size;
-    pending_signature_ = manifest.artifact->signature;
-    state_.phase = UpdatePhase::Available;
-    state_.available_version = manifest.version;
-    state_.release_notes = manifest.notes;
-    state_.release_url = manifest.release_url;
-    state_.downloaded_bytes = 0;
-    state_.total_bytes = manifest.artifact->size;
-    state_.progress = 0.0;
-    state_.status_text = "发现新版本 v" + manifest.version;
-    state_.error_message.clear();
+    const std::string safe_release_url =
+        (manifest.release_url.rfind(
+             deskmate::platform::kAllowedReleasesUrlPrefix, 0) == 0)
+            ? manifest.release_url
+            : std::string(deskmate::platform::kDefaultReleasesUrl);
+
+    std::lock_guard lock(impl->mutex);
+    impl->pending_url = manifest.artifact->url;
+    impl->pending_sha256 = manifest.artifact->sha256;
+    impl->pending_size = manifest.artifact->size;
+    impl->pending_signature = manifest.artifact->signature;
+    impl->state.phase = UpdatePhase::Available;
+    impl->state.available_version = manifest.version;
+    impl->state.release_notes = manifest.notes;
+    impl->state.release_url = safe_release_url;
+    impl->state.downloaded_bytes = 0;
+    impl->state.total_bytes = manifest.artifact->size;
+    impl->state.progress = 0.0;
+    impl->state.status_text = "发现新版本 v" + manifest.version;
+    impl->state.error_message.clear();
 #endif
   }).detach();
 }
 
 void UpdateManager::download_and_install(
     std::function<void()> before_restart) {
+  auto impl = impl_;
   std::string version;
   std::string raw_url;
   std::string expected_sha;
@@ -798,30 +1044,32 @@ void UpdateManager::download_and_install(
   std::string signature;
   std::string mirror;
   {
-    std::lock_guard lock(mutex_);
-    if (pending_url_.empty() || state_.available_version.empty() ||
-        state_.phase == UpdatePhase::Downloading ||
-        state_.phase == UpdatePhase::Verifying ||
-        state_.phase == UpdatePhase::Installing) {
+    std::lock_guard lock(impl->mutex);
+    if (impl->destroyed.load(std::memory_order_acquire) ||
+        impl->pending_url.empty() || impl->state.available_version.empty() ||
+        impl->state.phase == UpdatePhase::Downloading ||
+        impl->state.phase == UpdatePhase::Verifying ||
+        impl->state.phase == UpdatePhase::Installing) {
       return;
     }
-    version = state_.available_version;
-    raw_url = pending_url_;
-    expected_sha = pending_sha256_;
-    expected_size = pending_size_;
-    signature = pending_signature_;
-    mirror = state_.mirror_prefix;
+    version = impl->state.available_version;
+    raw_url = impl->pending_url;
+    expected_sha = impl->pending_sha256;
+    expected_size = impl->pending_size;
+    signature = impl->pending_signature;
+    mirror = impl->state.mirror_prefix;
 
-    state_.phase = UpdatePhase::Downloading;
-    state_.downloaded_bytes = 0;
-    state_.total_bytes = expected_size;
-    state_.progress = 0.0;
-    state_.error_message.clear();
-    state_.status_text = "正在下载 v" + version + "...";
+    impl->state.phase = UpdatePhase::Downloading;
+    impl->state.downloaded_bytes = 0;
+    impl->state.total_bytes = expected_size;
+    impl->state.progress = 0.0;
+    impl->state.error_message.clear();
+    impl->state.status_text = "正在下载 v" + version + "...";
   }
 
-  std::thread([this, version, raw_url, expected_sha, expected_size, signature,
-               mirror, before_restart = std::move(before_restart)]() {
+  std::thread([impl = std::move(impl), version, raw_url, expected_sha,
+               expected_size, signature, mirror,
+               before_restart = std::move(before_restart)]() {
 #ifndef _WIN32
     (void)version;
     (void)raw_url;
@@ -830,10 +1078,13 @@ void UpdateManager::download_and_install(
     (void)signature;
     (void)mirror;
     (void)before_restart;
-    std::lock_guard lock(mutex_);
-    state_.phase = UpdatePhase::Failed;
-    state_.status_text = "仅 Windows 端支持原地更新";
+    std::lock_guard lock(impl->mutex);
+    impl->state.phase = UpdatePhase::Failed;
+    impl->state.status_text = "仅 Windows 端支持原地更新";
 #else
+    if (impl->destroyed.load(std::memory_order_acquire)) {
+      return;
+    }
     std::error_code ec;
     const std::filesystem::path work_dir =
         std::filesystem::temp_directory_path(ec) /
@@ -844,10 +1095,10 @@ void UpdateManager::download_and_install(
     const auto fail_with = [&](const std::string& msg) {
       std::error_code rm_ec;
       std::filesystem::remove_all(work_dir, rm_ec);
-      std::lock_guard lock(mutex_);
-      state_.phase = UpdatePhase::Failed;
-      state_.status_text = "安装更新失败";
-      state_.error_message = msg;
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = UpdatePhase::Failed;
+      impl->state.status_text = "安装更新失败";
+      impl->state.error_message = msg;
     };
 
     const std::filesystem::path zip_path = work_dir / L"update.zip";
@@ -866,6 +1117,10 @@ void UpdateManager::download_and_install(
         dl_url,
         [&](const std::uint8_t* data, std::size_t len,
             std::uint64_t content_len) {
+          if (impl->destroyed.load(std::memory_order_acquire)) {
+            err = "更新下载已取消";
+            return false;
+          }
           if (written + len > deskmate::platform::kMaxUpdateArtifactBytes) {
             err = "安装包大小超过安全限制";
             return false;
@@ -888,27 +1143,32 @@ void UpdateManager::download_and_install(
                                         static_cast<double>(total))
                     : 0.0;
             const int pct = static_cast<int>(std::lround(prog * 100.0));
-            std::lock_guard lock(mutex_);
-            state_.downloaded_bytes = written;
-            state_.total_bytes = total;
-            state_.progress = prog;
-            state_.status_text = "正在下载更新 (" + std::to_string(pct) + "%)...";
+            std::lock_guard lock(impl->mutex);
+            impl->state.downloaded_bytes = written;
+            impl->state.total_bytes = total;
+            impl->state.progress = prog;
+            impl->state.status_text = "正在下载更新 (" + std::to_string(pct) + "%)...";
           }
           return true;
         },
         err);
     out_file.close();
-    if (!dl_ok) {
+    if (!dl_ok || impl->destroyed.load(std::memory_order_acquire)) {
+      if (impl->destroyed.load(std::memory_order_acquire)) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(work_dir, rm_ec);
+        return;
+      }
       fail_with(err);
       return;
     }
 
     {
-      std::lock_guard lock(mutex_);
-      state_.phase = UpdatePhase::Verifying;
-      state_.progress = 1.0;
-      state_.downloaded_bytes = written;
-      state_.status_text = "正在校验 SHA-256 与 Ed25519 签名...";
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = UpdatePhase::Verifying;
+      impl->state.progress = 1.0;
+      impl->state.downloaded_bytes = written;
+      impl->state.status_text = "正在校验 SHA-256 与 Ed25519 签名...";
     }
 
     std::array<std::uint8_t, 32> actual_hash{};
@@ -929,10 +1189,16 @@ void UpdateManager::download_and_install(
       return;
     }
 
+    if (impl->destroyed.load(std::memory_order_acquire)) {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(work_dir, rm_ec);
+      return;
+    }
+
     {
-      std::lock_guard lock(mutex_);
-      state_.phase = UpdatePhase::Installing;
-      state_.status_text = "正在解压并原地替换程序...";
+      std::lock_guard lock(impl->mutex);
+      impl->state.phase = UpdatePhase::Installing;
+      impl->state.status_text = "正在解压并原地替换程序...";
     }
 
     const std::filesystem::path extract_dir = work_dir / L"extracted";
@@ -961,6 +1227,11 @@ void UpdateManager::download_and_install(
     const bool need_elevation = !dir_writable || registry_needs_elevation;
 
     if (!need_elevation) {
+      if (impl->destroyed.load(std::memory_order_acquire)) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(work_dir, rm_ec);
+        return;
+      }
       // Gracefully release USB links & Parsec VDD virtual displays before swap.
       if (before_restart) {
         before_restart();
@@ -974,19 +1245,18 @@ void UpdateManager::download_and_install(
       }
     } else {
       {
-        std::lock_guard lock(mutex_);
-        state_.status_text =
+        std::lock_guard lock(impl->mutex);
+        impl->state.status_text =
             dir_writable ? "正在请求管理员权限以同步系统应用版本号..."
                          : "正在请求管理员权限以更新安装目录...";
       }
-      const std::filesystem::path error_file = work_dir / L"apply-error.txt";
-      std::filesystem::remove(error_file, ec);
 
       const std::wstring params =
-          L"--apply-update --src " + quote_arg(extract_dir.wstring()) +
+          L"--apply-update --zip " + quote_arg(zip_path.wstring()) +
           L" --dst " + quote_arg(install_dir.wstring()) + L" --version " +
-          quote_arg(utf8_to_wide(version)) + L" --wait-pid 0 --error-file " +
-          quote_arg(error_file.wstring());
+          quote_arg(utf8_to_wide(version)) + L" --sha256 " +
+          quote_arg(utf8_to_wide(expected_sha)) + L" --signature " +
+          quote_arg(utf8_to_wide(signature)) + L" --wait-pid 0";
 
       SHELLEXECUTEINFOW sei{};
       sei.cbSize = sizeof(sei);
@@ -1027,14 +1297,15 @@ void UpdateManager::download_and_install(
       }
 
       if (child_exit != 0) {
-        const std::string child_err = read_utf8_file_trimmed(error_file);
-        fail_with(child_err.empty()
-                      ? ("提权更新失败 (exit=" + std::to_string(child_exit) +
-                         ")，当前版本保持不变。")
-                      : child_err);
+        fail_with(apply_update_exit_code_message(child_exit));
         return;
       }
 
+      if (impl->destroyed.load(std::memory_order_acquire)) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(work_dir, rm_ec);
+        return;
+      }
       // Only release USB links & Parsec VDD virtual displays once the
       // elevated child succeeded, right before launching the updated binary.
       if (before_restart) {
@@ -1066,9 +1337,9 @@ void UpdateManager::download_and_install(
 
     std::filesystem::remove_all(work_dir, ec);
     {
-      std::lock_guard lock(mutex_);
-      state_.status_text = "正在重启进入新版本...";
-      state_.restart_requested = true;
+      std::lock_guard lock(impl->mutex);
+      impl->state.status_text = "正在重启进入新版本...";
+      impl->state.restart_requested = true;
     }
 #endif
   }).detach();
@@ -1304,14 +1575,14 @@ void UpdateManager::refresh_legacy_artifacts() {
     for (const auto& it : items) {
       total += it.size_bytes;
     }
-    std::lock_guard lock(mutex_);
-    state_.legacy_file_count = items.size();
-    state_.legacy_total_bytes = total;
+    std::lock_guard lock(impl_->mutex);
+    impl_->state.legacy_file_count = items.size();
+    impl_->state.legacy_total_bytes = total;
   } catch (const std::exception& ex) {
-    std::lock_guard lock(mutex_);
-    state_.legacy_file_count = 0;
-    state_.legacy_total_bytes = 0;
-    state_.legacy_cleanup_message =
+    std::lock_guard lock(impl_->mutex);
+    impl_->state.legacy_file_count = 0;
+    impl_->state.legacy_total_bytes = 0;
+    impl_->state.legacy_cleanup_message =
         std::string("扫描旧文件时发生异常：") + ex.what();
   }
 #endif
@@ -1342,8 +1613,8 @@ LegacyCleanupSummary UpdateManager::cleanup_legacy_artifacts() {
 #endif
   refresh_legacy_artifacts();
   {
-    std::lock_guard lock(mutex_);
-    state_.legacy_cleanup_message = summary.message;
+    std::lock_guard lock(impl_->mutex);
+    impl_->state.legacy_cleanup_message = summary.message;
   }
   return summary;
 }
@@ -1742,6 +2013,20 @@ void ensure_installer_version_synced_on_startup(bool allow_elevation_fallback) {
 #endif
 }
 
+bool is_valid_hex_string(std::string_view sv, std::size_t expected_len) {
+  if (sv.size() != expected_len) {
+    return false;
+  }
+  for (char ch : sv) {
+    const bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                    (ch >= 'A' && ch <= 'F');
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool parse_apply_update_args(int argc, const char* const* argv,
                              ApplyUpdateArgs& out, std::string& error_out) {
   out = ApplyUpdateArgs{};
@@ -1760,12 +2045,12 @@ bool parse_apply_update_args(int argc, const char* const* argv,
     const std::string_view arg(argv[i]);
     if (arg == "--apply-update") {
       seen_mode = true;
-    } else if (arg == "--src") {
+    } else if (arg == "--zip") {
       if (i + 1 >= argc || argv[i + 1] == nullptr) {
-        error_out = "缺少 --src 目录参数";
+        error_out = "缺少 --zip 安装包路径参数";
         return false;
       }
-      out.src_dir = deskmate::platform::utf8_to_fs_path(argv[++i]);
+      out.zip_path = deskmate::platform::utf8_to_fs_path(argv[++i]);
     } else if (arg == "--dst") {
       if (i + 1 >= argc || argv[i + 1] == nullptr) {
         error_out = "缺少 --dst 目录参数";
@@ -1778,6 +2063,18 @@ bool parse_apply_update_args(int argc, const char* const* argv,
         return false;
       }
       out.version = argv[++i];
+    } else if (arg == "--sha256") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --sha256 参数";
+        return false;
+      }
+      out.sha256 = to_lower_ascii_str(argv[++i]);
+    } else if (arg == "--signature") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --signature 参数";
+        return false;
+      }
+      out.signature = to_lower_ascii_str(argv[++i]);
     } else if (arg == "--wait-pid") {
       if (i + 1 >= argc || argv[i + 1] == nullptr) {
         error_out = "缺少 --wait-pid 参数";
@@ -1802,12 +2099,6 @@ bool parse_apply_update_args(int argc, const char* const* argv,
         }
       }
       out.wait_pid = static_cast<std::uint32_t>(val);
-    } else if (arg == "--error-file") {
-      if (i + 1 >= argc || argv[i + 1] == nullptr) {
-        error_out = "缺少 --error-file 参数";
-        return false;
-      }
-      out.error_file = deskmate::platform::utf8_to_fs_path(argv[++i]);
     } else {
       error_out = "不支持的参数: " + std::string(arg);
       return false;
@@ -1818,17 +2109,25 @@ bool parse_apply_update_args(int argc, const char* const* argv,
     error_out = "缺少 --apply-update 标志";
     return false;
   }
-  if (out.src_dir.empty() || out.dst_dir.empty()) {
-    error_out = "--src 与 --dst 均不能为空";
+  if (out.zip_path.empty() || out.dst_dir.empty()) {
+    error_out = "--zip 与 --dst 均不能为空";
     return false;
   }
   if (!is_valid_update_version_string(out.version)) {
     error_out = "更新版本号格式无效";
     return false;
   }
-  if (install_locations_match(path_to_utf8(out.src_dir),
+  if (!is_valid_hex_string(out.sha256, 64)) {
+    error_out = "--sha256 必须是 64 位十六进制摘要";
+    return false;
+  }
+  if (!is_valid_hex_string(out.signature, 128)) {
+    error_out = "--signature 必须是 128 位十六进制 Ed25519 签名";
+    return false;
+  }
+  if (install_locations_match(path_to_utf8(out.zip_path),
                               path_to_utf8(out.dst_dir))) {
-    error_out = "--src 与 --dst 不能指向同一目录";
+    error_out = "--zip 与 --dst 不能指向同一路径";
     return false;
   }
   return true;
@@ -2199,24 +2498,91 @@ int run_elevated_apply_update_cli(int argc, char** argv) {
 #ifndef _WIN32
   (void)argc;
   (void)argv;
-  return 1;
+  return 10;
 #else
   ApplyUpdateArgs args;
   std::string err;
   if (!parse_apply_update_args(argc, argv, args, err)) {
-    write_utf8_file_best_effort(args.error_file, err);
-    return 1;
+    return 10;
   }
 
-  const auto fail_apply = [&](const std::string& msg) -> int {
-    write_utf8_file_best_effort(args.error_file, msg);
-    return 1;
-  };
-
+  // 1. Refuse to overwrite any directory other than this executable's own
+  //    canonical parent directory.
+  wchar_t self_buf[MAX_PATH]{};
+  const DWORD self_len = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
+  if (self_len == 0 || self_len >= MAX_PATH) {
+    return 11;
+  }
   std::error_code ec;
-  if (!std::filesystem::is_directory(args.src_dir, ec) ||
-      !std::filesystem::is_directory(args.dst_dir, ec)) {
-    return fail_apply("更新源目录或目标安装目录不存在");
+  const std::filesystem::path self_dir =
+      std::filesystem::weakly_canonical(
+          std::filesystem::path(self_buf, self_len).parent_path(), ec);
+  if (ec || self_dir.empty()) {
+    return 11;
+  }
+  const std::filesystem::path dst_canon =
+      std::filesystem::weakly_canonical(args.dst_dir, ec);
+  if (ec || dst_canon.empty() || !std::filesystem::is_directory(dst_canon, ec) ||
+      !install_locations_match(
+          wide_to_utf8(canonicalize_windows_path_for_match(self_dir.wstring())),
+          wide_to_utf8(canonicalize_windows_path_for_match(dst_canon.wstring())))) {
+    return 11;
+  }
+
+  // 2. Create a fresh staging directory under dst_dir with an explicit
+  //    SYSTEM + Administrators-only protected DACL.
+  const std::filesystem::path stage_dir =
+      dst_canon / (L".dm-update-stage-" +
+                   std::to_wstring(GetCurrentProcessId()) + L"-" +
+                   std::to_wstring(GetTickCount64()));
+  if (!create_admin_only_directory(stage_dir)) {
+    return 12;
+  }
+  struct StageCleanup {
+    std::filesystem::path dir;
+    ~StageCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(dir, rm_ec);
+    }
+  } cleanup{stage_dir};
+
+  // 3. Copy the zip into the restricted staging dir (rejecting reparse points
+  //    and oversized files) and re-verify SHA-256 + Ed25519 BEFORE extracting.
+  const std::filesystem::path staged_zip = stage_dir / L"update.zip";
+  if (!copy_regular_non_reparse_file_bounded(
+          args.zip_path, staged_zip,
+          deskmate::platform::kMaxUpdateArtifactBytes)) {
+    return 13;
+  }
+  std::array<std::uint8_t, 32> actual_hash{};
+  std::uint64_t actual_size = 0;
+  if (!deskmate::platform::sha256_file(wide_to_utf8(staged_zip.wstring()),
+                                       actual_hash, actual_size) ||
+      actual_size == 0 ||
+      actual_size > deskmate::platform::kMaxUpdateArtifactBytes ||
+      deskmate::platform::hex_encode(actual_hash) != args.sha256) {
+    return 13;
+  }
+  const deskmate::platform::UpdateArtifact verified_art{
+      {}, args.sha256, actual_size, args.signature};
+  if (!deskmate::platform::verify_artifact_signature(
+          args.version, kWindowsPlatformKey, verified_art)) {
+    return 13;
+  }
+
+  // 4. Extract inside the restricted staging directory.
+  const std::filesystem::path extract_dir = stage_dir / L"extracted";
+  if (!create_admin_only_directory(extract_dir)) {
+    return 12;
+  }
+  std::string extract_err;
+  if (!extract_zip_archive(staged_zip, extract_dir, extract_err)) {
+    return 14;
+  }
+
+  const std::filesystem::path new_exe = find_extracted_exe(extract_dir);
+  if (new_exe.empty() || !validate_pe_executable(new_exe)) {
+    return 15;
   }
 
   if (args.wait_pid != 0 && args.wait_pid != GetCurrentProcessId()) {
@@ -2227,28 +2593,23 @@ int run_elevated_apply_update_cli(int argc, char** argv) {
     }
   }
 
-  const std::filesystem::path new_exe = find_extracted_exe(args.src_dir);
-  if (new_exe.empty() || !validate_pe_executable(new_exe)) {
-    return fail_apply("更新目录中未找到有效的 桌伴副屏.exe");
-  }
-
   std::filesystem::path target_exe;
   for (const wchar_t* name : {L"桌伴副屏.exe", L"DeskMateHost.exe"}) {
-    const auto cand = args.dst_dir / name;
+    const auto cand = dst_canon / name;
     if (std::filesystem::is_regular_file(cand, ec)) {
       target_exe = cand;
       break;
     }
   }
   if (target_exe.empty()) {
-    return fail_apply("目标目录中未找到已安装的 桌伴副屏.exe");
+    return 16;
   }
 
   std::string swap_err;
-  if (!apply_extracted_update_to_dir(args.src_dir, new_exe, args.dst_dir,
+  if (!apply_extracted_update_to_dir(extract_dir, new_exe, dst_canon,
                                      target_exe, args.version, true,
                                      swap_err)) {
-    return fail_apply(swap_err);
+    return 17;
   }
   return 0;
 #endif

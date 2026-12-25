@@ -477,7 +477,7 @@ struct DeviceSession::Impl final : EndpointCore {
                      std::nullopt);
           if (return_state != SessionState::Paused &&
               negotiated_stream().has_value()) {
-            reset_decoder_stream(negotiated_stream()->video_stream_id);
+            update_decoder_stream(negotiated_stream()->video_stream_id);
           }
           queue_control(ControlOpcode::ProtocolError, 0, message.config_id,
                         {static_cast<std::uint8_t>(failure)}, 0);
@@ -523,6 +523,10 @@ struct DeviceSession::Impl final : EndpointCore {
       // honor the pause on the retained stream instead of failing the session.
       abort_reconfiguration(SessionFailure::UnexpectedMessage, false);
       if (is_terminal()) {
+        return;
+      }
+      if (state() == SessionState::Paused) {
+        queue_control(ControlOpcode::PauseAck, 0, message.config_id, {}, 0);
         return;
       }
     }
@@ -658,14 +662,14 @@ struct DeviceSession::Impl final : EndpointCore {
           NegotiatedStream{committed_profile, committed_config_id, *stream_id};
       released_previous_stream_ = false;
       awaiting_reconfiguration_idr_ = true;
-      reset_decoder_stream(*stream_id);
+      update_decoder_stream(*stream_id);
       reconfiguration_ = ReconfigurationStatus{
           committed_config_id, ReconfigurationPhase::AwaitingFirstIdr,
           std::nullopt, false};
     } else {
       set_negotiated_stream(
           NegotiatedStream{committed_profile, committed_config_id, *stream_id});
-      reset_decoder_stream(*stream_id);
+      update_decoder_stream(*stream_id);
       reconfiguration_ = ReconfigurationStatus{
           committed_config_id, ReconfigurationPhase::AwaitingFirstIdr,
           std::nullopt, false};
@@ -1279,6 +1283,22 @@ struct DeviceSession::Impl final : EndpointCore {
           std::nullopt);
       if (notify_peer) {
         queue_control(ControlOpcode::ProtocolError, 0, failed_config_id,
+                      {static_cast<std::uint8_t>(failure)}, 0);
+      }
+      return;
+    }
+    if (reconfiguration_previous_state_.has_value() &&
+        negotiated_stream().has_value()) {
+      const SessionState rollback_state = *reconfiguration_previous_state_;
+      reconfiguration_previous_state_.reset();
+      const std::uint32_t config_id = negotiated_stream()->config_id;
+      last_failed_config_id_ = config_id;
+      last_failed_reason_ = failure;
+      reconfiguration_ = ReconfigurationStatus{
+          config_id, ReconfigurationPhase::Failed, failure, false};
+      transition(rollback_state, std::nullopt);
+      if (notify_peer) {
+        queue_control(ControlOpcode::ProtocolError, 0, config_id,
                       {static_cast<std::uint8_t>(failure)}, 0);
       }
       return;

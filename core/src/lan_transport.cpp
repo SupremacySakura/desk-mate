@@ -11,6 +11,7 @@ inline constexpr std::uint8_t kMsgTypePairHello = 0x01;
 inline constexpr std::uint8_t kMsgTypePairProof = 0x02;
 inline constexpr std::uint8_t kMsgTypeReconnectHello = 0x03;
 inline constexpr std::uint8_t kMsgTypeReconnectAck = 0x04;
+inline constexpr std::uint8_t kMsgTypeReconnectConfirm = 0x05;
 inline constexpr std::size_t kMaxHandshakeBodyBytes = 1024;
 inline constexpr std::size_t kMaxDeviceNameBytes = 128;
 
@@ -92,13 +93,18 @@ std::array<std::uint8_t, kSha256DigestSize> compute_hello_transcript(
 
 std::vector<std::uint8_t> build_reconnect_client_sig_input(
     std::span<const std::uint8_t, kX25519KeySize> client_eph_pub,
-    std::span<const std::uint8_t, 32> client_nonce) {
-  static constexpr std::string_view kDomain = "DeskMate-LAN-v2-Reconnect-C";
+    std::span<const std::uint8_t, 32> client_nonce,
+    std::uint8_t client_platform,
+    std::string_view client_device_name) {
+  static constexpr std::string_view kDomain = "DeskMate-LAN-v3-Reconnect-C";
   std::vector<std::uint8_t> out;
-  out.reserve(kDomain.size() + 64);
+  out.reserve(kDomain.size() + 64 + 2 + client_device_name.size());
   out.insert(out.end(), kDomain.begin(), kDomain.end());
   out.insert(out.end(), client_eph_pub.begin(), client_eph_pub.end());
   out.insert(out.end(), client_nonce.begin(), client_nonce.end());
+  out.push_back(client_platform);
+  out.push_back(static_cast<std::uint8_t>(client_device_name.size()));
+  out.insert(out.end(), client_device_name.begin(), client_device_name.end());
   return out;
 }
 
@@ -107,16 +113,27 @@ std::vector<std::uint8_t> build_reconnect_host_sig_input(
     std::span<const std::uint8_t, 32> client_nonce,
     std::span<const std::uint8_t, kX25519KeySize> host_eph_pub,
     std::span<const std::uint8_t, 32> host_nonce,
-    std::span<const std::uint8_t, kEd25519PublicKeySize> client_ed25519_pub) {
-  static constexpr std::string_view kDomain = "DeskMate-LAN-v2-Reconnect-H";
+    std::span<const std::uint8_t, kEd25519PublicKeySize> client_ed25519_pub,
+    std::uint8_t client_platform,
+    std::string_view client_device_name,
+    std::uint8_t host_platform,
+    std::string_view host_device_name) {
+  static constexpr std::string_view kDomain = "DeskMate-LAN-v3-Reconnect-H";
   std::vector<std::uint8_t> out;
-  out.reserve(kDomain.size() + 160);
+  out.reserve(kDomain.size() + 160 + 4 + client_device_name.size() +
+              host_device_name.size());
   out.insert(out.end(), kDomain.begin(), kDomain.end());
   out.insert(out.end(), client_eph_pub.begin(), client_eph_pub.end());
   out.insert(out.end(), client_nonce.begin(), client_nonce.end());
   out.insert(out.end(), host_eph_pub.begin(), host_eph_pub.end());
   out.insert(out.end(), host_nonce.begin(), host_nonce.end());
   out.insert(out.end(), client_ed25519_pub.begin(), client_ed25519_pub.end());
+  out.push_back(client_platform);
+  out.push_back(static_cast<std::uint8_t>(client_device_name.size()));
+  out.insert(out.end(), client_device_name.begin(), client_device_name.end());
+  out.push_back(host_platform);
+  out.push_back(static_cast<std::uint8_t>(host_device_name.size()));
+  out.insert(out.end(), host_device_name.begin(), host_device_name.end());
   return out;
 }
 
@@ -126,17 +143,47 @@ std::array<std::uint8_t, kSha256DigestSize> compute_reconnect_transcript(
     std::span<const std::uint8_t, kX25519KeySize> host_eph_pub,
     std::span<const std::uint8_t, 32> host_nonce,
     std::span<const std::uint8_t, kEd25519PublicKeySize> client_ed25519_pub,
-    std::span<const std::uint8_t, kEd25519PublicKeySize> host_ed25519_pub)
-    noexcept {
+    std::span<const std::uint8_t, kEd25519PublicKeySize> host_ed25519_pub,
+    std::uint8_t client_platform,
+    std::string_view client_device_name,
+    std::uint8_t host_platform,
+    std::string_view host_device_name) noexcept {
   Sha256 h;
-  h.update(as_bytes("DeskMate-LAN-v2-Reconnect"));
+  h.update(as_bytes("DeskMate-LAN-v3-Reconnect"));
   h.update(client_eph_pub);
   h.update(client_nonce);
   h.update(host_eph_pub);
   h.update(host_nonce);
   h.update(client_ed25519_pub);
   h.update(host_ed25519_pub);
+  h.update(std::span<const std::uint8_t>(&client_platform, 1));
+  const std::uint8_t client_name_len =
+      static_cast<std::uint8_t>(client_device_name.size());
+  h.update(std::span<const std::uint8_t>(&client_name_len, 1));
+  h.update(as_bytes(client_device_name));
+  h.update(std::span<const std::uint8_t>(&host_platform, 1));
+  const std::uint8_t host_name_len =
+      static_cast<std::uint8_t>(host_device_name.size());
+  h.update(std::span<const std::uint8_t>(&host_name_len, 1));
+  h.update(as_bytes(host_device_name));
   return h.finalize();
+}
+
+std::array<std::uint8_t, kSha256DigestSize> compute_reconnect_confirm_tag(
+    std::span<const std::uint8_t, kX25519KeySize> shared,
+    std::span<const std::uint8_t, kSha256DigestSize> th) noexcept {
+  std::array<std::uint8_t, 32> k_confirm{};
+  (void)hkdf_sha256(th, shared, as_bytes("deskmate-v3-reconnect-confirm"),
+                    k_confirm);
+  static constexpr std::string_view kDomain =
+      "DeskMate-LAN-v3-Reconnect-Confirm";
+  std::vector<std::uint8_t> msg;
+  msg.reserve(kDomain.size() + th.size());
+  msg.insert(msg.end(), kDomain.begin(), kDomain.end());
+  msg.insert(msg.end(), th.begin(), th.end());
+  const auto tag = hmac_sha256(k_confirm, msg);
+  secure_zero(k_confirm.data(), k_confirm.size());
+  return tag;
 }
 
 std::uint64_t saturating_add_u64(std::uint64_t a, std::uint64_t b) noexcept {
@@ -158,6 +205,7 @@ PinAttemptGuard::PinAttemptGuard(deskmate::protocol::MonotonicClock& clock,
       cooldown_ns_(cooldown_ns) {}
 
 bool PinAttemptGuard::is_locked_out() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (!lockout_until_ns_.has_value()) {
     return false;
   }
@@ -165,10 +213,24 @@ bool PinAttemptGuard::is_locked_out() const noexcept {
 }
 
 bool PinAttemptGuard::can_attempt() const noexcept {
-  return !is_locked_out() && !pin_invalidated_;
+  std::lock_guard<std::mutex> lock(mutex_);
+  const bool locked =
+      lockout_until_ns_.has_value() && clock_.now_ns() < *lockout_until_ns_;
+  return !locked && !pin_invalidated_;
+}
+
+bool PinAttemptGuard::pin_invalidated() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pin_invalidated_;
+}
+
+std::uint32_t PinAttemptGuard::failed_attempts() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return failed_attempts_;
 }
 
 std::uint64_t PinAttemptGuard::cooldown_remaining_ns() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (!lockout_until_ns_.has_value()) {
     return 0;
   }
@@ -177,6 +239,7 @@ std::uint64_t PinAttemptGuard::cooldown_remaining_ns() const noexcept {
 }
 
 bool PinAttemptGuard::record_failure() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
   ++failed_attempts_;
   if (failed_attempts_ >= max_failures_) {
     pin_invalidated_ = true;
@@ -187,12 +250,14 @@ bool PinAttemptGuard::record_failure() noexcept {
 }
 
 void PinAttemptGuard::record_success() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
   failed_attempts_ = 0;
   pin_invalidated_ = false;
   lockout_until_ns_.reset();
 }
 
 void PinAttemptGuard::reset_for_new_pin() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
   failed_attempts_ = 0;
   pin_invalidated_ = false;
   if (lockout_until_ns_.has_value() && clock_.now_ns() >= *lockout_until_ns_) {
@@ -208,6 +273,18 @@ LanSessionKeys::~LanSessionKeys() noexcept {
   secure_zero(k_udp_video.data(), k_udp_video.size());
 }
 
+// --- LanHandshakeConfig ---
+
+LanHandshakeConfig::~LanHandshakeConfig() noexcept {
+  secure_zero(ed25519_seed.data(), ed25519_seed.size());
+  secure_zero(ephemeral_x25519_private.data(),
+              ephemeral_x25519_private.size());
+  secure_zero(qr_token.data(), qr_token.size());
+  if (!pin.empty()) {
+    secure_zero(pin.data(), pin.size());
+  }
+}
+
 // --- LanHandshake ---
 
 LanHandshake::LanHandshake(deskmate::protocol::ByteIo& io,
@@ -215,24 +292,43 @@ LanHandshake::LanHandshake(deskmate::protocol::ByteIo& io,
     : io_(io), config_(std::move(config)) {}
 
 LanHandshake::~LanHandshake() noexcept {
-  secure_zero(config_.ed25519_seed.data(), config_.ed25519_seed.size());
-  secure_zero(config_.ephemeral_x25519_private.data(),
-              config_.ephemeral_x25519_private.size());
-  secure_zero(config_.qr_token.data(), config_.qr_token.size());
-  if (!config_.pin.empty()) {
-    secure_zero(config_.pin.data(), config_.pin.size());
-  }
   secure_zero(shared_secret_.data(), shared_secret_.size());
   secure_zero(k_auth_.data(), k_auth_.size());
+  secure_zero(expected_confirm_tag_.data(), expected_confirm_tag_.size());
+  pending_reconnect_peer_.reset();
+}
+
+void LanHandshake::abort(LanHandshakeError err) noexcept {
+  if (state_ == LanHandshakeState::InProgress) {
+    fail(err);
+  }
+}
+
+void LanHandshake::cancel_pin_session() noexcept {
+  pin_attempt_settled_ = true;
+  if (state_ == LanHandshakeState::InProgress) {
+    fail(LanHandshakeError::AuthenticationFailed);
+  }
 }
 
 void LanHandshake::fail(LanHandshakeError err) noexcept {
+  if (config_.role == LanHandshakeRole::Host &&
+      config_.mode == LanHandshakeMode::FirstPairPin &&
+      config_.pin_guard != nullptr && host_pair_hello_sent_ &&
+      !pin_attempt_settled_) {
+    pin_attempt_settled_ = true;
+    if (err != LanHandshakeError::PinLockedOut) {
+      config_.pin_guard->record_failure();
+    }
+  }
   state_ = LanHandshakeState::Failed;
   error_ = err;
   step_ = Step::Done;
   tx_buf_.clear();
   tx_offset_ = 0;
   rx_buf_.clear();
+  secure_zero(expected_confirm_tag_.data(), expected_confirm_tag_.size());
+  pending_reconnect_peer_.reset();
   pending_result_.reset();
 }
 
@@ -371,8 +467,11 @@ void LanHandshake::begin_first_pair_device() {
 }
 
 void LanHandshake::begin_reconnect_device() {
-  const auto sig_input =
-      build_reconnect_client_sig_input(local_eph_pub_, config_.random_nonce);
+  const auto local_platform_byte =
+      static_cast<std::uint8_t>(config_.platform);
+  const auto sig_input = build_reconnect_client_sig_input(
+      local_eph_pub_, config_.random_nonce, local_platform_byte,
+      config_.device_name);
   std::array<std::uint8_t, kEd25519SignatureSize> sig{};
   ed25519_sign(config_.ed25519_seed, config_.ed25519_public, sig_input, sig);
 
@@ -385,7 +484,7 @@ void LanHandshake::begin_reconnect_device() {
   body.insert(body.end(), config_.ed25519_public.begin(),
               config_.ed25519_public.end());
   body.insert(body.end(), sig.begin(), sig.end());
-  body.push_back(static_cast<std::uint8_t>(config_.platform));
+  body.push_back(local_platform_byte);
   body.push_back(static_cast<std::uint8_t>(config_.device_name.size()));
   body.insert(body.end(), config_.device_name.begin(),
               config_.device_name.end());
@@ -459,50 +558,7 @@ void LanHandshake::derive_session_keys(
   step_ = Step::Done;
 }
 
-void LanHandshake::handle_first_pair_hello(std::span<const std::uint8_t> body) {
-  if (body.size() != 66 || body[0] != kLanHandshakeVersion) {
-    fail(LanHandshakeError::MalformedMessage);
-    return;
-  }
-  if (body[1] != static_cast<std::uint8_t>(config_.mode)) {
-    fail(LanHandshakeError::ModeMismatch);
-    return;
-  }
-  std::memcpy(peer_eph_pub_.data(), body.data() + 2, 32);
-  std::memcpy(peer_nonce_.data(), body.data() + 34, 32);
-
-  if (!x25519(config_.ephemeral_x25519_private, peer_eph_pub_,
-              shared_secret_)) {
-    fail(LanHandshakeError::KeyExchangeFailed);
-    return;
-  }
-
-  if (config_.role == LanHandshakeRole::Host) {
-    // Reply with Host Hello first.
-    std::vector<std::uint8_t> hello;
-    hello.reserve(66);
-    hello.push_back(kLanHandshakeVersion);
-    hello.push_back(static_cast<std::uint8_t>(config_.mode));
-    hello.insert(hello.end(), local_eph_pub_.begin(), local_eph_pub_.end());
-    hello.insert(hello.end(), config_.random_nonce.begin(),
-                 config_.random_nonce.end());
-    if (!queue_frame(kMsgTypePairHello, hello)) {
-      return;
-    }
-    th1_ = compute_hello_transcript(config_.mode, peer_eph_pub_, peer_nonce_,
-                                    local_eph_pub_, config_.random_nonce);
-  } else {
-    th1_ = compute_hello_transcript(config_.mode, local_eph_pub_,
-                                    config_.random_nonce, peer_eph_pub_,
-                                    peer_nonce_);
-  }
-
-  if (!compute_first_pair_k_auth(shared_secret_, th1_, k_auth_)) {
-    fail(LanHandshakeError::AuthenticationFailed);
-    return;
-  }
-
-  // Construct & encrypt our PairProof.
+bool LanHandshake::queue_local_pair_proof() {
   const auto sig_input = build_proof_sig_input(config_.role, th1_);
   std::array<std::uint8_t, kEd25519SignatureSize> sig{};
   ed25519_sign(config_.ed25519_seed, config_.ed25519_public, sig_input, sig);
@@ -526,17 +582,79 @@ void LanHandshake::handle_first_pair_hello(std::span<const std::uint8_t> body) {
                                                   kAeadTagSize));
   secure_zero(plain.data(), plain.size());
 
-  if (!queue_frame(kMsgTypePairProof, wire_proof)) {
+  return queue_frame(kMsgTypePairProof, wire_proof);
+}
+
+void LanHandshake::handle_first_pair_hello(std::span<const std::uint8_t> body) {
+  if (body.size() != 66 || body[0] != kLanHandshakeVersion) {
+    fail(LanHandshakeError::MalformedMessage);
+    return;
+  }
+  if (body[1] != static_cast<std::uint8_t>(config_.mode)) {
+    fail(LanHandshakeError::ModeMismatch);
+    return;
+  }
+  std::memcpy(peer_eph_pub_.data(), body.data() + 2, 32);
+  std::memcpy(peer_nonce_.data(), body.data() + 34, 32);
+
+  if (!x25519(config_.ephemeral_x25519_private, peer_eph_pub_,
+              shared_secret_)) {
+    fail(LanHandshakeError::KeyExchangeFailed);
+    return;
+  }
+
+  if (config_.role == LanHandshakeRole::Host) {
+    // Reply with Host Hello ONLY. Defer PBKDF2, k_auth_, and Host PairProof
+    // until Client proves knowledge of the PIN/QR token first.
+    std::vector<std::uint8_t> hello;
+    hello.reserve(66);
+    hello.push_back(kLanHandshakeVersion);
+    hello.push_back(static_cast<std::uint8_t>(config_.mode));
+    hello.insert(hello.end(), local_eph_pub_.begin(), local_eph_pub_.end());
+    hello.insert(hello.end(), config_.random_nonce.begin(),
+                 config_.random_nonce.end());
+    if (!queue_frame(kMsgTypePairHello, hello)) {
+      return;
+    }
+    th1_ = compute_hello_transcript(config_.mode, peer_eph_pub_, peer_nonce_,
+                                    local_eph_pub_, config_.random_nonce);
+    host_pair_hello_sent_ = true;
+    step_ = Step::WaitPeerProof;
+    return;
+  }
+
+  th1_ = compute_hello_transcript(config_.mode, local_eph_pub_,
+                                  config_.random_nonce, peer_eph_pub_,
+                                  peer_nonce_);
+  if (!compute_first_pair_k_auth(shared_secret_, th1_, k_auth_)) {
+    fail(LanHandshakeError::AuthenticationFailed);
+    return;
+  }
+  if (!queue_local_pair_proof()) {
     return;
   }
   step_ = Step::WaitPeerProof;
 }
 
 void LanHandshake::handle_first_pair_proof(std::span<const std::uint8_t> body) {
-  if (body.size() < kAeadTagSize + 98u) {
+  if (config_.role == LanHandshakeRole::Host &&
+      config_.mode == LanHandshakeMode::FirstPairPin &&
+      config_.pin_guard != nullptr && !config_.pin_guard->can_attempt()) {
+    fail(LanHandshakeError::PinLockedOut);
+    return;
+  }
+  if (body.size() < kAeadTagSize + 98u ||
+      body.size() > kAeadTagSize + 98u + kMaxDeviceNameBytes) {
     fail(LanHandshakeError::MalformedMessage);
     return;
   }
+  if (config_.role == LanHandshakeRole::Host) {
+    if (!compute_first_pair_k_auth(shared_secret_, th1_, k_auth_)) {
+      fail(LanHandshakeError::AuthenticationFailed);
+      return;
+    }
+  }
+
   const std::size_t plain_len = body.size() - kAeadTagSize;
   std::vector<std::uint8_t> plain(plain_len);
   const LanHandshakeRole peer_role = (config_.role == LanHandshakeRole::Host)
@@ -547,10 +665,6 @@ void LanHandshake::handle_first_pair_proof(std::span<const std::uint8_t> body) {
                  std::span<const std::uint8_t, kAeadTagSize>(body.data(),
                                                              kAeadTagSize),
                  plain)) {
-    if (config_.mode == LanHandshakeMode::FirstPairPin &&
-        config_.pin_guard != nullptr) {
-      config_.pin_guard->record_failure();
-    }
     fail(LanHandshakeError::AuthenticationFailed);
     return;
   }
@@ -573,17 +687,19 @@ void LanHandshake::handle_first_pair_proof(std::span<const std::uint8_t> body) {
 
   const auto sig_input = build_proof_sig_input(peer_role, th1_);
   if (!ed25519_verify(peer_ed_pub, sig_input, peer_sig)) {
-    if (config_.mode == LanHandshakeMode::FirstPairPin &&
-        config_.pin_guard != nullptr) {
-      config_.pin_guard->record_failure();
-    }
     fail(LanHandshakeError::AuthenticationFailed);
     return;
   }
 
-  if (config_.mode == LanHandshakeMode::FirstPairPin &&
-      config_.pin_guard != nullptr) {
-    config_.pin_guard->record_success();
+  if (config_.role == LanHandshakeRole::Host) {
+    if (config_.mode == LanHandshakeMode::FirstPairPin &&
+        config_.pin_guard != nullptr) {
+      config_.pin_guard->record_success();
+      pin_attempt_settled_ = true;
+    }
+    if (!queue_local_pair_proof()) {
+      return;
+    }
   }
 
   Sha256 th2_hash;
@@ -617,8 +733,9 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
   std::array<std::uint8_t, kEd25519SignatureSize> client_sig{};
   std::memcpy(client_ed_pub.data(), body.data() + 65, 32);
   std::memcpy(client_sig.data(), body.data() + 97, 64);
+  const std::uint8_t client_platform_byte = body[161];
   const auto peer_platform =
-      deskmate::protocol::decode_client_platform(body[161]);
+      deskmate::protocol::decode_client_platform(client_platform_byte);
   const std::size_t name_len = body[162];
   if (name_len > kMaxDeviceNameBytes || 163u + name_len != body.size()) {
     fail(LanHandshakeError::MalformedMessage);
@@ -631,8 +748,8 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
     fail(LanHandshakeError::UntrustedPeer);
     return;
   }
-  const auto client_sig_input =
-      build_reconnect_client_sig_input(peer_eph_pub_, peer_nonce_);
+  const auto client_sig_input = build_reconnect_client_sig_input(
+      peer_eph_pub_, peer_nonce_, client_platform_byte, peer_name);
   if (!ed25519_verify(client_ed_pub, client_sig_input, client_sig)) {
     fail(LanHandshakeError::AuthenticationFailed);
     return;
@@ -643,9 +760,11 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
     return;
   }
 
+  const auto host_platform_byte = static_cast<std::uint8_t>(config_.platform);
   const auto host_sig_input = build_reconnect_host_sig_input(
       peer_eph_pub_, peer_nonce_, local_eph_pub_, config_.random_nonce,
-      client_ed_pub);
+      client_ed_pub, client_platform_byte, peer_name, host_platform_byte,
+      config_.device_name);
   std::array<std::uint8_t, kEd25519SignatureSize> host_sig{};
   ed25519_sign(config_.ed25519_seed, config_.ed25519_public, host_sig_input,
                host_sig);
@@ -659,7 +778,7 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
   ack.insert(ack.end(), config_.ed25519_public.begin(),
              config_.ed25519_public.end());
   ack.insert(ack.end(), host_sig.begin(), host_sig.end());
-  ack.push_back(static_cast<std::uint8_t>(config_.platform));
+  ack.push_back(host_platform_byte);
   ack.push_back(static_cast<std::uint8_t>(config_.device_name.size()));
   ack.insert(ack.end(), config_.device_name.begin(), config_.device_name.end());
 
@@ -667,17 +786,20 @@ void LanHandshake::handle_reconnect_hello(std::span<const std::uint8_t> body) {
     return;
   }
 
-  const auto th = compute_reconnect_transcript(
+  pending_reconnect_th_ = compute_reconnect_transcript(
       peer_eph_pub_, peer_nonce_, local_eph_pub_, config_.random_nonce,
-      client_ed_pub, config_.ed25519_public);
+      client_ed_pub, config_.ed25519_public, client_platform_byte, peer_name,
+      host_platform_byte, config_.device_name);
+  expected_confirm_tag_ =
+      compute_reconnect_confirm_tag(shared_secret_, pending_reconnect_th_);
 
   LanPeerIdentity peer;
   peer.ed25519_public = client_ed_pub;
   peer.fingerprint = compute_device_fingerprint(client_ed_pub);
   peer.device_name = std::move(peer_name);
   peer.platform = peer_platform;
-
-  derive_session_keys(shared_secret_, th, std::move(peer));
+  pending_reconnect_peer_ = std::move(peer);
+  step_ = Step::WaitReconnectConfirm;
 }
 
 void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
@@ -691,8 +813,9 @@ void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
   std::array<std::uint8_t, kEd25519SignatureSize> host_sig{};
   std::memcpy(host_ed_pub.data(), body.data() + 65, 32);
   std::memcpy(host_sig.data(), body.data() + 97, 64);
+  const std::uint8_t host_platform_byte = body[161];
   const auto peer_platform =
-      deskmate::protocol::decode_client_platform(body[161]);
+      deskmate::protocol::decode_client_platform(host_platform_byte);
   const std::size_t name_len = body[162];
   if (name_len > kMaxDeviceNameBytes || 163u + name_len != body.size()) {
     fail(LanHandshakeError::MalformedMessage);
@@ -705,9 +828,12 @@ void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
     fail(LanHandshakeError::UntrustedPeer);
     return;
   }
+  const auto client_platform_byte =
+      static_cast<std::uint8_t>(config_.platform);
   const auto host_sig_input = build_reconnect_host_sig_input(
       local_eph_pub_, config_.random_nonce, peer_eph_pub_, peer_nonce_,
-      config_.ed25519_public);
+      config_.ed25519_public, client_platform_byte, config_.device_name,
+      host_platform_byte, peer_name);
   if (!ed25519_verify(host_ed_pub, host_sig_input, host_sig)) {
     fail(LanHandshakeError::AuthenticationFailed);
     return;
@@ -720,7 +846,16 @@ void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
 
   const auto th = compute_reconnect_transcript(
       local_eph_pub_, config_.random_nonce, peer_eph_pub_, peer_nonce_,
-      config_.ed25519_public, host_ed_pub);
+      config_.ed25519_public, host_ed_pub, client_platform_byte,
+      config_.device_name, host_platform_byte, peer_name);
+  const auto confirm_tag = compute_reconnect_confirm_tag(shared_secret_, th);
+
+  std::array<std::uint8_t, 1u + kSha256DigestSize> confirm{};
+  confirm[0] = kLanHandshakeVersion;
+  std::memcpy(confirm.data() + 1, confirm_tag.data(), confirm_tag.size());
+  if (!queue_frame(kMsgTypeReconnectConfirm, confirm)) {
+    return;
+  }
 
   LanPeerIdentity peer;
   peer.ed25519_public = host_ed_pub;
@@ -729,6 +864,26 @@ void LanHandshake::handle_reconnect_ack(std::span<const std::uint8_t> body) {
   peer.platform = peer_platform;
 
   derive_session_keys(shared_secret_, th, std::move(peer));
+}
+
+void LanHandshake::handle_reconnect_confirm(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != 1u + kSha256DigestSize ||
+      body[0] != kLanHandshakeVersion ||
+      !pending_reconnect_peer_.has_value()) {
+    fail(LanHandshakeError::MalformedMessage);
+    return;
+  }
+  const bool ok = constant_time_equal(body.subspan(1, kSha256DigestSize),
+                                      expected_confirm_tag_);
+  secure_zero(expected_confirm_tag_.data(), expected_confirm_tag_.size());
+  if (!ok) {
+    fail(LanHandshakeError::AuthenticationFailed);
+    return;
+  }
+  LanPeerIdentity peer = std::move(*pending_reconnect_peer_);
+  pending_reconnect_peer_.reset();
+  derive_session_keys(shared_secret_, pending_reconnect_th_, std::move(peer));
 }
 
 void LanHandshake::pump() {
@@ -783,6 +938,13 @@ void LanHandshake::pump() {
           return;
         }
         handle_reconnect_ack(body);
+        break;
+      case Step::WaitReconnectConfirm:
+        if (msg_type != kMsgTypeReconnectConfirm) {
+          fail(LanHandshakeError::MalformedMessage);
+          return;
+        }
+        handle_reconnect_confirm(body);
         break;
       case Step::FlushFinalTx:
       case Step::Idle:

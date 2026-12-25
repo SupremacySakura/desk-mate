@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <pwd.h>
 #include <sstream>
 #include <unistd.h>
 
@@ -682,11 +683,17 @@ void lan_worker_main(DMBridge *bridge) {
 
 std::string default_lan_trust_store_path() {
   const char *home = std::getenv("HOME");
+  if (home == nullptr || home[0] == '\0') {
+    if (struct passwd *pw = ::getpwuid(::getuid());
+        pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] != '\0') {
+      home = pw->pw_dir;
+    }
+  }
   if (home != nullptr && home[0] != '\0') {
     return std::string(home) +
            "/Library/Application Support/DeskMate/lan_trust.json";
   }
-  return "/tmp/deskmate_lan_trust.json";
+  return {};
 }
 
 void start_lan_services(DMBridge *bridge) {

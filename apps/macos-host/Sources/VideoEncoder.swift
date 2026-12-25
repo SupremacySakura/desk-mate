@@ -1278,20 +1278,6 @@ final class VideoEncoderCore {
             throw EncoderError.invalidSample("empty block buffer")
         }
 
-        var payload = Data(count: totalLength)
-        let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
-            guard let base = raw.baseAddress else { return -1 }
-            return CMBlockBufferCopyDataBytes(
-                dataBuffer,
-                atOffset: 0,
-                dataLength: totalLength,
-                destination: base
-            )
-        }
-        guard copyStatus == noErr else {
-            throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
-        }
-
         let keyframe = isKeyFrame(sampleBuffer)
 
         lock.lock()
@@ -1315,13 +1301,67 @@ final class VideoEncoderCore {
         let currentNALLength = nalUnitHeaderLength
         lock.unlock()
 
-        let annexB = try AnnexB.convertLengthPrefixed(payload, nalUnitHeaderLength: currentNALLength)
-        var out = Data()
-        out.reserveCapacity(header.count + annexB.count)
-        if keyframe {
-            out.append(header)
+        let prefix: Data? = keyframe ? header : nil
+        let out: Data
+        if CMBlockBufferIsRangeContiguous(dataBuffer, atOffset: 0, length: totalLength) {
+            var lengthAtOffset = 0
+            var pointerTotalLength = 0
+            var dataPointer: UnsafeMutablePointer<CChar>?
+            let ptrStatus = CMBlockBufferGetDataPointer(
+                dataBuffer,
+                atOffset: 0,
+                lengthAtOffsetOut: &lengthAtOffset,
+                totalLengthOut: &pointerTotalLength,
+                dataPointerOut: &dataPointer
+            )
+            if ptrStatus == noErr, let dataPointer, lengthAtOffset >= totalLength {
+                let rawBytes = UnsafeRawPointer(dataPointer).assumingMemoryBound(to: UInt8.self)
+                let buffer = UnsafeBufferPointer(start: rawBytes, count: totalLength)
+                out = try AnnexB.convertLengthPrefixed(
+                    bytes: buffer,
+                    nalUnitHeaderLength: currentNALLength,
+                    prefix: prefix
+                )
+            } else {
+                var payload = Data(count: totalLength)
+                let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(
+                        dataBuffer,
+                        atOffset: 0,
+                        dataLength: totalLength,
+                        destination: base
+                    )
+                }
+                guard copyStatus == noErr else {
+                    throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
+                }
+                out = try AnnexB.convertLengthPrefixed(
+                    payload,
+                    nalUnitHeaderLength: currentNALLength,
+                    prefix: prefix
+                )
+            }
+        } else {
+            var payload = Data(count: totalLength)
+            let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(
+                    dataBuffer,
+                    atOffset: 0,
+                    dataLength: totalLength,
+                    destination: base
+                )
+            }
+            guard copyStatus == noErr else {
+                throw EncoderError.invalidSample("CMBlockBufferCopyDataBytes returned \(copyStatus)")
+            }
+            out = try AnnexB.convertLengthPrefixed(
+                payload,
+                nalUnitHeaderLength: currentNALLength,
+                prefix: prefix
+            )
         }
-        out.append(annexB)
 
         let outputPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let outputUptime = ProcessInfo.processInfo.systemUptime

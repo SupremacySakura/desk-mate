@@ -404,6 +404,53 @@ struct MultiFingerGestureTestMain {
             assertTrue(openedAppArgs == [[], ["2"]], "Disabled IDs 32/33 still fall back to Mission Control.app public API")
         }
 
+        // 10. Regression: huge finite InputKind::Scroll must not trap with Int32 overflow,
+        // and hostPointerSpeedGain must scale trackpad pointer delta.
+        do {
+            let sink = RecordingTouchSink()
+            let engine = TouchInputEngine(sink: sink, mode: .compatibleGestures)
+            let bounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+            let hugeScroll = DMInputEventValue(
+                kind: .scroll,
+                pointerID: 0,
+                flags: 0,
+                x: 0.5,
+                y: 0.5,
+                dx: -1e6,
+                dy: 1e6,
+                keycode: 0,
+                timestampUs: 1000
+            )
+            _ = engine.process(hugeScroll, displayBounds: bounds, now: 0.001)
+            let infScroll = DMInputEventValue(
+                kind: .scroll,
+                pointerID: 0,
+                flags: 0,
+                x: 0.5,
+                y: 0.5,
+                dx: .infinity,
+                dy: -.infinity,
+                keycode: 0,
+                timestampUs: 2000
+            )
+            _ = engine.process(infScroll, displayBounds: bounds, now: 0.002)
+
+            func measureTrackpadDelta(gain: Double) -> CGFloat {
+                let s = RecordingTouchSink()
+                s.cursor = CGPoint(x: 200, y: 200)
+                let e = TouchInputEngine(sink: s, mode: .compatibleGestures, hostPointerSpeedGain: gain)
+                sendFrame(e, bounds: bounds, kind: .touchDown, points: [(0, 0.2, 0.2)], tUs: 10_000, trackpadSurface: true)
+                sendFrame(e, bounds: bounds, kind: .touchMove, points: [(0, 0.24, 0.2)], tUs: 20_000, trackpadSurface: true)
+                sendFrame(e, bounds: bounds, kind: .touchMove, points: [(0, 0.28, 0.2)], tUs: 30_000, trackpadSurface: true)
+                return s.cursor.x - 200
+            }
+            let dHalf = measureTrackpadDelta(gain: 0.5)
+            let dOne = measureTrackpadDelta(gain: 1.0)
+            let dTwo = measureTrackpadDelta(gain: 2.0)
+            assertTrue(dHalf > 0 && dOne > dHalf && dTwo > dOne,
+                       "hostPointerSpeedGain must scale pointer delta (0.5x=\(dHalf), 1.0x=\(dOne), 2.0x=\(dTwo))")
+        }
+
         print("PASS macOS multi-finger gesture router & 4-finger Mission Control tests")
     }
 }

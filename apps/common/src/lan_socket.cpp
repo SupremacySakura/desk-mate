@@ -16,6 +16,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <iphlpapi.h>
 #include <bcrypt.h>
 #else
@@ -991,12 +992,13 @@ TcpByteIo::TcpByteIo(NativeSocketHandle fd, std::string peer_ip,
 TcpByteIo::~TcpByteIo() noexcept { close(); }
 
 TcpByteIo::TcpByteIo(TcpByteIo&& other) noexcept
-    : fd_(other.fd_),
-      peer_ip_(std::move(other.peer_ip_)),
+    : peer_ip_(std::move(other.peer_ip_)),
       peer_port_(other.peer_port_),
       cancelled_(other.cancelled_.load(std::memory_order_relaxed)),
       rx_bytes_(other.rx_bytes_.load(std::memory_order_relaxed)),
       tx_bytes_(other.tx_bytes_.load(std::memory_order_relaxed)) {
+  std::lock_guard<std::mutex> lock(other.fd_mutex_);
+  fd_ = other.fd_;
   other.fd_ = kInvalidNativeSocket;
   other.peer_port_ = 0;
   other.cancelled_.store(false, std::memory_order_relaxed);
@@ -1006,21 +1008,28 @@ TcpByteIo::TcpByteIo(TcpByteIo&& other) noexcept
 
 TcpByteIo& TcpByteIo::operator=(TcpByteIo&& other) noexcept {
   if (this != &other) {
-    close();
-    fd_ = other.fd_;
-    peer_ip_ = std::move(other.peer_ip_);
-    peer_port_ = other.peer_port_;
-    cancelled_.store(other.cancelled_.load(std::memory_order_relaxed),
-                     std::memory_order_relaxed);
-    rx_bytes_.store(other.rx_bytes_.load(std::memory_order_relaxed),
-                    std::memory_order_relaxed);
-    tx_bytes_.store(other.tx_bytes_.load(std::memory_order_relaxed),
-                    std::memory_order_relaxed);
-    other.fd_ = kInvalidNativeSocket;
-    other.peer_port_ = 0;
-    other.cancelled_.store(false, std::memory_order_relaxed);
-    other.rx_bytes_.store(0, std::memory_order_relaxed);
-    other.tx_bytes_.store(0, std::memory_order_relaxed);
+    NativeSocketHandle old_fd = kInvalidNativeSocket;
+    {
+      std::scoped_lock lock(fd_mutex_, other.fd_mutex_);
+      old_fd = fd_;
+      fd_ = other.fd_;
+      other.fd_ = kInvalidNativeSocket;
+      peer_ip_ = std::move(other.peer_ip_);
+      peer_port_ = other.peer_port_;
+      other.peer_port_ = 0;
+      cancelled_.store(other.cancelled_.load(std::memory_order_relaxed),
+                       std::memory_order_relaxed);
+      rx_bytes_.store(other.rx_bytes_.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+      tx_bytes_.store(other.tx_bytes_.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
+      other.cancelled_.store(false, std::memory_order_relaxed);
+      other.rx_bytes_.store(0, std::memory_order_relaxed);
+      other.tx_bytes_.store(0, std::memory_order_relaxed);
+    }
+    if (old_fd != kInvalidNativeSocket) {
+      close_native_socket(old_fd);
+    }
   }
   return *this;
 }
@@ -1295,8 +1304,9 @@ bool TcpByteIo::connect(
 
 deskmate::protocol::IoResult TcpByteIo::read(
     std::span<std::uint8_t> destination) {
+  const NativeSocketHandle fd = native_handle();
   if (cancelled_.load(std::memory_order_acquire) ||
-      fd_ == kInvalidNativeSocket) {
+      fd == kInvalidNativeSocket) {
     return {deskmate::protocol::IoStatus::Closed, 0};
   }
   if (destination.empty()) {
@@ -1307,11 +1317,11 @@ deskmate::protocol::IoResult TcpByteIo::read(
 #if defined(_WIN32)
     const int to_read = static_cast<int>(
         std::min<std::size_t>(destination.size(), 1024U * 1024U));
-    const int n = ::recv(static_cast<SOCKET>(fd_),
+    const int n = ::recv(static_cast<SOCKET>(fd),
                          reinterpret_cast<char*>(destination.data()), to_read,
                          0);
 #else
-    const ssize_t n = ::recv(fd_, destination.data(), destination.size(), 0);
+    const ssize_t n = ::recv(fd, destination.data(), destination.size(), 0);
 #endif
     if (n > 0) {
       rx_bytes_.fetch_add(static_cast<std::uint64_t>(n),
@@ -1336,8 +1346,9 @@ deskmate::protocol::IoResult TcpByteIo::read(
 
 deskmate::protocol::IoResult TcpByteIo::write(
     std::span<const std::uint8_t> source) {
+  const NativeSocketHandle fd = native_handle();
   if (cancelled_.load(std::memory_order_acquire) ||
-      fd_ == kInvalidNativeSocket) {
+      fd == kInvalidNativeSocket) {
     return {deskmate::protocol::IoStatus::Closed, 0};
   }
   if (source.empty()) {
@@ -1348,13 +1359,13 @@ deskmate::protocol::IoResult TcpByteIo::write(
 #if defined(_WIN32)
     const int to_send = static_cast<int>(
         std::min<std::size_t>(source.size(), 1024U * 1024U));
-    const int n = ::send(static_cast<SOCKET>(fd_),
+    const int n = ::send(static_cast<SOCKET>(fd),
                          reinterpret_cast<const char*>(source.data()), to_send,
                          0);
 #elif defined(MSG_NOSIGNAL)
-    const ssize_t n = ::send(fd_, source.data(), source.size(), MSG_NOSIGNAL);
+    const ssize_t n = ::send(fd, source.data(), source.size(), MSG_NOSIGNAL);
 #else
-    const ssize_t n = ::send(fd_, source.data(), source.size(), 0);
+    const ssize_t n = ::send(fd, source.data(), source.size(), 0);
 #endif
     if (n > 0) {
       tx_bytes_.fetch_add(static_cast<std::uint64_t>(n),
@@ -1389,6 +1400,7 @@ void shutdown_native_socket_for_interrupt(NativeSocketHandle fd) noexcept {
 
 void TcpByteIo::shutdown_for_interrupt() noexcept {
   cancelled_.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(fd_mutex_);
   shutdown_native_socket_for_interrupt(fd_);
 }
 
@@ -1398,11 +1410,26 @@ void TcpByteIo::cancel() {
 
 void TcpByteIo::close() noexcept {
   cancelled_.store(true, std::memory_order_release);
-  if (fd_ != kInvalidNativeSocket) {
-    close_native_socket(fd_);
+  NativeSocketHandle fd_to_close = kInvalidNativeSocket;
+  {
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    fd_to_close = fd_;
     fd_ = kInvalidNativeSocket;
+    peer_port_ = 0;
   }
-  peer_port_ = 0;
+  if (fd_to_close != kInvalidNativeSocket) {
+    close_native_socket(fd_to_close);
+  }
+}
+
+bool TcpByteIo::is_open() const noexcept {
+  std::lock_guard<std::mutex> lock(fd_mutex_);
+  return fd_ != kInvalidNativeSocket;
+}
+
+NativeSocketHandle TcpByteIo::native_handle() const noexcept {
+  std::lock_guard<std::mutex> lock(fd_mutex_);
+  return fd_;
 }
 
 // --- TcpListener ---
@@ -1444,7 +1471,7 @@ bool TcpListener::listen(std::uint16_t port, std::string_view bind_ip,
   }
   const NativeSocketHandle fd = static_cast<NativeSocketHandle>(s);
   int one = 1;
-  (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+  (void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                      reinterpret_cast<const char*>(&one), sizeof(one));
 #else
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1581,12 +1608,18 @@ bool UdpSocket::bind(std::uint16_t port, bool allow_broadcast,
   }
   const NativeSocketHandle fd = static_cast<NativeSocketHandle>(s);
   int one = 1;
-  (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
-                     reinterpret_cast<const char*>(&one), sizeof(one));
+  (void)::setsockopt(
+      s, SOL_SOCKET,
+      allow_broadcast ? SO_REUSEADDR : SO_EXCLUSIVEADDRUSE,
+      reinterpret_cast<const char*>(&one), sizeof(one));
   if (allow_broadcast) {
     (void)::setsockopt(s, SOL_SOCKET, SO_BROADCAST,
                        reinterpret_cast<const char*>(&one), sizeof(one));
   }
+  BOOL new_behavior = FALSE;
+  DWORD bytes_returned = 0;
+  (void)::WSAIoctl(s, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
+                   nullptr, 0, &bytes_returned, nullptr, nullptr);
 #else
   const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
@@ -1758,6 +1791,11 @@ deskmate::protocol::IoResult UdpSocket::recv_from(
     if (is_interrupted_error()) {
       continue;
     }
+#if defined(_WIN32)
+    if (::WSAGetLastError() == WSAECONNRESET) {
+      continue;
+    }
+#endif
     if (is_would_block_error()) {
       return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }

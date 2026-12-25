@@ -7,6 +7,13 @@ enum UpdateConfig {
         "https://github.com/SupremacySakura/desk-mate/releases/latest/download/update-manifest.json"
     static let defaultReleasesURLString =
         "https://github.com/SupremacySakura/desk-mate/releases/latest"
+    static let allowedReleasesURLPrefix =
+        "https://github.com/SupremacySakura/desk-mate/releases/"
+    static let allowedArtifactHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
     static let publicKeyHex =
         "4a4128a91fed00f0bb0f5f157e56f8fae6749b4575dff2d21bdc8546e0d98391"
     static let maxArtifactBytes: UInt64 = 256 * 1024 * 1024
@@ -125,6 +132,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var downloadSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
     private var downloadContinuation: CheckedContinuation<URL, Error>?
+    private var expectedDownloadLimit: UInt64 = UpdateConfig.maxArtifactBytes
+    private var downloadCancelledForSize = false
     private var lastProgressPublish = Date.distantPast
 
     override init() {
@@ -136,7 +145,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         } else {
             state.autoCheckEnabled = true
         }
-        state.mirrorPrefix = UserDefaults.standard.string(forKey: Self.mirrorPrefixPref) ?? ""
+        let savedMirror = UserDefaults.standard.string(forKey: Self.mirrorPrefixPref) ?? ""
+        state.mirrorPrefix = Self.isValidMirrorPrefix(savedMirror) ? savedMirror.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     func snapshot() -> UpdateStateSnapshot {
@@ -158,8 +168,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     func setMirrorPrefix(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(trimmed, forKey: Self.mirrorPrefixPref)
-        mutateState { $0.mirrorPrefix = trimmed }
+        let sanitized = (trimmed.isEmpty || Self.isValidMirrorPrefix(trimmed)) ? trimmed : ""
+        UserDefaults.standard.set(sanitized, forKey: Self.mirrorPrefixPref)
+        mutateState { $0.mirrorPrefix = sanitized }
     }
 
     private func setLatestArtifact(_ artifact: DecodedManifest.Artifact?) {
@@ -178,10 +189,13 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         _ session: URLSession,
         url: URL,
         userAgent: String,
+        maxBytes: UInt64,
         continuation: CheckedContinuation<URL, Error>
     ) {
         lock.lock()
         downloadContinuation = continuation
+        expectedDownloadLimit = maxBytes
+        downloadCancelledForSize = false
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let task = session.downloadTask(with: request)
@@ -254,9 +268,6 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     ])
                 }
 
-                let relURL = (decoded.release_url?.hasPrefix("https://") == true)
-                    ? decoded.release_url!
-                    : UpdateConfig.defaultReleasesURLString
                 let checkedAt = Self.formatCurrentTime()
 
                 guard candidateSemVer > currentSemVer else {
@@ -265,7 +276,6 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                         $0.phase = .upToDate
                         $0.availableVersion = nil
                         $0.releaseNotes = ""
-                        $0.releaseURL = relURL
                         $0.lastCheckedText = checkedAt
                         $0.statusText = "已是最新版本 (v\($0.currentVersion))"
                         $0.errorMessage = nil
@@ -278,7 +288,6 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     self.mutateState {
                         $0.phase = .upToDate
                         $0.availableVersion = decoded.version
-                        $0.releaseURL = relURL
                         $0.lastCheckedText = checkedAt
                         $0.statusText = "发现 v\(decoded.version)，但暂未包含 \(UpdateConfig.platformKey) 更新包"
                         $0.errorMessage = nil
@@ -286,7 +295,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     return
                 }
 
-                guard artifact.url.hasPrefix("https://"),
+                guard Self.isAllowedArtifactURL(artifact.url),
                       artifact.size > 0,
                       artifact.size <= UpdateConfig.maxArtifactBytes,
                       Self.verifyEd25519Signature(
@@ -297,10 +306,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                           signature: artifact.signature
                       ) else {
                     throw NSError(domain: "DeskMateUpdate", code: 4, userInfo: [
-                        NSLocalizedDescriptionKey: "更新清单签名校验失败，已拒绝安装来源不明的更新"
+                        NSLocalizedDescriptionKey: "更新清单签名或下载地址校验失败，已拒绝安装来源不明的更新"
                     ])
                 }
 
+                let relURL = Self.sanitizeReleaseURL(decoded.release_url)
                 self.setLatestArtifact(artifact)
 
                 self.mutateState {
@@ -392,7 +402,10 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 .appendingPathComponent("DeskMateUpdate-\(UUID().uuidString)", isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-                let tempZip = try await self.downloadFile(from: downloadURL)
+                let tempZip = try await self.downloadFile(
+                    from: downloadURL,
+                    maxBytes: min(artifact.size, UpdateConfig.maxArtifactBytes)
+                )
                 let localZip = workDir.appendingPathComponent("update.zip")
                 if FileManager.default.fileExists(atPath: localZip.path) {
                     try FileManager.default.removeItem(at: localZip)
@@ -487,7 +500,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    private func downloadFile(from url: URL) async throws -> URL {
+    private func downloadFile(from url: URL, maxBytes: UInt64) async throws -> URL {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 600
@@ -496,7 +509,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         let ua = "DeskMate-macOS-Host/\(currentVersionString())"
 
         return try await withCheckedThrowingContinuation { continuation in
-            startTask(session, url: url, userAgent: ua, continuation: continuation)
+            startTask(session, url: url, userAgent: ua, maxBytes: maxBytes, continuation: continuation)
         }
     }
 
@@ -504,22 +517,40 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
         let now = Date()
+        var exceededLimit = false
+        var shouldEmit = false
         lock.lock()
-        let shouldEmit = now.timeIntervalSince(lastProgressPublish) >= 0.1
-        if shouldEmit {
-            lastProgressPublish = now
-            state.downloadedBytes = UInt64(max(0, totalBytesWritten))
-            if totalBytesExpectedToWrite > 0 {
-                state.totalBytes = UInt64(totalBytesExpectedToWrite)
+        let limit = expectedDownloadLimit
+        if (totalBytesExpectedToWrite > 0 && UInt64(totalBytesExpectedToWrite) > limit) ||
+           (totalBytesWritten > 0 && UInt64(totalBytesWritten) > limit) {
+            exceededLimit = !downloadCancelledForSize
+            downloadCancelledForSize = true
+        } else {
+            shouldEmit = now.timeIntervalSince(lastProgressPublish) >= 0.1
+            if shouldEmit {
+                lastProgressPublish = now
+                state.downloadedBytes = UInt64(max(0, totalBytesWritten))
+                if totalBytesExpectedToWrite > 0 {
+                    state.totalBytes = UInt64(totalBytesExpectedToWrite)
+                }
+                if state.totalBytes > 0 {
+                    state.progress = min(1.0, Double(state.downloadedBytes) / Double(state.totalBytes))
+                }
+                let pct = Int((state.progress * 100.0).rounded())
+                state.statusText = "正在下载更新 (\(pct)%)..."
             }
-            if state.totalBytes > 0 {
-                state.progress = min(1.0, Double(state.downloadedBytes) / Double(state.totalBytes))
-            }
-            let pct = Int((state.progress * 100.0).rounded())
-            state.statusText = "正在下载更新 (\(pct)%)..."
         }
         let snapshotCopy = state
         lock.unlock()
+
+        if exceededLimit {
+            downloadTask.cancel()
+            let err = NSError(domain: "DeskMateUpdate", code: 7, userInfo: [
+                NSLocalizedDescriptionKey: "下载文件大小超出清单声明或安全上限，已中止下载"
+            ])
+            finishDownload(.failure(err), session: session)
+            return
+        }
 
         if shouldEmit {
             notify(snapshotCopy)
@@ -528,6 +559,14 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            let err = NSError(domain: "DeskMateUpdate", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "下载更新失败: HTTP \(http.statusCode)"
+            ])
+            finishDownload(.failure(err), session: session)
+            return
+        }
         let persistent = FileManager.default.temporaryDirectory
             .appendingPathComponent("dm-dl-\(UUID().uuidString).zip")
         do {
@@ -572,10 +611,55 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     // MARK: - Verification & Utility Helpers
 
+    static func hasControlOrWhitespace(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isValidMirrorPrefix(_ raw: String) -> Bool {
+        let prefix = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty,
+              prefix.hasPrefix("https://"),
+              !hasControlOrWhitespace(prefix),
+              let url = URL(string: prefix),
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func sanitizeReleaseURL(_ raw: String?) -> String {
+        guard let raw,
+              raw.hasPrefix(UpdateConfig.allowedReleasesURLPrefix),
+              !hasControlOrWhitespace(raw),
+              let url = URL(string: raw),
+              url.scheme == "https",
+              url.host == "github.com" else {
+            return UpdateConfig.defaultReleasesURLString
+        }
+        return raw
+    }
+
+    static func isAllowedArtifactURL(_ raw: String) -> Bool {
+        guard raw.hasPrefix("https://"),
+              !hasControlOrWhitespace(raw),
+              let url = URL(string: raw),
+              url.scheme == "https",
+              let host = url.host?.lowercased(),
+              UpdateConfig.allowedArtifactHosts.contains(host) else {
+            return false
+        }
+        return true
+    }
+
     static func applyMirrorPrefix(_ url: String, mirrorPrefix: String) -> String {
         var prefix = mirrorPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prefix.isEmpty else { return url }
-        guard prefix.hasPrefix("https://") || prefix.hasPrefix("http://") else { return url }
+        guard !prefix.isEmpty, isValidMirrorPrefix(prefix) else { return url }
         if !prefix.hasSuffix("/") { prefix += "/" }
         if url.hasPrefix(prefix) { return url }
         if url.hasPrefix("https://github.com/") ||

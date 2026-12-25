@@ -716,7 +716,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                         (rebuilt.encoder, rebuilt.token, latestPreset, latestMax, rebuilt.appliedConfig, rebuilt.runtimeMain10Fallback)
                 }
                 effectiveEncoder.requestKeyframe()
-                let (oldEncoder, configChanged, activeStream) = self.locked { () -> (VideoEncoderCore?, Bool, SCStream?) in
+                let (oldEncoder, configChanged, activeStream, aborted) = self.locked { () -> (VideoEncoderCore?, Bool, SCStream?, Bool) in
+                    guard !self.stopping, self.started else {
+                        return (nil, false, nil, true)
+                    }
                     let prev = self.encoder
                     self.encoder = effectiveEncoder
                     self.encoderToken = effectiveToken
@@ -729,7 +732,11 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                     if effectiveFallback {
                         self.runtimeMain10FallbackOccurred = true
                     }
-                    return (prev, changed, self.stream)
+                    return (prev, changed, self.stream, false)
+                }
+                if aborted {
+                    effectiveEncoder.stop()
+                    return
                 }
                 self.encodeQueue.sync {}
                 oldEncoder?.stop()
@@ -1170,8 +1177,9 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stop() async {
-        let (wasStarted, wasRegistered) = locked { () -> (Bool, Bool) in
-            let snapshot = (started, outputRegistered)
+        let (wasStarted, wasRegistered, activeStream) = locked { () -> (Bool, Bool, SCStream?) in
+            let snapshot = (started, outputRegistered, stream)
+            stream = nil
             stopping = true
             started = false
             outputRegistered = false
@@ -1181,10 +1189,10 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             return snapshot
         }
 
-        if let stream {
+        if let activeStream {
             if wasStarted {
                 do {
-                    try await stream.stopCapture()
+                    try await activeStream.stopCapture()
                 } catch {
                     NSLog("DeskMate: stopCapture ignored error during teardown: %@",
                           error.localizedDescription)
@@ -1192,14 +1200,13 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             if wasRegistered {
                 do {
-                    try stream.removeStreamOutput(self, type: .screen)
+                    try activeStream.removeStreamOutput(self, type: .screen)
                 } catch {
                     NSLog("DeskMate: removeStreamOutput ignored error during teardown: %@",
                           error.localizedDescription)
                 }
             }
         }
-        stream = nil
         captureQueue.sync {
             self.stopIdleTimerOnCaptureQueue()
             self.idlePacer.reset()

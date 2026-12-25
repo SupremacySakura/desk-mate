@@ -20,6 +20,9 @@
 #include <sstream>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
+#include <native_window/external_window.h>
+#endif
 
 #include <hilog/log.h>
 
@@ -33,6 +36,32 @@
 
 namespace deskmate::device {
 namespace {
+
+std::int32_t RetainEngineNativeWindow(void *window)
+{
+#if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
+    if (window == nullptr) {
+        return 0;
+    }
+    return OH_NativeWindow_NativeObjectReference(window);
+#else
+    (void)window;
+    return 0;
+#endif
+}
+
+std::int32_t ReleaseEngineNativeWindow(void *window)
+{
+#if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
+    if (window == nullptr) {
+        return 0;
+    }
+    return OH_NativeWindow_NativeObjectUnreference(window);
+#else
+    (void)window;
+    return 0;
+#endif
+}
 
 constexpr int kTimerIntervalMs = 5;
 constexpr std::size_t kMaxQueuedInput = 256;
@@ -313,6 +342,10 @@ DeviceEngine &DeviceEngine::Instance()
 
 DeviceEngine::DeviceEngine()
 {
+    const int persistent_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (persistent_wake_fd >= 0) {
+        wake_fd_.store(persistent_wake_fd, std::memory_order_release);
+    }
     const auto &hw_caps = VideoDecoder::ProbeHardwareCapabilities();
     client_supports_hevc_main10_ = hw_caps.supports_hevc_main10;
     client_supports_hdr10_display_ = hw_caps.supports_hdr10;
@@ -327,6 +360,20 @@ bool DeviceEngine::CanUseHardwareMain10() const
 DeviceEngine::~DeviceEngine()
 {
     (void)StopSession();
+    void *old_window = nullptr;
+    {
+        std::lock_guard lock(mutex_);
+        old_window = native_window_;
+        native_window_ = nullptr;
+    }
+    if (old_window != nullptr) {
+        std::lock_guard wlock(window_ref_mutex_);
+        (void)ReleaseEngineNativeWindow(old_window);
+    }
+    const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (old_wake_fd >= 0) {
+        ::close(old_wake_fd);
+    }
 }
 
 namespace {
@@ -858,27 +905,47 @@ bool DeviceEngine::SurfaceCreated(const std::string &surface_id)
 
 bool DeviceEngine::SurfaceDestroyed(const std::string &surface_id)
 {
-    std::lock_guard lock(mutex_);
-    if (surface_id_ == surface_id) {
-        surface_id_.clear();
-        native_window_ = nullptr;
-        surface_dirty_ = true;
-        config_dirty_.store(true, std::memory_order_release);
+    void *old_window = nullptr;
+    {
+        std::lock_guard lock(mutex_);
+        if (surface_id_ == surface_id) {
+            surface_id_.clear();
+            old_window = native_window_;
+            native_window_ = nullptr;
+            surface_dirty_ = true;
+            config_dirty_.store(true, std::memory_order_release);
+        }
+    }
+    if (old_window != nullptr) {
+        std::lock_guard wlock(window_ref_mutex_);
+        (void)ReleaseEngineNativeWindow(old_window);
     }
     return true;
 }
 
 void DeviceEngine::SetNativeWindow(void *window)
 {
-    std::lock_guard lock(mutex_);
-    native_window_ = window;
-    surface_dirty_ = true;
-    config_dirty_.store(true, std::memory_order_release);
-    const int fd = wake_fd_.load(std::memory_order_acquire);
-    if (fd >= 0) {
-        const std::uint64_t value = 1;
-        const ssize_t written = ::write(fd, &value, sizeof(value));
-        (void)written;
+    if (window != nullptr) {
+        std::lock_guard wlock(window_ref_mutex_);
+        (void)RetainEngineNativeWindow(window);
+    }
+    void *old_window = nullptr;
+    {
+        std::lock_guard lock(mutex_);
+        old_window = native_window_;
+        native_window_ = window;
+        surface_dirty_ = true;
+        config_dirty_.store(true, std::memory_order_release);
+        const int fd = wake_fd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t written = ::write(fd, &value, sizeof(value));
+            (void)written;
+        }
+    }
+    if (old_window != nullptr) {
+        std::lock_guard wlock(window_ref_mutex_);
+        (void)ReleaseEngineNativeWindow(old_window);
     }
 }
 
@@ -1802,20 +1869,33 @@ bool DeviceEngine::EnsureDecoder()
     std::uint32_t target_stream_id = 0;
     void *window = nullptr;
     bool is_lan_transport = false;
-    std::shared_ptr<VideoDecoder> dec;
+    std::shared_ptr<VideoDecoder> old_dec;
     {
         std::lock_guard lock(mutex_);
         surface_dirty_ = false;
         if (!profile_dirty_ && decoder_ != nullptr) {
-            return decoder_ != nullptr;
+            return true;
         }
         profile = pending_profile_;
         target_stream_id = active_stream_.has_value() ? active_stream_->video_stream_id : 0;
         window = native_window_;
+        if (window != nullptr) {
+            std::lock_guard wlock(window_ref_mutex_);
+            (void)RetainEngineNativeWindow(window);
+        }
         is_lan_transport = (transport_kind_ == TransportKind::Lan);
-        dec = decoder_;
+        old_dec = std::move(decoder_);
+        decoder_stream_id_ = 0;
+    }
+    if (old_dec != nullptr) {
+        old_dec->Close();
+        old_dec.reset();
     }
     if (!profile.has_value()) {
+        if (window != nullptr) {
+            std::lock_guard wlock(window_ref_mutex_);
+            (void)ReleaseEngineNativeWindow(window);
+        }
         return false;
     }
 
@@ -1829,20 +1909,21 @@ bool DeviceEngine::EnsureDecoder()
     config.is_10bit = (profile->pixel_format == PixelFormat::P010);
     config.dynamic_range_mode = active_dynamic_range_.load(std::memory_order_acquire);
 
-    if (dec == nullptr) {
-        dec = std::make_shared<VideoDecoder>(wake_fd_.load(std::memory_order_acquire));
-        std::lock_guard lock(mutex_);
-        decoder_ = dec;
-    }
+    auto dec = std::make_shared<VideoDecoder>(wake_fd_.load(std::memory_order_acquire));
     dec->SetColorProfileState(
         active_color_profile_.load(std::memory_order_acquire),
         config.dynamic_range_mode,
         config.is_10bit);
     const bool ok = dec->Open(config, window, is_lan_transport);
+    if (window != nullptr) {
+        std::lock_guard wlock(window_ref_mutex_);
+        (void)ReleaseEngineNativeWindow(window);
+    }
     {
         std::lock_guard lock(mutex_);
         profile_dirty_ = false;
         if (ok) {
+            decoder_ = dec;
             decoder_stream_id_ = target_stream_id;
             decoder_is_10bit_ = config.is_10bit;
             ++decoder_opens_;
@@ -2604,14 +2685,14 @@ void DeviceEngine::PumpTimer()
 
 void DeviceEngine::WorkerMain()
 {
-    const int created_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    const int created_wake_fd = wake_fd_.load(std::memory_order_acquire);
     if (created_wake_fd < 0) {
         std::lock_guard lock(mutex_);
         last_error_ = "eventfd creation failed";
         running_.store(false);
         return;
     }
-    wake_fd_.store(created_wake_fd, std::memory_order_release);
+    PumpTimer();
     FdByteIo io(accessory_fd_);
     protocol::SteadyClock clock;
     EngineBoundary boundary(this);
@@ -3234,8 +3315,13 @@ void DeviceEngine::WorkerMain()
                 last_report_ns = now;
                 const auto stats = io.stats();
                 const auto state = session_->state();
-                const bool surface = surface_id_.size() > 0;
-                const bool window = native_window_ != nullptr;
+                bool surface = false;
+                bool window = false;
+                {
+                    std::lock_guard lock(mutex_);
+                    surface = !surface_id_.empty();
+                    window = native_window_ != nullptr;
+                }
                 const bool decoder_open = decoder_ != nullptr && decoder_->open();
                 const bool decoder_surface =
                     decoder_ != nullptr && decoder_->surface_attached();
@@ -3280,7 +3366,7 @@ void DeviceEngine::WorkerMain()
                     stop_requested_.load() ? 1 : 0, surface ? 1 : 0,
                     window ? 1 : 0, decoder_ != nullptr ? 1 : 0,
                     decoder_open ? 1 : 0, decoder_surface ? 1 : 0,
-                    static_cast<unsigned long long>(frames_received_),
+                    static_cast<unsigned long long>(frames_received_.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(frames_dropped_),
                     static_cast<unsigned long long>(decoder_stats_.frames_submitted),
                     static_cast<unsigned long long>(decoder_stats_.input_callbacks),
@@ -3429,10 +3515,6 @@ void DeviceEngine::WorkerMain()
         audio_active_ = false;
     }
     session_.reset();
-    const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
-    if (old_wake_fd >= 0) {
-        ::close(old_wake_fd);
-    }
     {
         std::lock_guard lock(mutex_);
         ++worker_exits_;
@@ -3665,14 +3747,14 @@ void DeviceEngine::LanWorkerMain(platform::LanConnectRequest req, std::string tr
 bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                                     const std::string &trust_store_path)
 {
-    const int created_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    const int created_wake_fd = wake_fd_.load(std::memory_order_acquire);
     if (created_wake_fd < 0) {
         std::lock_guard lock(mutex_);
         last_error_ = "eventfd creation failed";
         lan_error_ = "eventfd_failed";
         return false;
     }
-    wake_fd_.store(created_wake_fd, std::memory_order_release);
+    PumpTimer();
     protocol::SteadyClock clock;
     EngineBoundary boundary(this);
     TickTimer timer(created_wake_fd);
@@ -3681,10 +3763,6 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     platform::LanIdentityStore identity_store;
     if (!identity_store.load_or_create(trust_store_path)) {
         timer.Stop();
-        const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
-        if (old_wake_fd >= 0) {
-            ::close(old_wake_fd);
-        }
         {
             std::lock_guard lock(mutex_);
             lan_error_ = "identity_store_error";
@@ -3724,10 +3802,6 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         OH_LOG_ERROR(LOG_APP, "LAN connect failed err=%{public}s detail=%{public}s",
                      err_code.c_str(), detail.c_str());
         timer.Stop();
-        const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
-        if (old_wake_fd >= 0) {
-            ::close(old_wake_fd);
-        }
         {
             std::lock_guard lock(mutex_);
             ++performance_generation_;
@@ -4433,10 +4507,6 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     }
     session_.reset();
     lan_client.disconnect();
-    const int old_wake_fd = wake_fd_.exchange(-1, std::memory_order_acq_rel);
-    if (old_wake_fd >= 0) {
-        ::close(old_wake_fd);
-    }
     {
         std::lock_guard lock(mutex_);
         if (reconnect && !stop_requested_.load()) {
@@ -4504,7 +4574,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"rxBytes\":" << rx_bytes_ << ","
          << "\"lifecycle\":\"" << lifecycle_ << "\","
          << "\"surface\":\"" << (surface_id_.empty() ? "none" : "attached") << "\","
-         << "\"framesReceived\":" << frames_received_ << ","
+         << "\"framesReceived\":" << frames_received_.load(std::memory_order_relaxed) << ","
          << "\"framesDropped\":" << frames_dropped_ << ","
          << "\"decoderRendered\":" << decoder_stats.frames_rendered << ","
          << "\"decoderKeyframesRendered\":" << decoder_stats.keyframes_rendered << ","

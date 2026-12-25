@@ -181,6 +181,7 @@ private:
     void Wake();
     void SetError(std::string message);
     void ApplySurfaceColorSpace(void *native_window);
+    void ApplySurfaceColorSpaceOnLeasedWindow();
 
     int wake_fd_ = -1;
     OH_AVCodec *codec_ = nullptr;
@@ -192,7 +193,9 @@ private:
     std::atomic<bool> is_10bit_{false};
     std::uint32_t consecutive_errors_ = 0;
     DecoderConfig config_{};
+    mutable std::mutex window_mutex_;
     void *native_window_ = nullptr;
+    void *leased_window_ = nullptr;
     bool surface_set_ = false;
     std::uint64_t generation_ = 0;
     LanFramePacer frame_pacer_{};

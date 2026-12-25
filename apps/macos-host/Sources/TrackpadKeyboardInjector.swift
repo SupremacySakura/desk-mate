@@ -209,6 +209,14 @@ final class QuartzTrackpadSurfaceState {
     var activeWidthMm: Double = 120.0
     var activeHeightMm: Double = 72.0
     var pointerSpeedMultiplier: Double = 1.8
+    var hostPointerSpeedGain: Double = 1.0 {
+        didSet {
+            let clamped = hostPointerSpeedGain.isFinite ? max(0.5, min(2.0, hostPointerSpeedGain)) : 1.0
+            if hostPointerSpeedGain != clamped {
+                hostPointerSpeedGain = clamped
+            }
+        }
+    }
     var scrollSpeedMultiplier: Double = 1.0
     var suppressTapAndSystemGestures: Bool = false
     var multiFingerRouter: MultiFingerGestureRouter
@@ -577,7 +585,7 @@ final class QuartzTrackpadSurfaceState {
                     setLeftButton(true, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
                 }
                 let speed = hypot(fx, fy) / dt
-                let scale = 6.5 * pointerSpeedMultiplier * pointerGain(forSpeedMmS: speed)
+                let scale = 6.5 * pointerSpeedMultiplier * hostPointerSpeedGain * pointerGain(forSpeedMmS: speed)
                 remX += fx * scale
                 remY += fy * scale
                 let ix = Int64(remX.rounded(.towardZero))
@@ -739,7 +747,7 @@ final class QuartzTrackpadSurfaceState {
         case .threeFingerDragMove(let dx, let dy):
             let dxMm = dx * activeWidthMm
             let dyMm = dy * activeHeightMm
-            let scale = 6.5 * pointerSpeedMultiplier
+            let scale = 6.5 * pointerSpeedMultiplier * hostPointerSpeedGain
             remX += dxMm * scale
             remY += dyMm * scale
             let ix = Int64(remX.rounded(.towardZero))

@@ -10,7 +10,9 @@
 #include "deskmate/session.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -113,6 +115,9 @@ class LanPairingSessionManager {
   [[nodiscard]] bool refresh_pairing();
 
   [[nodiscard]] std::string current_pin() const;
+  [[nodiscard]] bool current_pin_if_valid(
+      std::string& out_pin, std::uint64_t& out_generation) const;
+  [[nodiscard]] std::uint64_t pairing_generation() const noexcept;
   [[nodiscard]] std::array<std::uint8_t, 16> current_qr_token() const;
   [[nodiscard]] std::string current_qr_token_hex() const;
 
@@ -124,8 +129,13 @@ class LanPairingSessionManager {
   [[nodiscard]] std::uint64_t qr_remaining_seconds() const noexcept;
   [[nodiscard]] bool try_acquire_qr_token(
       std::array<std::uint8_t, 16>& out_token) noexcept;
+  [[nodiscard]] bool try_acquire_qr_token(
+      std::array<std::uint8_t, 16>& out_token,
+      std::uint64_t& out_generation) noexcept;
   void release_qr_token() noexcept;
+  void release_qr_token(std::uint64_t generation) noexcept;
   void consume_qr_token() noexcept;
+  void consume_qr_token(std::uint64_t generation) noexcept;
 
   [[nodiscard]] deskmate::lan::PinAttemptGuard& pin_guard() noexcept {
     return pin_guard_;
@@ -148,6 +158,7 @@ class LanPairingSessionManager {
   std::string pin_;
   std::array<std::uint8_t, 16> qr_token_{};
   std::uint64_t qr_created_ns_{0};
+  std::uint64_t pairing_generation_{0};
   bool qr_valid_{false};
   bool qr_in_flight_{false};
 };
@@ -179,10 +190,8 @@ class LanDiscoveryResponder {
   // Returns the number of unicast responses sent.
   std::size_t pump();
 
-  [[nodiscard]] bool is_running() const noexcept { return udp_.is_open(); }
-  [[nodiscard]] std::uint16_t local_port() const noexcept {
-    return udp_.local_port();
-  }
+  [[nodiscard]] bool is_running() const noexcept;
+  [[nodiscard]] std::uint16_t local_port() const noexcept;
 
  private:
   std::string build_response_payload() const;
@@ -531,10 +540,14 @@ class LanUdpVideoSender {
       bool allow_loopback = false, std::string_view bind_ip = {});
   void stop() noexcept;
 
-  [[nodiscard]] bool is_open() const noexcept { return udp_.is_open(); }
-  [[nodiscard]] std::uint16_t local_port() const noexcept {
-    return udp_.local_port();
-  }
+  [[nodiscard]] bool is_open() const noexcept;
+  [[nodiscard]] std::uint16_t local_port() const noexcept;
+
+  // Constrains DMBD bind packets to the authenticated TCP peer IP.
+  void set_expected_peer_ip(std::string peer_ip);
+  // Clears any existing UDP binding so a subsequent authenticated DMBD can
+  // bind a new endpoint (e.g. after explicit renegotiation).
+  void reset_binding() noexcept;
 
   // Handles an incoming 0x1B LanVideoConfig message from the client and
   // returns the Ack message to send back over encrypted TCP.
@@ -584,10 +597,15 @@ class LanUdpVideoSender {
 
  private:
   mutable std::mutex mutex_;
+  std::condition_variable send_done_cv_;
+  std::size_t in_flight_sends_{0};
+  bool stopping_{false};
+  std::atomic<bool> stopping_flag_{false};
   std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key_{};
   std::uint32_t session_nonce_{0};
   UdpSocket udp_;
   bool allow_loopback_{false};
+  std::string expected_peer_ip_;
 
   deskmate::lan::LanVideoFragmenter fragmenter_;
   deskmate::lan::LanAbrController abr_;

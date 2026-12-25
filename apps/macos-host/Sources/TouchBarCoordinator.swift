@@ -22,6 +22,10 @@ final class TouchBarCoordinator {
         var systemStatsHz: UInt8 = 1
     }
 
+    static func clampedMillis(_ seconds: Double) -> UInt32 {
+        TouchBarActionRouter.clampedMillis(seconds)
+    }
+
     private struct MediaSnapshot: Equatable {
         var playbackState: UInt8 = 0 // 0=Stopped, 1=Playing, 2=Paused
         var trackId: UInt32 = 0
@@ -36,12 +40,14 @@ final class TouchBarCoordinator {
 
         func estimatedPositionMs(now: TimeInterval) -> UInt32 {
             guard playbackState == 1 else { return anchorPositionMs }
-            let elapsedMs = max(0.0, (now - anchorUptimeSec) * 1000.0) * playbackRate
-            let est = Double(anchorPositionMs) + elapsedMs
+            let rate = playbackRate.isFinite && playbackRate > 0 ? playbackRate : 0.0
+            let elapsedSec = max(0.0, now - anchorUptimeSec)
+            let estSec = (Double(anchorPositionMs) / 1000.0) + elapsedSec * rate
+            let estMs = TouchBarCoordinator.clampedMillis(estSec)
             if durationMs > 0 {
-                return UInt32(min(Double(durationMs), est))
+                return min(durationMs, estMs)
             }
-            return UInt32(est)
+            return estMs
         }
     }
 
@@ -53,6 +59,7 @@ final class TouchBarCoordinator {
     private let screenLock = ScreenLockAdapter()
     private let spectrumAnalyzer = AudioSpectrumAnalyzer()
     private let spectrumLock = NSLock()
+    private let mediaLock = NSLock()
     private let lyricsService = TouchBarLyricsService()
 
     private var lastSystemPushTime: TimeInterval = 0
@@ -72,6 +79,32 @@ final class TouchBarCoordinator {
         subLock.lock()
         defer { subLock.unlock() }
         return subscriptions.values.contains { ($0.featureMask & 0x0010) != 0 && $0.spectrumHz > 0 }
+    }
+
+    func reset() {
+        subLock.lock()
+        subscriptions.removeAll()
+        subLock.unlock()
+
+        mrStream.stop()
+
+        spectrumLock.lock()
+        lastRealSpectrumUptime = 0
+        spectrumLock.unlock()
+
+        mediaLock.lock()
+        lastSystemPushTime = 0
+        lastMediaAnchorPushTime = 0
+        lastLyricTickTime = 0
+        lastAppId = ""
+        currentMedia = MediaSnapshot()
+        mediaDirty = false
+        lastSentLyricTrackId = 0
+        lastSentLyricLineIndex = UInt32.max
+        lastSentArtTrackId = 0
+        lastArtworkHash = 0
+        lastArtBody = nil
+        mediaLock.unlock()
     }
 
     private init() {
@@ -134,18 +167,18 @@ final class TouchBarCoordinator {
             return
         }
 
-        let durationMs = UInt32(max(0.0, ev.durationSec * 1000.0))
+        let durationMs = Self.clampedMillis(ev.durationSec)
         let trackId = makeTrackId(title: ev.title, artist: ev.artist, durationMs: durationMs)
-        let rate = ev.playing ? (ev.playbackRate > 0.01 ? ev.playbackRate : 1.0) : 0.0
-        var liveElapsedSec = ev.elapsedSec
-        if ev.playing && ev.timestampEpoch > 0 {
+        let rate = ev.playing ? ((ev.playbackRate.isFinite && ev.playbackRate > 0.01) ? ev.playbackRate : 1.0) : 0.0
+        var liveElapsedSec = ev.elapsedSec.isFinite && ev.elapsedSec > 0 ? ev.elapsedSec : 0.0
+        if ev.playing && ev.timestampEpoch.isFinite && ev.timestampEpoch > 0 {
             let delta = Date().timeIntervalSince1970 - ev.timestampEpoch
             if delta > 0 && delta < 3600 {
                 liveElapsedSec += delta * rate
             }
         }
-        let rawPosMs = max(0.0, liveElapsedSec * 1000.0)
-        let posMs = durationMs > 0 ? UInt32(min(Double(durationMs), rawPosMs)) : UInt32(rawPosMs)
+        let rawPosMs = Self.clampedMillis(liveElapsedSec)
+        let posMs = durationMs > 0 ? min(durationMs, rawPosMs) : rawPosMs
         let sourceApp = resolveSourceAppName(bundleId: ev.bundleId, appName: ev.appName)
 
         let next = MediaSnapshot(
@@ -200,20 +233,22 @@ final class TouchBarCoordinator {
     }
 
     func ingestAudioPCM(_ pcm: Data, sampleRate: UInt32, channels: UInt8, bridge: OpaquePointer) {
-        lastRealSpectrumUptime = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
         subLock.lock()
         let targets = subscriptions.compactMap { (linkID, sub) -> (UInt64, UInt8)? in
             guard (sub.featureMask & 0x0010) != 0 && sub.spectrumHz > 0 else { return nil }
             return (linkID, sub.spectrumHz)
         }
         subLock.unlock()
-        guard !targets.isEmpty else { return }
 
         let maxHz = targets.map(\.1).max() ?? 24
         let minInterval = 1.0 / Double(max(10, min(30, Int(maxHz))))
 
         spectrumLock.lock()
-        let encoded = spectrumAnalyzer.processPCM(pcm, sampleRate: sampleRate, channels: channels, minIntervalSec: minInterval)
+        lastRealSpectrumUptime = now
+        let encoded: Data? = targets.isEmpty
+            ? nil
+            : spectrumAnalyzer.processPCM(pcm, sampleRate: sampleRate, channels: channels, minIntervalSec: minInterval)
         spectrumLock.unlock()
 
         guard let encoded else { return }
@@ -224,21 +259,29 @@ final class TouchBarCoordinator {
 
     func tickSpectrumFallbackIfDue(bridge: OpaquePointer, linkID: UInt64) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastRealSpectrumUptime) > 0.35 else { return }
         subLock.lock()
         let sub = subscriptions[linkID]
         subLock.unlock()
         guard let sub, (sub.featureMask & 0x0010) != 0, sub.spectrumHz > 0 else { return }
         let minInterval = 1.0 / Double(max(10, min(30, Int(sub.spectrumHz))))
+
+        mediaLock.lock()
         let isPlaying = (currentMedia.playbackState == 1)
+        let trackId = currentMedia.trackId
+        mediaLock.unlock()
 
         spectrumLock.lock()
-        let encoded = spectrumAnalyzer.synthesizeFallback(
-            now: now,
-            trackId: currentMedia.trackId,
-            isPlaying: isPlaying,
-            minIntervalSec: minInterval
-        )
+        let encoded: Data?
+        if (now - lastRealSpectrumUptime) > 0.35 {
+            encoded = spectrumAnalyzer.synthesizeFallback(
+                now: now,
+                trackId: trackId,
+                isPlaying: isPlaying,
+                minIntervalSec: minInterval
+            )
+        } else {
+            encoded = nil
+        }
         spectrumLock.unlock()
 
         if let encoded {
@@ -246,7 +289,12 @@ final class TouchBarCoordinator {
         }
     }
 
-    func tick(bridge: OpaquePointer, linkIDs: [UInt64]) {
+    func tick(
+        bridge: OpaquePointer,
+        linkIDs: [UInt64],
+        policies: [UInt64: TouchBarLinkPolicy] = [:],
+        onWriteClipboard: ((String) -> Void)? = nil
+    ) {
         let activeSet = Set(linkIDs)
         subLock.lock()
         subscriptions = subscriptions.filter { activeSet.contains($0.key) }
@@ -256,9 +304,17 @@ final class TouchBarCoordinator {
         var bodyBuf = [UInt8](repeating: 0, count: 4096)
         var bodyLen: Int = 0
         for linkID in linkIDs {
+            let policy = policies[linkID] ?? .denyAll
             while dm_bridge_take_touch_bar_for_link(bridge, linkID, &opcode, &bodyBuf, bodyBuf.count, &bodyLen) != 0 {
                 let data = Data(bodyBuf.prefix(bodyLen))
-                handleInbound(bridge: bridge, linkID: linkID, opcode: opcode, body: data)
+                handleInbound(
+                    bridge: bridge,
+                    linkID: linkID,
+                    opcode: opcode,
+                    body: data,
+                    policy: policy,
+                    onWriteClipboard: onWriteClipboard
+                )
             }
         }
 
@@ -366,7 +422,9 @@ final class TouchBarCoordinator {
         let cachedLines = lyricsService.cachedLines(for: currentMedia.trackId)
 
         let estPosMs = currentMedia.estimatedPositionMs(now: now)
-        let evalPosMs = currentMedia.playbackState == 1 ? (estPosMs + 220) : estPosMs
+        let evalPosMs = currentMedia.playbackState == 1
+            ? UInt32(min(UInt64(UInt32.max), UInt64(estPosMs) + 220))
+            : estPosMs
 
         if let lines = cachedLines, !lines.isEmpty {
             if let idx = lyricsService.findActiveLyricIndex(lines: lines, positionMs: evalPosMs) {
@@ -375,9 +433,10 @@ final class TouchBarCoordinator {
                     lastSentLyricTrackId = currentMedia.trackId
                     lastSentLyricLineIndex = lineIndexU32
                     let nextText = (idx + 1 < lines.count) ? lines[idx + 1].text : ""
+                    let fallbackEndMs = UInt32(min(UInt64(UInt32.max), UInt64(lines[idx].startMs) + 4000))
                     let endMs = (idx + 1 < lines.count)
                         ? max(lines[idx].startMs, lines[idx + 1].startMs)
-                        : max(lines[idx].startMs + 4000, currentMedia.durationMs)
+                        : max(fallbackEndMs, currentMedia.durationMs)
                     let lyricBody = encodeLyricState(
                         trackId: currentMedia.trackId,
                         lineIndex: lineIndexU32,
@@ -425,7 +484,14 @@ final class TouchBarCoordinator {
         }
     }
 
-    private func handleInbound(bridge: OpaquePointer, linkID: UInt64, opcode: UInt8, body: Data) {
+    private func handleInbound(
+        bridge: OpaquePointer,
+        linkID: UInt64,
+        opcode: UInt8,
+        body: Data,
+        policy: TouchBarLinkPolicy,
+        onWriteClipboard: ((String) -> Void)?
+    ) {
         if opcode == 0x10 {
             guard body.count == 12, body[0] == 1 else { return }
             let flags = body[1]
@@ -475,7 +541,13 @@ final class TouchBarCoordinator {
             } else {
                 payload = ""
             }
-            executeAction(kind: actionKind, param: paramI32, payload: payload)
+            executeAction(
+                kind: actionKind,
+                param: paramI32,
+                payload: payload,
+                policy: policy,
+                onWriteClipboard: onWriteClipboard
+            )
         }
     }
 
@@ -641,8 +713,15 @@ final class TouchBarCoordinator {
 
     // MARK: - Actions (0x16)
 
-    private func executeAction(kind: UInt8, param: Int32, payload: String) {
-        guard let action = TouchBarActionRouter.parse(kind: kind, param: param, payload: payload) else {
+    private func executeAction(
+        kind: UInt8,
+        param: Int32,
+        payload: String,
+        policy: TouchBarLinkPolicy,
+        onWriteClipboard: ((String) -> Void)?
+    ) {
+        guard let action = TouchBarActionRouter.parse(kind: kind, param: param, payload: payload),
+              TouchBarActionRouter.isAllowed(action, policy: policy) else {
             return
         }
         switch action {
@@ -682,7 +761,11 @@ final class TouchBarCoordinator {
             }
         case .writeClipboard(let text):
             if !text.isEmpty {
-                ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(text, notifyToast: false)
+                if let onWriteClipboard {
+                    onWriteClipboard(text)
+                } else {
+                    ClipboardSyncCoordinator.shared.writeRemoteTextToPasteboard(text, notifyToast: false)
+                }
             }
         case .cycleInputMethod:
             TouchBarSystemControls.cycleInputMethod()

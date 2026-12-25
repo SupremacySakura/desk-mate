@@ -22,6 +22,24 @@ std::string to_lower_ascii(std::string_view sv) {
   return out;
 }
 
+bool has_control_or_whitespace(std::string_view sv) {
+  for (unsigned char ch : sv) {
+    if (ch < 0x20u || ch == 0x7Fu || std::isspace(ch) != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_valid_https_url(std::string_view sv) {
+  return sv.rfind("https://", 0) == 0 && !has_control_or_whitespace(sv);
+}
+
+bool is_allowed_release_url(std::string_view sv) {
+  return sv.rfind(kAllowedReleasesUrlPrefix, 0) == 0 &&
+         !has_control_or_whitespace(sv);
+}
+
 }  // namespace
 
 std::string canonical_update_message(std::string_view version,
@@ -76,7 +94,7 @@ bool parse_update_manifest(std::string_view json, std::string_view platform_key,
   }
   if (const auto* rel_val = root.find("release_url");
       rel_val != nullptr && rel_val->type == detail::JsonVal::Type::String &&
-      rel_val->str_val.rfind("https://", 0) == 0) {
+      is_allowed_release_url(rel_val->str_val)) {
     out.release_url = rel_val->str_val;
   } else {
     out.release_url = kDefaultReleasesUrl;
@@ -107,7 +125,7 @@ bool parse_update_manifest(std::string_view json, std::string_view platform_key,
   const auto* size_v = item->find("size");
   const auto* sig_v = item->find("signature");
   if (url_v == nullptr || url_v->type != detail::JsonVal::Type::String ||
-      url_v->str_val.rfind("https://", 0) != 0) {
+      !is_valid_https_url(url_v->str_val)) {
     error = "安装包下载地址必须为 HTTPS";
     return false;
   }
@@ -173,7 +191,7 @@ std::string apply_mirror_prefix(std::string_view url,
   if (prefix.empty()) {
     return std::string(url);
   }
-  if (prefix.rfind("https://", 0) != 0 && prefix.rfind("http://", 0) != 0) {
+  if (!is_valid_https_url(prefix)) {
     return std::string(url);
   }
   if (prefix.back() != '/') {

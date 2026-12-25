@@ -29,6 +29,7 @@ final class MediaRemoteStreamClient {
     private var stdoutPipe: Pipe?
     private var readBuffer = Data()
     private var desiredRunning = false
+    private var isStarting = false
     private var nextRestartUptime: TimeInterval = 0
 
     deinit {
@@ -40,12 +41,15 @@ final class MediaRemoteStreamClient {
         desiredRunning = shouldRun
         let currentlyRunning = (process?.isRunning == true)
         let now = ProcessInfo.processInfo.systemUptime
-        let canStart = shouldRun && !currentlyRunning && now >= nextRestartUptime
+        let shouldStart = shouldRun && !currentlyRunning && !isStarting && now >= nextRestartUptime
+        if shouldStart {
+            isStarting = true
+        }
         lock.unlock()
 
         if !shouldRun && currentlyRunning {
             stop()
-        } else if canStart {
+        } else if shouldStart {
             start()
         }
     }
@@ -93,6 +97,7 @@ final class MediaRemoteStreamClient {
     private func start() {
         guard let paths = locateAdapterPaths() else {
             lock.lock()
+            isStarting = false
             nextRestartUptime = ProcessInfo.processInfo.systemUptime + 10.0
             lock.unlock()
             return
@@ -142,14 +147,30 @@ final class MediaRemoteStreamClient {
 
         do {
             try proc.run()
+            var shouldStopImmediately = false
             lock.lock()
-            process = proc
-            stdinPipe = inPipe
-            stdoutPipe = outPipe
-            readBuffer.removeAll(keepingCapacity: true)
+            isStarting = false
+            if desiredRunning {
+                process = proc
+                stdinPipe = inPipe
+                stdoutPipe = outPipe
+                readBuffer.removeAll(keepingCapacity: true)
+            } else {
+                shouldStopImmediately = true
+            }
             lock.unlock()
+            if shouldStopImmediately {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                try? inPipe.fileHandleForWriting.write(contentsOf: Data("CMD:QUIT\n".utf8))
+                try? inPipe.fileHandleForWriting.close()
+                if proc.isRunning {
+                    proc.terminate()
+                }
+            }
         } catch {
             lock.lock()
+            isStarting = false
             nextRestartUptime = ProcessInfo.processInfo.systemUptime + 5.0
             lock.unlock()
         }

@@ -326,7 +326,7 @@ const steps = [
 					</div>
 
 					<p class="dm-cta__hint" data-cta-hint>
-						已按你的系统高亮推荐版本；其余平台见 <a href="#download">下载中心</a>，源码见
+						<span data-cta-hint-prefix>已按你的系统高亮推荐版本；</span>其余平台见 <a href="#download">下载中心</a>，源码见
 						<a href={repo} target="_blank" rel="noopener noreferrer">GitHub 仓库</a>。
 					</p>
 				</div>
@@ -1146,13 +1146,13 @@ const steps = [
 							return hints.architecture === 'arm' ? 'macos-arm64' : 'macos-x86_64';
 						}
 					} catch {}
-					return /Intel/i.test(ua) ? 'macos-x86_64' : 'macos-arm64';
+					return 'macos-arm64';
 				}
 				return 'macos-arm64';
 			};
 
 			const cta = document.querySelector('[data-download-primary]');
-			const hint = document.querySelector('[data-cta-hint]');
+			const hintPrefix = document.querySelector('[data-cta-hint-prefix]');
 			const detected = await detectPlatform();
 			const labels = {
 				'macos-arm64': '下载 macOS 版',
@@ -1187,8 +1187,8 @@ const steps = [
 					card.setAttribute('data-recommended', card.dataset.platform === detected ? 'true' : 'false');
 				});
 			}
-			if (hint && detected !== 'ios') {
-				hint.firstChild.textContent = `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`;
+			if (hintPrefix && detected !== 'ios') {
+				hintPrefix.textContent = `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`;
 			}
 
 			const copyText = async (text) => {

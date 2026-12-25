@@ -76,6 +76,16 @@ final class TouchInputEngine {
             quartzTrackpad.suppressTapAndSystemGestures = isDrawingTabletMode
         }
     }
+    var hostPointerSpeedGain: Double = 1.0 {
+        didSet {
+            let clamped = hostPointerSpeedGain.isFinite ? max(0.5, min(2.0, hostPointerSpeedGain)) : 1.0
+            if hostPointerSpeedGain != clamped {
+                hostPointerSpeedGain = clamped
+                return
+            }
+            quartzTrackpad.hostPointerSpeedGain = clamped
+        }
+    }
     private var pressedKeyCodes: Set<CGKeyCode> = []
     private var pressedConsumerUsages: Set<UInt32> = []
     private var heldModifierSnapshotMask: Int = 0
@@ -116,11 +126,14 @@ final class TouchInputEngine {
         sink: TouchInputSink,
         mode: TouchInputMode = .compatibleGestures,
         multiFingerGestureMode: MultiFingerGestureMode = .auto,
+        hostPointerSpeedGain: Double = 1.0,
         preferencesProvider: MacTrackpadPreferencesProvider = SystemMacTrackpadPreferencesProvider(),
         gestureExecutor: MacSystemGestureExecutor = SystemMacGestureExecutor()
     ) {
         self.sink = sink
         self.currentMode = mode
+        let clampedGain = hostPointerSpeedGain.isFinite ? max(0.5, min(2.0, hostPointerSpeedGain)) : 1.0
+        self.hostPointerSpeedGain = clampedGain
         self.multiFingerRouter = MultiFingerGestureRouter(
             mode: multiFingerGestureMode,
             preferencesProvider: preferencesProvider,
@@ -133,6 +146,7 @@ final class TouchInputEngine {
                 executor: gestureExecutor
             )
         )
+        self.quartzTrackpad.hostPointerSpeedGain = clampedGain
     }
 
     var mode: TouchInputMode {
@@ -1076,7 +1090,7 @@ final class TouchInputEngine {
             let prevNorm = trackpadLastNorm ?? (c.lastNormX, c.lastNormY)
             trackpadLastNorm = (c.normX, c.normY)
 
-            let gain = 1.25
+            let gain = 1.25 * hostPointerSpeedGain
             let rawDx = Double(c.normX - prevNorm.x) * Double(displayBounds.width) * gain
             let rawDy = Double(c.normY - prevNorm.y) * Double(displayBounds.height) * gain
             let nextCursor = clampPoint(
@@ -1390,7 +1404,7 @@ final class TouchInputEngine {
             let prev = isTrackpadCoords ? currentTrackpadCursor(in: displayBounds) : (lastCursorPoint ?? mapPoint(Float(cx), Float(cy), in: displayBounds))
             let nextPt: CGPoint
             if isTrackpadCoords {
-                let gain = 1.25
+                let gain = 1.25 * hostPointerSpeedGain
                 nextPt = clampPoint(
                     CGPoint(
                         x: prev.x + dx * Double(displayBounds.width) * gain,
@@ -1555,10 +1569,15 @@ final class TouchInputEngine {
             let point = mapPoint(event.x, event.y, in: displayBounds)
             ensureCursorInDisplay(at: point, displayBounds: displayBounds)
             legacyLastPoint = point
-            scrollRemainderY += Double(event.dy) * Double(displayBounds.height) * 1.25
-            scrollRemainderX += Double(event.dx) * Double(displayBounds.width) * 1.25
-            let vertical = Int32(scrollRemainderY.rounded(.towardZero))
-            let horizontal = Int32(scrollRemainderX.rounded(.towardZero))
+            let clampedDx = event.dx.isFinite ? max(-50.0, min(50.0, Double(event.dx))) : 0.0
+            let clampedDy = event.dy.isFinite ? max(-50.0, min(50.0, Double(event.dy))) : 0.0
+            let maxRem = Double(Int32.max) / 2.0
+            let nextRemY = scrollRemainderY + clampedDy * Double(displayBounds.height) * 1.25
+            let nextRemX = scrollRemainderX + clampedDx * Double(displayBounds.width) * 1.25
+            scrollRemainderY = nextRemY.isFinite ? max(-maxRem, min(maxRem, nextRemY)) : 0.0
+            scrollRemainderX = nextRemX.isFinite ? max(-maxRem, min(maxRem, nextRemX)) : 0.0
+            let vertical = Int32(clamping: Int64(scrollRemainderY.rounded(.towardZero)))
+            let horizontal = Int32(clamping: Int64(scrollRemainderX.rounded(.towardZero)))
             scrollRemainderY -= Double(vertical)
             scrollRemainderX -= Double(horizontal)
             guard vertical != 0 || horizontal != 0 else { return false }
@@ -1856,9 +1875,20 @@ enum InputInjector {
 
     static func makeEngine(
         mode: TouchInputMode,
-        multiFingerGestureMode: MultiFingerGestureMode = engine.multiFingerGestureMode
+        multiFingerGestureMode: MultiFingerGestureMode = engine.multiFingerGestureMode,
+        hostPointerSpeedGain: Double = engine.hostPointerSpeedGain
     ) -> TouchInputEngine {
-        TouchInputEngine(sink: sink, mode: mode, multiFingerGestureMode: multiFingerGestureMode)
+        TouchInputEngine(
+            sink: sink,
+            mode: mode,
+            multiFingerGestureMode: multiFingerGestureMode,
+            hostPointerSpeedGain: hostPointerSpeedGain
+        )
+    }
+
+    static var hostPointerSpeedGain: Double {
+        get { engine.hostPointerSpeedGain }
+        set { engine.hostPointerSpeedGain = newValue }
     }
 
     static var hasVirtualTrackpadHID: Bool {

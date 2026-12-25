@@ -295,6 +295,8 @@ def cmd_pubkey(key_spec: str) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    if not args.release_url.startswith("https://"):
+        raise ValueError(f"--release-url must start with https://: {args.release_url}")
     seed = _load_seed(args.key)
     pk = ed25519_public_key_from_seed(seed)
     published_at = args.published_at or datetime.now(timezone.utc).strftime(
@@ -306,12 +308,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         if "=" not in entry:
             raise ValueError(f"invalid --artifact spec (expected platform=file:url): {entry}")
         platform, rest = entry.split("=", 1)
-        if ":https://" in rest:
-            idx = rest.index(":https://")
-        elif ":http://" in rest:
-            idx = rest.index(":http://")
-        else:
+        if ":https://" not in rest:
             raise ValueError(f"artifact spec missing :https:// URL: {entry}")
+        idx = rest.index(":https://")
         file_str = rest[:idx]
         url = rest[idx + 1:]
         local_file = Path(file_str)
@@ -320,7 +319,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
         sha256_hex, size = _sha256_file(local_file)
         msg = canonical_update_message(args.version, platform, sha256_hex, size)
         sig = ed25519_sign(seed, msg)
-        assert ed25519_verify(pk, msg, sig)
+        if not ed25519_verify(pk, msg, sig):
+            raise RuntimeError(f"self-verification failed for generated signature ({platform})")
         artifacts[platform] = {
             "url": url,
             "sha256": sha256_hex,
@@ -357,6 +357,9 @@ def cmd_verify(manifest_path: str, pubkey_hex: str) -> int:
     version = str(data.get("version", ""))
     if not version:
         raise ValueError("missing version")
+    release_url = str(data.get("release_url", ""))
+    if not release_url.startswith("https://"):
+        raise ValueError("release_url must start with https://")
     artifacts = data.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
         raise ValueError("manifest has no artifacts")

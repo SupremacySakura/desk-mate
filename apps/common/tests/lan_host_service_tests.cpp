@@ -9,16 +9,23 @@
 #include "deskmate/session.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -2621,6 +2628,502 @@ void test_lan_identity_store_unicode_paths() {
   std::filesystem::remove_all(base_dir.parent_path(), ec);
 }
 
+void test_lan_identity_store_security_and_json_bounds() {
+  using deskmate::platform::LanIdentityStore;
+
+  std::error_code ec;
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path(ec) / "deskmate_lan_sec_test";
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root, ec);
+
+  const std::string trust_path = (root / "lan_trust.json").string();
+
+  // 1. Created identity file has strict 0600 permissions on POSIX.
+  {
+    LanIdentityStore store;
+    CHECK(store.load_or_create(trust_path));
+    CHECK(store.is_loaded());
+#if !defined(_WIN32)
+    struct stat st{};
+    CHECK(::stat(trust_path.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+#endif
+  }
+
+  // 2. load_or_create resets loaded_ when save_locked fails (path is a dir).
+  {
+    const std::string dir_as_file = (root / "not_a_file").string();
+    std::filesystem::create_directories(dir_as_file, ec);
+    LanIdentityStore bad_store;
+    CHECK(!bad_store.load_or_create(dir_as_file));
+    CHECK(!bad_store.is_loaded());
+  }
+
+  // 3. Concurrent saves to the same path across multiple instances do not
+  //    corrupt the file or leave stale .tmp files behind.
+  {
+    std::vector<std::thread> threads;
+    std::atomic<int> ok_count{0};
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t]() {
+        for (int i = 0; i < 8; ++i) {
+          LanIdentityStore s;
+          if (!s.load_or_create(trust_path)) {
+            continue;
+          }
+          deskmate::lan::LanPeerIdentity peer{};
+          peer.device_name = "dev-" + std::to_string(t) + "-" + std::to_string(i);
+          peer.platform = deskmate::protocol::ClientPlatform::Android;
+          peer.ed25519_public.fill(static_cast<std::uint8_t>(t * 16 + i + 1));
+          peer.fingerprint =
+              deskmate::lan::compute_device_fingerprint(peer.ed25519_public);
+          if (s.trust_device(peer, 1798000000 + t * 100 + i)) {
+            ok_count.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& th : threads) {
+      th.join();
+    }
+    CHECK(ok_count.load() == 32);
+    LanIdentityStore check_store;
+    CHECK(check_store.load_or_create(trust_path));
+    CHECK(check_store.is_loaded());
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+      CHECK(entry.path().filename().string().find(".tmp.") == std::string::npos);
+    }
+  }
+
+  // 4. INT64_MIN parses cleanly and int64 overflow is rejected/regenerated.
+  {
+    const std::string seed_hex(64, 'a');
+    const std::string pub_hex(64, 'b');
+    const std::string min_json =
+        "{\"version\":2,\"host_ed25519_seed\":\"" + seed_hex +
+        "\",\"trusted_devices\":[{\"ed25519_public\":\"" + pub_hex +
+        "\",\"device_name\":\"d\",\"platform\":1,\"last_seen_epoch_s\":"
+        "-9223372036854775808}]}";
+    const std::string min_path = (root / "min_trust.json").string();
+    {
+      std::ofstream f(min_path, std::ios::binary | std::ios::trunc);
+      f << min_json;
+    }
+    LanIdentityStore s;
+    CHECK(s.load_or_create(min_path));
+    CHECK(s.trusted_count() == 1);
+    CHECK(s.trusted_devices()[0].last_seen_epoch_s ==
+          std::numeric_limits<std::int64_t>::min());
+
+    const std::string ovf_json =
+        "{\"version\":2,\"host_ed25519_seed\":\"" + seed_hex +
+        "\",\"trusted_devices\":[{\"ed25519_public\":\"" + pub_hex +
+        "\",\"device_name\":\"d\",\"platform\":1,\"last_seen_epoch_s\":"
+        "99999999999999999999999}]}";
+    const std::string ovf_path = (root / "ovf_trust.json").string();
+    {
+      std::ofstream f(ovf_path, std::ios::binary | std::ios::trunc);
+      f << ovf_json;
+    }
+    LanIdentityStore s_ovf;
+    CHECK(s_ovf.load_or_create(ovf_path));
+    // Overflow caused parse failure -> fresh identity created (0 trusted).
+    CHECK(s_ovf.trusted_count() == 0);
+
+    // 5. Deeply nested unknown field (> 32) is rejected/regenerated.
+    std::string deep = "{\"version\":2,\"extra\":";
+    for (int i = 0; i < 40; ++i) {
+      deep += "{\"a\":";
+    }
+    deep += "1";
+    for (int i = 0; i < 40; ++i) {
+      deep += "}";
+    }
+    deep += ",\"host_ed25519_seed\":\"" + seed_hex + "\"}";
+    const std::string deep_path = (root / "deep_trust.json").string();
+    {
+      std::ofstream f(deep_path, std::ios::binary | std::ios::trunc);
+      f << deep;
+    }
+    LanIdentityStore s_deep;
+    CHECK(s_deep.load_or_create(deep_path));
+    std::array<std::uint8_t, 32> rejected_seed{};
+    rejected_seed.fill(0xAAu);
+    CHECK(s_deep.host_seed() != rejected_seed);
+  }
+
+  std::filesystem::remove_all(root, ec);
+}
+
+void test_dmbd_peer_ip_and_rebind_guard() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+  std::array<std::uint8_t, 32> udp_key{};
+  udp_key.fill(0x42U);
+  constexpr std::uint32_t kNonce = 0xCAFEBABEU;
+  LanUdpVideoSender sender(udp_key, kNonce);
+  sender.set_expected_peer_ip("192.168.1.50");
+  CHECK(sender.start(0, /*allow_loopback=*/true, "127.0.0.1"));
+
+  UdpSocket client1;
+  UdpSocket client2;
+  CHECK(client1.bind(0, false, "127.0.0.1"));
+  CHECK(client2.bind(0, false, "127.0.0.1"));
+  const auto bind_pkt = build_udp_bind_packet(udp_key, kNonce);
+
+  // DMBD from non-expected IP (127.0.0.1 != 192.168.1.50) must be rejected.
+  CHECK(client1.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true).status ==
+        IoStatus::Ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(!sender.pump_bind_packets(1000));
+  CHECK(!sender.is_udp_bound());
+
+  // Allow expected IP = 127.0.0.1: client1 binds cleanly.
+  sender.set_expected_peer_ip("127.0.0.1");
+  CHECK(client1.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true).status ==
+        IoStatus::Ok);
+  bool bound = false;
+  for (int i = 0; i < 40 && !bound; ++i) {
+    bound = sender.pump_bind_packets(2000);
+    if (!bound) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(bound);
+  CHECK(sender.is_udp_bound());
+
+  // Spoofed/duplicate DMBD from a different port must NOT rebind.
+  CHECK(client2.send_to(bind_pkt, "127.0.0.1", sender.local_port(), true).status ==
+        IoStatus::Ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(!sender.pump_bind_packets(3000));
+
+  // Verify outbound UDP frame still targets client1, NOT client2.
+  LanVideoConfigMessage cfg{};
+  cfg.udp_port = client1.local_port();
+  cfg.max_shard_payload = 1200U;
+  cfg.fec_mode = LanFecMode::Off;
+  cfg.video_stream_id = 1U;
+  (void)sender.handle_video_config(cfg, 3500);
+  const std::vector<std::uint8_t> frame = {0, 0, 0, 1, 0x65, 0xAA, 0xBB};
+  CHECK(sender.send_video_frame(frame, 4000, true, false, 4000) ==
+        LanVideoSendOutcome::UdpSent);
+
+  std::array<std::uint8_t, 2048> rx_buf{};
+  std::string from_ip;
+  std::uint16_t from_port = 0;
+  bool c1_got = false;
+  for (int i = 0; i < 40 && !c1_got; ++i) {
+    if (client1.recv_from(rx_buf, from_ip, from_port, true).status ==
+        IoStatus::Ok) {
+      c1_got = true;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(c1_got);
+  CHECK(client2.recv_from(rx_buf, from_ip, from_port, true).status ==
+        IoStatus::WouldBlock);
+}
+
+void test_qr_token_generation_prevents_stale_release_or_consume() {
+  using namespace deskmate::platform;
+  deskmate::protocol::ManualClock clock;
+  LanPairingSessionManager mgr(clock);
+  CHECK(mgr.refresh_pairing());
+
+  std::array<std::uint8_t, 16> tok1{};
+  std::uint64_t gen1 = 0;
+  CHECK(mgr.try_acquire_qr_token(tok1, gen1));
+
+  // Refresh pairing to generation 2 while gen1 is still in flight.
+  CHECK(mgr.refresh_pairing());
+  std::array<std::uint8_t, 16> tok2{};
+  std::uint64_t gen2 = 0;
+  CHECK(mgr.try_acquire_qr_token(tok2, gen2));
+  CHECK(gen2 > gen1);
+
+  // Stale gen1 release/consume MUST NOT touch gen2's in-flight state or token.
+  mgr.release_qr_token(gen1);
+  std::array<std::uint8_t, 16> tok_should_fail{};
+  std::uint64_t gen_fail = 0;
+  CHECK(!mgr.try_acquire_qr_token(tok_should_fail, gen_fail));
+  mgr.consume_qr_token(gen1);
+  CHECK(mgr.is_qr_token_valid());
+
+  // Gen2 release and consume work normally.
+  mgr.release_qr_token(gen2);
+  CHECK(mgr.is_qr_token_valid());
+  CHECK(mgr.try_acquire_qr_token(tok_should_fail, gen_fail));
+  CHECK(gen_fail == gen2);
+  mgr.consume_qr_token(gen2);
+  CHECK(!mgr.is_qr_token_valid());
+}
+
+void test_lan_host_server_pin_concurrency_and_refresh_cancel() {
+  const std::string trust_path = make_temp_trust_path("pin_conc");
+  deskmate::protocol::ManualClock clock(1'000'000'000ULL);
+
+  deskmate::platform::LanIdentityStore store;
+  CHECK(store.load_or_create(trust_path));
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(store, pairing, clock);
+  deskmate::platform::LanHostServerConfig cfg;
+  cfg.tcp_port = 0;
+  cfg.udp_video_port = 0;
+  cfg.host_name = "DeskMate-PinGuard";
+  cfg.host_platform = deskmate::protocol::ClientPlatform::MacOS;
+  cfg.allow_loopback = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.pbkdf2_iterations = 200;
+  CHECK(server.start(cfg));
+  const std::uint16_t tcp_port = server.local_tcp_port();
+
+  const auto c1 = make_client_identity(0xA1);
+  const auto c2 = make_client_identity(0xA2);
+  const auto c3 = make_client_identity(0xA3);
+  const auto c4 = make_client_identity(0xA4);
+
+  auto capture_client_pair_hello = [&](const TestClientIdentity& id,
+                                       const std::string& pin) {
+    struct CaptureByteIo final : deskmate::protocol::ByteIo {
+      std::vector<std::uint8_t> written;
+      deskmate::protocol::IoResult read(std::span<std::uint8_t>) override {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      deskmate::protocol::IoResult write(
+          std::span<const std::uint8_t> src) override {
+        written.insert(written.end(), src.begin(), src.end());
+        return {deskmate::protocol::IoStatus::Ok, src.size()};
+      }
+      void cancel() override {}
+    } cap;
+    auto hs_cfg =
+        make_client_hs_config(id, deskmate::lan::LanHandshakeMode::FirstPairPin);
+    hs_cfg.pin = pin;
+    hs_cfg.pbkdf2_iterations = 200;
+    deskmate::lan::LanHandshake hs(cap, std::move(hs_cfg));
+    hs.start();
+    hs.pump();
+    CHECK(cap.written.size() == 69U);
+    return cap.written;
+  };
+  auto send_all_and_wait_hello = [&](deskmate::platform::TcpByteIo& tcp,
+                                     const std::vector<std::uint8_t>& hello) {
+    std::size_t sent = 0;
+    for (int i = 0; i < 40 && sent < hello.size(); ++i) {
+      const auto wr = tcp.write(
+          std::span<const std::uint8_t>(hello.data() + sent, hello.size() - sent));
+      if (wr.status == deskmate::protocol::IoStatus::Ok) {
+        sent += wr.bytes;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    CHECK(sent == hello.size());
+    std::vector<std::uint8_t> rx;
+    std::array<std::uint8_t, 128> tmp{};
+    for (int i = 0; i < 40 && rx.size() < 69U; ++i) {
+      server.pump();
+      const auto rd = tcp.read(tmp);
+      if (rd.status == deskmate::protocol::IoStatus::Ok && rd.bytes > 0) {
+        rx.insert(rx.end(), tmp.data(), tmp.data() + rd.bytes);
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    return rx;
+  };
+
+  // 1) Client 1 sends PairHello(FirstPairPin) and holds the sole PIN slot.
+  deskmate::platform::TcpByteIo tcp1;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp1,
+                                               true));
+  const auto hello1 = capture_client_pair_hello(c1, pairing.current_pin());
+  const auto rx1 = send_all_and_wait_hello(tcp1, hello1);
+  CHECK(rx1.size() == 69U);  // Host sent ONLY PairHello, no PairProof
+  CHECK(server.pending_handshake_count() == 1);
+
+  // 2) Concurrent Client 2 attempting FirstPairPin MUST be rejected/closed!
+  deskmate::platform::TcpByteIo tcp2;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp2,
+                                               true));
+  auto hs2_cfg =
+      make_client_hs_config(c2, deskmate::lan::LanHandshakeMode::FirstPairPin);
+  hs2_cfg.pin = pairing.current_pin();
+  hs2_cfg.pbkdf2_iterations = 200;
+  deskmate::lan::LanHandshake hs2(tcp2, std::move(hs2_cfg));
+  hs2.start();
+  for (int i = 0; i < 40; ++i) {
+    server.pump();
+    hs2.pump();
+    if (hs2.state() == deskmate::lan::LanHandshakeState::Failed) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(hs2.state() == deskmate::lan::LanHandshakeState::Failed);
+  CHECK(server.pending_handshake_count() == 1);
+  CHECK(server.take_accepted_peers().empty());
+
+  // 3) Disconnecting Client 1 after Host sent PairHello charges PinAttemptGuard.
+  tcp1.close();
+  for (int i = 0; i < 40 && server.pending_handshake_count() > 0; ++i) {
+    server.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.pending_handshake_count() == 0);
+  CHECK(pairing.pin_guard().failed_attempts() == 1);
+
+  // 4) Refreshing the PIN immediately aborts in-flight Client 3 WITHOUT
+  //    charging the new PIN's guard, and allows Client 4 with the new PIN.
+  deskmate::platform::TcpByteIo tcp3;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp3,
+                                               true));
+  const auto hello3 = capture_client_pair_hello(c3, pairing.current_pin());
+  const auto rx3 = send_all_and_wait_hello(tcp3, hello3);
+  CHECK(rx3.size() == 69U);  // Guaranteed in-flight under old_gen
+  CHECK(server.pending_handshake_count() == 1);
+
+  const std::uint64_t old_gen = pairing.pairing_generation();
+  CHECK(pairing.refresh_pairing());
+  CHECK(pairing.pairing_generation() > old_gen);
+  CHECK(pairing.pin_guard().failed_attempts() == 0);
+
+  // Pump server so stale Client 3 is cancelled with zero penalty.
+  for (int i = 0; i < 20 && server.pending_handshake_count() > 0; ++i) {
+    server.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.pending_handshake_count() == 0);
+  CHECK(pairing.pin_guard().failed_attempts() == 0);
+
+  // Client 4 completes pairing using the new PIN.
+  deskmate::platform::TcpByteIo tcp4;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp4,
+                                               true));
+  auto hs4_cfg =
+      make_client_hs_config(c4, deskmate::lan::LanHandshakeMode::FirstPairPin);
+  hs4_cfg.pin = pairing.current_pin();
+  hs4_cfg.pbkdf2_iterations = 200;
+  deskmate::lan::LanHandshake hs4(tcp4, std::move(hs4_cfg));
+  hs4.start();
+  CHECK(run_handshake_loop(server, hs4));
+  auto peers = server.take_accepted_peers();
+  CHECK(peers.size() == 1);
+  if (peers.size() == 1) {
+    CHECK(peers[0].peer.fingerprint == c4.fingerprint);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(trust_path, ec);
+}
+
+void test_lan_host_server_reconnect_replay_without_confirm_rejected() {
+  const std::string trust_path = make_temp_trust_path("replay_recon");
+  deskmate::protocol::ManualClock clock(1'000'000'000ULL);
+
+  deskmate::platform::LanIdentityStore store;
+  CHECK(store.load_or_create(trust_path));
+  deskmate::platform::LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  deskmate::platform::LanHostServer server(store, pairing, clock);
+  deskmate::platform::LanHostServerConfig cfg;
+  cfg.tcp_port = 0;
+  cfg.udp_video_port = 0;
+  cfg.host_name = "DeskMate-ReplayGuard";
+  cfg.host_platform = deskmate::protocol::ClientPlatform::MacOS;
+  cfg.allow_loopback = true;
+  cfg.bind_ip = "127.0.0.1";
+  cfg.pbkdf2_iterations = 200;
+  CHECK(server.start(cfg));
+  const std::uint16_t tcp_port = server.local_tcp_port();
+
+  // First pair a legitimate client so it is in the trust store.
+  const auto client_id = make_client_identity(0xB1);
+  {
+    deskmate::platform::TcpByteIo tcp;
+    CHECK(
+        deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port, tcp, true));
+    auto hs_cfg = make_client_hs_config(
+        client_id, deskmate::lan::LanHandshakeMode::FirstPairPin);
+    hs_cfg.pin = pairing.current_pin();
+    hs_cfg.pbkdf2_iterations = 200;
+    deskmate::lan::LanHandshake hs(tcp, std::move(hs_cfg));
+    hs.start();
+    CHECK(run_handshake_loop(server, hs));
+    CHECK(server.take_accepted_peers().size() == 1);
+  }
+
+  // Capture a genuine ReconnectHello frame using an in-memory ByteIo.
+  struct CaptureByteIo final : deskmate::protocol::ByteIo {
+    std::vector<std::uint8_t> written;
+    deskmate::protocol::IoResult read(std::span<std::uint8_t>) override {
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      written.insert(written.end(), src.begin(), src.end());
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+    void cancel() override {}
+  };
+  CaptureByteIo cap;
+  {
+    auto recon_cfg = make_client_hs_config(
+        client_id, deskmate::lan::LanHandshakeMode::TrustedReconnect);
+    recon_cfg.trust_verifier =
+        [](std::span<const std::uint8_t,
+                     deskmate::lan::kEd25519PublicKeySize>) { return true; };
+    deskmate::lan::LanHandshake hs(cap, std::move(recon_cfg));
+    hs.start();
+    hs.pump();
+    CHECK(!cap.written.empty());
+  }
+
+  // Replay captured ReconnectHello without sending ReconnectConfirm (0x05).
+  deskmate::platform::TcpByteIo replay_tcp;
+  CHECK(deskmate::platform::TcpByteIo::connect("127.0.0.1", tcp_port,
+                                               replay_tcp, true));
+  std::size_t sent = 0;
+  for (int i = 0; i < 40 && sent < cap.written.size(); ++i) {
+    const auto wr = replay_tcp.write(std::span<const std::uint8_t>(
+        cap.written.data() + sent, cap.written.size() - sent));
+    if (wr.status == deskmate::protocol::IoStatus::Ok) {
+      sent += wr.bytes;
+    } else if (wr.status == deskmate::protocol::IoStatus::WouldBlock) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } else {
+      break;
+    }
+  }
+  CHECK(sent == cap.written.size());
+
+  // Pump server several times; Host MUST keep it pending (NOT accepted).
+  for (int i = 0; i < 20; ++i) {
+    server.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.take_accepted_peers().empty());
+  CHECK(server.pending_handshake_count() == 1);
+
+  // Close replay socket; Host cleans up without ever accepting the peer.
+  replay_tcp.close();
+  for (int i = 0; i < 20 && server.pending_handshake_count() > 0; ++i) {
+    server.pump();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(server.take_accepted_peers().empty());
+  CHECK(server.pending_handshake_count() == 0);
+
+  std::error_code ec;
+  std::filesystem::remove(trust_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2642,6 +3145,11 @@ int main() {
   test_usb_network_detection_and_v2_interleaved_parity_accounting();
   test_parse_proc_net_arp_usb_peers();
   test_lan_identity_store_unicode_paths();
+  test_lan_identity_store_security_and_json_bounds();
+  test_dmbd_peer_ip_and_rebind_guard();
+  test_qr_token_generation_prevents_stale_release_or_consume();
+  test_lan_host_server_pin_concurrency_and_refresh_cancel();
+  test_lan_host_server_reconnect_replay_without_confirm_rejected();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN host service test(s) failed.\n";
     return 1;

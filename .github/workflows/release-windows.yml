@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve release version and tag
         shell: pwsh
@@ -63,17 +65,27 @@ jobs:
 
           $libusbTar = Join-Path $deps 'libusb-1.0.30.tar.gz'
           $libusbUrl = 'https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz'
+          $libusbSha256 = '2ae28adb0bb9558c86135c4e1c11b320b0805461e207a64a6e520a114094bf07'
           Write-Host "==> Downloading $libusbUrl"
           & curl.exe -fsSL --retry 3 --retry-delay 2 -o $libusbTar $libusbUrl
           if ($LASTEXITCODE -ne 0) { throw "Failed to download libusb" }
+          $actualLibusbSha = (Get-FileHash -Algorithm SHA256 -Path $libusbTar).Hash.ToLowerInvariant()
+          if ($actualLibusbSha -ne $libusbSha256) {
+            throw "SHA-256 mismatch for libusb-1.0.30.tar.gz (expected $libusbSha256, got $actualLibusbSha)"
+          }
           & tar -xzf $libusbTar -C $deps
           if ($LASTEXITCODE -ne 0) { throw "Failed to extract libusb" }
 
           $libwdiTar = Join-Path $deps 'libwdi-1.5.1.tar.gz'
           $libwdiUrl = 'https://github.com/pbatard/libwdi/archive/refs/tags/v1.5.1.tar.gz'
+          $libwdiSha256 = 'a695e93db0977dfdc5c6a99a4ea91b22f9027547d0177b2a0f3075078643c929'
           Write-Host "==> Downloading $libwdiUrl"
           & curl.exe -fsSL --retry 3 --retry-delay 2 -o $libwdiTar $libwdiUrl
           if ($LASTEXITCODE -ne 0) { throw "Failed to download libwdi" }
+          $actualLibwdiSha = (Get-FileHash -Algorithm SHA256 -Path $libwdiTar).Hash.ToLowerInvariant()
+          if ($actualLibwdiSha -ne $libwdiSha256) {
+            throw "SHA-256 mismatch for libwdi-1.5.1.tar.gz (expected $libwdiSha256, got $actualLibwdiSha)"
+          }
           & tar -xzf $libwdiTar -C $deps
           if ($LASTEXITCODE -ne 0) { throw "Failed to extract libwdi" }
 
@@ -211,7 +223,7 @@ jobs:
             dist/windows/DeskMate-v${{ env.RELEASE_VERSION }}-windows-x64-setup.exe.sha256
           retention-days: 7
 
-      - name: Upload Windows assets to GitHub Release (when release exists)
+      - name: Upload Windows assets to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -219,28 +231,80 @@ jobs:
           set -euo pipefail
           ZIP_FILE="DeskMate-v${RELEASE_VERSION}-windows-x64.zip"
           SETUP_FILE="DeskMate-v${RELEASE_VERSION}-windows-x64-setup.exe"
+          ASSETS=(
+            "dist/windows/${ZIP_FILE}"
+            "dist/windows/${ZIP_FILE}.sha256"
+            "dist/windows/${SETUP_FILE}"
+            "dist/windows/${SETUP_FILE}.sha256"
+          )
 
-          # Wait briefly for a concurrently created release on tag push.
-          for _ in 1 2 3 4 5; do
-            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              break
+          upload_to_existing_release() {
+            if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' |
+                grep -qx "$ZIP_FILE"; then
+              echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
+              return 0
             fi
-            sleep 3
-          done
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+          }
 
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG does not exist yet; artifacts remain available on the workflow run."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            upload_to_existing_release
             exit 0
           fi
 
-          if gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -qx "$ZIP_FILE"; then
-            echo "Release $RELEASE_TAG already contains $ZIP_FILE; skipping upload to preserve manifest hashes."
-            exit 0
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+
+          python3 - "$RELEASE_TAG" "$RELEASE_VERSION" "$NOTES_FILE" <<'PYEOF'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          tag, version, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          changelog = pathlib.Path("CHANGELOG.md")
+          if not changelog.exists():
+              sys.exit(0)
+
+          text = changelog.read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[(?:{re.escape(tag)}|{re.escape(version)})\](?:\s|$).*?(?=\n## \[|\Z)",
+              re.M | re.S,
+          )
+          match = pattern.search(text)
+          if not match:
+              sys.exit(0)
+
+          body = match.group(0).strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          readme_url = (
+              f"https://github.com/{repo}/blob/{tag}/README.md"
+              if repo
+              else "README.md"
+          )
+          body += (
+              "\n\n---\n"
+              f"> 安装步骤、驱动配置与常见问题请查阅 [README.md]({readme_url})。\n"
+          )
+          pathlib.Path(out_path).write_text(body, encoding="utf-8")
+          PYEOF
+
+          create_status=0
+          if [[ -s "$NOTES_FILE" ]]; then
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --title "DeskMate ${RELEASE_TAG}" --notes-file "$NOTES_FILE" || create_status=$?
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --title "DeskMate ${RELEASE_TAG}" --generate-notes || create_status=$?
           fi
 
-          gh release upload "$RELEASE_TAG" \
-            "dist/windows/${ZIP_FILE}" \
-            "dist/windows/${ZIP_FILE}.sha256" \
-            "dist/windows/${SETUP_FILE}" \
-            "dist/windows/${SETUP_FILE}.sha256" \
-            --clobber
+          if [[ "$create_status" -ne 0 ]]; then
+            for _ in 1 2 3; do
+              if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+                upload_to_existing_release
+                exit 0
+              fi
+              sleep 2
+            done
+            exit "$create_status"
+          fi

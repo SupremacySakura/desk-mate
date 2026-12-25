@@ -114,6 +114,15 @@ void test_clock_estimator_wide_arithmetic_boundaries() {
     CHECK(estimator.observe(ClockSample{10, 9, 9, 10}));
     CHECK_EQ(estimator.estimate()->drift_ppb, kI64Min);
   }
+  // Exact INT64_MIN offset boundary (no signed negation UB under UBSan).
+  {
+    ClockSyncEstimator estimator;
+    const std::uint64_t kExactMinBase =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) +
+        1ULL;
+    CHECK(estimator.observe(ClockSample{kExactMinBase, 0, 0, kExactMinBase}));
+    CHECK_EQ(estimator.estimate()->offset_ns, kI64Min);
+  }
 }
 
 void test_clock_exchange_over_session_messages_produces_estimate() {
@@ -1532,6 +1541,171 @@ void test_paused_resume_rollback_keeps_both_ends_paused_and_resumable() {
         pair.device.state() == SessionState::AwaitingFirstIdr);
 }
 
+void test_device_resume_before_prepare_rolls_back_to_paused() {
+  SessionPair pair(default_host_config(), default_device_config());
+  drive_to_streaming_with_first_idr(pair);
+  const NegotiatedStream old_stream = *pair.device.negotiated_stream();
+  CHECK_EQ(pair.host.pause(), SessionCommandStatus::Ok);
+  pair.host.pump();
+  pair.device.pump();
+  pair.host.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Paused));
+
+  // Inject Resume without a following StreamPrepare -> PrepareTimeout.
+  ControlMessage resume_msg;
+  resume_msg.opcode = ControlOpcode::Resume;
+  resume_msg.config_id = old_stream.config_id;
+  const auto resume_payload =
+      deskmate::protocol::encode_control_payload(resume_msg);
+  CHECK(resume_payload);
+  deskmate::protocol::Packet resume_pkt;
+  resume_pkt.header.type =
+      static_cast<std::uint8_t>(deskmate::protocol::MessageType::Control);
+  resume_pkt.header.session_nonce = pair.device.session_nonce();
+  resume_pkt.header.seq = 9001;
+  resume_pkt.header.payload_len =
+      static_cast<std::uint32_t>(resume_payload.value().size());
+  resume_pkt.payload = resume_payload.value();
+  const auto resume_bytes = deskmate::protocol::encode_packet(resume_pkt);
+  CHECK(resume_bytes);
+  pair.host_to_device.append(resume_bytes.value());
+  pair.device.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+
+  pair.clock.advance_ns(deskmate::protocol::kHandshakeStageTimeoutNs);
+  pair.device.pump();
+  CHECK(!pair.device.is_terminal());
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Paused));
+  CHECK(*pair.device.negotiated_stream() == old_stream);
+
+  // Inject Resume followed immediately by Pause (before StreamPrepare).
+  resume_pkt.header.seq = 9002;
+  const auto resume_bytes2 = deskmate::protocol::encode_packet(resume_pkt);
+  CHECK(resume_bytes2);
+  pair.host_to_device.append(resume_bytes2.value());
+  pair.device.pump();
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Reconfiguring));
+
+  ControlMessage pause_msg;
+  pause_msg.opcode = ControlOpcode::Pause;
+  pause_msg.config_id = old_stream.config_id;
+  const auto pause_payload =
+      deskmate::protocol::encode_control_payload(pause_msg);
+  CHECK(pause_payload);
+  deskmate::protocol::Packet pause_pkt;
+  pause_pkt.header.type =
+      static_cast<std::uint8_t>(deskmate::protocol::MessageType::Control);
+  pause_pkt.header.session_nonce = pair.device.session_nonce();
+  pause_pkt.header.seq = 9003;
+  pause_pkt.header.payload_len =
+      static_cast<std::uint32_t>(pause_payload.value().size());
+  pause_pkt.payload = pause_payload.value();
+  const auto pause_bytes = deskmate::protocol::encode_packet(pause_pkt);
+  CHECK(pause_bytes);
+  pair.host_to_device.append(pause_bytes.value());
+  pair.device.pump();
+  CHECK(!pair.device.is_terminal());
+  CHECK_EQ(static_cast<int>(pair.device.state()),
+           static_cast<int>(SessionState::Paused));
+  CHECK(*pair.device.negotiated_stream() == old_stream);
+}
+
+void test_mid_stream_commit_coalesced_with_next_frame_prefix() {
+  // Single read() delivers StreamCommit concatenated with a truncated prefix
+  // of the first video frame; DeviceSession must NOT lose framing.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    pair.device.start();
+    pair.host.start();
+    pair.device.pump();
+    pair.host.pump();
+    pair.device.pump();
+    // Host sends StreamCommit into host_to_device.
+    pair.host.pump();
+
+    deskmate::protocol::Packet video_pkt;
+    video_pkt.header.type =
+        static_cast<std::uint8_t>(deskmate::protocol::MessageType::Video);
+    video_pkt.header.session_nonce = pair.device.session_nonce();
+    video_pkt.header.video_stream_id = default_host_config().video_stream_id;
+    video_pkt.header.seq = 1;
+    video_pkt.header.fragment_index = 0;
+    video_pkt.header.fragment_total = 1;
+    video_pkt.header.flags = deskmate::protocol::kFlagKeyFrame;
+    video_pkt.header.timestamp_us = 12345;
+    video_pkt.payload = {0x00, 0x00, 0x00, 0x01, 0x65, 0xAB};
+    video_pkt.header.payload_len =
+        static_cast<std::uint32_t>(video_pkt.payload.size());
+    const auto video_bytes = deskmate::protocol::encode_packet(video_pkt);
+    CHECK(video_bytes);
+
+    constexpr std::size_t kPrefixLen = 14;
+    pair.host_to_device.append(
+        std::span<const std::uint8_t>(video_bytes.value()).first(kPrefixLen));
+    pair.device.pump();
+    CHECK(!pair.device.is_terminal());
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::AwaitingFirstIdr));
+
+    pair.host_to_device.append(
+        std::span<const std::uint8_t>(video_bytes.value()).subspan(kPrefixLen));
+    pair.device.pump();
+    CHECK(!pair.device.is_terminal());
+    CHECK_EQ(static_cast<int>(pair.device.state()),
+             static_cast<int>(SessionState::Streaming));
+    const auto frames = pair.device.take_video_frames();
+    CHECK_EQ(frames.size(), 1U);
+    CHECK_EQ(frames[0].payload, video_pkt.payload);
+  }
+
+  // Same check for HostSession receiving StreamCommitted coalesced with a
+  // truncated prefix of a Clock frame.
+  {
+    SessionPair pair(default_host_config(), default_device_config());
+    pair.device.start();
+    pair.host.start();
+    pair.device.pump();
+    pair.host.pump();
+    pair.device.pump();
+    pair.host.pump();
+    // Device sends StreamCommitted into device_to_host.
+    pair.device.pump();
+
+    const auto clock_payload = deskmate::protocol::encode_clock_message(
+        ClockMessage{ClockMessageKind::Request, 100, 0, 0});
+    CHECK(clock_payload);
+    deskmate::protocol::Packet clock_pkt;
+    clock_pkt.header.type =
+        static_cast<std::uint8_t>(deskmate::protocol::MessageType::Clock);
+    clock_pkt.header.session_nonce = pair.host.session_nonce();
+    clock_pkt.header.seq = 500;
+    clock_pkt.header.payload_len =
+        static_cast<std::uint32_t>(clock_payload.value().size());
+    clock_pkt.payload = clock_payload.value();
+    const auto clock_bytes = deskmate::protocol::encode_packet(clock_pkt);
+    CHECK(clock_bytes);
+
+    constexpr std::size_t kPrefixLen = 10;
+    pair.device_to_host.append(
+        std::span<const std::uint8_t>(clock_bytes.value()).first(kPrefixLen));
+    pair.host.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Streaming));
+
+    pair.device_to_host.append(
+        std::span<const std::uint8_t>(clock_bytes.value()).subspan(kPrefixLen));
+    pair.host.pump();
+    CHECK(!pair.host.is_terminal());
+    CHECK_EQ(static_cast<int>(pair.host.state()),
+             static_cast<int>(SessionState::Streaming));
+  }
+}
+
 void test_resume_failure_returns_to_paused_and_preserves_grace_and_old_stream() {
   RecordingBoundary boundary;
   RecordingHostBoundary host_boundary;
@@ -2341,6 +2515,8 @@ int main() {
       {"unknown control opcode is discarded without terminating", test_unknown_control_opcode_is_discarded_without_terminating},
       {"malformed control payload terminates session", test_malformed_control_payload_terminates_session},
       {"paused resume rollback keeps both ends paused and resumable", test_paused_resume_rollback_keeps_both_ends_paused_and_resumable},
+      {"device resume before prepare rolls back to paused", test_device_resume_before_prepare_rolls_back_to_paused},
+      {"mid stream commit coalesced with next frame prefix", test_mid_stream_commit_coalesced_with_next_frame_prefix},
       {"resume failure returns to paused and preserves grace and old stream", test_resume_failure_returns_to_paused_and_preserves_grace_and_old_stream},
       {"each handshake stage times out after two seconds", test_each_handshake_stage_times_out_after_two_seconds},
       {"host accepts device native resolution and codec preference", test_host_accepts_device_native_resolution_and_codec_preference},

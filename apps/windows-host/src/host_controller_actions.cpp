@@ -255,7 +255,8 @@ void HostController::handle_remote_clipboard_text(const std::string& utf8) {
   if (utf8.empty() ||
       utf8.size() > deskmate::protocol::kClipboardMaxUtf8Bytes ||
       !deskmate::protocol::is_valid_utf8(utf8) ||
-      !clipboard_sync_enabled_.load(std::memory_order_acquire)) {
+      !clipboard_sync_enabled_.load(std::memory_order_acquire) ||
+      screen_locked_.load(std::memory_order_acquire)) {
     return;
   }
   // Record before SetClipboardData so WM_CLIPBOARDUPDATE sees the suppression
@@ -1159,8 +1160,8 @@ void HostController::reconnect_device(const std::string& device_id) {
     ch->reconnect_requested.store(true, std::memory_order_release);
     wake_channel(ch);
   }
-  if (discovery_ != nullptr) {
-    discovery_->clear_cooldowns();
+  if (auto disc = snapshot_discovery(); disc != nullptr) {
+    disc->clear_cooldowns();
   }
   append_log(device_id.empty()
                  ? "[service] 手动触发重新连接所有设备"
@@ -1195,6 +1196,7 @@ void HostController::set_auto_connect_on_plug(bool enabled) {
 }
 
 void HostController::bind_winusb_driver() {
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
   {
     std::lock_guard lock(mutex_);
     if (winusb_binding_) {
@@ -1202,35 +1204,45 @@ void HostController::bind_winusb_driver() {
     }
     winusb_binding_ = true;
     winusb_bind_message_ = "正在请求管理员权限并绑定 WinUSB 驱动…";
+    lifecycle = relaunch_lifecycle_;
   }
   append_log("[driver] 启动内置 wdi-bind 助手绑定 AOA WinUSB 驱动");
-  std::thread([this]() {
+  if (lifecycle == nullptr) {
+    return;
+  }
+  std::thread([lifecycle = std::move(lifecycle)]() {
     const WinUsbBindResult res = run_wdi_bind_helper();
     if (res.ok) {
       // Allow Windows PnP a brief settle window after WinUSB binding before
       // resuming discovery scans.
       std::this_thread::sleep_for(std::chrono::milliseconds(600));
     }
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
+    }
+    HostController* owner = lifecycle->owner;
     {
-      std::lock_guard lock(mutex_);
-      winusb_binding_ = false;
-      winusb_bind_message_ = res.message;
+      std::lock_guard lock(owner->mutex_);
+      owner->winusb_binding_ = false;
+      owner->winusb_bind_message_ = res.message;
       if (res.ok) {
-        driver_missing_ = false;
-        driver_hint_.clear();
+        owner->driver_missing_ = false;
+        owner->driver_hint_.clear();
       }
     }
-    append_log("[driver] " + res.message);
+    owner->append_log("[driver] " + res.message);
     if (res.ok) {
-      if (discovery_ != nullptr) {
-        discovery_->clear_cooldowns();
+      if (auto disc = owner->snapshot_discovery(); disc != nullptr) {
+        disc->clear_cooldowns();
       }
-      notify_device_change();
+      owner->notify_device_change();
     }
   }).detach();
 }
 
 void HostController::install_usbdk_driver() {
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
   {
     std::lock_guard lock(mutex_);
     if (usbdk_installing_) {
@@ -1238,35 +1250,45 @@ void HostController::install_usbdk_driver() {
     }
     usbdk_installing_ = true;
     usbdk_install_message_ = "正在请求管理员权限并安装 UsbDk 驱动…";
+    lifecycle = relaunch_lifecycle_;
   }
   append_log("[driver] 启动随附 UsbDk MSI 安装程序");
-  std::thread([this]() {
+  if (lifecycle == nullptr) {
+    return;
+  }
+  std::thread([lifecycle = std::move(lifecycle)]() {
     const UsbDkInstallResult res = run_usbdk_installer();
     if (res.ok) {
       // Allow the UsbDk kernel service a brief settle window before hot-reloading
       // the libusb discovery context with LIBUSB_OPTION_USE_USBDK.
       std::this_thread::sleep_for(std::chrono::milliseconds(800));
     }
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
+    }
+    HostController* owner = lifecycle->owner;
     {
-      std::lock_guard lock(mutex_);
-      usbdk_installing_ = false;
-      usbdk_install_message_ = res.message;
+      std::lock_guard lock(owner->mutex_);
+      owner->usbdk_installing_ = false;
+      owner->usbdk_install_message_ = res.message;
       if (res.ok) {
-        driver_missing_ = false;
-        candidate_driver_missing_ = false;
-        driver_hint_.clear();
+        owner->driver_missing_ = false;
+        owner->candidate_driver_missing_ = false;
+        owner->driver_hint_.clear();
       }
     }
-    append_log("[driver] " + res.message);
+    owner->append_log("[driver] " + res.message);
     if (res.ok) {
-      discovery_reload_requested_.store(true, std::memory_order_release);
-      notify_device_change();
+      owner->discovery_reload_requested_.store(true, std::memory_order_release);
+      owner->notify_device_change();
     }
   }).detach();
 }
 
 void HostController::resolve_usb_conflicts() {
   std::vector<UsbConflictInfo> snapshot;
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
   {
     std::lock_guard lock(mutex_);
     if (usb_conflicts_resolving_) {
@@ -1276,6 +1298,7 @@ void HostController::resolve_usb_conflicts() {
     usb_conflicts_resolving_ = true;
     usb_conflicts_dismissed_ = false;
     usb_conflicts_message_ = "正在关闭冲突进程…";
+    lifecycle = relaunch_lifecycle_;
   }
   if (snapshot.empty()) {
     snapshot = scan_usb_conflicts();
@@ -1288,23 +1311,32 @@ void HostController::resolve_usb_conflicts() {
     return;
   }
   append_log("[usb] 一键关闭冲突进程: " + format_usb_conflict_names(snapshot));
-  std::thread([this, snapshot = std::move(snapshot)]() {
+  if (lifecycle == nullptr) {
+    return;
+  }
+  std::thread([lifecycle = std::move(lifecycle),
+               snapshot = std::move(snapshot)]() {
     const ConflictResolveResult res =
         deskmate::windows::resolve_usb_conflicts(snapshot);
     auto refreshed = scan_usb_conflicts();
-    {
-      std::lock_guard lock(mutex_);
-      usb_conflicts_resolving_ = false;
-      usb_conflicts_ = std::move(refreshed);
-      usb_conflicts_message_ = res.message;
-      last_conflict_scan_at_ = std::chrono::steady_clock::now();
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
     }
-    append_log("[usb] " + res.message);
+    HostController* owner = lifecycle->owner;
+    {
+      std::lock_guard lock(owner->mutex_);
+      owner->usb_conflicts_resolving_ = false;
+      owner->usb_conflicts_ = std::move(refreshed);
+      owner->usb_conflicts_message_ = res.message;
+      owner->last_conflict_scan_at_ = std::chrono::steady_clock::now();
+    }
+    owner->append_log("[usb] " + res.message);
     if (res.ok) {
-      if (discovery_ != nullptr) {
-        discovery_->clear_cooldowns();
+      if (auto disc = owner->snapshot_discovery(); disc != nullptr) {
+        disc->clear_cooldowns();
       }
-      notify_device_change();
+      owner->notify_device_change();
     }
   }).detach();
 }
@@ -1333,9 +1365,22 @@ void HostController::check_for_updates(bool manual) {
 }
 
 void HostController::install_available_update() {
-  updater_.download_and_install([this]() {
-    append_log("[update] 正在停止后台服务并释放虚拟显示器以完成更新替换...");
-    stop_service_internal();
+  std::shared_ptr<RelaunchLifecycle> lifecycle;
+  {
+    std::lock_guard lock(mutex_);
+    lifecycle = relaunch_lifecycle_;
+  }
+  updater_.download_and_install([lifecycle = std::move(lifecycle)]() {
+    if (lifecycle == nullptr) {
+      return;
+    }
+    std::lock_guard life_lock(lifecycle->mutex);
+    if (!lifecycle->alive || lifecycle->owner == nullptr) {
+      return;
+    }
+    lifecycle->owner->append_log(
+        "[update] 正在停止后台服务并释放虚拟显示器以完成更新替换...");
+    lifecycle->owner->stop_service_internal();
   });
 }
 
@@ -1600,7 +1645,7 @@ bool HostController::request_elevated_restart(std::string& message) {
 }
 
 void HostController::refresh_devices() {
-  if (discovery_ == nullptr) {
+  if (snapshot_discovery() == nullptr) {
     LibusbAoaDiscovery temp;
     if (!temp.initialized()) {
       return;
@@ -1698,8 +1743,8 @@ void HostController::connect_pending_device(const std::string& device_id) {
     start_service_internal();
     return;
   }
-  if (discovery_ != nullptr) {
-    discovery_->clear_cooldowns();
+  if (auto disc = snapshot_discovery(); disc != nullptr) {
+    disc->clear_cooldowns();
   }
   append_log("[service] 手动连接待接入设备: " + device_id);
   notify_device_change();
@@ -1811,8 +1856,8 @@ void HostController::retry() {
     ch->reconnect_requested.store(true, std::memory_order_release);
     wake_channel(ch);
   }
-  if (discovery_ != nullptr) {
-    discovery_->clear_cooldowns();
+  if (auto disc = snapshot_discovery(); disc != nullptr) {
+    disc->clear_cooldowns();
   }
   restart_all_captures();
   notify_device_change();
@@ -1935,8 +1980,8 @@ void HostController::handle_system_resume() {
     suspected_non_aoa_label_.clear();
     standby_to_wake = standby_channels_;
   }
-  if (discovery_ != nullptr) {
-    discovery_->clear_cooldowns();
+  if (auto disc = snapshot_discovery(); disc != nullptr) {
+    disc->clear_cooldowns();
   }
   discovery_reload_requested_.store(true, std::memory_order_release);
   for (auto& ch : standby_to_wake) {

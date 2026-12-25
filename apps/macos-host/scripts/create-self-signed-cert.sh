@@ -58,17 +58,22 @@ EOF
   -extensions codesign_ext >/dev/null 2>&1
 
 P12_FILE="${OUT_P12:-$TMP_DIR/signer.p12}"
-/usr/bin/openssl pkcs12 -export \
-  -legacy \
-  -out "$P12_FILE" \
-  -inkey "$TMP_DIR/key.pem" \
-  -in "$TMP_DIR/cert.pem" \
-  -passout "pass:$P12_PASSWORD" >/dev/null 2>&1 || \
-/usr/bin/openssl pkcs12 -export \
-  -out "$P12_FILE" \
-  -inkey "$TMP_DIR/key.pem" \
-  -in "$TMP_DIR/cert.pem" \
-  -passout "pass:$P12_PASSWORD" >/dev/null 2>&1
+(
+  umask 077
+  export P12_PASSWORD
+  /usr/bin/openssl pkcs12 -export \
+    -legacy \
+    -out "$P12_FILE" \
+    -inkey "$TMP_DIR/key.pem" \
+    -in "$TMP_DIR/cert.pem" \
+    -passout env:P12_PASSWORD >/dev/null 2>&1 || \
+  /usr/bin/openssl pkcs12 -export \
+    -out "$P12_FILE" \
+    -inkey "$TMP_DIR/key.pem" \
+    -in "$TMP_DIR/cert.pem" \
+    -passout env:P12_PASSWORD >/dev/null 2>&1
+)
+chmod 600 "$P12_FILE"
 
 security import "$P12_FILE" -k "$KEYCHAIN" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
 echo "Imported \"$CERT_NAME\" into $KEYCHAIN."

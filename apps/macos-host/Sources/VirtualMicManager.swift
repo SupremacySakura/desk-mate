@@ -58,20 +58,19 @@ enum VirtualMicManager {
         let escapedLegacyShm = shellEscape(legacyShmPath)
         let ipcTightSubshell = [
             "umask 007",
-            "mkdir -p \(escapedShmDir)",
+            "if [ ! -d \(escapedShmDir) ]; then install -d -m 0700 -o root -g wheel \(escapedShmDir); else chown root:wheel \(escapedShmDir) && chmod 0700 \(escapedShmDir); fi",
+            "if [ -L \(escapedShm) ]; then rm -f \(escapedShm); elif [ -e \(escapedShm) ] && [ ! -f \(escapedShm) ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; elif [ -f \(escapedShm) ]; then rm -f \(escapedShm); fi",
+            "install -m 0660 -o \(ownerUid) -g _coreaudiod /dev/null \(escapedShm)",
+            "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Mp%Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 0660\"",
             "chown \(ownerUid):_coreaudiod \(escapedShmDir)",
-            "chmod 2770 \(escapedShmDir)",
-            "if [ -L \(escapedShm) ]; then rm -f \(escapedShm); elif [ -e \(escapedShm) ] && [ ! -f \(escapedShm) ]; then echo 'Refusing non-regular SHM path' >&2; exit 1; fi",
-            "if [ -f \(escapedShm) ] && [ \"$(stat -f '%l' \(escapedShm))\" != \"1\" ]; then rm -f \(escapedShm); fi",
-            "if [ ! -e \(escapedShm) ]; then install -m 0660 -o \(ownerUid) -g _coreaudiod /dev/null \(escapedShm); fi",
-            "chown \(ownerUid):_coreaudiod \(escapedShm)",
-            "chmod 0660 \(escapedShm)"
+            "chmod 0550 \(escapedShmDir)"
         ].joined(separator: " && ")
 
         // Run system HAL directory, driver bundle copy, and codesign under `umask 022`
         // so `_coreaudiod` can traverse and load the plugin, and only tighten umask
         // inside a subshell for the dedicated `<installing_uid>:_coreaudiod` IPC
-        // directory (2770) and shared ring file (0660).
+        // directory (locked to root:wheel 0700 while creating the 0660 shared ring
+        // file, then dropped to read+traverse-only 0550).
         return [
             "umask 022",
             "if [ ! -d \(escapedHalDir) ]; then install -d -m 0755 -o root -g wheel \(escapedHalDir); fi",
@@ -86,7 +85,7 @@ enum VirtualMicManager {
             "if [ -L \(escapedShmDir) ] || ( [ -e \(escapedShmDir) ] && [ ! -d \(escapedShmDir) ] ); then echo 'Refusing symlink IPC directory' >&2; exit 1; fi",
             "(\(ipcTightSubshell))",
             "test ! -L \(escapedParentDir) && test -d \(escapedParentDir) && test \"$(stat -f '%Mp%Lp' \(escapedParentDir))\" = \"0755\"",
-            "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Mp%Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 2770\"",
+            "test ! -L \(escapedShmDir) && test -d \(escapedShmDir) && test \"$(stat -f '%u %Sg %Mp%Lp' \(escapedShmDir))\" = \"\(ownerUid) _coreaudiod 0550\"",
             "test ! -L \(escapedShm) && test -f \(escapedShm) && test \"$(stat -f '%l %u %Sg %Mp%Lp' \(escapedShm))\" = \"1 \(ownerUid) _coreaudiod 0660\"",
             "test -d \(escapedDst) && test $(( 0$(stat -f '%Lp' \(escapedDst)) & 05 )) -eq 5",
             "test -f \(escapedDstPlist) && test $(( 0$(stat -f '%Lp' \(escapedDstPlist)) & 04 )) -eq 4",

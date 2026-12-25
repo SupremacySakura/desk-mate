@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 
 @main
 struct DockPowerPolicyTests {
@@ -6,6 +7,7 @@ struct DockPowerPolicyTests {
         testDockVisibilityPolicyMatrix()
         testLockDisplaySleepNotificationWakeUnlockFlow()
         testPowerKeepAliveAssertionPolicy()
+        testPowerKeepAliveReleaseClearsBothAssertions()
         testSystemSleepWakeOntoLockScreenFlow()
         testRapidLockUnlockAndPassiveDisconnectRecovery()
         testDisplayOnlySleepWithoutLock()
@@ -507,6 +509,34 @@ struct DockPowerPolicyTests {
         expect(publisher.state == .idle, "stop sets .idle")
         expect(publisher.currentService == nil, "stop clears held NetService")
         expect(!states.isEmpty, "state change callback fired")
+    }
+
+    private static func testPowerKeepAliveReleaseClearsBothAssertions() {
+        let controller = PowerKeepAliveController()
+        controller.update(shouldPreventSleep: true)
+        controller.declareUserActivityToWakeDisplay(now: 100.0)
+        expect(controller.isHoldingAssertion, "update(true) holds idle-sleep assertion")
+        expect(
+            controller.currentUserActivityAssertionID != IOPMAssertionID(kIOPMNullAssertionID),
+            "declareUserActivityToWakeDisplay allocates userActivityAssertionID"
+        )
+        controller.release()
+        expect(!controller.isHoldingAssertion, "release() clears idle-sleep assertion")
+        expect(
+            controller.currentUserActivityAssertionID == IOPMAssertionID(kIOPMNullAssertionID),
+            "release() clears userActivityAssertionID"
+        )
+        // Also verify release() clears userActivityAssertionID even when not holding idle-sleep assertion.
+        controller.declareUserActivityToWakeDisplay(now: 105.0)
+        expect(
+            controller.currentUserActivityAssertionID != IOPMAssertionID(kIOPMNullAssertionID),
+            "second declareUserActivityToWakeDisplay allocates assertion without idle-sleep hold"
+        )
+        controller.release()
+        expect(
+            controller.currentUserActivityAssertionID == IOPMAssertionID(kIOPMNullAssertionID),
+            "release() clears standalone userActivityAssertionID"
+        )
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {

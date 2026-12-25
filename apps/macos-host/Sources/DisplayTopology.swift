@@ -760,16 +760,32 @@ enum DisplayTopologySolver {
             let fixed = working.enumerated().compactMap { $0.offset == anchor ? nil : $0.element }
             let cur = working[anchor]
             if overlapsAny(x: cur.x, y: cur.y, w: cur.width, h: cur.height, others: fixed) {
-                let snapped = snapDraggedDisplay(displays: working, draggedID: cur.id, candidateX: cur.x, candidateY: cur.y, snapTolerance: snapTolerance)
-                working = snapped.items
+                let placed = snapToNearestFreeEdge(
+                    candidateX: cur.x,
+                    candidateY: cur.y,
+                    width: cur.width,
+                    height: cur.height,
+                    others: fixed,
+                    snapTolerance: snapTolerance
+                )
+                working[anchor].x = Double(placed.x)
+                working[anchor].y = Double(placed.y)
             }
         }
         for idx in working.indices where !anchorIndices.contains(idx) {
             let fixed = working.enumerated().compactMap { $0.offset == idx ? nil : $0.element }
             let cur = working[idx]
             if overlapsAny(x: cur.x, y: cur.y, w: cur.width, h: cur.height, others: fixed) {
-                let snapped = snapDraggedDisplay(displays: working, draggedID: cur.id, candidateX: cur.x, candidateY: cur.y, snapTolerance: snapTolerance)
-                working = snapped.items
+                let placed = snapToNearestFreeEdge(
+                    candidateX: cur.x,
+                    candidateY: cur.y,
+                    width: cur.width,
+                    height: cur.height,
+                    others: fixed,
+                    snapTolerance: snapTolerance
+                )
+                working[idx].x = Double(placed.x)
+                working[idx].y = Double(placed.y)
             }
         }
         return working

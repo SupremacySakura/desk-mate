@@ -1,4 +1,5 @@
 #include "client_engine.hpp"
+#include "jni_helpers.hpp"
 #include "qr_decoder.hpp"
 
 #include <android/log.h>
@@ -6,10 +7,12 @@
 #include <jni.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -18,8 +21,48 @@
 
 namespace {
 
-deskmate::android::ClientEngine* from_handle(jlong handle) {
-  return reinterpret_cast<deskmate::android::ClientEngine*>(handle);
+std::mutex g_engines_mutex;
+std::atomic<jlong> g_next_engine_handle{1};
+std::unordered_map<jlong, std::shared_ptr<deskmate::android::ClientEngine>>
+    g_engines;
+
+jlong register_engine(std::shared_ptr<deskmate::android::ClientEngine> engine) {
+  const jlong handle = g_next_engine_handle.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard lock(g_engines_mutex);
+  g_engines.emplace(handle, std::move(engine));
+  return handle;
+}
+
+std::shared_ptr<deskmate::android::ClientEngine> from_handle(jlong handle) {
+  if (handle <= 0) {
+    return {};
+  }
+  std::lock_guard lock(g_engines_mutex);
+  const auto it = g_engines.find(handle);
+  if (it == g_engines.end()) {
+    return {};
+  }
+  return it->second;
+}
+
+std::shared_ptr<deskmate::android::ClientEngine> remove_engine(jlong handle) {
+  if (handle <= 0) {
+    return {};
+  }
+  std::lock_guard lock(g_engines_mutex);
+  const auto it = g_engines.find(handle);
+  if (it == g_engines.end()) {
+    return {};
+  }
+  auto engine = std::move(it->second);
+  g_engines.erase(it);
+  return engine;
+}
+
+jstring utf8_to_jstring(JNIEnv* env, std::string_view utf8) {
+  const std::u16string u16 = deskmate::android::jni_helpers::utf8_to_utf16(utf8);
+  return env->NewString(reinterpret_cast<const jchar*>(u16.data()),
+                        static_cast<jsize>(u16.size()));
 }
 
 void append_json_escaped(std::string& out, const std::string& input) {
@@ -121,7 +164,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 
 JNIEXPORT jlong JNICALL
 Java_dev_deskmate_client_NativeBridge_create(JNIEnv*, jobject) {
-  return reinterpret_cast<jlong>(new deskmate::android::ClientEngine());
+  return register_engine(std::make_shared<deskmate::android::ClientEngine>());
 }
 
 JNIEXPORT jboolean JNICALL
@@ -129,7 +172,7 @@ Java_dev_deskmate_client_NativeBridge_start(JNIEnv* env, jobject, jlong handle,
                                             jint accessory_fd, jobject surface,
                                             jint width, jint height,
                                             jint refresh_hz) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -166,7 +209,7 @@ static jboolean start_lan_impl(
     jstring device_name, jint fec_mode, jboolean allow_preempt_usb,
     jboolean target_is_usb_ip_hint, jobject surface, jint width, jint height,
     jint refresh_hz) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -229,7 +272,7 @@ Java_dev_deskmate_client_NativeBridge_startLanWithOptions(
 
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_stopLan(JNIEnv*, jobject, jlong handle) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->stop_lan();
   }
 }
@@ -239,7 +282,7 @@ Java_dev_deskmate_client_NativeBridge_discoverLanHosts(JNIEnv* env, jobject,
                                                        jint timeout_ms) {
   const std::string json =
       deskmate::android::ClientEngine::discover_lan_hosts_json(timeout_ms, "");
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT jstring JNICALL
@@ -248,7 +291,7 @@ Java_dev_deskmate_client_NativeBridge_discoverLanHostsWithIfaces(
   const std::string json =
       deskmate::android::ClientEngine::discover_lan_hosts_json(
           timeout_ms, jstring_to_std_string(env, extra_ifaces_json));
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT jstring JNICALL
@@ -258,7 +301,7 @@ Java_dev_deskmate_client_NativeBridge_probeLanHost(JNIEnv* env, jobject,
   const std::string json =
       deskmate::android::ClientEngine::probe_lan_host_json(
           jstring_to_std_string(env, target_ip), timeout_ms);
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT jstring JNICALL
@@ -267,7 +310,7 @@ Java_dev_deskmate_client_NativeBridge_getLanTrustedHosts(
   const std::string json =
       deskmate::android::ClientEngine::get_lan_trusted_hosts_json(
           jstring_to_std_string(env, trust_store_path));
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -285,7 +328,7 @@ Java_dev_deskmate_client_NativeBridge_parseLanPairingUri(JNIEnv* env, jobject,
   const std::string json =
       deskmate::android::ClientEngine::parse_lan_pairing_uri_json(
           jstring_to_std_string(env, uri));
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 JNIEXPORT jstring JNICALL
@@ -293,35 +336,35 @@ Java_dev_deskmate_client_NativeBridge_decodeQrLuma(JNIEnv* env, jobject,
                                                    jbyteArray y_plane,
                                                    jint width, jint height,
                                                    jint row_stride) {
-  if (y_plane == nullptr || width < 21 || height < 21 || row_stride < width) {
-    return env->NewStringUTF("");
+  if (y_plane == nullptr) {
+    return utf8_to_jstring(env, "");
   }
   const jsize len = env->GetArrayLength(y_plane);
-  const jsize required = (height - 1) * row_stride + width;
-  if (len < required) {
-    return env->NewStringUTF("");
+  if (!deskmate::android::jni_helpers::validate_qr_luma_bounds(
+          width, height, row_stride, static_cast<std::int64_t>(len))) {
+    return utf8_to_jstring(env, "");
   }
   jbyte* ptr = env->GetByteArrayElements(y_plane, nullptr);
   if (ptr == nullptr) {
-    return env->NewStringUTF("");
+    return utf8_to_jstring(env, "");
   }
   const std::string decoded = deskmate::android::qr::decode_qr_luma(
       reinterpret_cast<const std::uint8_t*>(ptr), width, height, row_stride);
   env->ReleaseByteArrayElements(y_plane, ptr, JNI_ABORT);
-  return env->NewStringUTF(decoded.c_str());
+  return utf8_to_jstring(env, decoded);
 }
 
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_isRunning(JNIEnv*, jobject,
                                                 jlong handle) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr && engine->running()) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_reconnectSession(JNIEnv*, jobject,
                                                        jlong handle) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr && engine->reconnect_session()) ? JNI_TRUE
                                                             : JNI_FALSE;
 }
@@ -329,14 +372,14 @@ Java_dev_deskmate_client_NativeBridge_reconnectSession(JNIEnv*, jobject,
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_requestStop(JNIEnv*, jobject,
                                                   jlong handle) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->request_stop();
   }
 }
 
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_stop(JNIEnv*, jobject, jlong handle) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->stop();
   }
 }
@@ -344,24 +387,24 @@ Java_dev_deskmate_client_NativeBridge_stop(JNIEnv*, jobject, jlong handle) {
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_destroy(JNIEnv* env, jobject,
                                               jlong handle) {
-  auto* engine = from_handle(handle);
+  auto engine = remove_engine(handle);
   if (engine == nullptr) {
     return;
   }
+  engine->request_stop();
   engine->stop();
   engine->set_clipboard_callback(nullptr);
   {
     std::lock_guard lock(g_clipboard_jni_mutex);
-    remove_clipboard_target_locked(env, engine);
+    remove_clipboard_target_locked(env, engine.get());
   }
-  delete engine;
 }
 
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setSurface(JNIEnv* env, jobject,
                                                  jlong handle,
                                                  jobject surface) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
@@ -373,7 +416,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setViewport(JNIEnv*, jobject,
                                                   jlong handle, jint width,
                                                   jint height) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_viewport(width, height);
   }
 }
@@ -383,7 +426,7 @@ Java_dev_deskmate_client_NativeBridge_setDisplayMetrics(JNIEnv*, jobject,
                                                         jlong handle,
                                                         jint width, jint height,
                                                         jint refresh_hz) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_display_metrics(width, height, refresh_hz);
   }
 }
@@ -392,7 +435,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setPreferredCodec(JNIEnv* env, jobject,
                                                         jlong handle,
                                                         jstring codec) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr || codec == nullptr) {
     return;
   }
@@ -407,7 +450,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setPreferredRefreshHz(JNIEnv*, jobject,
                                                             jlong handle,
                                                             jint refresh_hz) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_preferred_refresh_hz(refresh_hz);
   }
 }
@@ -417,7 +460,7 @@ Java_dev_deskmate_client_NativeBridge_setPreferredResolution(JNIEnv*, jobject,
                                                              jlong handle,
                                                              jint width,
                                                              jint height) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_preferred_resolution(width, height);
   }
 }
@@ -426,7 +469,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
                                                       jlong handle,
                                                       jboolean enabled) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_touch_enabled(enabled == JNI_TRUE);
   }
 }
@@ -434,7 +477,7 @@ Java_dev_deskmate_client_NativeBridge_setTouchEnabled(JNIEnv*, jobject,
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
     JNIEnv*, jobject, jlong handle, jboolean enabled) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_audio_playback_enabled(enabled == JNI_TRUE);
   }
 }
@@ -442,7 +485,7 @@ Java_dev_deskmate_client_NativeBridge_setAudioPlaybackEnabled(
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
     JNIEnv*, jobject, jlong handle, jfloat pointer_speed, jfloat scroll_speed) {
-  if (auto* engine = from_handle(handle); engine != nullptr) {
+  if (auto engine = from_handle(handle); engine != nullptr) {
     engine->set_display_trackpad_tuning(pointer_speed, scroll_speed);
   }
 }
@@ -450,7 +493,7 @@ Java_dev_deskmate_client_NativeBridge_setDisplayTrackpadTuning(
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_setWorkMode(JNIEnv*, jobject,
                                                   jlong handle, jint mode) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr && engine->set_work_mode(mode)) ? JNI_TRUE
                                                             : JNI_FALSE;
 }
@@ -458,7 +501,7 @@ Java_dev_deskmate_client_NativeBridge_setWorkMode(JNIEnv*, jobject,
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_setStreamQuality(
     JNIEnv*, jobject, jlong handle, jint preset, jint max_bitrate_mbps) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr &&
           engine->set_stream_quality(preset, max_bitrate_mbps))
              ? JNI_TRUE
@@ -468,7 +511,7 @@ Java_dev_deskmate_client_NativeBridge_setStreamQuality(
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_setColorProfile(
     JNIEnv*, jobject, jlong handle, jint color_mode) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr && engine->set_color_profile(color_mode))
              ? JNI_TRUE
              : JNI_FALSE;
@@ -477,7 +520,7 @@ Java_dev_deskmate_client_NativeBridge_setColorProfile(
 JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_setDynamicRangeMode(
     JNIEnv*, jobject, jlong handle, jint dynamic_range_mode) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   return (engine != nullptr &&
           engine->set_dynamic_range_mode(dynamic_range_mode))
              ? JNI_TRUE
@@ -488,7 +531,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setClientHdrCapabilities(
     JNIEnv* env, jobject, jlong handle, jboolean supports_hevc_main10,
     jboolean supports_hdr10_display, jstring hevc_hw_codec_name) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
@@ -508,7 +551,7 @@ Java_dev_deskmate_client_NativeBridge_setClientHdrCapabilities(
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setClientHevc444Support(
     JNIEnv*, jobject, jlong handle, jboolean supported) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
@@ -521,7 +564,7 @@ Java_dev_deskmate_client_NativeBridge_sendInput(JNIEnv*, jobject, jlong handle,
                                                 jint flags, jfloat x, jfloat y,
                                                 jfloat dx, jfloat dy,
                                                 jint keycode) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -537,7 +580,7 @@ JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendTextInputUtf8(JNIEnv* env, jobject,
                                                         jlong handle,
                                                         jbyteArray utf8_bytes) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr || utf8_bytes == nullptr) {
     return JNI_FALSE;
   }
@@ -563,7 +606,7 @@ Java_dev_deskmate_client_NativeBridge_sendPenInput(JNIEnv*, jobject, jlong handl
                                                    jfloat pressure,
                                                    jfloat tilt_x, jfloat tilt_y,
                                                    jfloat twist) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -581,7 +624,7 @@ Java_dev_deskmate_client_NativeBridge_touchBarSubscribe(JNIEnv*, jobject,
                                                         jint flags,
                                                         jint spectrum_hz,
                                                         jint spectrum_bands) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -600,7 +643,7 @@ Java_dev_deskmate_client_NativeBridge_touchBarAction(JNIEnv* env, jobject,
                                                      jint action_kind,
                                                      jint param_i32,
                                                      jstring payload) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -622,25 +665,25 @@ Java_dev_deskmate_client_NativeBridge_touchBarAction(JNIEnv* env, jobject,
 JNIEXPORT jstring JNICALL
 Java_dev_deskmate_client_NativeBridge_touchBarStateJson(JNIEnv* env, jobject,
                                                         jlong handle) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
-    return env->NewStringUTF("{}");
+    return utf8_to_jstring(env, "{}");
   }
-  return env->NewStringUTF(engine->touchbar_state_json().c_str());
+  return utf8_to_jstring(env, engine->touchbar_state_json());
 }
 
 JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_setClipboardListener(JNIEnv* env, jobject,
                                                            jlong handle,
                                                            jobject listener) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
   if (listener == nullptr) {
     engine->set_clipboard_callback(nullptr);
     std::lock_guard lock(g_clipboard_jni_mutex);
-    remove_clipboard_target_locked(env, engine);
+    remove_clipboard_target_locked(env, engine.get());
     return;
   }
   if (g_jvm == nullptr) {
@@ -662,13 +705,14 @@ Java_dev_deskmate_client_NativeBridge_setClipboardListener(JNIEnv* env, jobject,
   if (global_ref == nullptr) {
     return;
   }
+  deskmate::android::ClientEngine* engine_key = engine.get();
   engine->set_clipboard_callback(nullptr);
   {
     std::lock_guard lock(g_clipboard_jni_mutex);
-    remove_clipboard_target_locked(env, engine);
-    g_clipboard_targets[engine] = ClipboardJniTarget{global_ref, mid};
+    remove_clipboard_target_locked(env, engine_key);
+    g_clipboard_targets[engine_key] = ClipboardJniTarget{global_ref, mid};
   }
-  engine->set_clipboard_callback([engine](const std::string& utf8) {
+  engine->set_clipboard_callback([engine_key](const std::string& utf8) {
     if (utf8.empty()) {
       return;
     }
@@ -676,7 +720,7 @@ Java_dev_deskmate_client_NativeBridge_setClipboardListener(JNIEnv* env, jobject,
     if (g_jvm == nullptr) {
       return;
     }
-    const auto it = g_clipboard_targets.find(engine);
+    const auto it = g_clipboard_targets.find(engine_key);
     if (it == g_clipboard_targets.end() ||
         it->second.listener_global == nullptr ||
         it->second.on_received_mid == nullptr) {
@@ -720,7 +764,7 @@ Java_dev_deskmate_client_NativeBridge_sendClipboardUtf8(JNIEnv* env, jobject,
                                                         jlong handle,
                                                         jbyteArray utf8_bytes) {
   using Status = deskmate::android::ClientEngine::ClipboardSendStatus;
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return static_cast<jint>(Status::NotNegotiated);
   }
@@ -749,7 +793,7 @@ JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_setMicCaptureGate(
     JNIEnv*, jobject, jlong handle, jboolean active, jlong session_gen,
     jlong request_gen) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -766,7 +810,7 @@ JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendUplinkMicPcm(
     JNIEnv* env, jobject, jlong handle, jbyteArray pcm_bytes, jint length,
     jint sample_rate_hz, jint channels, jint flags) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr || pcm_bytes == nullptr || length <= 0) {
     return JNI_FALSE;
   }
@@ -795,7 +839,7 @@ JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendMicControl(
     JNIEnv*, jobject, jlong handle, jint command, jint flags,
     jint sample_rate_hz, jint channels) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return JNI_FALSE;
   }
@@ -812,7 +856,7 @@ JNIEXPORT void JNICALL
 Java_dev_deskmate_client_NativeBridge_touch(JNIEnv*, jobject, jlong handle,
                                             jint action, jint pointer_id,
                                             jfloat x, jfloat y) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
@@ -837,7 +881,7 @@ namespace {
 void submit_touch_frame(JNIEnv* env, jlong handle, jboolean cancel,
                         bool canvas_touch, jint count, jintArray ids,
                         jfloatArray xs, jfloatArray ys) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
     return;
   }
@@ -928,9 +972,9 @@ Java_dev_deskmate_client_NativeBridge_touchFrameWithOptions(
 JNIEXPORT jstring JNICALL
 Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                                                jlong handle) {
-  auto* engine = from_handle(handle);
+  auto engine = from_handle(handle);
   if (engine == nullptr) {
-    return env->NewStringUTF("{}");
+    return utf8_to_jstring(env, "{}");
   }
   const auto snapshot = engine->snapshot();
   std::string json;
@@ -1202,7 +1246,7 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_str_field(json, "reconnectLastSource",
                         snapshot.reconnect_last_source);
   json.push_back('}');
-  return env->NewStringUTF(json.c_str());
+  return utf8_to_jstring(env, json);
 }
 
 }  // extern "C"

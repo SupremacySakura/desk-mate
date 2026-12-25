@@ -5,11 +5,14 @@
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -21,20 +24,53 @@
 
 namespace {
 
-deskmate::windows::HostOptions parse_options(int argc, char** argv,
-                                             bool& show_help) {
-  deskmate::windows::HostOptions options;
+bool parse_u16_arg(const char* text, std::uint16_t& out) {
+  if (text == nullptr || text[0] == '\0') {
+    return false;
+  }
+  unsigned int value = 0;
+  const std::string_view sv(text);
+  const auto [ptr, ec] =
+      std::from_chars(sv.data(), sv.data() + sv.size(), value);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() ||
+      value > std::numeric_limits<std::uint16_t>::max()) {
+    return false;
+  }
+  out = static_cast<std::uint16_t>(value);
+  return true;
+}
+
+bool parse_options(int argc, char** argv,
+                   deskmate::windows::HostOptions& options, bool& show_help,
+                   std::string& error) {
+  options = deskmate::windows::HostOptions{};
   show_help = false;
+  error.clear();
   for (int index = 1; index < argc; ++index) {
     const std::string arg = argv[index];
-    if (arg == "--width" && index + 1 < argc) {
-      options.width = static_cast<std::uint16_t>(std::stoi(argv[++index]));
+    if (arg == "--width") {
+      std::uint16_t value = 0;
+      if (index + 1 >= argc || !parse_u16_arg(argv[++index], value)) {
+        error = "invalid --width value (expected integer 0..65535)";
+        return false;
+      }
+      options.width = value;
       options.size_explicit = true;
-    } else if (arg == "--height" && index + 1 < argc) {
-      options.height = static_cast<std::uint16_t>(std::stoi(argv[++index]));
+    } else if (arg == "--height") {
+      std::uint16_t value = 0;
+      if (index + 1 >= argc || !parse_u16_arg(argv[++index], value)) {
+        error = "invalid --height value (expected integer 0..65535)";
+        return false;
+      }
+      options.height = value;
       options.size_explicit = true;
-    } else if (arg == "--fps" && index + 1 < argc) {
-      options.refresh_hz = static_cast<std::uint16_t>(std::stoi(argv[++index]));
+    } else if (arg == "--fps") {
+      std::uint16_t value = 0;
+      if (index + 1 >= argc || !parse_u16_arg(argv[++index], value)) {
+        error = "invalid --fps value (expected integer 0..65535)";
+        return false;
+      }
+      options.refresh_hz = value;
       options.refresh_hz_explicit = true;
     } else if (arg == "--codec" && index + 1 < argc) {
       options.hevc = std::string(argv[++index]) != "h264";
@@ -55,7 +91,7 @@ deskmate::windows::HostOptions parse_options(int argc, char** argv,
       show_help = true;
     }
   }
-  return options;
+  return true;
 }
 
 void print_usage() {
@@ -100,7 +136,12 @@ int run_deskmate_host(int argc, char** argv) {
     }
   }
   bool show_help = false;
-  const auto options = parse_options(argc, argv, show_help);
+  deskmate::windows::HostOptions options;
+  std::string parse_error;
+  if (!parse_options(argc, argv, options, show_help, parse_error)) {
+    std::fprintf(stderr, "error: %s\n", parse_error.c_str());
+    return 2;
+  }
   if (show_help) {
     print_usage();
     return 0;
@@ -156,6 +197,7 @@ int run_deskmate_host(int argc, char** argv) {
 #ifdef _WIN32
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   // STA COM is required on the UI thread for Direct2D, Shell Tray, and
   // Clipboard; DXGI/Media Foundation capture threads initialize MTA themselves.

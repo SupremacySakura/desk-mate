@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 namespace deskmate::macos_mic {
 
@@ -23,7 +24,8 @@ namespace deskmate::macos_mic {
 // - Dedicated parent directory `/Library/Application Support/DeskMate/VirtualMic`
 //   and shared file `mic_ring_v2.shm` are pre-created and verified during
 //   privileged HAL installation with owner `<installing_uid>:_coreaudiod`,
-//   directory mode `02770` (setgid + rwxrwx---), and file mode `0660` (rw-rw----).
+//   directory mode `0550` (r-xr-x---, read+traverse only so neither side can
+//   replace/unlink entries after installation), and file mode `0660` (rw-rw----).
 // - Dual-identity authorization invariant:
 //   * App runs as `<installing_uid>:<staff>` and authorizes via POSIX owner bits
 //     (`caller_euid == st_uid`) while verifying group == `_coreaudiod`.
@@ -107,13 +109,31 @@ inline const char* shm_open_error_name(ShmOpenError err) noexcept {
   return "unknown";
 }
 
-// Dynamically resolves the `_coreaudiod` group GID without hardcoding IDs.
+// Dynamically resolves the `_coreaudiod` group GID without hardcoding IDs
+// using thread-safe `getgrnam_r`.
 inline std::optional<gid_t> resolve_coreaudiod_gid() noexcept {
-  struct group* gr = ::getgrnam("_coreaudiod");
-  if (gr == nullptr) {
+  long buf_len = ::sysconf(_SC_GETGR_R_SIZE_MAX);
+  if (buf_len <= 0 || buf_len > 65536) {
+    buf_len = 16384;
+  }
+  std::vector<char> buf(static_cast<std::size_t>(buf_len));
+  struct group grp {};
+  struct group* result = nullptr;
+  for (;;) {
+    const int rc =
+        ::getgrnam_r("_coreaudiod", &grp, buf.data(), buf.size(), &result);
+    if (rc == 0) {
+      if (result == nullptr) {
+        return std::nullopt;
+      }
+      return result->gr_gid;
+    }
+    if (rc == ERANGE && buf.size() < 262144U) {
+      buf.resize(buf.size() * 2U);
+      continue;
+    }
     return std::nullopt;
   }
-  return gr->gr_gid;
 }
 
 // Unified dual-identity authorization check for the parent IPC directory.
@@ -285,8 +305,9 @@ class SharedMicRing {
   bool open(bool create_if_missing = false,
             const char* path_override = nullptr,
             std::optional<gid_t> expected_group_gid_override = std::nullopt,
-            bool allow_initialize_existing = true) noexcept {
-    if (layout_ != nullptr) {
+            bool allow_initialize_existing = true,
+            bool non_blocking_lock = false) noexcept {
+    if (layout_.load(std::memory_order_acquire) != nullptr) {
       last_error_ = ShmOpenError::Ok;
       last_errno_ = 0;
       return true;
@@ -370,9 +391,12 @@ class SharedMicRing {
       return false;
     }
 
-    // 4. Serialize first-time sizing and header initialization with flock(LOCK_EX)
+    // 4. Serialize first-time sizing and header initialization with flock
     // so App and coreaudiod HAL cannot race on a newly pre-created file.
-    while (::flock(fd, LOCK_EX) != 0) {
+    // HAL passes non_blocking_lock=true so an unprivileged holder cannot block
+    // coreaudiod indefinitely.
+    const int lock_flags = non_blocking_lock ? (LOCK_EX | LOCK_NB) : LOCK_EX;
+    while (::flock(fd, lock_flags) != 0) {
       if (errno == EINTR) {
         continue;
       }
@@ -426,18 +450,18 @@ class SharedMicRing {
       last_error_ = ShmOpenError::MmapFailed;
       return false;
     }
-    layout_ = static_cast<DeskMateMicShmLayout*>(mem);
-    if (layout_->magic != kMicShmMagic || layout_->version != kMicShmVersion) {
-      layout_->magic = kMicShmMagic;
-      layout_->version = kMicShmVersion;
-      layout_->sample_rate = kMicDefaultSampleRate;
-      layout_->channels = 1U;
-      layout_->active.store(0U, std::memory_order_relaxed);
-      layout_->muted.store(0U, std::memory_order_relaxed);
-      layout_->write_frames.store(0ULL, std::memory_order_relaxed);
-      layout_->read_frames.store(0ULL, std::memory_order_relaxed);
-      layout_->last_write_ns.store(0ULL, std::memory_order_relaxed);
-      std::memset(layout_->samples, 0, sizeof(layout_->samples));
+    auto* mapped = static_cast<DeskMateMicShmLayout*>(mem);
+    if (mapped->magic != kMicShmMagic || mapped->version != kMicShmVersion) {
+      mapped->magic = kMicShmMagic;
+      mapped->version = kMicShmVersion;
+      mapped->sample_rate = kMicDefaultSampleRate;
+      mapped->channels = 1U;
+      mapped->active.store(0U, std::memory_order_relaxed);
+      mapped->muted.store(0U, std::memory_order_relaxed);
+      mapped->write_frames.store(0ULL, std::memory_order_relaxed);
+      mapped->read_frames.store(0ULL, std::memory_order_relaxed);
+      mapped->last_write_ns.store(0ULL, std::memory_order_relaxed);
+      std::memset(mapped->samples, 0, sizeof(mapped->samples));
     }
     (void)::flock(fd, LOCK_UN);
     ::close(fd);
@@ -447,13 +471,17 @@ class SharedMicRing {
     opened_path_ = path_str;
     last_error_ = ShmOpenError::Ok;
     last_errno_ = 0;
+    // Publish the mapped header only after initialization and metadata setup
+    // so lock-free real-time readers never observe a half-initialized mapping.
+    layout_.store(mapped, std::memory_order_release);
     return true;
   }
 
   void close() noexcept {
-    if (layout_ != nullptr) {
-      ::munmap(layout_, sizeof(DeskMateMicShmLayout));
-      layout_ = nullptr;
+    DeskMateMicShmLayout* mapped =
+        layout_.exchange(nullptr, std::memory_order_acq_rel);
+    if (mapped != nullptr) {
+      ::munmap(mapped, sizeof(DeskMateMicShmLayout));
     }
     opened_dev_ = 0;
     opened_ino_ = 0;
@@ -461,14 +489,16 @@ class SharedMicRing {
     opened_path_.clear();
   }
 
-  [[nodiscard]] bool is_open() const noexcept { return layout_ != nullptr; }
+  [[nodiscard]] bool is_open() const noexcept {
+    return layout_.load(std::memory_order_acquire) != nullptr;
+  }
 
   // Verifies that the currently mapped SHM inode still matches the regular file
   // at `path_override` (or the originally opened path / `kMicShmPath`), so a
   // same-process uninstall + reinstall never keeps writing to a deleted inode.
   [[nodiscard]] bool matches_path_inode(
       const char* path_override = nullptr) const noexcept {
-    if (layout_ == nullptr || !has_opened_id_) {
+    if (layout_.load(std::memory_order_acquire) == nullptr || !has_opened_id_) {
       return false;
     }
     const char* target_path =
@@ -484,38 +514,42 @@ class SharedMicRing {
   }
 
   void set_active(bool active) noexcept {
-    if (layout_ == nullptr) {
+    DeskMateMicShmLayout* layout = layout_.load(std::memory_order_acquire);
+    if (layout == nullptr) {
       return;
     }
-    layout_->active.store(active ? 1U : 0U, std::memory_order_release);
+    layout->active.store(active ? 1U : 0U, std::memory_order_release);
     if (!active) {
       reset_silence();
     }
   }
 
   void set_muted(bool muted) noexcept {
-    if (layout_ == nullptr) {
+    DeskMateMicShmLayout* layout = layout_.load(std::memory_order_acquire);
+    if (layout == nullptr) {
       return;
     }
-    layout_->muted.store(muted ? 1U : 0U, std::memory_order_release);
+    layout->muted.store(muted ? 1U : 0U, std::memory_order_release);
   }
 
   void reset_silence() noexcept {
-    if (layout_ == nullptr) {
+    DeskMateMicShmLayout* layout = layout_.load(std::memory_order_acquire);
+    if (layout == nullptr) {
       return;
     }
-    layout_->active.store(0U, std::memory_order_release);
-    layout_->last_write_ns.store(0ULL, std::memory_order_release);
-    const std::uint64_t w = layout_->write_frames.load(std::memory_order_acquire);
-    layout_->read_frames.store(w, std::memory_order_release);
-    std::memset(layout_->samples, 0, sizeof(layout_->samples));
+    layout->active.store(0U, std::memory_order_release);
+    layout->last_write_ns.store(0ULL, std::memory_order_release);
+    const std::uint64_t w = layout->write_frames.load(std::memory_order_acquire);
+    layout->read_frames.store(w, std::memory_order_release);
+    std::memset(layout->samples, 0, sizeof(layout->samples));
   }
 
   // Writes S16LE PCM (1 or 2 channels) and returns normalized RMS level [0, 1].
   float write_pcm_s16le(const std::uint8_t* pcm_bytes, std::size_t byte_count,
                         std::uint32_t sample_rate_hz,
                         std::uint8_t channels) noexcept {
-    if (layout_ == nullptr || pcm_bytes == nullptr || byte_count < 2U) {
+    DeskMateMicShmLayout* layout = layout_.load(std::memory_order_acquire);
+    if (layout == nullptr || pcm_bytes == nullptr || byte_count < 2U) {
       return 0.0F;
     }
     const std::size_t ch = (channels == 2U) ? 2U : 1U;
@@ -525,15 +559,15 @@ class SharedMicRing {
       return 0.0F;
     }
     if (sample_rate_hz > 0U) {
-      layout_->sample_rate = sample_rate_hz;
+      layout->sample_rate = sample_rate_hz;
     }
 
-    std::uint64_t w = layout_->write_frames.load(std::memory_order_relaxed);
-    const std::uint64_t r = layout_->read_frames.load(std::memory_order_acquire);
+    std::uint64_t w = layout->write_frames.load(std::memory_order_relaxed);
+    const std::uint64_t r = layout->read_frames.load(std::memory_order_acquire);
     if (w >= r && (w - r) > kMicMaxQueuedFrames) {
       // Keep audio latency tight by advancing consumer cursor when backed up.
-      layout_->read_frames.store(w - (kMicMaxQueuedFrames / 2U),
-                                 std::memory_order_release);
+      layout->read_frames.store(w - (kMicMaxQueuedFrames / 2U),
+                                std::memory_order_release);
     }
 
     double sum_sq = 0.0;
@@ -553,12 +587,12 @@ class SharedMicRing {
       }
       sample = std::clamp(sample, -1.0F, 1.0F);
       sum_sq += static_cast<double>(sample) * static_cast<double>(sample);
-      layout_->samples[static_cast<std::size_t>((w + i) & mask)] = sample;
+      layout->samples[static_cast<std::size_t>((w + i) & mask)] = sample;
     }
 
-    layout_->write_frames.store(w + frame_count, std::memory_order_release);
-    layout_->last_write_ns.store(monotonic_now_ns(), std::memory_order_release);
-    layout_->active.store(1U, std::memory_order_release);
+    layout->write_frames.store(w + frame_count, std::memory_order_release);
+    layout->last_write_ns.store(monotonic_now_ns(), std::memory_order_release);
+    layout->active.store(1U, std::memory_order_release);
 
     const float rms = static_cast<float>(
         std::sqrt(sum_sq / static_cast<double>(frame_count)));
@@ -572,14 +606,15 @@ class SharedMicRing {
     }
     const std::size_t total_samples =
         static_cast<std::size_t>(frame_count) * out_channels;
-    if (layout_ == nullptr || layout_->magic != kMicShmMagic) {
+    DeskMateMicShmLayout* layout = layout_.load(std::memory_order_acquire);
+    if (layout == nullptr || layout->magic != kMicShmMagic) {
       std::memset(out_interleaved, 0, total_samples * sizeof(float));
       return;
     }
-    const bool active = layout_->active.load(std::memory_order_acquire) != 0U;
-    const bool muted = layout_->muted.load(std::memory_order_acquire) != 0U;
+    const bool active = layout->active.load(std::memory_order_acquire) != 0U;
+    const bool muted = layout->muted.load(std::memory_order_acquire) != 0U;
     const std::uint64_t last_ns =
-        layout_->last_write_ns.load(std::memory_order_acquire);
+        layout->last_write_ns.load(std::memory_order_acquire);
     const std::uint64_t now_ns = monotonic_now_ns();
     if (!active || muted || last_ns == 0ULL ||
         (now_ns > last_ns && (now_ns - last_ns) > kMicStaleTimeoutNs)) {
@@ -587,8 +622,8 @@ class SharedMicRing {
       return;
     }
 
-    std::uint64_t r = layout_->read_frames.load(std::memory_order_relaxed);
-    const std::uint64_t w = layout_->write_frames.load(std::memory_order_acquire);
+    std::uint64_t r = layout->read_frames.load(std::memory_order_relaxed);
+    const std::uint64_t w = layout->write_frames.load(std::memory_order_acquire);
     if (w <= r) {
       std::memset(out_interleaved, 0, total_samples * sizeof(float));
       return;
@@ -602,7 +637,7 @@ class SharedMicRing {
         std::min<std::uint64_t>(avail, frame_count));
     const std::uint32_t mask = kMicRingCapacityFrames - 1U;
     for (std::uint32_t i = 0; i < to_read; ++i) {
-      const float s = layout_->samples[static_cast<std::size_t>((r + i) & mask)];
+      const float s = layout->samples[static_cast<std::size_t>((r + i) & mask)];
       for (std::uint32_t c = 0; c < out_channels; ++c) {
         out_interleaved[static_cast<std::size_t>(i) * out_channels + c] = s;
       }
@@ -614,11 +649,11 @@ class SharedMicRing {
           static_cast<std::size_t>(frame_count - to_read) * out_channels *
               sizeof(float));
     }
-    layout_->read_frames.store(r + to_read, std::memory_order_release);
+    layout->read_frames.store(r + to_read, std::memory_order_release);
   }
 
  private:
-  DeskMateMicShmLayout* layout_{nullptr};
+  std::atomic<DeskMateMicShmLayout*> layout_{nullptr};
   ShmOpenError last_error_{ShmOpenError::Ok};
   int last_errno_{0};
   dev_t opened_dev_{0};

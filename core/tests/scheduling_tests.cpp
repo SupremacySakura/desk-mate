@@ -1888,6 +1888,92 @@ void test_deferred_65_inflight_reverse_completion_and_invalidation_isolation() {
   run_invalidation_case(2);  // discard
 }
 
+void test_deferred_completion_after_scheduler_destroy_has_no_uaf() {
+  using namespace deskmate::protocol;
+  DeferredIo io;
+  {
+    ManualClock clock;
+    HostSendScheduler scheduler(io, clock, SendSchedulerConfig{});
+    ScheduledVideoFrame frame;
+    frame.fragments = encoded_keyframe(1, {0x55});
+    frame.keyframe = true;
+    CHECK_EQ(scheduler.enqueue_video_frame(std::move(frame)),
+             SchedulerQueueStatus::Queued);
+    scheduler.pump();
+    CHECK_EQ(io.pending.size(), 1U);
+    // `clock` and `scheduler` are both destroyed at scope exit.
+  }
+  // Firing the completion callback after scheduler+clock destruction must not
+  // dereference the destroyed MonotonicClock pointer (checked under ASan).
+  io.pending.front().on_complete(
+      WriteCompletion{IoStatus::Ok, io.pending.front().requested_bytes,
+                      io.pending.front().requested_bytes});
+}
+
+void test_scheduled_keyframe_congestion_stamps_recovery_id_after_admission() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  CaptureIo io;
+  SendSchedulerConfig config;
+  config.max_pending_video_bytes = 64;
+  HostSendScheduler scheduler(io, clock, config);
+
+  // Queue a large keyframe that triggers congestion inside admit_video_frame().
+  ScheduledVideoFrame frame;
+  frame.fragments = encoded_keyframe(1, std::vector<std::uint8_t>(128, 0xAA));
+  frame.keyframe = true;
+  CHECK(!scheduler.idr_request().has_value());
+  CHECK_EQ(scheduler.enqueue_video_frame(std::move(frame)),
+           SchedulerQueueStatus::Queued);
+  CHECK(scheduler.idr_request().has_value());
+
+  // Pumping must emit a recovery-marked IDR and clear the congestion request.
+  scheduler.pump();
+  CHECK(!scheduler.idr_request().has_value());
+  CHECK(io.bytes.size() >= kWireHeaderSize);
+  const auto header = decode_header(io.bytes);
+  CHECK(header);
+  CHECK((header.value().flags & kFlagRecoveryIdr) != 0);
+}
+
+void test_local_mode_recovery_auto_id_avoids_collision() {
+  using namespace deskmate::protocol;
+  ManualClock clock;
+  CaptureIo io;
+  HostSendScheduler scheduler(
+      io, clock,
+      SendSchedulerConfig{
+          .max_video_urbs = 4,
+          .max_pending_video_bytes = 0,
+      });
+
+  // Mode switch #1 allocates 0x80000001 (distinct from peer ID 1).
+  scheduler.request_idr_local_mode_recovery();
+  CHECK(scheduler.idr_request().has_value());
+  CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000001U);
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_keyframe(1, {0x11}),
+               .keyframe = true,
+           }),
+           SchedulerQueueStatus::Queued);
+  scheduler.pump();
+
+  // Congestion advances to 0x80000002.
+  CHECK_EQ(scheduler.enqueue_video_frame(ScheduledVideoFrame{
+               .fragments = encoded_video_frame(2, {0x22}),
+           }),
+           SchedulerQueueStatus::IdrRequired);
+  CHECK(scheduler.idr_request().has_value());
+  CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000002U);
+
+  // Mode switch #2 must advance past 0x80000002 (no collision with congestion).
+  scheduler.request_idr_local_mode_recovery();
+  CHECK(scheduler.idr_request().has_value());
+  CHECK_EQ(scheduler.idr_request()->recovery_id, 0x80000003U);
+  CHECK_EQ(static_cast<int>(scheduler.idr_request()->reason),
+           static_cast<int>(IdrRequestReason::LocalModeRecovery));
+}
+
 struct TestCase {
   const char* name;
   void (*run)();
@@ -1955,6 +2041,12 @@ int main() {
        test_same_id_rebind_queued_keyframe_and_preserve_started_frame},
       {"deferred 65 inflight reverse completion and invalidation isolation",
        test_deferred_65_inflight_reverse_completion_and_invalidation_isolation},
+      {"deferred completion after scheduler destroy has no UAF",
+       test_deferred_completion_after_scheduler_destroy_has_no_uaf},
+      {"scheduled keyframe congestion stamps recovery id after admission",
+       test_scheduled_keyframe_congestion_stamps_recovery_id_after_admission},
+      {"local mode recovery auto id avoids collision",
+       test_local_mode_recovery_auto_id_avoids_collision},
   };
   for (const auto& test : tests) {
     const int before = failures;

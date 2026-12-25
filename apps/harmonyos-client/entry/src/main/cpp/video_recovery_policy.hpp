@@ -82,6 +82,25 @@ public:
         }
     }
 
+    // Re-enter keyframe-wait state without clearing cumulative push counters.
+    void EnterWaitingForKeyframe(
+        std::int64_t now_ns,
+        platform::RecoveryRequestSource source =
+            platform::RecoveryRequestSource::InputFailure)
+    {
+        stats_.waiting_for_keyframe = true;
+        if (!pending_idr_source_.has_value()) {
+            pending_idr_source_ = source;
+        }
+        if (lan_mode_) {
+            ScheduleOrEmitIdrLocked(now_ns);
+        } else if (last_idr_request_ns_ == 0 ||
+                   now_ns - last_idr_request_ns_ >= kVideoMinIdrRequestIntervalNs) {
+            last_idr_request_ns_ = now_ns;
+            idr_request_ready_ = true;
+        }
+    }
+
     VideoPushOutcome OnPush(std::size_t queued_size, std::int64_t now_ns,
                             bool keyframe)
     {

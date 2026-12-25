@@ -178,11 +178,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var inputDrainScheduled = false
 
     var channels: [UInt64: DeviceChannel] = [:]
+    var stoppingChannels: [DeviceChannel] = []
     var selectedLinkID: UInt64?
     var dryRunChannel: DeviceChannel?
     var manualPreviewSession: DisplaySession?
 
-    var bridge: OpaquePointer?
+    var bridgeHandle: BridgeHandle?
+    var trackpadPreferencesProvider = SystemMacTrackpadPreferencesProvider()
+    var cachedTrackpadPreferences = MacTrackpadPreferences()
+    var lastTrackpadPreferencesCheckUptime: TimeInterval = -100.0
     var timer: Timer?
     var keyframeTimer: Timer?
     var momentumTimer: DispatchSourceTimer?
@@ -273,8 +277,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if UserDefaults.standard.object(forKey: Self.pointerSpeedGainPreference) != nil {
             let savedGain = UserDefaults.standard.double(forKey: Self.pointerSpeedGainPreference)
-            self.pointerSpeedGain = max(0.5, min(2.0, savedGain))
+            self.pointerSpeedGain = savedGain.isFinite ? max(0.5, min(2.0, savedGain)) : 1.0
         }
+        InputInjector.hostPointerSpeedGain = self.pointerSpeedGain
+        self.cachedTrackpadPreferences = self.trackpadPreferencesProvider.currentPreferences()
+        self.lastTrackpadPreferencesCheckUptime = ProcessInfo.processInfo.systemUptime
         self.idleFrameRatePolicy = IdleFrameRatePolicy.load(
             from: .standard,
             key: Self.idleFrameRatePolicyPreference
@@ -283,10 +290,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent macOS App Nap, timer coalescing, and idle system sleep from
-        // throttling capture or dropping USB links while DeskMate is running.
+        // Prevent macOS App Nap and timer coalescing while DeskMate is running.
+        // Idle system sleep is controlled dynamically via `PowerKeepAliveController`
+        // in `syncPowerKeepAlive()` so the Mac can sleep normally when idle/disconnected.
         activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
             reason: "DeskMate real-time extended display streaming"
         )
         NSApp.setActivationPolicy(.regular)
@@ -329,6 +337,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             self.startupStatus = self.startupManager.currentStatus()
             self.refreshPermissions(force: true)
+            self.refreshTrackpadPreferences(force: true)
             self.syncWindow()
         }
 
@@ -412,6 +421,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func refreshTrackpadPreferences(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if force || (now - lastTrackpadPreferencesCheckUptime) >= 5.0 {
+            cachedTrackpadPreferences = trackpadPreferencesProvider.currentPreferences()
+            lastTrackpadPreferencesCheckUptime = now
+        }
+    }
+
+    @inline(__always)
+    func withBridge<T>(_ body: (OpaquePointer) -> T) -> T? {
+        bridgeHandle?.withBridge(body)
+    }
+
     func prepare() {
         refreshPermissions(force: true)
         guard cachedScreenPermission else { syncWindow(); return }
@@ -420,7 +442,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let channel = dryRunChannel ?? DeviceChannel(
                 linkID: 0,
                 position: displayPosition,
-                inputEngine: InputInjector.makeEngine(mode: touchInputMode, multiFingerGestureMode: multiFingerGestureMode)
+                inputEngine: InputInjector.makeEngine(
+                    mode: touchInputMode,
+                    multiFingerGestureMode: multiFingerGestureMode,
+                    hostPointerSpeedGain: pointerSpeedGain
+                )
             )
             channel.deviceName = "本机采集测试"
             channel.captureWanted = true
@@ -449,7 +475,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return
             }
         }
-        if bridge == nil {
+        if bridgeHandle == nil {
             createBridge()
         }
         syncWindow()
@@ -666,8 +692,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
               powerPolicy.screenLocked ? 1 : 0,
               powerPolicy.isCaptureSuspended ? 1 : 0, shouldWakeBridge ? 1 : 0)
 
-        if shouldWakeBridge, let bridge, serviceRunning {
-            dm_bridge_handle_system_wake(bridge)
+        if shouldWakeBridge, serviceRunning {
+            _ = withBridge { dm_bridge_handle_system_wake($0) }
         }
 
         // Skip capture recovery only if displays or the system are still asleep.
@@ -720,13 +746,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             _ = powerPolicy.apply(.willSleep)
             syncPowerKeepAlive()
             syncClipboardSyncCoordinator()
+            TouchBarCoordinator.shared.reset()
             for channel in allActiveChannelsSorted() {
                 channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
             }
             syncMomentumTimer()
         }
-        guard let bridge else { return }
-        let status = dm_bridge_host_event(bridge, Int32(event))
+        guard let status = withBridge({ dm_bridge_host_event($0, Int32(event)) }) else { return }
         if status != 0 {
             NSLog("DeskMate: host event %d not applied (status %d)", Int32(event), status)
         }
@@ -775,10 +801,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         momentumTimer?.cancel()
         momentumTimer = nil
         lanDiscoveryPublisher.stop()
-        if let bridge {
-            dm_bridge_stop(bridge)
+        TouchBarCoordinator.shared.reset()
+        _ = withBridge { dm_bridge_stop($0) }
+        var seen = Set<ObjectIdentifier>()
+        let allChannels = (Array(channels.values) + (dryRunChannel.map { [$0] } ?? []) + stoppingChannels).filter {
+            seen.insert(ObjectIdentifier($0)).inserted
         }
-        let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
         for channel in allChannels {
             channel.captureWanted = false
             channel.captureRecoveryTask?.cancel()
@@ -800,12 +828,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish() }
         Task { @MainActor in
             for channel in activeChannels {
-                if channel.captureStarting {
-                    await withCheckedContinuation { channel.startFinishedOnQuit = $0 }
-                }
+                await channel.waitForCaptureStartToFinish()
                 await channel.captureStopTask?.value
-                await channel.capture?.stop()
-                channel.capture = nil
+                if let capture = channel.capture {
+                    channel.capture = nil
+                    await capture.stop()
+                }
             }
             finish()
         }
@@ -816,10 +844,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         performanceMonitorController?.shutdown()
         powerKeepAlive.release()
         removeStatusItem()
+        TouchBarCoordinator.shared.reset()
         ClipboardSyncCoordinator.shared.stop()
         windowSnapback.cancelAllPendingRestores()
-        let allChannels = Array(channels.values) + (dryRunChannel.map { [$0] } ?? [])
+        var seen = Set<ObjectIdentifier>()
+        let allChannels = (Array(channels.values) + (dryRunChannel.map { [$0] } ?? []) + stoppingChannels).filter {
+            seen.insert(ObjectIdentifier($0)).inserted
+        }
         for channel in allChannels {
+            channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
             if windowSnapbackEnabled && channel.workMode == 1 && !channel.deviceID.isEmpty,
                let session = channel.displaySession, session.info.createdByUs {
                 windowSnapback.captureFinalSnapshotSync(deviceId: channel.deviceID, displayID: session.info.displayID)
@@ -830,11 +863,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         manualPreviewSession?.destroy()
         manualPreviewSession = nil
         channels.removeAll()
+        stoppingChannels.removeAll()
         dryRunChannel = nil
         lanDiscoveryPublisher.stop()
-        if let bridge {
-            dm_bridge_destroy(bridge)
-            self.bridge = nil
+        if let handle = bridgeHandle {
+            bridgeHandle = nil
+            handle.invalidateAndDestroy()
         }
     }
 

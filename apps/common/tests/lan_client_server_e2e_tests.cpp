@@ -3153,6 +3153,159 @@ void test_dedicated_udp_rx_thread_burst_order_recovery_and_shutdown() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_client_ignores_unauthenticated_garbage_udp_packets() {
+  using namespace deskmate::platform;
+  using namespace deskmate::protocol;
+
+  const std::string host_store_path = make_temp_store_path("garbage_host");
+  const std::string client_store_path = make_temp_store_path("garbage_client");
+  LanIdentityStore host_store;
+  LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+
+  ManualClock clock;
+  LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+  LanHostServer server(host_store, pairing, clock);
+  LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.host_name = "GarbageHost";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  LanClientSession lan_client(client_store);
+  LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "GarbageClient";
+
+  std::atomic<bool> stop_pump{false};
+  std::thread pump_thread([&]() {
+    while (!stop_pump.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  const auto conn_err = lan_client.connect(req);
+  stop_pump.store(true, std::memory_order_release);
+  pump_thread.join();
+  CHECK(conn_err == LanClientError::None);
+
+  auto accepted = wait_for_accepted_peers(server, 1);
+  CHECK(accepted.size() == 1U);
+  auto host_peer = std::move(accepted[0]);
+
+  HostSessionConfig host_cfg;
+  host_cfg.protocol_revision = kProtocolRevision;
+  host_cfg.initial_config_id = 1;
+  host_cfg.video_stream_id = 1;
+  host_cfg.capabilities.encoders = {VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1280, 720, 60}};
+  HostSession host_session(*host_peer.encrypted_io, clock, host_cfg, nullptr);
+
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.protocol_revision = kProtocolRevision;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = host_cfg.capabilities;
+  TestDeviceBoundary boundary;
+  SurfaceOwner surface;
+  (void)surface.attach();
+  DeviceSession dev_session(*lan_client.byte_io(), clock, dev_cfg, &boundary,
+                            &surface);
+  (void)dev_session.attach_surface();
+
+  host_session.start();
+  dev_session.start();
+  bool streaming = false;
+  bool sent_initial_idr = false;
+  for (int i = 0; i < 150; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_initial_idr &&
+        host_session.state() == SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22};
+      CHECK(host_session.send_video_frame(idr, 1000, true) ==
+            VideoSendStatus::Sent);
+      sent_initial_idr = true;
+    }
+    if (host_session.state() == SessionState::Streaming &&
+        dev_session.state() == SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  // Negotiate UDP video config so client opens its UDP socket.
+  CHECK(lan_client.send_video_config(dev_session, 1, 0));
+  std::uint64_t sim_now_us = 100'000ULL;
+  for (int i = 0; i < 150; ++i) {
+    sim_now_us += 2'000ULL;
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, clock.now_ns());
+      CHECK(host_session.send_lan_video_config(ack) ==
+            SessionCommandStatus::Ok);
+    }
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+    if (lan_client.stats().udp_active) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(lan_client.stats().udp_active);
+  const std::uint16_t client_udp_port = lan_client.stats().local_udp_port;
+  CHECK(client_udp_port != 0);
+
+  // Send unauthenticated garbage UDP packets from host_ip (127.0.0.1).
+  UdpSocket attacker;
+  CHECK(attacker.bind(0, false, "127.0.0.1"));
+  std::vector<std::uint8_t> garbage(512, 0xEEU);
+  for (int i = 0; i < 8; ++i) {
+    CHECK(attacker.send_to(garbage, "127.0.0.1", client_udp_port, true).status ==
+          IoStatus::Ok);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  // Pump past bind-retry & fallback timeout windows: because garbage packets
+  // were NOT AEAD-authenticated, received_any_udp_ must stay false and
+  // udp_bytes_received / rx_bitrate_kbps must stay 0, so client still falls back
+  // to TCP after kLanUdpBindTimeoutNs / retry exhaustion!
+  sim_now_us += kLanUdpBindRetryDelayUs;
+  (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+  CHECK(lan_client.stats().udp_datagrams_accepted == 0U);
+  CHECK(lan_client.stats().udp_bytes_received == 0U);
+  CHECK(lan_client.stats().rx_bitrate_kbps == 0U);
+
+  for (int step = 0; step < 6 && !lan_client.stats().fallback_tcp; ++step) {
+    sim_now_us += 500'000ULL;
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 2'000U);
+  }
+  CHECK(lan_client.stats().fallback_tcp);
+  CHECK(lan_client.stats().udp_datagrams_accepted == 0U);
+  CHECK(lan_client.stats().udp_bytes_received == 0U);
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -3170,6 +3323,7 @@ int main() {
   test_tailscale_adaptive_params_and_connect_errors();
   test_video_config_bounded_ack_retry_and_stale_ack_guard();
   test_prev_stream_lan_summary_and_session_gate_subreasons();
+  test_client_ignores_unauthenticated_garbage_udp_packets();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

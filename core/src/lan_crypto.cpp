@@ -860,6 +860,9 @@ void Sha256::process_block(const std::uint8_t* block) noexcept {
 }
 
 void Sha256::update(std::span<const std::uint8_t> data) noexcept {
+  if (data.empty()) {
+    return;
+  }
   const std::uint8_t* ptr = data.data();
   std::size_t rem = data.size();
   total_bytes_ += static_cast<std::uint64_t>(rem);
@@ -972,9 +975,13 @@ void Sha512::process_block(const std::uint8_t* block) noexcept {
   state_[5] += f;
   state_[6] += g;
   state_[7] += h;
+  secure_zero(w, sizeof(w));
 }
 
 void Sha512::update(std::span<const std::uint8_t> data) noexcept {
+  if (data.empty()) {
+    return;
+  }
   const std::uint8_t* ptr = data.data();
   std::size_t rem = data.size();
   const std::uint64_t prev_lo = total_bytes_lo_;
@@ -1272,7 +1279,7 @@ void chacha20_xor_4blocks_neon(const std::uint8_t key[32],
       static_cast<std::uint32_t>(counter + 2u),
       static_cast<std::uint32_t>(counter + 3u),
   };
-  const uint32x4_t s[16] = {
+  uint32x4_t s[16] = {
       vdupq_n_u32(0x61707865u),         vdupq_n_u32(0x3320646eu),
       vdupq_n_u32(0x79622d32u),         vdupq_n_u32(0x6b206574u),
       vdupq_n_u32(load_le32(key + 0)),  vdupq_n_u32(load_le32(key + 4)),
@@ -1305,6 +1312,8 @@ void chacha20_xor_4blocks_neon(const std::uint8_t key[32],
   chacha_xor_transpose4_neon(w[4], w[5], w[6], w[7], input, output, 16);
   chacha_xor_transpose4_neon(w[8], w[9], w[10], w[11], input, output, 32);
   chacha_xor_transpose4_neon(w[12], w[13], w[14], w[15], input, output, 48);
+  secure_zero(s, sizeof(s));
+  secure_zero(w, sizeof(w));
 }
 #elif defined(DESKMATE_CHACHA_SSE2)
 inline __m128i chacha_rotl_sse2(__m128i x, int n) noexcept {
@@ -1372,7 +1381,7 @@ void chacha20_xor_4blocks_sse2(const std::uint8_t key[32],
       static_cast<int>(static_cast<std::uint32_t>(counter + 1u)),
       static_cast<int>(static_cast<std::uint32_t>(counter + 2u)),
       static_cast<int>(static_cast<std::uint32_t>(counter + 3u)));
-  const __m128i s[16] = {
+  __m128i s[16] = {
       _mm_set1_epi32(static_cast<int>(0x61707865u)),
       _mm_set1_epi32(static_cast<int>(0x3320646eu)),
       _mm_set1_epi32(static_cast<int>(0x79622d32u)),
@@ -1413,6 +1422,8 @@ void chacha20_xor_4blocks_sse2(const std::uint8_t key[32],
   chacha_xor_transpose4_sse2(w[4], w[5], w[6], w[7], input, output, 16);
   chacha_xor_transpose4_sse2(w[8], w[9], w[10], w[11], input, output, 32);
   chacha_xor_transpose4_sse2(w[12], w[13], w[14], w[15], input, output, 48);
+  secure_zero(s, sizeof(s));
+  secure_zero(w, sizeof(w));
 }
 #endif
 

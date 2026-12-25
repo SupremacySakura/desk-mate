@@ -99,6 +99,7 @@ AudioSpectrumAnalyzer::compute_frame(std::uint8_t band_count,
   }
 
   auto emit_silent_or_fallback = [&]() -> std::optional<TouchBarSpectrumMessage> {
+    std::lock_guard lock(mutex_);
     const bool no_recent_real_audio =
         last_non_silent_us_ == 0ULL ||
         (now_us > last_non_silent_us_ &&
@@ -134,10 +135,12 @@ AudioSpectrumAnalyzer::compute_frame(std::uint8_t band_count,
   if (rms < 0.0003f) {
     return emit_silent_or_fallback();
   }
-  sent_silent_ = false;
-  last_non_silent_us_ = now_us;
 
   fft_in_place(buf);
+
+  std::lock_guard lock(mutex_);
+  sent_silent_ = false;
+  last_non_silent_us_ = now_us;
 
   TouchBarSpectrumMessage msg;
   msg.bands.assign(out_bands, 0);

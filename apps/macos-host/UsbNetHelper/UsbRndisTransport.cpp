@@ -233,6 +233,8 @@ struct UsbRndisManager::Session
   std::deque<std::vector<std::uint8_t>> pending_dhcp_rx_frames;
 
   std::mutex status_mutex;
+  std::string cached_interface_name;
+  std::string cached_peer_name;
   std::string ip;
   std::string netmask;
   std::string gateway;
@@ -240,11 +242,13 @@ struct UsbRndisManager::Session
   std::string last_error;
 
   std::mutex tx_mutex;
+  bool transfers_stopping = false;
   std::deque<std::vector<std::uint8_t>> tx_queue;
   std::vector<bool> out_slot_busy;
   std::vector<std::vector<std::uint8_t>> out_buffers;
   std::vector<libusb_transfer *> out_transfers;
 
+  std::vector<bool> in_slot_busy;
   std::vector<std::vector<std::uint8_t>> in_buffers;
   std::vector<libusb_transfer *> in_transfers;
 
@@ -257,6 +261,18 @@ struct UsbRndisManager::Session
         dhcp(std::array<std::uint8_t, 6>{0x02, 0x44, 0x4D, 0x00, 0x00, 0x01},
              seed),
         routing_mode(mode) {}
+
+  void cache_bridge_names() {
+    std::lock_guard lock(status_mutex);
+    cached_interface_name = bridge.interface_name();
+    cached_peer_name = bridge.peer_name();
+  }
+
+  void clear_cached_bridge_names() {
+    std::lock_guard lock(status_mutex);
+    cached_interface_name.clear();
+    cached_peer_name.clear();
+  }
 
   void set_status_state(const std::string &new_state,
                         const std::string &err = {}) {
@@ -277,8 +293,6 @@ struct UsbRndisManager::Session
 
   ActiveInterfaceStatus snapshot() {
     ActiveInterfaceStatus s;
-    s.interface_name = bridge.interface_name();
-    s.peer_name = bridge.peer_name();
     s.mac = format_mac_address(host_mac);
     s.device_label = device_label;
     s.rx_bytes = rx_bytes.load(std::memory_order_relaxed);
@@ -289,6 +303,8 @@ struct UsbRndisManager::Session
     }
     {
       std::lock_guard lock(status_mutex);
+      s.interface_name = cached_interface_name;
+      s.peer_name = cached_peer_name;
       s.ip = ip;
       s.netmask = netmask;
       s.gateway = gateway;
@@ -304,6 +320,9 @@ struct UsbRndisManager::Session
       return;
     }
     std::lock_guard lock(tx_mutex);
+    if (transfers_stopping || stop_requested.load(std::memory_order_acquire)) {
+      return;
+    }
     if (tx_queue.size() >= kMaxTxQueueFrames) {
       tx_queue.pop_front();
     }
@@ -312,7 +331,8 @@ struct UsbRndisManager::Session
   }
 
   void pump_tx_locked() {
-    if (stop_requested.load(std::memory_order_acquire) || handle == nullptr) {
+    if (transfers_stopping || stop_requested.load(std::memory_order_acquire) ||
+        handle == nullptr) {
       return;
     }
     for (std::size_t slot = 0; slot < out_transfers.size(); ++slot) {
@@ -350,8 +370,7 @@ struct UsbRndisManager::Session
 
       out_buffers[slot] = std::move(bulk);
       auto *xfer = out_transfers[slot];
-      auto *ctx = static_cast<OutCtx *>(xfer->user_data);
-      ctx->slot = slot;
+      auto *ctx = new OutCtx{shared_from_this(), slot};
       libusb_fill_bulk_transfer(
           xfer, handle, ifaces.bulk_out_ep, out_buffers[slot].data(),
           static_cast<int>(out_buffers[slot].size()), &Session::on_bulk_out,
@@ -361,10 +380,13 @@ struct UsbRndisManager::Session
       const int rc = libusb_submit_transfer(xfer);
       if (rc != LIBUSB_SUCCESS) {
         out_slot_busy[slot] = false;
+        xfer->user_data = nullptr;
         active_out_transfers.fetch_sub(1, std::memory_order_acq_rel);
+        delete ctx;
         if (rc == LIBUSB_ERROR_NO_DEVICE) {
           fatal_usb_error.store(true, std::memory_order_release);
           stop_requested.store(true, std::memory_order_release);
+          transfers_stopping = true;
         }
         break;
       }
@@ -372,19 +394,18 @@ struct UsbRndisManager::Session
   }
 
   struct InCtx {
-    Session *self = nullptr;
+    std::shared_ptr<Session> owner;
     std::size_t slot = 0;
   };
   struct OutCtx {
-    Session *self = nullptr;
+    std::shared_ptr<Session> owner;
     std::size_t slot = 0;
   };
-  std::vector<InCtx> in_ctxs;
-  std::vector<OutCtx> out_ctxs;
 
   static void LIBUSB_CALL on_bulk_in(libusb_transfer *xfer) {
     auto *ctx = static_cast<InCtx *>(xfer->user_data);
-    Session *self = ctx->self;
+    std::shared_ptr<Session> self = ctx->owner;
+    const std::size_t slot = ctx->slot;
     if (xfer->status == LIBUSB_TRANSFER_COMPLETED && xfer->actual_length > 0) {
       const std::span<const std::uint8_t> bulk(
           xfer->buffer, static_cast<std::size_t>(xfer->actual_length));
@@ -400,24 +421,36 @@ struct UsbRndisManager::Session
       self->stop_requested.store(true, std::memory_order_release);
     }
 
-    if (self->stop_requested.load(std::memory_order_acquire)) {
-      self->active_in_transfers.fetch_sub(1, std::memory_order_acq_rel);
-      return;
-    }
-
-    const int rc = libusb_submit_transfer(xfer);
-    if (rc != LIBUSB_SUCCESS) {
-      self->active_in_transfers.fetch_sub(1, std::memory_order_acq_rel);
-      if (rc == LIBUSB_ERROR_NO_DEVICE) {
-        self->fatal_usb_error.store(true, std::memory_order_release);
-        self->stop_requested.store(true, std::memory_order_release);
+    bool released = false;
+    {
+      std::lock_guard lock(self->tx_mutex);
+      if (!self->transfers_stopping &&
+          !self->stop_requested.load(std::memory_order_acquire) &&
+          self->handle != nullptr) {
+        const int rc = libusb_submit_transfer(xfer);
+        if (rc == LIBUSB_SUCCESS) {
+          return;
+        }
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+          self->fatal_usb_error.store(true, std::memory_order_release);
+          self->stop_requested.store(true, std::memory_order_release);
+          self->transfers_stopping = true;
+        }
       }
+      self->in_slot_busy[slot] = false;
+      xfer->user_data = nullptr;
+      released = true;
+    }
+    if (released) {
+      self->active_in_transfers.fetch_sub(1, std::memory_order_acq_rel);
+      delete ctx;
     }
   }
 
   static void LIBUSB_CALL on_bulk_out(libusb_transfer *xfer) {
     auto *ctx = static_cast<OutCtx *>(xfer->user_data);
-    Session *self = ctx->self;
+    std::shared_ptr<Session> self = ctx->owner;
+    const std::size_t slot = ctx->slot;
     if (xfer->status == LIBUSB_TRANSFER_COMPLETED && xfer->actual_length > 0) {
       self->tx_bytes.fetch_add(static_cast<std::uint64_t>(xfer->actual_length),
                                std::memory_order_relaxed);
@@ -428,10 +461,15 @@ struct UsbRndisManager::Session
 
     {
       std::lock_guard lock(self->tx_mutex);
-      self->out_slot_busy[ctx->slot] = false;
-      self->active_out_transfers.fetch_sub(1, std::memory_order_acq_rel);
+      xfer->user_data = nullptr;
+      self->out_slot_busy[slot] = false;
       self->pump_tx_locked();
     }
+    // Decrement active count strictly after releasing tx_mutex and finishing
+    // pump_tx_locked(), so shutdown never observes zero in-flight transfers
+    // while this callback still holds session locks.
+    self->active_out_transfers.fetch_sub(1, std::memory_order_acq_rel);
+    delete ctx;
   }
 
   void handle_rx_ethernet_frame(std::span<const std::uint8_t> frame) {
@@ -510,46 +548,52 @@ struct UsbRndisManager::Session
   }
 
   bool start_usb_transfers() {
+    std::lock_guard lock(tx_mutex);
+    if (transfers_stopping || stop_requested.load(std::memory_order_acquire) ||
+        handle == nullptr) {
+      return false;
+    }
     const std::size_t in_buf_size =
         std::clamp<std::size_t>(max_transfer_size, 16384u, 32768u);
     in_buffers.assign(kBulkInPoolSize,
                       std::vector<std::uint8_t>(in_buf_size, 0u));
-    in_ctxs.resize(kBulkInPoolSize);
+    in_slot_busy.assign(kBulkInPoolSize, false);
     in_transfers.assign(kBulkInPoolSize, nullptr);
 
     out_buffers.resize(kBulkOutPoolSize);
     out_slot_busy.assign(kBulkOutPoolSize, false);
-    out_ctxs.resize(kBulkOutPoolSize);
     out_transfers.assign(kBulkOutPoolSize, nullptr);
 
     for (std::size_t i = 0; i < kBulkOutPoolSize; ++i) {
-      out_ctxs[i] = {this, i};
       auto *xfer = libusb_alloc_transfer(0);
       if (xfer == nullptr) {
         return false;
       }
-      xfer->user_data = &out_ctxs[i];
       out_transfers[i] = xfer;
     }
 
     int submitted = 0;
     for (std::size_t i = 0; i < kBulkInPoolSize; ++i) {
-      in_ctxs[i] = {this, i};
       auto *xfer = libusb_alloc_transfer(0);
       if (xfer == nullptr) {
         break;
       }
+      auto *ctx = new InCtx{shared_from_this(), i};
       libusb_fill_bulk_transfer(
           xfer, handle, ifaces.bulk_in_ep, in_buffers[i].data(),
           static_cast<int>(in_buffers[i].size()), &Session::on_bulk_in,
-          &in_ctxs[i], 0u);
+          ctx, 0u);
       in_transfers[i] = xfer;
+      in_slot_busy[i] = true;
       active_in_transfers.fetch_add(1, std::memory_order_acq_rel);
       const int rc = libusb_submit_transfer(xfer);
       if (rc == LIBUSB_SUCCESS) {
         ++submitted;
       } else {
+        in_slot_busy[i] = false;
+        xfer->user_data = nullptr;
         active_in_transfers.fetch_sub(1, std::memory_order_acq_rel);
+        delete ctx;
         libusb_free_transfer(xfer);
         in_transfers[i] = nullptr;
       }
@@ -557,37 +601,72 @@ struct UsbRndisManager::Session
     return submitted > 0;
   }
 
-  void cancel_and_free_transfers() {
+  bool cancel_and_free_transfers() {
     stop_requested.store(true, std::memory_order_release);
-    for (auto *xfer : in_transfers) {
-      if (xfer != nullptr) {
-        (void)libusb_cancel_transfer(xfer);
+    auto issue_cancels = [this] {
+      std::lock_guard lock(tx_mutex);
+      transfers_stopping = true;
+      for (std::size_t i = 0; i < in_transfers.size(); ++i) {
+        if (in_transfers[i] != nullptr && i < in_slot_busy.size() &&
+            in_slot_busy[i]) {
+          (void)libusb_cancel_transfer(in_transfers[i]);
+        }
       }
-    }
-    for (auto *xfer : out_transfers) {
-      if (xfer != nullptr) {
-        (void)libusb_cancel_transfer(xfer);
+      for (std::size_t i = 0; i < out_transfers.size(); ++i) {
+        if (out_transfers[i] != nullptr && i < out_slot_busy.size() &&
+            out_slot_busy[i]) {
+          (void)libusb_cancel_transfer(out_transfers[i]);
+        }
       }
-    }
+    };
+    issue_cancels();
+
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    auto next_recancel =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     while ((active_in_transfers.load(std::memory_order_acquire) > 0 ||
             active_out_transfers.load(std::memory_order_acquire) > 0) &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    for (auto *&xfer : in_transfers) {
-      if (xfer != nullptr) {
-        libusb_free_transfer(xfer);
-        xfer = nullptr;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= next_recancel) {
+        issue_cancels();
+        next_recancel = now + std::chrono::milliseconds(100);
       }
     }
-    for (auto *&xfer : out_transfers) {
-      if (xfer != nullptr) {
-        libusb_free_transfer(xfer);
-        xfer = nullptr;
+
+    bool any_stuck = false;
+    std::lock_guard lock(tx_mutex);
+    for (std::size_t i = 0; i < in_transfers.size(); ++i) {
+      if (in_transfers[i] != nullptr) {
+        const bool busy = (i < in_slot_busy.size() && in_slot_busy[i]);
+        if (!busy) {
+          libusb_free_transfer(in_transfers[i]);
+        } else {
+          // Never free a transfer that is still in-flight after drain timeout
+          // (prefer leaking a stuck transfer over root-process UAF).
+          any_stuck = true;
+        }
+        in_transfers[i] = nullptr;
       }
     }
+    for (std::size_t i = 0; i < out_transfers.size(); ++i) {
+      if (out_transfers[i] != nullptr) {
+        const bool busy = (i < out_slot_busy.size() && out_slot_busy[i]);
+        if (!busy) {
+          libusb_free_transfer(out_transfers[i]);
+        } else {
+          any_stuck = true;
+        }
+        out_transfers[i] = nullptr;
+      }
+    }
+    if (active_in_transfers.load(std::memory_order_acquire) > 0 ||
+        active_out_transfers.load(std::memory_order_acquire) > 0) {
+      any_stuck = true;
+    }
+    return !any_stuck;
   }
 
   bool send_rndis_control(const std::vector<std::uint8_t> &msg,
@@ -807,8 +886,8 @@ struct UsbRndisManager::Session
     if (io_thread.joinable()) {
       io_thread.join();
     }
-    cancel_and_free_transfers();
-    if (handle != nullptr) {
+    const bool all_drained = cancel_and_free_transfers();
+    if (handle != nullptr && all_drained) {
       // Best-effort RNDIS HALT before releasing interfaces.
       const auto halt_msg = encode_rndis_halt(request_id++);
       (void)libusb_control_transfer(
@@ -827,6 +906,7 @@ struct UsbRndisManager::Session
       libusb_close(handle);
       handle = nullptr;
     }
+    clear_cached_bridge_names();
     bridge.close();
     finished.store(true, std::memory_order_release);
   }
@@ -1278,6 +1358,7 @@ void UsbRndisManager::scan_and_attach() {
       refresh_status_summary_locked();
       continue;
     }
+    session->cache_bridge_names();
 
     // Read back the actual kernel link-layer MAC of fethN so DhcpClient and
     // ARP always match what the OS uses on the virtual interface.

@@ -109,6 +109,7 @@ void MicCapturer::Close()
     callback_ = nullptr;
     aec_ns_enabled_ = false;
     muted_.store(false, std::memory_order_release);
+    reset_accum_.store(false, std::memory_order_release);
 }
 
 std::int32_t MicCapturer::OnReadData(OH_AudioCapturer *, void *user_data,
@@ -120,6 +121,9 @@ std::int32_t MicCapturer::OnReadData(OH_AudioCapturer *, void *user_data,
     auto *self = static_cast<MicCapturer *>(user_data);
     if (self == nullptr || !self->callback_) {
         return 0;
+    }
+    if (self->reset_accum_.exchange(false, std::memory_order_acq_rel)) {
+        self->accum_.clear();
     }
     if (self->muted_.load(std::memory_order_acquire)) {
         self->accum_.clear();
@@ -167,7 +171,7 @@ std::int32_t MicCapturer::OnInterruptEvent(OH_AudioCapturer *, void *user_data,
     }
     if (hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE ||
         hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) {
-        self->accum_.clear();
+        self->reset_accum_.store(true, std::memory_order_release);
     }
     return 0;
 }

@@ -170,6 +170,8 @@ class TrackpadEngine {
 
   // Multi-touch contacts on the trackpad surface.
   std::map<int, ContactState> contacts_;
+  std::vector<int> frame_touched_ids_;
+  bool frame_saw_up_or_cancel_{false};
   int max_fingers_in_gesture_{0};
   double max_lifted_travel_in_gesture_mm_{0.0};
   double gesture_start_time_s_{0.0};

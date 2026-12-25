@@ -42,7 +42,7 @@ const JsonVal* JsonVal::find(std::string_view key) const {
 
 bool MiniJsonParser::parse(JsonVal& out) {
   skip_ws();
-  if (!parse_value(out)) {
+  if (!parse_value(out, 0)) {
     return false;
   }
   skip_ws();
@@ -65,7 +65,10 @@ bool MiniJsonParser::consume(char expected) {
   return false;
 }
 
-bool MiniJsonParser::parse_value(JsonVal& out) {
+bool MiniJsonParser::parse_value(JsonVal& out, int depth) {
+  if (depth >= kMaxJsonDepth) {
+    return false;
+  }
   skip_ws();
   if (pos_ >= src_.size()) {
     return false;
@@ -76,10 +79,10 @@ bool MiniJsonParser::parse_value(JsonVal& out) {
     return parse_string(out.str_val);
   }
   if (ch == '{') {
-    return parse_object(out);
+    return parse_object(out, depth + 1);
   }
   if (ch == '[') {
-    return parse_array(out);
+    return parse_array(out, depth + 1);
   }
   if (ch == 't' && src_.substr(pos_, 4) == "true") {
     pos_ += 4;
@@ -174,17 +177,23 @@ bool MiniJsonParser::parse_string(std::string& out) {
           if (!parse_hex4(code)) {
             return false;
           }
-          if (code >= 0xD800u && code <= 0xDBFFu &&
-              pos_ + 6 <= src_.size() && src_[pos_] == '\\' &&
-              src_[pos_ + 1] == 'u') {
-            const std::size_t saved = pos_;
+          if (code == 0u) {
+            return false;
+          }
+          if (code >= 0xDC00u && code <= 0xDFFFu) {
+            return false;
+          }
+          if (code >= 0xD800u && code <= 0xDBFFu) {
+            if (pos_ + 6 > src_.size() || src_[pos_] != '\\' ||
+                src_[pos_ + 1] != 'u') {
+              return false;
+            }
             pos_ += 2;
             unsigned low = 0;
-            if (parse_hex4(low) && low >= 0xDC00u && low <= 0xDFFFu) {
-              code = 0x10000u + (((code - 0xD800u) << 10u) | (low - 0xDC00u));
-            } else {
-              pos_ = saved;
+            if (!parse_hex4(low) || low < 0xDC00u || low > 0xDFFFu) {
+              return false;
             }
+            code = 0x10000u + (((code - 0xD800u) << 10u) | (low - 0xDC00u));
           }
           append_utf8(out, code);
           break;
@@ -253,8 +262,8 @@ bool MiniJsonParser::parse_number(JsonVal& out) {
   return true;
 }
 
-bool MiniJsonParser::parse_array(JsonVal& out) {
-  if (!consume('[')) {
+bool MiniJsonParser::parse_array(JsonVal& out, int depth) {
+  if (depth > kMaxJsonDepth || !consume('[')) {
     return false;
   }
   out.type = JsonVal::Type::Array;
@@ -266,7 +275,7 @@ bool MiniJsonParser::parse_array(JsonVal& out) {
   }
   for (;;) {
     JsonVal elem;
-    if (!parse_value(elem)) {
+    if (!parse_value(elem, depth)) {
       return false;
     }
     out.arr_val.push_back(std::move(elem));
@@ -279,8 +288,8 @@ bool MiniJsonParser::parse_array(JsonVal& out) {
   }
 }
 
-bool MiniJsonParser::parse_object(JsonVal& out) {
-  if (!consume('{')) {
+bool MiniJsonParser::parse_object(JsonVal& out, int depth) {
+  if (depth > kMaxJsonDepth || !consume('{')) {
     return false;
   }
   out.type = JsonVal::Type::Object;
@@ -296,11 +305,14 @@ bool MiniJsonParser::parse_object(JsonVal& out) {
     if (!parse_string(key)) {
       return false;
     }
+    if (out.find(key) != nullptr) {
+      return false;
+    }
     if (!consume(':')) {
       return false;
     }
     JsonVal val;
-    if (!parse_value(val)) {
+    if (!parse_value(val, depth)) {
       return false;
     }
     out.obj_val.emplace_back(std::move(key),

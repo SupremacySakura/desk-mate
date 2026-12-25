@@ -158,6 +158,7 @@ private:
     void DrainOrderedInputAndText();
 
     mutable std::mutex mutex_;
+    mutable std::mutex window_ref_mutex_;
     std::thread worker_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
@@ -211,7 +212,7 @@ private:
     std::deque<protocol::InputEvent> input_queue_;
     std::deque<std::uint64_t> input_seq_queue_;
     std::deque<protocol::PenInputEvent> pen_input_queue_;
-    std::uint64_t frames_received_ = 0;
+    std::atomic<std::uint64_t> frames_received_{0};
     std::uint64_t frames_transport_received_ = 0;
     std::uint64_t tcp_video_payload_bytes_ = 0;
     std::uint64_t frames_dropped_ = 0;

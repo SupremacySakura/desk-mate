@@ -90,11 +90,14 @@ std::vector<deskmate::protocol::InputEvent> TouchTracker::update(
 
   std::unordered_set<std::int32_t> present;
   for (const auto& sample : samples) {
-    present.insert(sample.pointer_id);
+    if (sample.pressed) {
+      present.insert(sample.pointer_id);
+    }
   }
 
-  // Release contacts that disappeared from the snapshot before processing
-  // newly pressed pointers, matching the HarmonyOS XComponent implementation.
+  // Release contacts that disappeared from the snapshot or became unpressed
+  // before processing newly pressed pointers, matching the HarmonyOS
+  // XComponent implementation.
   for (auto it = slots_.begin(); it != slots_.end();) {
     if (present.count(it->first) != 0) {
       ++it;
@@ -104,6 +107,13 @@ std::vector<deskmate::protocol::InputEvent> TouchTracker::update(
     Position position{0.5F, 0.5F};
     if (const auto found = positions_.find(slot); found != positions_.end()) {
       position = found->second;
+    }
+    for (const auto& sample : samples) {
+      if (sample.pointer_id == it->first && !sample.pressed) {
+        position.x = clamp_unit(sample.x / static_cast<float>(width_));
+        position.y = clamp_unit(sample.y / static_cast<float>(height_));
+        break;
+      }
     }
     deskmate::protocol::InputEvent event;
     event.kind = deskmate::protocol::InputKind::TouchUp;
