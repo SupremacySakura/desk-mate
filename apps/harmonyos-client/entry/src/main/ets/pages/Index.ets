@@ -2256,10 +2256,11 @@ struct Index {
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
     const isLanTransport: boolean =
       this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
+    const measuredRxKbps: number | undefined = parsed.performance?.measuredRxBitrateKbps;
     if (isLanTransport && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
       this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
-    } else if (isLanTransport && parsed.measuredRxBitrateKbps !== undefined && parsed.measuredRxBitrateKbps > 0) {
-      this.bitrateMbps = parsed.measuredRxBitrateKbps / 1000.0;
+    } else if (isLanTransport && measuredRxKbps !== undefined && measuredRxKbps > 0) {
+      this.bitrateMbps = measuredRxKbps / 1000.0;
     } else {
       this.bitrateMbps = (byteDelta * 8) / (elapsedMs * 1000);
     }
@@ -2887,8 +2888,8 @@ struct Index {
       if (scannedIp.length > 0) {
         this.lanHostIp = scannedIp;
       }
-      if (parsedUri.port > 0) {
-        this.lanHostPort = parsedUri.port;
+      if (parsedUri.tcpPort !== undefined && parsedUri.tcpPort > 0) {
+        this.lanHostPort = parsedUri.tcpPort;
       }
       this.lanFingerprint = scannedFp;
       this.lastSyncedLanTrustFp = '';
