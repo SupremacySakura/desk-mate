@@ -4054,7 +4054,159 @@ void test_installer_path_matching_registry_keys_and_apply_update_cli() {
     CHECK(!err.empty());
   }
 
-  // 4. Directory writability probe (cleans up probe file & handles missing dir).
+  // 4. Extended-length path prefix normalization (\\?\ and \\?\UNC\).
+  CHECK(normalize_install_path_for_match("\\\\?\\C:\\Program Files\\DeskMate\\") ==
+        "c:\\program files\\deskmate");
+  CHECK(normalize_install_path_for_match("//?/c:/Program Files/DeskMate/") ==
+        "c:\\program files\\deskmate");
+  CHECK(normalize_install_path_for_match("\\\\?\\C:\\") == "c:\\");
+  CHECK(normalize_install_path_for_match("\\\\?\\UNC\\Server\\Share\\DeskMate\\") ==
+        "\\\\server\\share\\deskmate");
+  CHECK(install_locations_match("\\\\?\\D:\\DeskMate\\", "d:/deskmate"));
+  CHECK(install_locations_match("\\\\?\\UNC\\Nas\\Apps\\DeskMate",
+                                "\\\\nas\\apps\\deskmate\\"));
+
+  // 5. Major/minor version parsing & restart-quit decision helper.
+  {
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    CHECK(parse_major_minor_version("2.2.0", major, minor));
+    CHECK(major == 2U && minor == 2U);
+    CHECK(parse_major_minor_version("2.2.0-rc1", major, minor));
+    CHECK(major == 2U && minor == 2U);
+    CHECK(parse_major_minor_version("10.14.3+build.9", major, minor));
+    CHECK(major == 10U && minor == 14U);
+    CHECK(parse_major_minor_version("3.0", major, minor));
+    CHECK(major == 3U && minor == 0U);
+    CHECK(!parse_major_minor_version("", major, minor));
+    CHECK(!parse_major_minor_version("2", major, minor));
+    CHECK(!parse_major_minor_version("v2.2.0", major, minor));
+    CHECK(!parse_major_minor_version("2.x.0", major, minor));
+    CHECK(!parse_major_minor_version("999999999999.0.0", major, minor));
+    CHECK(!parse_major_minor_version("2.2alpha", major, minor));
+  }
+  CHECK(!should_quit_for_restart(false, false, false));
+  CHECK(should_quit_for_restart(true, false, false));
+  CHECK(should_quit_for_restart(false, true, false));
+  CHECK(should_quit_for_restart(true, true, false));
+  CHECK(!should_quit_for_restart(true, false, true));
+  CHECK(!should_quit_for_restart(false, true, true));
+
+  // 6. --sync-installer-version CLI parsing.
+  {
+    const char* argv[] = {"DeskMate.exe",
+                          "--sync-installer-version",
+                          "--dst",
+                          "D:\\DeskMate",
+                          "--version",
+                          "2.2.0",
+                          "--error-file",
+                          "C:\\Temp\\sync-err.txt"};
+    SyncInstallerVersionArgs parsed;
+    std::string err;
+    CHECK(parse_sync_installer_version_args(
+        static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv, parsed, err));
+    CHECK(err.empty());
+    CHECK(parsed.dst_dir == std::filesystem::path("D:\\DeskMate"));
+    CHECK(parsed.version == "2.2.0");
+    CHECK(parsed.error_file == std::filesystem::path("C:\\Temp\\sync-err.txt"));
+  }
+  {
+    const char* missing_mode[] = {"DeskMate.exe", "--dst", "D:\\DeskMate",
+                                  "--version", "2.2.0"};
+    SyncInstallerVersionArgs parsed;
+    std::string err;
+    CHECK(!parse_sync_installer_version_args(
+        static_cast<int>(sizeof(missing_mode) / sizeof(missing_mode[0])),
+        missing_mode, parsed, err));
+    CHECK(!err.empty());
+  }
+  {
+    const char* missing_dst[] = {"DeskMate.exe", "--sync-installer-version",
+                                 "--version", "2.2.0"};
+    SyncInstallerVersionArgs parsed;
+    std::string err;
+    CHECK(!parse_sync_installer_version_args(
+        static_cast<int>(sizeof(missing_dst) / sizeof(missing_dst[0])),
+        missing_dst, parsed, err));
+    CHECK(!err.empty());
+  }
+  {
+    const char* bad_ver[] = {"DeskMate.exe", "--sync-installer-version",
+                             "--dst",        "D:\\DeskMate",
+                             "--version",    "bad/ver"};
+    SyncInstallerVersionArgs parsed;
+    std::string err;
+    CHECK(!parse_sync_installer_version_args(
+        static_cast<int>(sizeof(bad_ver) / sizeof(bad_ver[0])), bad_ver, parsed,
+        err));
+    CHECK(!err.empty());
+  }
+  {
+    const char* unknown_flag[] = {"DeskMate.exe", "--sync-installer-version",
+                                  "--dst",        "D:\\DeskMate",
+                                  "--version",    "2.2.0",
+                                  "--bogus"};
+    SyncInstallerVersionArgs parsed;
+    std::string err;
+    CHECK(!parse_sync_installer_version_args(
+        static_cast<int>(sizeof(unknown_flag) / sizeof(unknown_flag[0])),
+        unknown_flag, parsed, err));
+    CHECK(!err.empty());
+  }
+
+  // 7. Startup update / relaunch arg parsing (distinguishes updater vs UIPI).
+  {
+    const char* cold_argv[] = {"DeskMate.exe"};
+    const auto parsed = parse_startup_update_args(1, cold_argv);
+    CHECK(!parsed.launched_by_updater);
+    CHECK(parsed.cleanup_old_path.empty());
+    CHECK(parsed.cleanup_pid == 0U);
+    CHECK(parsed.wait_for_pid == 0U);
+  }
+  {
+    const char* uipi_argv[] = {"DeskMate.exe", "--wait-for-pid", "1234"};
+    const auto parsed = parse_startup_update_args(
+        static_cast<int>(sizeof(uipi_argv) / sizeof(uipi_argv[0])), uipi_argv);
+    CHECK(!parsed.launched_by_updater);
+    CHECK(parsed.wait_for_pid == 1234U);
+    CHECK(parsed.cleanup_pid == 0U);
+  }
+  {
+    const char* legacy_upd[] = {"DeskMate.exe", "--cleanup-old",
+                                "D:\\DeskMate\\桌伴副屏.exe.old",
+                                "--cleanup-pid", "5678"};
+    const auto parsed = parse_startup_update_args(
+        static_cast<int>(sizeof(legacy_upd) / sizeof(legacy_upd[0])),
+        legacy_upd);
+    CHECK(parsed.launched_by_updater);
+    CHECK(parsed.cleanup_old_path == "D:\\DeskMate\\桌伴副屏.exe.old");
+    CHECK(parsed.cleanup_pid == 5678U);
+    CHECK(parsed.wait_for_pid == 0U);
+  }
+  {
+    const char* bad_pid[] = {"DeskMate.exe", "--cleanup-pid", "abc",
+                             "--wait-for-pid", "999999999999"};
+    const auto parsed = parse_startup_update_args(
+        static_cast<int>(sizeof(bad_pid) / sizeof(bad_pid[0])), bad_pid);
+    CHECK(parsed.launched_by_updater);
+    CHECK(parsed.cleanup_pid == 0U);
+    CHECK(parsed.wait_for_pid == 0U);
+  }
+  {
+    const char* zero_pid[] = {"DeskMate.exe", "--cleanup-pid", "0",
+                              "--wait-for-pid", "0"};
+    const auto parsed = parse_startup_update_args(
+        static_cast<int>(sizeof(zero_pid) / sizeof(zero_pid[0])), zero_pid);
+    CHECK(parsed.launched_by_updater);
+    CHECK(parsed.cleanup_pid == 0U);
+    CHECK(parsed.wait_for_pid == 0U);
+  }
+#ifndef _WIN32
+  CHECK(!installer_registry_requires_elevation("D:\\DeskMate", "2.2.0"));
+#endif
+
+  // 8. Directory writability probe (cleans up probe file & handles missing dir).
   const auto probe_root =
       std::filesystem::temp_directory_path() / "deskmate_writable_probe_test";
   std::error_code ec;

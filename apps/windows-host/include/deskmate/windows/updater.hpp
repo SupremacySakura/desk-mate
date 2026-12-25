@@ -14,6 +14,10 @@ namespace deskmate::windows {
 inline constexpr const char* kWindowsHostVersion = "2.2.0";
 inline constexpr const char* kWindowsInstallerAppId =
     "{9C7A3E4F-5E1B-4D88-9F42-8B2E6E2B1190}";
+inline constexpr const wchar_t* kStudioMainWindowClass =
+    L"DeskMateStudioOinkMain";
+inline constexpr const wchar_t* kLegacyStudioMainWindowClass =
+    L"DeskMateStudioMainWindow";
 
 struct ApplyUpdateArgs {
   std::filesystem::path src_dir;
@@ -21,6 +25,19 @@ struct ApplyUpdateArgs {
   std::string version;
   std::uint32_t wait_pid{0};
   std::filesystem::path error_file;
+};
+
+struct SyncInstallerVersionArgs {
+  std::filesystem::path dst_dir;
+  std::string version;
+  std::filesystem::path error_file;
+};
+
+struct StartupUpdateArgs {
+  bool launched_by_updater{false};
+  std::string cleanup_old_path;
+  std::uint32_t cleanup_pid{0};
+  std::uint32_t wait_for_pid{0};
 };
 
 struct LegacyUpdateArtifact {
@@ -128,15 +145,41 @@ void cleanup_old_executable_if_present(const std::string& explicit_old_path = {}
 
 [[nodiscard]] bool is_valid_update_version_string(std::string_view version);
 
+[[nodiscard]] bool parse_major_minor_version(std::string_view version,
+                                             std::uint32_t& major_out,
+                                             std::uint32_t& minor_out);
+
+[[nodiscard]] bool should_quit_for_restart(bool update_restart_requested,
+                                           bool elevated_restart_requested,
+                                           bool already_quitting);
+
 [[nodiscard]] bool parse_apply_update_args(int argc, const char* const* argv,
                                            ApplyUpdateArgs& out,
                                            std::string& error_out);
 
+[[nodiscard]] bool parse_sync_installer_version_args(
+    int argc, const char* const* argv, SyncInstallerVersionArgs& out,
+    std::string& error_out);
+
+[[nodiscard]] StartupUpdateArgs parse_startup_update_args(
+    int argc, const char* const* argv);
+
+void wait_for_previous_instance_to_exit(std::uint32_t wait_pid,
+                                        bool explicit_wait);
+
+void ensure_installer_version_synced_on_startup(bool allow_elevation_fallback);
+
 [[nodiscard]] bool is_directory_writable(const std::filesystem::path& dir);
+
+[[nodiscard]] bool installer_registry_requires_elevation(
+    const std::filesystem::path& install_dir,
+    const std::string& target_version);
 
 bool sync_installer_display_version(const std::filesystem::path& install_dir,
                                     const std::string& new_version);
 
 int run_elevated_apply_update_cli(int argc, char** argv);
+
+int run_elevated_sync_installer_version_cli(int argc, char** argv);
 
 }  // namespace deskmate::windows

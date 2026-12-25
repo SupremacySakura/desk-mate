@@ -24,8 +24,6 @@ namespace {
 deskmate::windows::HostOptions parse_options(int argc, char** argv,
                                              bool& show_help) {
   deskmate::windows::HostOptions options;
-  std::string cleanup_old_path;
-  std::uint32_t cleanup_pid = 0;
   show_help = false;
   for (int index = 1; index < argc; ++index) {
     const std::string arg = argv[index];
@@ -49,18 +47,14 @@ deskmate::windows::HostOptions parse_options(int argc, char** argv,
       options.dry_run = true;
     } else if (arg == "--headless") {
       options.headless = true;
-    } else if (arg == "--cleanup-old" && index + 1 < argc) {
-      cleanup_old_path = argv[++index];
-    } else if (arg == "--cleanup-pid" && index + 1 < argc) {
-      cleanup_pid = static_cast<std::uint32_t>(std::stoul(argv[++index]));
-    } else if (arg == "--wait-for-pid" && index + 1 < argc) {
+    } else if ((arg == "--cleanup-old" || arg == "--cleanup-pid" ||
+                arg == "--wait-for-pid") &&
+               index + 1 < argc) {
       ++index;
     } else if (arg == "--help" || arg == "-h") {
       show_help = true;
     }
   }
-  deskmate::windows::cleanup_old_executable_if_present(cleanup_old_path,
-                                                       cleanup_pid);
   return options;
 }
 
@@ -100,6 +94,10 @@ int run_deskmate_host(int argc, char** argv) {
     if (std::string(argv[index]) == "--apply-update") {
       return deskmate::windows::run_elevated_apply_update_cli(argc, argv);
     }
+    if (std::string(argv[index]) == "--sync-installer-version") {
+      return deskmate::windows::run_elevated_sync_installer_version_cli(argc,
+                                                                        argv);
+    }
   }
   bool show_help = false;
   const auto options = parse_options(argc, argv, show_help);
@@ -114,30 +112,20 @@ int run_deskmate_host(int argc, char** argv) {
     return 0;
   }
 
-#ifdef _WIN32
-  for (int index = 1; index + 1 < argc; ++index) {
-    if (std::string(argv[index]) == "--wait-for-pid") {
-      const char* raw = argv[index + 1];
-      if (raw != nullptr && raw[0] >= '0' && raw[0] <= '9') {
-        errno = 0;
-        char* endptr = nullptr;
-        const unsigned long long parsed = std::strtoull(raw, &endptr, 10);
-        if (errno != ERANGE && endptr != raw && *endptr == '\0' &&
-            parsed >= 1ULL && parsed <= 0xFFFFFFFFULL) {
-          const DWORD wait_pid = static_cast<DWORD>(parsed);
-          if (wait_pid != GetCurrentProcessId()) {
-            HANDLE prev = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
-            if (prev != nullptr) {
-              (void)WaitForSingleObject(prev, 8000U);
-              CloseHandle(prev);
-            }
-          }
-        }
-      }
-      break;
-    }
+  const auto startup_args = deskmate::windows::parse_startup_update_args(
+      argc, const_cast<const char* const*>(argv));
+  const std::uint32_t wait_pid = startup_args.wait_for_pid != 0
+                                     ? startup_args.wait_for_pid
+                                     : startup_args.cleanup_pid;
+  const bool explicit_wait = startup_args.wait_for_pid != 0;
+  if (wait_pid != 0) {
+    deskmate::windows::wait_for_previous_instance_to_exit(wait_pid,
+                                                            explicit_wait);
   }
-#endif
+  deskmate::windows::cleanup_old_executable_if_present(
+      startup_args.cleanup_old_path, startup_args.cleanup_pid);
+  deskmate::windows::ensure_installer_version_synced_on_startup(
+      startup_args.launched_by_updater && !options.headless);
 
   deskmate::windows::HostController controller(options);
   controller.start();

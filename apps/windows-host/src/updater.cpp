@@ -956,8 +956,11 @@ void UpdateManager::download_and_install(
     const std::filesystem::path install_dir = current_exe.parent_path();
     const std::filesystem::path backup_exe(std::wstring(exe_buf) + L".old");
     const bool dir_writable = is_directory_writable(install_dir);
+    const bool registry_needs_elevation =
+        installer_registry_requires_elevation(install_dir, version);
+    const bool need_elevation = !dir_writable || registry_needs_elevation;
 
-    if (dir_writable) {
+    if (!need_elevation) {
       // Gracefully release USB links & Parsec VDD virtual displays before swap.
       if (before_restart) {
         before_restart();
@@ -972,7 +975,9 @@ void UpdateManager::download_and_install(
     } else {
       {
         std::lock_guard lock(mutex_);
-        state_.status_text = "正在请求管理员权限以更新安装目录...";
+        state_.status_text =
+            dir_writable ? "正在请求管理员权限以同步系统应用版本号..."
+                         : "正在请求管理员权限以更新安装目录...";
       }
       const std::filesystem::path error_file = work_dir / L"apply-error.txt";
       std::filesystem::remove(error_file, ec);
@@ -996,10 +1001,14 @@ void UpdateManager::download_and_install(
         const DWORD shell_err = GetLastError();
         if (shell_err == ERROR_CANCELLED) {
           fail_with(
-              "已取消管理员权限授权，当前版本保持不变；如需完成更新，请重新点击「立即更新」并允许授权。");
+              dir_writable
+                  ? "已取消管理员权限授权，无法同步系统应用版本号，当前版本保持不变；如需完成更新，请重新点击「立即更新」并允许授权。"
+                  : "已取消管理员权限授权，当前版本保持不变；如需完成更新，请重新点击「立即更新」并允许授权。");
         } else {
-          fail_with("无法请求管理员权限以更新受保护目录 (err=" +
-                    std::to_string(shell_err) + ")，当前版本保持不变。");
+          fail_with(
+              (dir_writable ? "无法请求管理员权限以同步系统应用版本号 (err="
+                            : "无法请求管理员权限以更新受保护目录 (err=") +
+              std::to_string(shell_err) + ")，当前版本保持不变。");
         }
         return;
       }
@@ -1035,10 +1044,11 @@ void UpdateManager::download_and_install(
 
     // Launch the updated executable from the UN-ELEVATED original process so
     // the restarted GUI keeps standard user privileges.
+    const std::wstring self_pid_str = std::to_wstring(GetCurrentProcessId());
     const std::wstring relaunch_cmd =
-        quote_arg(current_exe.wstring()) + L" --cleanup-old " +
-        quote_arg(backup_exe.wstring()) + L" --cleanup-pid " +
-        std::to_wstring(GetCurrentProcessId());
+        quote_arg(current_exe.wstring()) + L" --wait-for-pid " + self_pid_str +
+        L" --cleanup-old " + quote_arg(backup_exe.wstring()) +
+        L" --cleanup-pid " + self_pid_str;
     std::wstring mutable_relaunch = relaunch_cmd;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -1382,6 +1392,20 @@ std::string normalize_install_path_for_match(std::string_view path) {
     normalized.push_back(ch);
   }
 
+  // Strip Windows extended-length prefixes (\\?\C:\... and \\?\UNC\server\...).
+  if (normalized.size() >= 8 &&
+      normalized.compare(0, 8, "\\\\?\\unc\\") == 0) {
+    normalized.erase(2, 6);
+  } else if (normalized.size() >= 6 &&
+             normalized.compare(0, 4, "\\\\?\\") == 0 &&
+             std::isalpha(static_cast<unsigned char>(normalized[4])) != 0 &&
+             normalized[5] == ':' &&
+             (normalized.size() == 6 || normalized[6] == '\\')) {
+    normalized.erase(0, 4);
+  }
+
+  const bool norm_is_unc =
+      normalized.size() >= 2 && normalized[0] == '\\' && normalized[1] == '\\';
   auto is_drive_root = [](const std::string& s) {
     return s.size() == 3 &&
            std::isalpha(static_cast<unsigned char>(s[0])) != 0 &&
@@ -1389,7 +1413,7 @@ std::string normalize_install_path_for_match(std::string_view path) {
   };
   while (normalized.size() > 1 && normalized.back() == '\\' &&
          !is_drive_root(normalized)) {
-    if (is_unc && normalized.size() == 2) {
+    if (norm_is_unc && normalized.size() == 2) {
       break;
     }
     normalized.pop_back();
@@ -1447,6 +1471,275 @@ bool is_valid_update_version_string(std::string_view version) {
     }
   }
   return true;
+}
+
+bool parse_major_minor_version(std::string_view version,
+                               std::uint32_t& major_out,
+                               std::uint32_t& minor_out) {
+  major_out = 0;
+  minor_out = 0;
+  if (!is_valid_update_version_string(version)) {
+    return false;
+  }
+
+  auto parse_part = [](std::string_view sv, std::size_t& pos,
+                       std::uint32_t& out) -> bool {
+    const std::size_t start = pos;
+    std::uint64_t val = 0;
+    while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+      val = val * 10ULL + static_cast<std::uint64_t>(sv[pos] - '0');
+      if (val > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::uint32_t>::max())) {
+        return false;
+      }
+      ++pos;
+    }
+    if (pos == start) {
+      return false;
+    }
+    out = static_cast<std::uint32_t>(val);
+    return true;
+  };
+
+  std::size_t pos = 0;
+  std::uint32_t major = 0;
+  if (!parse_part(version, pos, major) || pos >= version.size() ||
+      version[pos] != '.') {
+    return false;
+  }
+  ++pos;
+  std::uint32_t minor = 0;
+  if (!parse_part(version, pos, minor)) {
+    return false;
+  }
+  if (pos < version.size() && version[pos] != '.' && version[pos] != '-' &&
+      version[pos] != '+') {
+    return false;
+  }
+  major_out = major;
+  minor_out = minor;
+  return true;
+}
+
+bool should_quit_for_restart(bool update_restart_requested,
+                             bool elevated_restart_requested,
+                             bool already_quitting) {
+  return (update_restart_requested || elevated_restart_requested) &&
+         !already_quitting;
+}
+
+namespace {
+
+bool parse_uint32_strict(std::string_view text, std::uint32_t& out) {
+  out = 0;
+  if (text.empty()) {
+    return false;
+  }
+  std::uint64_t val = 0;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    val = val * 10ULL + static_cast<std::uint64_t>(ch - '0');
+    if (val > static_cast<std::uint64_t>(
+                  std::numeric_limits<std::uint32_t>::max())) {
+      return false;
+    }
+  }
+  out = static_cast<std::uint32_t>(val);
+  return true;
+}
+
+}  // namespace
+
+bool parse_sync_installer_version_args(int argc, const char* const* argv,
+                                       SyncInstallerVersionArgs& out,
+                                       std::string& error_out) {
+  out = SyncInstallerVersionArgs{};
+  error_out.clear();
+  if (argc <= 1 || argv == nullptr) {
+    error_out = "缺少 --sync-installer-version 参数";
+    return false;
+  }
+
+  bool seen_mode = false;
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) {
+      error_out = "存在空命令行参数";
+      return false;
+    }
+    const std::string_view arg(argv[i]);
+    if (arg == "--sync-installer-version") {
+      seen_mode = true;
+    } else if (arg == "--dst") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --dst 目录参数";
+        return false;
+      }
+      out.dst_dir = deskmate::platform::utf8_to_fs_path(argv[++i]);
+    } else if (arg == "--version") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --version 参数";
+        return false;
+      }
+      out.version = argv[++i];
+    } else if (arg == "--error-file") {
+      if (i + 1 >= argc || argv[i + 1] == nullptr) {
+        error_out = "缺少 --error-file 参数";
+        return false;
+      }
+      out.error_file = deskmate::platform::utf8_to_fs_path(argv[++i]);
+    } else {
+      error_out = "不支持的参数: " + std::string(arg);
+      return false;
+    }
+  }
+
+  if (!seen_mode) {
+    error_out = "缺少 --sync-installer-version 标志";
+    return false;
+  }
+  if (out.dst_dir.empty()) {
+    error_out = "--dst 不能为空";
+    return false;
+  }
+  if (!is_valid_update_version_string(out.version)) {
+    error_out = "更新版本号格式无效";
+    return false;
+  }
+  return true;
+}
+
+StartupUpdateArgs parse_startup_update_args(int argc,
+                                            const char* const* argv) {
+  StartupUpdateArgs out;
+  if (argc <= 1 || argv == nullptr) {
+    return out;
+  }
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] == nullptr) {
+      continue;
+    }
+    const std::string_view arg(argv[i]);
+    if (arg == "--cleanup-old" && i + 1 < argc && argv[i + 1] != nullptr) {
+      out.launched_by_updater = true;
+      out.cleanup_old_path = argv[++i];
+    } else if (arg == "--cleanup-pid" && i + 1 < argc &&
+               argv[i + 1] != nullptr) {
+      out.launched_by_updater = true;
+      std::uint32_t parsed = 0;
+      if (parse_uint32_strict(argv[++i], parsed) && parsed != 0) {
+        out.cleanup_pid = parsed;
+      }
+    } else if (arg == "--wait-for-pid" && i + 1 < argc &&
+               argv[i + 1] != nullptr) {
+      std::uint32_t parsed = 0;
+      if (parse_uint32_strict(argv[++i], parsed) && parsed != 0) {
+        out.wait_for_pid = parsed;
+      }
+    }
+  }
+  return out;
+}
+
+void wait_for_previous_instance_to_exit(std::uint32_t wait_pid,
+                                        bool explicit_wait) {
+#ifdef _WIN32
+  if (wait_pid == 0 || wait_pid == GetCurrentProcessId()) {
+    return;
+  }
+  HANDLE prev = OpenProcess(SYNCHRONIZE, FALSE, wait_pid);
+  if (prev == nullptr) {
+    return;
+  }
+  const DWORD initial_wait_ms = explicit_wait ? 8000U : 2000U;
+  const DWORD wait_rc = WaitForSingleObject(prev, initial_wait_ms);
+  if (wait_rc == WAIT_TIMEOUT) {
+    // Only send WM_QUIT after confirming the PID owns a DeskMate studio main
+    // window, so a reused or unrelated PID is never disturbed.
+    struct EnumCtx {
+      DWORD target_pid;
+      std::vector<DWORD> thread_ids;
+    } ctx{wait_pid, {}};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+          auto* c = reinterpret_cast<EnumCtx*>(lp);
+          DWORD wnd_pid = 0;
+          const DWORD tid = GetWindowThreadProcessId(hwnd, &wnd_pid);
+          if (tid == 0 || wnd_pid != c->target_pid) {
+            return TRUE;
+          }
+          wchar_t cls[128]{};
+          const int cls_len = GetClassNameW(hwnd, cls, 128);
+          if (cls_len > 0) {
+            const std::wstring_view cls_sv(cls,
+                                           static_cast<std::size_t>(cls_len));
+            if (cls_sv == kStudioMainWindowClass ||
+                cls_sv == kLegacyStudioMainWindowClass) {
+              if (std::find(c->thread_ids.begin(), c->thread_ids.end(), tid) ==
+                  c->thread_ids.end()) {
+                c->thread_ids.push_back(tid);
+              }
+            }
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (!ctx.thread_ids.empty()) {
+      for (DWORD tid : ctx.thread_ids) {
+        (void)PostThreadMessageW(tid, WM_QUIT, 0, 0);
+      }
+      (void)WaitForSingleObject(prev, 4000U);
+    }
+  }
+  CloseHandle(prev);
+#else
+  (void)wait_pid;
+  (void)explicit_wait;
+#endif
+}
+
+void ensure_installer_version_synced_on_startup(bool allow_elevation_fallback) {
+#ifdef _WIN32
+  wchar_t exe_buf[MAX_PATH]{};
+  const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+  if (len == 0 || len >= MAX_PATH) {
+    return;
+  }
+  const std::filesystem::path current_exe(exe_buf);
+  const std::filesystem::path install_dir = current_exe.parent_path();
+
+  // Always try a silent, non-elevated sync first (heals drift when already
+  // running elevated or when registered under HKCU).
+  (void)sync_installer_display_version(install_dir, kWindowsHostVersion);
+
+  if (!allow_elevation_fallback ||
+      !installer_registry_requires_elevation(install_dir,
+                                             kWindowsHostVersion)) {
+    return;
+  }
+
+  // Fallback for upgrading from v2.0.0–v2.2.0 builds that replaced the exe in
+  // a writable directory without elevating to update HKLM Uninstall entries.
+  const std::wstring params =
+      L"--sync-installer-version --dst " + quote_arg(install_dir.wstring()) +
+      L" --version " + quote_arg(utf8_to_wide(kWindowsHostVersion));
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.lpVerb = L"runas";
+  sei.lpFile = current_exe.c_str();
+  sei.lpParameters = params.c_str();
+  sei.lpDirectory = install_dir.c_str();
+  sei.nShow = SW_HIDE;
+  if (ShellExecuteExW(&sei) && sei.hProcess != nullptr) {
+    (void)WaitForSingleObject(sei.hProcess, 30000U);
+    CloseHandle(sei.hProcess);
+  }
+#else
+  (void)allow_elevation_fallback;
+#endif
 }
 
 bool parse_apply_update_args(int argc, const char* const* argv,
@@ -1570,6 +1863,206 @@ bool is_directory_writable(const std::filesystem::path& dir) {
   return writable;
 }
 
+#ifdef _WIN32
+namespace {
+
+bool read_registry_string_value(HKEY rkey, const wchar_t* value_name,
+                                std::wstring& out, bool expand_env) {
+  out.clear();
+  DWORD type = 0;
+  DWORD byte_len = 0;
+  LONG rc =
+      RegQueryValueExW(rkey, value_name, nullptr, &type, nullptr, &byte_len);
+  if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+      byte_len == 0 || byte_len > 65536U) {
+    return false;
+  }
+  const std::size_t char_cap = (byte_len / sizeof(wchar_t)) + 2U;
+  std::vector<wchar_t> buf(char_cap, L'\0');
+  DWORD actual_bytes = byte_len;
+  rc = RegQueryValueExW(rkey, value_name, nullptr, &type,
+                        reinterpret_cast<BYTE*>(buf.data()), &actual_bytes);
+  if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+    return false;
+  }
+  const std::size_t written_chars =
+      std::min<std::size_t>(actual_bytes / sizeof(wchar_t), char_cap - 1U);
+  buf[written_chars] = L'\0';
+  buf.back() = L'\0';
+  std::size_t len = 0;
+  while (len < written_chars && buf[len] != L'\0') {
+    ++len;
+  }
+  if (len == 0) {
+    return false;
+  }
+  out.assign(buf.data(), len);
+  if (expand_env && type == REG_EXPAND_SZ) {
+    const DWORD needed = ExpandEnvironmentStringsW(out.c_str(), nullptr, 0);
+    if (needed > 0 && needed <= 32768U) {
+      std::vector<wchar_t> expanded(needed, L'\0');
+      const DWORD copied =
+          ExpandEnvironmentStringsW(out.c_str(), expanded.data(), needed);
+      if (copied > 0 && copied <= needed) {
+        expanded.back() = L'\0';
+        std::size_t elen = 0;
+        while (elen < expanded.size() && expanded[elen] != L'\0') {
+          ++elen;
+        }
+        out.assign(expanded.data(), elen);
+      }
+    }
+  }
+  return !out.empty();
+}
+
+bool read_registry_install_location(HKEY rkey, std::wstring& out) {
+  if (read_registry_string_value(rkey, L"InstallLocation", out, true)) {
+    return true;
+  }
+  return read_registry_string_value(rkey, L"Inno Setup: App Path", out, true);
+}
+
+bool read_registry_dword(HKEY rkey, const wchar_t* value_name, DWORD& out) {
+  out = 0;
+  DWORD type = 0;
+  DWORD sz = sizeof(DWORD);
+  const LONG rc = RegQueryValueExW(rkey, value_name, nullptr, &type,
+                                   reinterpret_cast<BYTE*>(&out), &sz);
+  return rc == ERROR_SUCCESS && type == REG_DWORD && sz == sizeof(DWORD);
+}
+
+std::wstring canonicalize_windows_path_for_match(std::wstring raw_path) {
+  while (!raw_path.empty() &&
+         (raw_path.front() == L' ' || raw_path.front() == L'\t' ||
+          raw_path.front() == L'\r' || raw_path.front() == L'\n')) {
+    raw_path.erase(raw_path.begin());
+  }
+  while (!raw_path.empty() &&
+         (raw_path.back() == L' ' || raw_path.back() == L'\t' ||
+          raw_path.back() == L'\r' || raw_path.back() == L'\n')) {
+    raw_path.pop_back();
+  }
+  if (raw_path.size() >= 2 && raw_path.front() == L'"' &&
+      raw_path.back() == L'"') {
+    raw_path = raw_path.substr(1, raw_path.size() - 2);
+  }
+  if (raw_path.empty()) {
+    return {};
+  }
+  const DWORD needed = GetLongPathNameW(raw_path.c_str(), nullptr, 0);
+  if (needed > 0 && needed <= 32768U) {
+    std::vector<wchar_t> buf(needed, L'\0');
+    const DWORD copied = GetLongPathNameW(raw_path.c_str(), buf.data(), needed);
+    if (copied > 0 && copied < needed) {
+      return std::wstring(buf.data(), copied);
+    }
+  }
+  return raw_path;
+}
+
+bool registry_version_values_match(HKEY rkey,
+                                   const std::wstring& target_version_w,
+                                   bool has_mm, std::uint32_t major,
+                                   std::uint32_t minor) {
+  std::wstring cur_version;
+  if (!read_registry_string_value(rkey, L"DisplayVersion", cur_version,
+                                  false) ||
+      cur_version != target_version_w) {
+    return false;
+  }
+  if (has_mm) {
+    DWORD val = 0;
+    if (read_registry_dword(rkey, L"MajorVersion", val) && val != major) {
+      return false;
+    }
+    if (read_registry_dword(rkey, L"MinorVersion", val) && val != minor) {
+      return false;
+    }
+    if (read_registry_dword(rkey, L"VersionMajor", val) && val != major) {
+      return false;
+    }
+    if (read_registry_dword(rkey, L"VersionMinor", val) && val != minor) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+#endif
+
+bool installer_registry_requires_elevation(
+    const std::filesystem::path& install_dir,
+    const std::string& target_version) {
+#ifndef _WIN32
+  (void)install_dir;
+  (void)target_version;
+  return false;
+#else
+  if (install_dir.empty() || !is_valid_update_version_string(target_version)) {
+    return false;
+  }
+  const std::string target_dir_utf8 =
+      wide_to_utf8(canonicalize_windows_path_for_match(install_dir.wstring()));
+  if (target_dir_utf8.empty()) {
+    return false;
+  }
+  const std::wstring target_version_w = utf8_to_wide(target_version);
+  if (target_version_w.empty()) {
+    return false;
+  }
+  std::uint32_t major = 0;
+  std::uint32_t minor = 0;
+  const bool has_mm = parse_major_minor_version(target_version, major, minor);
+
+  const auto subkeys =
+      build_inno_uninstall_registry_subkeys(kWindowsInstallerAppId);
+  const HKEY roots[2] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+  const REGSAM views[2] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
+
+  for (HKEY root : roots) {
+    for (const std::string& subkey_utf8 : subkeys) {
+      const std::wstring subkey_w = utf8_to_wide(subkey_utf8);
+      for (REGSAM view : views) {
+        HKEY rkey = nullptr;
+        if (RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_QUERY_VALUE | view,
+                          &rkey) != ERROR_SUCCESS ||
+            rkey == nullptr) {
+          continue;
+        }
+        std::wstring loc;
+        const bool has_loc = read_registry_install_location(rkey, loc);
+        if (!has_loc ||
+            !install_locations_match(
+                wide_to_utf8(canonicalize_windows_path_for_match(loc)),
+                target_dir_utf8)) {
+          RegCloseKey(rkey);
+          continue;
+        }
+        const bool already_matches = registry_version_values_match(
+            rkey, target_version_w, has_mm, major, minor);
+        RegCloseKey(rkey);
+        if (already_matches) {
+          continue;
+        }
+
+        HKEY wkey = nullptr;
+        const LONG open_rc =
+            RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_SET_VALUE | view,
+                          &wkey);
+        if (open_rc == ERROR_SUCCESS && wkey != nullptr) {
+          RegCloseKey(wkey);
+          continue;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+#endif
+}
+
 bool sync_installer_display_version(const std::filesystem::path& install_dir,
                                     const std::string& new_version) {
 #ifndef _WIN32
@@ -1580,7 +2073,8 @@ bool sync_installer_display_version(const std::filesystem::path& install_dir,
   if (install_dir.empty() || !is_valid_update_version_string(new_version)) {
     return false;
   }
-  const std::string target_dir_utf8 = wide_to_utf8(install_dir.wstring());
+  const std::string target_dir_utf8 =
+      wide_to_utf8(canonicalize_windows_path_for_match(install_dir.wstring()));
   if (target_dir_utf8.empty()) {
     return false;
   }
@@ -1593,11 +2087,14 @@ bool sync_installer_display_version(const std::filesystem::path& install_dir,
   }
   const DWORD version_bytes =
       static_cast<DWORD>((version_w.size() + 1) * sizeof(wchar_t));
+  std::uint32_t major = 0;
+  std::uint32_t minor = 0;
+  const bool has_mm = parse_major_minor_version(new_version, major, minor);
 
   const HKEY roots[2] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
   const REGSAM views[2] = {KEY_WOW64_64KEY, KEY_WOW64_32KEY};
 
-  bool any_updated = false;
+  bool any_synced = false;
   for (HKEY root : roots) {
     for (const std::string& subkey_utf8 : subkeys) {
       const std::wstring subkey_w = utf8_to_wide(subkey_utf8);
@@ -1608,20 +2105,27 @@ bool sync_installer_display_version(const std::filesystem::path& install_dir,
             rkey == nullptr) {
           continue;
         }
-        wchar_t loc_buf[1024]{};
-        DWORD loc_type = 0;
-        DWORD loc_size = sizeof(loc_buf);
-        const LONG q_rc = RegQueryValueExW(
-            rkey, L"InstallLocation", nullptr, &loc_type,
-            reinterpret_cast<BYTE*>(loc_buf), &loc_size);
+        std::wstring loc;
+        const bool has_loc = read_registry_install_location(rkey, loc);
+        if (!has_loc ||
+            !install_locations_match(
+                wide_to_utf8(canonicalize_windows_path_for_match(loc)),
+                target_dir_utf8)) {
+          RegCloseKey(rkey);
+          continue;
+        }
+        if (registry_version_values_match(rkey, version_w, has_mm, major,
+                                          minor)) {
+          RegCloseKey(rkey);
+          any_synced = true;
+          continue;
+        }
+        DWORD dummy = 0;
+        const bool has_version_major =
+            read_registry_dword(rkey, L"VersionMajor", dummy);
+        const bool has_version_minor =
+            read_registry_dword(rkey, L"VersionMinor", dummy);
         RegCloseKey(rkey);
-        if (q_rc != ERROR_SUCCESS ||
-            (loc_type != REG_SZ && loc_type != REG_EXPAND_SZ)) {
-          continue;
-        }
-        if (!install_locations_match(wide_to_utf8(loc_buf), target_dir_utf8)) {
-          continue;
-        }
 
         HKEY wkey = nullptr;
         if (RegOpenKeyExW(root, subkey_w.c_str(), 0, KEY_SET_VALUE | view,
@@ -1631,14 +2135,63 @@ bool sync_installer_display_version(const std::filesystem::path& install_dir,
                   wkey, L"DisplayVersion", 0, REG_SZ,
                   reinterpret_cast<const BYTE*>(version_w.c_str()),
                   version_bytes) == ERROR_SUCCESS) {
-            any_updated = true;
+            any_synced = true;
+          }
+          if (has_mm) {
+            const DWORD maj_dw = static_cast<DWORD>(major);
+            const DWORD min_dw = static_cast<DWORD>(minor);
+            (void)RegSetValueExW(wkey, L"MajorVersion", 0, REG_DWORD,
+                                 reinterpret_cast<const BYTE*>(&maj_dw),
+                                 sizeof(maj_dw));
+            (void)RegSetValueExW(wkey, L"MinorVersion", 0, REG_DWORD,
+                                 reinterpret_cast<const BYTE*>(&min_dw),
+                                 sizeof(min_dw));
+            if (has_version_major) {
+              (void)RegSetValueExW(wkey, L"VersionMajor", 0, REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&maj_dw),
+                                   sizeof(maj_dw));
+            }
+            if (has_version_minor) {
+              (void)RegSetValueExW(wkey, L"VersionMinor", 0, REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&min_dw),
+                                   sizeof(min_dw));
+            }
           }
           RegCloseKey(wkey);
         }
       }
     }
   }
-  return any_updated;
+  return any_synced;
+#endif
+}
+
+int run_elevated_sync_installer_version_cli(int argc, char** argv) {
+#ifndef _WIN32
+  (void)argc;
+  (void)argv;
+  return 1;
+#else
+  SyncInstallerVersionArgs args;
+  std::string err;
+  if (!parse_sync_installer_version_args(argc, argv, args, err)) {
+    write_utf8_file_best_effort(args.error_file, err);
+    return 1;
+  }
+
+  std::error_code ec;
+  if (!std::filesystem::is_directory(args.dst_dir, ec)) {
+    write_utf8_file_best_effort(args.error_file, "目标安装目录不存在");
+    return 1;
+  }
+
+  if (!sync_installer_display_version(args.dst_dir, args.version) &&
+      installer_registry_requires_elevation(args.dst_dir, args.version)) {
+    write_utf8_file_best_effort(args.error_file,
+                                "无法写入 HKLM 卸载注册表版本号");
+    return 1;
+  }
+  return 0;
 #endif
 }
 

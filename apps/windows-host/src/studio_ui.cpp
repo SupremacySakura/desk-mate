@@ -871,7 +871,8 @@ void StudioWindowController::refresh_now() {
   if (!mirror_input_.active) {
     mirror_input_.set_text_silent(state_.update.mirror_prefix);
   }
-  if (state_.elevated_restart_requested && !quitting_) {
+  if (should_quit_for_restart(state_.update.restart_requested,
+                              state_.elevated_restart_requested, quitting_)) {
     request_quit();
     return;
   }
@@ -1744,6 +1745,13 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         SetTimer(hwnd, kTimerPowerResumeId, 900, nullptr);
       }
       return TRUE;
+    case WM_QUERYENDSESSION:
+      return TRUE;
+    case WM_ENDSESSION:
+      if (wp != 0) {
+        request_quit();
+      }
+      return 0;
     case WM_CLOSE:
       if (!quitting_) {
         ShowWindow(hwnd, SW_HIDE);

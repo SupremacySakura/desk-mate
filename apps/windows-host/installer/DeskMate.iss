@@ -212,17 +212,28 @@ end;
 
 procedure CloseRunningDeskMate();
 var
-  Wnd: HWND;
+  WndOink, WndLegacy: HWND;
   WaitCount: Integer;
   Rc: Integer;
 begin
-  Wnd := FindWindowByClassName('DeskMateStudioMainWindow');
-  if Wnd <> 0 then
+  WndOink := FindWindowByClassName('DeskMateStudioOinkMain');
+  WndLegacy := FindWindowByClassName('DeskMateStudioMainWindow');
+  if WndOink <> 0 then
   begin
-    PostMessage(Wnd, WM_QUERYENDSESSION, 0, 0);
-    PostMessage(Wnd, WM_ENDSESSION, 1, 0);
+    PostMessage(WndOink, WM_QUERYENDSESSION, 0, 0);
+    PostMessage(WndOink, WM_ENDSESSION, 1, 0);
+  end;
+  if WndLegacy <> 0 then
+  begin
+    PostMessage(WndLegacy, WM_QUERYENDSESSION, 0, 0);
+    PostMessage(WndLegacy, WM_ENDSESSION, 1, 0);
+  end;
+  if (WndOink <> 0) or (WndLegacy <> 0) then
+  begin
     WaitCount := 0;
-    while (FindWindowByClassName('DeskMateStudioMainWindow') <> 0) and (WaitCount < 30) do
+    while ((FindWindowByClassName('DeskMateStudioOinkMain') <> 0) or
+           (FindWindowByClassName('DeskMateStudioMainWindow') <> 0)) and
+          (WaitCount < 30) do
     begin
       Sleep(100);
       WaitCount := WaitCount + 1;
