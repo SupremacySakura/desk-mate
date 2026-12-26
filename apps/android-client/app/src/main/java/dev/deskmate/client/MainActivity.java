@@ -201,8 +201,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private SharedPreferences prefs;
     private boolean isPhone;
     private boolean compactLayout;
-    private String appVersionName = "2.3.0";
-    private int appVersionCode = 28;
+    private String appVersionName = "2.4.0";
+    private int appVersionCode = 29;
     private String appPackageName = "dev.deskmate.client";
     private AppUpdater appUpdater;
     private UpdatePolicy.Snapshot updateSnapshot = UpdatePolicy.Snapshot.idle();

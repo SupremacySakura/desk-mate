@@ -112,8 +112,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 # ABIs are packaged.
 ABIS="${ABIS:-arm64-v8a x86_64}"
 API="${API:-26}"
-VERSION_NAME="${VERSION_NAME:-2.3.0}"
-VERSION_CODE="${VERSION_CODE:-28}"
+VERSION_NAME="${VERSION_NAME:-2.4.0}"
+VERSION_CODE="${VERSION_CODE:-29}"
 SIGN_MODE="${SIGN_MODE:-}"
 if [[ -z "$SIGN_MODE" ]]; then
   if [[ -n "${RELEASE_KEYSTORE:-}" ]]; then

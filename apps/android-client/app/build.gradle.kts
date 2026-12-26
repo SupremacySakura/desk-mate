@@ -14,8 +14,8 @@ android {
         applicationId = "dev.deskmate.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "2.3.0"
+        versionCode = 29
+        versionName = "2.4.0"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
