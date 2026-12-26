@@ -47,6 +47,7 @@ final class VibePttController {
 
     private State state = State.IDLE;
     private SwipeZone zone = SwipeZone.NORMAL;
+    private long sessionGen;
 
     private VibeCodingModel.HotkeyConfig activeHotkey;
     private boolean activeUsingPhoneMic;
@@ -55,11 +56,34 @@ final class VibePttController {
     private boolean dictationStarted;
     private boolean holdKeyDownSent;
     private boolean pendingAutoSend;
+    private boolean startDoubleTapPending;
+    private boolean stopRequestedAfterStartTap;
+    private boolean pendingCancelAfterStartTap;
+    private boolean stopDoubleTapPending;
+    private PendingStart pendingStart;
 
     private Cancellable preKeyTimer;
-    private Cancellable doubleTapTimer;
+    private Cancellable startDoubleTapTimer;
     private Cancellable tailTimer;
+    private Cancellable stopDoubleTapTimer;
     private Cancellable autoSendTimer;
+
+    private static final class PendingStart {
+        final VibeCodingModel.HotkeyConfig hotkey;
+        final boolean usingPhoneMic;
+        final int autoSendDelayMs;
+        final boolean cancelSendsEsc;
+
+        PendingStart(VibeCodingModel.HotkeyConfig hotkey,
+                     boolean usingPhoneMic,
+                     int autoSendDelayMs,
+                     boolean cancelSendsEsc) {
+            this.hotkey = hotkey;
+            this.usingPhoneMic = usingPhoneMic;
+            this.autoSendDelayMs = autoSendDelayMs;
+            this.cancelSendsEsc = cancelSendsEsc;
+        }
+    }
 
     VibePttController(Callback callback, TimerScheduler scheduler) {
         this.callback = callback;
@@ -85,11 +109,29 @@ final class VibePttController {
         if (hotkey == null) {
             return;
         }
+        // Never cut off an in-flight stop double-tap: queue the new press until it finishes.
+        if (stopDoubleTapPending) {
+            pendingStart = new PendingStart(
+                hotkey.copy(), usingPhoneMic, autoSendDelayMs, cancelSendsEsc);
+            return;
+        }
+        // If user re-presses while the start double-tap is still pending, keep it intact.
+        if (startDoubleTapPending && state == State.TAIL_HOLD) {
+            cancelTimer(tailTimer);
+            tailTimer = null;
+            stopRequestedAfterStartTap = false;
+            pendingCancelAfterStartTap = false;
+            pendingAutoSend = false;
+            zone = SwipeZone.NORMAL;
+            setState(State.HOLDING);
+            return;
+        }
         // Cleanly abort any lingering tail/auto-send timer if user starts a fresh utterance quickly.
         if (state == State.TAIL_HOLD || state == State.AUTO_SENDING) {
             cancelTimers();
+            sessionGen++;
             if (dictationStarted) {
-                stopDictationKey();
+                stopDictationKey(false);
             }
             if (activeUsingPhoneMic) {
                 callback.onSetMicMuted(true);
@@ -98,6 +140,14 @@ final class VibePttController {
             return;
         }
 
+        beginNewSession(hotkey, usingPhoneMic, autoSendDelayMs, cancelSendsEsc);
+    }
+
+    private void beginNewSession(VibeCodingModel.HotkeyConfig hotkey,
+                                 boolean usingPhoneMic,
+                                 int autoSendDelayMs,
+                                 boolean cancelSendsEsc) {
+        final long gen = ++sessionGen;
         activeHotkey = hotkey.copy();
         activeUsingPhoneMic = usingPhoneMic;
         activeAutoSendDelayMs = VibeCodingModel.clampAutoSendDelay(autoSendDelayMs);
@@ -105,19 +155,25 @@ final class VibePttController {
         dictationStarted = false;
         holdKeyDownSent = false;
         pendingAutoSend = false;
+        startDoubleTapPending = false;
+        stopRequestedAfterStartTap = false;
+        pendingCancelAfterStartTap = false;
+        stopDoubleTapPending = false;
+        pendingStart = null;
         zone = SwipeZone.NORMAL;
         setState(State.HOLDING);
 
         if (activeUsingPhoneMic) {
             callback.onSetMicMuted(false);
             preKeyTimer = scheduler.schedule(PRE_KEY_DELAY_MS, () -> {
+                if (gen != sessionGen) return;
                 preKeyTimer = null;
                 if (state == State.HOLDING || state == State.LOCKED) {
-                    fireDictationStart();
+                    fireDictationStart(gen);
                 }
             });
         } else {
-            fireDictationStart();
+            fireDictationStart(gen);
         }
     }
 
@@ -130,6 +186,10 @@ final class VibePttController {
     }
 
     void releasePress() {
+        if (pendingStart != null) {
+            pendingStart = null;
+            return;
+        }
         if (state != State.HOLDING) {
             return;
         }
@@ -162,42 +222,91 @@ final class VibePttController {
     }
 
     void abortSafety() {
+        abortSafety(true);
+    }
+
+    void abortSafety(boolean emitToggleStop) {
         final boolean wasUsingMic = activeUsingPhoneMic;
         final boolean wasHoldingKey = holdKeyDownSent;
         final boolean wasDictating = dictationStarted;
+        final boolean wasStartDoubleTapPending = startDoubleTapPending;
+        final boolean wasStopDoubleTapPending = stopDoubleTapPending;
         final VibeCodingModel.HotkeyConfig hk = activeHotkey;
+
+        sessionGen++;
         cancelTimers();
         dictationStarted = false;
         holdKeyDownSent = false;
         pendingAutoSend = false;
+        startDoubleTapPending = false;
+        stopRequestedAfterStartTap = false;
+        pendingCancelAfterStartTap = false;
+        stopDoubleTapPending = false;
+        pendingStart = null;
         zone = SwipeZone.NORMAL;
+        activeHotkey = null;
+        activeUsingPhoneMic = false;
         setState(State.IDLE);
-        if (wasHoldingKey && hk != null) {
-            callback.onKeyUp(hk.hidUsage, hk.modifiers);
-        } else if (wasDictating && hk != null
-                && hk.triggerMode != VibeCodingModel.DictationTriggerMode.HOLD) {
-            fireStopToggle(hk);
+
+        if (emitToggleStop) {
+            if (wasHoldingKey && hk != null) {
+                callback.onKeyUp(hk.hidUsage, hk.modifiers);
+            } else if (wasStopDoubleTapPending && hk != null) {
+                // First stop tap already went out; complete the second synchronously (no timers).
+                emitSingleTap(hk);
+            } else if (wasDictating && hk != null
+                    && hk.triggerMode != VibeCodingModel.DictationTriggerMode.HOLD) {
+                if (hk.triggerMode == VibeCodingModel.DictationTriggerMode.DOUBLE_TAP_TOGGLE) {
+                    if (!wasStartDoubleTapPending) {
+                        // Start double-tap already completed; emit synchronous pair (no timers).
+                        emitSingleTap(hk);
+                        emitSingleTap(hk);
+                    }
+                } else {
+                    emitSingleTap(hk);
+                }
+            }
+            callback.onReleaseAllKeys();
         }
-        callback.onReleaseAllKeys();
         if (wasUsingMic) {
             callback.onSetMicMuted(true);
         }
-        activeHotkey = null;
-        activeUsingPhoneMic = false;
     }
 
     private void cancelActiveUtterance() {
+        if (startDoubleTapPending) {
+            // Finish the pending 2nd start tap before stopping so tap count stays balanced.
+            stopRequestedAfterStartTap = true;
+            pendingCancelAfterStartTap = true;
+            pendingAutoSend = false;
+            zone = SwipeZone.NORMAL;
+            setState(State.TAIL_HOLD);
+            return;
+        }
         final boolean sendEsc = activeCancelSendsEsc;
         final boolean wasUsingMic = activeUsingPhoneMic;
-        cancelTimers();
+        cancelTimer(preKeyTimer);
+        preKeyTimer = null;
+        cancelTimer(tailTimer);
+        tailTimer = null;
+        cancelTimer(autoSendTimer);
+        autoSendTimer = null;
+        pendingAutoSend = false;
+        zone = SwipeZone.NORMAL;
+
         if (dictationStarted) {
-            stopDictationKey();
+            final boolean asyncStop = stopDictationKey(true);
+            if (asyncStop) {
+                // Wait for the 2nd stop tap to finish; emit mute + optional Esc on completion.
+                pendingCancelAfterStartTap = sendEsc;
+                setState(State.TAIL_HOLD);
+                return;
+            }
         }
+        sessionGen++;
         if (wasUsingMic) {
             callback.onSetMicMuted(true);
         }
-        zone = SwipeZone.NORMAL;
-        pendingAutoSend = false;
         setState(State.IDLE);
         if (sendEsc) {
             callback.onKeyDown(VibeCodingModel.HID_ESC, 0);
@@ -210,6 +319,7 @@ final class VibePttController {
     private void beginTailHold(boolean autoSendEnter) {
         // If user released before the 40 ms pre-key fired, cancel cleanly without sending a phantom stop.
         if (!dictationStarted) {
+            sessionGen++;
             cancelTimers();
             if (activeUsingPhoneMic) {
                 callback.onSetMicMuted(true);
@@ -221,43 +331,99 @@ final class VibePttController {
             activeUsingPhoneMic = false;
             return;
         }
-        cancelTimers();
+        if (startDoubleTapPending) {
+            // Keep startDoubleTapTimer alive so dictation receives both start taps cleanly.
+            stopRequestedAfterStartTap = true;
+            pendingCancelAfterStartTap = false;
+            pendingAutoSend = autoSendEnter;
+            zone = SwipeZone.NORMAL;
+            setState(State.TAIL_HOLD);
+            return;
+        }
+        cancelTimer(preKeyTimer);
+        preKeyTimer = null;
+        cancelTimer(tailTimer);
+        tailTimer = null;
+        cancelTimer(autoSendTimer);
+        autoSendTimer = null;
         pendingAutoSend = autoSendEnter;
         zone = SwipeZone.NORMAL;
         setState(State.TAIL_HOLD);
+        scheduleTailHold(sessionGen);
+    }
+
+    private void scheduleTailHold(long gen) {
+        cancelTimer(tailTimer);
         tailTimer = scheduler.schedule(TAIL_HOLD_DELAY_MS, () -> {
+            if (gen != sessionGen) return;
             tailTimer = null;
             if (state != State.TAIL_HOLD) {
                 return;
             }
-            stopDictationKey();
-            if (activeUsingPhoneMic) {
-                callback.onSetMicMuted(true);
-            }
-            if (pendingAutoSend) {
-                pendingAutoSend = false;
-                setState(State.AUTO_SENDING);
-                autoSendTimer = scheduler.schedule(activeAutoSendDelayMs, () -> {
-                    autoSendTimer = null;
-                    if (state != State.AUTO_SENDING) {
-                        return;
-                    }
-                    callback.onKeyDown(VibeCodingModel.HID_ENTER, 0);
-                    callback.onKeyUp(VibeCodingModel.HID_ENTER, 0);
-                    setState(State.IDLE);
-                    activeHotkey = null;
-                    activeUsingPhoneMic = false;
-                });
-            } else {
-                setState(State.IDLE);
-                activeHotkey = null;
-                activeUsingPhoneMic = false;
+            final boolean asyncStop = stopDictationKey(true);
+            if (!asyncStop) {
+                finishAfterStop(gen, false);
             }
         });
     }
 
-    private void fireDictationStart() {
-        if (activeHotkey == null || dictationStarted) {
+    private void finishAfterStop(long gen, boolean sendCancelEsc) {
+        if (gen != sessionGen) {
+            return;
+        }
+        if (activeUsingPhoneMic) {
+            callback.onSetMicMuted(true);
+        }
+        if (sendCancelEsc) {
+            pendingCancelAfterStartTap = false;
+            pendingAutoSend = false;
+            final PendingStart queued = pendingStart;
+            pendingStart = null;
+            setState(State.IDLE);
+            activeHotkey = null;
+            activeUsingPhoneMic = false;
+            callback.onKeyDown(VibeCodingModel.HID_ESC, 0);
+            callback.onKeyUp(VibeCodingModel.HID_ESC, 0);
+            if (queued != null) {
+                beginNewSession(queued.hotkey, queued.usingPhoneMic,
+                    queued.autoSendDelayMs, queued.cancelSendsEsc);
+            }
+            return;
+        }
+        final PendingStart queued = pendingStart;
+        pendingStart = null;
+        if (queued != null) {
+            pendingAutoSend = false;
+            activeHotkey = null;
+            activeUsingPhoneMic = false;
+            beginNewSession(queued.hotkey, queued.usingPhoneMic,
+                queued.autoSendDelayMs, queued.cancelSendsEsc);
+            return;
+        }
+        if (pendingAutoSend) {
+            pendingAutoSend = false;
+            setState(State.AUTO_SENDING);
+            autoSendTimer = scheduler.schedule(activeAutoSendDelayMs, () -> {
+                if (gen != sessionGen) return;
+                autoSendTimer = null;
+                if (state != State.AUTO_SENDING) {
+                    return;
+                }
+                callback.onKeyDown(VibeCodingModel.HID_ENTER, 0);
+                callback.onKeyUp(VibeCodingModel.HID_ENTER, 0);
+                setState(State.IDLE);
+                activeHotkey = null;
+                activeUsingPhoneMic = false;
+            });
+        } else {
+            setState(State.IDLE);
+            activeHotkey = null;
+            activeUsingPhoneMic = false;
+        }
+    }
+
+    private void fireDictationStart(long gen) {
+        if (gen != sessionGen || activeHotkey == null || dictationStarted) {
             return;
         }
         dictationStarted = true;
@@ -268,18 +434,47 @@ final class VibePttController {
                 callback.onKeyDown(hk.hidUsage, hk.modifiers);
                 break;
             case TAP_TOGGLE:
-                callback.onKeyDown(hk.hidUsage, hk.modifiers);
-                callback.onKeyUp(hk.hidUsage, hk.modifiers);
+                emitSingleTap(hk);
                 break;
             case DOUBLE_TAP_TOGGLE:
-                fireDoubleTap(hk);
+                emitSingleTap(hk);
+                startDoubleTapPending = true;
+                cancelTimer(startDoubleTapTimer);
+                final int usage = hk.hidUsage;
+                final int mods = hk.modifiers;
+                startDoubleTapTimer = scheduler.schedule(DOUBLE_TAP_GAP_MS, () -> {
+                    if (gen != sessionGen) return;
+                    startDoubleTapTimer = null;
+                    startDoubleTapPending = false;
+                    callback.onKeyDown(usage, mods);
+                    callback.onKeyUp(usage, mods);
+                    if (!stopRequestedAfterStartTap) {
+                        return;
+                    }
+                    stopRequestedAfterStartTap = false;
+                    if (pendingCancelAfterStartTap) {
+                        final boolean sendEsc = activeCancelSendsEsc;
+                        pendingCancelAfterStartTap = false;
+                        final boolean asyncStop = stopDictationKey(true);
+                        if (asyncStop) {
+                            pendingCancelAfterStartTap = sendEsc;
+                        } else {
+                            finishAfterStop(gen, sendEsc);
+                        }
+                    } else if (state == State.TAIL_HOLD) {
+                        scheduleTailHold(gen);
+                    }
+                });
                 break;
         }
     }
 
-    private void stopDictationKey() {
+    /**
+     * Stops dictation; returns true if an async 2nd stop double-tap timer is pending.
+     */
+    private boolean stopDictationKey(boolean allowAsyncDoubleTap) {
         if (!dictationStarted || activeHotkey == null) {
-            return;
+            return false;
         }
         final VibeCodingModel.HotkeyConfig hk = activeHotkey;
         dictationStarted = false;
@@ -288,53 +483,57 @@ final class VibePttController {
                 holdKeyDownSent = false;
                 callback.onKeyUp(hk.hidUsage, hk.modifiers);
             }
-        } else {
-            fireStopToggle(hk);
+            return false;
         }
-    }
-
-    private void fireStopToggle(VibeCodingModel.HotkeyConfig hk) {
         if (hk.triggerMode == VibeCodingModel.DictationTriggerMode.DOUBLE_TAP_TOGGLE) {
-            fireDoubleTap(hk);
-        } else {
-            callback.onKeyDown(hk.hidUsage, hk.modifiers);
-            callback.onKeyUp(hk.hidUsage, hk.modifiers);
+            emitSingleTap(hk);
+            if (!allowAsyncDoubleTap) {
+                emitSingleTap(hk);
+                return false;
+            }
+            final long gen = sessionGen;
+            stopDoubleTapPending = true;
+            cancelTimer(stopDoubleTapTimer);
+            final int usage = hk.hidUsage;
+            final int mods = hk.modifiers;
+            stopDoubleTapTimer = scheduler.schedule(DOUBLE_TAP_GAP_MS, () -> {
+                if (gen != sessionGen) return;
+                stopDoubleTapTimer = null;
+                stopDoubleTapPending = false;
+                callback.onKeyDown(usage, mods);
+                callback.onKeyUp(usage, mods);
+                final boolean sendEsc = pendingCancelAfterStartTap;
+                pendingCancelAfterStartTap = false;
+                finishAfterStop(gen, sendEsc);
+            });
+            return true;
         }
+        emitSingleTap(hk);
+        return false;
     }
 
-    private void fireDoubleTap(VibeCodingModel.HotkeyConfig hk) {
+    private void emitSingleTap(VibeCodingModel.HotkeyConfig hk) {
         callback.onKeyDown(hk.hidUsage, hk.modifiers);
         callback.onKeyUp(hk.hidUsage, hk.modifiers);
-        if (doubleTapTimer != null) {
-            doubleTapTimer.cancel();
-            doubleTapTimer = null;
+    }
+
+    private static void cancelTimer(Cancellable c) {
+        if (c != null) {
+            c.cancel();
         }
-        final int usage = hk.hidUsage;
-        final int mods = hk.modifiers;
-        doubleTapTimer = scheduler.schedule(DOUBLE_TAP_GAP_MS, () -> {
-            doubleTapTimer = null;
-            callback.onKeyDown(usage, mods);
-            callback.onKeyUp(usage, mods);
-        });
     }
 
     private void cancelTimers() {
-        if (preKeyTimer != null) {
-            preKeyTimer.cancel();
-            preKeyTimer = null;
-        }
-        if (doubleTapTimer != null) {
-            doubleTapTimer.cancel();
-            doubleTapTimer = null;
-        }
-        if (tailTimer != null) {
-            tailTimer.cancel();
-            tailTimer = null;
-        }
-        if (autoSendTimer != null) {
-            autoSendTimer.cancel();
-            autoSendTimer = null;
-        }
+        cancelTimer(preKeyTimer);
+        preKeyTimer = null;
+        cancelTimer(startDoubleTapTimer);
+        startDoubleTapTimer = null;
+        cancelTimer(tailTimer);
+        tailTimer = null;
+        cancelTimer(stopDoubleTapTimer);
+        stopDoubleTapTimer = null;
+        cancelTimer(autoSendTimer);
+        autoSendTimer = null;
     }
 
     private void setState(State next) {

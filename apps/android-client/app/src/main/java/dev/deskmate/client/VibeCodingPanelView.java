@@ -77,6 +77,7 @@ final class VibeCodingPanelView extends FrameLayout {
 
     private VibePttController.State pttState = VibePttController.State.IDLE;
     private VibePttController.SwipeZone swipeZone = VibePttController.SwipeZone.NORMAL;
+    private final VibeCodingModel.KeyComboEmitter keyEmitter;
     private final VibePttController pttController;
 
     // Reusable UI refs
@@ -117,6 +118,13 @@ final class VibeCodingPanelView extends FrameLayout {
         this.palette = palette;
         this.callbacks = callbacks;
 
+        this.keyEmitter = new VibeCodingModel.KeyComboEmitter((hidUsage, flags) -> {
+            if (nativeHandle != 0L) {
+                NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
+                    flags, 0f, 0f, 0f, 0f, hidUsage);
+            }
+        });
+
         this.pttController = new VibePttController(
             new VibePttController.Callback() {
                 @Override
@@ -143,28 +151,17 @@ final class VibeCodingPanelView extends FrameLayout {
 
                 @Override
                 public void onKeyDown(int hidUsage, int modifiers) {
-                    if (nativeHandle != 0L) {
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                            KeyboardLayout.HID_FLAG_KEY_DOWN | (modifiers & VibeCodingModel.MOD_ALL),
-                            0f, 0f, 0f, 0f, hidUsage);
-                    }
+                    keyEmitter.emitKeyDown(hidUsage, modifiers, 0);
                 }
 
                 @Override
                 public void onKeyUp(int hidUsage, int modifiers) {
-                    if (nativeHandle != 0L) {
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                            (modifiers & VibeCodingModel.MOD_ALL),
-                            0f, 0f, 0f, 0f, hidUsage);
-                    }
+                    keyEmitter.emitKeyUp(hidUsage, modifiers, 0);
                 }
 
                 @Override
                 public void onReleaseAllKeys() {
-                    if (nativeHandle != 0L) {
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-                            KeyboardLayout.HID_FLAG_RELEASE_ALL, 0f, 0f, 0f, 0f, 0);
-                    }
+                    keyEmitter.emitReleaseAll();
                 }
             },
             (delayMs, task) -> {
@@ -263,8 +260,12 @@ final class VibeCodingPanelView extends FrameLayout {
     }
 
     void abortSafety() {
+        abortSafety(true);
+    }
+
+    void abortSafety(boolean emitToggleStop) {
         cancelPendingMacroEnter();
-        pttController.abortSafety();
+        pttController.abortSafety(emitToggleStop);
         if (waveformView != null) {
             waveformView.reset();
         }
@@ -325,12 +326,7 @@ final class VibeCodingPanelView extends FrameLayout {
 
     private void sendKeyTap(int hidUsage, int modifiers) {
         if (nativeHandle == 0L) return;
-        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-            KeyboardLayout.HID_FLAG_KEY_DOWN | (modifiers & VibeCodingModel.MOD_ALL),
-            0f, 0f, 0f, 0f, hidUsage);
-        NativeBridge.sendInput(nativeHandle, KeyboardLayout.KEY_KIND, 0,
-            (modifiers & VibeCodingModel.MOD_ALL),
-            0f, 0f, 0f, 0f, hidUsage);
+        keyEmitter.emitTap(hidUsage, modifiers, keyEmitter.getActiveModifierMask());
     }
 
     private void buildLayout() {
@@ -954,20 +950,27 @@ final class VibeCodingPanelView extends FrameLayout {
     @SuppressLint("ClickableViewAccessibility")
     private final class VerticalScrollRailView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private boolean scrolling;
-        private float lastY;
-        private float virtualY = 0.5f;
+        private final VibeCodingModel.ScrollRailTracker railTracker;
 
         VerticalScrollRailView(Context context) {
             super(context);
             setBackground(StudioDrawables.card(context, palette.surface, palette.hairline, 14f, 0.8f));
+            this.railTracker = new VibeCodingModel.ScrollRailTracker(
+                dp(6f),
+                Math.max(dp(120f), 1f),
+                (kind, pointerId, flags, x, y, scrollWire) -> {
+                    if (nativeHandle != 0L) {
+                        NativeBridge.sendInput(
+                            nativeHandle, kind, pointerId, flags, x, y, 0f, 0f, scrollWire);
+                    }
+                });
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             final float w = getWidth();
             final float h = getHeight();
-            paint.setColor(scrolling ? palette.accent : palette.inkMuted);
+            paint.setColor(railTracker.isEngaged() ? palette.accent : palette.inkMuted);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(1.6f));
             paint.setStrokeCap(Paint.Cap.ROUND);
@@ -987,70 +990,35 @@ final class VibeCodingPanelView extends FrameLayout {
         public boolean onTouchEvent(MotionEvent e) {
             if (nativeHandle == 0L) return true;
             final int scrollWire = UiModels.encodeTrackpadScrollSpeedForWire(trackpadScrollSpeed);
-            final int twoFingerFlags = KeyboardLayout.TP_FLAG_SURFACE
-                | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                | KeyboardLayout.TP_FLAG_FRAME_COMMIT
-                | (2 << KeyboardLayout.TP_FLAG_COUNT_SHIFT);
-            final int oneFingerUpFlags = KeyboardLayout.TP_FLAG_SURFACE
-                | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                | KeyboardLayout.TP_FLAG_FRAME_COMMIT;
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     getParent().requestDisallowInterceptTouchEvent(true);
-                    scrolling = true;
-                    lastY = e.getY();
-                    virtualY = 0.5f;
-                    NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_DOWN, 90,
-                        KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                            | (2 << KeyboardLayout.TP_FLAG_COUNT_SHIFT),
-                        0.45f, virtualY, 0f, 0f, scrollWire);
-                    NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_DOWN, 91,
-                        twoFingerFlags, 0.55f, virtualY, 0f, 0f, scrollWire);
-                    invalidate();
+                    railTracker.onDown(e.getY());
                     return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (!scrolling) return true;
-                    final float dy = e.getY() - lastY;
-                    lastY = e.getY();
-                    virtualY += dy / Math.max(dp(120f), 1f) * 0.45f;
-                    if (virtualY < 0.08f || virtualY > 0.92f) {
-                        // Re-anchor virtual contacts seamlessly to allow continuous long scrolling.
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_UP, 90,
-                            KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                                | (1 << KeyboardLayout.TP_FLAG_COUNT_SHIFT),
-                            0.45f, Math.max(0.05f, Math.min(0.95f, virtualY)), 0f, 0f, scrollWire);
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_UP, 91,
-                            oneFingerUpFlags, 0.55f, Math.max(0.05f, Math.min(0.95f, virtualY)), 0f, 0f, scrollWire);
-                        virtualY = 0.5f;
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_DOWN, 90,
-                            KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                                | (2 << KeyboardLayout.TP_FLAG_COUNT_SHIFT),
-                            0.45f, virtualY, 0f, 0f, scrollWire);
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_DOWN, 91,
-                            twoFingerFlags, 0.55f, virtualY, 0f, 0f, scrollWire);
-                    } else {
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_MOVE, 90,
-                            KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                                | (2 << KeyboardLayout.TP_FLAG_COUNT_SHIFT),
-                            0.45f, virtualY, 0f, 0f, scrollWire);
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_MOVE, 91,
-                            twoFingerFlags, 0.55f, virtualY, 0f, 0f, scrollWire);
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (scrolling) {
-                        scrolling = false;
-                        final float clampedY = Math.max(0.05f, Math.min(0.95f, virtualY));
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_UP, 90,
-                            KeyboardLayout.TP_FLAG_SURFACE | KeyboardLayout.TP_FLAG_MULTI_TOUCH
-                                | (1 << KeyboardLayout.TP_FLAG_COUNT_SHIFT),
-                            0.45f, clampedY, 0f, 0f, scrollWire);
-                        NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_UP, 91,
-                            oneFingerUpFlags, 0.55f, clampedY, 0f, 0f, scrollWire);
+                case MotionEvent.ACTION_MOVE: {
+                    final boolean wasEngaged = railTracker.isEngaged();
+                    railTracker.onMove(e.getY(), scrollWire);
+                    if (!wasEngaged && railTracker.isEngaged()) {
                         invalidate();
                     }
                     return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    final boolean wasEngaged = railTracker.isEngaged();
+                    railTracker.onUp(scrollWire);
+                    if (wasEngaged) {
+                        invalidate();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL: {
+                    final boolean wasEngaged = railTracker.isEngaged();
+                    railTracker.onCancel(scrollWire);
+                    if (wasEngaged) {
+                        invalidate();
+                    }
+                    return true;
+                }
                 default:
                     return true;
             }

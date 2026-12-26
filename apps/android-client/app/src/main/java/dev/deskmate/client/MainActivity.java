@@ -821,13 +821,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         });
 
-        lanNsdDiscovery = new LanNsdDiscovery(this, hosts -> handler.post(() -> {
-            lanNsdHosts.clear();
-            if (hosts != null) {
-                lanNsdHosts.addAll(hosts);
+        lanNsdDiscovery = new LanNsdDiscovery(this, new LanNsdDiscovery.Listener() {
+            @Override
+            public void onHostsUpdated(List<LanClientPolicy.LanHostEntry> hosts) {
+                handler.post(() -> {
+                    lanNsdHosts.clear();
+                    if (lanNsdDiscovery != null) {
+                        lanNsdHosts.addAll(lanNsdDiscovery.currentHosts());
+                    }
+                    rebuildMergedLanHosts();
+                });
             }
-            rebuildMergedLanHosts();
-        }));
+
+            @Override
+            public void onHostLost(LanClientPolicy.LanHostEntry lostHost) {
+                if (lostHost == null) {
+                    return;
+                }
+                handler.post(() -> evictStaleLanHost(lostHost.ip, lostHost.fingerprint));
+            }
+        });
         lanNsdDiscovery.start();
         refreshLanHosts();
 
@@ -1957,7 +1970,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     fps = 0;
                     rxFps = 0;
                     if (keyboardTrackpadView != null) {
-                        keyboardTrackpadView.abortVibeSafety();
+                        keyboardTrackpadView.abortVibeSafety(false);
                         stopVibeMicStandby();
                         vibeMicStartFailed = false;
                         keyboardTrackpadView.releaseAllTouchBarModifiers();
@@ -4955,7 +4968,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     }
                 });
             }
-        });
+        }, (errorCode, reason) -> handler.post(() -> {
+            if (micActive) {
+                stopLocalMicCapture(true);
+                updateDisplayHudState();
+                lastStructureKey = "";
+                showToast("麦克风采集异常，已停止录音");
+            }
+        }));
         if (!startedOk) {
             NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             micGate.onCaptureStopped();
@@ -5044,7 +5064,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (handle != 0L && vibeMicStandbyActive) {
                 NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
             }
-        });
+        }, (errorCode, reason) -> handler.post(() -> {
+            if (vibeMicStandbyActive) {
+                vibeMicStandbyActive = false;
+                vibeMicStandbyStartedAtMs = 0L;
+                vibeMicStartFailed = true;
+                micMuted = true;
+                if (nativeHandle != 0L) {
+                    NativeBridge.requestMicHotStandby(nativeHandle, false);
+                }
+                showToast("手机麦克风采集异常，已切换为仅发听写热键");
+                updateKeyboardViewState();
+            }
+        }));
         if (!startedOk) {
             vibeMicStartFailed = true;
             showToast("手机麦克风启动失败，已切换为仅发听写热键");

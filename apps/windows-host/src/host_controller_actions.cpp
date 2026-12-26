@@ -342,14 +342,120 @@ void HostController::set_audio_mute_host(bool muted) {
   sync_audio_capture();
 }
 
+HostController::MicAcquireResult HostController::acquire_mic_ownership_for_link(
+    const std::shared_ptr<LinkChannel>& ch,
+    const deskmate::protocol::MicControlMessage& control_msg,
+    bool skip_if_lan_silenced) {
+  MicAcquireResult result;
+  if (ch == nullptr || ch->session == nullptr) {
+    return result;
+  }
+  if (skip_if_lan_silenced && ch->session->is_lan_silenced()) {
+    result.skipped_silenced = true;
+    return result;
+  }
+
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  if (skip_if_lan_silenced && ch->session->is_lan_silenced()) {
+    result.skipped_silenced = true;
+    return result;
+  }
+
+  std::string start_err;
+  if (!virtual_mic_.start(&start_err)) {
+    ch->mic_enabled.store(false, std::memory_order_release);
+    result.start_error = std::move(start_err);
+    return result;
+  }
+
+  const std::uint64_t prev_id =
+      active_mic_link_id_.load(std::memory_order_acquire);
+  std::shared_ptr<LinkChannel> previous;
+  {
+    std::lock_guard lock(mutex_);
+    result.auto_switch_default_input =
+        auto_switch_default_input_for_virtual_mic_;
+    if (prev_id != 0 && prev_id != ch->link_id) {
+      if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
+        previous = pit->second;
+      }
+    }
+  }
+
+  if (previous != nullptr) {
+    previous->mic_enabled.store(false, std::memory_order_release);
+    previous->mic_muted.store(false, std::memory_order_release);
+    previous->mic_rms_level.store(0.0F, std::memory_order_release);
+    if (previous->session != nullptr) {
+      deskmate::protocol::MicControlMessage stop_prev{};
+      stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
+      (void)previous->session->send_mic_control(stop_prev);
+    }
+    result.preempted = previous;
+  }
+
+  active_mic_link_id_.store(ch->link_id, std::memory_order_release);
+  result.generation = ++mic_owner_gen_;
+  ch->mic_enabled.store(true, std::memory_order_release);
+  ch->mic_muted.store(false, std::memory_order_release);
+  ch->mic_permission_denied.store(false, std::memory_order_release);
+  ch->mic_rms_level.store(0.0F, std::memory_order_release);
+  (void)ch->session->send_mic_control(control_msg);
+  result.active_device_name = virtual_mic_.active_device_name();
+  result.acquired = true;
+  return result;
+}
+
+void HostController::release_mic_ownership_for_link(
+    const std::shared_ptr<LinkChannel>& ch) {
+  if (ch == nullptr) {
+    return;
+  }
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  ch->mic_enabled.store(false, std::memory_order_release);
+  ch->mic_muted.store(false, std::memory_order_release);
+  ch->mic_rms_level.store(0.0F, std::memory_order_release);
+  if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
+    active_mic_link_id_.store(0, std::memory_order_release);
+    ++mic_owner_gen_;
+    virtual_mic_.stop();
+  }
+}
+
+void HostController::clear_all_mic_ownership(bool reset_channels) {
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  active_mic_link_id_.store(0, std::memory_order_release);
+  ++mic_owner_gen_;
+  virtual_mic_.stop();
+  if (reset_channels) {
+    std::lock_guard lock(mutex_);
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      ch->mic_enabled.store(false, std::memory_order_release);
+      ch->mic_muted.store(false, std::memory_order_release);
+      ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    }
+  }
+}
+
+bool HostController::is_mic_owner_current(std::uint64_t link_id,
+                                          std::uint64_t generation) const {
+  std::lock_guard mic_lock(mic_owner_mutex_);
+  return active_mic_link_id_.load(std::memory_order_acquire) == link_id &&
+         mic_owner_gen_ == generation;
+}
+
 void HostController::set_auto_switch_default_input_for_virtual_mic(
     bool enabled) {
-  bool mic_active = false;
   {
     std::lock_guard lock(mutex_);
     auto_switch_default_input_for_virtual_mic_ = enabled;
     store_.prefs().auto_switch_default_input_for_virtual_mic = enabled;
     store_.save();
+  }
+  bool mic_active = false;
+  {
+    std::lock_guard mic_lock(mic_owner_mutex_);
     mic_active = (active_mic_link_id_.load(std::memory_order_acquire) != 0) &&
                  virtual_mic_.running();
   }
@@ -377,7 +483,6 @@ void HostController::refresh_virtual_mic_driver() {
 
 void HostController::toggle_link_mic(std::uint64_t link_id) {
   std::shared_ptr<LinkChannel> target;
-  std::shared_ptr<LinkChannel> previous;
   bool currently_enabled = false;
   bool has_driver = false;
   {
@@ -389,26 +494,13 @@ void HostController::toggle_link_mic(std::uint64_t link_id) {
     target = it->second;
     currently_enabled = target->mic_enabled.load(std::memory_order_acquire);
     has_driver = vbcable_installed_;
-    const std::uint64_t prev_id =
-        active_mic_link_id_.load(std::memory_order_acquire);
-    if (prev_id != 0 && prev_id != link_id) {
-      if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
-        previous = pit->second;
-      }
-    }
   }
   if (target == nullptr || target->session == nullptr) {
     return;
   }
 
   if (currently_enabled) {
-    target->mic_enabled.store(false, std::memory_order_release);
-    target->mic_muted.store(false, std::memory_order_release);
-    target->mic_rms_level.store(0.0F, std::memory_order_release);
-    if (active_mic_link_id_.load(std::memory_order_acquire) == link_id) {
-      active_mic_link_id_.store(0, std::memory_order_release);
-      virtual_mic_.stop();
-    }
+    release_mic_ownership_for_link(target);
     deskmate::protocol::MicControlMessage stop_msg{};
     stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
     (void)target->session->send_mic_control(stop_msg);
@@ -435,59 +527,43 @@ void HostController::toggle_link_mic(std::uint64_t link_id) {
     return;
   }
 
-  if (previous != nullptr) {
-    previous->mic_enabled.store(false, std::memory_order_release);
-    previous->mic_muted.store(false, std::memory_order_release);
-    previous->mic_rms_level.store(0.0F, std::memory_order_release);
-    if (previous->session != nullptr) {
-      deskmate::protocol::MicControlMessage stop_prev{};
-      stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
-      (void)previous->session->send_mic_control(stop_prev);
-      {
-        std::lock_guard wlock(previous->wake_mutex);
-        previous->wakeup = true;
-      }
-      wake_channel(previous);
-    }
-  }
-
-  std::string start_err;
-  if (!virtual_mic_.start(&start_err)) {
-    show_clipboard_toast(
-        start_err.empty() ? "启动 VB-Cable 虚拟麦克风失败" : start_err, true);
-    append_log("[mic] 启动 VB-Cable 失败: " + start_err);
-    return;
-  }
-
-  bool auto_switch = true;
-  {
-    std::lock_guard lock(mutex_);
-    auto_switch = auto_switch_default_input_for_virtual_mic_;
-  }
-
-  active_mic_link_id_.store(link_id, std::memory_order_release);
-  target->mic_enabled.store(true, std::memory_order_release);
-  target->mic_muted.store(false, std::memory_order_release);
-  target->mic_permission_denied.store(false, std::memory_order_release);
-  target->mic_rms_level.store(0.0F, std::memory_order_release);
-  std::string switch_log;
-  virtual_mic_.sync_default_input(true, auto_switch, &switch_log);
-  if (!switch_log.empty()) {
-    append_log("[mic] " + switch_log);
-  }
   deskmate::protocol::MicControlMessage start_msg{};
   start_msg.command = deskmate::protocol::MicControlCommand::Start;
   start_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
   start_msg.channels = deskmate::protocol::kDefaultMicChannels;
   start_msg.flags = deskmate::protocol::kMicControlFlagAecNsEnabled;
-  (void)target->session->send_mic_control(start_msg);
+  const MicAcquireResult acq =
+      acquire_mic_ownership_for_link(target, start_msg, false);
+  if (acq.preempted != nullptr) {
+    {
+      std::lock_guard wlock(acq.preempted->wake_mutex);
+      acq.preempted->wakeup = true;
+    }
+    wake_channel(acq.preempted);
+  }
+  if (!acq.acquired) {
+    show_clipboard_toast(
+        acq.start_error.empty() ? "启动 VB-Cable 虚拟麦克风失败"
+                                : acq.start_error,
+        true);
+    append_log("[mic] 启动 VB-Cable 失败: " + acq.start_error);
+    return;
+  }
+  if (is_mic_owner_current(link_id, acq.generation)) {
+    std::string switch_log;
+    virtual_mic_.sync_default_input(true, acq.auto_switch_default_input,
+                                    &switch_log);
+    if (!switch_log.empty()) {
+      append_log("[mic] " + switch_log);
+    }
+  }
   {
     std::lock_guard wlock(target->wake_mutex);
     target->wakeup = true;
   }
   wake_channel(target);
   append_log("[link " + std::to_string(link_id) +
-             "] 已开启设备麦克风 -> " + virtual_mic_.active_device_name());
+             "] 已开启设备麦克风 -> " + acq.active_device_name);
 }
 
 void HostController::set_touch_input_mode(TouchInputMode mode) {
@@ -2113,17 +2189,7 @@ void HostController::handle_host_event(deskmate::protocol::HostEvent event) {
     }
     notify_device_change();
     stop_audio_capture();
-    active_mic_link_id_.store(0, std::memory_order_release);
-    virtual_mic_.stop();
-    {
-      std::lock_guard lock(mutex_);
-      for (auto& [id, ch] : channels_) {
-        (void)id;
-        ch->mic_enabled.store(false, std::memory_order_release);
-        ch->mic_muted.store(false, std::memory_order_release);
-        ch->mic_rms_level.store(0.0F, std::memory_order_release);
-      }
-    }
+    clear_all_mic_ownership(true);
   }
   std::vector<std::shared_ptr<LinkChannel>> list;
   {

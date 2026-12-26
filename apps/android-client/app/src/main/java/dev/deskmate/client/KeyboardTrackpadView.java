@@ -218,8 +218,12 @@ final class KeyboardTrackpadView extends FrameLayout {
     }
 
     void abortVibeSafety() {
+        abortVibeSafety(true);
+    }
+
+    void abortVibeSafety(boolean emitToggleStop) {
         if (vibePanel != null) {
-            vibePanel.abortSafety();
+            vibePanel.abortSafety(emitToggleStop);
         }
     }
 

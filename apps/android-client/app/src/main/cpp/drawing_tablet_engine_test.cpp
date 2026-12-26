@@ -1058,11 +1058,80 @@ void test_live_engine_mic_hot_standby_and_driver_fallback() {
   ::close(sv[1]);
 }
 
+void test_touch_snapshot_queue_bounded_whole_frames() {
+  deskmate::android::ClientEngine engine;
+  engine.set_viewport(1200, 800);
+  engine.set_touch_enabled(true);
+
+  const std::array<deskmate::platform::TouchSample, 2> down{{
+      {1, 200.0F, 200.0F, true},
+      {2, 400.0F, 200.0F, true},
+  }};
+  engine.touch_snapshot(down, false, true);
+
+  for (int i = 0; i < 1000; ++i) {
+    const float offset = static_cast<float>(i % 200);
+    const std::array<deskmate::platform::TouchSample, 2> move{{
+        {1, 200.0F + offset, 200.0F, true},
+        {2, 400.0F + offset, 200.0F, true},
+    }};
+    engine.touch_snapshot(move, false, true);
+  }
+
+  // Terminal Up frame must be preserved while keeping queue bounded <= 256.
+  engine.touch_snapshot({}, false, true);
+  const auto up_state = engine.input_queue_debug_state();
+  CHECK(up_state.events.size() <= 256U);
+  CHECK(up_state.events.size() == up_state.seqs.size());
+  CHECK(!up_state.events.empty());
+  // Every multi-touch frame must end cleanly on kInputFlagFrameCommit.
+  for (std::size_t i = 0; i < up_state.events.size(); ++i) {
+    const auto& ev = up_state.events[i];
+    if ((ev.flags & deskmate::protocol::kInputFlagMultiTouchFrame) != 0U) {
+      std::size_t j = i;
+      bool saw_commit = false;
+      while (j < up_state.events.size()) {
+        if ((up_state.events[j].flags &
+             deskmate::protocol::kInputFlagFrameCommit) != 0U) {
+          saw_commit = true;
+          break;
+        }
+        ++j;
+      }
+      CHECK(saw_commit);
+      i = j;
+    }
+  }
+  CHECK(up_state.events.front().kind == deskmate::protocol::InputKind::TouchDown);
+  CHECK(up_state.events.back().kind == deskmate::protocol::InputKind::TouchUp);
+
+  // Also verify touch_cancel() terminal frame preservation under overflow.
+  engine.touch_snapshot(down, false, true);
+  for (int i = 0; i < 1000; ++i) {
+    const float offset = static_cast<float>(i % 200);
+    const std::array<deskmate::platform::TouchSample, 2> move{{
+        {1, 200.0F + offset, 250.0F, true},
+        {2, 400.0F + offset, 250.0F, true},
+    }};
+    engine.touch_snapshot(move, false, true);
+  }
+  engine.touch_cancel();
+  const auto cancel_state = engine.input_queue_debug_state();
+  CHECK(cancel_state.events.size() <= 256U);
+  CHECK(cancel_state.events.size() == cancel_state.seqs.size());
+  CHECK(!cancel_state.events.empty());
+  CHECK(cancel_state.events.back().kind ==
+        deskmate::protocol::InputKind::TouchCancel);
+  CHECK((cancel_state.events.back().flags &
+         deskmate::protocol::kInputFlagFrameCommit) != 0U);
+}
+
 }  // namespace
 
 int main() {
   test_work_mode_validation();
   test_pen_queue_overflow_accounting();
+  test_touch_snapshot_queue_bounded_whole_frames();
   test_diagnostic_bitrate_separation_and_reset();
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();

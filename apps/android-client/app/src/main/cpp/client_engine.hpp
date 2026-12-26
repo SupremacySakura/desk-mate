@@ -128,6 +128,12 @@ class ClientEngine {
   void touch_up(int pointer_id, float x, float y);
   void touch_cancel();
 
+  struct InputQueueDebugState {
+    std::vector<deskmate::protocol::InputEvent> events;
+    std::vector<std::uint64_t> seqs;
+  };
+  [[nodiscard]] InputQueueDebugState input_queue_debug_state() const;
+
   struct Snapshot {
     std::string state{"idle"};
     std::string failure;

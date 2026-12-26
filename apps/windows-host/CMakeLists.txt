@@ -84,7 +84,20 @@ if(MSVC)
     target_compile_options(deskmate_windows_link PRIVATE /utf-8)
 endif()
 
-find_path(LIBUSB_INCLUDE_DIR libusb.h PATH_SUFFIXES libusb-1.0)
+find_path(LIBUSB_INCLUDE_DIR NAMES libusb-1.0/libusb.h)
+# Backward compatibility: if a caller manually passes
+# -DLIBUSB_INCLUDE_DIR=.../include/libusb-1.0 (where libusb.h sits directly
+# inside the directory), normalize to its parent include root so
+# `#include <libusb-1.0/libusb.h>` resolves cleanly.
+if(LIBUSB_INCLUDE_DIR
+   AND NOT EXISTS "${LIBUSB_INCLUDE_DIR}/libusb-1.0/libusb.h"
+   AND EXISTS "${LIBUSB_INCLUDE_DIR}/libusb.h")
+    get_filename_component(_deskmate_libusb_parent "${LIBUSB_INCLUDE_DIR}" DIRECTORY)
+    if(EXISTS "${_deskmate_libusb_parent}/libusb-1.0/libusb.h")
+        set(LIBUSB_INCLUDE_DIR "${_deskmate_libusb_parent}")
+    endif()
+    unset(_deskmate_libusb_parent)
+endif()
 find_library(LIBUSB_LIBRARY NAMES libusb-1.0 usb-1.0)
 
 if(LIBUSB_INCLUDE_DIR AND LIBUSB_LIBRARY)
@@ -192,6 +205,10 @@ if(WIN32)
     set_target_properties(DeskMateHost PROPERTIES OUTPUT_NAME "桌伴副屏")
 endif()
 
+# deskmate-windows-contract-tests compiles the non-Win32 mockable
+# HostController harness and omits Win32 system libraries (D2D/DXGI/MF/WASAPI),
+# so native WIN32/MSVC builds run apps/common/tests via CTest while macOS and
+# Linux builds also register and run this suite.
 if(DESKMATE_BUILD_PLATFORM_TESTS AND NOT WIN32)
     add_subdirectory(tests)
 endif()

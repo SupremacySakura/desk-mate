@@ -99,7 +99,7 @@ export struct KeyboardTrackpadView {
   @Prop padRight: number = 16;
   @Prop padTop: number = 6;
   @Prop padBottom: number = 8;
-  @Prop reconnectState: string = 'connected';
+  @Prop @Watch('onReconnectStateChanged') reconnectState: string = 'connected';
   @Prop reconnectAttempt: number = 0;
   @Prop reconnectMaxAttempts: number = 5;
   @Prop reconnectToken: number = 0;
@@ -224,6 +224,12 @@ export struct KeyboardTrackpadView {
   private onExternalReleaseModifiers(): void {
     this.localReleaseModifiersToken += 1;
     this.vibeAbortToken += 1;
+  }
+
+  private onReconnectStateChanged(): void {
+    if (this.reconnectState !== 'connected') {
+      this.vibeAbortToken += 1;
+    }
   }
 
   private onDismissModalTokenChanged(): void {
@@ -920,6 +926,7 @@ export struct KeyboardTrackpadView {
               micActive: this.micActive,
               config: this.vibeConfig,
               abortToken: this.vibeAbortToken,
+              connected: this.reconnectState === 'connected',
               onOpenEditor: (profileId: string) => {
                 this.openVibeEditor(profileId);
               },

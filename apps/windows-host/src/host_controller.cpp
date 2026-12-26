@@ -367,8 +367,7 @@ void HostController::start_service_internal() {
 void HostController::stop_service_internal() {
   stop_lan_services();
   stop_audio_capture();
-  active_mic_link_id_.store(0, std::memory_order_release);
-  virtual_mic_.stop();
+  clear_all_mic_ownership(false);
   invalidate_vdd_status();
   discovery_stop_.store(true, std::memory_order_release);
   {
@@ -859,13 +858,7 @@ HostUiState HostController::snapshot_ui_state() {
     item.refresh_hz = m.refresh_hz;
     topo.push_back(std::move(item));
   }
-  std::sort(topo.begin(), topo.end(),
-            [](const TopologyDisplayItem& a, const TopologyDisplayItem& b) {
-              if (a.is_primary != b.is_primary) return a.is_primary;
-              if (std::abs(a.x - b.x) > 8.0) return a.x < b.x;
-              if (std::abs(a.y - b.y) > 8.0) return a.y < b.y;
-              return a.id < b.id;
-            });
+  sort_topology_displays(topo);
   for (std::size_t i = 0; i < topo.size(); ++i) {
     topo[i].index_number = static_cast<int>(i + 1);
   }

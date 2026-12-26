@@ -75,6 +75,7 @@ struct VirtualDisplayManagerTestAccess {
 struct HostControllerDisplayTestAccess {
   using Channel = HostController::LinkChannel;
   using Operations = HostController::DisplayOperations;
+  using MicAcquireResult = HostController::MicAcquireResult;
 
   static void setup(HostController& controller, Operations ops,
                     const VirtualDisplayManagerTestAccess::DriverHooks& driver) {
@@ -111,6 +112,32 @@ struct HostControllerDisplayTestAccess {
     controller.auto_virtual_display_ = false;
     controller.selected_monitor_ = monitor.handle;
     controller.manual_monitor_selection_ = monitor;
+  }
+
+  static HostController::MicAcquireResult acquire_mic(
+      HostController& controller, const std::shared_ptr<Channel>& ch,
+      const deskmate::protocol::MicControlMessage& msg) {
+    return controller.acquire_mic_ownership_for_link(ch, msg, true);
+  }
+
+  static void release_mic(HostController& controller,
+                          const std::shared_ptr<Channel>& ch) {
+    controller.release_mic_ownership_for_link(ch);
+  }
+
+  static std::uint64_t active_mic_link_id(const HostController& controller) {
+    return controller.active_mic_link_id_.load(std::memory_order_acquire);
+  }
+
+  static std::uint64_t mic_owner_gen(const HostController& controller) {
+    std::lock_guard lock(controller.mic_owner_mutex_);
+    return controller.mic_owner_gen_;
+  }
+
+  static bool is_mic_owner_current(const HostController& controller,
+                                   std::uint64_t link_id,
+                                   std::uint64_t gen) {
+    return controller.is_mic_owner_current(link_id, gen);
   }
 };
 #endif
@@ -16077,6 +16104,221 @@ void test_session_link_audio_flush_and_pending_encrypted_tx() {
   host_link.stop();
 }
 
+void test_topology_sort_strict_weak_ordering_all_permutations() {
+  using deskmate::windows::sort_topology_displays;
+  using deskmate::windows::TopologyDisplayItem;
+
+  auto make_item = [](std::uint32_t id, double x, double y, bool primary) {
+    TopologyDisplayItem item;
+    item.id = id;
+    item.x = x;
+    item.y = y;
+    item.width = 1920;
+    item.height = 1080;
+    item.is_primary = primary;
+    return item;
+  };
+
+  auto extract_ids = [](const std::vector<TopologyDisplayItem>& items) {
+    std::vector<std::uint32_t> ids;
+    ids.reserve(items.size());
+    for (const auto& item : items) {
+      ids.push_back(item.id);
+    }
+    return ids;
+  };
+
+  // Regression: A(0,2160), B(6,1080), C(12,0) previously violated strict weak
+  // ordering under pairwise |a.x - b.x| <= 8. Every one of the 3! = 6 input
+  // permutations must yield the exact same deterministic order: [B, A, C].
+  {
+    std::vector<TopologyDisplayItem> items = {
+        make_item(1, 0.0, 2160.0, false),
+        make_item(2, 6.0, 1080.0, false),
+        make_item(3, 12.0, 0.0, false),
+    };
+    std::sort(items.begin(), items.end(),
+              [](const auto& a, const auto& b) { return a.id < b.id; });
+    std::size_t perm_count = 0;
+    const std::vector<std::uint32_t> expected{2, 1, 3};
+    do {
+      auto copy = items;
+      sort_topology_displays(copy);
+      CHECK(extract_ids(copy) == expected);
+      ++perm_count;
+    } while (std::next_permutation(
+        items.begin(), items.end(),
+        [](const auto& a, const auto& b) { return a.id < b.id; }));
+    CHECK(perm_count == 6);
+  }
+
+  // 4-monitor layout (primary + 3 chained non-primary displays within 8px
+  // pairwise spacing): all 4! = 24 permutations must produce [primary, B, A, C].
+  {
+    std::vector<TopologyDisplayItem> items = {
+        make_item(10, 0.0, 2160.0, false),
+        make_item(20, 6.0, 1080.0, false),
+        make_item(30, 12.0, 0.0, false),
+        make_item(40, 2000.0, 0.0, true),
+    };
+    std::sort(items.begin(), items.end(),
+              [](const auto& a, const auto& b) { return a.id < b.id; });
+    std::size_t perm_count = 0;
+    const std::vector<std::uint32_t> expected{40, 20, 10, 30};
+    do {
+      auto copy = items;
+      sort_topology_displays(copy);
+      CHECK(extract_ids(copy) == expected);
+      ++perm_count;
+    } while (std::next_permutation(
+        items.begin(), items.end(),
+        [](const auto& a, const auto& b) { return a.id < b.id; }));
+    CHECK(perm_count == 24);
+  }
+}
+
+#ifndef _WIN32
+void test_concurrent_mic_start_preemption_single_owner() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+
+  class RecordingMicSession final : public LinkSession {
+   public:
+    explicit RecordingMicSession(std::uint64_t id) : id_(id) {}
+    std::uint64_t id() const override { return id_; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override { return SessionState::Streaming; }
+    std::string negotiated_summary() const override { return {}; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      return std::nullopt;
+    }
+    WorkMode work_mode() const override { return WorkMode::ExtendedDisplay; }
+    void pump() override {}
+    void stop() override {}
+    bool send_mic_control(MicControlMessage msg) override {
+      std::lock_guard lock(mu_);
+      sent_.push_back(msg);
+      return true;
+    }
+
+    std::vector<MicControlMessage> take_sent() {
+      std::lock_guard lock(mu_);
+      std::vector<MicControlMessage> out;
+      out.swap(sent_);
+      return out;
+    }
+
+   private:
+    std::uint64_t id_{0};
+    deskmate::platform::AoaIdentity identity_;
+    std::mutex mu_;
+    std::vector<MicControlMessage> sent_;
+  };
+
+  HostController controller;
+  constexpr std::size_t kDeviceCount = 4;
+  std::vector<std::shared_ptr<HostControllerDisplayTestAccess::Channel>>
+      channels;
+  std::vector<std::shared_ptr<RecordingMicSession>> sessions;
+  for (std::size_t i = 0; i < kDeviceCount; ++i) {
+    auto ch = std::make_shared<HostControllerDisplayTestAccess::Channel>();
+    ch->link_id = static_cast<std::uint64_t>(i + 1);
+    auto sess = std::make_shared<RecordingMicSession>(ch->link_id);
+    ch->session = sess;
+    HostControllerDisplayTestAccess::add(controller, ch);
+    channels.push_back(ch);
+    sessions.push_back(sess);
+  }
+
+  std::uint64_t prev_gen =
+      HostControllerDisplayTestAccess::mic_owner_gen(controller);
+  for (int round = 0; round < 50; ++round) {
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    bool go = false;
+    std::vector<std::thread> racers;
+    std::vector<HostControllerDisplayTestAccess::MicAcquireResult> results(
+        kDeviceCount);
+
+    for (std::size_t i = 0; i < kDeviceCount; ++i) {
+      racers.emplace_back([&, i] {
+        MicControlMessage ack{};
+        ack.command = MicControlCommand::StatusReport;
+        ack.flags = kMicControlFlagAck;
+        ack.channels = kDefaultMicChannels;
+        ack.sample_rate_hz = kDefaultMicSampleRateHz;
+        {
+          std::unique_lock lk(start_mu);
+          start_cv.wait(lk, [&] { return go; });
+        }
+        results[i] = HostControllerDisplayTestAccess::acquire_mic(
+            controller, channels[i], ack);
+      });
+    }
+    {
+      std::lock_guard lk(start_mu);
+      go = true;
+    }
+    start_cv.notify_all();
+    for (auto& t : racers) {
+      t.join();
+    }
+
+    const std::uint64_t active_id =
+        HostControllerDisplayTestAccess::active_mic_link_id(controller);
+    const std::uint64_t cur_gen =
+        HostControllerDisplayTestAccess::mic_owner_gen(controller);
+    CHECK(active_id >= 1 && active_id <= kDeviceCount);
+    CHECK(cur_gen == prev_gen + kDeviceCount);
+    prev_gen = cur_gen;
+
+    int enabled_count = 0;
+    for (std::size_t i = 0; i < kDeviceCount; ++i) {
+      CHECK(results[i].acquired);
+      const bool enabled = channels[i]->mic_enabled.load(std::memory_order_acquire);
+      if (enabled) {
+        ++enabled_count;
+        CHECK(channels[i]->link_id == active_id);
+        CHECK(HostControllerDisplayTestAccess::is_mic_owner_current(
+            controller, channels[i]->link_id, results[i].generation));
+      } else {
+        CHECK(channels[i]->link_id != active_id);
+        CHECK(!HostControllerDisplayTestAccess::is_mic_owner_current(
+            controller, channels[i]->link_id, results[i].generation));
+      }
+
+      const auto sent = sessions[i]->take_sent();
+      CHECK(!sent.empty());
+      if (channels[i]->link_id == active_id) {
+        CHECK(sent.back().command == MicControlCommand::StatusReport);
+        CHECK((sent.back().flags & kMicControlFlagAck) != 0);
+      } else {
+        // Any preempted device that received an Ack must end with Stop.
+        CHECK(sent.back().command == MicControlCommand::Stop);
+      }
+    }
+    CHECK(enabled_count == 1);
+
+    // Clear ownership cleanly before next round so initial claim is also raced.
+    HostControllerDisplayTestAccess::release_mic(
+        controller, channels[static_cast<std::size_t>(active_id - 1)]);
+    CHECK(HostControllerDisplayTestAccess::active_mic_link_id(controller) == 0);
+    ++prev_gen;
+    for (const auto& ch : channels) {
+      CHECK(!ch->mic_enabled.load(std::memory_order_acquire));
+    }
+  }
+}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -16212,6 +16454,10 @@ int main(int argc, char** argv) {
   test_windows_update_scheduler_skip_and_notifications();
   test_audio_capture_5ms_packetizer_and_resampler();
   test_session_link_audio_flush_and_pending_encrypted_tx();
+  test_topology_sort_strict_weak_ordering_all_permutations();
+#ifndef _WIN32
+  test_concurrent_mic_start_preemption_single_owner();
+#endif
 
   if (failures != 0) {
     return 1;

@@ -357,6 +357,23 @@ class HostController {
   void stop_capture_for_channel_locked(const std::shared_ptr<LinkChannel>& ch);
   void sync_audio_capture();
   void stop_audio_capture();
+  struct MicAcquireResult {
+    bool acquired{false};
+    std::uint64_t generation{0};
+    bool auto_switch_default_input{true};
+    bool skipped_silenced{false};
+    std::string start_error;
+    std::string active_device_name;
+    std::shared_ptr<LinkChannel> preempted;
+  };
+  MicAcquireResult acquire_mic_ownership_for_link(
+      const std::shared_ptr<LinkChannel>& ch,
+      const deskmate::protocol::MicControlMessage& control_msg,
+      bool skip_if_lan_silenced);
+  void release_mic_ownership_for_link(const std::shared_ptr<LinkChannel>& ch);
+  void clear_all_mic_ownership(bool reset_channels);
+  [[nodiscard]] bool is_mic_owner_current(std::uint64_t link_id,
+                                          std::uint64_t generation) const;
   void start_spectrum_worker();
   void stop_spectrum_worker();
   void enqueue_spectrum_pcm(const std::uint8_t* pcm_data,
@@ -464,6 +481,10 @@ class HostController {
   bool spectrum_has_data_{false};
   std::vector<std::uint8_t> spectrum_pending_pcm_;
   VirtualMicOutput virtual_mic_;
+  // Lock ordering: mic_owner_mutex_ -> mutex_ (never acquire mic_owner_mutex_
+  // while holding mutex_, wake_mutex, or any session lock).
+  mutable std::mutex mic_owner_mutex_;
+  std::uint64_t mic_owner_gen_{0};
   std::atomic<std::uint64_t> active_mic_link_id_{0};
   bool vbcable_installed_{false};
   std::string vbcable_device_name_;

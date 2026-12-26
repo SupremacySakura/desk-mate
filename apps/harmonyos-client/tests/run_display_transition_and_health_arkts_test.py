@@ -408,6 +408,7 @@ def verify_step2b_background_keep_alive() -> None:
     permissions = [p["name"] for p in module_data["module"]["requestPermissions"]]
     expected_perms = [
         "ohos.permission.INTERNET",
+        "ohos.permission.GET_NETWORK_INFO",
         "ohos.permission.VIBRATE",
         "ohos.permission.KEEP_BACKGROUND_RUNNING",
         "ohos.permission.MICROPHONE",

@@ -441,14 +441,55 @@ export function cloneVibeCodingConfig(cfg: VibeCodingConfig): VibeCodingConfig {
   };
 }
 
-function normalizeTriggerMode(value: unknown): VibeTriggerMode {
+interface RawVibeHotkeyDto {
+  modMask?: number;
+  primaryUsage?: number;
+  triggerMode?: string;
+  label?: string;
+}
+
+interface RawVibeActionDto {
+  id?: string;
+  label?: string;
+  kind?: string;
+  modMask?: number;
+  usePrimaryMod?: boolean;
+  primaryUsage?: number;
+  repeatCount?: number;
+  promptText?: string;
+  autoEnter?: boolean;
+}
+
+interface RawVibeProfileDto {
+  id?: string;
+  name?: string;
+  shortName?: string;
+  builtIn?: boolean;
+  appPatterns?: Array<string>;
+  actions?: Array<RawVibeActionDto>;
+}
+
+interface RawVibeCodingConfigDto {
+  version?: number;
+  phoneMicEnabled?: boolean;
+  dictationPresetId?: string;
+  customHotkey?: RawVibeHotkeyDto;
+  tailHoldMs?: number;
+  autoSendDelayMs?: number;
+  cancelSendsEsc?: boolean;
+  autoSwitchProfile?: boolean;
+  activeProfileId?: string;
+  profiles?: Array<RawVibeProfileDto>;
+}
+
+function normalizeTriggerMode(value: string | undefined): VibeTriggerMode {
   if (value === 'tap_toggle' || value === 'double_tap_toggle') {
     return value;
   }
   return 'hold';
 }
 
-function normalizePresetId(value: unknown): VibeDictationPresetId {
+function normalizePresetId(value: string | undefined): VibeDictationPresetId {
   if (value === 'doubao' || value === 'typeless' || value === 'macos_dictation' ||
       value === 'win_voice' || value === 'claude_voice' || value === 'custom') {
     return value;
@@ -456,8 +497,8 @@ function normalizePresetId(value: unknown): VibeDictationPresetId {
   return 'doubao';
 }
 
-function sanitizeHotkey(raw: Record<string, unknown> | undefined, fallback: VibeHotkeyBinding): VibeHotkeyBinding {
-  if (raw === undefined) {
+function sanitizeHotkey(raw: RawVibeHotkeyDto | undefined, fallback: VibeHotkeyBinding): VibeHotkeyBinding {
+  if (raw === undefined || raw === null) {
     return cloneVibeHotkey(fallback);
   }
   const modRaw: number = typeof raw.modMask === 'number' && Number.isFinite(raw.modMask)
@@ -479,7 +520,7 @@ function sanitizeHotkey(raw: Record<string, unknown> | undefined, fallback: Vibe
   };
 }
 
-function sanitizeAction(raw: Record<string, unknown>, fallbackId: string): VibeActionItem | undefined {
+function sanitizeAction(raw: RawVibeActionDto, fallbackId: string): VibeActionItem | undefined {
   const labelRaw: string = typeof raw.label === 'string' ? raw.label.trim() : '';
   if (labelRaw.length === 0) {
     return undefined;
@@ -517,7 +558,7 @@ function sanitizeAction(raw: Record<string, unknown>, fallbackId: string): VibeA
   };
 }
 
-function sanitizeProfile(raw: Record<string, unknown>, idx: number): VibeAgentProfile | undefined {
+function sanitizeProfile(raw: RawVibeProfileDto, idx: number): VibeAgentProfile | undefined {
   const id: string = typeof raw.id === 'string' && raw.id.trim().length > 0
     ? raw.id.trim().slice(0, 48)
     : `custom_profile_${idx + 1}`;
@@ -531,7 +572,7 @@ function sanitizeProfile(raw: Record<string, unknown>, idx: number): VibeAgentPr
   const patterns: Array<string> = [];
   if (Array.isArray(raw.appPatterns)) {
     for (let i: number = 0; i < raw.appPatterns.length; i++) {
-      const item: unknown = raw.appPatterns[i];
+      const item: string = raw.appPatterns[i];
       if (typeof item === 'string' && item.trim().length > 0) {
         patterns.push(item.trim().toLowerCase().slice(0, 48));
       }
@@ -540,10 +581,10 @@ function sanitizeProfile(raw: Record<string, unknown>, idx: number): VibeAgentPr
   const actions: Array<VibeActionItem> = [];
   if (Array.isArray(raw.actions)) {
     for (let i: number = 0; i < raw.actions.length && actions.length < VIBE_MAX_ACTIONS_PER_PROFILE; i++) {
-      const item: unknown = raw.actions[i];
-      if (item !== null && typeof item === 'object') {
+      const item: RawVibeActionDto = raw.actions[i];
+      if (item !== undefined && item !== null && typeof item === 'object') {
         const sanitized: VibeActionItem | undefined = sanitizeAction(
-          item as Record<string, unknown>,
+          item,
           `${id}_act_${i + 1}`
         );
         if (sanitized !== undefined) {
@@ -571,17 +612,17 @@ export function parseVibeCodingConfigJson(rawJson: string): VibeCodingConfig {
     return defaults;
   }
   try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (parsed === null || typeof parsed !== 'object') {
+    const parsedObj: Object = JSON.parse(rawJson) as Object;
+    if (parsedObj === null || typeof parsedObj !== 'object') {
       return defaults;
     }
-    const obj: Record<string, unknown> = parsed as Record<string, unknown>;
+    const obj: RawVibeCodingConfigDto = parsedObj as RawVibeCodingConfigDto;
     const profiles: Array<VibeAgentProfile> = [];
     if (Array.isArray(obj.profiles)) {
       for (let i: number = 0; i < obj.profiles.length && profiles.length < 10; i++) {
-        const p: unknown = obj.profiles[i];
-        if (p !== null && typeof p === 'object') {
-          const sanitized: VibeAgentProfile | undefined = sanitizeProfile(p as Record<string, unknown>, i);
+        const p: RawVibeProfileDto = obj.profiles[i];
+        if (p !== undefined && p !== null && typeof p === 'object') {
+          const sanitized: VibeAgentProfile | undefined = sanitizeProfile(p, i);
           if (sanitized !== undefined) {
             profiles.push(sanitized);
           }
@@ -593,16 +634,15 @@ export function parseVibeCodingConfigJson(rawJson: string): VibeCodingConfig {
     const activeIdCandidate: string = typeof obj.activeProfileId === 'string' ? obj.activeProfileId : defaults.activeProfileId;
     const activeExists: boolean = finalProfiles.some((p: VibeAgentProfile) => p.id === activeIdCandidate);
     const activeProfileId: string = activeExists ? activeIdCandidate : finalProfiles[0].id;
+    const rawCustomHotkey: RawVibeHotkeyDto | undefined =
+      obj.customHotkey !== undefined && obj.customHotkey !== null && typeof obj.customHotkey === 'object'
+        ? obj.customHotkey
+        : undefined;
     return {
       version: 1,
       phoneMicEnabled: obj.phoneMicEnabled !== false,
       dictationPresetId: normalizePresetId(obj.dictationPresetId),
-      customHotkey: sanitizeHotkey(
-        obj.customHotkey !== null && typeof obj.customHotkey === 'object'
-          ? obj.customHotkey as Record<string, unknown>
-          : undefined,
-        defaults.customHotkey
-      ),
+      customHotkey: sanitizeHotkey(rawCustomHotkey, defaults.customHotkey),
       tailHoldMs: clampVibeTailHoldMs(
         typeof obj.tailHoldMs === 'number' ? obj.tailHoldMs : defaults.tailHoldMs
       ),

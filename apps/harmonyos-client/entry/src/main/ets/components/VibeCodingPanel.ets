@@ -64,6 +64,7 @@ const HID_USAGE_LMETA: number = 0xE3;
 const WAVE_BAR_COUNT: number = 24;
 const PROFILE_DEBOUNCE_MS: number = 350;
 const SCROLL_RAIL_STEP_SCALE: number = 1.0 / 260.0;
+const SCROLL_RAIL_ENGAGE_THRESHOLD_VP: number = 6;
 
 function modifierUsagesFromMask(mask: number): Array<number> {
   const out: Array<number> = [];
@@ -92,7 +93,7 @@ export struct VibeCodingPanel {
   @Prop micDriverUnavailable: boolean = false;
   @Prop micHostAck: boolean = false;
   @Prop micActive: boolean = false;
-  @Prop config: VibeCodingConfig = {
+  @Prop @Watch('onConfigChanged') config: VibeCodingConfig = {
     version: 1,
     phoneMicEnabled: true,
     dictationPresetId: 'doubao',
@@ -105,6 +106,7 @@ export struct VibeCodingPanel {
     profiles: []
   };
   @Prop @Watch('onExternalSafetyAbort') abortToken: number = 0;
+  @Prop @Watch('onConnectedChanged') connected: boolean = true;
 
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
@@ -141,12 +143,17 @@ export struct VibeCodingPanel {
   private toastTimer: number = -1;
   private nextTimerId: number = 1;
   private timerMap: Map<number, number> = new Map<number, number>();
+  private actionSessionGen: number = 0;
+  private actionTimerHandles: Array<number> = [];
+  private lastAutoSwitchEnabled: boolean = true;
 
   // Synthetic 2-finger scroll rail state (routes cleanly through TrackpadEngine on macOS & Win)
   private scrollTouchId: number = -1;
+  private scrollStartY: number = 0;
   private scrollLastY: number = 0;
   private scrollAnchorY: number = 0.5;
-  private scrollActive: boolean = false;
+  private scrollEngaged: boolean = false;
+  @State private scrollActive: boolean = false;
 
   aboutToAppear(): void {
     this.waveBars = [];
@@ -154,6 +161,7 @@ export struct VibeCodingPanel {
       this.waveBars.push(0.08);
     }
     this.resolvedProfileId = this.config.activeProfileId;
+    this.lastAutoSwitchEnabled = this.config.autoSwitchProfile;
     this.pttController = new VibePttController({
       sendKeyDown: (modMask: number, usage: number) => this.emitKeyDown(modMask, usage),
       sendKeyUp: (modMask: number, usage: number) => this.emitKeyUp(modMask, usage),
@@ -180,11 +188,43 @@ export struct VibeCodingPanel {
   aboutToDisappear(): void {
     this.stopWaveformLoop();
     this.clearAuxTimers();
-    this.endScrollRail(true);
-    if (this.pttController !== undefined) {
-      this.pttController.abortSafety();
-    }
+    this.abortAllPending(false);
     this.clearAllControllerTimers();
+  }
+
+  private scheduleActionTimer(delayMs: number, fn: () => void): void {
+    const gen: number = this.actionSessionGen;
+    const handle: number = setTimeout(() => {
+      const idx: number = this.actionTimerHandles.indexOf(handle);
+      if (idx >= 0) {
+        this.actionTimerHandles.splice(idx, 1);
+      }
+      if (gen !== this.actionSessionGen) {
+        return;
+      }
+      fn();
+    }, Math.max(0, delayMs));
+    this.actionTimerHandles.push(handle);
+  }
+
+  private cancelAllActionTimers(): void {
+    this.actionSessionGen += 1;
+    const copy: Array<number> = this.actionTimerHandles.slice();
+    this.actionTimerHandles = [];
+    for (let i: number = 0; i < copy.length; i++) {
+      clearTimeout(copy[i]);
+    }
+  }
+
+  private abortAllPending(emitToggleStop: boolean): void {
+    this.cancelAllActionTimers();
+    this.endScrollRail(true);
+    this.activePttTouchId = -1;
+    this.dragDxVp = 0;
+    this.dragDyVp = 0;
+    if (this.pttController !== undefined) {
+      this.pttController.abortSafety(emitToggleStop);
+    }
   }
 
   private scheduleTimer(delayMs: number, fn: () => void): number {
@@ -225,13 +265,48 @@ export struct VibeCodingPanel {
   }
 
   private onExternalSafetyAbort(): void {
-    this.endScrollRail(true);
-    this.activePttTouchId = -1;
-    this.dragDxVp = 0;
-    this.dragDyVp = 0;
-    if (this.pttController !== undefined) {
-      this.pttController.abortSafety();
+    this.abortAllPending(this.connected);
+  }
+
+  private onConnectedChanged(): void {
+    if (!this.connected) {
+      this.abortAllPending(false);
     }
+  }
+
+  private onConfigChanged(): void {
+    const nextAuto: boolean = this.config.autoSwitchProfile;
+    const reEnabledAuto: boolean = !this.lastAutoSwitchEnabled && nextAuto;
+    this.lastAutoSwitchEnabled = nextAuto;
+    if (reEnabledAuto) {
+      this.profileLockedManual = false;
+      this.applyImmediateForegroundProfileMatch();
+    }
+  }
+
+  private applyImmediateForegroundProfileMatch(): void {
+    if (this.profileDebounceTimer >= 0) {
+      clearTimeout(this.profileDebounceTimer);
+      this.profileDebounceTimer = -1;
+    }
+    if (this.foregroundAppId.length === 0 && this.foregroundAppName.length === 0) {
+      return;
+    }
+    const matched: VibeAgentProfile = resolveVibeProfileForApp(
+      this.config,
+      this.foregroundAppId,
+      this.foregroundAppName
+    );
+    if (matched.id !== this.resolvedProfileId) {
+      this.resolvedProfileId = matched.id;
+    }
+  }
+
+  private unlockAutoProfile(): void {
+    triggerSoftKeyHaptic(this.keyboardHaptics);
+    this.profileLockedManual = false;
+    this.applyImmediateForegroundProfileMatch();
+    this.showBriefHint('已恢复自动切换');
   }
 
   private onForegroundAppChanged(): void {
@@ -326,7 +401,7 @@ export struct VibeCodingPanel {
         this.emitKeyDown(modMask, usage);
         this.emitKeyUp(modMask, usage);
       } else {
-        this.scheduleTimer(delay, () => {
+        this.scheduleActionTimer(delay, () => {
           this.emitKeyDown(modMask, usage);
           this.emitKeyUp(modMask, usage);
         });
@@ -347,7 +422,7 @@ export struct VibeCodingPanel {
         return;
       }
       if (action.autoEnter) {
-        this.scheduleTimer(100, () => {
+        this.scheduleActionTimer(100, () => {
           this.sendKeyTap(0, VIBE_KEY_ENTER, 1);
         });
       }
@@ -379,7 +454,7 @@ export struct VibeCodingPanel {
     if (this.pttState === 'holding') {
       return this.canUsePhoneMic() ? '收音中' : '热键按住中';
     }
-    if (this.pttState === 'tail_hold' || this.pttState === 'auto_sending') {
+    if (this.pttState === 'tail_hold' || this.pttState === 'stopping' || this.pttState === 'auto_sending') {
       return '正在收尾';
     }
     if (!this.config.phoneMicEnabled) {
@@ -525,6 +600,36 @@ export struct VibeCodingPanel {
     if (this.activePttTouchId < 0) {
       return;
     }
+    if (event.type === TouchType.Cancel) {
+      this.activePttTouchId = -1;
+      this.pttController.abortSafety(this.connected);
+      this.getUIContext().animateTo(
+        responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 0.90),
+        () => {
+          this.dragDxVp = 0;
+          this.dragDyVp = 0;
+        }
+      );
+      return;
+    }
+    if (event.type === TouchType.Up) {
+      const upMatch: TouchObject | undefined = event.changedTouches.find(
+        (t: TouchObject) => t.id === this.activePttTouchId
+      );
+      if (upMatch === undefined) {
+        return;
+      }
+      this.activePttTouchId = -1;
+      this.pttController.release();
+      this.getUIContext().animateTo(
+        responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 0.90),
+        () => {
+          this.dragDxVp = 0;
+          this.dragDyVp = 0;
+        }
+      );
+      return;
+    }
     const matching: TouchObject | undefined = event.changedTouches.find(
       (t: TouchObject) => t.id === this.activePttTouchId
     ) ?? event.touches.find((t: TouchObject) => t.id === this.activePttTouchId);
@@ -546,24 +651,6 @@ export struct VibeCodingPanel {
       if (upd.changed) {
         triggerSoftKeyHaptic(this.keyboardHaptics);
       }
-      return;
-    }
-
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      const isCancel: boolean = event.type === TouchType.Cancel;
-      this.activePttTouchId = -1;
-      if (isCancel) {
-        this.pttController.abortSafety();
-      } else {
-        this.pttController.release();
-      }
-      this.getUIContext().animateTo(
-        responsiveSpringAnimateParam(this.effectiveReduceMotion(), 0.24, 0.90),
-        () => {
-          this.dragDxVp = 0;
-          this.dragDyVp = 0;
-        }
-      );
     }
   }
 
@@ -575,11 +662,10 @@ export struct VibeCodingPanel {
   }
 
   private endScrollRail(cancel: boolean): void {
-    if (!this.scrollActive) {
-      this.scrollTouchId = -1;
-      return;
+    if (this.scrollEngaged) {
+      this.emitTwoFingerFrame(cancel ? TP_KIND_CANCEL : TP_KIND_UP, this.scrollAnchorY);
     }
-    this.emitTwoFingerFrame(cancel ? TP_KIND_CANCEL : TP_KIND_UP, this.scrollAnchorY);
+    this.scrollEngaged = false;
     this.scrollActive = false;
     this.scrollTouchId = -1;
   }
@@ -594,10 +680,28 @@ export struct VibeCodingPanel {
         return;
       }
       this.scrollTouchId = pt.id;
+      this.scrollStartY = pt.y;
       this.scrollLastY = pt.y;
       this.scrollAnchorY = 0.5;
-      this.scrollActive = true;
-      this.emitTwoFingerFrame(TP_KIND_DOWN, this.scrollAnchorY);
+      this.scrollEngaged = false;
+      this.scrollActive = false;
+      return;
+    }
+    if (event.type === TouchType.Cancel) {
+      this.endScrollRail(true);
+      return;
+    }
+    if (this.scrollTouchId < 0) {
+      return;
+    }
+    if (event.type === TouchType.Up) {
+      const upMatch: TouchObject | undefined = event.changedTouches.find(
+        (t: TouchObject) => t.id === this.scrollTouchId
+      );
+      if (upMatch === undefined) {
+        return;
+      }
+      this.endScrollRail(false);
       return;
     }
     const matching: TouchObject | undefined = event.changedTouches.find(
@@ -606,7 +710,20 @@ export struct VibeCodingPanel {
     if (matching === undefined) {
       return;
     }
-    if (event.type === TouchType.Move && this.scrollActive) {
+    if (event.type === TouchType.Move) {
+      if (!this.scrollEngaged) {
+        if (Math.abs(matching.y - this.scrollStartY) < SCROLL_RAIL_ENGAGE_THRESHOLD_VP) {
+          return;
+        }
+        this.scrollEngaged = true;
+        this.scrollActive = true;
+        this.emitTwoFingerFrame(TP_KIND_DOWN, this.scrollAnchorY);
+        const initialDyVp: number = matching.y - this.scrollStartY;
+        this.scrollLastY = matching.y;
+        this.scrollAnchorY = this.scrollAnchorY + initialDyVp * SCROLL_RAIL_STEP_SCALE;
+        this.emitTwoFingerFrame(TP_KIND_MOVE, this.scrollAnchorY);
+        return;
+      }
       const dyVp: number = matching.y - this.scrollLastY;
       this.scrollLastY = matching.y;
       let nextY: number = this.scrollAnchorY + dyVp * SCROLL_RAIL_STEP_SCALE;
@@ -619,10 +736,6 @@ export struct VibeCodingPanel {
       }
       this.scrollAnchorY = nextY;
       this.emitTwoFingerFrame(TP_KIND_MOVE, this.scrollAnchorY);
-      return;
-    }
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      this.endScrollRail(event.type === TouchType.Cancel);
     }
   }
 
@@ -687,7 +800,7 @@ export struct VibeCodingPanel {
       }
       return '正在聆听 · 松手上屏';
     }
-    if (this.pttState === 'tail_hold') {
+    if (this.pttState === 'tail_hold' || this.pttState === 'stopping') {
       return '尾音收尾中…';
     }
     if (this.pttState === 'auto_sending') {
@@ -779,6 +892,28 @@ export struct VibeCodingPanel {
       .borderRadius(8)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => this.cycleProfile())
+
+      if (this.config.autoSwitchProfile && this.profileLockedManual) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 3 }) {
+            StudioGlyph({ name: 'refresh', glyphSize: 11, color: this.theme().text2 })
+            Text('自动')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().text2)
+              .maxLines(1)
+          }
+        }
+        .height(28)
+        .padding({ left: 7, right: 8 })
+        .backgroundColor(this.theme().well)
+        .border({ width: 0.7, color: this.theme().divider })
+        .borderRadius(8)
+        .flexShrink(0)
+        .accessibilityText('恢复自动切换预设')
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+        .onClick(() => this.unlockAutoProfile())
+      }
 
       if (this.statusToastText.length > 0) {
         Text(this.statusToastText)

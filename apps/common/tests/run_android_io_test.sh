@@ -191,6 +191,7 @@ if [[ -n "$JDK_HOME" && -x "$JDK_HOME/bin/javac" ]]; then
   "$JDK_HOME/bin/javac" --release 17 -Werror -Xlint:all \
     -d "$TMP_JAVA" \
     "$JAVA_SRC/DisplayRecoveryWatchdog.java" \
+    "$JAVA_SRC/DisplayTransitionState.java" \
     "$JAVA_SRC/DisplayAutoReconnectPolicy.java" \
     "$JAVA_SRC/BackgroundKeepAlivePolicy.java" \
     "$JAVA_SRC/DefaultConnectModePolicy.java" \
@@ -202,9 +203,11 @@ if [[ -n "$JDK_HOME" && -x "$JDK_HOME/bin/javac" ]]; then
     "$JAVA_SRC/VibePttController.java" \
     "$TEST_SRC/Step3aParityTest.java" \
     "$TEST_SRC/Step3bUiAndKeyboardTest.java" \
+    "$TEST_SRC/DisplayTransitionStateTest.java" \
     "$TEST_SRC/VibeCodingLogicTest.java"
   "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3aParityTest
   (cd "$ROOT" && "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.Step3bUiAndKeyboardTest)
+  "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.DisplayTransitionStateTest
   "$JDK_HOME/bin/java" -cp "$TMP_JAVA" dev.deskmate.client.VibeCodingLogicTest
 else
   echo "missing JDK for Step3aParityTest" >&2

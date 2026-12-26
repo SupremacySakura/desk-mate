@@ -40,6 +40,14 @@ option(DESKMATE_BUILD_WINDOWS_HOST "Build the Windows host" OFF)
 option(DESKMATE_BUILD_ANDROID_CLIENT "Build the Android client native library" OFF)
 option(DESKMATE_BUILD_PLATFORM_TESTS "Build cross-platform contract tests" ON)
 
+# Without enable_testing() before add_subdirectory(), add_test() calls inside
+# apps/windows-host/tests and apps/common/tests never reach CTestTestfile.cmake,
+# so `ctest` silently omits them or reports "No tests were found!!!" while
+# exiting 0.
+if(DESKMATE_BUILD_PLATFORM_TESTS AND NOT ANDROID)
+    enable_testing()
+endif()
+
 # The link/session library also builds on macOS and Linux so the AOA pump,
 # multi-device routing and 12 KiB fragment policy stay testable without a
 # Windows toolchain. Only the executable (DXGI/MF/SendInput) is Windows-only.
@@ -52,9 +60,5 @@ if(DESKMATE_BUILD_ANDROID_CLIENT AND ANDROID)
 endif()
 
 if(DESKMATE_BUILD_PLATFORM_TESTS AND NOT ANDROID)
-    # Without enable_testing() the add_test() calls in apps/common/tests never
-    # reach CTestTestfile.cmake, so `ctest` reports "No tests were found!!!"
-    # and still exits 0 — a silently green CI run.
-    enable_testing()
     add_subdirectory(apps/common/tests)
 endif()

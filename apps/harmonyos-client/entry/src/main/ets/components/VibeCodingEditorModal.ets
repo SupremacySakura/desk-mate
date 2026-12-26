@@ -518,9 +518,13 @@ export struct VibeCodingEditorModal {
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.theme().text)
-          Text(this.foregroundAppName.length > 0
-            ? `当前前台：${this.foregroundAppName}`
-            : (this.foregroundAppId.length > 0 ? `当前前台：${this.foregroundAppId}` : '未收到前台应用信息，使用当前选中预设'))
+          Text(this.draft.autoSwitchProfile
+            ? (this.foregroundAppName.length > 0
+              ? `当前前台：${this.foregroundAppName}（重新开启可解除手动锁定）`
+              : (this.foregroundAppId.length > 0
+                ? `当前前台：${this.foregroundAppId}（重新开启可解除手动锁定）`
+                : '未收到前台应用信息，使用当前选中预设'))
+            : '已关闭自动切换，使用当前手动选中的预设')
             .fontSize(10.5)
             .fontColor(this.theme().text3)
             .maxLines(1)

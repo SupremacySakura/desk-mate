@@ -226,6 +226,52 @@ struct DisplayTopologyTestMain {
         assertTrue(legacyStore.preferredPosition(for: "usb:LEGACY01") == .top, "legacy JSON preferredPosition decoded")
         assertTrue(legacyStore.preferredPlacement(for: "usb:LEGACY01") == nil, "legacy JSON preferredPlacement defaults nil")
 
+        // 8. Transitive, permutation-invariant display numbering across ALL permutations.
+        func permutations<T>(_ items: [T]) -> [[T]] {
+            if items.count <= 1 { return [items] }
+            var result: [[T]] = []
+            for i in items.indices {
+                var rest = items
+                let head = rest.remove(at: i)
+                for tail in permutations(rest) {
+                    result.append([head] + tail)
+                }
+            }
+            return result
+        }
+
+        // Exact non-transitive counterexample from review: A(0,2160), B(6,1080), C(12,0).
+        let dispA = makeItem(id: 101, x: 0, y: 2160, w: 1920, h: 1080)
+        let dispB = makeItem(id: 102, x: 6, y: 1080, w: 1920, h: 1080)
+        let dispC = makeItem(id: 103, x: 12, y: 0, w: 1920, h: 1080)
+        let perms3 = permutations([dispA, dispB, dispC])
+        assertTrue(perms3.count == 6, "3 displays produce 6 permutations")
+        let expected3Order: [UInt32] = [102, 101, 103] // Column0(anchor=0): B(y=1080), A(y=2160); Column1(anchor=12): C(y=0)
+        for perm in perms3 {
+            let ids = DisplayTopologySolver.sortDisplaysForNumbering(perm).map { $0.id }
+            assertTrue(ids == expected3Order, "all 6 permutations of A,B,C must produce \(expected3Order), got \(ids)")
+        }
+
+        // All 24 permutations of a 4-display layout (primary + A, B, C).
+        let dispPrimary = makeItem(id: 1, x: 0, y: 0, w: 1728, h: 1117, isPrimary: true)
+        let perms4WithPrimary = permutations([dispPrimary, dispA, dispB, dispC])
+        assertTrue(perms4WithPrimary.count == 24, "4 displays produce 24 permutations")
+        let expected4WithPrimary: [UInt32] = [1, 102, 101, 103]
+        for perm in perms4WithPrimary {
+            let ids = DisplayTopologySolver.sortDisplaysForNumbering(perm).map { $0.id }
+            assertTrue(ids == expected4WithPrimary, "all 24 permutations with primary must produce \(expected4WithPrimary), got \(ids)")
+        }
+
+        // All 24 permutations of a 4-display non-primary chain: A(0,2160), B(6,1080), C(12,0), D(18,500).
+        let dispD = makeItem(id: 104, x: 18, y: 500, w: 1920, h: 1080)
+        let perms4Chain = permutations([dispA, dispB, dispC, dispD])
+        assertTrue(perms4Chain.count == 24, "4 non-primary displays produce 24 permutations")
+        let expected4Chain: [UInt32] = [102, 101, 103, 104] // Col0(anchor=0): B,A; Col1(anchor=12): C(y=0),D(y=500)
+        for perm in perms4Chain {
+            let ids = DisplayTopologySolver.sortDisplaysForNumbering(perm).map { $0.id }
+            assertTrue(ids == expected4Chain, "all 24 permutations of 4-display chain must produce \(expected4Chain), got \(ids)")
+        }
+
         print("PASS macOS display topology & placement persistence unit tests")
     }
 }

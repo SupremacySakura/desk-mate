@@ -6,7 +6,7 @@ import {
   VibeHotkeyBinding
 } from './VibeCodingModel';
 
-export type VibePttState = 'idle' | 'holding' | 'locked' | 'tail_hold' | 'auto_sending';
+export type VibePttState = 'idle' | 'holding' | 'locked' | 'tail_hold' | 'stopping' | 'auto_sending';
 export type VibePttZone = 'normal' | 'cancel' | 'lock' | 'send';
 
 export const VIBE_HOLD_ZONE_THRESHOLD_VP: number = 56;
@@ -60,6 +60,13 @@ export class VibePttController {
   private activeOptions: VibePttSessionOptions | undefined = undefined;
   private startEmitted: boolean = false;
   private holdKeyDown: boolean = false;
+  private micUnmuted: boolean = false;
+  private startDoubleTapPending: boolean = false;
+  private stopDoubleTapPending: boolean = false;
+  private pendingAutoSend: boolean = false;
+  private pendingTailHoldAfterStart: boolean = false;
+  private pendingCancelAfterStart: boolean = false;
+  private sessionGen: number = 0;
   private pendingTimers: Array<number> = [];
 
   constructor(deps: VibePttDeps) {
@@ -82,6 +89,7 @@ export class VibePttController {
     if (this.state !== 'idle') {
       return false;
     }
+    this.sessionGen += 1;
     this.clearTimers();
     this.activeOptions = {
       hotkey: {
@@ -97,9 +105,16 @@ export class VibePttController {
     };
     this.startEmitted = false;
     this.holdKeyDown = false;
+    this.micUnmuted = false;
+    this.startDoubleTapPending = false;
+    this.stopDoubleTapPending = false;
+    this.pendingAutoSend = false;
+    this.pendingTailHoldAfterStart = false;
+    this.pendingCancelAfterStart = false;
     this.setState('holding', 'normal');
 
     if (this.activeOptions.usePhoneMic) {
+      this.micUnmuted = true;
       this.deps.setMicMuted(false);
     }
 
@@ -108,7 +123,7 @@ export class VibePttController {
       if (this.state !== 'holding' && this.state !== 'locked') {
         return;
       }
-      this.emitDictationStart(opts.hotkey);
+      this.emitDictationStart(opts);
     });
     return true;
   }
@@ -155,87 +170,171 @@ export class VibePttController {
     this.performCancel();
   }
 
-  public abortSafety(): void {
-    const hadSession: boolean = this.activeOptions !== undefined;
-    const useMic: boolean = this.activeOptions !== undefined && this.activeOptions.usePhoneMic;
+  public abortSafety(emitToggleStop: boolean = true): void {
+    const opts: VibePttSessionOptions | undefined = this.activeOptions;
+    const hadSession: boolean = opts !== undefined;
+    const wasMicUnmuted: boolean = this.micUnmuted;
+    const wasStartEmitted: boolean = this.startEmitted;
+    const wasStartDoubleTapPending: boolean = this.startDoubleTapPending;
+    const wasStopDoubleTapPending: boolean = this.stopDoubleTapPending;
+
+    this.sessionGen += 1;
     this.clearTimers();
-    if (this.holdKeyDown && this.activeOptions !== undefined) {
-      this.deps.sendKeyUp(
-        this.activeOptions.hotkey.modMask,
-        this.activeOptions.hotkey.primaryUsage
-      );
+    this.pendingAutoSend = false;
+    this.pendingTailHoldAfterStart = false;
+    this.pendingCancelAfterStart = false;
+    this.startDoubleTapPending = false;
+    this.stopDoubleTapPending = false;
+
+    if (this.holdKeyDown && opts !== undefined) {
+      this.deps.sendKeyUp(opts.hotkey.modMask, opts.hotkey.primaryUsage);
       this.holdKeyDown = false;
     }
     this.deps.sendReleaseAll();
-    if (useMic || !hadSession) {
+    if (wasMicUnmuted || !hadSession) {
+      this.micUnmuted = false;
       this.deps.setMicMuted(true);
     }
-    this.startEmitted = false;
-    this.activeOptions = undefined;
-    if (this.state !== 'idle' || this.zone !== 'normal') {
-      this.setState('idle', 'normal');
+
+    if (emitToggleStop && opts !== undefined) {
+      if (wasStopDoubleTapPending && opts.hotkey.triggerMode === 'double_tap_toggle') {
+        this.startEmitted = false;
+        this.stopDoubleTapPending = true;
+        this.setState('stopping', 'normal');
+        this.enqueueTimer(VIBE_DOUBLE_TAP_GAP_MS, () => {
+          this.stopDoubleTapPending = false;
+          this.deps.sendKeyDown(opts.hotkey.modMask, opts.hotkey.primaryUsage);
+          this.deps.sendKeyUp(opts.hotkey.modMask, opts.hotkey.primaryUsage);
+          this.finishToIdle();
+        });
+        return;
+      }
+      if (wasStartEmitted && !wasStartDoubleTapPending) {
+        if (opts.hotkey.triggerMode === 'tap_toggle') {
+          this.startEmitted = false;
+          this.deps.sendKeyDown(opts.hotkey.modMask, opts.hotkey.primaryUsage);
+          this.deps.sendKeyUp(opts.hotkey.modMask, opts.hotkey.primaryUsage);
+          this.finishToIdle();
+          return;
+        }
+        if (opts.hotkey.triggerMode === 'double_tap_toggle') {
+          this.startEmitted = false;
+          this.emitDictationStop(opts.hotkey, () => {
+            this.finishToIdle();
+          });
+          return;
+        }
+      }
     }
+
+    this.finishToIdle();
   }
 
   private performCancel(): void {
     const opts: VibePttSessionOptions | undefined = this.activeOptions;
+    if (opts === undefined) {
+      this.finishToIdle();
+      return;
+    }
+    if (this.startDoubleTapPending) {
+      if (this.micUnmuted) {
+        this.micUnmuted = false;
+        this.deps.setMicMuted(true);
+      }
+      this.pendingCancelAfterStart = true;
+      this.pendingTailHoldAfterStart = false;
+      this.pendingAutoSend = false;
+      this.setState('stopping', 'cancel');
+      return;
+    }
+    this.sessionGen += 1;
     this.clearTimers();
-    if (opts !== undefined && opts.usePhoneMic) {
+    if (this.micUnmuted) {
+      this.micUnmuted = false;
       this.deps.setMicMuted(true);
     }
-    if (opts !== undefined && this.startEmitted) {
-      this.emitDictationStop(opts.hotkey);
-    } else if (this.holdKeyDown && opts !== undefined) {
+    if (this.startEmitted) {
+      this.startEmitted = false;
+      this.emitDictationStop(opts.hotkey, () => {
+        this.emitCancelEscIfNeeded(opts);
+        this.finishToIdle();
+      });
+      return;
+    }
+    if (this.holdKeyDown) {
       this.deps.sendKeyUp(opts.hotkey.modMask, opts.hotkey.primaryUsage);
       this.holdKeyDown = false;
     }
-    if (opts !== undefined && opts.cancelSendsEsc) {
-      this.deps.sendKeyDown(0, VIBE_KEY_ESC);
-      this.deps.sendKeyUp(0, VIBE_KEY_ESC);
-    }
-    this.startEmitted = false;
-    this.activeOptions = undefined;
-    this.setState('idle', 'normal');
+    this.emitCancelEscIfNeeded(opts);
+    this.finishToIdle();
   }
 
   private beginTailHoldAndFinish(autoSend: boolean): void {
     const opts: VibePttSessionOptions | undefined = this.activeOptions;
     if (opts === undefined) {
-      this.setState('idle', 'normal');
+      this.finishToIdle();
+      return;
+    }
+    // Pre-key start timer has not fired yet: cancel cleanly without emitting stop or Enter.
+    if (!this.startEmitted) {
+      this.sessionGen += 1;
+      this.clearTimers();
+      if (this.micUnmuted) {
+        this.micUnmuted = false;
+        this.deps.setMicMuted(true);
+      }
+      this.finishToIdle();
       return;
     }
     const targetZone: VibePttZone = autoSend ? 'send' : 'normal';
+    if (this.startDoubleTapPending) {
+      this.pendingTailHoldAfterStart = true;
+      this.pendingCancelAfterStart = false;
+      this.pendingAutoSend = autoSend;
+      this.setState('tail_hold', targetZone);
+      return;
+    }
     this.setState('tail_hold', targetZone);
+    this.scheduleTailHoldStop(opts, autoSend);
+  }
+
+  private scheduleTailHoldStop(opts: VibePttSessionOptions, autoSend: boolean): void {
     this.enqueueTimer(opts.tailHoldMs, () => {
       if (this.state !== 'tail_hold') {
         return;
       }
-      if (this.startEmitted) {
-        this.emitDictationStop(opts.hotkey);
-      }
-      if (opts.usePhoneMic) {
-        this.deps.setMicMuted(true);
-      }
+      this.pendingTailHoldAfterStart = false;
+      const shouldStop: boolean = this.startEmitted;
       this.startEmitted = false;
-      if (autoSend) {
-        this.setState('auto_sending', 'send');
-        this.enqueueTimer(opts.autoSendDelayMs, () => {
-          if (this.state !== 'auto_sending') {
-            return;
-          }
-          this.deps.sendKeyDown(0, VIBE_KEY_ENTER);
-          this.deps.sendKeyUp(0, VIBE_KEY_ENTER);
-          this.activeOptions = undefined;
-          this.setState('idle', 'normal');
-        });
+      const afterStop = (): void => {
+        if (this.micUnmuted) {
+          this.micUnmuted = false;
+          this.deps.setMicMuted(true);
+        }
+        if (autoSend) {
+          this.setState('auto_sending', 'send');
+          this.enqueueTimer(opts.autoSendDelayMs, () => {
+            if (this.state !== 'auto_sending') {
+              return;
+            }
+            this.deps.sendKeyDown(0, VIBE_KEY_ENTER);
+            this.deps.sendKeyUp(0, VIBE_KEY_ENTER);
+            this.finishToIdle();
+          });
+        } else {
+          this.finishToIdle();
+        }
+      };
+      if (shouldStop) {
+        this.emitDictationStop(opts.hotkey, afterStop);
       } else {
-        this.activeOptions = undefined;
-        this.setState('idle', 'normal');
+        afterStop();
       }
     });
   }
 
-  private emitDictationStart(hotkey: VibeHotkeyBinding): void {
+  private emitDictationStart(opts: VibePttSessionOptions): void {
+    const hotkey: VibeHotkeyBinding = opts.hotkey;
     this.startEmitted = true;
     if (hotkey.triggerMode === 'hold') {
       this.holdKeyDown = true;
@@ -248,42 +347,92 @@ export class VibePttController {
       return;
     }
     // double_tap_toggle
+    this.startDoubleTapPending = true;
     this.deps.sendKeyDown(hotkey.modMask, hotkey.primaryUsage);
     this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
     this.enqueueTimer(VIBE_DOUBLE_TAP_GAP_MS, () => {
+      this.startDoubleTapPending = false;
       if (this.state === 'idle') {
         return;
       }
       this.deps.sendKeyDown(hotkey.modMask, hotkey.primaryUsage);
       this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
+      if (this.pendingCancelAfterStart) {
+        this.pendingCancelAfterStart = false;
+        this.startEmitted = false;
+        this.emitDictationStop(hotkey, () => {
+          this.emitCancelEscIfNeeded(opts);
+          this.finishToIdle();
+        });
+        return;
+      }
+      if (this.pendingTailHoldAfterStart) {
+        const autoSend: boolean = this.pendingAutoSend;
+        this.pendingAutoSend = false;
+        this.scheduleTailHoldStop(opts, autoSend);
+      }
     });
   }
 
-  private emitDictationStop(hotkey: VibeHotkeyBinding): void {
+  private emitDictationStop(hotkey: VibeHotkeyBinding, onComplete: () => void): void {
     if (hotkey.triggerMode === 'hold') {
-      this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
-      this.holdKeyDown = false;
+      if (this.holdKeyDown) {
+        this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
+        this.holdKeyDown = false;
+      }
+      onComplete();
       return;
     }
     if (hotkey.triggerMode === 'tap_toggle') {
       this.deps.sendKeyDown(hotkey.modMask, hotkey.primaryUsage);
       this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
+      onComplete();
       return;
     }
-    // double_tap_toggle
+    // double_tap_toggle: stay in 'stopping' until the 2nd stop tap completes
+    this.stopDoubleTapPending = true;
+    this.setState('stopping', this.zone);
     this.deps.sendKeyDown(hotkey.modMask, hotkey.primaryUsage);
     this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
     this.enqueueTimer(VIBE_DOUBLE_TAP_GAP_MS, () => {
+      this.stopDoubleTapPending = false;
       this.deps.sendKeyDown(hotkey.modMask, hotkey.primaryUsage);
       this.deps.sendKeyUp(hotkey.modMask, hotkey.primaryUsage);
+      onComplete();
     });
   }
 
+  private emitCancelEscIfNeeded(opts: VibePttSessionOptions): void {
+    if (opts.cancelSendsEsc) {
+      this.deps.sendKeyDown(0, VIBE_KEY_ESC);
+      this.deps.sendKeyUp(0, VIBE_KEY_ESC);
+    }
+  }
+
+  private finishToIdle(): void {
+    this.startEmitted = false;
+    this.holdKeyDown = false;
+    this.micUnmuted = false;
+    this.startDoubleTapPending = false;
+    this.stopDoubleTapPending = false;
+    this.pendingAutoSend = false;
+    this.pendingTailHoldAfterStart = false;
+    this.pendingCancelAfterStart = false;
+    this.activeOptions = undefined;
+    if (this.state !== 'idle' || this.zone !== 'normal') {
+      this.setState('idle', 'normal');
+    }
+  }
+
   private enqueueTimer(delayMs: number, fn: () => void): void {
+    const gen: number = this.sessionGen;
     const id: number = this.deps.schedule(delayMs, () => {
       const idx: number = this.pendingTimers.indexOf(id);
       if (idx >= 0) {
         this.pendingTimers.splice(idx, 1);
+      }
+      if (gen !== this.sessionGen) {
+        return;
       }
       fn();
     });

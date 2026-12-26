@@ -112,6 +112,66 @@ void normalize_topology_primary_origin(
   apply_positions(items, pos, n);
 }
 
+void sort_topology_displays(std::vector<TopologyDisplayItem>& items,
+                            double column_tolerance_px) {
+  if (items.size() <= 1) {
+    return;
+  }
+  const double tol = std::max(0.0, column_tolerance_px);
+
+  std::vector<TopologyDisplayItem> primaries;
+  std::vector<TopologyDisplayItem> secondaries;
+  primaries.reserve(items.size());
+  secondaries.reserve(items.size());
+  for (auto& item : items) {
+    if (item.is_primary) {
+      primaries.push_back(std::move(item));
+    } else {
+      secondaries.push_back(std::move(item));
+    }
+  }
+
+  auto strict_xy_id_less = [](const TopologyDisplayItem& a,
+                              const TopologyDisplayItem& b) {
+    if (a.x != b.x) return a.x < b.x;
+    if (a.y != b.y) return a.y < b.y;
+    return a.id < b.id;
+  };
+
+  std::sort(primaries.begin(), primaries.end(), strict_xy_id_less);
+
+  std::vector<std::pair<std::size_t, TopologyDisplayItem>> bucketed;
+  if (!secondaries.empty()) {
+    std::sort(secondaries.begin(), secondaries.end(), strict_xy_id_less);
+    bucketed.reserve(secondaries.size());
+    std::size_t bucket = 0;
+    double anchor_x = secondaries.front().x;
+    for (std::size_t i = 0; i < secondaries.size(); ++i) {
+      if (i > 0 && (secondaries[i].x - anchor_x) > tol) {
+        ++bucket;
+        anchor_x = secondaries[i].x;
+      }
+      bucketed.emplace_back(bucket, std::move(secondaries[i]));
+    }
+    std::sort(bucketed.begin(), bucketed.end(),
+              [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first < b.first;
+                if (a.second.y != b.second.y) return a.second.y < b.second.y;
+                if (a.second.x != b.second.x) return a.second.x < b.second.x;
+                return a.second.id < b.second.id;
+              });
+  }
+
+  items.clear();
+  for (auto& p : primaries) {
+    items.push_back(std::move(p));
+  }
+  for (auto& [b, s] : bucketed) {
+    (void)b;
+    items.push_back(std::move(s));
+  }
+}
+
 TopologyDragCommitSnapshot extract_topology_drag_commit(
     const TopologyInteractionState& state) {
   TopologyDragCommitSnapshot snapshot;

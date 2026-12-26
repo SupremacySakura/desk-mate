@@ -173,14 +173,21 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|&|'
   "$WORK/res.zip"
 
 echo "==> javac"
+JAVA_FILES=()
+while IFS= read -r -d '' file; do
+  JAVA_FILES+=("$file")
+done < <(find "$WORK/gen" "$ROOT/app/src/main/java" -name '*.java' -print0)
 "$JAVA_HOME/bin/javac" -source 17 -target 17 -Xlint:-options \
   -classpath "$PLATFORM_JAR" \
   -d "$WORK/classes" \
-  $(find "$WORK/gen" "$ROOT/app/src/main/java" -name '*.java')
+  "${JAVA_FILES[@]}"
 
 echo "==> d8"
-find "$WORK/classes" -name '*.class' > "$WORK/classes.txt"
-"$BUILD_TOOLS/d8" --min-api "$API" --output "$WORK/dex" @"$WORK/classes.txt"
+CLASS_FILES=()
+while IFS= read -r -d '' file; do
+  CLASS_FILES+=("$file")
+done < <(find "$WORK/classes" -name '*.class' -print0)
+"$BUILD_TOOLS/d8" --min-api "$API" --output "$WORK/dex" "${CLASS_FILES[@]}"
 
 CORE="$REPO/core/src"
 COMMON="$REPO/apps/common/src"

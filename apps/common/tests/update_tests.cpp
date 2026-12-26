@@ -181,6 +181,54 @@ void test_semver() {
   CHECK(!is_newer_version("1.1.9", "1.2.0"));
   CHECK(!is_newer_version("1.3.0-beta.1", "1.3.0"));
   CHECK(compare_semver({1, 2, 0, ""}, {1, 2, 0, ""}) == 0);
+
+  // SemVer 2.0.0 §11.4 prerelease precedence regression checks.
+  CHECK(is_newer_version("2.4.0-beta.10", "2.4.0-beta.2"));
+  CHECK(!is_newer_version("2.4.0-beta.2", "2.4.0-beta.10"));
+  CHECK(is_newer_version("2.4.0-alpha.10", "2.4.0-alpha.2"));
+  CHECK(!is_newer_version("2.4.0-alpha.2", "2.4.0-alpha.10"));
+  CHECK(is_newer_version("1.0.0-alpha", "1.0.0-1"));
+  CHECK(!is_newer_version("1.0.0-1", "1.0.0-alpha"));
+
+  static constexpr const char* kSpecOrder[] = {
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+  };
+  constexpr std::size_t kSpecCount =
+      sizeof(kSpecOrder) / sizeof(kSpecOrder[0]);
+  for (std::size_t i = 0; i < kSpecCount; ++i) {
+    SemVer vi{};
+    CHECK(parse_semver(kSpecOrder[i], vi));
+    CHECK(compare_semver(vi, vi) == 0);
+    for (std::size_t j = i + 1; j < kSpecCount; ++j) {
+      SemVer vj{};
+      CHECK(parse_semver(kSpecOrder[j], vj));
+      CHECK(compare_semver(vi, vj) < 0);
+      CHECK(compare_semver(vj, vi) > 0);
+      CHECK(is_newer_version(kSpecOrder[j], kSpecOrder[i]));
+      CHECK(!is_newer_version(kSpecOrder[i], kSpecOrder[j]));
+    }
+  }
+
+  // Overflow-free comparison for arbitrarily long numeric identifiers.
+  CHECK(is_newer_version("1.0.0-beta.999999999999999999999999999999",
+                         "1.0.0-beta.999999999999999999999999999998"));
+  CHECK(is_newer_version("1.0.0-beta.1000000000000000000000000000000",
+                         "1.0.0-beta.999999999999999999999999999999"));
+  CHECK(!is_newer_version("1.0.0-beta.999999999999999999999999999998",
+                          "1.0.0-beta.999999999999999999999999999999"));
+  CHECK(compare_semver({1, 0, 0, "0001"}, {1, 0, 0, "1"}) == 0);
+  CHECK(compare_semver({1, 0, 0, "0002"}, {1, 0, 0, "10"}) < 0);
+  CHECK(compare_semver({1, 0, 0, "12a"}, {1, 0, 0, "12"}) > 0);
+  CHECK(compare_semver({1, 0, 0, "alpha.1"}, {1, 0, 0, "alpha.1.0"}) < 0);
+  CHECK(compare_semver({1, 0, 0, "alpha-1"}, {1, 0, 0, "alpha-2"}) < 0);
+  CHECK(compare_semver({1, 0, 0, "alpha"}, {1, 0, 0, "beta"}) < 0);
 }
 
 void test_manifest_and_mirror() {

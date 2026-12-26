@@ -572,16 +572,290 @@ public final class VibeCodingLogicTest {
         expect(rec.events.contains("200:ku:0xE6:0x00"), "hotkey released after tail");
     }
 
+    private static void testExplicitModifierKeyComboEmitter() {
+        final List<String> sent = new ArrayList<>();
+        final VibeCodingModel.KeyComboEmitter emitter = new VibeCodingModel.KeyComboEmitter(
+            (hidUsage, flags) -> sent.add(String.format("0x%02X:0x%04X", hidUsage, flags)));
+
+        // Ctrl+C: 0xE0 down -> 0x06 down -> 0x06 up -> 0xE0 up.
+        emitter.emitTap(VibeCodingModel.HID_C, VibeCodingModel.MOD_CTRL, 0);
+        expect(sent.equals(List.of(
+            "0xE0:0x0021", "0x06:0x0021", "0x06:0x0020", "0xE0:0x0000")),
+            "Ctrl+C exact HID sequence, got " + sent);
+
+        // Win+H: 0xE3 down -> 0x0B down -> 0x0B up -> 0xE3 up.
+        sent.clear();
+        emitter.emitTap(VibeCodingModel.HID_H, VibeCodingModel.MOD_META, 0);
+        expect(sent.equals(List.of(
+            "0xE3:0x0081", "0x0B:0x0081", "0x0B:0x0080", "0xE3:0x0000")),
+            "Win+H exact HID sequence, got " + sent);
+
+        // Cmd+Shift+P: press Shift then Meta, press/release P, release Meta then Shift.
+        sent.clear();
+        emitter.emitTap(VibeCodingModel.HID_P,
+            VibeCodingModel.MOD_META | VibeCodingModel.MOD_SHIFT, 0);
+        expect(sent.equals(List.of(
+            "0xE1:0x0011", "0xE3:0x0091",
+            "0x13:0x0091", "0x13:0x0090",
+            "0xE3:0x0010", "0xE1:0x0000")),
+            "Cmd+Shift+P exact HID sequence, got " + sent);
+
+        // Preserves externally-held modifier (Alt already held).
+        sent.clear();
+        emitter.emitTap(VibeCodingModel.HID_C, VibeCodingModel.MOD_CTRL, VibeCodingModel.MOD_ALT);
+        expect(sent.equals(List.of(
+            "0xE0:0x0061", "0x06:0x0061", "0x06:0x0060", "0xE0:0x0040")),
+            "externally held Alt preserved across Ctrl+C, got " + sent);
+
+        // Single-modifier primary key (Right Option 0xE6) must NOT double-press Left Alt (0xE2).
+        sent.clear();
+        emitter.emitKeyDown(VibeCodingModel.HID_RALT, VibeCodingModel.MOD_ALT, 0);
+        emitter.emitKeyUp(VibeCodingModel.HID_RALT, VibeCodingModel.MOD_ALT, 0);
+        expect(sent.equals(List.of("0xE6:0x0001", "0xE6:0x0000")),
+            "Right Option must not double-press Left Alt, got " + sent);
+
+        // Right Option + extra distinct modifier Ctrl presses Left Ctrl only.
+        sent.clear();
+        emitter.emitKeyDown(VibeCodingModel.HID_RALT,
+            VibeCodingModel.MOD_CTRL | VibeCodingModel.MOD_ALT, 0);
+        emitter.emitKeyUp(VibeCodingModel.HID_RALT,
+            VibeCodingModel.MOD_CTRL | VibeCodingModel.MOD_ALT, 0);
+        expect(sent.equals(List.of(
+            "0xE0:0x0021", "0xE6:0x0021", "0xE6:0x0020", "0xE0:0x0000")),
+            "Right Option + Ctrl presses only Left Ctrl, got " + sent);
+
+        // Hold-mode PTT Ctrl+F13 + emitReleaseAll clears tracked modifiers.
+        sent.clear();
+        emitter.emitKeyDown(VibeCodingModel.HID_F13, VibeCodingModel.MOD_CTRL, 0);
+        expect(emitter.getActiveModifierMask() == VibeCodingModel.MOD_CTRL,
+            "activeModifierMask tracks held Ctrl");
+        emitter.emitReleaseAll();
+        expect(emitter.getActiveModifierMask() == 0,
+            "emitReleaseAll clears tracked modifiers");
+        expect(sent.equals(List.of("0xE0:0x0021", "0x68:0x0021", "0x00:0x0008")),
+            "emitReleaseAll emits RELEASE_ALL, got " + sent);
+    }
+
+    private static void testDoubleTapTruncationAbortAndQuickRepress() {
+        final VibeCodingModel.HotkeyConfig macDict = VibeCodingModel.resolveEffectiveHotkey(
+            VibeCodingModel.PRESET_MACOS_DICTATION, null, false);
+
+        // 1) Release 50 ms after press with phone mic ON must NOT truncate 1st double-tap.
+        final FakeScheduler s1 = new FakeScheduler();
+        final Recorder r1 = new Recorder(s1);
+        final VibePttController p1 = new VibePttController(r1, s1);
+        p1.startPress(macDict, true, 350, true);
+        s1.advanceBy(50L);
+        p1.releasePress();
+        s1.advanceBy(500L);
+        final List<String> fnDowns = new ArrayList<>();
+        for (final String ev : r1.events) {
+            if (ev.contains(":kd:0xFF:0x00")) fnDowns.add(ev);
+        }
+        expect(fnDowns.size() == 4, "4 balanced Fn taps (2 start + 2 stop), got " + fnDowns);
+        expect(fnDowns.get(0).startsWith("40:"), "1st start tap at 40 ms");
+        expect(fnDowns.get(1).startsWith("95:"), "2nd start tap at 95 ms");
+        expect(fnDowns.get(2).startsWith("295:"), "1st stop tap at 295 ms");
+        expect(fnDowns.get(3).startsWith("350:"), "2nd stop tap at 350 ms");
+        expect(r1.events.contains("350:mic:mute"), "mic muted after stop double-tap completes");
+        expect(p1.getState() == VibePttController.State.IDLE, "state returns to IDLE");
+
+        // 2) abortSafety() at 160 ms (during TAIL_HOLD) emits zero keys afterwards.
+        final FakeScheduler s2 = new FakeScheduler();
+        final Recorder r2 = new Recorder(s2);
+        final VibePttController p2 = new VibePttController(r2, s2);
+        p2.startPress(macDict, true, 350, true);
+        s2.advanceBy(160L);
+        p2.releasePress();
+        p2.abortSafety();
+        final int countAfterAbort = r2.events.size();
+        expect(!s2.hasPending(), "abortSafety cancels all timers");
+        s2.advanceBy(1000L);
+        expect(r2.events.size() == countAfterAbort, "zero events emitted after abortSafety");
+
+        // 3) abortSafety() at 60 ms while 2nd start tap is pending cancels 2nd tap timer.
+        final FakeScheduler s3 = new FakeScheduler();
+        final Recorder r3 = new Recorder(s3);
+        final VibePttController p3 = new VibePttController(r3, s3);
+        p3.startPress(macDict, true, 350, true);
+        s3.advanceBy(60L);
+        p3.abortSafety();
+        final int countAt60 = r3.events.size();
+        expect(!s3.hasPending(), "no dangling 2nd-tap timer after abortSafety at 60 ms");
+        s3.advanceBy(500L);
+        expect(r3.events.size() == countAt60, "zero post-abort Fn leakage after 60 ms abort");
+
+        // 4) abortSafety(false) (disconnect) emits zero keys and zero timers afterwards.
+        final FakeScheduler s4 = new FakeScheduler();
+        final Recorder r4 = new Recorder(s4);
+        final VibePttController p4 = new VibePttController(r4, s4);
+        p4.startPress(macDict, true, 350, true);
+        s4.advanceBy(120L);
+        final int preAbortSize = r4.events.size();
+        p4.abortSafety(false);
+        expect(!s4.hasPending(), "disconnect abort cancels all timers");
+        for (int i = preAbortSize; i < r4.events.size(); i++) {
+            final String ev = r4.events.get(i);
+            expect(!ev.contains(":kd:") && !ev.contains(":ku:") && !ev.contains(":releaseAll"),
+                "disconnect abort must not emit key event: " + ev);
+        }
+        final int afterDisconnectSize = r4.events.size();
+        s4.advanceBy(1000L);
+        expect(r4.events.size() == afterDisconnectSize, "zero events after disconnect abort");
+
+        // 5) Quick re-press during stop double-tap completes 2nd stop tap before starting new session.
+        final FakeScheduler s5 = new FakeScheduler();
+        final Recorder r5 = new Recorder(s5);
+        final VibePttController p5 = new VibePttController(r5, s5);
+        p5.startPress(macDict, false, 350, true);
+        s5.advanceBy(100L);
+        p5.releasePress();
+        s5.advanceBy(210L); // t=310: 1st stop tap sent at 300, 2nd stop tap due at 355.
+        p5.startPress(macDict, false, 350, true); // quick re-press mid stop double-tap
+        s5.advanceBy(150L); // t=460: stop 2nd tap at 355, new start 1st tap at 355, 2nd tap at 410.
+        int totalDowns = 0;
+        for (final String ev : r5.events) {
+            if (ev.contains(":kd:0xFF:0x00")) totalDowns++;
+        }
+        expect(totalDowns == 6, "stop double-tap completed (2+2+2=6 Fn downs), got " + totalDowns);
+    }
+
+    private static void testScrollRailThresholdAndCancel() {
+        final List<String> events = new ArrayList<>();
+        final VibeCodingModel.ScrollRailTracker tracker =
+            new VibeCodingModel.ScrollRailTracker(6f, 120f,
+                (kind, pointerId, flags, x, y, scrollWire) ->
+                    events.add(kind + ":" + pointerId + ":" + String.format("0x%04X", flags)));
+
+        // Short tap below threshold -> 0 events.
+        tracker.onDown(100f);
+        tracker.onMove(103f, 100);
+        tracker.onUp(100);
+        expect(events.isEmpty(), "short tap emits zero events, got " + events);
+
+        // Cancel below threshold -> 0 events.
+        tracker.onDown(100f);
+        tracker.onMove(105f, 100);
+        tracker.onCancel(100);
+        expect(events.isEmpty(), "sub-threshold cancel emits zero events, got " + events);
+
+        // Drag >= threshold -> Down + Move + Up.
+        tracker.onDown(100f);
+        tracker.onMove(112f, 100);
+        tracker.onUp(100);
+        expect(events.size() == 6, "engaged drag emits 2-finger Down+Move+Up (6 events), got " + events);
+        expect(events.get(0).startsWith("1:90:") && events.get(1).startsWith("1:91:"), "Down pair");
+        expect(events.get(2).startsWith("2:90:") && events.get(3).startsWith("2:91:"), "Move pair");
+        expect(events.get(4).startsWith("3:90:") && events.get(5).startsWith("3:91:"), "Up pair");
+
+        // Drag >= threshold + Cancel -> emits CANCEL (kind 4), never UP (kind 3).
+        events.clear();
+        tracker.onDown(100f);
+        tracker.onMove(115f, 100);
+        tracker.onCancel(100);
+        expect(events.size() == 6, "engaged cancel emits 2-finger Down+Move+Cancel");
+        expect(events.get(4).startsWith("4:90:") && events.get(5).startsWith("4:91:"),
+            "cancel emits TP_KIND_CANCEL (4), got " + events);
+    }
+
+    private static void testMicReadLoopPolicy() {
+        // Persistent negative error (-6 ERROR_DEAD_OBJECT) exits on the 1st read.
+        final int[] errCalls = {0};
+        final int[] chunkCalls = {0};
+        final VibeCodingModel.MicReadLoopRunner.Result errRes =
+            VibeCodingModel.MicReadLoopRunner.run(
+                1920,
+                () -> true,
+                (buf, off, len) -> {
+                    errCalls[0]++;
+                    return -6;
+                },
+                (buf, len) -> chunkCalls[0]++,
+                ms -> true);
+        expect(errRes.reason == VibeCodingModel.MicReadLoopRunner.ExitReason.READ_ERROR,
+            "negative read exits with READ_ERROR");
+        expect(errRes.errorCode == -6, "preserves error code -6");
+        expect(errCalls[0] == 1, "does not spin after -6 error");
+        expect(chunkCalls[0] == 0, "no chunk emitted on -6 error");
+
+        // Repeated zero-byte reads back off and exit cleanly at cap.
+        final int[] zeroCalls = {0};
+        final int[] sleeps = {0};
+        final VibeCodingModel.MicReadLoopRunner.Result zeroRes =
+            VibeCodingModel.MicReadLoopRunner.run(
+                1920,
+                () -> true,
+                (buf, off, len) -> {
+                    zeroCalls[0]++;
+                    return 0;
+                },
+                (buf, len) -> chunkCalls[0]++,
+                ms -> {
+                    expect(ms == VibeCodingModel.MicReadLoopRunner.ZERO_READ_BACKOFF_MS,
+                        "sleeps configured backoff ms");
+                    sleeps[0]++;
+                    return true;
+                });
+        expect(zeroRes.reason == VibeCodingModel.MicReadLoopRunner.ExitReason.ZERO_READ_TIMEOUT,
+            "zero reads exit with ZERO_READ_TIMEOUT");
+        expect(zeroCalls[0] == VibeCodingModel.MicReadLoopRunner.MAX_CONSECUTIVE_ZERO_READS,
+            "stops exactly at MAX_CONSECUTIVE_ZERO_READS");
+        expect(sleeps[0] == VibeCodingModel.MicReadLoopRunner.MAX_CONSECUTIVE_ZERO_READS - 1,
+            "sleeps between zero reads");
+    }
+
+    private static void testNsdDiscoveryEpochAndLossFiltering() {
+        final LanClientPolicy.NsdDiscoveryTracker tracker =
+            new LanClientPolicy.NsdDiscoveryTracker();
+
+        expect(tracker.beginStart().isEmpty(), "start publishes empty snapshot");
+        final LanClientPolicy.NsdDiscoveryTracker.ResolveTicket t1 =
+            tracker.onServiceFound("MacBook");
+        expect(t1 != null, "ticket created for MacBook");
+
+        final LanClientPolicy.NsdDiscoveryTracker.LostResult lost =
+            tracker.onServiceLost("MacBook");
+        expect(lost != null && lost.snapshot.isEmpty(), "onServiceLost empties snapshot");
+
+        final LanClientPolicy.LanHostEntry hostEntry = new LanClientPolicy.LanHostEntry(
+            "192.168.1.20", 19820, "MacBook", "macos", "fp1", true, false, 100L);
+        expect(tracker.onServiceResolved(t1, hostEntry) == null,
+            "late resolve after onServiceLost must be discarded");
+        expect(tracker.currentHosts().isEmpty(), "lost host is NOT resurrected");
+
+        // Re-discovered instance t2 supersedes stale t1.
+        final LanClientPolicy.NsdDiscoveryTracker.ResolveTicket t2 =
+            tracker.onServiceFound("MacBook");
+        expect(tracker.onServiceResolved(t1, hostEntry) == null,
+            "stale ticket t1 discarded after re-found t2");
+        final List<LanClientPolicy.LanHostEntry> afterT2 =
+            tracker.onServiceResolved(t2, hostEntry);
+        expect(afterT2 != null && afterT2.size() == 1, "current ticket t2 accepted");
+
+        // stop() and start() both publish empty snapshot and reject prior-epoch callbacks.
+        expect(tracker.beginStop().isEmpty(), "stop publishes empty snapshot");
+        expect(tracker.onServiceResolved(t2, hostEntry) == null,
+            "stopped epoch callback discarded");
+        expect(tracker.beginStart().isEmpty(), "restart publishes empty snapshot");
+        expect(tracker.onServiceResolved(t2, hostEntry) == null,
+            "previous-run callback discarded in new epoch");
+    }
+
     public static void main(String[] args) {
         testDictationPresets();
         testProfilesEditingResetAndJsonRoundTrip();
         testForegroundAutoSwitchAndDebounce();
         testPromptValidationAndUtf8Limit();
         testPhoneMicStandbyEligibilityAndFallback();
+        testExplicitModifierKeyComboEmitter();
         testPttNormalHoldAndRelease();
         testPttCancelAndAutoSend();
         testPttLockFlows();
         testToggleModesDriverlessFallbackAndAbort();
+        testDoubleTapTruncationAbortAndQuickRepress();
+        testScrollRailThresholdAndCancel();
+        testMicReadLoopPolicy();
+        testNsdDiscoveryEpochAndLossFiltering();
         System.out.println("VibeCodingLogicTest passed");
     }
 }

@@ -690,13 +690,7 @@ void HostController::stop_lan_services() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
-    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-      active_mic_link_id_.store(0, std::memory_order_release);
-      virtual_mic_.stop();
-    }
-    ch->mic_enabled.store(false, std::memory_order_release);
-    ch->mic_muted.store(false, std::memory_order_release);
-    ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    release_mic_ownership_for_link(ch);
     touch_bar_.on_link_disconnected(ch->link_id);
     notify_arbiter_lan_disconnected(ch);
   }

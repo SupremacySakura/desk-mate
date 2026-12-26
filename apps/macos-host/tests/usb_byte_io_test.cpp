@@ -2201,6 +2201,234 @@ bool test_single_active_mic_source_and_switching() {
   return true;
 }
 
+bool test_concurrent_mobile_mic_start_race() {
+  using namespace deskmate::protocol;
+
+  char dir_tmpl[] = "/tmp/dm_mic_race_test_XXXXXX";
+  char *temp_dir = mkdtemp(dir_tmpl);
+  if (temp_dir == nullptr) {
+    std::fprintf(stderr, "FAIL mkdtemp for concurrent mic race test\n");
+    return false;
+  }
+  ::chmod(temp_dir, 0770);
+  const std::string shm_path = std::string(temp_dir) + "/mic_ring_v2.shm";
+
+  deskmate::macos_mic::SharedMicRing reader;
+  if (!reader.open(true, shm_path.c_str())) {
+    std::fprintf(stderr, "FAIL could not open SHM for concurrent mic race test\n");
+    ::rmdir(temp_dir);
+    return false;
+  }
+
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  if (bridge == nullptr) {
+    reader.close();
+    ::unlink(shm_path.c_str());
+    ::rmdir(temp_dir);
+    return false;
+  }
+  {
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    bridge->virtual_mic_shm_path_override = shm_path;
+  }
+
+  auto make_pair = [&](std::uint64_t link_id, std::uint32_t nonce,
+                       std::shared_ptr<DeviceLink> &link_out,
+                       std::unique_ptr<DeviceSession> &dev_out,
+                       std::unique_ptr<MemoryPipeIo> &host_io_out,
+                       std::unique_ptr<MemoryPipeIo> &dev_io_out,
+                       ManualClock &clock) -> bool {
+    auto h2d = std::make_shared<MemoryPipeIo::Buffer>();
+    auto d2h = std::make_shared<MemoryPipeIo::Buffer>();
+    host_io_out = std::make_unique<MemoryPipeIo>(d2h, h2d);
+    dev_io_out = std::make_unique<MemoryPipeIo>(h2d, d2h);
+
+    DeviceSessionConfig dev_cfg;
+    dev_cfg.session_nonce = nonce;
+    dev_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+    dev_out = std::make_unique<DeviceSession>(*dev_io_out, clock, dev_cfg, nullptr);
+    dev_out->start();
+    dev_out->pump();
+
+    HostSessionConfig host_cfg;
+    host_cfg.video_stream_id = nonce;
+    host_cfg.initial_config_id = 1;
+    host_cfg.host_capabilities.input_capabilities = kInputCapMicUplink;
+    host_cfg.capabilities = CapabilitySet{
+        {VideoEncoder::H264}, {PixelFormat::Nv12}, {{1920, 1080, 60}}};
+
+    link_out = std::make_shared<DeviceLink>();
+    link_out->bridge = bridge;
+    link_out->link_id = link_id;
+    link_out->session =
+        std::make_unique<HostSession>(*host_io_out, clock, host_cfg, nullptr);
+    link_out->session->start();
+    for (int i = 0; i < 6; ++i) {
+      link_out->session->pump();
+      dev_out->pump();
+    }
+    const std::array<std::uint8_t, 4> idr{0x00, 0x00, 0x00, 0x01};
+    if (link_out->session->send_video_frame(idr, 1000, true) !=
+        VideoSendStatus::Sent) {
+      return false;
+    }
+    link_out->session->pump();
+    dev_out->pump();
+    return dev_out->state() == SessionState::Streaming;
+  };
+
+  constexpr int kIterations = 200;
+  int total_preemptions = 0;
+  bool ok = true;
+
+  for (int iter = 0; iter < kIterations; ++iter) {
+    ManualClock clockA;
+    ManualClock clockB;
+    std::shared_ptr<DeviceLink> linkA, linkB;
+    std::unique_ptr<DeviceSession> devA, devB;
+    std::unique_ptr<MemoryPipeIo> hostIoA, devIoA, hostIoB, devIoB;
+
+    if (!make_pair(1, static_cast<std::uint32_t>(0x7000 + iter * 2),
+                   linkA, devA, hostIoA, devIoA, clockA) ||
+        !make_pair(2, static_cast<std::uint32_t>(0x7001 + iter * 2),
+                   linkB, devB, hostIoB, devIoB, clockB)) {
+      std::fprintf(stderr, "FAIL iter %d: could not create streaming pair\n", iter);
+      ok = false;
+      break;
+    }
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.clear();
+      bridge->links.emplace(1, linkA);
+      bridge->links.emplace(2, linkB);
+    }
+    bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
+
+    MicControlMessage start_msg{};
+    start_msg.command = MicControlCommand::Start;
+    start_msg.flags = 0;
+    start_msg.sample_rate_hz = 48000U;
+    start_msg.channels = 1U;
+
+    std::mutex start_mutex;
+    std::condition_variable start_cv;
+    int ready = 0;
+    bool go = false;
+
+    auto run_worker = [&](const std::shared_ptr<DeviceLink> &link) {
+      {
+        std::unique_lock<std::mutex> lk(start_mutex);
+        ++ready;
+        start_cv.notify_all();
+        start_cv.wait_for(lk, std::chrono::seconds(2), [&] { return go; });
+      }
+      handle_mic_control_message_locked(link, start_msg);
+    };
+
+    std::thread tA(run_worker, linkA);
+    std::thread tB(run_worker, linkB);
+    {
+      std::unique_lock<std::mutex> lk(start_mutex);
+      start_cv.wait_for(lk, std::chrono::seconds(2), [&] { return ready == 2; });
+      go = true;
+      start_cv.notify_all();
+    }
+    tA.join();
+    tB.join();
+
+    linkA->session->pump();
+    linkB->session->pump();
+    devA->pump();
+    devB->pump();
+
+    const auto msgsA = devA->take_mic_control_messages();
+    const auto msgsB = devB->take_mic_control_messages();
+
+    auto analyze = [](const std::vector<MicControlMessage> &msgs, int &acks,
+                      int &stops, bool &stop_before_ack) {
+      acks = 0;
+      stops = 0;
+      stop_before_ack = false;
+      bool saw_ack = false;
+      for (const auto &m : msgs) {
+        if (m.command == MicControlCommand::StatusReport &&
+            (m.flags & kMicControlFlagAck) != 0) {
+          ++acks;
+          saw_ack = true;
+        } else if (m.command == MicControlCommand::Stop) {
+          ++stops;
+          if (!saw_ack) {
+            stop_before_ack = true;
+          }
+        }
+      }
+    };
+
+    int ackA = 0, stopA = 0, ackB = 0, stopB = 0;
+    bool stopBeforeAckA = false, stopBeforeAckB = false;
+    analyze(msgsA, ackA, stopA, stopBeforeAckA);
+    analyze(msgsB, ackB, stopB, stopBeforeAckB);
+
+    const int total_acks = ackA + ackB;
+    const int total_stops = stopA + stopB;
+    const bool enA = linkA->mic_enabled.load(std::memory_order_acquire);
+    const bool enB = linkB->mic_enabled.load(std::memory_order_acquire);
+    const std::uint64_t owner =
+        bridge->active_mic_link_id.load(std::memory_order_acquire);
+
+    if (total_acks == 2 && total_stops == 0) {
+      std::fprintf(stderr, "FAIL iter %d: double ACK with zero Stop!\n", iter);
+      ok = false;
+      break;
+    }
+    if ((enA ? 1 : 0) + (enB ? 1 : 0) != 1) {
+      std::fprintf(stderr, "FAIL iter %d: expected exactly 1 enabled link (enA=%d enB=%d)\n",
+                   iter, enA ? 1 : 0, enB ? 1 : 0);
+      ok = false;
+      break;
+    }
+    if ((enA && owner != 1) || (enB && owner != 2)) {
+      std::fprintf(stderr, "FAIL iter %d: active_mic_link_id=%llu mismatches enA=%d enB=%d\n",
+                   iter, static_cast<unsigned long long>(owner), enA ? 1 : 0, enB ? 1 : 0);
+      ok = false;
+      break;
+    }
+    if (stopBeforeAckA || stopBeforeAckB) {
+      std::fprintf(stderr, "FAIL iter %d: Stop arrived before Ack (A=%d B=%d)\n",
+                   iter, stopBeforeAckA ? 1 : 0, stopBeforeAckB ? 1 : 0);
+      ok = false;
+      break;
+    }
+    const int winner_ack = enA ? ackA : ackB;
+    const int winner_stop = enA ? stopA : stopB;
+    const int loser_ack = enA ? ackB : ackA;
+    const int loser_stop = enA ? stopB : stopA;
+    if (winner_ack != 1 || winner_stop != 0 || loser_ack != loser_stop) {
+      std::fprintf(stderr,
+                   "FAIL iter %d: invalid wire contract (winner ack=%d stop=%d, loser ack=%d stop=%d)\n",
+                   iter, winner_ack, winner_stop, loser_ack, loser_stop);
+      ok = false;
+      break;
+    }
+    total_preemptions += loser_stop;
+  }
+
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.clear();
+  }
+  reader.close();
+  dm_bridge_destroy(bridge);
+  ::unlink(shm_path.c_str());
+  ::rmdir(temp_dir);
+  if (ok) {
+    std::printf("PASS macOS concurrent mobile mic Start race (%d iterations, %d preemptions, 0 double-ACK)\n",
+                kIterations, total_preemptions);
+  }
+  return ok;
+}
+
 bool test_virtual_mic_reopen_after_inode_replacement_and_close() {
   using namespace deskmate::protocol;
 
@@ -3016,6 +3244,7 @@ int main() {
   const bool virtual_mic_ring = test_virtual_mic_shared_ring();
   const bool virtual_mic_sec = test_virtual_mic_shm_security();
   const bool virtual_mic_switch = test_single_active_mic_source_and_switching();
+  const bool virtual_mic_race = test_concurrent_mobile_mic_start_race();
   const bool virtual_mic_reopen = test_virtual_mic_reopen_after_inode_replacement_and_close();
   const bool hdr10_bridge = test_hdr10_bridge_capability_gating_and_pixel_format_reconfigure();
   const bool snapshot_usb_bytes = test_snapshot_read_only_and_usb_byte_semantics();
@@ -3023,8 +3252,8 @@ int main() {
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
                  auto_connect_pending && chunk_guard && virtual_mic_ring &&
-                 virtual_mic_sec && virtual_mic_switch && virtual_mic_reopen &&
-                 hdr10_bridge && snapshot_usb_bytes
+                 virtual_mic_sec && virtual_mic_switch && virtual_mic_race &&
+                 virtual_mic_reopen && hdr10_bridge && snapshot_usb_bytes
              ? 0
              : 1;
 }

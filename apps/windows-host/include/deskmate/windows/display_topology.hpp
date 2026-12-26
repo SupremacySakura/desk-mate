@@ -146,6 +146,14 @@ struct TopologyInteractionState {
 // preserving relative geometry. No-op when no item has is_primary == true.
 void normalize_topology_primary_origin(std::vector<TopologyDisplayItem>& items);
 
+// Sorts displays deterministically with a strictly transitive,
+// permutation-invariant ordering: primary displays first (by x, y, id), then
+// non-primary displays grouped left-to-right into column buckets anchored at
+// each bucket's leftmost X (within column_tolerance_px), ordered by
+// (column_bucket, y, x, id).
+void sort_topology_displays(std::vector<TopologyDisplayItem>& items,
+                            double column_tolerance_px = 8.0);
+
 // Extracts the commit snapshot for a normal pointer-up release.
 [[nodiscard]] TopologyDragCommitSnapshot extract_topology_drag_commit(
     const TopologyInteractionState& state);

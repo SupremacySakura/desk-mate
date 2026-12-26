@@ -28,7 +28,9 @@ final class VibeCodingModel {
         TOO_LONG
     }
 
-    // DeskMate wire modifier bitmask (core/include/deskmate/protocol_input_audio.hpp).
+    // DeskMate wire key flags & modifier bitmask (core/include/deskmate/protocol_input_audio.hpp).
+    static final int HID_FLAG_KEY_DOWN = 0x0001;
+    static final int HID_FLAG_RELEASE_ALL = 0x0008;
     static final int MOD_SHIFT = 0x0010;
     static final int MOD_CTRL = 0x0020;
     static final int MOD_ALT = 0x0040;
@@ -54,7 +56,12 @@ final class VibeCodingModel {
     static final int HID_DOWN = 0x51;
     static final int HID_F13 = 0x68;
     static final int HID_F20 = 0x6F;
+    static final int HID_LCTRL = 0xE0;
+    static final int HID_LSHIFT = 0xE1;
+    static final int HID_LALT = 0xE2;
+    static final int HID_LMETA = 0xE3;
     static final int HID_RCTRL = 0xE4;
+    static final int HID_RSHIFT = 0xE5;
     static final int HID_RALT = 0xE6;
     static final int HID_RMETA = 0xE7;
     static final int HID_FN = 0xFF;
@@ -376,6 +383,352 @@ final class VibeCodingModel {
                 return mapped;
             }
             return null;
+        }
+    }
+
+    static int modifierBitForHid(int hidUsage) {
+        switch (hidUsage) {
+            case HID_LCTRL:
+            case HID_RCTRL:
+                return MOD_CTRL;
+            case HID_LSHIFT:
+            case HID_RSHIFT:
+                return MOD_SHIFT;
+            case HID_LALT:
+            case HID_RALT:
+                return MOD_ALT;
+            case HID_LMETA:
+            case HID_RMETA:
+                return MOD_META;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * Emits explicit HID modifier key press/release events around primary keys
+     * so desktop hosts (Windows TrackpadEngine & macOS TrackpadKeyboardInjector)
+     * see active modifier state rather than dropping modifier bits.
+     */
+    static final class KeyComboEmitter {
+        interface KeySink {
+            void sendKey(int hidUsage, int flags);
+        }
+
+        private static final int[] MOD_ORDER_BITS = new int[] {
+            MOD_CTRL, MOD_ALT, MOD_SHIFT, MOD_META
+        };
+        private static final int[] MOD_ORDER_USAGES = new int[] {
+            HID_LCTRL, HID_LALT, HID_LSHIFT, HID_LMETA
+        };
+
+        private final KeySink sink;
+        private final int[] heldModUsages = new int[4];
+        private final int[] heldModBits = new int[4];
+        private int heldModCount;
+        private int heldPrimaryModMask;
+
+        KeyComboEmitter(KeySink sink) {
+            this.sink = sink;
+        }
+
+        int getActiveModifierMask() {
+            int mask = heldPrimaryModMask;
+            for (int i = 0; i < heldModCount; i++) {
+                mask |= heldModBits[i];
+            }
+            return mask & MOD_ALL;
+        }
+
+        void emitTap(int hidUsage, int modifiers, int alreadyHeldModMask) {
+            if (sink == null || hidUsage == 0) {
+                return;
+            }
+            final int baseHeld = (alreadyHeldModMask | getActiveModifierMask()) & MOD_ALL;
+            final int primaryModBit = modifierBitForHid(hidUsage);
+            final int needed = modifiers & MOD_ALL;
+
+            final int[] toPressUsages = new int[4];
+            final int[] toPressBits = new int[4];
+            int count = 0;
+            for (int i = 0; i < MOD_ORDER_BITS.length; i++) {
+                final int bit = MOD_ORDER_BITS[i];
+                if ((needed & bit) != 0 && (baseHeld & bit) == 0 && bit != primaryModBit) {
+                    toPressUsages[count] = MOD_ORDER_USAGES[i];
+                    toPressBits[count] = bit;
+                    count++;
+                }
+            }
+
+            int runningMask = baseHeld;
+            for (int i = 0; i < count; i++) {
+                runningMask |= toPressBits[i];
+                sink.sendKey(toPressUsages[i], runningMask | HID_FLAG_KEY_DOWN);
+            }
+            sink.sendKey(hidUsage, runningMask | HID_FLAG_KEY_DOWN);
+            sink.sendKey(hidUsage, runningMask);
+            for (int i = count - 1; i >= 0; i--) {
+                runningMask &= ~toPressBits[i];
+                sink.sendKey(toPressUsages[i], runningMask);
+            }
+        }
+
+        void emitKeyDown(int hidUsage, int modifiers, int alreadyHeldModMask) {
+            if (sink == null || hidUsage == 0) {
+                return;
+            }
+            final int baseHeld = (alreadyHeldModMask | getActiveModifierMask()) & MOD_ALL;
+            final int primaryModBit = modifierBitForHid(hidUsage);
+            final int needed = modifiers & MOD_ALL;
+
+            int runningMask = baseHeld;
+            for (int i = 0; i < MOD_ORDER_BITS.length; i++) {
+                final int bit = MOD_ORDER_BITS[i];
+                if ((needed & bit) != 0 && (baseHeld & bit) == 0 && bit != primaryModBit) {
+                    runningMask |= bit;
+                    if (heldModCount < heldModUsages.length) {
+                        heldModUsages[heldModCount] = MOD_ORDER_USAGES[i];
+                        heldModBits[heldModCount] = bit;
+                        heldModCount++;
+                    }
+                    sink.sendKey(MOD_ORDER_USAGES[i], runningMask | HID_FLAG_KEY_DOWN);
+                }
+            }
+            sink.sendKey(hidUsage, runningMask | HID_FLAG_KEY_DOWN);
+            if (primaryModBit != 0) {
+                heldPrimaryModMask |= primaryModBit;
+            }
+        }
+
+        void emitKeyUp(int hidUsage, int modifiers, int alreadyHeldModMask) {
+            if (sink == null || hidUsage == 0) {
+                return;
+            }
+            final int primaryModBit = modifierBitForHid(hidUsage);
+            if (primaryModBit != 0) {
+                heldPrimaryModMask &= ~primaryModBit;
+            }
+            int runningMask = (alreadyHeldModMask | getActiveModifierMask()) & MOD_ALL;
+            sink.sendKey(hidUsage, runningMask);
+            for (int i = heldModCount - 1; i >= 0; i--) {
+                runningMask &= ~heldModBits[i];
+                sink.sendKey(heldModUsages[i], runningMask);
+                heldModUsages[i] = 0;
+                heldModBits[i] = 0;
+            }
+            heldModCount = 0;
+        }
+
+        void emitReleaseAll() {
+            heldModCount = 0;
+            heldPrimaryModMask = 0;
+            for (int i = 0; i < heldModUsages.length; i++) {
+                heldModUsages[i] = 0;
+                heldModBits[i] = 0;
+            }
+            if (sink != null) {
+                sink.sendKey(0, HID_FLAG_RELEASE_ALL);
+            }
+        }
+    }
+
+    /**
+     * Pure-Java vertical scroll rail tracker that avoids emitting 2-finger
+     * Down on ACTION_DOWN (preventing short-tap right-clicks) and emits
+     * CANCEL rather than UP on ACTION_CANCEL.
+     */
+    static final class ScrollRailTracker {
+        static final int TP_KIND_DOWN = 1;
+        static final int TP_KIND_MOVE = 2;
+        static final int TP_KIND_UP = 3;
+        static final int TP_KIND_CANCEL = 4;
+        static final int TP_FLAG_MULTI_TOUCH = 0x0002;
+        static final int TP_FLAG_FRAME_COMMIT = 0x0004;
+        static final int TP_FLAG_SURFACE = 0x0008;
+        static final int TP_FLAG_COUNT_SHIFT = 8;
+        static final int POINTER_A = 90;
+        static final int POINTER_B = 91;
+
+        interface Sink {
+            void sendTrackpad(int kind, int pointerId, int flags, float x, float y, int scrollWire);
+        }
+
+        private final float engageThresholdPx;
+        private final float spanPx;
+        private final Sink sink;
+        private boolean tracking;
+        private boolean engaged;
+        private float startY;
+        private float lastY;
+        private float virtualY = 0.5f;
+
+        ScrollRailTracker(float engageThresholdPx, float spanPx, Sink sink) {
+            this.engageThresholdPx = Math.max(1f, engageThresholdPx);
+            this.spanPx = Math.max(1f, spanPx);
+            this.sink = sink;
+        }
+
+        boolean isEngaged() {
+            return engaged;
+        }
+
+        void onDown(float y) {
+            tracking = true;
+            engaged = false;
+            startY = y;
+            lastY = y;
+            virtualY = 0.5f;
+        }
+
+        void onMove(float y, int scrollWire) {
+            if (!tracking) {
+                return;
+            }
+            if (!engaged) {
+                if (Math.abs(y - startY) < engageThresholdPx) {
+                    return;
+                }
+                engaged = true;
+                lastY = y;
+                emitTwoFinger(TP_KIND_DOWN, 2, 0.5f, scrollWire);
+                virtualY = clampVirtualY(0.5f + (y - startY) / spanPx * 0.45f);
+                emitTwoFinger(TP_KIND_MOVE, 2, virtualY, scrollWire);
+                return;
+            }
+            final float dy = y - lastY;
+            lastY = y;
+            virtualY += dy / spanPx * 0.45f;
+            if (virtualY < 0.08f || virtualY > 0.92f) {
+                final float clamped = clampVirtualY(virtualY);
+                emitTwoFingerLift(TP_KIND_UP, clamped, scrollWire);
+                virtualY = 0.5f;
+                emitTwoFinger(TP_KIND_DOWN, 2, virtualY, scrollWire);
+            } else {
+                emitTwoFinger(TP_KIND_MOVE, 2, virtualY, scrollWire);
+            }
+        }
+
+        void onUp(int scrollWire) {
+            if (!tracking) {
+                return;
+            }
+            final boolean wasEngaged = engaged;
+            tracking = false;
+            engaged = false;
+            if (wasEngaged) {
+                emitTwoFingerLift(TP_KIND_UP, clampVirtualY(virtualY), scrollWire);
+            }
+        }
+
+        void onCancel(int scrollWire) {
+            if (!tracking) {
+                return;
+            }
+            final boolean wasEngaged = engaged;
+            tracking = false;
+            engaged = false;
+            if (wasEngaged) {
+                emitTwoFingerLift(TP_KIND_CANCEL, clampVirtualY(virtualY), scrollWire);
+            }
+        }
+
+        private void emitTwoFinger(int kind, int count, float y, int scrollWire) {
+            if (sink == null) return;
+            final int base = TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | (count << TP_FLAG_COUNT_SHIFT);
+            sink.sendTrackpad(kind, POINTER_A, base, 0.45f, y, scrollWire);
+            sink.sendTrackpad(kind, POINTER_B, base | TP_FLAG_FRAME_COMMIT, 0.55f, y, scrollWire);
+        }
+
+        private void emitTwoFingerLift(int kind, float y, int scrollWire) {
+            if (sink == null) return;
+            final int base = TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH;
+            sink.sendTrackpad(kind, POINTER_A, base | (1 << TP_FLAG_COUNT_SHIFT), 0.45f, y, scrollWire);
+            sink.sendTrackpad(kind, POINTER_B, base | TP_FLAG_FRAME_COMMIT, 0.55f, y, scrollWire);
+        }
+
+        private static float clampVirtualY(float y) {
+            return Math.max(0.05f, Math.min(0.95f, y));
+        }
+    }
+
+    /**
+     * Pure-Java bounded audio read loop used by {@link MicCapturer} so negative
+     * AudioRecord error codes exit immediately and repeated zero-byte reads
+     * back off and terminate instead of spinning forever.
+     */
+    static final class MicReadLoopRunner {
+        static final int MAX_CONSECUTIVE_ZERO_READS = 50;
+        static final long ZERO_READ_BACKOFF_MS = 5L;
+
+        enum ExitReason {
+            STOPPED,
+            READ_ERROR,
+            ZERO_READ_TIMEOUT
+        }
+
+        static final class Result {
+            final ExitReason reason;
+            final int errorCode;
+
+            Result(ExitReason reason, int errorCode) {
+                this.reason = reason;
+                this.errorCode = errorCode;
+            }
+        }
+
+        interface ActiveCheck {
+            boolean isActive();
+        }
+
+        interface ReadSource {
+            int read(byte[] buf, int offset, int length);
+        }
+
+        interface ChunkConsumer {
+            void onChunk(byte[] buf, int length);
+        }
+
+        interface Sleeper {
+            boolean sleepMs(long ms);
+        }
+
+        private MicReadLoopRunner() {}
+
+        static Result run(int chunkBytes,
+                          ActiveCheck active,
+                          ReadSource source,
+                          ChunkConsumer consumer,
+                          Sleeper sleeper) {
+            final byte[] buf = new byte[chunkBytes];
+            int consecutiveZeros = 0;
+            while (active.isActive()) {
+                int offset = 0;
+                while (active.isActive() && offset < chunkBytes) {
+                    final int n = source.read(buf, offset, chunkBytes - offset);
+                    if (n < 0) {
+                        return new Result(ExitReason.READ_ERROR, n);
+                    }
+                    if (n == 0) {
+                        consecutiveZeros++;
+                        if (consecutiveZeros >= MAX_CONSECUTIVE_ZERO_READS) {
+                            return new Result(ExitReason.ZERO_READ_TIMEOUT, 0);
+                        }
+                        if (sleeper != null && !sleeper.sleepMs(ZERO_READ_BACKOFF_MS)) {
+                            return new Result(ExitReason.STOPPED, 0);
+                        }
+                        continue;
+                    }
+                    consecutiveZeros = 0;
+                    offset += n;
+                }
+                if (!active.isActive()) {
+                    return new Result(ExitReason.STOPPED, 0);
+                }
+                if (offset > 0 && consumer != null) {
+                    consumer.onChunk(buf, offset);
+                }
+            }
+            return new Result(ExitReason.STOPPED, 0);
         }
     }
 

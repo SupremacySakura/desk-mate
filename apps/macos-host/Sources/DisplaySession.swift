@@ -226,13 +226,9 @@ enum DisplayInventory {
             ))
         }
 
-        // Deterministic numbering: primary = 1, others sorted left-to-right then top-to-bottom.
-        let sorted = rawItems.sorted { lhs, rhs in
-            if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
-            if abs(lhs.x - rhs.x) > 8.0 { return lhs.x < rhs.x }
-            if abs(lhs.y - rhs.y) > 8.0 { return lhs.y < rhs.y }
-            return lhs.id < rhs.id
-        }
+        // Deterministic numbering: primary = 1, others grouped into fixed-anchor
+        // columns left-to-right then ordered top-to-bottom.
+        let sorted = DisplayTopologySolver.sortDisplaysForNumbering(rawItems)
         return sorted.enumerated().map { idx, item in
             var copy = item
             copy.indexNumber = idx + 1

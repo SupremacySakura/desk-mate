@@ -318,9 +318,14 @@ void link_worker(std::shared_ptr<DeviceLink> link);
 void cleanup_legacy_virtual_mic_shm(DMBridge *bridge);
 bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
                                         std::string *error_out = nullptr);
+void stop_other_active_mic_links_locked(
+    DMBridge *bridge, std::uint64_t keep_link_id, std::uint32_t eff_rate,
+    std::uint8_t eff_channels,
+    std::vector<std::shared_ptr<DeviceLink>> &stopped_links_out);
 void stop_other_active_mic_links(DMBridge *bridge, std::uint64_t keep_link_id,
                                  std::uint32_t eff_rate,
                                  std::uint8_t eff_channels);
+void clear_mic_owner_if_matches(DMBridge *bridge, std::uint64_t link_id);
 void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);
@@ -773,6 +778,14 @@ struct DMBridge {
   deskmate::platform::LocalLanInterfaces lan_cached_local_interfaces;
   std::string lan_selected_local_ip;
 
+  // Lock order invariant for mic ownership:
+  //   mic_owner_mutex -> links_mutex (snapshot only, released immediately)
+  //   mic_owner_mutex -> link->session_mutex (single link at a time)
+  //   mic_owner_mutex -> virtual_mic_mutex (leaf)
+  // Never acquire mic_owner_mutex while holding links_mutex, session_mutex,
+  // or virtual_mic_mutex.
+  std::mutex mic_owner_mutex;
+  std::uint64_t mic_owner_gen{0};
   std::mutex virtual_mic_mutex;
   deskmate::macos_mic::SharedMicRing virtual_mic_shm;
   std::string virtual_mic_shm_path_override;

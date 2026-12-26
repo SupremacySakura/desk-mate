@@ -12,6 +12,9 @@ struct UpdateManagerSecurityTests {
     static func main() {
         testSecurityValidation()
         testSchedulerTimelinessAndBackoff()
+        testSemVerPrereleaseOrdering()
+        testInvalidManifestAdvancesRetryBackoff()
+        testPeriodicCheckSchedulesTwoHoursAfterStartupCheck()
         testSkipVersionAndOneShotNotificationPolicy()
         testSnapshotVisibilityAndPersistence()
         print("all macOS UpdateManager security & scheduler tests passed")
@@ -99,6 +102,301 @@ struct UpdateManagerSecurityTests {
         scheduler.markCheckSucceeded(at: t0 + 935)
         check(scheduler.consecutiveAutoFailures == 0, "success resets failure count")
         check(scheduler.nextRetryAt == nil, "success clears nextRetryAt")
+    }
+
+    static func testSemVerPrereleaseOrdering() {
+        let orderedChain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ]
+        for i in 0..<orderedChain.count {
+            for j in (i + 1)..<orderedChain.count {
+                guard let lhs = ParsedSemVer(orderedChain[i]),
+                      let rhs = ParsedSemVer(orderedChain[j]) else {
+                    check(false, "failed to parse \(orderedChain[i]) or \(orderedChain[j])")
+                    return
+                }
+                check(lhs < rhs, "\(orderedChain[i]) must be < \(orderedChain[j])")
+                check(!(rhs < lhs), "\(orderedChain[j]) must not be < \(orderedChain[i])")
+            }
+        }
+
+        guard let beta2 = ParsedSemVer("2.4.0-beta.2"),
+              let beta10 = ParsedSemVer("2.4.0-beta.10"),
+              let alpha2 = ParsedSemVer("2.4.0-alpha.2"),
+              let alpha10 = ParsedSemVer("2.4.0-alpha.10"),
+              let huge1 = ParsedSemVer("2.4.0-beta.99999999999999999999999999"),
+              let huge2 = ParsedSemVer("2.4.0-beta.100000000000000000000000000") else {
+            check(false, "failed to parse beta/alpha/huge prerelease versions")
+            return
+        }
+        check(beta2 < beta10, "2.4.0-beta.2 < 2.4.0-beta.10")
+        check(!(beta10 < beta2), "2.4.0-beta.10 not < 2.4.0-beta.2")
+        check(alpha2 < alpha10, "2.4.0-alpha.2 < 2.4.0-alpha.10")
+        check(huge1 < huge2, "arbitrary-length numeric prerelease identifiers compare without overflow")
+        check(
+            UpdateVersionPolicy.shouldSurfaceUpdate(
+                candidateVersion: "2.4.0-beta.10",
+                skippedVersion: "2.4.0-beta.2",
+                manual: false
+            ),
+            "2.4.0-beta.10 must surface when 2.4.0-beta.2 is skipped"
+        )
+    }
+
+    final class StubManifestURLProtocol: URLProtocol {
+        static let lock = NSLock()
+        static var handler: ((URLRequest) -> (Int, Data))?
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            Self.lock.lock()
+            let currentHandler = Self.handler
+            Self.lock.unlock()
+            guard let currentHandler else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            let (status, data) = currentHandler(request)
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    static func makeStubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubManifestURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    static func waitForCondition(timeout: TimeInterval = 5.0, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return condition()
+    }
+
+    static func testInvalidManifestAdvancesRetryBackoff() {
+        let suiteName = "dev.deskmate.update_manager_backoff.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            check(false, "failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let badManifestJSON = """
+        {
+          "schema": 1,
+          "version": "9.9.9",
+          "artifacts": {
+            "\(UpdateConfig.platformKey)": {
+              "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v9.9.9/DeskMate.zip",
+              "sha256": "\(String(repeating: "a", count: 64))",
+              "size": 1024,
+              "signature": "\(String(repeating: "0", count: 128))"
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        StubManifestURLProtocol.lock.lock()
+        StubManifestURLProtocol.handler = { _ in (200, badManifestJSON) }
+        StubManifestURLProtocol.lock.unlock()
+        defer {
+            StubManifestURLProtocol.lock.lock()
+            StubManifestURLProtocol.handler = nil
+            StubManifestURLProtocol.lock.unlock()
+        }
+
+        let schedLock = NSLock()
+        var currentTime: TimeInterval = 1000.0
+        var scheduledDelays: [TimeInterval] = []
+        var scheduledWork: [DispatchWorkItem] = []
+
+        let mgr = UpdateManager(
+            defaults: defaults,
+            urlSession: makeStubSession(),
+            manifestURLStringOverride: "https://example.invalid/update-manifest.json",
+            currentVersionOverride: "2.3.0",
+            nowProvider: {
+                schedLock.lock()
+                defer { schedLock.unlock() }
+                return currentTime
+            },
+            delayedScheduler: { delay, work in
+                schedLock.lock()
+                scheduledDelays.append(delay)
+                scheduledWork.append(work)
+                schedLock.unlock()
+            }
+        )
+
+        // Check 1 -> fail -> 30s retry
+        mgr.checkForUpdates(manual: false)
+        check(waitForCondition { mgr.snapshot().phase == .idle && mgr.snapshot().retryAttempt == 1 }, "1st invalid manifest sets retryAttempt=1")
+        schedLock.lock()
+        check(scheduledDelays == [30.0], "1st invalid manifest schedules 30s retry (got \(scheduledDelays))")
+        let retry1 = scheduledWork.last
+        currentTime += 30.0
+        schedLock.unlock()
+
+        // Check 2 -> fail -> 120s retry
+        retry1?.perform()
+        check(waitForCondition { mgr.snapshot().phase == .idle && mgr.snapshot().retryAttempt == 2 }, "2nd invalid manifest sets retryAttempt=2")
+        schedLock.lock()
+        check(scheduledDelays == [30.0, 120.0], "2nd invalid manifest schedules 120s retry (got \(scheduledDelays))")
+        let retry2 = scheduledWork.last
+        currentTime += 120.0
+        schedLock.unlock()
+
+        // Check 3 -> fail -> 600s retry
+        retry2?.perform()
+        check(waitForCondition { mgr.snapshot().phase == .idle && mgr.snapshot().retryAttempt == 3 }, "3rd invalid manifest sets retryAttempt=3")
+        schedLock.lock()
+        check(scheduledDelays == [30.0, 120.0, 600.0], "3rd invalid manifest schedules 600s retry (got \(scheduledDelays))")
+        let retry3 = scheduledWork.last
+        currentTime += 600.0
+        schedLock.unlock()
+
+        // Check 4 -> fail -> stop short retry (no new delay scheduled!)
+        retry3?.perform()
+        check(waitForCondition { mgr.snapshot().phase == .idle && mgr.snapshot().retryAttempt == 0 && mgr.snapshot().statusText.contains("下次周期") }, "4th invalid manifest stops short retries")
+        schedLock.lock()
+        check(scheduledDelays == [30.0, 120.0, 600.0], "4th invalid manifest schedules no further short retry (got \(scheduledDelays))")
+        currentTime += 7200.0
+        schedLock.unlock()
+
+        // Check 5 -> fail -> still stopped (never reset back to 30s!)
+        mgr.checkForUpdates(manual: false)
+        check(waitForCondition { mgr.snapshot().phase == .idle && mgr.snapshot().retryAttempt == 0 && mgr.snapshot().statusText.contains("下次周期") }, "5th invalid manifest stays stopped without resetting to 30s")
+        schedLock.lock()
+        check(scheduledDelays == [30.0, 120.0, 600.0], "5th invalid manifest must never reset backoff to 30s (got \(scheduledDelays))")
+        schedLock.unlock()
+    }
+
+    static func testPeriodicCheckSchedulesTwoHoursAfterStartupCheck() {
+        let suiteName = "dev.deskmate.update_manager_periodic.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            check(false, "failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let upToDateJSON = """
+        {
+          "schema": 1,
+          "version": "2.3.0",
+          "artifacts": {}
+        }
+        """.data(using: .utf8)!
+
+        let reqLock = NSLock()
+        var requestCount = 0
+        StubManifestURLProtocol.lock.lock()
+        StubManifestURLProtocol.handler = { _ in
+            reqLock.lock()
+            requestCount += 1
+            reqLock.unlock()
+            return (200, upToDateJSON)
+        }
+        StubManifestURLProtocol.lock.unlock()
+        defer {
+            StubManifestURLProtocol.lock.lock()
+            StubManifestURLProtocol.handler = nil
+            StubManifestURLProtocol.lock.unlock()
+        }
+
+        struct ScheduledEntry {
+            let fireAt: TimeInterval
+            let delay: TimeInterval
+            let work: DispatchWorkItem
+        }
+        let schedLock = NSLock()
+        var currentTime: TimeInterval = 0.0
+        var entries: [ScheduledEntry] = []
+
+        let mgr = UpdateManager(
+            defaults: defaults,
+            urlSession: makeStubSession(),
+            manifestURLStringOverride: "https://example.invalid/update-manifest.json",
+            currentVersionOverride: "2.3.0",
+            nowProvider: {
+                schedLock.lock()
+                defer { schedLock.unlock() }
+                return currentTime
+            },
+            delayedScheduler: { delay, work in
+                schedLock.lock()
+                entries.append(ScheduledEntry(fireAt: currentTime + delay, delay: delay, work: work))
+                schedLock.unlock()
+            }
+        )
+
+        // Start scheduling at t = 0
+        mgr.startBackgroundScheduling()
+        schedLock.lock()
+        let startupEntry = entries.first(where: { !$0.work.isCancelled && $0.delay == 4.0 })
+        schedLock.unlock()
+        check(startupEntry != nil, "startup check scheduled at t=4s")
+
+        // Advance clock to t = 4s and fire startup check
+        schedLock.lock()
+        currentTime = 4.0
+        schedLock.unlock()
+        startupEntry?.work.perform()
+        check(waitForCondition {
+            reqLock.lock(); defer { reqLock.unlock() }
+            return requestCount == 1 && mgr.snapshot().phase == .upToDate
+        }, "startup check completed at t=4s")
+
+        // Assert the active periodic check is scheduled for t = 7204s (2h after startup check, NOT 14400s!)
+        schedLock.lock()
+        let activePeriodic = entries.filter { !$0.work.isCancelled && $0.work !== startupEntry?.work }
+        schedLock.unlock()
+        check(activePeriodic.count == 1, "exactly one active periodic check must be scheduled (got \(activePeriodic.count))")
+        guard let nextPeriodic = activePeriodic.first else { return }
+        check(abs(nextPeriodic.fireAt - 7204.0) < 0.001, "periodic check must fire at t=7204s (got \(nextPeriodic.fireAt))")
+
+        // Advance clock to t = 7204s and verify the periodic check ACTUALLY runs (not skipped to 14400s!)
+        schedLock.lock()
+        currentTime = nextPeriodic.fireAt
+        schedLock.unlock()
+        nextPeriodic.work.perform()
+        check(waitForCondition {
+            reqLock.lock(); defer { reqLock.unlock() }
+            return requestCount == 2 && mgr.snapshot().phase == .upToDate
+        }, "periodic check must execute at t=7204s without being throttled to 4h")
+
+        // Assert the subsequent periodic check is scheduled for t = 14404s
+        schedLock.lock()
+        let afterSecond = entries.filter {
+            !$0.work.isCancelled && $0.work !== startupEntry?.work && $0.work !== nextPeriodic.work
+        }
+        schedLock.unlock()
+        check(afterSecond.count == 1, "exactly one follow-up periodic check must be scheduled")
+        if let followUp = afterSecond.first {
+            check(abs(followUp.fireAt - 14404.0) < 0.001, "follow-up periodic check must fire at t=14404s (got \(followUp.fireAt))")
+        }
+        mgr.stopBackgroundScheduling()
     }
 
     static func testSkipVersionAndOneShotNotificationPolicy() {

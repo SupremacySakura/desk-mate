@@ -123,6 +123,14 @@ struct UpdateCheckScheduler: Equatable {
         return (now - last) >= Self.periodicIntervalSeconds
     }
 
+    func nextPeriodicCheckDelay(now: TimeInterval) -> TimeInterval {
+        guard let last = lastAttemptAt ?? lastSuccessAt else {
+            return Self.periodicIntervalSeconds
+        }
+        let elapsed = max(0, now - last)
+        return max(0, Self.periodicIntervalSeconds - elapsed)
+    }
+
     func isRetryDue(now: TimeInterval, autoCheckEnabled: Bool) -> Bool {
         guard autoCheckEnabled, let retryAt = nextRetryAt else { return false }
         return now >= retryAt
@@ -216,6 +224,66 @@ struct ParsedSemVer: Comparable {
         self.prerelease = pre
     }
 
+    private static func isAsciiDigits(_ text: Substring) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+
+    private static func compareNumericIdentifiers(_ lhs: Substring, _ rhs: Substring) -> ComparisonResult {
+        // Strip leading zeros so arbitrarily long numeric identifiers compare without overflow.
+        let lTrim = lhs.drop(while: { $0 == "0" })
+        let rTrim = rhs.drop(while: { $0 == "0" })
+        if lTrim.count != rTrim.count {
+            return lTrim.count < rTrim.count ? .orderedAscending : .orderedDescending
+        }
+        for (lb, rb) in zip(lTrim.utf8, rTrim.utf8) {
+            if lb != rb {
+                return lb < rb ? .orderedAscending : .orderedDescending
+            }
+        }
+        return .orderedSame
+    }
+
+    private static func compareAsciiLexical(_ lhs: Substring, _ rhs: Substring) -> ComparisonResult {
+        for (lb, rb) in zip(lhs.utf8, rhs.utf8) {
+            if lb != rb {
+                return lb < rb ? .orderedAscending : .orderedDescending
+            }
+        }
+        if lhs.utf8.count != rhs.utf8.count {
+            return lhs.utf8.count < rhs.utf8.count ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+
+    static func comparePrerelease(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let lParts = lhs.split(separator: ".", omittingEmptySubsequences: false)
+        let rParts = rhs.split(separator: ".", omittingEmptySubsequences: false)
+        let shared = min(lParts.count, rParts.count)
+        for idx in 0..<shared {
+            let lId = lParts[idx]
+            let rId = rParts[idx]
+            let lNum = isAsciiDigits(lId)
+            let rNum = isAsciiDigits(rId)
+            let cmp: ComparisonResult
+            if lNum && rNum {
+                cmp = compareNumericIdentifiers(lId, rId)
+            } else if lNum != rNum {
+                // SemVer 2.0.0: numeric identifiers have lower precedence than non-numeric.
+                return lNum ? .orderedAscending : .orderedDescending
+            } else {
+                cmp = compareAsciiLexical(lId, rId)
+            }
+            if cmp != .orderedSame {
+                return cmp
+            }
+        }
+        if lParts.count != rParts.count {
+            return lParts.count < rParts.count ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+
     static func < (lhs: ParsedSemVer, rhs: ParsedSemVer) -> Bool {
         if lhs.major != rhs.major { return lhs.major < rhs.major }
         if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
@@ -223,7 +291,7 @@ struct ParsedSemVer: Comparable {
         if lhs.prerelease.isEmpty && rhs.prerelease.isEmpty { return false }
         if lhs.prerelease.isEmpty { return false }
         if rhs.prerelease.isEmpty { return true }
-        return lhs.prerelease < rhs.prerelease
+        return comparePrerelease(lhs.prerelease, rhs.prerelease) == .orderedAscending
     }
 }
 
@@ -254,6 +322,10 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     var onNewVersionToNotify: ((String, String) -> Void)?
 
     private let defaults: UserDefaults
+    private let urlSession: URLSession
+    private let manifestURLStringOverride: String?
+    private let nowProvider: () -> TimeInterval
+    private let delayedScheduler: (TimeInterval, DispatchWorkItem) -> Void
     private let lock = NSLock()
     private var state = UpdateStateSnapshot()
     private var scheduler = UpdateCheckScheduler()
@@ -265,14 +337,30 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var downloadCancelledForSize = false
     private var lastProgressPublish = Date.distantPast
     private var startupWorkItem: DispatchWorkItem?
-    private var periodicTimer: Timer?
+    private var periodicWorkItem: DispatchWorkItem?
+    private var backgroundSchedulingActive = false
     private var retryWorkItem: DispatchWorkItem?
     private var lastNotifiedVersion: String?
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        urlSession: URLSession = .shared,
+        manifestURLStringOverride: String? = nil,
+        currentVersionOverride: String? = nil,
+        nowProvider: @escaping () -> TimeInterval = { Date().timeIntervalSinceReferenceDate },
+        delayedScheduler: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    ) {
         self.defaults = defaults
+        self.urlSession = urlSession
+        self.manifestURLStringOverride = manifestURLStringOverride
+        self.nowProvider = nowProvider
+        self.delayedScheduler = delayedScheduler
         super.init()
-        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0"
+        let ver = currentVersionOverride
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? "2.3.0"
         state.currentVersion = ver
         if defaults.object(forKey: Self.autoCheckPref) != nil {
             state.autoCheckEnabled = defaults.bool(forKey: Self.autoCheckPref)
@@ -360,57 +448,86 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     func startBackgroundScheduling() {
         stopBackgroundScheduling()
+        let now = nowProvider()
         let startup = DispatchWorkItem { [weak self] in
             guard let self, self.autoCheckEnabled else { return }
             self.checkForUpdates(manual: false)
         }
         lock.lock()
+        backgroundSchedulingActive = true
         startupWorkItem = startup
+        let initialPeriodicDelay = scheduler.nextPeriodicCheckDelay(now: now)
         lock.unlock()
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + UpdateCheckScheduler.startupDelaySeconds,
-            execute: startup
-        )
 
-        let timer = Timer(
-            timeInterval: UpdateCheckScheduler.periodicIntervalSeconds,
-            repeats: true
-        ) { [weak self] _ in
+        delayedScheduler(UpdateCheckScheduler.startupDelaySeconds, startup)
+        schedulePeriodicCheck(after: max(UpdateCheckScheduler.startupDelaySeconds + 1.0, initialPeriodicDelay))
+    }
+
+    private func schedulePeriodicCheck(after delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let now = Date().timeIntervalSinceReferenceDate
+            let now = self.nowProvider()
             self.lock.lock()
+            let active = self.backgroundSchedulingActive
             let enabled = self.state.autoCheckEnabled
+            if active {
+                self.periodicWorkItem = nil
+            }
             let due = self.scheduler.shouldRunPeriodicCheck(now: now, autoCheckEnabled: enabled)
+            let remaining = self.scheduler.nextPeriodicCheckDelay(now: now)
             self.lock.unlock()
+
+            guard active else { return }
             if due {
                 self.checkForUpdates(manual: false)
+            } else if enabled {
+                self.schedulePeriodicCheck(after: max(0.05, remaining))
+            } else {
+                self.schedulePeriodicCheck(after: UpdateCheckScheduler.periodicIntervalSeconds)
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
         lock.lock()
-        periodicTimer = timer
+        guard backgroundSchedulingActive else {
+            lock.unlock()
+            return
+        }
+        let previous = periodicWorkItem
+        periodicWorkItem = work
         lock.unlock()
+        previous?.cancel()
+        delayedScheduler(delay, work)
+    }
+
+    private func reschedulePeriodicCheckFromScheduler(at now: TimeInterval) {
+        lock.lock()
+        let active = backgroundSchedulingActive
+        let nextDelay = scheduler.nextPeriodicCheckDelay(now: now)
+        lock.unlock()
+        guard active else { return }
+        schedulePeriodicCheck(after: max(0.05, nextDelay))
     }
 
     func stopBackgroundScheduling() {
         lock.lock()
+        backgroundSchedulingActive = false
         let startup = startupWorkItem
         startupWorkItem = nil
-        let timer = periodicTimer
-        periodicTimer = nil
+        let periodic = periodicWorkItem
+        periodicWorkItem = nil
         let retry = retryWorkItem
         retryWorkItem = nil
         lock.unlock()
 
         startup?.cancel()
+        periodic?.cancel()
         retry?.cancel()
-        timer?.invalidate()
     }
 
-    func checkForUpdatesIfThrottled(reason: String, now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+    func checkForUpdatesIfThrottled(reason: String, now: TimeInterval? = nil) {
+        let effectiveNow = now ?? nowProvider()
         lock.lock()
         let enabled = state.autoCheckEnabled
-        let shouldRun = scheduler.shouldRunEventTriggeredCheck(now: now, autoCheckEnabled: enabled)
+        let shouldRun = scheduler.shouldRunEventTriggeredCheck(now: effectiveNow, autoCheckEnabled: enabled)
         lock.unlock()
         guard shouldRun else { return }
         NSLog("DeskMate: running throttled auto update check (%@)", reason)
@@ -436,7 +553,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         retryWorkItem = work
         lock.unlock()
         previous?.cancel()
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        delayedScheduler(delay, work)
     }
 
     private func clearRetryWorkItemReference() {
@@ -541,10 +658,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             return
         }
 
-        let startedAt = Date().timeIntervalSinceReferenceDate
+        let startedAt = nowProvider()
         lock.lock()
         scheduler.markCheckStarted(at: startedAt, manual: manual)
         lock.unlock()
+        reschedulePeriodicCheckFromScheduler(at: startedAt)
         if manual {
             cancelPendingRetry()
         }
@@ -557,8 +675,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             $0.statusText = "正在从 GitHub 检查最新版本..."
         }
 
+        let baseManifestURL = manifestURLStringOverride ?? UpdateConfig.manifestURLString
         let manifestURLString = Self.applyMirrorPrefix(
-            UpdateConfig.manifestURLString,
+            baseManifestURL,
             mirrorPrefix: snap.mirrorPrefix
         )
         guard let url = URL(string: manifestURLString) else {
@@ -576,7 +695,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                 request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 request.setValue("DeskMate-macOS-Host/\(snap.currentVersion)", forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await self.urlSession.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                     throw NSError(domain: "DeskMateUpdate", code: code, userInfo: [
@@ -598,11 +717,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 }
 
                 let checkedAt = Self.formatCurrentTime()
-                let succeededAt = Date().timeIntervalSinceReferenceDate
-                self.recordCheckSucceeded(at: succeededAt)
-                self.cancelPendingRetry()
-
                 guard candidateSemVer > currentSemVer else {
+                    let succeededAt = self.nowProvider()
+                    self.recordCheckSucceeded(at: succeededAt)
+                    self.reschedulePeriodicCheckFromScheduler(at: succeededAt)
+                    self.cancelPendingRetry()
                     self.setLatestArtifact(nil)
                     self.mutateState {
                         $0.phase = .upToDate
@@ -619,6 +738,10 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 }
 
                 guard let artifact = decoded.artifacts[UpdateConfig.platformKey] else {
+                    let succeededAt = self.nowProvider()
+                    self.recordCheckSucceeded(at: succeededAt)
+                    self.reschedulePeriodicCheckFromScheduler(at: succeededAt)
+                    self.cancelPendingRetry()
                     self.setLatestArtifact(nil)
                     self.mutateState {
                         $0.phase = .upToDate
@@ -647,6 +770,11 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                         NSLocalizedDescriptionKey: "更新清单签名或下载地址校验失败，已拒绝安装来源不明的更新"
                     ])
                 }
+
+                let succeededAt = self.nowProvider()
+                self.recordCheckSucceeded(at: succeededAt)
+                self.reschedulePeriodicCheckFromScheduler(at: succeededAt)
+                self.cancelPendingRetry()
 
                 let relURL = Self.sanitizeReleaseURL(decoded.release_url)
                 self.setLatestArtifact(artifact)
@@ -691,7 +819,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 }
             } catch {
                 if !manual {
-                    let failedAt = Date().timeIntervalSinceReferenceDate
+                    let failedAt = self.nowProvider()
                     let outcome = self.recordAutoCheckFailed(at: failedAt)
                     let retryDelay = outcome.delay
                     let attempt = outcome.attempt

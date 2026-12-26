@@ -81,6 +81,58 @@ struct TopologyViewport: Equatable {
 enum DisplayTopologySolver {
     static let ghostDisplayID: UInt32 = DM_TOPO_GHOST_DISPLAY_ID
 
+    /// Strictly transitive, permutation-invariant display ordering for deterministic numbering:
+    /// 1. Primary display(s) first (tie-broken by `(x, y, id)`).
+    /// 2. Non-primary displays first sorted by strict total order `(x, y, id)`.
+    /// 3. Assigned deterministic left-to-right column buckets using each bucket's
+    ///    leftmost `x` as a fixed anchor (starting a new column when `x - anchorX > columnTolerance`).
+    /// 4. Final strict total order: `(columnBucket, y, x, id)`.
+    static func sortDisplaysForNumbering(
+        _ displays: [TopologyDisplayItem],
+        columnTolerance: Double = 8.0
+    ) -> [TopologyDisplayItem] {
+        let primaries = displays
+            .filter { $0.isPrimary }
+            .sorted { lhs, rhs in
+                if lhs.x != rhs.x { return lhs.x < rhs.x }
+                if lhs.y != rhs.y { return lhs.y < rhs.y }
+                return lhs.id < rhs.id
+            }
+
+        let othersByX = displays
+            .filter { !$0.isPrimary }
+            .sorted { lhs, rhs in
+                if lhs.x != rhs.x { return lhs.x < rhs.x }
+                if lhs.y != rhs.y { return lhs.y < rhs.y }
+                return lhs.id < rhs.id
+            }
+
+        var bucketed: [(bucket: Int, item: TopologyDisplayItem)] = []
+        bucketed.reserveCapacity(othersByX.count)
+        var currentBucket = 0
+        var currentAnchorX = 0.0
+        for (idx, item) in othersByX.enumerated() {
+            if idx == 0 {
+                currentAnchorX = item.x
+            } else if item.x - currentAnchorX > columnTolerance {
+                currentBucket += 1
+                currentAnchorX = item.x
+            }
+            bucketed.append((bucket: currentBucket, item: item))
+        }
+
+        let sortedOthers = bucketed
+            .sorted { lhs, rhs in
+                if lhs.bucket != rhs.bucket { return lhs.bucket < rhs.bucket }
+                if lhs.item.y != rhs.item.y { return lhs.item.y < rhs.item.y }
+                if lhs.item.x != rhs.item.x { return lhs.item.x < rhs.item.x }
+                return lhs.item.id < rhs.item.id
+            }
+            .map { $0.item }
+
+        return primaries + sortedOthers
+    }
+
     static func computeViewport(
         displays: [TopologyDisplayItem],
         canvasSize: CGSize,

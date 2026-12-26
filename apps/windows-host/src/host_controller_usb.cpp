@@ -48,13 +48,7 @@ void HostController::reap_finished_channels() {
     if (ch->injector != nullptr) {
       ch->injector->reset();
     }
-    if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-      active_mic_link_id_.store(0, std::memory_order_release);
-      virtual_mic_.stop();
-    }
-    ch->mic_enabled.store(false, std::memory_order_release);
-    ch->mic_muted.store(false, std::memory_order_release);
-    ch->mic_rms_level.store(0.0F, std::memory_order_release);
+    release_mic_ownership_for_link(ch);
     touch_bar_.on_link_disconnected(ch->link_id);
     if (ch->is_lan) {
       notify_arbiter_lan_disconnected(ch);
@@ -759,13 +753,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         std::lock_guard ilock(ch->injector_mutex);
         ch->injector->reset();
       }
-      if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-        active_mic_link_id_.store(0, std::memory_order_release);
-        virtual_mic_.stop();
-      }
-      ch->mic_enabled.store(false, std::memory_order_release);
-      ch->mic_muted.store(false, std::memory_order_release);
-      ch->mic_rms_level.store(0.0F, std::memory_order_release);
+      release_mic_ownership_for_link(ch);
       touch_bar_.on_link_disconnected(ch->link_id);
       ch->session->enter_standby();
       {
@@ -1535,13 +1523,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       for (const auto& msg : mic_msgs) {
         if ((msg.flags & deskmate::protocol::kMicControlFlagPermissionDenied) != 0) {
           ch->mic_permission_denied.store(true, std::memory_order_release);
-          ch->mic_enabled.store(false, std::memory_order_release);
-          ch->mic_muted.store(false, std::memory_order_release);
-          ch->mic_rms_level.store(0.0F, std::memory_order_release);
-          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-            active_mic_link_id_.store(0, std::memory_order_release);
-            virtual_mic_.stop();
-          }
+          release_mic_ownership_for_link(ch);
           show_clipboard_toast("设备端未授予麦克风权限，请在设备上允许后重试", true);
           append_log("[link " + std::to_string(ch->link_id) + "] 设备端拒绝麦克风权限，已复位开关");
         } else if (msg.command == deskmate::protocol::MicControlCommand::Start) {
@@ -1558,19 +1540,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                   ? msg.sample_rate_hz
                   : deskmate::protocol::kDefaultMicSampleRateHz;
           bool has_driver = false;
-          bool auto_switch = true;
-          std::shared_ptr<LinkChannel> previous;
           {
             std::lock_guard lock(mutex_);
             has_driver = vbcable_installed_;
-            auto_switch = auto_switch_default_input_for_virtual_mic_;
-            const std::uint64_t prev_id =
-                active_mic_link_id_.load(std::memory_order_acquire);
-            if (prev_id != 0 && prev_id != ch->link_id) {
-              if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
-                previous = pit->second;
-              }
-            }
           }
           if (!has_driver) {
             refresh_virtual_mic_driver();
@@ -1589,24 +1561,24 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
                        "] 设备端请求开启麦克风，但未检测到 VB-Cable 驱动");
             continue;
           }
-          if (previous != nullptr) {
-            previous->mic_enabled.store(false, std::memory_order_release);
-            previous->mic_muted.store(false, std::memory_order_release);
-            previous->mic_rms_level.store(0.0F, std::memory_order_release);
-            if (previous->session != nullptr) {
-              deskmate::protocol::MicControlMessage stop_prev{};
-              stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
-              (void)previous->session->send_mic_control(stop_prev);
-              {
-                std::lock_guard wlock(previous->wake_mutex);
-                previous->wakeup = true;
-              }
-              wake_channel(previous);
-            }
+          deskmate::protocol::MicControlMessage ack{};
+          ack.command = deskmate::protocol::MicControlCommand::StatusReport;
+          ack.flags = deskmate::protocol::kMicControlFlagAck;
+          ack.channels = eff_ch;
+          ack.sample_rate_hz = eff_rate;
+          const MicAcquireResult acq =
+              acquire_mic_ownership_for_link(ch, ack, true);
+          if (acq.skipped_silenced) {
+            continue;
           }
-          std::string start_err;
-          if (!virtual_mic_.start(&start_err)) {
-            ch->mic_enabled.store(false, std::memory_order_release);
+          if (acq.preempted != nullptr) {
+            {
+              std::lock_guard wlock(acq.preempted->wake_mutex);
+              acq.preempted->wakeup = true;
+            }
+            wake_channel(acq.preempted);
+          }
+          if (!acq.acquired) {
             deskmate::protocol::MicControlMessage reply{};
             reply.command = deskmate::protocol::MicControlCommand::StatusReport;
             reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
@@ -1614,29 +1586,23 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             reply.sample_rate_hz = eff_rate;
             (void)ch->session->send_mic_control(reply);
             append_log("[link " + std::to_string(ch->link_id) +
-                       "] 设备端请求开启麦克风，启动 VB-Cable 失败: " + start_err);
+                       "] 设备端请求开启麦克风，启动 VB-Cable 失败: " +
+                       acq.start_error);
             continue;
           }
-          active_mic_link_id_.store(ch->link_id, std::memory_order_release);
-          ch->mic_enabled.store(true, std::memory_order_release);
-          ch->mic_muted.store(false, std::memory_order_release);
-          ch->mic_permission_denied.store(false, std::memory_order_release);
-          ch->mic_rms_level.store(0.0F, std::memory_order_release);
-          std::string switch_log;
-          virtual_mic_.sync_default_input(true, auto_switch, &switch_log);
-          if (!switch_log.empty()) {
-            append_log("[mic] " + switch_log);
+          if (is_mic_owner_current(ch->link_id, acq.generation)) {
+            std::string switch_log;
+            virtual_mic_.sync_default_input(true, acq.auto_switch_default_input,
+                                            &switch_log);
+            if (!switch_log.empty()) {
+              append_log("[mic] " + switch_log);
+            }
+            append_log("[link " + std::to_string(ch->link_id) +
+                       "] 已接受设备端麦克风热待机 -> " +
+                       acq.active_device_name);
           }
-          deskmate::protocol::MicControlMessage ack{};
-          ack.command = deskmate::protocol::MicControlCommand::StatusReport;
-          ack.flags = deskmate::protocol::kMicControlFlagAck;
-          ack.channels = eff_ch;
-          ack.sample_rate_hz = eff_rate;
-          (void)ch->session->send_mic_control(ack);
-          append_log("[link " + std::to_string(ch->link_id) +
-                     "] 已接受设备端麦克风热待机 -> " +
-                     virtual_mic_.active_device_name());
         } else if (msg.command == deskmate::protocol::MicControlCommand::Mute) {
+          std::lock_guard mic_lock(mic_owner_mutex_);
           ch->mic_muted.store(true, std::memory_order_release);
           ch->mic_rms_level.store(0.0F, std::memory_order_release);
           if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
@@ -1645,23 +1611,11 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         } else if (msg.command == deskmate::protocol::MicControlCommand::Unmute) {
           ch->mic_muted.store(false, std::memory_order_release);
         } else if (msg.command == deskmate::protocol::MicControlCommand::Stop) {
-          ch->mic_enabled.store(false, std::memory_order_release);
-          ch->mic_muted.store(false, std::memory_order_release);
-          ch->mic_rms_level.store(0.0F, std::memory_order_release);
-          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-            active_mic_link_id_.store(0, std::memory_order_release);
-            virtual_mic_.stop();
-          }
+          release_mic_ownership_for_link(ch);
         } else if (msg.command ==
                        deskmate::protocol::MicControlCommand::StatusReport &&
                    (msg.flags & deskmate::protocol::kMicControlFlagAck) == 0) {
-          ch->mic_enabled.store(false, std::memory_order_release);
-          ch->mic_muted.store(false, std::memory_order_release);
-          ch->mic_rms_level.store(0.0F, std::memory_order_release);
-          if (active_mic_link_id_.load(std::memory_order_acquire) == ch->link_id) {
-            active_mic_link_id_.store(0, std::memory_order_release);
-            virtual_mic_.stop();
-          }
+          release_mic_ownership_for_link(ch);
           append_log("[link " + std::to_string(ch->link_id) +
                      "] 设备端回报麦克风已停止，已复位本地开关");
         }

@@ -366,6 +366,126 @@ final class LanClientPolicy {
         }
     }
 
+    /**
+     * Pure-Java NSD discovery state machine tracking a monotonic discovery epoch
+     * and per-service instance generation/tombstone so late resolve callbacks
+     * never resurrect offline hosts or leak across stop/start boundaries.
+     */
+    static final class NsdDiscoveryTracker {
+        static final class ResolveTicket {
+            final long epoch;
+            final String serviceKey;
+            final long instanceGen;
+
+            ResolveTicket(long epoch, String serviceKey, long instanceGen) {
+                this.epoch = epoch;
+                this.serviceKey = serviceKey;
+                this.instanceGen = instanceGen;
+            }
+        }
+
+        static final class LostResult {
+            final LanHostEntry removed;
+            final List<LanHostEntry> snapshot;
+
+            LostResult(LanHostEntry removed, List<LanHostEntry> snapshot) {
+                this.removed = removed;
+                this.snapshot = snapshot;
+            }
+        }
+
+        private static final class ServiceState {
+            final long gen;
+            final boolean lost;
+
+            ServiceState(long gen, boolean lost) {
+                this.gen = gen;
+                this.lost = lost;
+            }
+        }
+
+        private final Map<String, LanHostEntry> discovered = new LinkedHashMap<>();
+        private final Map<String, ServiceState> serviceStates = new LinkedHashMap<>();
+        private long discoveryEpoch;
+        private long nextInstanceGen;
+        private boolean active;
+
+        synchronized boolean isActive() {
+            return active;
+        }
+
+        synchronized long currentEpoch() {
+            return discoveryEpoch;
+        }
+
+        synchronized List<LanHostEntry> beginStart() {
+            active = true;
+            discoveryEpoch++;
+            discovered.clear();
+            serviceStates.clear();
+            return Collections.emptyList();
+        }
+
+        synchronized List<LanHostEntry> beginStop() {
+            active = false;
+            discoveryEpoch++;
+            discovered.clear();
+            serviceStates.clear();
+            return Collections.emptyList();
+        }
+
+        synchronized ResolveTicket onServiceFound(String rawServiceName) {
+            if (!active) {
+                return null;
+            }
+            final String key = normalizeServiceKey(rawServiceName);
+            if (key.isEmpty()) {
+                return null;
+            }
+            final long gen = ++nextInstanceGen;
+            serviceStates.put(key, new ServiceState(gen, false));
+            return new ResolveTicket(discoveryEpoch, key, gen);
+        }
+
+        synchronized boolean isTicketCurrent(ResolveTicket ticket) {
+            if (!active || ticket == null || ticket.epoch != discoveryEpoch) {
+                return false;
+            }
+            final ServiceState state = serviceStates.get(ticket.serviceKey);
+            return state != null && !state.lost && state.gen == ticket.instanceGen;
+        }
+
+        synchronized LostResult onServiceLost(String rawServiceName) {
+            if (!active) {
+                return null;
+            }
+            final String key = normalizeServiceKey(rawServiceName);
+            if (key.isEmpty()) {
+                return null;
+            }
+            final long gen = ++nextInstanceGen;
+            serviceStates.put(key, new ServiceState(gen, true));
+            final LanHostEntry removed = discovered.remove(key);
+            return new LostResult(removed, new ArrayList<>(discovered.values()));
+        }
+
+        synchronized List<LanHostEntry> onServiceResolved(ResolveTicket ticket, LanHostEntry entry) {
+            if (entry == null || !isTicketCurrent(ticket)) {
+                return null;
+            }
+            discovered.put(ticket.serviceKey, entry);
+            return new ArrayList<>(discovered.values());
+        }
+
+        synchronized List<LanHostEntry> currentHosts() {
+            return new ArrayList<>(discovered.values());
+        }
+
+        private static String normalizeServiceKey(String raw) {
+            return raw != null ? raw.trim() : "";
+        }
+    }
+
     private LanClientPolicy() {}
 
     static String normalizeOsTag(String raw) {

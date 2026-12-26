@@ -31,6 +31,144 @@ namespace {
 constexpr std::size_t kMaxQueuedInput = 256;
 constexpr std::size_t kMaxQueuedTextInput = 64;
 
+bool is_terminal_touch_kind(deskmate::protocol::InputKind kind) {
+  return kind == deskmate::protocol::InputKind::TouchUp ||
+         kind == deskmate::protocol::InputKind::TouchCancel;
+}
+
+std::size_t find_input_frame_end(
+    const std::deque<deskmate::protocol::InputEvent>& queue,
+    std::size_t start) {
+  if (start >= queue.size()) {
+    return queue.size();
+  }
+  if ((queue[start].flags & deskmate::protocol::kInputFlagMultiTouchFrame) ==
+      0U) {
+    return start + 1;
+  }
+  std::size_t idx = start;
+  while (idx < queue.size()) {
+    if ((queue[idx].flags & deskmate::protocol::kInputFlagFrameCommit) != 0U) {
+      return idx + 1;
+    }
+    ++idx;
+  }
+  return queue.size();
+}
+
+bool frame_is_move_only(
+    const std::deque<deskmate::protocol::InputEvent>& queue, std::size_t start,
+    std::size_t end) {
+  if (start >= end || end > queue.size()) {
+    return false;
+  }
+  for (std::size_t i = start; i < end; ++i) {
+    if (queue[i].kind != deskmate::protocol::InputKind::TouchMove) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool frame_has_terminal_touch(
+    const std::deque<deskmate::protocol::InputEvent>& queue, std::size_t start,
+    std::size_t end) {
+  for (std::size_t i = start; i < end && i < queue.size(); ++i) {
+    if (is_terminal_touch_kind(queue[i].kind)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void evict_input_range(std::deque<deskmate::protocol::InputEvent>& queue,
+                       std::deque<std::uint64_t>& seq_queue, std::size_t start,
+                       std::size_t end,
+                       std::atomic<std::uint64_t>& rejected_counter) {
+  const auto q_begin = queue.begin() + static_cast<std::ptrdiff_t>(start);
+  const auto q_end = queue.begin() + static_cast<std::ptrdiff_t>(end);
+  queue.erase(q_begin, q_end);
+  if (seq_queue.size() >= end) {
+    const auto s_begin = seq_queue.begin() + static_cast<std::ptrdiff_t>(start);
+    const auto s_end = seq_queue.begin() + static_cast<std::ptrdiff_t>(end);
+    seq_queue.erase(s_begin, s_end);
+  } else {
+    while (seq_queue.size() > queue.size()) {
+      seq_queue.pop_front();
+    }
+  }
+  rejected_counter.fetch_add(end - start, std::memory_order_relaxed);
+}
+
+bool enqueue_input_frame_locked(
+    std::deque<deskmate::protocol::InputEvent>& queue,
+    std::deque<std::uint64_t>& seq_queue, std::uint64_t& next_seq,
+    std::span<const deskmate::protocol::InputEvent> frame,
+    std::size_t max_queued, std::atomic<std::uint64_t>& rejected_counter) {
+  if (frame.empty()) {
+    return false;
+  }
+  bool incoming_move_only = true;
+  bool incoming_terminal = false;
+  for (const auto& ev : frame) {
+    if (ev.kind != deskmate::protocol::InputKind::TouchMove) {
+      incoming_move_only = false;
+    }
+    if (is_terminal_touch_kind(ev.kind)) {
+      incoming_terminal = true;
+    }
+  }
+
+  while (queue.size() + frame.size() > max_queued) {
+    // Pass 1: evict the oldest complete move-only frame without splitting.
+    bool evicted = false;
+    std::size_t pos = 0;
+    while (pos < queue.size()) {
+      const std::size_t end = find_input_frame_end(queue, pos);
+      if (frame_is_move_only(queue, pos, end)) {
+        evict_input_range(queue, seq_queue, pos, end, rejected_counter);
+        evicted = true;
+        break;
+      }
+      pos = end;
+    }
+    if (evicted) {
+      continue;
+    }
+    // Pass 2: never evict non-move frames for an incoming move-only frame.
+    if (incoming_move_only) {
+      rejected_counter.fetch_add(frame.size(), std::memory_order_relaxed);
+      return false;
+    }
+    // For terminal or key/down frames, evict oldest complete non-terminal frame.
+    pos = 0;
+    while (pos < queue.size()) {
+      const std::size_t end = find_input_frame_end(queue, pos);
+      if (!frame_has_terminal_touch(queue, pos, end)) {
+        evict_input_range(queue, seq_queue, pos, end, rejected_counter);
+        evicted = true;
+        break;
+      }
+      pos = end;
+    }
+    if (evicted) {
+      continue;
+    }
+    // All queued frames are terminal; preserve incoming terminal frames.
+    if (incoming_terminal) {
+      break;
+    }
+    const std::size_t first_end = find_input_frame_end(queue, 0);
+    evict_input_range(queue, seq_queue, 0, first_end, rejected_counter);
+  }
+
+  for (const auto& ev : frame) {
+    queue.push_back(ev);
+    seq_queue.push_back(++next_seq);
+  }
+  return true;
+}
+
 std::uint32_t random_nonzero_u32() {
   std::random_device device;
   std::uint32_t value = 0;
@@ -1504,15 +1642,9 @@ void ClientEngine::trigger_runtime_main10_fallback(const char* reason) {
 bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
                               std::uint16_t flags, float x, float y, float dx,
                               float dy, std::uint32_t keycode) {
+  bool queued = false;
   {
     std::scoped_lock lock(mutex_, input_mutex_);
-    if (input_queue_.size() >= kMaxQueuedInput) {
-      input_queue_.pop_front();
-      if (!input_seq_queue_.empty()) {
-        input_seq_queue_.pop_front();
-      }
-      input_rejected_.fetch_add(1, std::memory_order_relaxed);
-    }
     deskmate::protocol::InputEvent event;
     event.kind = static_cast<deskmate::protocol::InputKind>(kind);
     event.pointer_id = pointer_id;
@@ -1523,12 +1655,16 @@ bool ClientEngine::send_input(std::uint8_t kind, std::uint8_t pointer_id,
     event.dy = dy;
     event.keycode = keycode;
     event.timestamp_us = steady_now_us();
-    input_queue_.push_back(event);
-    input_seq_queue_.push_back(++next_outbound_input_seq_);
+    queued = enqueue_input_frame_locked(
+        input_queue_, input_seq_queue_, next_outbound_input_seq_,
+        std::span<const deskmate::protocol::InputEvent>(&event, 1),
+        kMaxQueuedInput, input_rejected_);
   }
-  has_pending_input_.store(true, std::memory_order_release);
-  wake_worker();
-  return true;
+  if (queued) {
+    has_pending_input_.store(true, std::memory_order_release);
+    wake_worker();
+  }
+  return queued;
 }
 
 bool ClientEngine::send_text_input(const std::string& utf8) {
@@ -1899,17 +2035,18 @@ void ClientEngine::touch_snapshot(
   bool queued = false;
   {
     std::scoped_lock lock(mutex_, input_mutex_);
-    for (auto& event : touches_.update(samples, cancel)) {
+    auto events = touches_.update(samples, cancel);
+    for (auto& event : events) {
       if (canvas_touch) {
         event.flags = static_cast<std::uint16_t>(
             event.flags | deskmate::protocol::kInputFlagCanvasTouch);
       }
       event.keycode = tuning;
       event.timestamp_us = now_us;
-      input_queue_.push_back(event);
-      input_seq_queue_.push_back(++next_outbound_input_seq_);
-      queued = true;
     }
+    queued = enqueue_input_frame_locked(
+        input_queue_, input_seq_queue_, next_outbound_input_seq_, events,
+        kMaxQueuedInput, input_rejected_);
   }
   if (queued) {
     has_pending_input_.store(true, std::memory_order_release);
@@ -1942,18 +2079,28 @@ void ClientEngine::touch_cancel() {
   bool queued = false;
   {
     std::scoped_lock lock(mutex_, input_mutex_);
-    for (auto& event : touches_.release_all(true)) {
+    auto events = touches_.release_all(true);
+    for (auto& event : events) {
       event.keycode = tuning;
       event.timestamp_us = now_us;
-      input_queue_.push_back(event);
-      input_seq_queue_.push_back(++next_outbound_input_seq_);
-      queued = true;
     }
+    queued = enqueue_input_frame_locked(
+        input_queue_, input_seq_queue_, next_outbound_input_seq_, events,
+        kMaxQueuedInput, input_rejected_);
   }
   if (queued) {
     has_pending_input_.store(true, std::memory_order_release);
     wake_worker();
   }
+}
+
+ClientEngine::InputQueueDebugState ClientEngine::input_queue_debug_state()
+    const {
+  std::scoped_lock lock(const_cast<std::mutex&>(input_mutex_));
+  InputQueueDebugState out;
+  out.events.assign(input_queue_.begin(), input_queue_.end());
+  out.seqs.assign(input_seq_queue_.begin(), input_seq_queue_.end());
+  return out;
 }
 
 void ClientEngine::drain_ordered_input_and_text() {

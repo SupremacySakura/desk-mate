@@ -24,12 +24,18 @@ final class MicCapturer {
         void onPcmChunk(byte[] data, int length, int sampleRateHz, int channels);
     }
 
+    interface ErrorListener {
+        void onCaptureError(int errorCode, String reason);
+    }
+
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean muted = new AtomicBoolean(false);
     private volatile boolean noiseSuppressionEnabled = true;
     private volatile boolean aecNsEnabled;
     private volatile float rmsLevel;
 
+    private long sessionGen;
+    private long activeGen;
     private AudioRecord audioRecord;
     private AcousticEchoCanceler aec;
     private NoiseSuppressor ns;
@@ -37,6 +43,11 @@ final class MicCapturer {
 
     @SuppressLint("MissingPermission")
     synchronized boolean start(Listener listener) {
+        return start(listener, null);
+    }
+
+    @SuppressLint("MissingPermission")
+    synchronized boolean start(Listener listener, ErrorListener errorListener) {
         if (running.get()) {
             return true;
         }
@@ -81,16 +92,22 @@ final class MicCapturer {
             return false;
         }
 
+        final long myGen = ++sessionGen;
+        activeGen = myGen;
         audioRecord = record;
         running.set(true);
         final AudioRecord activeRecord = record;
-        captureThread = new Thread(() -> captureLoop(activeRecord, listener), "dm-mic-capture");
+        captureThread = new Thread(
+            () -> captureLoop(myGen, activeRecord, listener, errorListener),
+            "dm-mic-capture");
         captureThread.setPriority(Thread.NORM_PRIORITY + 1);
         captureThread.start();
         return true;
     }
 
     synchronized void stop() {
+        sessionGen++;
+        activeGen = 0L;
         running.set(false);
         final AudioRecord rec = audioRecord;
         audioRecord = null;
@@ -211,33 +228,71 @@ final class MicCapturer {
         }
     }
 
-    private void captureLoop(AudioRecord record, Listener listener) {
-        final byte[] buf = new byte[CHUNK_BYTES];
+    private synchronized boolean isSessionActive(long gen) {
+        return running.get() && activeGen == gen;
+    }
+
+    private void captureLoop(long myGen,
+                             AudioRecord record,
+                             Listener listener,
+                             ErrorListener errorListener) {
+        VibeCodingModel.MicReadLoopRunner.Result result =
+            new VibeCodingModel.MicReadLoopRunner.Result(
+                VibeCodingModel.MicReadLoopRunner.ExitReason.STOPPED, 0);
         try {
-            while (running.get()) {
-                int offset = 0;
-                while (running.get() && offset < CHUNK_BYTES) {
-                    final int read = record.read(buf, offset, CHUNK_BYTES - offset);
-                    if (read <= 0) {
-                        break;
+            result = VibeCodingModel.MicReadLoopRunner.run(
+                CHUNK_BYTES,
+                () -> isSessionActive(myGen),
+                (buf, offset, length) -> record.read(buf, offset, length),
+                (buf, length) -> {
+                    if (!muted.get()) {
+                        rmsLevel = computeNormalizedRms(buf, length);
+                        listener.onPcmChunk(buf, length, SAMPLE_RATE_HZ, CHANNELS);
+                    } else {
+                        rmsLevel = 0.0f;
                     }
-                    offset += read;
-                }
-                if (!running.get()) {
-                    break;
-                }
-                if (offset > 0 && !muted.get()) {
-                    rmsLevel = computeNormalizedRms(buf, offset);
-                    listener.onPcmChunk(buf, offset, SAMPLE_RATE_HZ, CHANNELS);
-                } else {
-                    rmsLevel = 0.0f;
-                }
-            }
+                },
+                ms -> {
+                    try {
+                        Thread.sleep(ms);
+                        return true;
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                });
         } finally {
-            rmsLevel = 0.0f;
+            try {
+                record.stop();
+            } catch (Throwable ignored) {
+            }
             try {
                 record.release();
             } catch (Throwable ignored) {
+            }
+            final boolean stillCurrent;
+            synchronized (this) {
+                stillCurrent = (activeGen == myGen);
+                if (stillCurrent) {
+                    activeGen = 0L;
+                    running.set(false);
+                    if (audioRecord == record) {
+                        audioRecord = null;
+                    }
+                    if (captureThread == Thread.currentThread()) {
+                        captureThread = null;
+                    }
+                    releaseEffects();
+                    aecNsEnabled = false;
+                    rmsLevel = 0.0f;
+                }
+            }
+            if (stillCurrent && errorListener != null
+                    && result.reason != VibeCodingModel.MicReadLoopRunner.ExitReason.STOPPED) {
+                final String msg = result.reason == VibeCodingModel.MicReadLoopRunner.ExitReason.READ_ERROR
+                    ? ("AudioRecord.read error " + result.errorCode)
+                    : "AudioRecord.read repeated zero-byte reads";
+                errorListener.onCaptureError(result.errorCode, msg);
             }
         }
     }
