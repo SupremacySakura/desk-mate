@@ -18,7 +18,7 @@ HarmonyOS NEXT 客户端以 USB Accessory（AOA）接收 macOS / Windows 主机�
 
 - 支持 **平板与手机**（`tablet` + `phone`），应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`
 - **无需重签、无需安装 DevEco Studio**，也无需开启 USB 调试
-- 应用**不申请任何网络权限**：画面与触控仅在本地 USB 连接中实时处理
+- 支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。
 
 ### 方式二：重签 Release 提供的未签名 HAP
 
@@ -77,13 +77,17 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 ## 权限
 
-`module.json5` 中仅声明 3 项普通权限，**没有任何网络权限与受限 ACL 权限**：
+`module.json5` 中声明以下 5 项普通权限，**无受限 ACL 权限**：
 
 | 权限 | 用途 |
 | --- | --- |
+| `ohos.permission.INTERNET` | 私有局域网（含 IP-over-USB / USB 共享网络）配对与直连传输 |
+| `ohos.permission.GET_NETWORK_INFO` | 检测局域网与 USB 共享网络接口状态以辅助发现和直连 |
 | `ohos.permission.VIBRATE` | 键鼠模式按键轻振反馈（可在设置中关闭） |
-| `ohos.permission.KEEP_BACKGROUND_RUNNING` | 电脑音频路由下行期间的后台播放保活（仅 `audioPlayback` 后台模式） |
-| `ohos.permission.MICROPHONE` | 仅在用户主动开启「纯 USB 虚拟麦克风」时动态申请，仅限前台与锁屏活跃期收音（**不新增 `audioRecording` 后台模式**），切至后台显式停止采集 |
+| `ohos.permission.KEEP_BACKGROUND_RUNNING` | 多设备连接与电脑音频路由下行期间的后台保活（`multiDeviceConnection` 与 `audioPlayback` 后台模式） |
+| `ohos.permission.MICROPHONE` | 仅在用户主动开启「虚拟麦克风」时动态申请，仅限前台与锁屏活跃期收音（`when: "inuse"`，**不新增 `audioRecording` 后台模式**），切至后台显式停止采集 |
+
+支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。
 
 ## 首页信息架构（方案 A）
 

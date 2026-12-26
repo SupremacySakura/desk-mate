@@ -240,6 +240,204 @@ void TestStartStopStartDropsLateOldCallbackAndRecoversCleanly()
     std::puts("PASS HarmonyOS Start->Stop->Start late callback drop & rapid re-entry");
 }
 
+void TestVibeHotStandbyReuseKeepsPcmFlowing()
+{
+    std::mutex mutex;
+    MicCaptureState state{};
+    std::atomic<bool> has_uplink{false};
+    std::atomic<bool> has_ctrl{false};
+    FakeBackendStats stats{};
+
+    state.session_gen = 7;
+    state.request_gen = 1;
+    state.requested = true;
+
+    MicCaptureHooks hooks;
+    hooks.is_session_ready = [] { return true; };
+    hooks.is_background = [] { return false; };
+    hooks.wake_worker = [] {};
+    hooks.create_backend = [&]() {
+        return std::make_unique<FakeMicBackend>(&stats, /*open_result=*/true);
+    };
+
+    // 1. Start capturer and confirm initial PCM frame enqueues normally.
+    assert(StartMicCaptureWithCleanup(mutex, state, has_uplink, has_ctrl, hooks, 7, 1));
+    const auto live_cb = stats.captured_callbacks.back();
+    EmitSamplePcm(live_cb);
+    assert(state.uplink_queue.size() == 1 && has_uplink.load());
+
+    // 2. Enter Vibe hot-standby reuse (muted=true) while capturer is already active.
+    {
+        std::lock_guard lock(mutex);
+        const std::uint64_t gen_before = state.request_gen;
+        const std::uint64_t seq_before = state.control_seq;
+        const bool reused = ReuseActiveMicCaptureLocked(state, has_uplink, /*muted=*/true);
+        assert(reused);
+        assert(state.requested);
+        assert(state.muted);
+        assert(stats.last_muted);
+        assert(state.request_gen == gen_before);
+        assert(state.active_request_gen == gen_before);
+        assert(state.control_seq == seq_before + 1);
+        assert(state.uplink_queue.empty() && !has_uplink.load());
+    }
+    assert(stats.open_calls == 1 && stats.close_calls == 0);
+
+    // 3. While muted, PCM frames must be dropped.
+    EmitSamplePcm(live_cb);
+    assert(state.uplink_queue.empty() && !has_uplink.load());
+
+    // 4. Unmute for PTT and push 10 PCM frames (queue cap is 8, so count via draining).
+    {
+        std::lock_guard lock(mutex);
+        state.muted = false;
+        state.capturer->SetMuted(false);
+    }
+    int enqueued_count = 0;
+    for (int i = 0; i < 10; ++i) {
+        EmitSamplePcm(live_cb);
+        std::lock_guard lock(mutex);
+        if (!state.uplink_queue.empty()) {
+            enqueued_count += static_cast<int>(state.uplink_queue.size());
+            state.uplink_queue.clear();
+            has_uplink.store(false, std::memory_order_release);
+        }
+    }
+    assert(enqueued_count == 10);
+
+    StopAndCleanupMicCapture(mutex, state, has_uplink, has_ctrl, hooks.wake_worker, false);
+    assert(stats.close_calls == 1 && stats.destroyed == 1);
+    std::puts("PASS HarmonyOS P0-1 Vibe hot-standby reuse keeps 10/10 PCM frames flowing");
+}
+
+void TestDuplicateStartReuseKeepsPcmFlowing()
+{
+    std::mutex mutex;
+    MicCaptureState state{};
+    std::atomic<bool> has_uplink{false};
+    std::atomic<bool> has_ctrl{false};
+    FakeBackendStats stats{};
+
+    state.session_gen = 9;
+    state.request_gen = 2;
+    state.requested = true;
+
+    MicCaptureHooks hooks;
+    hooks.is_session_ready = [] { return true; };
+    hooks.is_background = [] { return false; };
+    hooks.wake_worker = [] {};
+    hooks.create_backend = [&]() {
+        return std::make_unique<FakeMicBackend>(&stats, /*open_result=*/true);
+    };
+
+    assert(StartMicCaptureWithCleanup(mutex, state, has_uplink, has_ctrl, hooks, 9, 2));
+    const auto live_cb = stats.captured_callbacks.back();
+
+    // Duplicate MicControlCommand::Start while already active reuses safely.
+    {
+        std::lock_guard lock(mutex);
+        const std::uint64_t seq_before = state.control_seq;
+        assert(ReuseActiveMicCaptureLocked(state, has_uplink, /*muted=*/false));
+        assert(state.request_gen == 2);
+        assert(state.active_request_gen == 2);
+        assert(state.control_seq == seq_before + 1);
+        assert(!state.muted);
+    }
+
+    int enqueued_count = 0;
+    for (int i = 0; i < 5; ++i) {
+        EmitSamplePcm(live_cb);
+        std::lock_guard lock(mutex);
+        enqueued_count += static_cast<int>(state.uplink_queue.size());
+        state.uplink_queue.clear();
+        has_uplink.store(false, std::memory_order_release);
+    }
+    assert(enqueued_count == 5);
+
+    // Mismatched request_gen must NOT reuse and must cleanly detach stale capturer.
+    std::unique_ptr<IMicCapturerBackend> detached;
+    {
+        std::lock_guard lock(mutex);
+        ++state.request_gen;
+        assert(!ReuseActiveMicCaptureLocked(state, has_uplink, /*muted=*/false));
+        detached = DetachInvalidActiveCapturerLocked(state);
+        assert(detached != nullptr);
+        assert(!state.active && state.capturer == nullptr);
+        assert(state.active_session_gen == 0 && state.active_request_gen == 0);
+    }
+    detached->Close();
+    detached.reset();
+    assert(stats.close_calls == 1 && stats.destroyed == 1);
+    EmitSamplePcm(live_cb);
+    assert(state.uplink_queue.empty() && !has_uplink.load());
+    std::puts("PASS HarmonyOS duplicate Start reuse keeps PCM flowing & rejects stale gen");
+}
+
+void TestDriverUnavailableStopsCapturerAndPreservesFlag()
+{
+    std::mutex mutex;
+    MicCaptureState state{};
+    std::atomic<bool> has_uplink{false};
+    std::atomic<bool> has_ctrl{false};
+    std::atomic<bool> driver_unavailable{false};
+    std::atomic<bool> host_ack{true};
+    std::atomic<bool> vibe_standby{true};
+    std::atomic<float> rms_level{0.65f};
+    FakeBackendStats stats{};
+
+    state.session_gen = 11;
+    state.request_gen = 4;
+    state.requested = true;
+
+    MicCaptureHooks hooks;
+    hooks.is_session_ready = [] { return true; };
+    hooks.is_background = [] { return false; };
+    hooks.wake_worker = [] {};
+    hooks.create_backend = [&]() {
+        return std::make_unique<FakeMicBackend>(&stats, /*open_result=*/true);
+    };
+
+    assert(StartMicCaptureWithCleanup(mutex, state, has_uplink, has_ctrl, hooks, 11, 4));
+    const auto live_cb = stats.captured_callbacks.back();
+    EmitSamplePcm(live_cb);
+    assert(state.uplink_queue.size() == 1 && has_uplink.load());
+    state.control_outbound_queue.clear();
+    has_ctrl.store(false);
+
+    {
+        std::lock_guard lock(mutex);
+        const std::uint64_t seq_before = state.control_seq;
+        HandleMicDriverUnavailableLocked(
+            state, has_uplink, driver_unavailable, host_ack, vibe_standby, rms_level);
+        assert(driver_unavailable.load());
+        assert(!host_ack.load());
+        assert(!vibe_standby.load());
+        assert(rms_level.load() == 0.0f);
+        assert(!state.requested);
+        assert(state.muted);
+        assert(state.request_gen == 5);
+        assert(state.control_seq == seq_before + 1);
+        assert(state.uplink_queue.empty() && !has_uplink.load());
+    }
+
+    // DrainMicControl calls StopMicCaptureInternal() (clear_requested_and_notify_stopped=false).
+    StopAndCleanupMicCapture(mutex, state, has_uplink, has_ctrl, hooks.wake_worker, false);
+    assert(stats.close_calls == 1 && stats.destroyed == 1);
+    assert(!state.active && state.capturer == nullptr);
+    assert(!state.requested);
+    assert(state.muted);
+    // driver_unavailable MUST remain latched after StopAndCleanupMicCapture.
+    assert(driver_unavailable.load());
+    assert(state.uplink_queue.empty() && !has_uplink.load());
+    // Must NOT send a redundant StatusReport(flags=0).
+    assert(!has_ctrl.load() && state.control_outbound_queue.empty());
+
+    // Any late callback from the closed capturer must be dropped.
+    EmitSamplePcm(live_cb);
+    assert(state.uplink_queue.empty() && !has_uplink.load());
+    std::puts("PASS HarmonyOS P1-2 DriverUnavailable stops capturer & preserves latch");
+}
+
 }  // namespace
 
 int main()
@@ -247,5 +445,8 @@ int main()
     TestOpenFalseCleansOldAndNewStateAndNotifiesHost();
     TestStopDuringOpenCleansUpAndInvalidatesCallbacks();
     TestStartStopStartDropsLateOldCallbackAndRecoversCleanly();
+    TestVibeHotStandbyReuseKeepsPcmFlowing();
+    TestDuplicateStartReuseKeepsPcmFlowing();
+    TestDriverUnavailableStopsCapturerAndPreservesFlag();
     return 0;
 }

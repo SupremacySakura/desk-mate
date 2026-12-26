@@ -30,11 +30,9 @@ Host 退出与断开仅执行 `libusb_release_interface` + `libusb_close`，**�
 
 ## Windows 类
 
-### 手机点允许后仍显示等待接入，或一直卡在协商 / 没出画面
+### 使用传统 USB AOA 时：手机点允许后仍显示等待接入，或一直卡在协商
 
-按 [Windows 主控端指南](/desk-mate/docs/guides/windows/) 的 **步骤 1** 为设备的 `18D1:2D00` / `18D1:2D01`（Interface 0）绑定 **WinUSB** 驱动（或安装 **UsbDk**），并彻底退出后台占用 USB 的 `hdc`、`adb` 或手机助手程序。
-
-工作台提供 **「一键绑定 WinUSB」** 与 **「一键关闭」** 冲突进程两个按钮，优先使用。
+可先尝试免驱方案：在手机 / 平板开启「USB 网络共享」走高速 IP-over-USB 或直接走私有局域网连接（无需绑定 WinUSB）。若仍需使用传统 USB AOA 通道，按 [Windows 主控端指南](/desk-mate/docs/guides/windows/) 的 **步骤 1（可选）** 优先使用工作台内置的 **「一键绑定 WinUSB」**（`wdi-bind.exe`）与 **「一键关闭」** 冲突进程（`hdc`、`adb` 或手机助手程序），失败再用 `Zadig` / `UsbDk` 手动兜底。
 
 ### 连接后只显示电脑已有屏幕或全黑，没有扩展出新屏幕
 

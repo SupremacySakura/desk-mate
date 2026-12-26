@@ -105,13 +105,13 @@ const telemetry = {
 const comparison = [
 	{
 		dim: '链路',
-		deskmate: 'USB-C AOA 全双工 Bulk，USB-C 有线连接（不经网络）',
-		wireless: 'Wi-Fi / 局域网，受干扰与带宽波动影响',
+		deskmate: 'USB-C 有线直连（AOA / IP-over-USB）与私有局域网连接',
+		wireless: '仅依赖 Wi-Fi / 局域网，易受干扰与带宽波动影响',
 	},
 	{
-		dim: '网络权限',
-		deskmate: '移动端零网络权限，画面 / 音频 / 触控只走本地 USB',
-		wireless: '通常需要联网与局域网发现',
+		dim: '隐私与传输',
+		deskmate: '画面 / 触控 / 音频 / 剪贴板在已连接设备间直接传输，无需云端中转；Android 更新按需访问 GitHub Releases 或自选镜像',
+		wireless: '部分方案依赖云端账号或中转服务器',
 	},
 	{
 		dim: '副屏形态',
@@ -175,16 +175,16 @@ const features = [
 	},
 	{
 		icon: 'audio' as const,
-		title: '双向有线音频 & 纯 USB 虚拟麦克风',
+		title: '双向低延迟音频 & 虚拟麦克风',
 		body: '下行路由系统音频到平板/手机播放；全模式支持开启平板麦克风（48 kHz 单声道 PCM，macOS 内置 HAL 插件 / Windows 桥接 VB-Cable），仅主动开启时按需申请普通权限且不做后台录音。',
 		meta: '下行零麦权 · 虚拟麦按需前台权限 · 断连自动归零',
 		span: 'third',
 	},
 	{
 		icon: 'diagnostics' as const,
-		title: '本地隐私边界与实时可诊断',
-		body: '移动端零网络权限，数据只在本地 USB 链路实时处理、不上传不落盘；客户端性能浮窗与诊断页实时展示 Rx/Rd FPS、丢帧率、码率、USB RTT、硬解耗时与电量。',
-		meta: '无 INTERNET 权限 · 诊断快照可导出',
+		title: '直连隐私边界与实时可诊断',
+		body: '支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。Android 应用内更新按用户设置访问 GitHub Releases 或自选镜像。性能浮窗与诊断页实时展示 Rx/Rd FPS、丢帧率、码率、RTT、硬解耗时与电量。',
+		meta: '设备间直连传输 · 无需云端中转 · 诊断快照可导出',
 		span: 'half',
 	},
 	{
@@ -240,7 +240,7 @@ const steps = [
 
 <LandingLayout
 	title="桌伴副屏 DeskMate — 一根 USB-C 线，把鸿蒙 / Android 平板变成 macOS / Windows 的 120Hz 独立扩展副屏"
-	description="桌伴副屏（DeskMate）通过 USB-C AOA 有线连接（不经网络），把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：全链路真 10-bit / HDR10（HEVC Main10 P010）、多设备排列记忆、触屏游戏直控与多模式反控、数位屏防误触直画与纯数位板、键鼠台 + 自定义 Touch Bar、双向音频与纯 USB 虚拟麦克风，移动端零网络权限。"
+	description="桌伴副屏（DeskMate）支持 USB 有线直连与私有局域网连接，把 HarmonyOS NEXT 与 Android 平板/手机变成 macOS / Windows 的 120Hz 独立扩展副屏：全链路真 10-bit / HDR10（HEVC Main10 P010）、多设备排列记忆、触屏游戏直控与多模式反控、数位屏防误触直画与纯数位板、键鼠台 + 自定义 Touch Bar、双向音频与虚拟麦克风。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。"
 >
 	<!-- ============================ Header ============================ -->
 	<header class="dm-header" data-header data-scrolled="false">
@@ -297,23 +297,23 @@ const steps = [
 					</h1>
 
 					<p class="dm-hero__lede">
-						不靠 Wi-Fi、零网络权限、多屏并接。桌伴副屏在 USB-C AOA 双向 Bulk 通道上自研低延迟流式协议，为
+						支持 USB 有线直连与私有局域网连接，画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。为
 						macOS 与 Windows 创建系统级独立虚拟扩展屏，并回传四模式反向触控、免驱压感数位笔与系统音频。
 					</p>
 
 					<ul class="dm-hero__pills">
-						<li class="dm-pill"><Glyph name="usb" size={14} />USB-C AOA 有线</li>
+						<li class="dm-pill"><Glyph name="usb" size={14} />USB 有线 / 私有局域网</li>
 						<li class="dm-pill"><Glyph name="display" size={14} />多设备独立虚拟屏</li>
 						<li class="dm-pill"><Glyph name="edit" size={14} />数位屏 & 纯数位板</li>
 						<li class="dm-pill"><Glyph name="touch" size={14} />四模式反向触控</li>
-						<li class="dm-pill"><Glyph name="permissions" size={14} />移动端零网络权限</li>
+						<li class="dm-pill"><Glyph name="permissions" size={14} />设备直连 · 无云端中转</li>
 					</ul>
 
 					<div class="dm-cta" data-download-primary>
 						<a
 							class="dm-btn dm-btn--primary"
 							data-cta-key="macos-arm64"
-							href={release.platforms['macos-arm64'].primary.url}
+							href={release.platforms['macos-arm64'].primary?.url || '#download'}
 						>
 							<Glyph name="update" size={18} />
 							<span data-cta-label>下载 macOS 版</span>
@@ -836,19 +836,31 @@ const steps = [
 				<div class="dm-downloads" data-downloads>
 					{
 						platforms.map((platform) => {
-							const directMirrors = (platform.primary.directMirrors ?? []).filter(
+							const isAvailable = platform.available !== false && Boolean(platform.primary?.url);
+							const primary = isAvailable ? platform.primary : null;
+							const unavailableReason = platform.unavailableReason || '本版本暂未提供';
+							const directMirrors = (primary?.directMirrors ?? []).filter(
 								(m) => m && typeof m.label === 'string' && isHttpsUrl(m.url)
 							);
 							return (
-								<article class="dm-dl" data-platform={platform.key} data-recommended="false">
+								<article
+									class="dm-dl"
+									data-platform={platform.key}
+									data-available={isAvailable ? 'true' : 'false'}
+									data-unavailable-reason={isAvailable ? undefined : unavailableReason}
+									data-recommended="false"
+								>
 									<div class="dm-dl__head">
 										<div>
 											<h3>{platform.label}</h3>
 											<p class="dm-dl__os">{platform.os}</p>
 										</div>
 										<span class="dm-dl__aside">
-											{platform.primary.badge && (
-												<span class="dm-dl__pill-tag">{platform.primary.badge}</span>
+											{isAvailable && primary?.badge && (
+												<span class="dm-dl__pill-tag">{primary.badge}</span>
+											)}
+											{!isAvailable && (
+												<span class="dm-dl__unavailable-tag">{unavailableReason}</span>
 											)}
 											<span class="dm-dl__badge">推荐</span>
 											<span class="dm-dl__icon">
@@ -857,34 +869,41 @@ const steps = [
 										</span>
 									</div>
 
-									<div class="dm-dl__file">
-										<span title={platform.primary.file}>{platform.primary.file}</span>
-										<b>{formatSize(platform.primary.size)}</b>
-									</div>
+									{isAvailable && primary ? (
+										<div class="dm-dl__file">
+											<span title={primary.file}>{primary.file}</span>
+											<b>{formatSize(primary.size)}</b>
+										</div>
+									) : (
+										<div class="dm-dl__file dm-dl__file--empty">
+											<span>{unavailableReason}</span>
+											<b>—</b>
+										</div>
+									)}
 
 									<p class="dm-dl__note">{platform.notes}</p>
 
-									{platform.primary.sha256 && (
+									{isAvailable && primary?.sha256 && (
 										<div class="dm-sha" data-sha>
 											<button class="dm-sha__btn" type="button" data-sha-toggle aria-expanded="false">
 												<Glyph name="copy" size={14} />
 												<span>校验值</span>
 											</button>
-											<button class="dm-sha__btn" type="button" data-sha-copy data-value={platform.primary.sha256}>
+											<button class="dm-sha__btn" type="button" data-sha-copy data-value={primary.sha256}>
 												<Glyph name="check" size={14} />
 												<span data-sha-copy-label>复制 SHA-256</span>
 											</button>
 											<div class="dm-sha__drawer">
 												<div class="dm-sha__drawer-inner">
 													<code class="dm-sha__value" data-sha-value>
-														{platform.primary.sha256}
+														{primary.sha256}
 													</code>
 												</div>
 											</div>
 										</div>
 									)}
 
-									{directMirrors.length > 0 && (
+									{isAvailable && directMirrors.length > 0 && (
 										<div class="dm-dl__direct" aria-label="国内直连镜像">
 											<span class="dm-dl__direct-label">直连镜像</span>
 											{directMirrors.map((mirror) => (
@@ -902,25 +921,44 @@ const steps = [
 									)}
 
 									<div class="dm-dl__actions">
-										<a
-											class="dm-btn dm-btn--primary"
-											href={platform.primary.url}
-											data-dl-primary
-											data-raw-url={platform.primary.url}
-										>
-											<Glyph name="update" size={16} />
-											<span>下载 {platform.primary.format}</span>
-										</a>
-										{platform.extras?.map((extra) => (
-											<a
-												class="dm-btn dm-btn--secondary"
-												href={extra.url}
-												data-dl-extra
-												data-raw-url={extra.url}
-											>
-												<span>{extra.badge ? `${extra.format} · ${extra.badge}` : extra.format}</span>
-											</a>
-										))}
+										{isAvailable && primary ? (
+											<>
+												<a
+													class="dm-btn dm-btn--primary"
+													href={primary.url}
+													data-dl-primary
+													data-raw-url={primary.url}
+												>
+													<Glyph name="update" size={16} />
+													<span>下载 {primary.format}</span>
+												</a>
+												{platform.extras?.map((extra) => (
+													<a
+														class="dm-btn dm-btn--secondary"
+														href={extra.url}
+														data-dl-extra
+														data-raw-url={extra.url}
+													>
+														<span>{extra.badge ? `${extra.format} · ${extra.badge}` : extra.format}</span>
+													</a>
+												))}
+											</>
+										) : (
+											<>
+												<span class="dm-btn dm-btn--secondary" aria-disabled="true">
+													<span>{unavailableReason}</span>
+												</span>
+												<a
+													class="dm-btn dm-btn--ghost"
+													href={releasesUrl}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													<Glyph name="link" size={15} />
+													<span>查看历史版本</span>
+												</a>
+											</>
+										)}
 									</div>
 								</article>
 							);
@@ -936,7 +974,7 @@ const steps = [
 							</span>
 							<div>
 								<h3>macOS 安装与解除隔离引导</h3>
-								<p>覆盖 Apple Silicon（arm64）与 Intel（x86_64）· 无需付费公证零成本直开</p>
+								<p>适用于 Apple Silicon（arm64）与支持版本的 Intel（x86_64）· 无需付费公证直开</p>
 							</div>
 						</div>
 
@@ -1156,21 +1194,30 @@ const steps = [
 			const detected = await detectPlatform();
 			const labels = {
 				'macos-arm64': '下载 macOS 版',
-				'macos-x86_64': '下载 macOS 版',
+				'macos-x86_64': '下载 macOS Intel 版',
 				'windows-x64': '下载 Windows 版',
 				android: '下载 Android 版',
 				harmonyos: '下载 HarmonyOS 版',
 				ios: 'iOS 暂不支持',
+			};
+			const platformNames = {
+				'macos-arm64': 'macOS Apple Silicon',
+				'macos-x86_64': 'macOS Intel',
+				'windows-x64': 'Windows',
+				android: 'Android',
+				harmonyos: 'HarmonyOS',
 			};
 			const archNote = {
 				'macos-arm64': '（Apple Silicon）',
 				'macos-x86_64': '（Intel）',
 			};
 
+			let detectedAvailable = detected !== 'ios';
 			if (detected === 'ios') {
 				const link = cta?.querySelector('[data-cta-key]');
 				if (link) {
 					link.setAttribute('aria-disabled', 'true');
+					link.setAttribute('data-unavailable', 'true');
 					link.removeAttribute('href');
 					const label = link.querySelector('[data-cta-label]');
 					if (label) label.textContent = labels.ios;
@@ -1178,17 +1225,39 @@ const steps = [
 			} else {
 				const link = cta?.querySelector('[data-cta-key]');
 				const label = link?.querySelector('[data-cta-label]');
+				const cardEl = document.querySelector(`[data-platform="${detected}"]`);
+				const primaryHref = cardEl?.querySelector('[data-dl-primary]')?.getAttribute('href') || '';
+				detectedAvailable = cardEl?.getAttribute('data-available') !== 'false' && Boolean(primaryHref);
+
 				if (link && label) {
-					const card = document.querySelector(`[data-platform="${detected}"] [data-dl-primary]`);
-					if (card) link.setAttribute('href', card.getAttribute('href'));
-					label.textContent = labels[detected] || labels['macos-arm64'];
+					if (detectedAvailable) {
+						link.removeAttribute('aria-disabled');
+						link.removeAttribute('data-unavailable');
+						link.classList.remove('dm-btn--secondary');
+						link.classList.add('dm-btn--primary');
+						link.setAttribute('href', primaryHref);
+						label.textContent = labels[detected] || labels['macos-arm64'];
+					} else {
+						const reason = cardEl?.getAttribute('data-unavailable-reason') || '本版本暂未提供';
+						link.removeAttribute('aria-disabled');
+						link.setAttribute('data-unavailable', 'true');
+						link.classList.remove('dm-btn--primary');
+						link.classList.add('dm-btn--secondary');
+						link.setAttribute('href', '#download');
+						label.textContent = `${platformNames[detected] || detected} ${reason} · 查看所有版本`;
+					}
 				}
 				document.querySelectorAll('[data-platform]').forEach((card) => {
-					card.setAttribute('data-recommended', card.dataset.platform === detected ? 'true' : 'false');
+					card.setAttribute(
+						'data-recommended',
+						detectedAvailable && card.dataset.platform === detected ? 'true' : 'false'
+					);
 				});
 			}
 			if (hintPrefix && detected !== 'ios') {
-				hintPrefix.textContent = `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`;
+				hintPrefix.textContent = detectedAvailable
+					? `已按你的系统${archNote[detected] ?? ''}高亮推荐版本；`
+					: `当前版本暂未提供 ${platformNames[detected] || detected} 安装包；`;
 			}
 
 			const copyText = async (text) => {
@@ -1281,10 +1350,15 @@ const steps = [
 					}
 				});
 
-				if (heroPrimaryLink && heroPrimaryLink.getAttribute('aria-disabled') !== 'true') {
+				if (
+					heroPrimaryLink &&
+					heroPrimaryLink.getAttribute('aria-disabled') !== 'true' &&
+					heroPrimaryLink.getAttribute('data-unavailable') !== 'true'
+				) {
 					const targetKey = detected === 'ios' ? 'macos-arm64' : detected;
 					const matched = document.querySelector(`[data-platform="${targetKey}"] [data-dl-primary]`);
-					if (matched) heroPrimaryLink.setAttribute('href', matched.getAttribute('href') || '');
+					const matchedHref = matched?.getAttribute('href') || '';
+					if (matchedHref) heroPrimaryLink.setAttribute('href', matchedHref);
 				}
 			};
 

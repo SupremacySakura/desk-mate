@@ -16,23 +16,28 @@ Release 的 `DeskMate-v*-android.apk` **下载即装**：内置 `arm64-v8a` 真�
 2. 用 USB-C 数据线连接电脑，在系统弹窗中 **允许 USB 配件**。
 3. 接入成功后客户端 **停留在首页**，由你显式选择工作模式（扩展副屏 / 镜像主屏 / 键盘与触控板 / 平板端数位板），不会自动跳进副屏画面。
 
-:::note[调试签名]
-调试密钥保存在 `app/build/debug.keystore` 并跨构建复用；删除它会导致新包无法覆盖安装已安装的旧版本，需先卸载。
+:::note[正式签名与迁移说明]
+自 `v2.3.0` 起 Release APK 启用固定正式签名，并支持应用内 Ed25519 签名自动更新（**自动检查默认关闭**，开启后按用户设置访问 GitHub Releases 或自选 HTTPS 镜像）。首次从 `v2.2.0` 或更早版本（旧调试签名）升级时，请先卸载旧版再安装新版。本地源码构建的调试密钥保存在 `app/build/debug.keystore`。
 :::
 
 ## 权限
 
-`AndroidManifest.xml` 中声明的权限（**没有 `INTERNET`**）：
+`AndroidManifest.xml` 中声明的权限如下（无位置、通讯录、相册等无关权限）：
 
 | 权限 | 用途 |
 | --- | --- |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` / `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | 音频路由期间的前台服务 |
+| `INTERNET` / `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE` | 私有局域网（含 IP-over-USB / 私网）发现与配对直连，以及按用户设置访问 GitHub Releases 或自选镜像检查/拉取签名更新包 |
+| `CAMERA` | 仅在用户主动点击扫码配对时按需申请，用于本地离线识别配对二维码 |
+| `REQUEST_INSTALL_PACKAGES` | 仅在应用内执行更新安装时按需引导授权 |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_CONNECTED_DEVICE` / `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | 音频路由与连接会话期间的前台服务 |
 | `POST_NOTIFICATIONS` | Android 13+ 首次开启音频路由时按需申请通知权限 |
 | `WAKE_LOCK` | 音频路由期间维持后台 / 熄屏播放（`PARTIAL_WAKE_LOCK`） |
-| `RECORD_AUDIO` | 仅在用户主动开启「纯 USB 虚拟麦克风」时按需动态申请，仅限前台活跃会话收音（进入真正后台显式停止并清空队列） |
+| `RECORD_AUDIO` | 仅在用户主动开启「平板 / 手机虚拟麦克风」时按需动态申请，仅限前台活跃会话收音（进入真正后台显式停止并清空队列） |
 | `VIBRATE` | 键鼠模式按键振动反馈 |
 
-`BackgroundAudioService` 仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与唤醒锁；音频空闲 3 秒或断开 USB 时自动停止服务并释放唤醒锁。
+支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。Android 应用内更新按用户设置访问 GitHub Releases 或自选镜像。
+
+`BackgroundAudioService` 仅在电脑音频路由处于活跃推流期间（含副屏与键鼠模式）启动前台服务、`MediaSession` 媒体通知与唤醒锁；音频空闲 3 秒或断开连接时自动停止服务并释放唤醒锁。
 
 ## 构建
 

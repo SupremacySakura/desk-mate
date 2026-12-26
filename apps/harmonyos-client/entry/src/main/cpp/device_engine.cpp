@@ -1498,6 +1498,7 @@ bool DeviceEngine::RequestMicHotStandby(bool enabled)
         return false;
     }
     bool accepted = false;
+    std::unique_ptr<IMicCapturerBackend> stale_capturer;
     {
         std::lock_guard lock(mutex_);
         if (session_state_ == "streaming" && lifecycle_ != "background") {
@@ -1505,18 +1506,15 @@ bool DeviceEngine::RequestMicHotStandby(bool enabled)
             mic_driver_unavailable_.store(false, std::memory_order_release);
             mic_host_ack_.store(false, std::memory_order_release);
             mic_rms_level_.store(0.0f, std::memory_order_release);
-            mic_.requested = true;
-            mic_.muted = true;
-            if (mic_.capturer != nullptr) {
-                mic_.capturer->SetMuted(true);
-            }
-            ++mic_.request_gen;
-            ++mic_.control_seq;
             mic_.uplink_queue.clear();
             has_pending_mic_uplink_.store(false, std::memory_order_release);
-            if (mic_.active) {
-                mic_.active_session_gen = mic_.session_gen;
-                mic_.active_request_gen = mic_.request_gen;
+            if (!ReuseActiveMicCaptureLocked(
+                    mic_, has_pending_mic_uplink_, /*muted=*/true)) {
+                stale_capturer = DetachInvalidActiveCapturerLocked(mic_);
+                mic_.requested = true;
+                mic_.muted = true;
+                ++mic_.request_gen;
+                ++mic_.control_seq;
             }
             // Start host virtual mic stream immediately in muted warm standby
             // so zero ambient audio leaks before the user presses PTT.
@@ -1535,6 +1533,9 @@ bool DeviceEngine::RequestMicHotStandby(bool enabled)
             EnqueueMicControlLocked(mute_msg);
             accepted = true;
         }
+    }
+    if (stale_capturer != nullptr) {
+        stale_capturer->Close();
     }
     if (accepted) {
         const int fd = wake_fd_.load(std::memory_order_acquire);
@@ -2637,20 +2638,13 @@ void DeviceEngine::DrainMicControl()
         return;
     }
     bool should_stop = false;
+    std::unique_ptr<IMicCapturerBackend> stale_capturer;
     for (const auto &msg : messages) {
         switch (msg.command) {
             case protocol::MicControlCommand::Start: {
                 std::lock_guard lock(mutex_);
-                mic_.requested = true;
-                mic_.muted = false;
-                if (mic_.capturer != nullptr) {
-                    mic_.capturer->SetMuted(false);
-                }
-                ++mic_.request_gen;
-                ++mic_.control_seq;
-                if (mic_.active) {
-                    mic_.active_session_gen = mic_.session_gen;
-                    mic_.active_request_gen = mic_.request_gen;
+                if (ReuseActiveMicCaptureLocked(
+                        mic_, has_pending_mic_uplink_, /*muted=*/false)) {
                     protocol::MicControlMessage ack{};
                     ack.command = protocol::MicControlCommand::StatusReport;
                     ack.flags = static_cast<std::uint8_t>(
@@ -2659,6 +2653,15 @@ void DeviceEngine::DrainMicControl()
                     ack.sample_rate_hz = 48000;
                     ack.channels = 1;
                     EnqueueMicControlLocked(ack);
+                } else {
+                    auto detached = DetachInvalidActiveCapturerLocked(mic_);
+                    if (detached != nullptr) {
+                        stale_capturer = std::move(detached);
+                    }
+                    mic_.requested = true;
+                    mic_.muted = false;
+                    ++mic_.request_gen;
+                    ++mic_.control_seq;
                 }
                 break;
             }
@@ -2698,8 +2701,11 @@ void DeviceEngine::DrainMicControl()
             }
             case protocol::MicControlCommand::StatusReport: {
                 if ((msg.flags & protocol::kMicControlFlagDriverUnavailable) != 0U) {
-                    mic_driver_unavailable_.store(true, std::memory_order_release);
-                    mic_host_ack_.store(false, std::memory_order_release);
+                    should_stop = true;
+                    std::lock_guard lock(mutex_);
+                    HandleMicDriverUnavailableLocked(
+                        mic_, has_pending_mic_uplink_, mic_driver_unavailable_,
+                        mic_host_ack_, mic_vibe_standby_, mic_rms_level_);
                 } else if ((msg.flags & protocol::kMicControlFlagAck) != 0U) {
                     mic_driver_unavailable_.store(false, std::memory_order_release);
                     mic_host_ack_.store(true, std::memory_order_release);
@@ -2709,6 +2715,9 @@ void DeviceEngine::DrainMicControl()
             default:
                 break;
         }
+    }
+    if (stale_capturer != nullptr) {
+        stale_capturer->Close();
     }
     if (should_stop) {
         StopMicCaptureInternal();

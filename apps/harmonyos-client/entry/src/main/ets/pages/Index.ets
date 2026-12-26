@@ -165,7 +165,10 @@ import {
   TOUCH_BAR_CONFIG_STORAGE_KEY,
   TOUCH_BAR_RECENT_APPS_STORAGE_KEY
 } from '../deskmate/TouchBarCustomScenes';
-import { VIBE_CODING_CONFIG_STORAGE_KEY } from '../deskmate/VibeCodingModel';
+import {
+  parseVibeCodingConfigJson,
+  VIBE_CODING_CONFIG_STORAGE_KEY
+} from '../deskmate/VibeCodingModel';
 import native from 'libdeskmate_device.so';
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
@@ -321,6 +324,7 @@ struct Index {
   @State private micHostAck: boolean = false;
   @State private keyboardLayoutMode: string = 'split';
   private vibeMicStandbyRequested: boolean = false;
+  private vibeMicStandbyPausedForBackground: boolean = false;
   private audioDownlinkActive: boolean = false;
   private micGate: MicSessionGate = new MicSessionGate();
   private micEchoHintShownThisSession: boolean = false;
@@ -1575,6 +1579,16 @@ struct Index {
         this.micDriverUnavailable = parsed.micDriverUnavailable === true;
         this.micHostAck = parsed.micHostAck === true;
         this.audioDownlinkActive = parsed.audioActive === true;
+        if (this.vibeMicStandbyPausedForBackground &&
+            this.appInForeground &&
+            this.keyboardLayoutMode === 'vibe' &&
+            parsed.session === 'streaming') {
+          if (!this.micDriverUnavailable && parseVibeCodingConfigJson(this.vibeConfigJson).phoneMicEnabled) {
+            this.handleRequestVibeMicStandby(true);
+          } else {
+            this.vibeMicStandbyPausedForBackground = false;
+          }
+        }
         this.evaluateMicGate(parsed);
         const keyboardSessionReady: boolean =
           parsed.session === 'streaming' ||
@@ -2313,10 +2327,15 @@ struct Index {
       this.micGate.onTrueBackground();
       if (this.vibeMicStandbyRequested) {
         this.vibeMicStandbyRequested = false;
-        try {
-          native.requestMicHotStandby(false);
-        } catch (_err) {
-          // Guard older native binary.
+        if (!this.micDriverUnavailable) {
+          this.vibeMicStandbyPausedForBackground = true;
+          try {
+            native.requestMicHotStandby(false);
+          } catch (_err) {
+            // Guard older native binary.
+          }
+        } else {
+          this.vibeMicStandbyPausedForBackground = false;
         }
       }
       this.micActive = false;
@@ -2337,7 +2356,27 @@ struct Index {
     }
     if (!this.isDisappeared && this.link.state === 'connected') {
       this.latestEngineJson = native.snapshotJson();
-      this.evaluateMicGate(this.parseEngine());
+      const parsed: EngineSnapshot | undefined = this.parseEngine();
+      if (this.vibeMicStandbyPausedForBackground) {
+        const eligible: boolean =
+          this.page === 'keyboard' &&
+          this.keyboardLayoutMode === 'vibe' &&
+          !this.micDriverUnavailable &&
+          parsed?.micDriverUnavailable !== true &&
+          parseVibeCodingConfigJson(this.vibeConfigJson).phoneMicEnabled;
+        if (!eligible) {
+          this.vibeMicStandbyPausedForBackground = false;
+          this.evaluateMicGate(parsed);
+        } else if (parsed?.session === 'streaming') {
+          this.handleRequestVibeMicStandby(true);
+        } else {
+          this.evaluateMicGate(parsed);
+        }
+      } else {
+        this.evaluateMicGate(parsed);
+      }
+    } else if (!this.isDisappeared) {
+      this.vibeMicStandbyPausedForBackground = false;
     }
   }
 
@@ -2351,7 +2390,7 @@ struct Index {
     const micActive: boolean = parsed.micActive === true;
     const sessionGen: number = parsed.micSessionGen || 0;
     const requestGen: number = parsed.micRequestGen || 0;
-    if (!micRequested) {
+    if (!micRequested || parsed.micDriverUnavailable === true) {
       this.micGate.onHostStop();
       return;
     }
@@ -2476,6 +2515,7 @@ struct Index {
   private handleRequestVibeMicStandby(enabled: boolean): void {
     this.vibeMicStandbyRequested = enabled;
     if (!enabled) {
+      this.vibeMicStandbyPausedForBackground = false;
       try {
         native.requestMicHotStandby(false);
       } catch (_err) {
@@ -2487,12 +2527,13 @@ struct Index {
       this.micDriverUnavailable = false;
       return;
     }
-    if (this.link.state !== 'connected' || !this.appInForeground) {
+    if (this.link.state !== 'connected' || !this.appInForeground || this.micDriverUnavailable) {
       return;
     }
     try {
       const ok: boolean = native.requestMicHotStandby(true);
       if (ok) {
+        this.vibeMicStandbyPausedForBackground = false;
         this.latestEngineJson = native.snapshotJson();
         this.evaluateMicGate(this.parseEngine());
       }

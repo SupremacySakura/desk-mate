@@ -485,16 +485,45 @@ def main() -> int:
         return 1
     print("PASS [no_emoji] Zero emoji/Unicode icon glyphs in all Vibe Coding ArkTS files")
 
-    # 2. Structural wiring checks across KeyboardTrackpadView & Index.ets
+    # 2. Structural wiring checks across KeyboardTrackpadView, Index.ets,
+    #    VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp
     index_src = INDEX_ETS.read_text(encoding="utf-8")
     kbd_src = KBD_VIEW_ETS.read_text(encoding="utf-8")
+    panel_src = VIBE_PANEL_ETS.read_text(encoding="utf-8")
+    entry_ability_ets = (
+        ROOT
+        / "apps"
+        / "harmonyos-client"
+        / "entry"
+        / "src"
+        / "main"
+        / "ets"
+        / "entryability"
+        / "EntryAbility.ets"
+    )
+    entry_src = entry_ability_ets.read_text(encoding="utf-8")
+    device_engine_cpp = (
+        ROOT
+        / "apps"
+        / "harmonyos-client"
+        / "entry"
+        / "src"
+        / "main"
+        / "cpp"
+        / "device_engine.cpp"
+    )
+    engine_src = device_engine_cpp.read_text(encoding="utf-8")
     required_index = [
         "VIBE_CODING_CONFIG_STORAGE_KEY",
+        "parseVibeCodingConfigJson",
         "AUTO_ROTATION_PORTRAIT",
         "handleRequestVibeMicStandby",
         "native.requestMicHotStandby(",
         "micDriverUnavailable",
         "micHostAck",
+        "vibeMicStandbyPausedForBackground",
+        "if (!micRequested || parsed.micDriverUnavailable === true)",
+        "if (this.link.state !== 'connected' || !this.appInForeground || this.micDriverUnavailable)",
     ]
     for token in required_index:
         if token not in index_src:
@@ -504,7 +533,24 @@ def main() -> int:
         if token not in kbd_src:
             print(f"FAIL [kbd_wiring] Missing '{token}' in KeyboardTrackpadView.ets")
             return 1
-    print("PASS [wiring] Index.ets and KeyboardTrackpadView.ets wire Vibe mode, orientation, and hot-standby mic")
+    if "return this.config.phoneMicEnabled && !this.micDriverUnavailable && this.micActive;" not in panel_src:
+        print("FAIL [panel_wiring] VibeCodingPanel.canUsePhoneMic() must require phoneMicEnabled && !micDriverUnavailable && micActive")
+        return 1
+    on_fg_match = re.search(r"onForeground\s*\(\)\s*:\s*void\s*\{([^}]*)\}", entry_src)
+    if not on_fg_match:
+        print("FAIL [entry_ability_wiring] Could not find onForeground() in EntryAbility.ets")
+        return 1
+    on_fg_body = on_fg_match.group(1)
+    fg_note_idx = on_fg_body.find("native.noteLifecycle('foreground');")
+    fg_prop_idx = on_fg_body.find("AppStorage.setOrCreate('deskMateAppInForeground', true);")
+    if fg_note_idx < 0 or fg_prop_idx < 0 or fg_note_idx > fg_prop_idx:
+        print("FAIL [entry_ability_wiring] onForeground() must call native.noteLifecycle('foreground') before setting deskMateAppInForeground=true")
+        return 1
+    for token in ("ReuseActiveMicCaptureLocked(", "HandleMicDriverUnavailableLocked(", "DetachInvalidActiveCapturerLocked("):
+        if token not in engine_src:
+            print(f"FAIL [engine_wiring] Missing '{token}' in device_engine.cpp")
+            return 1
+    print("PASS [wiring] Index.ets, KeyboardTrackpadView.ets, VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp wire Vibe mode, foreground recovery, reuse, and DriverUnavailable")
 
     # 3. Execute real transpiled VibeCodingModel.ets + VibePttController.ets
     model_js = strip_ts(MODEL_ETS.read_text(encoding="utf-8"))

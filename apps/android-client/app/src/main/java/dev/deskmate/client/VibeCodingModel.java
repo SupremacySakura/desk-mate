@@ -1,5 +1,6 @@
 package dev.deskmate.client;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,6 +20,13 @@ final class VibeCodingModel {
     static final int DEFAULT_AUTO_SEND_DELAY_MS = 350;
     static final int MIN_AUTO_SEND_DELAY_MS = 150;
     static final int MAX_AUTO_SEND_DELAY_MS = 1000;
+    public static final int MAX_PROMPT_UTF8_BYTES = 4000;
+
+    enum PromptValidationResult {
+        VALID,
+        EMPTY,
+        TOO_LONG
+    }
 
     // DeskMate wire modifier bitmask (core/include/deskmate/protocol_input_audio.hpp).
     static final int MOD_SHIFT = 0x0010;
@@ -377,6 +385,65 @@ final class VibeCodingModel {
         if (hostOs == null) return false;
         final String lower = hostOs.trim().toLowerCase(Locale.US);
         return lower.startsWith("win");
+    }
+
+    static int utf8ByteLength(String text) {
+        if (text == null || text.isEmpty()) {
+            return 0;
+        }
+        return text.getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    static PromptValidationResult validatePromptText(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return PromptValidationResult.EMPTY;
+        }
+        if (utf8ByteLength(text) > MAX_PROMPT_UTF8_BYTES) {
+            return PromptValidationResult.TOO_LONG;
+        }
+        return PromptValidationResult.VALID;
+    }
+
+    static String promptValidationError(String text) {
+        final PromptValidationResult res = validatePromptText(text);
+        if (res == PromptValidationResult.EMPTY) {
+            return "请输入要发送的 Prompt 文本";
+        }
+        if (res == PromptValidationResult.TOO_LONG) {
+            return "UTF-8 字节数超过上限 " + MAX_PROMPT_UTF8_BYTES + " 字节（当前 "
+                + utf8ByteLength(text) + " 字节）";
+        }
+        return null;
+    }
+
+    static boolean shouldUsePhoneMic(boolean phoneMicEnabled,
+                                     boolean micPermissionGranted,
+                                     boolean micDriverUnavailable,
+                                     boolean micStandbyActive) {
+        return phoneMicEnabled
+            && micPermissionGranted
+            && !micDriverUnavailable
+            && micStandbyActive;
+    }
+
+    static boolean shouldRestoreVibeMicStandby(boolean activityResumed,
+                                               boolean onKeyboardPage,
+                                               boolean vibeActive,
+                                               boolean phoneMicEnabled,
+                                               boolean transportConnected,
+                                               boolean sessionStreaming,
+                                               boolean micDriverUnavailable,
+                                               boolean micStandbyActive,
+                                               boolean micStartFailed) {
+        return activityResumed
+            && onKeyboardPage
+            && vibeActive
+            && phoneMicEnabled
+            && transportConnected
+            && sessionStreaming
+            && !micDriverUnavailable
+            && !micStandbyActive
+            && !micStartFailed;
     }
 
     static int clampAutoSendDelay(int delayMs) {

@@ -34,6 +34,7 @@
 		"macos-arm64": {
 			"label": "macOS Apple Silicon",
 			"os": "macOS 15.0+ · arm64",
+			"available": true,
 			"primary": {
 				"file": "DeskMate-v2.3.0-macos-arm64.dmg",
 				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-arm64.dmg",
@@ -57,29 +58,16 @@
 		"macos-x86_64": {
 			"label": "macOS Intel",
 			"os": "macOS 15.0+ · x86_64",
-			"primary": {
-				"file": "DeskMate-v2.3.0-macos-x86_64.dmg",
-				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-x86_64.dmg",
-				"size": 0,
-				"sha256": null,
-				"format": "DMG",
-				"directMirrors": []
-			},
-			"extras": [
-				{
-					"file": "DeskMate-v2.3.0-macos-x86_64.zip",
-					"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-x86_64.zip",
-					"size": 0,
-					"sha256": null,
-					"format": "ZIP（应用内自动更新包）",
-					"directMirrors": []
-				}
-			],
-			"notes": "Intel Mac 走 VideoToolbox 硬件 → 软件编码回退路径：缺失 HEVC 硬编的机型会自动降级为 H.264，其余链路与 Apple Silicon 版本一致；支持下方 DMG / Homebrew 双方式安装。"
+			"available": false,
+			"unavailableReason": "本版本暂未提供",
+			"primary": null,
+			"extras": [],
+			"notes": "本版本暂未提供 Intel（x86_64）预编译安装包；可前往 GitHub Releases 查看历史版本，或在 Intel Mac 上从源码构建。"
 		},
 		"windows-x64": {
 			"label": "Windows 主控端",
 			"os": "Windows 10 / 11 · x64",
+			"available": true,
 			"primary": {
 				"file": "DeskMate-v2.3.0-windows-x64-setup.exe",
 				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-windows-x64-setup.exe",
@@ -105,6 +93,7 @@
 		"android": {
 			"label": "Android 客户端",
 			"os": "Android 8.0+（minSdk 26）",
+			"available": true,
 			"primary": {
 				"file": "DeskMate-v2.3.0-android.apk",
 				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-android.apk",
@@ -119,6 +108,7 @@
 		"harmonyos": {
 			"label": "HarmonyOS NEXT 客户端",
 			"os": "HarmonyOS NEXT（compatibleSdkVersion 6.1.1(24)）",
+			"available": true,
 			"primary": {
 				"file": "DeskMate-v2.3.0-harmonyos-unsigned.hap",
 				"url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-harmonyos-unsigned.hap",

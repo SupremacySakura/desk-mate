@@ -23,6 +23,7 @@ const outPath = join(dataDir, 'release.json');
 
 const REPO = process.env.DESKMATE_REPO || 'SupremacySakura/desk-mate';
 const TOKEN = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+const UNAVAILABLE_REASON = '本版本暂未提供';
 
 const DEFAULT_MIRRORS = [
 	{ id: 'github', label: 'GitHub 官方直连', prefix: '' },
@@ -167,10 +168,49 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 		return 'macos-arm64';
 	}
 
+	const hasReleaseAssets = assets.length > 0;
+
+	function findMatchingAssetName(predicate) {
+		const matched = assets.find((asset) => asset && typeof asset.name === 'string' && predicate(asset.name));
+		return matched ? matched.name : '';
+	}
+
+	function manifestUrlMatchesFile(manifestEntry, fileName) {
+		return Boolean(
+			fileName &&
+				manifestEntry &&
+				isHttpsUrl(manifestEntry.url) &&
+				fileNameFromUrl(manifestEntry.url) === fileName
+		);
+	}
+
+	function assetExists(fileName, manifestEntry) {
+		if (!fileName) return false;
+		if (hasReleaseAssets) return assetByName.has(fileName);
+		return manifestUrlMatchesFile(manifestEntry, fileName);
+	}
+
+	function markUnavailable(platform) {
+		platform.available = false;
+		platform.unavailableReason = UNAVAILABLE_REASON;
+		platform.primary = null;
+		platform.extras = [];
+	}
+
+	function markAvailable(platform, primary, extras = []) {
+		platform.available = true;
+		delete platform.unavailableReason;
+		platform.primary = primary;
+		platform.extras = extras;
+	}
+
 	function resolveAsset(fileName, manifestEntry, { platformKey, slot, formatOverride, badge } = {}) {
+		if (!fileName) return null;
 		const resolvedPlatform = platformKey || manifestKeyFor(fileName);
 		const asset = assetByName.get(fileName);
-		const url = asset?.browser_download_url || `${downloadBase}/${fileName}`;
+		const url =
+			asset?.browser_download_url ||
+			(manifestUrlMatchesFile(manifestEntry, fileName) ? manifestEntry.url.trim() : `${downloadBase}/${fileName}`);
 		const sha256 =
 			sidecars.get(fileName) ||
 			manifestEntry?.sha256 ||
@@ -192,53 +232,127 @@ export function buildReleasePayload({ release, manifest, sidecars, fallback, exi
 	const artifacts = manifest.artifacts || {};
 	const platforms = structuredClone(fallback.platforms);
 
-	// macOS：DMG 为主，ZIP 作为自动更新包补充。
+	// macOS：优先 DMG 为主、ZIP 为辅；缺少 DMG 时将 ZIP 升为 primary；两者均缺失则标记 available: false，绝不生成 404 链接。
 	for (const key of ['macos-arm64', 'macos-x86_64']) {
-		const zipName = fileNameFromUrl(artifacts[key]?.url || '');
-		const dmgName = zipName.replace(/\.zip$/, '.dmg');
 		const p = platforms[key];
-		p.primary = resolveAsset(dmgName, null, { platformKey: key, slot: 'primary' });
-		p.extras = zipName ? [resolveAsset(zipName, artifacts[key], { platformKey: key, slot: 'extra' })] : [];
+		const artifact = artifacts[key];
+		const manifestFileName = fileNameFromUrl(artifact?.url || '');
+		const manifestZip = manifestFileName.endsWith('.zip') ? manifestFileName : '';
+		const manifestDmg = manifestFileName.endsWith('.dmg')
+			? manifestFileName
+			: manifestZip
+				? manifestZip.replace(/\.zip$/, '.dmg')
+				: '';
+
+		const zipName =
+			(hasReleaseAssets
+				? (manifestZip && assetByName.has(manifestZip) ? manifestZip : '') ||
+					(assetByName.has(`DeskMate-v${version}-${key}.zip`) ? `DeskMate-v${version}-${key}.zip` : '') ||
+					findMatchingAssetName((name) => name.includes(key) && name.endsWith('.zip'))
+				: manifestZip);
+		const dmgCandidate =
+			(hasReleaseAssets
+				? (manifestDmg && assetByName.has(manifestDmg) ? manifestDmg : '') ||
+					(assetByName.has(`DeskMate-v${version}-${key}.dmg`) ? `DeskMate-v${version}-${key}.dmg` : '') ||
+					findMatchingAssetName((name) => name.includes(key) && name.endsWith('.dmg'))
+				: manifestDmg);
+
+		const dmgManifest = manifestFileName.endsWith('.dmg') && manifestFileName === dmgCandidate ? artifact : null;
+		const zipManifest = manifestFileName.endsWith('.zip') && manifestFileName === zipName ? artifact : null;
+		const dmgExists = assetExists(dmgCandidate, dmgManifest);
+		const zipExists = assetExists(zipName, zipManifest);
+
+		if (dmgExists && zipExists) {
+			markAvailable(
+				p,
+				resolveAsset(dmgCandidate, dmgManifest, { platformKey: key, slot: 'primary' }),
+				[resolveAsset(zipName, zipManifest, { platformKey: key, slot: 'extra' })].filter(Boolean)
+			);
+		} else if (zipExists) {
+			markAvailable(p, resolveAsset(zipName, zipManifest, { platformKey: key, slot: 'primary' }), []);
+		} else if (dmgExists) {
+			markAvailable(p, resolveAsset(dmgCandidate, dmgManifest, { platformKey: key, slot: 'primary' }), []);
+		} else {
+			markUnavailable(p);
+		}
 	}
 
-	// Windows：若 Release 包含 -setup.exe 安装器，将其升为 primary，便携 .zip 移入 extras；否则优雅回退保持 .zip 为 primary。
-	const setupExeName = `DeskMate-v${version}-windows-x64-setup.exe`;
-	const winZipName = fileNameFromUrl(artifacts['windows-x64']?.url || '') || `DeskMate-v${version}-windows-x64.zip`;
-	if (assetByName.has(setupExeName)) {
-		platforms['windows-x64'].primary = resolveAsset(setupExeName, artifacts['windows-x64-setup'] || null, {
-			platformKey: 'windows-x64',
-			slot: 'primary',
-			formatOverride: 'EXE',
-			badge: '推荐 · 内置虚拟屏驱动',
-		});
-		platforms['windows-x64'].extras = winZipName
-			? [
-					resolveAsset(winZipName, artifacts['windows-x64'], {
-						platformKey: 'windows-x64',
-						slot: 'extra',
-						formatOverride: 'ZIP',
-						badge: '绿色便携版',
-					}),
-				]
-			: [];
-		platforms['windows-x64'].notes =
+	// Windows：若存在 -setup.exe 安装器，升为 primary，便携 .zip 移入 extras；否则回退为 .zip；两者均缺失则标记 available: false。
+	const winPlatform = platforms['windows-x64'];
+	const setupCandidate =
+		fileNameFromUrl(artifacts['windows-x64-setup']?.url || '') || `DeskMate-v${version}-windows-x64-setup.exe`;
+	const winZipCandidate =
+		fileNameFromUrl(artifacts['windows-x64']?.url || '') ||
+		(assetByName.has(`DeskMate-v${version}-windows-x64.zip`) ? `DeskMate-v${version}-windows-x64.zip` : '') ||
+		findMatchingAssetName((name) => name.includes('windows-x64') && name.endsWith('.zip'));
+	const setupExists = assetExists(setupCandidate, artifacts['windows-x64-setup'] || null);
+	const winZipExists = assetExists(winZipCandidate, artifacts['windows-x64']);
+
+	if (setupExists) {
+		markAvailable(
+			winPlatform,
+			resolveAsset(setupCandidate, artifacts['windows-x64-setup'] || null, {
+				platformKey: 'windows-x64',
+				slot: 'primary',
+				formatOverride: 'EXE',
+				badge: '推荐 · 内置虚拟屏驱动',
+			}),
+			winZipExists
+				? [
+						resolveAsset(winZipCandidate, artifacts['windows-x64'], {
+							platformKey: 'windows-x64',
+							slot: 'extra',
+							formatOverride: 'ZIP',
+							badge: '绿色便携版',
+						}),
+					].filter(Boolean)
+				: []
+		);
+		winPlatform.notes =
 			'推荐下载安装器（.exe）：内置静默安装 Parsec VDD 虚拟屏驱动并自动注册开始菜单/卸载项；也可选择右侧绿色便携版 .zip，解压后直接运行「桌伴副屏.exe」。';
+	} else if (winZipExists) {
+		markAvailable(
+			winPlatform,
+			resolveAsset(winZipCandidate, artifacts['windows-x64'], {
+				platformKey: 'windows-x64',
+				slot: 'primary',
+			}),
+			[]
+		);
 	} else {
-		platforms['windows-x64'].primary = resolveAsset(winZipName, artifacts['windows-x64'], {
-			platformKey: 'windows-x64',
-			slot: 'primary',
-		});
-		platforms['windows-x64'].extras = [];
+		markUnavailable(winPlatform);
 	}
 
-	platforms.android.primary = resolveAsset(fileNameFromUrl(artifacts.android?.url || ''), artifacts.android, {
-		platformKey: 'android',
-		slot: 'primary',
-	});
-	platforms.harmonyos.primary = resolveAsset(fileNameFromUrl(artifacts.harmonyos?.url || ''), artifacts.harmonyos, {
-		platformKey: 'harmonyos',
-		slot: 'primary',
-	});
+	// Android / HarmonyOS：仅在真实资产存在时生成下载链接。
+	const androidName =
+		fileNameFromUrl(artifacts.android?.url || '') ||
+		(assetByName.has(`DeskMate-v${version}-android.apk`) ? `DeskMate-v${version}-android.apk` : '') ||
+		findMatchingAssetName((name) => name.endsWith('.apk'));
+	if (assetExists(androidName, artifacts.android)) {
+		markAvailable(
+			platforms.android,
+			resolveAsset(androidName, artifacts.android, { platformKey: 'android', slot: 'primary' }),
+			[]
+		);
+	} else {
+		markUnavailable(platforms.android);
+	}
+
+	const harmonyName =
+		fileNameFromUrl(artifacts.harmonyos?.url || '') ||
+		(assetByName.has(`DeskMate-v${version}-harmonyos-unsigned.hap`)
+			? `DeskMate-v${version}-harmonyos-unsigned.hap`
+			: '') ||
+		findMatchingAssetName((name) => name.endsWith('.hap'));
+	if (assetExists(harmonyName, artifacts.harmonyos)) {
+		markAvailable(
+			platforms.harmonyos,
+			resolveAsset(harmonyName, artifacts.harmonyos, { platformKey: 'harmonyos', slot: 'primary' }),
+			[]
+		);
+	} else {
+		markUnavailable(platforms.harmonyos);
+	}
 
 	const rawMirrors =
 		Array.isArray(fallback.mirrors) && fallback.mirrors.length > 0
@@ -408,27 +522,106 @@ function runSelfTest() {
 	assert.equal(withoutSetup.platforms['windows-x64'].primary.format, 'ZIP');
 	assert.equal(withoutSetup.platforms['windows-x64'].extras.length, 0);
 
+	function assertNoBrokenUrls(payload) {
+		for (const [key, platform] of Object.entries(payload.platforms)) {
+			if (platform.available) {
+				assert.ok(platform.primary, `${key} marked available must have primary`);
+				assert.ok(platform.primary.file, `${key} primary.file must not be empty`);
+				assert.ok(isHttpsUrl(platform.primary.url), `${key} primary.url must be HTTPS`);
+				assert.ok(!platform.primary.url.endsWith('/'), `${key} primary.url must not end with '/': ${platform.primary.url}`);
+				for (const extra of platform.extras || []) {
+					assert.ok(extra.file, `${key} extra.file must not be empty`);
+					assert.ok(isHttpsUrl(extra.url), `${key} extra.url must be HTTPS`);
+					assert.ok(!extra.url.endsWith('/'), `${key} extra.url must not end with '/': ${extra.url}`);
+				}
+			} else {
+				assert.equal(platform.primary, null, `${key} unavailable primary must be null`);
+				assert.deepEqual(platform.extras, [], `${key} unavailable extras must be empty`);
+				assert.equal(platform.unavailableReason, UNAVAILABLE_REASON);
+			}
+		}
+	}
+
 	// Case 3: Cross-version missing .dmg.sha256 sidecar must NOT fall back to older fallback sha256
+	const fullAssets = [
+		{
+			name: 'DeskMate-v1.19.0-macos-arm64.dmg',
+			browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v1.19.0/DeskMate-v1.19.0-macos-arm64.dmg',
+			size: 1350000,
+		},
+		{
+			name: 'DeskMate-v1.19.0-macos-arm64.zip',
+			browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v1.19.0/DeskMate-v1.19.0-macos-arm64.zip',
+			size: 1300000,
+		},
+		{
+			name: 'DeskMate-v1.19.0-macos-x86_64.dmg',
+			browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v1.19.0/DeskMate-v1.19.0-macos-x86_64.dmg',
+			size: 1440000,
+		},
+		{
+			name: 'DeskMate-v1.19.0-macos-x86_64.zip',
+			browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v1.19.0/DeskMate-v1.19.0-macos-x86_64.zip',
+			size: 1400000,
+		},
+	];
 	const crossVersionMissingSha = buildReleasePayload({
-		release: { tag_name: 'v1.19.0', assets: [] },
+		release: { tag_name: 'v1.19.0', assets: fullAssets },
 		manifest: baseManifest,
 		sidecars: new Map([['DeskMate-v1.19.0-macos-arm64.dmg', '1'.repeat(64)]]),
 		fallback,
 	});
+	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].available, true);
+	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].primary.file, 'DeskMate-v1.19.0-macos-arm64.dmg');
 	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].primary.sha256, '1'.repeat(64));
+	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].extras.length, 1);
+	assert.equal(crossVersionMissingSha.platforms['macos-arm64'].extras[0].file, 'DeskMate-v1.19.0-macos-arm64.zip');
+	assert.equal(crossVersionMissingSha.platforms['macos-x86_64'].available, true);
 	assert.equal(crossVersionMissingSha.platforms['macos-x86_64'].primary.sha256, null);
+	assertNoBrokenUrls(crossVersionMissingSha);
 
 	// Case 4: Same-version missing sidecar MAY fall back to matching-version fallback sha256
+	const sameVersionFallback = structuredClone(fallback);
+	sameVersionFallback.platforms['macos-x86_64'] = {
+		label: 'macOS Intel',
+		os: 'macOS 15.0+ · x86_64',
+		available: true,
+		primary: {
+			file: `DeskMate-${fallback.tag}-macos-x86_64.dmg`,
+			url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/DeskMate-${fallback.tag}-macos-x86_64.dmg`,
+			size: 1,
+			sha256: 'f'.repeat(64),
+			format: 'DMG',
+			directMirrors: [],
+		},
+		extras: [],
+		notes: '',
+	};
 	const sameVersionMissingSha = buildReleasePayload({
-		release: { tag_name: fallback.tag, assets: [] },
-		manifest: { ...baseManifest, version: fallback.version },
+		release: {
+			tag_name: fallback.tag,
+			assets: [
+				{
+					name: `DeskMate-${fallback.tag}-macos-x86_64.dmg`,
+					browser_download_url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/DeskMate-${fallback.tag}-macos-x86_64.dmg`,
+					size: 1,
+				},
+			],
+		},
+		manifest: {
+			...baseManifest,
+			version: fallback.version,
+			artifacts: {
+				'macos-x86_64': {
+					url: `https://github.com/SupremacySakura/desk-mate/releases/download/${fallback.tag}/DeskMate-${fallback.tag}-macos-x86_64.zip`,
+				},
+			},
+		},
 		sidecars: new Map(),
-		fallback,
+		fallback: sameVersionFallback,
 	});
-	assert.equal(
-		sameVersionMissingSha.platforms['macos-x86_64'].primary.sha256,
-		fallback.platforms['macos-x86_64'].primary.sha256
-	);
+	assert.equal(sameVersionMissingSha.platforms['macos-x86_64'].primary.sha256, 'f'.repeat(64));
+	assertNoBrokenUrls(sameVersionMissingSha);
 
 	// Case 5: Non-HTTPS mirror.prefix and directMirrors[].url are ignored
 	const sanitized = buildReleasePayload({
@@ -463,6 +656,155 @@ function runSelfTest() {
 	assert.deepEqual(sanitized.platforms.android.primary.directMirrors, [
 		{ label: 'Valid CNB', url: 'https://cnb.cool/deskmate/app.apk' },
 	]);
+	assertNoBrokenUrls(sanitized);
+
+	// Case 6: v2.3.0 scenario — missing macos-x86_64 assets produces available: false, primary: null, zero 404 URLs
+	const v230Manifest = {
+		version: '2.3.0',
+		published_at: '2026-12-25T11:30:00Z',
+		release_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0',
+		notes: 'v2.3.0',
+		artifacts: {
+			'macos-arm64': {
+				url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-arm64.zip',
+				sha256: 'a'.repeat(64),
+				size: 2000000,
+			},
+			'windows-x64': {
+				url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-windows-x64.zip',
+				sha256: 'c'.repeat(64),
+				size: 15000000,
+			},
+			android: {
+				url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-android.apk',
+				sha256: 'd'.repeat(64),
+				size: 1500000,
+			},
+			harmonyos: {
+				url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-harmonyos-unsigned.hap',
+				sha256: 'e'.repeat(64),
+				size: 3000000,
+			},
+		},
+	};
+	const v230MissingIntel = buildReleasePayload({
+		release: {
+			tag_name: 'v2.3.0',
+			assets: [
+				{
+					name: 'DeskMate-v2.3.0-macos-arm64.dmg',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-arm64.dmg',
+					size: 2100000,
+				},
+				{
+					name: 'DeskMate-v2.3.0-macos-arm64.zip',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-arm64.zip',
+					size: 2000000,
+				},
+				{
+					name: 'DeskMate-v2.3.0-windows-x64-setup.exe',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-windows-x64-setup.exe',
+					size: 16000000,
+				},
+				{
+					name: 'DeskMate-v2.3.0-windows-x64.zip',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-windows-x64.zip',
+					size: 15000000,
+				},
+				{
+					name: 'DeskMate-v2.3.0-android.apk',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-android.apk',
+					size: 1500000,
+				},
+				{
+					name: 'DeskMate-v2.3.0-harmonyos-unsigned.hap',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-harmonyos-unsigned.hap',
+					size: 3000000,
+				},
+			],
+		},
+		manifest: v230Manifest,
+		sidecars: new Map(),
+		fallback,
+	});
+	assert.equal(v230MissingIntel.platforms['macos-arm64'].available, true);
+	assert.equal(v230MissingIntel.platforms['macos-x86_64'].available, false);
+	assert.equal(v230MissingIntel.platforms['macos-x86_64'].primary, null);
+	assert.deepEqual(v230MissingIntel.platforms['macos-x86_64'].extras, []);
+	assert.equal(v230MissingIntel.platforms['macos-x86_64'].unavailableReason, UNAVAILABLE_REASON);
+	assertNoBrokenUrls(v230MissingIntel);
+
+	// Case 7: Stale manifest.artifacts['macos-x86_64'] absent from release.assets must still mark unavailable
+	const staleIntelManifest = buildReleasePayload({
+		release: {
+			tag_name: 'v2.3.0',
+			assets: [
+				{
+					name: 'DeskMate-v2.3.0-macos-arm64.dmg',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0/DeskMate-v2.3.0-macos-arm64.dmg',
+					size: 2100000,
+				},
+			],
+		},
+		manifest: {
+			...baseManifest,
+			version: '2.3.0',
+			release_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0',
+		},
+		sidecars: new Map(),
+		fallback,
+	});
+	assert.equal(staleIntelManifest.platforms['macos-arm64'].available, true);
+	assert.equal(staleIntelManifest.platforms['macos-arm64'].primary.file, 'DeskMate-v2.3.0-macos-arm64.dmg');
+	assert.deepEqual(staleIntelManifest.platforms['macos-arm64'].extras, []);
+	assert.equal(staleIntelManifest.platforms['macos-x86_64'].available, false);
+	assert.equal(staleIntelManifest.platforms['windows-x64'].available, false);
+	assert.equal(staleIntelManifest.platforms.android.available, false);
+	assert.equal(staleIntelManifest.platforms.harmonyos.available, false);
+	assertNoBrokenUrls(staleIntelManifest);
+
+	// Case 8: Missing .dmg with .zip-only macOS asset promotes .zip to primary
+	const zipOnlyMac = buildReleasePayload({
+		release: {
+			tag_name: 'v1.19.0',
+			assets: [
+				{
+					name: 'DeskMate-v1.19.0-macos-x86_64.zip',
+					browser_download_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v1.19.0/DeskMate-v1.19.0-macos-x86_64.zip',
+					size: 1440000,
+				},
+			],
+		},
+		manifest: baseManifest,
+		sidecars: new Map(),
+		fallback,
+	});
+	assert.equal(zipOnlyMac.platforms['macos-x86_64'].available, true);
+	assert.equal(zipOnlyMac.platforms['macos-x86_64'].primary.file, 'DeskMate-v1.19.0-macos-x86_64.zip');
+	assert.equal(zipOnlyMac.platforms['macos-x86_64'].primary.format, 'ZIP');
+	assert.deepEqual(zipOnlyMac.platforms['macos-x86_64'].extras, []);
+	assert.equal(zipOnlyMac.platforms['macos-x86_64'].unavailableReason, undefined);
+	assertNoBrokenUrls(zipOnlyMac);
+
+	// Case 9: Empty release.assets + empty manifest.artifacts never emits `${downloadBase}/` or empty file
+	const emptyRelease = buildReleasePayload({
+		release: { tag_name: 'v2.3.0', assets: [] },
+		manifest: { version: '2.3.0', release_url: 'https://github.com/SupremacySakura/desk-mate/releases/download/v2.3.0', artifacts: {} },
+		sidecars: new Map(),
+		fallback,
+	});
+	for (const key of ['macos-arm64', 'macos-x86_64', 'windows-x64', 'android', 'harmonyos']) {
+		assert.equal(emptyRelease.platforms[key].available, false);
+		assert.equal(emptyRelease.platforms[key].primary, null);
+		assert.deepEqual(emptyRelease.platforms[key].extras, []);
+	}
+	assertNoBrokenUrls(emptyRelease);
+
+	// Case 10: Checked-in release.json and release-fallback.json contain zero broken URLs
+	const checkedInRelease = loadJsonIfExists(outPath);
+	assert.ok(checkedInRelease, 'release.json must exist');
+	assertNoBrokenUrls(checkedInRelease);
+	assertNoBrokenUrls(fallback);
 
 	console.log('PASS sync-release-data self-test');
 }

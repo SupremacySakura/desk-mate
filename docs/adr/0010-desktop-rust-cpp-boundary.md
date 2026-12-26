@@ -10,7 +10,7 @@ DeskMate 当前同时维护四端代码：
 2. 桌面端存在大量仅 macOS / Windows 共享的纯算法与状态机（如窗口回位规划、多屏拓扑吸附求解、触控板/多指手势路由等），目前分别以 Swift（`apps/macos-host/Sources/`）与 C++（`apps/windows-host/src/`）双份手工维护，长期迭代已出现可观测的语义漂移（drift）。例如：
    - `WindowSnapbackPlanner`：Swift 与 C++ 在标题匹配大小写敏感度、前缀得分与 6 字节公共前缀回退、`wasZoomed` 对 `restoreFrame` 的短路行为及 `NaN`/`Inf` 防护上已不一致。
    - `DisplayTopology`：Swift 与 C++ 在多屏重叠消解（`snapToNearestFreeEdge` 与递归 `snap_dragged_display` 连锁 swap 风险）、编组拖拽（包围盒代理与逐成员碰撞检测）、锚点选择（共享边长与间距平方）及缩放后对齐边保持逻辑上已出现分叉。
-3. macOS 端高权限网络守护进程 [UsbNetHelper](../../apps/macos-host/UsbNetHelper/) 以 root 权限解析来自外部 USB 设备的 RNDIS / DHCP / BPF 报文，内存安全风险显著高于普通用户态业务逻辑。
+3. macOS 端高权限网络守护进程 `DeskMateUsbNetHelper`（原 C++ 目录 `apps/macos-host/UsbNetHelper/` 已移除，现由 Rust 实现 [UsbNetHelper-rs](../../apps/macos-host/UsbNetHelper-rs/) 替代）以 root 权限解析来自外部 USB 设备的 RNDIS / DHCP / BPF 报文，内存安全风险显著高于普通用户态业务逻辑。
 4. 移动端（Android 离线打包与 HarmonyOS NEXT OHOS NDK）对 Rust 的支持仍处于 Tier 3 / 工具链成本较高阶段，将四端共享 `core/` 迁往 Rust 会显著增加跨端构建复杂度且收益有限。
 
 因此需要明确一条长期稳定、可执行的语言边界决策，并在零影响移动端的前提下渐进消除桌面端双份逻辑漂移、提升高权限守护进程的内存安全性。
@@ -22,7 +22,7 @@ DeskMate 当前同时维护四端代码：
 | 层次 | 目录 / 模块 | 语言 | 核心理由与约束 |
 | --- | --- | --- | --- |
 | **1. 四端共享核心** | `core/`、`apps/common/` | **C++20** | 直接源码编译进 Android 离线 `package_apk.sh` 与 HarmonyOS NEXT OHOS NDK（避免 Rust Tier 3 风险）；保持零外部依赖与 23k+ LOC 确定性测试体系。 |
-| **2. 桌面端共享纯逻辑与高权限报文守护进程** | `desktop-core/`（thin C-ABI `staticlib`）、`apps/macos-host/UsbNetHelper`（Phase 2） | **Rust** | 对移动端零影响；消除约 29k LOC 桌面端 Swift/C++ 双份纯逻辑的语义漂移；为 root 权限 RNDIS/DHCP/BPF 解析守护进程提供内存安全保证；要求零外部或极简外部 crate 依赖。 |
+| **2. 桌面端共享纯逻辑与高权限报文守护进程** | `desktop-core/`（thin C-ABI `staticlib`）、[apps/macos-host/UsbNetHelper-rs/](../../apps/macos-host/UsbNetHelper-rs/)（Phase 2，已替代原 C++ `UsbNetHelper`） | **Rust** | 对移动端零影响；消除约 29k LOC 桌面端 Swift/C++ 双份纯逻辑的语义漂移；为 root 权限 RNDIS/DHCP/BPF 解析守护进程提供内存安全保证；要求零外部或极简外部 crate 依赖。 |
 | **3. macOS 原生框架与 UI** | `apps/macos-host/` | **Swift / Objective-C** | 保持最小 C++ / C-ABI 胶水层收口于 `DMBridge.h` 后，直接调用 AppKit / SwiftUI / ScreenCaptureKit / CoreGraphics / Accessibility 等原生 API。 |
 | **4. Windows 原生框架与 UI** | `apps/windows-host/` | **C++20** | 直接调用 Direct2D / DXGI / D3D11 / MFT / WGC / Parsec VDD / WASAPI / Win32 SyntheticPointer 与 CCD API，通过薄 C-ABI 头文件调用 `desktop-core`。 |
 

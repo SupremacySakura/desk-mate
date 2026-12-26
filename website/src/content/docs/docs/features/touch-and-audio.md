@@ -89,14 +89,14 @@ Touch Bar 复用现有 `MessageType::Control (0x04)` 帧封装（32 字节固定
 - 「路由时本机静音」独立开关：所有选中设备断开、服务停止、系统休眠或退出时自动停止采集并恢复本机扬声器。
 - **下行链路不申请麦克风权限**；系统音频串流期间设备端维持后台播放（鸿蒙 `BackgroundAudioKeeper` / Android `BackgroundAudioService`），空闲 3 秒后自动释放播放器。
 
-## 纯 USB 虚拟麦克风（可选上行）
+## 设备虚拟麦克风（可选上行）
 
 全模式（扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板）均支持独立开启平板/手机作为电脑虚拟麦克风，切模式不断链：
 
 - **线缆协议（`0x19 MicControl` + `kAudioFlagUplinkMic`）**：`48 kHz` 单声道 `S16LE PCM` 上行，复用 `MessageType::Audio (0x02)` 高优先级音频队列，单时刻桌面端只允许 1 台设备作为活跃麦源（切换设备时先向旧设备下发 `Stop` 并归零缓冲区）。
 - **macOS Host（内置双架构开源 HAL 插件）**：内置 `DeskMateVirtualMic.driver`（显示为「桌伴副屏麦克风 (DeskMate Mic)」），首次开启时引导管理员授权安装至 `/Library/Audio/Plug-Ins/HAL/` 并平滑重启 `coreaudiod`；App 与 HAL 通过最小权限共享内存 `/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm`（`02770` / `0660`）交换音频，设置页支持一键卸载。
 - **Windows Host（VB-Cable WASAPI 桥接）**：自动检测 **VB-Cable（`CABLE Input`）** 并通过共享模式 WASAPI 写入上行 PCM（会议/录屏软件选择 `CABLE Output` 收音），未安装时在设置页提供一键引导。
-- **移动端按需权限与前台收音边界**：仅在用户主动开启时动态申请普通麦克风权限（鸿蒙 `ohos.permission.MICROPHONE` 无 `audioRecording` 后台模式，Android `RECORD_AUDIO`），请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统），切入真正后台时显式停止采集并清空待发队列；首页与全屏 HUD 提供「麦克风收音中」微指示点与一键本地静音，全程零网络权限。
+- **移动端按需权限与前台收音边界**：仅在用户主动开启时动态申请普通麦克风权限（鸿蒙 `ohos.permission.MICROPHONE` 无 `audioRecording` 后台模式，Android `RECORD_AUDIO`），请求 `VOICE_COMMUNICATION` 通信采集模式（实际 AEC/NS 效果取决于设备与系统），切入真正后台时显式停止采集并清空待发队列；首页与全屏 HUD 提供「麦克风收音中」微指示点与一键本地静音。支持 USB 有线直连与私有局域网连接，音频在已连接设备之间直接传输，无需云端中转。
 
 ## 相关文档
 

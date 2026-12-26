@@ -188,6 +188,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean vibeMicStandbyActive = false;
     private long vibeMicStandbyStartedAtMs = 0L;
     private boolean vibeDriverHintShown = false;
+    private boolean vibeMicStartFailed = false;
     private boolean askedNotificationPermission;
     private volatile long nativeHandle;
     private Surface surface;
@@ -610,6 +611,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 public void onVibeModeChanged(boolean active) {
                     keyboardVibeActive = active;
                     vibeDriverHintShown = false;
+                    vibeMicStartFailed = false;
                     DeviceLayout.applyWindowPresentation(
                         MainActivity.this, isPhone, page == UiModels.Page.DISPLAY,
                         effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
@@ -624,14 +626,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
                 @Override
                 public void onVibeSettingsChanged(VibeCodingModel.Settings settings) {
+                    final boolean prevPhoneMic = vibeSettings.phoneMicEnabled;
                     vibeSettings = settings != null
                         ? VibeCodingModel.parseSettings(VibeCodingModel.serializeSettings(settings))
                         : VibeCodingModel.Settings.defaults();
                     VibeCodingStore.save(MainActivity.this, vibeSettings);
                     if (keyboardVibeActive && page == UiModels.Page.KEYBOARD) {
                         if (vibeSettings.phoneMicEnabled) {
+                            if (!prevPhoneMic) {
+                                vibeMicStartFailed = false;
+                            }
                             startVibeMicStandbyIfEligible(true);
                         } else {
+                            vibeMicStartFailed = false;
                             stopVibeMicStandby();
                         }
                     }
@@ -653,6 +660,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 @Override
                 public void onVibeTogglePhoneMic() {
                     vibeSettings.phoneMicEnabled = !vibeSettings.phoneMicEnabled;
+                    vibeMicStartFailed = false;
                     VibeCodingStore.save(MainActivity.this, vibeSettings);
                     if (keyboardTrackpadView != null) {
                         keyboardTrackpadView.setVibeSettings(vibeSettings);
@@ -882,12 +890,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        vibeMicStartFailed = false;
         displayStallSince = 0L;
         if (lanNsdDiscovery != null && (page == UiModels.Page.HOME || page == UiModels.Page.PC_MODES)) {
             lanNsdDiscovery.start();
         }
         if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
             keyboardTrackpadView.onActivated();
+            if (keyboardVibeActive) {
+                startVibeMicStandbyIfEligible(false);
+            }
+            updateKeyboardViewState();
         }
         if (appUpdater != null) {
             appUpdater.onHostResumed();
@@ -1946,6 +1959,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     if (keyboardTrackpadView != null) {
                         keyboardTrackpadView.abortVibeSafety();
                         stopVibeMicStandby();
+                        vibeMicStartFailed = false;
                         keyboardTrackpadView.releaseAllTouchBarModifiers();
                     }
                     if ("peer_disconnected".equals(engine.failure) || !autoReconnect) {
@@ -2531,6 +2545,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (enteringKeyboard && keyboardTrackpadView != null) {
             keyboardTrackpadView.onActivated();
             if (keyboardVibeActive) {
+                vibeMicStartFailed = false;
                 startVibeMicStandbyIfEligible(true);
             }
         }
@@ -3056,7 +3071,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             connected,
             engine != null && engine.micDriverUnavailable,
             engine != null && engine.micHostAck,
-            hasMicPerm);
+            hasMicPerm,
+            vibeMicStandbyActive);
     }
 
     private void updateDrawingTabletViewState() {
@@ -4828,6 +4844,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (snap == null) {
             return;
         }
+        final boolean streaming = "streaming".equals(snap.session);
         if (vibeMicStandbyActive) {
             if (snap.micDriverUnavailable) {
                 stopVibeMicStandby();
@@ -4840,11 +4857,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     && (System.currentTimeMillis() - vibeMicStandbyStartedAtMs) > 900L) {
                 // Host preempted / stopped hot-standby cleanly.
                 stopVibeMicStandby();
+                vibeMicStartFailed = true;
                 updateKeyboardViewState();
             }
             return;
         }
-        final boolean streaming = "streaming".equals(snap.session);
+        if (VibeCodingModel.shouldRestoreVibeMicStandby(
+                activityResumed,
+                page == UiModels.Page.KEYBOARD,
+                keyboardVibeActive,
+                vibeSettings.phoneMicEnabled,
+                isTransportConnected(),
+                streaming,
+                snap.micDriverUnavailable,
+                vibeMicStandbyActive,
+                vibeMicStartFailed)) {
+            startVibeMicStandbyIfEligible(false);
+            if (vibeMicStandbyActive) {
+                return;
+            }
+        }
         final MicSessionGate.HostSyncResult res = micGate.onHostSnapshot(
             streaming, snap.micSessionGen, snap.micRequestGen,
             snap.micRequested, snap.micRemoteMuted, snap.micControlSeq);
@@ -4976,7 +5008,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void startVibeMicStandbyIfEligible(boolean allowRequestPermission) {
-        if (page != UiModels.Page.KEYBOARD || !keyboardVibeActive
+        if (!activityResumed || page != UiModels.Page.KEYBOARD || !keyboardVibeActive
                 || !vibeSettings.phoneMicEnabled || nativeHandle == 0L
                 || !isTransportConnected()) {
             return;
@@ -5014,14 +5046,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         });
         if (!startedOk) {
+            vibeMicStartFailed = true;
             showToast("手机麦克风启动失败，已切换为仅发听写热键");
             return;
         }
         final boolean nativeOk = NativeBridge.requestMicHotStandby(nativeHandle, true);
         if (!nativeOk) {
+            vibeMicStartFailed = true;
             micCapturer.stop();
             return;
         }
+        vibeMicStartFailed = false;
         vibeMicStandbyActive = true;
         vibeMicStandbyStartedAtMs = System.currentTimeMillis();
         micMuted = true;
@@ -5050,6 +5085,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted && page == UiModels.Page.KEYBOARD && keyboardVibeActive
                     && vibeSettings.phoneMicEnabled) {
+                vibeMicStartFailed = false;
                 startVibeMicStandbyIfEligible(false);
             } else if (!granted) {
                 showToast("未授予麦克风权限，已切换为仅发听写热键模式");

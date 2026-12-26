@@ -4,8 +4,10 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -19,6 +21,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.List;
 
@@ -431,10 +434,48 @@ final class VibeCodingEditorModal extends FrameLayout {
         cardBox.addView(typeRow, UiModels.bottomMarginLp(ctx, 10f));
 
         final EditText promptInput;
+        final TextView promptErrorView;
         if (slot.type == VibeCodingModel.ActionType.PROMPT_MACRO) {
             cardBox.addView(makeMiniLabel(ctx, "发送文本（通过 0x1D UTF-8 注入）"));
             promptInput = makeTextInput(ctx, slot.promptText, "例如：/compact 或 运行测试", true);
-            cardBox.addView(promptInput, UiModels.bottomMarginLp(ctx, 8f));
+            cardBox.addView(promptInput, UiModels.bottomMarginLp(ctx, 4f));
+
+            final LinearLayout metaRow = new LinearLayout(ctx);
+            metaRow.setOrientation(LinearLayout.HORIZONTAL);
+            metaRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            promptErrorView = new TextView(ctx);
+            promptErrorView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            promptErrorView.setTextColor(palette.danger);
+            promptErrorView.setVisibility(GONE);
+            metaRow.addView(promptErrorView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView byteCounter = new TextView(ctx);
+            byteCounter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            byteCounter.setFontFeatureSettings("tnum");
+            final Runnable updateByteCounter = () -> {
+                final int bytes = VibeCodingModel.utf8ByteLength(promptInput.getText().toString());
+                byteCounter.setText(bytes + " / " + VibeCodingModel.MAX_PROMPT_UTF8_BYTES + " 字节");
+                byteCounter.setTextColor(bytes > VibeCodingModel.MAX_PROMPT_UTF8_BYTES
+                    ? palette.danger : palette.inkMuted);
+            };
+            updateByteCounter.run();
+            metaRow.addView(byteCounter);
+            cardBox.addView(metaRow, UiModels.bottomMarginLp(ctx, 8f));
+
+            promptInput.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override
+                public void afterTextChanged(Editable s) {
+                    updateByteCounter.run();
+                    if (promptErrorView.getVisibility() == VISIBLE) {
+                        promptErrorView.setVisibility(GONE);
+                    }
+                }
+            });
+
             addToggleRow(ctx, cardBox, "自动发送回车", "注入文本后补发 Enter",
                 slot.autoEnter, () -> {
                     slot.label = labelInput.getText().toString().trim();
@@ -444,6 +485,7 @@ final class VibeCodingEditorModal extends FrameLayout {
                 });
         } else {
             promptInput = null;
+            promptErrorView = null;
             cardBox.addView(makeMiniLabel(ctx, "主键"));
             final int[] keyChoices = new int[] {
                 VibeCodingModel.HID_TAB, VibeCodingModel.HID_ESC, VibeCodingModel.HID_ENTER,
@@ -501,11 +543,22 @@ final class VibeCodingEditorModal extends FrameLayout {
         saveBtn.setBackground(StudioDrawables.card(ctx, palette.accent, Color.TRANSPARENT, 12f, 0f));
         UiModels.attachPressScale(saveBtn);
         saveBtn.setOnClickListener(v -> {
+            if (promptInput != null) {
+                final String candidatePrompt = promptInput.getText().toString();
+                final String err = VibeCodingModel.promptValidationError(candidatePrompt);
+                if (err != null) {
+                    if (promptErrorView != null) {
+                        promptErrorView.setText(err);
+                        promptErrorView.setVisibility(VISIBLE);
+                    }
+                    Toast.makeText(ctx, err, Toast.LENGTH_SHORT).show();
+                    promptInput.requestFocus();
+                    return;
+                }
+                slot.promptText = candidatePrompt;
+            }
             final String newLabel = labelInput.getText().toString().trim();
             slot.label = newLabel.isEmpty() ? ("动作 " + (slotIdx + 1)) : newLabel;
-            if (promptInput != null) {
-                slot.promptText = promptInput.getText().toString();
-            }
             commit();
             editingSlotIndex = -1;
             rebuild();

@@ -459,10 +459,125 @@ public final class VibeCodingLogicTest {
         expect(r4.contains("15:mic:mute"), "early release mutes immediately");
     }
 
+    private static void testPromptValidationAndUtf8Limit() {
+        expect(VibeCodingModel.MAX_PROMPT_UTF8_BYTES == 4000, "MAX_PROMPT_UTF8_BYTES matches kMaxTextInputBytes");
+        expect(VibeCodingModel.utf8ByteLength(null) == 0, "null utf8 length is 0");
+        expect(VibeCodingModel.utf8ByteLength("") == 0, "empty utf8 length is 0");
+        expect(VibeCodingModel.utf8ByteLength("abc") == 3, "ASCII utf8 length");
+        expect(VibeCodingModel.utf8ByteLength("你好") == 6, "Chinese utf8 length (3 bytes each)");
+        expect(VibeCodingModel.utf8ByteLength("🚀") == 4, "emoji surrogate pair utf8 length (4 bytes)");
+
+        // Empty / whitespace rejection.
+        expect(VibeCodingModel.validatePromptText(null) == VibeCodingModel.PromptValidationResult.EMPTY, "null is EMPTY");
+        expect(VibeCodingModel.validatePromptText("") == VibeCodingModel.PromptValidationResult.EMPTY, "empty is EMPTY");
+        expect(VibeCodingModel.validatePromptText("   \t\n  ") == VibeCodingModel.PromptValidationResult.EMPTY, "whitespace is EMPTY");
+        expect(VibeCodingModel.promptValidationError("  ") != null, "whitespace error message present");
+
+        // Exact ASCII boundary: 3999 / 4000 / 4001 bytes.
+        final String ascii3999 = "a".repeat(3999);
+        final String ascii4000 = "a".repeat(4000);
+        final String ascii4001 = "a".repeat(4001);
+        expect(VibeCodingModel.validatePromptText(ascii3999) == VibeCodingModel.PromptValidationResult.VALID, "ascii 3999 valid");
+        expect(VibeCodingModel.validatePromptText(ascii4000) == VibeCodingModel.PromptValidationResult.VALID, "ascii 4000 valid");
+        expect(VibeCodingModel.promptValidationError(ascii4000) == null, "ascii 4000 no error");
+        expect(VibeCodingModel.validatePromptText(ascii4001) == VibeCodingModel.PromptValidationResult.TOO_LONG, "ascii 4001 too long");
+        expect(VibeCodingModel.promptValidationError(ascii4001).contains("4000"), "too long error mentions 4000");
+
+        // Exact multi-byte Chinese UTF-8 boundary: 1333 * 3 = 3999, + 'a' = 4000, + 'aa' = 4001.
+        final String cjk3999 = "你".repeat(1333);
+        final String cjk4000 = cjk3999 + "a";
+        final String cjk4001 = cjk3999 + "aa";
+        final String cjk4002 = "你".repeat(1334);
+        expect(VibeCodingModel.utf8ByteLength(cjk3999) == 3999, "1333 Chinese chars == 3999 bytes");
+        expect(VibeCodingModel.validatePromptText(cjk3999) == VibeCodingModel.PromptValidationResult.VALID, "cjk 3999 valid");
+        expect(VibeCodingModel.validatePromptText(cjk4000) == VibeCodingModel.PromptValidationResult.VALID, "cjk 4000 valid");
+        expect(VibeCodingModel.validatePromptText(cjk4001) == VibeCodingModel.PromptValidationResult.TOO_LONG, "cjk 4001 too long");
+        expect(VibeCodingModel.validatePromptText(cjk4002) == VibeCodingModel.PromptValidationResult.TOO_LONG, "cjk 4002 too long");
+
+        // 4-byte emoji boundary: 1000 * 4 = 4000.
+        final String emoji4000 = "🚀".repeat(1000);
+        final String emoji4001 = emoji4000 + "a";
+        expect(VibeCodingModel.utf8ByteLength(emoji4000) == 4000, "1000 emoji == 4000 bytes");
+        expect(VibeCodingModel.validatePromptText(emoji4000) == VibeCodingModel.PromptValidationResult.VALID, "emoji 4000 valid");
+        expect(VibeCodingModel.validatePromptText(emoji4001) == VibeCodingModel.PromptValidationResult.TOO_LONG, "emoji 4001 too long");
+
+        // Safe deserialization of null / non-string promptText.
+        final String nullPromptJson = "{\"profiles\":[{\"id\":\"cli_agent\",\"name\":\"CLI\",\"slots\":[{\"label\":\"空宏\",\"type\":\"PROMPT_MACRO\",\"promptText\":null,\"autoEnter\":true}]}]}";
+        final VibeCodingModel.Settings parsed = VibeCodingModel.parseSettings(nullPromptJson);
+        final VibeCodingModel.ActionSlot nullSlot = parsed.findProfile(VibeCodingModel.PROFILE_CLI).slots.get(0);
+        expect("".equals(nullSlot.promptText), "null promptText deserializes to empty string safely");
+        expect(VibeCodingModel.validatePromptText(nullSlot.promptText) == VibeCodingModel.PromptValidationResult.EMPTY,
+            "deserialized null promptText flagged EMPTY");
+    }
+
+    private static void testPhoneMicStandbyEligibilityAndFallback() {
+        // shouldUsePhoneMic must require actual active standby.
+        expect(VibeCodingModel.shouldUsePhoneMic(true, true, false, true),
+            "shouldUsePhoneMic true only when enabled, permitted, driver ok, standby active");
+        expect(!VibeCodingModel.shouldUsePhoneMic(true, true, false, false),
+            "shouldUsePhoneMic false when standby dropped (e.g. after onPause)");
+        expect(!VibeCodingModel.shouldUsePhoneMic(false, true, false, true),
+            "shouldUsePhoneMic false when disabled in settings");
+        expect(!VibeCodingModel.shouldUsePhoneMic(true, false, false, true),
+            "shouldUsePhoneMic false when mic permission missing");
+        expect(!VibeCodingModel.shouldUsePhoneMic(true, true, true, true),
+            "shouldUsePhoneMic false when driver unavailable");
+
+        // shouldRestoreVibeMicStandby: onPause -> onResume -> streaming lifecycle.
+        expect(VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, true, true, false, false, false),
+            "restores standby when resumed, keyboard vibe active, streaming, driver ok");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            false, true, true, true, true, true, false, false, false),
+            "does not restore while paused");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, false, true, true, true, true, false, false, false),
+            "does not restore outside keyboard page");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, false, true, true, true, false, false, false),
+            "does not restore outside vibe mode");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, false, true, true, false, false, false),
+            "does not restore when phoneMicEnabled=false");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, false, true, false, false, false),
+            "does not restore when transport disconnected");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, true, false, false, false, false),
+            "does not restore before session enters streaming");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, true, true, true, false, false),
+            "does not restore when driver unavailable");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, true, true, false, true, false),
+            "does not re-start when already in standby");
+        expect(!VibeCodingModel.shouldRestoreVibeMicStandby(
+            true, true, true, true, true, true, false, false, true),
+            "does not retry-storm when previous start failed");
+
+        // VibePttController handles usingPhoneMic=false cleanly when standby drops.
+        final boolean usingMicAfterPause = VibeCodingModel.shouldUsePhoneMic(true, true, false, false);
+        expect(!usingMicAfterPause, "standby dropped yields usingPhoneMic=false");
+        final FakeScheduler sched = new FakeScheduler();
+        final Recorder rec = new Recorder(sched);
+        final VibePttController ptt = new VibePttController(rec, sched);
+        ptt.startPress(new VibeCodingModel.HotkeyConfig(
+            VibeCodingModel.HID_RALT, 0, VibeCodingModel.DictationTriggerMode.HOLD),
+            usingMicAfterPause, 350, true);
+        expect(!rec.contains(":mic:"), "no mic unmute when standby dropped");
+        expect(rec.events.contains("0:kd:0xE6:0x00"), "hotkey still fires immediately");
+        ptt.releasePress();
+        sched.advanceBy(200L);
+        expect(!rec.contains(":mic:"), "no mic mute when standby dropped");
+        expect(rec.events.contains("200:ku:0xE6:0x00"), "hotkey released after tail");
+    }
+
     public static void main(String[] args) {
         testDictationPresets();
         testProfilesEditingResetAndJsonRoundTrip();
         testForegroundAutoSwitchAndDebounce();
+        testPromptValidationAndUtf8Limit();
+        testPhoneMicStandbyEligibilityAndFallback();
         testPttNormalHoldAndRelease();
         testPttCancelAndAutoSend();
         testPttLockFlows();

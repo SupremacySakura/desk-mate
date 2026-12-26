@@ -63,8 +63,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    AppStorage.setOrCreate('deskMateAppInForeground', true);
     native.noteLifecycle('foreground');
+    AppStorage.setOrCreate('deskMateAppInForeground', true);
   }
 
   // AOA re-enumeration moves the Ability to the background. The native worker

@@ -109,6 +109,75 @@ inline void StopAndCleanupMicCapture(
     }
 }
 
+// Reuses an already-running capturer for the current session without changing
+// the captured generation tuple (callback_token, session_gen, request_gen)
+// held by the live PCM callback. Returns true when reused, or false when the
+// caller must invalidate any stale capturer and mint a fresh request_gen.
+inline bool ReuseActiveMicCaptureLocked(MicCaptureState &state,
+                                        std::atomic<bool> &has_pending_uplink,
+                                        bool muted)
+{
+    const bool can_reuse = state.active &&
+                           state.capturer != nullptr &&
+                           state.active_session_gen == state.session_gen &&
+                           state.active_request_gen != 0 &&
+                           state.active_request_gen == state.request_gen;
+    if (!can_reuse) {
+        return false;
+    }
+    state.requested = true;
+    state.muted = muted;
+    state.capturer->SetMuted(muted);
+    ++state.control_seq;
+    if (muted) {
+        state.uplink_queue.clear();
+        has_pending_uplink.store(false, std::memory_order_release);
+    }
+    return true;
+}
+
+// Detaches an inconsistent/stale active capturer under mutex so the caller can
+// close it outside the lock before starting a fresh request generation.
+inline std::unique_ptr<IMicCapturerBackend> DetachInvalidActiveCapturerLocked(
+    MicCaptureState &state)
+{
+    std::unique_ptr<IMicCapturerBackend> stale;
+    if (state.active || state.capturer != nullptr) {
+        stale = std::move(state.capturer);
+        ++state.active_callback_token;
+        state.active = false;
+        state.active_session_gen = 0;
+        state.active_request_gen = 0;
+        state.aec_ns_enabled = false;
+    }
+    return stale;
+}
+
+// Applies host StatusReport(kMicControlFlagDriverUnavailable) under mutex:
+// latches driver_unavailable, clears standby/ack/rms/requested, mutes locally,
+// bumps request_gen/control_seq, and drops queued uplink PCM. Call
+// StopAndCleanupMicCapture(..., /*clear_requested_and_notify_stopped=*/false)
+// afterward to close the local capturer without clearing driver_unavailable.
+inline void HandleMicDriverUnavailableLocked(
+    MicCaptureState &state,
+    std::atomic<bool> &has_pending_uplink,
+    std::atomic<bool> &driver_unavailable,
+    std::atomic<bool> &host_ack,
+    std::atomic<bool> &vibe_standby,
+    std::atomic<float> &rms_level)
+{
+    driver_unavailable.store(true, std::memory_order_release);
+    host_ack.store(false, std::memory_order_release);
+    vibe_standby.store(false, std::memory_order_release);
+    rms_level.store(0.0f, std::memory_order_release);
+    state.requested = false;
+    state.muted = true;
+    ++state.request_gen;
+    ++state.control_seq;
+    state.uplink_queue.clear();
+    has_pending_uplink.store(false, std::memory_order_release);
+}
+
 inline bool StartMicCaptureWithCleanup(
     std::mutex &mutex, MicCaptureState &state,
     std::atomic<bool> &has_pending_uplink,

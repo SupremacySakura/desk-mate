@@ -3,8 +3,8 @@ title: 桌伴副屏在线文档
 description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四端平台指南、功能说明、架构与性能验证。
 ---
 
-桌伴副屏（DeskMate）通过一根 USB-C 数据线，把 HarmonyOS NEXT 与 Android 平板 / 手机变成 macOS 与 Windows 的 **120Hz 独立扩展副屏**：
-不依赖 Wi-Fi、移动端零网络权限、多设备并接、四模式反向触控、数位屏直画与纯数位板模式（含 ExpressKeys）、键鼠台 + Touch Bar 与系统音频有线路由。
+桌伴副屏（DeskMate）支持 USB 有线直连与私有局域网连接，把 HarmonyOS NEXT 与 Android 平板 / 手机变成 macOS 与 Windows 的 **120Hz 独立扩展副屏**：
+支持多设备并接、四模式反向触控、数位屏直画与纯数位板模式（含 ExpressKeys）、键鼠台 + Touch Bar 与低延迟系统音频路由。
 
 ## 文档地图
 
@@ -27,7 +27,7 @@ description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四�
 - **链路**：USB-C AOA 全双工 Bulk；视频分片固定 12 KiB 载荷（低于 HarmonyOS 配件驱动 16 KiB 读缓冲上限）。
 - **编解码**：macOS `VideoToolbox` / Windows `Media Foundation` 硬编，HarmonyOS `AVCodec` / Android `MediaCodec` 硬解；HEVC / H.264，60 / 90 / 120 Hz。
 - **协议**：`proto_rev = 1`，32 字节显式小端包头；控制 / 输入 / 校时消息优先于视频分片调度。
-- **隐私**：移动端无 `INTERNET` 权限，画面、音频与触控数据只在本地 USB 链路实时处理，不上传、不落盘。
+- **隐私**：支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。Android 应用内更新按用户设置访问 GitHub Releases 或自选镜像。
 - **许可**：PolyForm Noncommercial License 1.0.0 — 个人自用与非商用免费，商用需作者书面授权。
 
 ## 仓库

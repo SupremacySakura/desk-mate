@@ -148,7 +148,7 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 | 偏移 | 长度 | 类型 | 字段 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | 0 | 1 | `uint8` | `version` | 固定为 `1` |
-| 1 | 1 | `uint8` | `flags` | bit0 `0x01` = `Ack`，bit1 `0x02` = `FallbackTcp` |
+| 1 | 1 | `uint8` | `flags` | 有效掩码 `kLanVideoConfigValidFlagsMask = 0x0F`：bit0 `0x01` = `kLanVideoConfigFlagAck`（确认响应）；bit1 `0x02` = `kLanVideoConfigFlagFallbackTcp`（回退加密 TCP）；bit2 `0x04` = `kLanVideoConfigFlagMultiBlockUdp`（协商启用 UDP v2 36 字节多块小矩阵 FEC）；bit3 `0x08` = `kLanVideoConfigFlagUdpAudio`（协商启用独立 `'D','A'` UDP 音频通道，Host 仅在 UDP 套接字已绑定且健康时在 ACK 中回显） |
 | 2 | 2 | `uint16_le` | `udp_port` | 接收端 UDP 端口（`FallbackTcp` 时可为 `0`） |
 | 4 | 2 | `uint16_le` | `max_shard_payload` | `256..1400`（默认 `1200`；`FallbackTcp` 时可为 `0`） |
 | 6 | 1 | `uint8` | `fec_mode` | `0 = Auto`, `1 = Off`, `2 = High` |
@@ -225,6 +225,13 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
   - 两个桌面端默认从 24 Mbps 起步，自动上限 80 Mbps。客户端设置了最高码率时取它和局域网上限的较小值，显式设为 5 Mbps 时也遵守。放宽上限后保留当前网络降档结果，随有效反馈逐步恢复。
   - 连续 2 个窗口出现 `loss_ppm > 40,000` 或 `unrecoverable_frames > 0` 或 `jitter_us > 15,000` 时，乘性降低 `0.75x`（`3/4`，不低于 `min_bitrate_kbps`，默认 `6000 kbps`）；
   - 连续 12 个窗口保持 `loss_ppm < 10,000` 且 `unrecoverable_frames == 0` 时，加性爬升 `+10%`（不超过 `max_bitrate_kbps`）。
+
+### 6.4 UDP v2 多块分片（`0x04`）与独立 UDP 音频通道（`0x08`）
+
+- **`kLanVideoConfigFlagMultiBlockUdp (0x04)`**：双方在 `LanVideoConfig (0x1B)` 请求与 ACK 中同时置位 `0x04` 时启用 36 字节 UDP v2 多块小矩阵 FEC 分片头（在 32 字节基准头末尾追加 `block_index`、`block_total` 与 `block_payload_bytes`）；未置位时回退兼容 32 字节 v1 分片头。
+- **`kLanVideoConfigFlagUdpAudio (0x08)`**：双方在 `LanVideoConfig (0x1B)` 中协商启用独立 `'D','A'` UDP 音频数据报通道（28 字节显式小端头部 + 16 字节 Poly1305 Tag + 加密 PCM，`kLanUdpAudioVersion = 1`，支持 `kLanUdpAudioFlagRedundant = 0x01` 的 1 帧前向冗余，`kLanUdpAudioRedundancyMaxGapNs = 50 ms`、`kLanUdpAudioReorderTimeoutNs = 12 ms`、`kMaxLanUdpAudioPayloadBytes = 4088`）。Nonce `[10..11] = 0x4000`，与视频 v1（`0x0000`）和 v2（`0x8000..0x803F`）严格正交隔离；Host 仅在 UDP 套接字已绑定且健康时于 ACK 回显 `0x08`，未启用或 TCP 回退时自动走加密 TCP `MessageType::Audio (0x02)`。
+
+详细字节偏移与参数见 [docs/protocol.md](./protocol.md) 的「局域网 UDP v2 多块小矩阵 FEC」与「局域网独立 UDP 音频通道」章节。
 
 ---
 

@@ -279,7 +279,7 @@ export struct VibeCodingPanel {
   }
 
   private canUsePhoneMic(): boolean {
-    return this.config.phoneMicEnabled && !this.micDriverUnavailable;
+    return this.config.phoneMicEnabled && !this.micDriverUnavailable && this.micActive;
   }
 
   private showBriefHint(text: string): void {

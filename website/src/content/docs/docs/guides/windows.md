@@ -12,15 +12,16 @@ Windows 主控端是 Direct2D / DirectWrite 自绘工作台（含系统托盘）
 - **一体化安装器（`DeskMate-v*-windows-x64-setup.exe`，推荐）**：向导支持在安装主程序时自动静默配置 **Parsec VDD 虚拟屏驱动**（若系统已安装则自动跳过）、创建桌面/开始菜单快捷方式并注册标准卸载入口（默认保留 Parsec VDD）。
 - **绿色便携压缩包（`DeskMate-v*-windows-x64.zip`）**：解压后直接运行静态链接的 `桌伴副屏.exe`（无需 VC++ 运行库），压缩包 `drivers/` 目录已内置 `wdi-bind.exe`、`zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`。若某次 Release 仅发布便携包，官网会自动将其作为主下载入口。
 
-:::caution[首次使用必读]
-Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口，且默认不会为 AOA 配件接口绑定 WinUSB。**首次使用须确保已完成下面两步驱动配置**（只需一次；使用安装器时步骤 2 会自动完成）。
+:::note[首次使用说明]
+- **不再强制安装 AOA / WinUSB / UsbDk 驱动**：在手机或平板开启「USB 网络共享」后，Windows 原生自带 RNDIS / CDC NCM 驱动，可直接免驱走高速 **IP-over-USB** 或私有局域网连接。仅在使用传统 USB AOA 通道时才需要执行下方 **步骤 1（可选）**。
+- **独立虚拟扩展屏仍需 Parsec VDD**：Windows 没有类似 macOS `CGVirtualDisplay` 的系统级用户态虚拟显示器接口，需安装 Parsec VDD（使用一体化 `.exe` 安装器时自动完成）。
 :::
 
-## 步骤 1：绑定 USB AOA（WinUSB）驱动
+## 步骤 1（可选）：绑定 USB AOA（WinUSB）驱动
 
-Windows 默认不会为手机 / 平板切换到 AOA 配件模式后的接口绑定 `WinUSB` 驱动，导致 `libusb` 无法读取 USB Bulk 通道。常见症状：设备端点击「允许访问 USB 配件」后，Windows 端仍一直停在「等待 USB 接入」或卡在协商。
+仅当您希望使用传统 USB AOA 通道（而非免驱 IP-over-USB / 私有局域网）时，才需要为切换到 AOA 配件模式后的接口绑定 `WinUSB` 驱动，使 `libusb` 可以读取 USB Bulk 通道。
 
-### 推荐：工作台一键绑定
+### 推荐：工作台一键绑定（`wdi-bind.exe`）
 
 1. 用 USB-C 数据线连接设备，打开 Windows 版 `桌伴副屏.exe` 与设备端 `桌伴副屏`（设备弹出配件权限时点 **允许**）。
 2. 工作台检测到 `18D1:2D0x` 缺少 WinUSB 时会自动弹出提示条，点击 **「一键绑定 WinUSB」** 并确认管理员授权。

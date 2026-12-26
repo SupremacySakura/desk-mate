@@ -22,6 +22,7 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.List;
 
@@ -67,10 +68,12 @@ final class VibeCodingPanelView extends FrameLayout {
     private boolean micDriverUnavailable;
     private boolean micHostAck;
     private boolean micPermissionGranted;
+    private boolean micStandbyActive;
     private boolean hapticsEnabled = true;
     private float trackpadSpeed = UiModels.DEFAULT_TRACKPAD_SPEED;
     private float trackpadScrollSpeed = UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED;
     private boolean active;
+    private Runnable pendingMacroEnter;
 
     private VibePttController.State pttState = VibePttController.State.IDLE;
     private VibePttController.SwipeZone swipeZone = VibePttController.SwipeZone.NORMAL;
@@ -194,6 +197,7 @@ final class VibeCodingPanelView extends FrameLayout {
                             boolean micDriverUnavailable,
                             boolean micHostAck,
                             boolean micPermissionGranted,
+                            boolean micStandbyActive,
                             boolean hapticsEnabled,
                             float trackpadSpeed,
                             float trackpadScrollSpeed,
@@ -201,6 +205,7 @@ final class VibeCodingPanelView extends FrameLayout {
         final boolean prevWin = this.isWindowsHost;
         final boolean prevUnavail = this.micDriverUnavailable;
         final boolean prevPerm = this.micPermissionGranted;
+        final boolean prevStandby = this.micStandbyActive;
         final boolean prevConn = this.connected;
         final boolean prevAck = this.micHostAck;
         this.connected = connected;
@@ -208,6 +213,7 @@ final class VibeCodingPanelView extends FrameLayout {
         this.micDriverUnavailable = micDriverUnavailable;
         this.micHostAck = micHostAck;
         this.micPermissionGranted = micPermissionGranted;
+        this.micStandbyActive = micStandbyActive;
         this.hapticsEnabled = hapticsEnabled;
         this.trackpadSpeed = trackpadSpeed;
         this.trackpadScrollSpeed = trackpadScrollSpeed;
@@ -220,9 +226,13 @@ final class VibeCodingPanelView extends FrameLayout {
                 VibeCodingModel.parseSettings(VibeCodingModel.serializeSettings(settings)));
             refreshProfileUi();
         } else if (prevWin != isWindowsHost || prevUnavail != micDriverUnavailable
-                || prevPerm != micPermissionGranted || prevConn != connected
-                || prevAck != micHostAck) {
+                || prevPerm != micPermissionGranted || prevStandby != micStandbyActive
+                || prevConn != connected || prevAck != micHostAck) {
             refreshStatusBar();
+            if (prevStandby != micStandbyActive || prevUnavail != micDriverUnavailable
+                    || prevPerm != micPermissionGranted) {
+                refreshPttChrome();
+            }
             if (prevWin != isWindowsHost) {
                 refreshActionGrid();
             }
@@ -244,7 +254,16 @@ final class VibeCodingPanelView extends FrameLayout {
         }
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        active = false;
+        handler.removeCallbacks(waveformTick);
+        abortSafety();
+        super.onDetachedFromWindow();
+    }
+
     void abortSafety() {
+        cancelPendingMacroEnter();
         pttController.abortSafety();
         if (waveformView != null) {
             waveformView.reset();
@@ -252,19 +271,51 @@ final class VibeCodingPanelView extends FrameLayout {
         refreshPttChrome();
     }
 
+    private void cancelPendingMacroEnter() {
+        if (pendingMacroEnter != null) {
+            handler.removeCallbacks(pendingMacroEnter);
+            pendingMacroEnter = null;
+        }
+    }
+
     boolean isUsingPhoneMic() {
-        return settings.phoneMicEnabled && !micDriverUnavailable && micPermissionGranted;
+        return VibeCodingModel.shouldUsePhoneMic(
+            settings.phoneMicEnabled, micPermissionGranted, micDriverUnavailable, micStandbyActive);
+    }
+
+    private void showBriefNotice(String msg) {
+        Toast.makeText(getContext(), msg, Toast.LENGTH_SHORT).show();
     }
 
     private void executeSlot(VibeCodingModel.ActionSlot slot) {
         if (slot == null || nativeHandle == 0L) return;
         KeyboardLayout.triggerHaptic(getContext(), hapticsEnabled, false);
         if (slot.type == VibeCodingModel.ActionType.PROMPT_MACRO) {
-            if (slot.promptText != null && !slot.promptText.isEmpty()) {
-                NativeBridge.sendTextInput(nativeHandle, slot.promptText);
+            final VibeCodingModel.PromptValidationResult validation =
+                VibeCodingModel.validatePromptText(slot.promptText);
+            if (validation != VibeCodingModel.PromptValidationResult.VALID) {
+                showBriefNotice(validation == VibeCodingModel.PromptValidationResult.TOO_LONG
+                    ? "Prompt 超过 " + VibeCodingModel.MAX_PROMPT_UTF8_BYTES + " 字节上限，未发送"
+                    : "Prompt 为空，请长按槽位编辑");
+                return;
+            }
+            final boolean sent = NativeBridge.sendTextInput(nativeHandle, slot.promptText);
+            if (!sent) {
+                showBriefNotice(connected
+                    ? "电脑端暂不支持文本注入，未发送"
+                    : "未连接电脑端，Prompt 未发送");
+                return;
             }
             if (slot.autoEnter) {
-                handler.postDelayed(() -> sendKeyTap(VibeCodingModel.HID_ENTER, 0), 28L);
+                cancelPendingMacroEnter();
+                final Runnable enterTask = () -> {
+                    pendingMacroEnter = null;
+                    if (nativeHandle != 0L) {
+                        sendKeyTap(VibeCodingModel.HID_ENTER, 0);
+                    }
+                };
+                pendingMacroEnter = enterTask;
+                handler.postDelayed(enterTask, 28L);
             }
         } else {
             final int mods = slot.resolveModifiers(isWindowsHost);
@@ -642,6 +693,12 @@ final class VibeCodingPanelView extends FrameLayout {
             stroke = palette.warningBorder;
             fg = palette.warning;
             label = "需录音权限";
+            mutedVisual = true;
+        } else if (!micStandbyActive) {
+            fill = palette.warningSoft;
+            stroke = palette.warningBorder;
+            fg = palette.warning;
+            label = "手机麦未就绪";
             mutedVisual = true;
         } else if (pttState == VibePttController.State.HOLDING || pttState == VibePttController.State.LOCKED) {
             fill = palette.accentSoft;

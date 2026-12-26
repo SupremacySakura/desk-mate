@@ -531,6 +531,10 @@ button {
   .dm-cta {
     flex-wrap: nowrap;
   }
+
+  .dm-cta:has([data-unavailable="true"]) {
+    flex-wrap: wrap;
+  }
 }
 
 .dm-cta__hint {
@@ -1886,6 +1890,37 @@ button {
 .dm-dl:hover {
   border-color: var(--dm-accent-border);
   box-shadow: var(--dm-shadow-sm);
+}
+
+.dm-dl[data-available="false"] {
+  background-color: color-mix(in srgb, var(--dm-surface) 88%, var(--dm-subtle));
+}
+
+.dm-dl[data-available="false"]:hover {
+  border-color: var(--dm-hairline);
+  box-shadow: var(--dm-shadow-xs);
+}
+
+.dm-dl[data-available="false"] h3,
+.dm-dl[data-available="false"] .dm-dl__note {
+  color: var(--dm-ink-secondary);
+}
+
+.dm-dl__unavailable-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: var(--dm-radius-pill);
+  background-color: var(--dm-subtle);
+  border: 1px solid var(--dm-hairline);
+  color: var(--dm-ink-muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dm-dl__file--empty {
+  color: var(--dm-ink-muted);
 }
 
 .dm-dl[data-recommended="true"] {

@@ -3,7 +3,7 @@
 > 状态：**Implemented（已完成 `core/` 与四端代码落地及本地测试验证）**
 > 目标版本：`v1.16.0`
 > 适用范围：`core/` 共享协议层、`apps/macos-host/`、`apps/windows-host/`、`apps/harmonyos-client/`、`apps/android-client/`
-> 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./docs/architecture.md)、[docs/ui-design.md](./docs/ui-design.md)
+> 关联文档：[docs/protocol.md](./protocol.md)、[docs/architecture.md](./architecture.md)、[docs/ui-design.md](./ui-design.md)
 
 ---
 

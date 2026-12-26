@@ -19,7 +19,7 @@ brew install --cask --no-quarantine SupremacySakura/tap/deskmate
 
 ### 方式二：下载 `.dmg` 手动安装
 
-1. 下载 `DeskMate-v*-macos-arm64.dmg`（Apple Silicon）或 `DeskMate-v*-macos-x86_64.dmg`（Intel）。
+1. 下载 `DeskMate-v*-macos-arm64.dmg`（Apple Silicon）或对应版本提供的 `DeskMate-v*-macos-x86_64.dmg`（Intel；若当前版本未提供，请前往 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases) 查看历史版本或从源码构建）。
 2. 双击打开 `.dmg`，按窗口引导把 **桌伴副屏.app** 拖入 **Applications（应用程序）**（镜内附带 `首次打开说明.txt`）。
 3. 安装包已内置 `libusb`，**无需安装 Xcode 或 Homebrew**。
 

@@ -94,6 +94,7 @@ final class KeyboardTrackpadView extends FrameLayout {
     private boolean vibeMicDriverUnavailable;
     private boolean vibeMicHostAck;
     private boolean vibeMicPermissionGranted;
+    private boolean vibeMicStandbyActive;
     private String vibeLastForegroundAppId = "";
     private long vibeLastAppPollAtMs;
 
@@ -175,11 +176,13 @@ final class KeyboardTrackpadView extends FrameLayout {
     void updateVibeSessionState(boolean connected,
                                 boolean micDriverUnavailable,
                                 boolean micHostAck,
-                                boolean micPermissionGranted) {
+                                boolean micPermissionGranted,
+                                boolean micStandbyActive) {
         this.vibeConnected = connected;
         this.vibeMicDriverUnavailable = micDriverUnavailable;
         this.vibeMicHostAck = micHostAck;
         this.vibeMicPermissionGranted = micPermissionGranted;
+        this.vibeMicStandbyActive = micStandbyActive;
         if (layoutMode == LayoutMode.VIBE && nativeHandle != 0L) {
             final long now = System.currentTimeMillis();
             if (now - vibeLastAppPollAtMs >= 300L) {
@@ -192,7 +195,7 @@ final class KeyboardTrackpadView extends FrameLayout {
                 || VibeCodingModel.isWindowsHost(hostOs);
             vibePanel.updateSessionState(
                 connected, isWin, micDriverUnavailable, micHostAck,
-                micPermissionGranted, keyboardHaptics, trackpadSpeed,
+                micPermissionGranted, micStandbyActive, keyboardHaptics, trackpadSpeed,
                 trackpadScrollSpeed, vibeLastForegroundAppId);
         }
     }
@@ -957,7 +960,7 @@ final class KeyboardTrackpadView extends FrameLayout {
                 || VibeCodingModel.isWindowsHost(hostOs);
             vibePanel.updateSessionState(
                 vibeConnected, isWin, vibeMicDriverUnavailable, vibeMicHostAck,
-                vibeMicPermissionGranted, keyboardHaptics, trackpadSpeed,
+                vibeMicPermissionGranted, vibeMicStandbyActive, keyboardHaptics, trackpadSpeed,
                 trackpadScrollSpeed, vibeLastForegroundAppId);
             bodySlot.addView(vibePanel, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

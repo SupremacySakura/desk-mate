@@ -2,7 +2,7 @@
 
 # 桌伴副屏（DeskMate）
 
-**将鸿蒙（HarmonyOS）与 Android 平板/手机通过 USB 有线连接变成 macOS / Windows 的低延迟、高刷新率扩展副屏 —— 支持多设备同时接入与四模式反向触控。**
+**开源跨平台扩展显示与反向控制工具，支持 USB 有线直连与私有局域网连接 —— 将鸿蒙（HarmonyOS）与 Android 手机/平板变成 macOS / Windows 的扩展副屏、数位板、键鼠控制台与双向音频设备。**
 
 [![Website & Docs](https://img.shields.io/badge/官网与文档-GitHub%20Pages-0A59F7?style=flat-square)](https://supremacysakura.github.io/desk-mate/)
 [![macOS](https://img.shields.io/badge/macOS-15%2B-111111?style=flat-square&logo=apple&logoColor=white)](./apps/macos-host)
@@ -58,9 +58,9 @@
 
 ## 为什么做 DeskMate？
 
-DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Android 平板与手机变成 **macOS 与 Windows** 电脑的原生级扩展显示器 —— **不依赖 Wi-Fi、无无线波动、即插即用独立扩展副屏**。
+DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **USB 有线直连与私有局域网**，可将鸿蒙 / Android 手机与平板变成 **macOS 与 Windows** 的低延迟扩展副屏、压感数位板、键盘触控板控制台与双向音频设备 —— **画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转**。
 
-与常见的无线投屏方案不同，DeskMate 在 **USB Accessory (AOA)** 双向 Bulk 通道上构建了自研低延迟二进制流式协议，结合 **macOS（ScreenCaptureKit + VideoToolbox + CGVirtualDisplay）**、**Windows（DXGI Desktop Duplication + Media Foundation + Parsec VDD 虚拟屏）** 与移动端 **C++ / AVCodec / MediaCodec** 硬件解码，实现高帧率画面传输与跟手的反向触控体验。
+在传输层上，DeskMate 同时提供 **USB Accessory (AOA)** 双向 Bulk 通道与经双向认证加密的 **私有局域网（含 IP-over-USB）** 通道，结合 **macOS（ScreenCaptureKit + VideoToolbox + CGVirtualDisplay）**、**Windows（DXGI Desktop Duplication + WGC + Media Foundation + Parsec VDD 虚拟屏）** 与移动端 **C++ / AVCodec / MediaCodec** 硬件解码，实现高帧率画面传输与跟手的反向触控体验。
 
 ---
 
@@ -79,13 +79,14 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | **多模式反向触控 & 触屏游戏模式** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**（Windows 升级 `PT_TOUCH` 适配多屏负坐标与帧级触点对账防幽灵触点），Windows 端新增 **触屏游戏模式（卡牌/策略直控）**（单指跨屏绝对定位点击/拖拽、28/32 ms 按压保底、双指取消与防误切桌面），并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控 / Vibe」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎（双端均支持 `F13–F20` 无冲突听写键）。 |
 | **Vibe Coding 模式（语音对讲麦克风 + AI 控制台）** | 位于「键盘与触控板 → **`Vibe`**」标签页，将手机或平板变成低延迟按住说话无线麦克风与 AI Agent 指令控制台（纯手机收音 + 电脑听写热键桥接，零端侧 ASR；内置 **豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义热键** 6 套预设）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（切回 `键盘` / `触控` 自动恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、单指纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + 默认 `200 ms` 尾音保持，松手提交文本不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟默认 `350 ms` 可调）；内置 3 套可编辑 8 槽位场景预设（`CLI Agent · Claude/Codex`、`IDE Agent · Cursor/VS Code`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、按前台应用 `350 ms` 防抖自动切换/手动锁定与可视化弹窗编辑器。电脑端未安装虚拟麦克风驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时，无缝降级为纯热键遥控模式（使用电脑自带麦/耳机）。 |
-| **电脑音频多设备路由 & 纯 USB 虚拟麦克风** | 通过有线或局域网双向传输超低延迟音频：下行将 macOS（Core Audio Process Tap 低延迟周期）或 Windows（WASAPI `EVENTCALLBACK` / `IAudioClient3`）系统音频按 **5 ms** 切片送到平板/手机播放，局域网优先经带 **1 帧前向冗余** 的独立 `'DA'` UDP 音频通道传输，移动端经 `AudioPcmRingBuffer` 自适应抖动缓冲（USB 12 ms / LAN 18 ms、PI 微重采样与无爆音欠载淡出）由 `OHAudio` / `AAudio` 低延迟输出并在诊断页展示只读音频延迟遥测；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用；双桌面端支持**手机收音时自动切换系统默认麦克风并在停止/断连/休眠/退出时自动还原**（默认开启，不覆盖用户会话中途的手动切换）。 |
+| **电脑音频多设备路由 & 虚拟麦克风** | 通过 USB 有线或私有局域网双向传输超低延迟音频：下行将 macOS（Core Audio Process Tap 低延迟周期）或 Windows（WASAPI `EVENTCALLBACK` / `IAudioClient3`）系统音频按 **5 ms** 切片送到平板/手机播放，局域网优先经带 **1 帧前向冗余** 的独立 `'DA'` UDP 音频通道传输，移动端经 `AudioPcmRingBuffer` 自适应抖动缓冲（USB 12 ms / LAN 18 ms、PI 微重采样与无爆音欠载淡出）由 `OHAudio` / `AAudio` 低延迟输出并在诊断页展示只读音频延迟遥测；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 或私有局域网变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用；双桌面端支持**手机收音时自动切换系统默认麦克风并在停止/断连/休眠/退出时自动还原**（默认开启，不覆盖用户会话中途的手动切换）。 |
 | **全链路 10-bit / HDR10 透传 & Display P3** | 支持在客户端「设置 → 显示与画质」切换 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（`SetColorProfile 0x1A` 轻量重配，旧主机或硬件不支持时自动无感回退 8-bit）：macOS 支持 `DMVirtualDisplay` EDR 探针与 `VideoToolbox` Main10（含 P010 静止补帧，并在「设置 → 显示与布局」支持自定义屏幕不活跃帧率：关闭 / `30–120 FPS` / 跟随副屏刷新率，默认 `60 FPS` 不断流热生效）；Windows 新增 `scRGB/PQ → P010` GPU 着色器与硬件 Main10 MFT，自动识别 MttVDD 系统 HDR 并在默认 Parsec VDD 下走 10-bit SDR；移动端探测 `OH_AVCapability` / `MediaCodec` Main10 并驱动 HDR Surface 渲染。 |
 | **屏幕排列记忆 & 插线自动连接开关** | 双桌面端按设备持久化「锚点显示器 + 精确相对偏移 `(dx, dy)`」并同步回写系统显示设置中的手动拖拽，冷连、USB 重连、休眠唤醒与切模式后自动贴边恢复；桌面端新增「插入设备时自动连接」全局开关与单设备「设为仅手动连接」菜单（关闭后不自动发 AOA START、在左侧展示「待连接设备」按需手动连接），Android 端同步提供「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断。 |
-| **纯 USB 跨端文本剪贴板同步** | macOS 与 Windows 桌面端支持通过 USB AOA 控制通道直接同步 UTF-8 纯文本剪贴板（零网络、零额外权限，Windows 基于 `AddClipboardFormatListener` 零轮询，macOS 仅在已协商连接时按需检查 `NSPasteboard`）；单条上限 64 KB（65,536 字节，超限弹出轻提示跳过），内置 1500 ms FNV-1a 防回环守卫，可在「设置 → 通用」开关。 |
+| **跨端文本剪贴板同步（USB / 私有局域网）** | macOS 与 Windows 桌面端支持在已连接设备之间通过 USB 或私有局域网直接同步 UTF-8 纯文本剪贴板（无需云端中转；双端均会向协商支持剪贴板能力的 USB 与 LAN 会话广播，Windows 基于 `AddClipboardFormatListener` 零轮询，macOS 仅在已协商连接时按需检查 `NSPasteboard`）；单条上限 64 KB（65,536 字节，超限弹出轻提示跳过），内置 1500 ms FNV-1a 防回环守卫，可在「设置 → 通用」开关。 |
 | **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后支持**横屏 / 竖屏 / 自动旋转**三档方向设置（默认横屏，全屏可拖拽停靠 HUD 悬浮栏支持一键翻转、一键切入键鼠模式并自动同链路软重连，自动旋转带 600 ms 防抖）；鸿蒙与 Android 双端首页均采用**活跃主机主卡 + 可扩展工作模式卡片**与**折叠连接指引 / 最近主机记录**架构（平板横屏多列网格、手机竖屏独立垂直滚动），并同步支持**画面安全区**（横竖屏自动避让挖孔与手机四角 R 角，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），以及设备授权控制、自定义备注名、方位记忆与 Windows 系统托盘控制。 |
 | **应用内签名自动更新** | macOS、Windows 主控端与 Android 客户端均支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub HTTPS 加速前缀；桌面端内置 **2 小时周期检查、唤醒/重开 30 分钟节流检查、`30s → 2m → 10m` 指数退避重试、跳过版本持久化** 与 **应用内徽标 / 菜单栏或托盘提示 / 一次性系统通知** 多入口触达。Windows 绿色目录直接原地替换、`%ProgramFiles%` 受保护目录自动一次性 UAC 提权更新并同步卸载注册表 `DisplayVersion`（免重装驱动、普通权限重启），macOS 免触发 Quarantine 隔离，Android 通过 JNI 验签与 `PackageInstaller.Session` 原地升级（自动检查默认关闭，仅按需申请安装未知应用权限）。 |
 | **休眠唤醒自愈、菜单栏常驻与 5 类诊断** | 双端主控（`willSleep/didWake` 1.5 s 防抖、`WM_POWERBROADCAST` 1.2 s 防抖）识别系统休眠后不再误报意外断连，唤醒自动清理过期 USB 句柄、探测并重建 Parsec VDD 虚拟屏与 HiDPI/多屏拓扑偏好；macOS 端关闭主窗口后自动退出程序坞并常驻顶部菜单栏图标（提供状态摘要与快捷控制），并在锁屏亮屏期间保持实时推流方便单屏触控平板解锁（仅系统息屏/休眠时暂挂推流保活 USB）；跨平台共享归因引擎支持 **Windows 缺 WinUSB / 端口被占用（adb·hdc·手机助手）/ 待授权 / 疑似不支持 AOA / 仅充电线** 5 类人话提示，并支持四端（macOS / Windows / HarmonyOS / Android）零权限一键复制结构化诊断摘要。 |
+| **隐私与权限边界** | 支持 USB 有线直连与私有局域网连接。画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转。Android 应用内更新按用户设置访问 GitHub Releases 或自选镜像。移动端仅声明必要权限：HarmonyOS（`INTERNET`、`GET_NETWORK_INFO`、`VIBRATE`、`KEEP_BACKGROUND_RUNNING`、按需 `MICROPHONE`）与 Android（网络/多播用于局域网发现与直连，相机用于扫码配对，按需 `RECORD_AUDIO` 与 `REQUEST_INSTALL_PACKAGES`，前台保活与振动）。 |
 
 ---
 
@@ -128,8 +129,8 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 前往 [**官网下载中心**](https://supremacysakura.github.io/desk-mate/#download)（支持切换国内加速线路与核对 SHA-256）或 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取对应平台安装包：
 
-1. **macOS 端（Apple Silicon：`DeskMate-v*-macos-arm64.dmg` / Intel：`DeskMate-v*-macos-x86_64.dmg`，均需 macOS 15.0+）**
-   - **Homebrew 一键安装（推荐 · 免隔离弹窗）**：官方 Cask 自动区分 Apple Silicon 与 Intel 架构并跳过 Gatekeeper 隔离提示：
+1. **macOS 端（主推 Apple Silicon：`DeskMate-v*-macos-arm64.dmg`；Intel `x86_64` 包以对应版本发布页实际提供为准，均需 macOS 15.0+）**
+   - **Homebrew 一键安装（推荐 · 免隔离弹窗）**：官方 Cask 自动匹配当前可用架构并跳过 Gatekeeper 隔离提示：
      ```bash
      brew install --cask --no-quarantine SupremacySakura/tap/deskmate
      ```
@@ -141,9 +142,10 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 2. **Windows 端（推荐：`DeskMate-v*-windows-x64-setup.exe`；绿色便携版：`DeskMate-v*-windows-x64.zip`）**
    - **一体化安装器（推荐，`DeskMate-v*-windows-x64-setup.exe`）**：双击运行中文安装向导，自动完成主程序安装、可选开机自启与 **Parsec VDD 虚拟屏驱动**静默安装（若已安装则自动跳过；卸载默认保留驱动），并同步内置 `drivers\` 工具集。
    - **绿色便携版（`DeskMate-v*-windows-x64.zip`）**：面向高级用户保留的免安装压缩包，解压后直接双击静态链接的 **`桌伴副屏.exe`**（无需 VC++ 运行库或额外 DLL），内含完整 `drivers\` 目录。
-   - ⚠️ **Windows 首次使用说明**：**不再强制安装 AOA / WinUSB / UsbDk 驱动**——推荐在手机/平板中开启「USB 网络共享」，Windows 原生免驱即可通过高速 IP-over-USB 直连；仅在使用传统 USB AOA 通道时才需按下方 **[步骤 1](#步骤-1可选绑定-usb-aoawinusb驱动与排查端口占用)** 绑定 WinUSB 驱动。独立虚拟扩展屏仍需安装 Parsec VDD（见 **[步骤 2](#步骤-2安装-parsec-vdd-创建独立虚拟扩展屏)**）。
+   - ⚠️ **Windows 首次使用说明**：**不再强制安装 AOA / WinUSB / UsbDk 驱动**——推荐在手机/平板中开启「USB 网络共享」走免驱 IP-over-USB 或直接通过私有局域网连接；仅在使用传统 USB AOA 有线直连模式时才需按下方 **[步骤 1](#步骤-1可选绑定-usb-aoawinusb驱动与排查端口占用)** 绑定 WinUSB 驱动。**Parsec VDD 仅在需要独立扩展虚拟屏时安装**（仅镜像主屏或纯键鼠/数位板模式可不装，见 **[步骤 2](#步骤-2按需安装-parsec-vdd-创建独立虚拟扩展屏)**）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
+   - **正式签名迁移提示**：自 `v2.3.0` 起 Android 官方安装包启用固定 Release 签名密钥；若此前安装的是 `v2.2.0` 及更早的临时调试签名包，首次升级前请先手动卸载旧版一次，此后即可通过应用内更新平滑覆盖升级。
 4. **鸿蒙端（HarmonyOS NEXT）**
    - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **`v1.16.0` 已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
    - **开发者 / 离线备选（`DeskMate-v*-harmonyos-unsigned.hap`）**：HarmonyOS NEXT 系统**不支持直接安装未签名的 `.hap`**；提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤。
@@ -151,9 +153,9 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 
 ---
 
-## Windows 端首次配置指南（必读）
+## Windows 端首次配置指南（按需配置）
 
-Windows 系统与 macOS 的底层机制不同，首次使用 `桌伴副屏.exe` 前请务必完成以下 **两步驱动安装**（只需配置一次）：
+Windows 的驱动要求取决于连接与工作模式：**使用免驱 IP-over-USB（USB 网络共享）或私有局域网时无需绑定 WinUSB**（仅传统 USB AOA 直连模式需要）；**使用独立扩展虚拟屏时需要安装 Parsec VDD**（仅镜像主屏或纯键鼠/数位板模式可不装）：
 
 ### 步骤 1（可选）：绑定 USB AOA（WinUSB）驱动与排查端口占用
 
@@ -166,9 +168,9 @@ Windows 默认不会为手机切换至 Android Open Accessory（AOA）配件模�
 3. **高级手动兜底（Zadig / UsbDk）**：压缩包仍保留 **`drivers\zadig-2.9.exe`**（可在「设置 → 环境与驱动」点击 `Zadig` 打开），手动勾选 `Options → List All Devices` 后仅为 **`18D1:2D00` / `18D1:2D01`（Interface 0）** 安装 **WinUSB**；也可安装 [**UsbDk**](https://github.com/daynix/UsbDk/releases) 过滤驱动。
 4. 配置完成后在 DeskMate **「设置 → 环境与驱动」** 确认 **USB AOA 驱动** 与 **USB 端口占用** 状态均为绿色就绪。
 
-### 步骤 2：安装 Parsec VDD 创建独立虚拟扩展屏
+### 步骤 2（按需）：安装 Parsec VDD 创建独立虚拟扩展屏
 
-Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口；若系统缺少虚拟显示器驱动，DeskMate 无法“凭空变出”新屏幕（不会静默劫持或镜像主屏，仅支持手动选择电脑已有的物理显示器）。
+Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显示器接口；若你需要创建**独立扩展虚拟屏**，须安装虚拟显示器驱动（**镜像主屏**或**纯外设/键鼠/数位板模式**可不装）。缺少该驱动时 DeskMate 不会静默劫持或镜像主屏，仅支持手动选择电脑已有的物理显示器。
 
 1. 直接双击压缩包内置的 **`drivers\parsec-vdd-0.45.0.0-setup.exe`**（或在 DeskMate 工作台点击 **「安装驱动」**；也可前往 [**Parsec VDD Releases**](https://github.com/nomi-san/parsec-vdd/releases) 下载安装最新版）安装 **Parsec Virtual Display Driver**（具备微软 WHQL 正式签名，**无需开启 Windows 测试模式**；同时也兼容 **MttVDD / Virtual Display Driver**）。
 2. 安装完成后，**不需要手动打开或常驻 `ParsecVDisplay` 界面程序**（请关闭手动打开的 ParsecVDisplay 托盘，避免与 DeskMate 争抢虚拟屏索引）。
@@ -251,7 +253,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 #### 第四步：完成系统权限与驱动准备
 
 - **macOS**：按界面引导授予 **屏幕录制权限**（用于 `ScreenCaptureKit`）与 **辅助功能权限**（用于反向触控；在主窗口点 **「一键获取」**，覆写重编后如失效点 **「重置旧授权」**）。
-- **Windows**：完成上方 **[Windows 端首次配置指南](#windows-端首次配置指南必读)** 中的 **WinUSB 绑定** 与 **Parsec VDD 安装**，并在 DeskMate **「设置 → 系统环境与驱动」** 确认全绿就绪。
+- **Windows**：按需完成上方 **[Windows 端首次配置指南](#windows-端首次配置指南按需配置)**（使用独立扩展虚拟屏时安装 **Parsec VDD**；仅传统 USB AOA 直连模式需要绑定 **WinUSB**），并在 DeskMate **「设置 → 系统环境与驱动」** 确认对应项就绪。
 
 #### 第五步：连接一台或多台设备作为副屏
 
@@ -360,9 +362,9 @@ desk-mate/
 ## 常见问题排查
 
 - **Windows：手机点允许后仍显示等待接入，或一直卡在协商 / 没出画面**
-  请按 **[步骤 1：一键绑定 USB AOA（WinUSB）驱动与排查端口占用](#步骤-1一键绑定-usb-aoawinusb驱动与排查端口占用)** 在工作台点击 **「一键绑定 WinUSB」**（或使用 **Zadig** 手动为设备的 `18D1:2D00` / `18D1:2D01` Interface 0 绑定 **WinUSB**，也可安装 **UsbDk**），并彻底退出后台占用 USB 的 `hdc`、`adb` 或手机助手程序。
+  若使用传统 USB AOA 模式，请按 **[步骤 1（可选）：绑定 USB AOA（WinUSB）驱动与排查端口占用](#步骤-1可选绑定-usb-aoawinusb驱动与排查端口占用)** 在工作台点击 **「一键绑定 WinUSB」**（或使用 **Zadig** 手动为设备的 `18D1:2D00` / `18D1:2D01` Interface 0 绑定 **WinUSB**，也可安装 **UsbDk**），并彻底退出后台占用 USB 的 `hdc`、`adb` 或手机助手程序；若不想绑定驱动，推荐开启手机「USB 网络共享」走免驱 IP-over-USB 或使用私有局域网连接。
 - **Windows：连接后手机只显示电脑已有屏幕或全黑，没有扩展出新屏幕**
-  请确认已安装 **[Parsec VDD](#步骤-2安装-parsec-vdd-创建独立虚拟扩展屏)** 并在 DeskMate **「设置 → 系统环境与驱动」** 显示为绿色；若手动开启了 `ParsecVDisplay` 窗口，请关闭它后重新插拔设备让 DeskMate 自动创建虚拟屏。若是双显卡（Optimus，核显 + 独显如 MX130）笔记本，Host 已内置 `dxgi1 → dxgi0 → 严格 WGC` 自动降级自愈；如仍反复无帧，请在 Windows「图形设置」中将 **`桌伴副屏.exe`** 设为 **「节能（核显）」** 后重试。
+  请确认已安装 **[Parsec VDD](#步骤-2按需安装-parsec-vdd-创建独立虚拟扩展屏)** 并在 DeskMate **「设置 → 系统环境与驱动」** 显示为绿色；若手动开启了 `ParsecVDisplay` 窗口，请关闭它后重新插拔设备让 DeskMate 自动创建虚拟屏。若是双显卡（Optimus，核显 + 独显如 MX130）笔记本，Host 已内置 `dxgi1 → dxgi0 → 严格 WGC` 自动降级自愈；如仍反复无帧，请在 Windows「图形设置」中将 **`桌伴副屏.exe`** 设为 **「节能（核显）」** 后重试。
 - **连接后一直停在「等待设备确认」（`awaiting_client_hello`）**
   请确认手机/平板上已打开 **DeskMate** 并停留在前台，且在系统弹出的「允许访问 USB 配件」提示框中点击了 **允许**。
 - **macOS：已显示「正在发送画面」，但设备侧无画面或黑屏**

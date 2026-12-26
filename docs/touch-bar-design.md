@@ -303,7 +303,7 @@ DeskMate v1.11.0 已在 macOS（ScreenCaptureKit / CoreAudio）与 Windows（WAS
 
 ## 6. 客户端 UI、交互与防误触设计
 
-结合 [Pock](https://github.com/pock/pock)、[MTMR](https://github.com/toxblh/mtmr)、[EnergyBar](https://github.com/billziss-gh/EnergyBar)、[GoldenChaos-BTT](https://github.com/GoldenChaos/GoldenChaos-BTT) 和 [HapticKey](https://github.com/niw/HapticKey) 的核心设计经验，对 [KeyboardTrackpadView.ets](file:///Users/shi/study/frontend/projects/desk-mate/apps/harmonyos-client/entry/src/main/ets/components/KeyboardTrackpadView.ets)（及 Android 对等视图）进行如下重构：
+结合 [Pock](https://github.com/pock/pock)、[MTMR](https://github.com/toxblh/mtmr)、[EnergyBar](https://github.com/billziss-gh/EnergyBar)、[GoldenChaos-BTT](https://github.com/GoldenChaos/GoldenChaos-BTT) 和 [HapticKey](https://github.com/niw/HapticKey) 的核心设计经验，对 [KeyboardTrackpadView.ets](../apps/harmonyos-client/entry/src/main/ets/components/KeyboardTrackpadView.ets)（及 Android 对等视图）进行如下重构：
 
 ### 6.1 布局结构调整
 

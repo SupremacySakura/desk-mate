@@ -248,8 +248,8 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `SET_STREAM_QUALITY=0x0D`（12 字节定长画质与最高码率上限热更新，响应置位 `kStreamQualityFlagAck=0x01`）、
 `TABLET_TARGET_INFO=0x0E`（12 字节定长，Host → Device 下发纯数位板模式映射目标物理显示器的像素宽高）、
 `TOUCH_BAR_*=0x10..0x17`（Touch Bar 状态与动作控制协议，保留 `0x0F`）、
-`CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
-`MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
+`CLIPBOARD_SYNC=0x18`（USB / 私有局域网跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
+`MIC_CONTROL=0x19`（USB / 私有局域网麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
 `SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）、
 `LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频/音频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04` 与 `kLanVideoConfigFlagUdpAudio = 0x08`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
 `LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
@@ -297,7 +297,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`）、`bit13` (`0x2000`) UTF-8 文本注入能力（`kInputCapTextInput`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 麦克风上行（`kInputCapMicUplink`，支持 USB / 私有局域网）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`）、`bit13` (`0x2000`) UTF-8 文本注入能力（`kInputCapTextInput`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
@@ -349,7 +349,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 - **重组与完整校验**：分片按 `chunk_index` 顺序重组，拒绝非法版本/非 0 保留位/越界分片数/错 `transfer_id`/乱序分片/长度不匹配；整条重组完成后校验 `fnv1a_32(text) == content_hash32` 与严格 RFC 3629 UTF-8 合法性，通过后投递并回发 1 个 `kClipboardFlagAck` 确认包。
 - **低优先级防阻塞调度**：Host 侧 `HostSendScheduler` 将 `0x18` 放入有界 `low_priority_` 队列（默认上限 36 片），仅在 `priority_`、`audio_`、`video_` 全空且无待恢复 `idr_request_` 时每轮 `pump()` 最多发送 1 片即让出调度；Device 侧 `EndpointCore` 将 `0x18` 放入有界 `low_priority_outbound_` 队列，仅在主 `outbound_`（含 Input / Heartbeat / RequestIdr / 常规 Control）与 `audio_outbound_`（上行麦克风高优音频队列）全部清空后每次 `flush()` 最多发送 1 片即让出调度。
 
-`MIC_CONTROL` (`0x19`) 的 body 固定为 **8 字节**显式小端，用于双端同步纯 USB 麦克风启停、静音与端侧状态（配合 `DeviceSession::send_uplink_audio_frame()` 与 `HostSession::take_uplink_audio_frames()` 使用）：
+`MIC_CONTROL` (`0x19`) 的 body 固定为 **8 字节**显式小端，用于双端通过 USB 或私有局域网同步麦克风启停、静音与端侧状态（配合 `DeviceSession::send_uplink_audio_frame()` 与 `HostSession::take_uplink_audio_frames()` 使用）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
