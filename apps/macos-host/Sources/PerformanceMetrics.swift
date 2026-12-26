@@ -286,6 +286,46 @@ enum PerformanceMonitorMetrics {
     }
 }
 
+enum PerformanceMonitorDragPolicy {
+    static func convertTopLeftRectToBottomLeft(
+        _ rect: CGRect,
+        containerHeight: CGFloat
+    ) -> CGRect {
+        guard rect.width >= 0, rect.height >= 0, containerHeight > 0 else {
+            return .zero
+        }
+        return CGRect(
+            x: rect.minX,
+            y: containerHeight - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    static func shouldStartWindowDrag(
+        locationInContent: CGPoint,
+        contentBounds: CGRect,
+        interactiveRectsBottomLeft: [CGRect]
+    ) -> Bool {
+        guard contentBounds.contains(locationInContent) else {
+            return false
+        }
+        for rect in interactiveRectsBottomLeft where rect.width > 0 && rect.height > 0 {
+            if rect.contains(locationInContent) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func interactiveRectsBottomLeft(
+        fromTopLeftRects rects: [String: CGRect],
+        containerHeight: CGFloat
+    ) -> [CGRect] {
+        rects.values.map { convertTopLeftRectToBottomLeft($0, containerHeight: containerHeight) }
+    }
+}
+
 struct PerformanceSampleRingBuffer: Equatable {
     let capacity: Int
     private(set) var samples: [PerformanceSample] = []

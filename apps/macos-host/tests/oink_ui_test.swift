@@ -14,6 +14,7 @@ struct OinkUITestRunner {
         testThemeStorePersistence()
         testPerformanceRingBufferAndStability()
         testPerformanceMonitorMetricsAndClamping()
+        testPerformanceMonitorDragPolicy()
         testSettingsSectionsAndSearch()
         print("oink_ui_test: all assertions passed")
     }
@@ -519,6 +520,109 @@ struct OinkUITestRunner {
                 captureFps: 0, encodeFps: 30, sendFps: 30, idleFps: 30, encodeAvgMs: 0
             ) == "采集 0 · 编码 30 · 发送 30 (补30)",
             "pipeline detail with idle pacing and no encode latency"
+        )
+    }
+
+    // MARK: - 3c. Performance Monitor Drag Policy
+
+    static func testPerformanceMonitorDragPolicy() {
+        let panelHeight: CGFloat = 236
+        let contentBounds = CGRect(x: 0, y: 0, width: 316, height: panelHeight)
+
+        // Top-right close button in SwiftUI top-left coordinates: x=283..305, y=6.5..28.5
+        let closeSwiftRect = CGRect(x: 283, y: 6.5, width: 22, height: 22)
+        let closeAppKitRect = PerformanceMonitorDragPolicy.convertTopLeftRectToBottomLeft(
+            closeSwiftRect,
+            containerHeight: panelHeight
+        )
+        expect(closeAppKitRect.minX == 283 && closeAppKitRect.width == 22, "x/width preserved in flip")
+        expect(abs(closeAppKitRect.minY - (236 - 28.5)) < 0.001, "bottom-left minY should be height - maxY")
+        expect(abs(closeAppKitRect.maxY - (236 - 6.5)) < 0.001, "bottom-left maxY should be height - minY")
+
+        // Mini mode layout check: height=40, expand button top-left x=198..216, y=11..29
+        let miniBounds = CGRect(x: 0, y: 0, width: 248, height: 40)
+        let miniRects = PerformanceMonitorDragPolicy.interactiveRectsBottomLeft(
+            fromTopLeftRects: [
+                "mini.expand": CGRect(x: 198, y: 11, width: 18, height: 18),
+                "mini.close": CGRect(x: 220, y: 11, width: 18, height: 18),
+            ],
+            containerHeight: 40
+        )
+        expect(
+            !PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 207, y: 20),
+                contentBounds: miniBounds,
+                interactiveRectsBottomLeft: miniRects
+            ),
+            "click inside mini expand button must NOT start window drag"
+        )
+        expect(
+            !PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 229, y: 20),
+                contentBounds: miniBounds,
+                interactiveRectsBottomLeft: miniRects
+            ),
+            "click inside mini close button must NOT start window drag"
+        )
+        expect(
+            PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 90, y: 20),
+                contentBounds: miniBounds,
+                interactiveRectsBottomLeft: miniRects
+            ),
+            "click on mini pill text/background MUST start window drag"
+        )
+        expect(
+            !PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: -4, y: 20),
+                contentBounds: miniBounds,
+                interactiveRectsBottomLeft: miniRects
+            ),
+            "click outside bounds must NOT start window drag"
+        )
+
+        // Expanded mode: header blank area, metric tiles, sparkline all start drag; buttons excluded
+        let expandedRects = PerformanceMonitorDragPolicy.interactiveRectsBottomLeft(
+            fromTopLeftRects: [
+                "expanded.device": CGRect(x: 11, y: 6, width: 150, height: 22),
+                "expanded.pin": CGRect(x: 231, y: 6.5, width: 22, height: 22),
+                "expanded.mini": CGRect(x: 259, y: 6.5, width: 22, height: 22),
+                "expanded.close": closeSwiftRect,
+                "expanded.details": CGRect(x: 258, y: 206, width: 42, height: 18),
+            ],
+            containerHeight: panelHeight
+        )
+        expect(
+            PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 195, y: panelHeight - 17),
+                contentBounds: contentBounds,
+                interactiveRectsBottomLeft: expandedRects
+            ),
+            "expanded header blank area must start drag"
+        )
+        expect(
+            PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 150, y: 120),
+                contentBounds: contentBounds,
+                interactiveRectsBottomLeft: expandedRects
+            ),
+            "expanded sparkline/tile area must start drag"
+        )
+        expect(
+            !PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 279, y: panelHeight - 215),
+                contentBounds: contentBounds,
+                interactiveRectsBottomLeft: expandedRects
+            ),
+            "expanded details button must NOT start drag"
+        )
+        expect(
+            !PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: CGPoint(x: 242, y: panelHeight - 17),
+                contentBounds: contentBounds,
+                interactiveRectsBottomLeft: expandedRects
+            ),
+            "expanded pin button must NOT start drag"
         )
     }
 

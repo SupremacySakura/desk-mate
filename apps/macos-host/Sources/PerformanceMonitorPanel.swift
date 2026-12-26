@@ -64,9 +64,58 @@ final class PerformanceMonitorModel: ObservableObject {
     }
 }
 
+private final class MonitorInteractiveHitState {
+    var topLeftRects: [String: CGRect] = [:]
+}
+
+private struct MonitorInteractiveRectsKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private extension View {
+    func monitorInteractiveHitArea(_ id: String) -> some View {
+        background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: MonitorInteractiveRectsKey.self,
+                    value: [id: proxy.frame(in: .named("monitorPanelRoot"))]
+                )
+            }
+        )
+    }
+}
+
 private final class BorderlessMonitorPanel: NSPanel {
+    let hitState = MonitorInteractiveHitState()
+    var onDragFinished: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           let contentView = self.contentView {
+            let locationInContent = contentView.convert(event.locationInWindow, from: nil)
+            let excluded = PerformanceMonitorDragPolicy.interactiveRectsBottomLeft(
+                fromTopLeftRects: hitState.topLeftRects,
+                containerHeight: contentView.bounds.height
+            )
+            if PerformanceMonitorDragPolicy.shouldStartWindowDrag(
+                locationInContent: locationInContent,
+                contentBounds: contentView.bounds,
+                interactiveRectsBottomLeft: excluded
+            ) {
+                self.performDrag(with: event)
+                self.onDragFinished?()
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
@@ -213,12 +262,16 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
+        panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.level = model.isPinned ? .floating : .normal
         panel.delegate = self
+        panel.onDragFinished = { [weak self] in
+            self?.clampPanelToVisibleScreens()
+            self?.saveCurrentOrigin()
+        }
 
         let rootView = PerformanceMonitorPanelView(
             model: model,
@@ -240,12 +293,16 @@ final class PerformanceMonitorPanelController: NSObject, NSWindowDelegate {
             },
             onClose: { [weak self] in
                 self?.hide()
+            },
+            onInteractiveRectsChanged: { [weak panel] rects in
+                panel?.hitState.topLeftRects = rects
             }
         )
         let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
         self.panel = panel
     }
 
@@ -350,6 +407,7 @@ private struct PerformanceMonitorPanelView: View {
     let onTogglePin: () -> Void
     let onCycleDevice: () -> Void
     let onClose: () -> Void
+    let onInteractiveRectsChanged: ([String: CGRect]) -> Void
 
     private var stabilityColor: Color {
         switch model.stability {
@@ -376,6 +434,10 @@ private struct PerformanceMonitorPanelView: View {
             } else {
                 expandedContent
             }
+        }
+        .coordinateSpace(name: "monitorPanelRoot")
+        .onPreferenceChange(MonitorInteractiveRectsKey.self) { rects in
+            onInteractiveRectsChanged(rects)
         }
         .preferredColorScheme(theme.appearanceMode.preferredColorScheme)
     }
@@ -428,6 +490,7 @@ private struct PerformanceMonitorPanelView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .monitorInteractiveHitArea("mini.expand")
             .help("展开性能监测窗")
 
             Button(action: onClose) {
@@ -438,6 +501,7 @@ private struct PerformanceMonitorPanelView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .monitorInteractiveHitArea("mini.close")
             .help("关闭监测窗")
         }
         .padding(.horizontal, 10)
@@ -536,6 +600,7 @@ private struct PerformanceMonitorPanelView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .monitorInteractiveHitArea("expanded.device")
                     .help("点击切换监测设备")
                 } else {
                     HStack(spacing: 5) {
@@ -570,6 +635,7 @@ private struct PerformanceMonitorPanelView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .monitorInteractiveHitArea("expanded.pin")
                 .help(model.isPinned ? "取消置顶" : "窗口置顶")
 
                 Button(action: onToggleMini) {
@@ -580,6 +646,7 @@ private struct PerformanceMonitorPanelView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .monitorInteractiveHitArea("expanded.mini")
                 .help("切换迷你浮条")
 
                 Button(action: onClose) {
@@ -590,6 +657,7 @@ private struct PerformanceMonitorPanelView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .monitorInteractiveHitArea("expanded.close")
                 .help("关闭监测窗")
             }
             .padding(.horizontal, 11)
@@ -658,6 +726,7 @@ private struct PerformanceMonitorPanelView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .monitorInteractiveHitArea("expanded.details")
                     .help(model.isDetailsExpanded ? "收起全链路详情" : "展开全链路详情")
                 }
             }
