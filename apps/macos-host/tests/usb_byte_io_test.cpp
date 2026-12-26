@@ -3229,6 +3229,14 @@ int main() {
   const bool bridge_clipboard = test_bridge_clipboard_capabilities_and_guard();
   const bool async_pending_writes = test_async_has_pending_writes_lifecycle();
   const bool auto_connect_pending = test_auto_connect_and_pending_devices();
+  const bool aoa_pipeline_limits =
+      kHostSchedulerMaxVideoUrbs >= 32U &&
+      kVideoFragmentPayload == 12U * 1024U;
+  if (!aoa_pipeline_limits) {
+    std::fprintf(stderr, "FAIL AOA pipeline limits unexpected\n");
+  } else {
+    std::puts("PASS AOA pipeline depth=32 and 12 KiB fragment limit intact");
+  }
   const bool chunk_guard =
       select_bulk_out_chunk_bytes(0) == 0 &&
       select_bulk_out_chunk_bytes(512) == 448 &&
@@ -3251,7 +3259,7 @@ int main() {
   return partial_read && streaming && high_fps && policy && multi &&
                  refresh_reconf && android_aoa && sleep_wake_diag &&
                  bridge_clipboard && async_pending_writes &&
-                 auto_connect_pending && chunk_guard && virtual_mic_ring &&
+                 auto_connect_pending && aoa_pipeline_limits && chunk_guard && virtual_mic_ring &&
                  virtual_mic_sec && virtual_mic_switch && virtual_mic_race &&
                  virtual_mic_reopen && hdr10_bridge && snapshot_usb_bytes
              ? 0

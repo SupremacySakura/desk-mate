@@ -19,13 +19,65 @@ extension AppController {
     func setVideo(_ enabled: Bool) {
         videoEnabled = enabled
         if enabled {
-            for channel in allActiveChannelsSorted() where channel.captureWanted {
+            for channel in allActiveChannelsSorted() where channel.captureWanted && channel.videoEnabled {
                 Task { await self.startCaptureIfNeeded(for: channel) }
             }
         } else {
             for channel in allActiveChannelsSorted() {
                 stopCapture(for: channel, destroyAutoDisplay: false)
             }
+        }
+        syncWindow()
+    }
+
+    /// Independent per-device video toggle; never mutates global `videoEnabled`.
+    func setLinkVideoEnabled(_ linkID: UInt64, _ enabled: Bool) {
+        guard let channel = channels[linkID] else { return }
+        channel.videoEnabled = enabled
+        if enabled {
+            if videoEnabled && channel.captureWanted {
+                Task { await self.startCaptureIfNeeded(for: channel) }
+            }
+        } else {
+            stopCapture(for: channel, destroyAutoDisplay: false)
+        }
+        syncWindow()
+    }
+
+    /// Independent per-device input/touch toggle; never mutates global `allowInput`.
+    func setLinkInputEnabled(_ linkID: UInt64, _ enabled: Bool) {
+        guard let channel = channels[linkID] else { return }
+        channel.inputEnabled = enabled
+        if !enabled {
+            channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+            syncMomentumTimer()
+        }
+        syncWindow()
+    }
+
+    /// Manually switches the active transport for a dual-link device ("usb_aoa" | "usb_ip" | "lan" | "auto").
+    func switchLinkTransport(_ linkID: UInt64, to targetKind: String) {
+        guard bridgeHandle?.isValid == true else { return }
+        let rc = withBridge { bridge in
+            targetKind.withCString { cStr in
+                dm_bridge_switch_link_transport(bridge, linkID, cStr)
+            }
+        } ?? -1
+        if rc == 0 {
+            refreshSnapshotFromBridge()
+            if let switched = channels[linkID]?.lastBridgeLinkSnapshot?.availableTransports?.first(where: { $0.active }) {
+                selectedLinkID = switched.linkId
+            }
+            let label: String
+            switch targetKind {
+            case "usb_ip", "usb_net": label = "USB 共享网络"
+            case "lan", "wifi": label = "局域网"
+            case "auto": label = "自动优先级"
+            default: label = "USB 有线"
+            }
+            showClipboardToast("已切换连接方式为「\(label)」", isWarning: false)
+        } else if rc == -2 {
+            showClipboardToast("目标连接方式当前不可用", isWarning: true)
         }
         syncWindow()
     }
@@ -71,13 +123,6 @@ extension AppController {
     func showClipboardToast(_ message: String, isWarning: Bool) {
         clipboardToastDismissWorkItem?.cancel()
         clipboardToastDismissWorkItem = nil
-        // When the main window is closed or miniaturized, avoid stealing focus or flashing hidden UI.
-        guard let window, window.isVisible, !window.isMiniaturized else {
-            if windowModel.clipboardToastMessage != nil {
-                windowModel.clipboardToastMessage = nil
-            }
-            return
-        }
         windowModel.clipboardToastIsWarning = isWarning
         windowModel.clipboardToastMessage = message
         let work = DispatchWorkItem { [weak self] in
@@ -439,16 +484,23 @@ extension AppController {
 
     func currentPerformanceSamplePayload(preferredLinkID: UInt64?) -> PerformanceMonitorSamplePayload {
         let sorted = channels.values.sorted { $0.linkID < $1.linkID }
-        let availableDevices: [(linkID: UInt64, name: String)] = sorted.map { channel in
+        // Prioritize non-silenced actively streaming channels so switching transports never stalls on a 0-FPS idle link.
+        let activeStreaming = sorted.filter { ch in
+            let silenced = ch.lastBridgeLinkSnapshot?.lanSilenced ?? false
+            return !silenced && (ch.liveFps > 0 || ch.capture != nil || ch.bridgeState == "streaming")
+        }
+        let nonSilenced = sorted.filter { !($0.lastBridgeLinkSnapshot?.lanSilenced ?? false) }
+        let orderedCandidates = !activeStreaming.isEmpty ? activeStreaming : (!nonSilenced.isEmpty ? nonSilenced : sorted)
+        let availableDevices: [(linkID: UInt64, name: String)] = orderedCandidates.map { channel in
             (linkID: channel.linkID, name: channel.deviceName.isEmpty ? "桌伴副屏设备 #\(channel.linkID)" : channel.deviceName)
         }
-        let availableIDs = sorted.map(\.linkID)
+        let availableIDs = orderedCandidates.map(\.linkID)
         let resolvedID = PerformanceMonitorMetrics.resolveTargetLinkID(
             availableLinkIDs: availableIDs,
             preferredLinkID: preferredLinkID,
             fallbackLinkID: selectedLinkID
         )
-        let target = resolvedID.flatMap { channels[$0] } ?? sorted.first ?? dryRunChannel
+        let target = resolvedID.flatMap { channels[$0] } ?? orderedCandidates.first ?? dryRunChannel
         let nowUptime = ProcessInfo.processInfo.systemUptime
         guard let target else {
             return PerformanceMonitorSamplePayload(
@@ -1094,6 +1146,38 @@ extension AppController {
         }
     }
 
+    func syncDeviceAliasesToBridge() {
+        _ = withBridge { bridge in
+            let entries: [(String, String)] = pairedStore.devices.compactMap { item in
+                let name = item.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !item.id.isEmpty, !name.isEmpty else { return nil }
+                return (item.id, name)
+            }
+            if entries.isEmpty {
+                dm_bridge_set_device_aliases(bridge, nil, nil, 0)
+                return
+            }
+            let idCStrings: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.0) }
+            let nameCStrings: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.1) }
+            defer {
+                for ptr in idCStrings { free(ptr) }
+                for ptr in nameCStrings { free(ptr) }
+            }
+            let idPtrs: [UnsafePointer<CChar>?] = idCStrings.map { UnsafePointer($0) }
+            let namePtrs: [UnsafePointer<CChar>?] = nameCStrings.map { UnsafePointer($0) }
+            idPtrs.withUnsafeBufferPointer { idBuf in
+                namePtrs.withUnsafeBufferPointer { nameBuf in
+                    dm_bridge_set_device_aliases(
+                        bridge,
+                        idBuf.baseAddress,
+                        nameBuf.baseAddress,
+                        Int32(entries.count)
+                    )
+                }
+            }
+        }
+    }
+
     func refreshPairedDevices() {
         guard let raw = dm_bridge_scan_devices(nil) else { return }
         defer { free(raw) }
@@ -1124,6 +1208,8 @@ extension AppController {
 
     func renameDevice(id: String, name: String) {
         pairedStore.rename(id: id, customName: name)
+        syncDeviceAliasesToBridge()
+        refreshSnapshotFromBridge()
         syncWindow()
     }
 

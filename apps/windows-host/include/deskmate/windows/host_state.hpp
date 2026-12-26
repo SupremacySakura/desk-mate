@@ -192,6 +192,13 @@ struct DisplayChoice {
   bool primary{};
 };
 
+struct AvailableTransportOption {
+  std::string kind;
+  std::string label;
+  std::uint64_t link_id{0};
+  bool active{false};
+};
+
 struct ActiveSessionView {
   std::uint64_t link_id{};
   std::string device_id;
@@ -244,6 +251,10 @@ struct ActiveSessionView {
   bool is_lan{false};
   bool lan_silenced{false};
   std::string transport_label{"USB"};
+  std::string transport_kind{"usb_aoa"};
+  std::vector<AvailableTransportOption> available_transports;
+  bool video_enabled{true};
+  bool input_enabled{true};
   std::uint32_t lan_rtt_us{0};
   std::uint32_t lan_loss_ppm{0};
   std::uint64_t lan_fec_recovered{0};

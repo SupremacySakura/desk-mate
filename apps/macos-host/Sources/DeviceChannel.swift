@@ -1,6 +1,13 @@
 import CoreGraphics
 import Foundation
 
+struct BridgeTransportOption: Decodable, Equatable {
+    let kind: String
+    let label: String
+    let linkId: UInt64
+    let active: Bool
+}
+
 struct BridgeLinkSnapshot: Decodable {
     let linkId: UInt64
     let state: String
@@ -42,6 +49,8 @@ struct BridgeLinkSnapshot: Decodable {
     let clipboardSyncNegotiated: Bool?
     let isLan: Bool?
     let transport: String?
+    let transportKind: String?
+    let availableTransports: [BridgeTransportOption]?
     let lanSilenced: Bool?
     let arbiterGeneration: UInt64?
     let lanUdpNeedsFirstIdr: Bool?
@@ -209,6 +218,9 @@ final class DeviceChannel {
     var captureWanted: Bool = false
     var capturePausedForSystemState: Bool = false
     var inputWanted: Bool = false
+    /// Per-device independent video/input toggles (never mutate global host switches).
+    var videoEnabled: Bool = true
+    var inputEnabled: Bool = true
     private var startFinishedContinuations: [CheckedContinuation<Void, Never>] = []
     var captureStarting: Bool = false {
         didSet {

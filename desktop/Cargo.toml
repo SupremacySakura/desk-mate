@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deskmate-app",
+    "crates/deskmate-platform",
+    "crates/deskmate-ui-kit",
+    "crates/deskmate-ui",
+    "crates/deskmate-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+deskmate_desktop_core = { path = "../desktop-core" }
+deskmate-app = { path = "crates/deskmate-app" }
+deskmate-platform = { path = "crates/deskmate-platform" }
+deskmate-ui-kit = { path = "crates/deskmate-ui-kit" }
+deskmate-ui = { path = "crates/deskmate-ui" }
+
+# Pin official crates.io gpui 0.3.0 with Linux-only features disabled.
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = { version = "0.29.0", default-features = false }
+crossbeam-channel = "0.5"
+unicode-segmentation = "1"
+qrcode = { version = "0.14", default-features = false }
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -20,7 +20,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - **桌面双端共享纯逻辑与高权限守护进程** → **Rust**（零外部 crate 依赖）：
   - `desktop-core/`：C-ABI `staticlib`（窗口回弹规划 `WindowSnapbackPlanner`、多屏拓扑 `DisplayTopology`、触控板物理引擎 `TrackpadEngine`、多指手势路由 `MultiFingerGestureRouter`）。
   - `apps/macos-host/UsbNetHelper-rs/`：macOS root 特权 RNDIS / DHCP / BPF 守护进程（已替代原 C++ `UsbNetHelper/`）。
-- **原生 UI 与系统框架**：macOS → **Swift / Objective-C**；Windows → **C++20**。
+- **桌面 UI 与系统框架**：macOS UI 使用 **Rust / GPUI**（`desktop/`），系统后端使用 Swift / Objective-C / C++。Windows 工作台和系统后端使用 **C++20**。
 
 ## Build & Test Commands
 
@@ -36,7 +36,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 每个 PR 与 `main` 推送都会跑 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：
 
 - `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`desktop-core` `cargo test`、`run_platform_tests.sh`、更新清单自测与三个图标生成器 `--check`
-- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app`（含 `desktop-core` 与 `UsbNetHelper-rs` Rust 编译）
+- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app-test`（含 `desktop-core` 与 `UsbNetHelper-rs` Rust 编译）
 - `android-apk`（`ubuntu-latest`）：`package_apk.sh` 离线打包 + `zipalign` / `apksigner` / `aapt2` 校验
 - `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 编译 `desktop-core` 与 `apps/windows-host` 并运行 CTest（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
 

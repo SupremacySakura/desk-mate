@@ -293,22 +293,32 @@ deskmate::protocol::IoResult UsbByteIo::write(
     }
     const std::size_t chunk =
         select_bulk_out_chunk_bytes(source.size(), kMaxOutTransferBytes);
-    state.out_wake_needed.store(true, std::memory_order_release);
     OutSlot *slot = nullptr;
-    for (auto &candidate : state.out_slots) {
-      if (candidate.transfer == nullptr) {
-        continue;
+    for (int attempt = 0; attempt < 2 && slot == nullptr; ++attempt) {
+      const std::uint64_t seq_before =
+          state.out_complete_seq.load(std::memory_order_acquire);
+      for (auto &candidate : state.out_slots) {
+        if (candidate.transfer == nullptr) {
+          continue;
+        }
+        bool expected = false;
+        if (candidate.busy.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+          slot = &candidate;
+          break;
+        }
       }
-      bool expected = false;
-      if (candidate.busy.compare_exchange_strong(
-              expected, true, std::memory_order_acq_rel)) {
-        slot = &candidate;
-        break;
+      if (slot == nullptr) {
+        state.out_wake_needed.store(true, std::memory_order_release);
+        if (state.out_complete_seq.load(std::memory_order_acquire) !=
+            seq_before) {
+          // A transfer completed while scanning slots; retry immediately
+          // instead of sleeping on a coalesced wait_for timer.
+          continue;
+        }
+        state.write_blocked.store(true, std::memory_order_release);
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
       }
-    }
-    if (slot == nullptr) {
-      state.write_blocked.store(true, std::memory_order_relaxed);
-      return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }
     state.out_wake_needed.store(false, std::memory_order_release);
     std::memcpy(slot->buffer.data(), source.data(), chunk);
@@ -333,8 +343,8 @@ deskmate::protocol::IoResult UsbByteIo::write(
         state.active_transfers.fetch_sub(1, std::memory_order_acq_rel);
         slot->busy.store(false, std::memory_order_release);
         state.out_wake_needed.store(true, std::memory_order_release);
-        state.write_blocked.store(true, std::memory_order_relaxed);
-        {
+        state.write_blocked.store(true, std::memory_order_release);
+        if (rc != LIBUSB_ERROR_NO_MEM && rc != LIBUSB_ERROR_BUSY) {
           std::lock_guard cb_lock(state.callback_mutex);
           if (state.bulk_errors != nullptr) {
             state.bulk_errors->fetch_add(1, std::memory_order_relaxed);
@@ -713,7 +723,9 @@ void UsbByteIo::handle_out_complete(const std::shared_ptr<AsyncState> &state,
       break;
   }
   slot->busy.store(false, std::memory_order_release);
-  if (state->out_wake_needed.exchange(false, std::memory_order_acq_rel)) {
+  state->out_complete_seq.fetch_add(1, std::memory_order_acq_rel);
+  if (state->out_wake_needed.exchange(false, std::memory_order_acq_rel) ||
+      state->write_blocked.load(std::memory_order_acquire)) {
     should_wake = true;
   }
   if (should_wake) {
@@ -748,7 +760,7 @@ void UsbByteIo::event_loop() {
     }
     timeval tv{};
     tv.tv_sec = 0;
-    tv.tv_usec = 25'000;
+    tv.tv_usec = 5'000;
     const int rc =
         libusb_handle_events_timeout_completed(state->context, &tv, nullptr);
     if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED &&

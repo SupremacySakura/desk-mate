@@ -144,7 +144,7 @@ extension AppController {
         var needsRestart = false
         defer {
             channel.captureStarting = false
-            if needsRestart && !channel.removedFromBridge && channel.captureWanted && videoEnabled &&
+            if needsRestart && !channel.removedFromBridge && channel.captureWanted && videoEnabled && channel.videoEnabled &&
                !powerPolicy.isCaptureSuspended && channel.capture == nil {
                 Task { @MainActor in
                     await self.startCaptureIfNeeded(for: channel)
@@ -463,14 +463,14 @@ extension AppController {
             }
             return
         }
-        guard channel.captureWanted, videoEnabled, channel.capture == nil,
+        guard channel.captureWanted, videoEnabled, channel.videoEnabled, channel.capture == nil,
               !channel.captureStarting, !channel.removedFromBridge,
               cachedScreenPermission else { return }
 
         channel.captureStarting = true
         defer {
             channel.captureStarting = false
-            if !channel.removedFromBridge && channel.captureWanted && videoEnabled &&
+            if !channel.removedFromBridge && channel.captureWanted && videoEnabled && channel.videoEnabled &&
                !powerPolicy.isCaptureSuspended &&
                channel.capture == nil && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil &&
@@ -491,7 +491,7 @@ extension AppController {
             }
             return
         }
-        guard channel.captureWanted, videoEnabled, channel.capture == nil,
+        guard channel.captureWanted, videoEnabled, channel.videoEnabled, channel.capture == nil,
               !channel.removedFromBridge, cachedScreenPermission else { return }
 
         let isDryRun = (channel.linkID == 0)
@@ -579,7 +579,7 @@ extension AppController {
                         await rearrangeAllVirtualDisplays()
                     }
                 }
-                guard channel.captureWanted, videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else { return }
+                guard channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else { return }
 
                 if let preview = manualPreviewSession, preview.info.createdByUs {
                     manualPreviewSession = nil
@@ -614,7 +614,7 @@ extension AppController {
                             serialNum: serialNum
                         )
                     }
-                    guard channel.captureWanted, videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else {
+                    guard channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else {
                         await DisplayConfigCoordinator.shared.run {
                             created.destroy()
                         }
@@ -635,7 +635,7 @@ extension AppController {
                     }
                     let maxVirtualDisplayRetries = 3
                     let reason = "DISPLAY_CREATE_FAILED: 虚拟显示器创建失败：\(error)"
-                    if channel.captureWanted && videoEnabled && !channel.removedFromBridge &&
+                    if channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge &&
                        cachedScreenPermission && channel.captureRetryCount < maxVirtualDisplayRetries {
                         scheduleCaptureRecovery(for: channel, reason: reason)
                     } else {
@@ -784,7 +784,7 @@ extension AppController {
             try await pipeline.start()
             if powerPolicy.isCaptureSuspended {
                 await pipeline.stop()
-                if channel.captureWanted && videoEnabled && !channel.removedFromBridge {
+                if channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge {
                     channel.capturePausedForSystemState = true
                 }
                 channel.captureRecoveryTask?.cancel()
@@ -793,7 +793,7 @@ extension AppController {
                 channel.captureError = nil
                 return
             }
-            guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else {
+            guard channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else {
                 await pipeline.stop()
                 if !channel.captureWanted, let existing = channel.displaySession, existing.info.createdByUs {
                     scheduleDestroyDisplay(for: channel)
@@ -930,7 +930,7 @@ extension AppController {
                 return
             }
             let reason = "capture start failed: \(error)"
-            if channel.captureWanted && videoEnabled && !channel.removedFromBridge && cachedScreenPermission {
+            if channel.captureWanted && videoEnabled && channel.videoEnabled && !channel.removedFromBridge && cachedScreenPermission {
                 scheduleCaptureRecovery(for: channel, reason: reason)
             } else {
                 channel.captureError = reason
@@ -941,7 +941,7 @@ extension AppController {
 
     @MainActor
     func scheduleCaptureRecovery(for channel: DeviceChannel, reason: String) {
-        guard channel.captureWanted, videoEnabled, !channel.removedFromBridge else { return }
+        guard channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge else { return }
         if powerPolicy.isCaptureSuspended {
             NSLog("DeskMate: [link %llu] capture paused for system lock/display sleep (%@); skipping retry storm",
                   channel.linkID, reason)
@@ -987,7 +987,7 @@ extension AppController {
                 channel.capturePausedForSystemState = true
                 return
             }
-            guard channel.captureWanted, videoEnabled, !channel.removedFromBridge,
+            guard channel.captureWanted, videoEnabled, channel.videoEnabled, !channel.removedFromBridge,
                   self.cachedScreenPermission else { return }
             await self.startCaptureIfNeeded(for: channel)
         }

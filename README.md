@@ -71,14 +71,15 @@ DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **US
 | **USB-C AOA 有线直连** | 全双工 USB Bulk 传输（`usb_byte_io` + `fd_byte_io`），零无线干扰、无网络环境也能随时开双屏甚至多屏办公。 |
 | **局域网自适应画质与 IP-over-USB 高速链路** | 自动探测活跃 **IP-over-USB**（Windows 原生自带 **RNDIS / CDC NCM** 驱动，开启「USB 网络共享」即可免驱即插即用，并自动检测 Windows 防火墙 **公用 / Public** 配置文件的 `TCP 19820` / `UDP 19821–19822` 入站规则——提权时自动放行，非提权/便携运行时提供 **「一键放行防火墙」** 及 `--ensure-lan-firewall`；macOS 结合 IOKit USB 网卡与 `feth*` 虚拟 USB 网卡识别、原生支持 **CDC NCM**，并**内置用户态 RNDIS 后台服务 `DeskMateUsbNetHelper`**（不再依赖 TetherKit，一次管理员授权后以 `LaunchDaemon` 常驻后台并自动接管 RNDIS 设备，默认 **「仅副屏直连」** 仅配置子网 IP 而不改动默认网关或 DNS、可切换 **「共享手机上网」** 交给系统 DHCP 接管，同时自动避让第三方 TetherKit）；双端诊断界面展示本机网卡 / USB 网卡 IP 并自动跳过共享网络设备的 AOA 劫持；HarmonyOS 结合 `SIOCGIFCONF`、主动 USB ARP 邻居探测 `/proc/net/arp` 与 `@kit.NetworkKit` / `ohos.permission.GET_NETWORK_INFO` 增强纯 USB 共享发现（电脑关闭 Wi-Fi 亦可发现，连接超时后立即剔除不可达缓存 IP），提供 **`USB 共享网络`** 徽标与防抢占保护，且用户显式点击局域网 / USB-IP 连接优先于空闲或异常的 USB 链路）并按 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`** 仲裁；采用 UDP v2 多块小矩阵 FEC（`1260 B` 默认 Wi-Fi 友好分片 / Tailscale `1120 B` 分片、Auto FEC 对 `k >= 2` 的 P 帧保底 2 校验片、12 ms 乱序重组宽限窗、DSCP `CS4` 与 macOS `NET_SERVICE_TYPE_VI` QoS、NEON/SSSE3 SIMD FEC 与 4 块向量化 ChaCha20、微突发平滑 Pacing）；macOS 端采用事件驱动 LAN TCP 自管道 `poll()` 唤醒，HarmonyOS 端采用独立高优先级 UDP 收包线程与抖动感知 `LanFramePacer`（支持瞬时断链自动重连）。按有效丢包与抖动反馈（`jitter > 25 ms`、`×0.85` 降档、4 窗口恢复）动态调节码率，UDP 健康时恢复 IDR 直接经纯 UDP+FEC 发出（否则回退加密 TCP）。 |
 | **无线重连** | 在鸿蒙或 Android 的无线会话中触发重连时，客户端重新验证已配对的电脑，按当前的分辨率、刷新率和画质偏好建立新会话。 |
-| **macOS & Windows 双主控支持** | 提供原生 SwiftUI 工作台（`apps/macos-host`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
+| **macOS & Windows 双主控支持** | 提供 GPUI 工作台（`desktop/`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
 | **多设备独立虚拟扩展屏 & HiDPI 快捷缩放** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`（预发布 3 档真 2x HiDPI 模式秒切不断流），Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏并通过 Win32 `DisplayConfig` 仅对虚拟屏调节 DPI（绝不修改物理屏分辨率/DPI）；桌面端拓扑画布左下角胶囊与设备 `⋯` 菜单均支持 **较大文字 / 默认 / 更多空间** 3 档缩放并按设备记忆。 |
 | **镜像主屏模式（热切换）** | 四端同步支持 **扩展副屏 / 镜像主屏 / 键盘与触控板** 不断链热切换：切入镜像后自动销毁虚拟扩展屏、将窗口回收至主屏并等比镜像物理显示器（多物理屏主机可在桌面端指定镜像源，无物理屏主机优雅拒绝），支持黑边防误触与物理屏坐标精确反向触控。 |
 | **最高 120 Hz 硬编硬解 · 真 10-bit / HDR10 & 文字清晰** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**、**最高码率上限**（macOS 自动 `100 Mbps` / 手动最高 `150 Mbps`，静止 3 帧自动钳制至 `1 Mbps`）与 **10-bit / HDR（HEVC Main10 / P010）** 三档动态范围（`关闭 8-bit` / `10-bit SDR` / `真 HDR10 PQ`，任一端不支持自动无感回退 `8-bit`）；macOS 端固定 `PrioritizeEncodingSpeedOverQuality = true`、移除会引发多帧前瞻缓冲的 `DataRateLimits` 并采用 `AverageBitRate` + 150 ms 闭环 `Quality` 反馈（附单帧 P 帧 `> 4.5×` 突发即时降档保护）严格控码（编码延迟稳定在 ~9–11 ms），同时解耦独立 `.userInteractive` 编码队列（诊断日志与性能监控面板实时展示 `encMs`/`subMs`/`maxMs` 编码延迟），双移动端支持 LTPO 120 Hz 刷新率锁定；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、位深/HDR 状态、USB 链路 RTT、硬解耗时与本机电量**。 |
 | **数位屏直画 & 纯数位板模式（压感 / 倾角 / 悬停）** | 纯用户态免驱手写笔支持（macOS `CGEvent` 原生数位笔字段 / Windows 10 1809+ Win32 `CreateSyntheticPointerDevice` Windows Ink 通路；HarmonyOS NEXT 与 Android 平板全端支持 M-Pencil / Stylus）：在「扩展副屏 / 镜像主屏」画面上可直接以最高优先级落笔直画，支持 **450 ms 抬笔防误触保护窗（悬停自动续期）**、跨抬笔持久化掌压屏蔽与 HUD 一键 **「仅笔防误触」** 锁；平板端还可热切入零视频流 **纯数位板模式**（自动销毁虚拟屏、深色 OLED 画布等比居中映射指定物理显示器，支持铺满切换与左右手可折叠 Multi-Profile ExpressKeys 快捷栏与编辑器）；双端客户端均支持 **自定义压感曲线**（`轻柔 / 线性 / 偏硬 / 自定义` 三次贝塞尔曲线与旁路本地实时试笔预览）与 **笔手并行双指画布手势**（双指缩放/平移/旋转在 Windows 优先直通原生 `PT_TOUCH`、macOS 映射平滑缩放，双指轻点撤销、三指轻点重做，扩展/镜像屏内置默认 **用笔后 10 秒内自动激活** 防误触门控，在纯数位板顶栏「压感 / 手势」入口与「设置 → 键鼠与触控 → 数位笔与手写笔」可调；Windows 绘画软件请开启 Windows Ink / Tablet PC 模式，若目标软件以管理员运行主控端亦需提权）。 |
 | **多模式反向触控 & 触屏游戏模式** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**（Windows 升级 `PT_TOUCH` 适配多屏负坐标与帧级触点对账防幽灵触点），Windows 端新增 **触屏游戏模式（卡牌/策略直控）**（单指跨屏绝对定位点击/拖拽、28/32 ms 按压保底、双指取消与防误切桌面），并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控 / Vibe」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎（双端均支持 `F13–F20` 无冲突听写键）。 |
-| **Vibe Coding 模式（语音对讲麦克风 + AI 控制台）** | 位于「键盘与触控板 → **`Vibe`**」标签页，将手机或平板变成低延迟按住说话无线麦克风与 AI Agent 指令控制台（纯手机收音 + 电脑听写热键桥接，零端侧 ASR；内置 **豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义热键** 6 套预设）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（切回 `键盘` / `触控` 自动恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、单指纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + 默认 `200 ms` 尾音保持，松手提交文本不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟默认 `350 ms` 可调）；内置 3 套可编辑 8 槽位场景预设（`CLI Agent · Claude/Codex`、`IDE Agent · Cursor/VS Code`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、按前台应用 `350 ms` 防抖自动切换/手动锁定与可视化弹窗编辑器。电脑端未安装虚拟麦克风驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时，无缝降级为纯热键遥控模式（使用电脑自带麦/耳机）。 |
+| **Vibe Coding 模式（语音对讲麦克风 + AI 控制台）** | 位于「键盘与触控板 → **`Vibe`**」标签页，将手机或平板变成低延迟按住说话无线麦克风与 AI Agent 指令控制台（纯手机收音 + 电脑听写热键桥接，零端侧 ASR；内置 **豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义热键** 6 套预设）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（切回 `键盘` / `触控` 自动恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、单指纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + 默认 `200 ms` 尾音保持，松手提交文本不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟默认 `350 ms` 可调）；内置 3 套可编辑 8 槽位场景预设（`CLI Agent · Claude/Codex`、`IDE Agent · Cursor/VS Code`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、按前台应用 `350 ms` 防抖自动切换/手动锁定与可视化弹窗编辑器。电脑端未安装虚拟麦克风驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时，无缝降级为纯热键遥控模式（使用电脑自带麦/耳机）。鸿蒙端修改主键或修饰键后会即时刷新选中状态，动作面板随即使用新的配置。 |
+| **双链路合并** | 桌面端在 USB 或局域网收到客户端握手后重新核对设备身份，匹配明确时合并到同一设备。macOS 仅在完成会话协商的链路之间选择主链路。 |
 | **电脑音频多设备路由 & 虚拟麦克风** | 通过 USB 有线或私有局域网双向传输超低延迟音频：下行将 macOS（Core Audio Process Tap 低延迟周期）或 Windows（WASAPI `EVENTCALLBACK` / `IAudioClient3`）系统音频按 **5 ms** 切片送到平板/手机播放，局域网优先经带 **1 帧前向冗余** 的独立 `'DA'` UDP 音频通道传输，移动端经 `AudioPcmRingBuffer` 自适应抖动缓冲（USB 12 ms / LAN 18 ms、PI 微重采样与无爆音欠载淡出）由 `OHAudio` / `AAudio` 低延迟输出并在诊断页展示只读音频延迟遥测；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 或私有局域网变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用；双桌面端支持**手机收音时自动切换系统默认麦克风并在停止/断连/休眠/退出时自动还原**（默认开启，不覆盖用户会话中途的手动切换）。 |
 | **全链路 10-bit / HDR10 透传 & Display P3** | 支持在客户端「设置 → 显示与画质」切换 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（`SetColorProfile 0x1A` 轻量重配，旧主机或硬件不支持时自动无感回退 8-bit）：macOS 支持 `DMVirtualDisplay` EDR 探针与 `VideoToolbox` Main10（含 P010 静止补帧，并在「设置 → 显示与布局」支持自定义屏幕不活跃帧率：关闭 / `30–120 FPS` / 跟随副屏刷新率，默认 `60 FPS` 不断流热生效）；Windows 新增 `scRGB/PQ → P010` GPU 着色器与硬件 Main10 MFT，自动识别 MttVDD 系统 HDR 并在默认 Parsec VDD 下走 10-bit SDR；移动端探测 `OH_AVCapability` / `MediaCodec` Main10 并驱动 HDR Surface 渲染。 |
 | **屏幕排列记忆 & 插线自动连接开关** | 双桌面端按设备持久化「锚点显示器 + 精确相对偏移 `(dx, dy)`」并同步回写系统显示设置中的手动拖拽，冷连、USB 重连、休眠唤醒与切模式后自动贴边恢复；桌面端新增「插入设备时自动连接」全局开关与单设备「设为仅手动连接」菜单（关闭后不自动发 AOA START、在左侧展示「待连接设备」按需手动连接），Android 端同步提供「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断。 |
@@ -97,7 +98,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │    macOS Host (apps/macos-host)    │   Windows Host (apps/windows-host)    │
-│  SwiftUI · CGVirtualDisplay        │ Direct2D UI · Parsec VDD / MttVDD     │
+│  GPUI · CGVirtualDisplay        │ Direct2D UI · Parsec VDD / MttVDD     │
 │  ScreenCaptureKit + VideoToolbox   │ DXGI Duplication + Media Foundation   │
 │  CGEvent / Virtual HID             │ WinUSB AOA + SendInput / TouchInject  │
 └────────────────────────────────────┴───────────────────────────────────────┘
@@ -204,7 +205,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
   brew install libusb
   cd apps/macos-host
   make app        # 或 `make dmg` 打出内置 libusb 的离线 .dmg
-  open build/桌伴副屏.app
+  open ../../dist/macos/桌伴副屏.app
   ```
   > **提示**：`Makefile` 会自动通过 `brew --prefix libusb` 探测路径，兼容 Apple Silicon（`/opt/homebrew`）与 Intel（`/usr/local`），必要时可用 `LIBUSB_PREFIX=...` 或 `ARCH=x86_64` 手动覆盖。如需使用固定自签名代码签名证书替代临时签名（配合应用内更新减少重新授权频率），可运行一次 `bash apps/macos-host/scripts/create-self-signed-cert.sh` 并在钥匙串中信任 `DeskMate Local Signer`。
 
@@ -288,24 +289,12 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 ## 命令行参数与自动化测试
 
-### macOS Host CLI（`apps/macos-host/build/桌伴副屏.app/Contents/MacOS/DeskMate`）
+### macOS Host CLI
 
 ```bash
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --codec h264 --fps 60
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --display-id <显示器ID>
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --dry-run
+./dist/macos/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
+./dist/macos/桌伴副屏.app/Contents/MacOS/DeskMate --smoke-test
 ```
-
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--display-id N` | 自动创建虚拟屏 | 借用指定的已有扩展显示器，而非自动生成虚拟显示器 |
-| `--create` | 关 | 强制自建 `CGVirtualDisplay` |
-| `--width` / `--height` | `2800` / `1840` | 关闭自动匹配分辨率时的默认采集像素尺寸 |
-| `--fps N` | `60` | 默认目标帧率（`60` / `90` / `120`） |
-| `--codec NAME` | `hevc` | 视频编码格式：`hevc` 或 `h264` |
-| `--list-displays` | — | 打印当前在线显示器列表后退出 |
-| `--dry-run` | 关 | 仅本地采集编码测试，不连接 USB |
 
 ### Windows Host CLI（`桌伴副屏.exe`）
 
@@ -339,7 +328,7 @@ desk-mate/
 ├── desktop-core/              # 桌面双端共享 Rust C-ABI 静态库：窗口回弹、多屏拓扑、触控板与多指手势引擎
 ├── apps/
 │   ├── common/                # 跨端共用适配层（AOA ID、Session 配置、12 KiB 策略、Annex-B）
-│   ├── macos-host/            # macOS 主控端（SwiftUI 界面、ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）
+│   ├── macos-host/            # macOS 原生后端（ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）
 │   ├── windows-host/          # Windows 主控端（Direct2D 工作台、Parsec VDD 虚拟屏、DXGI、Media Foundation、WinUSB、SendInput）
 │   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS 自适应界面 + C++ N-API AOA 通信与 AVCodec 硬解）
 │   └── android-client/        # Android 客户端（UsbManager 配件 fd、MediaCodec Surface、MotionEvent 触控）

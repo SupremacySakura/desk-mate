@@ -1790,6 +1790,41 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
   }
 
   const auto current_links = snapshot_links(bridge);
+  // Snapshot per-link transport kind & sibling available transports under lan_mutex.
+  struct TransportOptionSnap {
+    std::string kind;
+    std::uint64_t link_id{0};
+    bool active{false};
+  };
+  std::unordered_map<std::uint64_t, std::vector<TransportOptionSnap>>
+      available_transports_by_link;
+  {
+    std::lock_guard lan_lock(bridge->lan_mutex);
+    std::unordered_map<std::string, std::vector<std::shared_ptr<DeviceLink>>>
+        by_key;
+    for (const auto &l : current_links) {
+      if (l != nullptr && !l->arbiter_device_key.empty()) {
+        by_key[l->arbiter_device_key].push_back(l);
+      }
+    }
+    for (const auto &l : current_links) {
+      if (l == nullptr) continue;
+      auto &opts = available_transports_by_link[l->link_id];
+      const auto group_it =
+          l->arbiter_device_key.empty()
+              ? by_key.end()
+              : by_key.find(l->arbiter_device_key);
+      if (group_it == by_key.end() || group_it->second.empty()) {
+        opts.push_back(TransportOptionSnap{link_transport_kind(l), l->link_id,
+                                           !l->is_link_silenced()});
+        continue;
+      }
+      for (const auto &peer : group_it->second) {
+        opts.push_back(TransportOptionSnap{
+            link_transport_kind(peer), peer->link_id, !peer->is_link_silenced()});
+      }
+    }
+  }
 
   bool device_blocked = false;
   std::string blocked_name;
@@ -2158,6 +2193,28 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"qualityPreset\":" << snap_quality_preset
                << ",\"maxBitrateMbps\":" << snap_max_bitrate_mbps
                << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
+               << ",\"transportKind\":\"" << link_transport_kind(link) << "\""
+               << ",\"availableTransports\":"
+               << [&available_transports_by_link, &link] {
+                    std::ostringstream arr;
+                    arr << "[";
+                    const auto it =
+                        available_transports_by_link.find(link->link_id);
+                    if (it != available_transports_by_link.end()) {
+                      for (std::size_t ti = 0; ti < it->second.size(); ++ti) {
+                        if (ti > 0) arr << ",";
+                        const auto &o = it->second[ti];
+                        arr << "{\"kind\":\"" << json_escape(o.kind)
+                            << "\",\"label\":\""
+                            << json_escape(transport_kind_label(o.kind))
+                            << "\",\"linkId\":" << o.link_id
+                            << ",\"active\":" << (o.active ? "true" : "false")
+                            << "}";
+                      }
+                    }
+                    arr << "]";
+                    return arr.str();
+                  }()
                << ",\"transport\":\""
                << (link->is_lan_link
                        ? ((link->lan_udp_bound.load(std::memory_order_relaxed) &&

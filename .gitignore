@@ -32,6 +32,8 @@ DeskMate-*.zip
 # Rust intermediate build artifacts
 desktop-core/target/
 apps/macos-host/UsbNetHelper-rs/target/
+desktop/target/
+desktop/native-shims/*/build/
 
 # Private signing keys & certificates
 *.key

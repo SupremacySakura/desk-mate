@@ -90,6 +90,7 @@ jobs:
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${VERSION}" >> "$GITHUB_ENV"
           make -C apps/macos-host dmg VERSION="$VERSION" ARCH="${{ matrix.arch }}" LIBUSB_PREFIX="$LIBUSB_PREFIX"
+          make -C apps/macos-host check-app ARCH="${{ matrix.arch }}"
 
       - name: Generate SHA256 checksums
         run: |

@@ -842,7 +842,10 @@ HostUiState HostController::snapshot_ui_state() {
       const std::string st(
           deskmate::protocol::session_state_name(matched->session->state()));
       item.streaming =
-          (st == "streaming" && video_enabled_ && matched->capture != nullptr);
+          (st == "streaming" && video_enabled_ &&
+           matched->video_enabled.load(std::memory_order_acquire) &&
+           !matched->session->is_lan_silenced() &&
+           matched->capture != nullptr);
       item.live_fps = matched->live_fps;
     } else if (m.primary) {
       item.name = !m.friendly_name.empty() ? m.friendly_name : "WIN 主屏";
@@ -899,12 +902,72 @@ HostUiState HostController::snapshot_ui_state() {
   bool in_awaiting_hello = false;
   std::int64_t awaiting_hello_ms = 0;
 
+  // Group active links by arbiter key so dual-link sessions expose sibling
+  // transport options and hide silenced duplicates when a sibling is active.
+  auto transport_kind_for = [](const std::shared_ptr<LinkChannel>& l) -> std::string {
+    if (!l->is_lan) {
+      return "usb_aoa";
+    }
+    return l->is_usb_ip ? "usb_ip" : "lan";
+  };
+  auto transport_label_for_kind = [](const std::string& kind) -> std::string {
+    if (kind == "usb_ip") {
+      return "USB 共享网络";
+    }
+    if (kind == "lan") {
+      return "局域网";
+    }
+    return "USB 有线";
+  };
+  std::unordered_map<std::string, std::vector<std::shared_ptr<LinkChannel>>>
+      links_by_arbiter_key;
   for (const auto& ch : sorted) {
+    const std::string akey =
+        !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+    if (!akey.empty()) {
+      links_by_arbiter_key[akey].push_back(ch);
+    }
+  }
+
+  for (const auto& ch : sorted) {
+    const std::string akey =
+        !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+    std::vector<AvailableTransportOption> available_transports;
+    bool has_active_sibling = false;
+    const auto git =
+        akey.empty() ? links_by_arbiter_key.end()
+                     : links_by_arbiter_key.find(akey);
+    if (git != links_by_arbiter_key.end() && !git->second.empty()) {
+      for (const auto& peer : git->second) {
+        const std::string pkind = transport_kind_for(peer);
+        const bool pactive =
+            (peer->session != nullptr && !peer->session->is_lan_silenced());
+        if (pactive && peer->link_id != ch->link_id) {
+          has_active_sibling = true;
+        }
+        available_transports.push_back(AvailableTransportOption{
+            pkind, transport_label_for_kind(pkind), peer->link_id, pactive});
+      }
+    } else {
+      const std::string ckind = transport_kind_for(ch);
+      available_transports.push_back(AvailableTransportOption{
+          ckind, transport_label_for_kind(ckind), ch->link_id,
+          ch->session != nullptr && !ch->session->is_lan_silenced()});
+    }
+    if (ch->session->is_lan_silenced() && has_active_sibling) {
+      continue;
+    }
+
     const auto stats = ch->session->stats();
     const std::string st(
         deskmate::protocol::session_state_name(ch->session->state()));
+    const bool link_video_on =
+        ch->video_enabled.load(std::memory_order_acquire);
+    const bool link_input_on =
+        ch->input_enabled.load(std::memory_order_acquire);
     const bool is_streaming =
-        (st == "streaming" && video_enabled_ && ch->capture != nullptr);
+        (st == "streaming" && video_enabled_ && link_video_on &&
+         !ch->session->is_lan_silenced() && ch->capture != nullptr);
     if (is_streaming) {
       has_active_streaming = true;
       has_healthy_active = true;
@@ -1028,6 +1091,10 @@ HostUiState HostController::snapshot_ui_state() {
     sv.mic_rms_level = ch->mic_rms_level.load(std::memory_order_acquire);
     sv.is_lan = ch->is_lan;
     sv.lan_silenced = ch->session->is_lan_silenced();
+    sv.transport_kind = transport_kind_for(ch);
+    sv.available_transports = std::move(available_transports);
+    sv.video_enabled = link_video_on;
+    sv.input_enabled = link_input_on;
     if (ch->is_lan) {
       const auto lm = ch->session->lan_metrics();
       if (ch->is_usb_ip) {
@@ -1316,12 +1383,12 @@ HostUiState HostController::snapshot_ui_state() {
     view.video = "已关闭";
   }
 
-  std::vector<std::pair<std::size_t, std::uintptr_t>> dpi_queries;
+  std::vector<std::pair<std::uint64_t, std::uintptr_t>> dpi_queries;
   for (std::size_t i = 0; i < sorted.size(); ++i) {
     if (sorted[i]->monitor_handle != 0 &&
         sorted[i]->session->work_mode() ==
             deskmate::protocol::WorkMode::ExtendedDisplay) {
-      dpi_queries.emplace_back(i, sorted[i]->monitor_handle);
+      dpi_queries.emplace_back(sorted[i]->link_id, sorted[i]->monitor_handle);
     }
   }
 
@@ -1437,17 +1504,18 @@ HostUiState HostController::snapshot_ui_state() {
     view.recent_logs.assign(logs_.begin(), logs_.end());
   }
   lock.unlock();
-  for (const auto& [idx, mon_handle] : dpi_queries) {
-    if (idx < view.active_sessions.size()) {
+  for (const auto& [query_link_id, mon_handle] : dpi_queries) {
+    for (auto& sess : view.active_sessions) {
+      if (sess.link_id != query_link_id) {
+        continue;
+      }
       if (const auto info = vdd_.query_dpi_scale(mon_handle);
           info.has_value()) {
-        view.active_sessions[idx].current_dpi_scale_percent =
-            info->current_percent;
-        view.active_sessions[idx].recommended_dpi_scale_percent =
-            info->recommended_percent;
-        view.active_sessions[idx].available_dpi_scale_percents =
-            info->available_percents;
+        sess.current_dpi_scale_percent = info->current_percent;
+        sess.recommended_dpi_scale_percent = info->recommended_percent;
+        sess.available_dpi_scale_percents = info->available_percents;
       }
+      break;
     }
   }
   populate_lan_ui_state(view);

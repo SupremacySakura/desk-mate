@@ -415,7 +415,7 @@ extension AppController {
     }
 
     func channelStatusSummary(for channel: DeviceChannel) -> (title: String, guidance: String, badge: String, linked: Bool, streaming: Bool) {
-        let streaming = (channel.bridgeState == "streaming" && videoEnabled && channel.capture != nil)
+        let streaming = (channel.bridgeState == "streaming" && videoEnabled && channel.videoEnabled && channel.capture != nil)
         let name = channel.deviceName.isEmpty ? "设备 #\(channel.linkID)" : channel.deviceName
         if let captureError = channel.captureError {
             return ("暂时无法发送画面", captureError, "出错", channel.bridgeState != "idle", false)
@@ -442,16 +442,21 @@ extension AppController {
 
     func syncWindow() {
         syncDefaultInputForVirtualMic()
-        if let window, !window.isVisible {
-            syncStatusBarMenu()
-            return
-        }
         refreshTrackpadPreferences()
         let snapshot = latestSnapshot
         let sortedChannels = channels.values.sorted { $0.linkID < $1.linkID }
         let targetChannel = (selectedLinkID.flatMap { channels[$0] }) ?? sortedChannels.first ?? dryRunChannel
 
-        let activeSessions: [ActiveDisplaySessionState] = sortedChannels.map { channel in
+        let activeSessions: [ActiveDisplaySessionState] = sortedChannels.compactMap { channel in
+            let linkSnap = channel.lastBridgeLinkSnapshot
+            let availableTransports: [AvailableTransportOption] = (linkSnap?.availableTransports ?? []).map {
+                AvailableTransportOption(kind: $0.kind, label: $0.label, linkID: $0.linkId, active: $0.active)
+            }
+            // Hide silenced duplicate links when an active sibling link exists for the same device.
+            if (linkSnap?.lanSilenced ?? false) &&
+                availableTransports.contains(where: { $0.active && $0.linkID != channel.linkID }) {
+                return nil
+            }
             let summary = channelStatusSummary(for: channel)
             let streamText = channel.negotiated != "none" ? channel.negotiated.uppercased() : ""
             let resolvedPlatform: ClientPlatformKind = {
@@ -469,8 +474,8 @@ extension AppController {
                     deviceName: channel.deviceName
                 )
             }()
-            let linkSnap = channel.lastBridgeLinkSnapshot
             let isLan = linkSnap?.isLan ?? false
+            let transportKind = linkSnap?.transportKind ?? (isLan ? "lan" : "usb_aoa")
             let transportLabel = isLan ? (linkSnap?.transport ?? "LAN UDP+FEC") : "USB"
             let lanRttMs = isLan ? (Double(linkSnap?.lanRttUs ?? 0) / 1000.0) : 0.0
             let lanLossPercent = isLan ? (Double(linkSnap?.lanLossPpm ?? 0) / 10000.0) : 0.0
@@ -528,6 +533,10 @@ extension AppController {
                 displayID: channel.displaySession?.info.displayID,
                 isLan: isLan,
                 transportLabel: transportLabel,
+                transportKind: transportKind,
+                availableTransports: availableTransports,
+                videoEnabled: channel.videoEnabled,
+                inputEnabled: channel.inputEnabled,
                 lanRttMs: lanRttMs,
                 lanLossPercent: lanLossPercent,
                 lanFecRecovered: lanFecRecovered,
@@ -599,7 +608,25 @@ extension AppController {
         usbNetView.installed = UsbNetHelperManager.isHelperInstalled() || usbNetState.installed
         view.usbNet = usbNetView
         view.update = updateManager.snapshot()
-        view.pairedDevices = pairedStore.devices
+        var hiddenSilencedDeviceIDs: Set<String> = []
+        for channel in sortedChannels {
+            guard let linkSnap = channel.lastBridgeLinkSnapshot,
+                  (linkSnap.lanSilenced ?? false),
+                  (linkSnap.availableTransports ?? []).contains(where: { $0.active && $0.linkId != channel.linkID }),
+                  !channel.deviceID.isEmpty else {
+                continue
+            }
+            hiddenSilencedDeviceIDs.insert(channel.deviceID)
+        }
+        if let sel = selectedLinkID, !activeSessions.contains(where: { $0.linkID == sel }) {
+            if let activeSibling = channels[sel]?.lastBridgeLinkSnapshot?.availableTransports?.first(where: { $0.active })?.linkId,
+               activeSessions.contains(where: { $0.linkID == activeSibling }) {
+                selectedLinkID = activeSibling
+            } else {
+                selectedLinkID = activeSessions.first?.linkID
+            }
+        }
+        view.pairedDevices = pairedStore.devices.filter { !hiddenSilencedDeviceIDs.contains($0.id) }
         view.activeSessions = activeSessions
         let pendingRaw = snapshot?.pendingConnectDevices ?? []
         view.pendingConnectDevices = pendingRaw.map { item in
@@ -771,7 +798,6 @@ extension AppController {
         if windowModel.state != view {
             windowModel.state = view
         }
-        syncStatusBarMenu()
     }
 
     func buildDiagnosticReport(
@@ -1064,6 +1090,7 @@ extension AppController {
                 guard valid,
                       let channel = controller.channels[linkID],
                       channel.inputWanted,
+                      channel.inputEnabled,
                       controller.allowInput,
                       controller.cachedInputPermission,
                       !controller.powerPolicy.isInputBlocked else {
@@ -1074,6 +1101,7 @@ extension AppController {
         }, Unmanaged.passUnretained(self).toOpaque())
 
         syncBlockedDevicesToBridge()
+        syncDeviceAliasesToBridge()
         syncAutoConnectPolicyToBridge()
 
         if dm_bridge_start(bridge) != 0 {
@@ -1146,7 +1174,7 @@ extension AppController {
                     self.fatalError = nil
                     if self.powerPolicy.isCaptureSuspended || self.wakeDebounceWorkItem != nil {
                         channel.capturePausedForSystemState = true
-                    } else {
+                    } else if self.videoEnabled && channel.videoEnabled {
                         channel.capturePausedForSystemState = false
                         Task { await self.startCaptureIfNeeded(for: channel) }
                     }
@@ -1180,7 +1208,7 @@ extension AppController {
         let now = ProcessInfo.processInfo.systemUptime
         let inputAllowed = allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
         for channel in channels.values {
-            if channel.inputWanted && inputAllowed {
+            if channel.inputWanted && channel.inputEnabled && inputAllowed {
                 let bounds = targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                 channel.inputEngine.tick(displayBounds: bounds)
             }
@@ -1207,7 +1235,7 @@ extension AppController {
 
     func syncMomentumTimer() {
         let anyMomentum = !powerPolicy.isInputBlocked && channels.values.contains {
-            $0.inputWanted && allowInput && cachedInputPermission && $0.inputEngine.hasActiveMomentum
+            $0.inputWanted && $0.inputEnabled && allowInput && cachedInputPermission && $0.inputEngine.hasActiveMomentum
         }
         if anyMomentum {
             if momentumTimer == nil {
@@ -1216,7 +1244,7 @@ extension AppController {
                 timer.setEventHandler { [weak self] in
                     guard let self else { return }
                     if !self.powerPolicy.isInputBlocked {
-                        for channel in self.channels.values where channel.inputWanted && self.allowInput && self.cachedInputPermission {
+                        for channel in self.channels.values where channel.inputWanted && channel.inputEnabled && self.allowInput && self.cachedInputPermission {
                             let bounds = self.targetBoundsForPen(channel: channel, isDrawingTabletSurface: channel.workMode == 4)
                             channel.inputEngine.tick(displayBounds: bounds)
                         }
@@ -1299,13 +1327,13 @@ extension AppController {
                     channel.pendingColorProfileAck = nil
                 }
             }
-            if channel.captureWanted && videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
+            if channel.captureWanted && videoEnabled && channel.videoEnabled && !powerPolicy.isCaptureSuspended && wakeDebounceWorkItem == nil && channel.capture == nil &&
                !channel.captureStarting && channel.captureRecoveryTask == nil &&
                channel.captureError == nil && fatalError == nil && cachedScreenPermission &&
                (autoVirtualDisplay || channel.workMode == 3 || channel.displaySession != nil || !displayChoices().isEmpty) {
                 Task { await self.startCaptureIfNeeded(for: channel) }
             } else if let capture = channel.capture, !channel.captureStarting &&
-                      channel.captureWanted && videoEnabled && channel.linkID > 0 {
+                      channel.captureWanted && videoEnabled && channel.videoEnabled && channel.linkID > 0 {
                 let tickState = withBridge { bridge -> (Int, Int, Int32, Int32, Bool) in
                     (
                         Int(dm_bridge_negotiated_width_for_link(bridge, channel.linkID)),
@@ -1483,7 +1511,7 @@ extension AppController {
             channel.inputWanted = false
             channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
         }
-        let canInject = !isLanSilenced && channel.inputWanted && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
+        let canInject = !isLanSilenced && channel.inputWanted && channel.inputEnabled && allowInput && cachedInputPermission && !powerPolicy.isInputBlocked
         let shouldWakeDisplayOnInput = !canInject && channel.inputWanted && allowInput &&
             powerPolicy.displaysSleeping && !powerPolicy.systemSleeping
         var wokeDisplay = false

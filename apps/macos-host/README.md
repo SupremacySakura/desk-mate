@@ -1,6 +1,6 @@
 # DeskMate Host (macOS)
 
-产品端 Host 应用：把一块 **Extended Display** 采集、硬件编码，经 AOA 有线链路
+macOS 主控端使用 Rust GPUI 界面，原生后端负责把一块 **Extended Display** 采集、硬件编码，经 AOA 有线链路
 送到 HarmonyOS 平板/手机，并把设备回传的触控或「键盘与触控板」（`SetWorkMode` 热切换）输入注入回系统。
 
 局域网与 IP-over-USB 连接时，VideoToolbox 按 [UDP 反馈](../../docs/lan-protocol-v2.md)（支持 UDP v2 多块小矩阵 FEC、`kLanVideoConfigFlagMultiBlockUdp = 0x04`、`1260 B` Wi-Fi 友好分片、`k >= 2` P 帧 2 校验片保底、`jitter > 25 ms`、`×0.85` 温和降档与 4 窗口恢复）调整编码目标，并遵守客户端最高码率。公共传输层在 macOS 上结合 IOKit USB 网卡识别（`IOUSBHostInterface` / `IOUSBHostDevice`）自动识别活跃 **IP-over-USB** 接口，USB 发现层对已处于 CDC NCM/ECM/EEM/RNDIS 共享网络模式的设备跳过 AOA 劫持，仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**。对于 macOS 原生不支持的 **RNDIS** USB 网络共享，应用内置了零外部依赖 **Rust** 用户态后台组件 **`DeskMateUsbNetHelper`**（源码位于 `apps/macos-host/UsbNetHelper-rs/`，已替代原 C++ `UsbNetHelper/`，不再依赖第三方 `TetherKit`）：一次管理员授权安装至 `/Library/Application Support/DeskMate/UsbNet/` 并以 `LaunchDaemon`（`dev.deskmate.usbnet`）常驻后台，配置持久化于 `config.json`（退出应用或重启后仍生效）。支持双路由模式：默认 **「仅副屏直连（`direct_only`）」** 通过内置 DHCPv4 客户端仅配置 `fethN <ip> netmask <mask> up`（不修改默认网关或 DNS，并立即发送 ARP 告知手机/平板网关 `/proc/net/arp`），可选 **「共享手机上网（`share_internet`）」** 调用 `ipconfig set fethN DHCP` 共享手机网络；若检测到第三方 `TetherKit` 进程运行则自动避让避免 USB 冲突。诊断面板与摘要已展示本机网卡列表、USB 网卡 IP 与内置 RNDIS 后台状态。UDP 视频套接字配置 `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` 与 DSCP `CS4`（`0x80`）QoS 标记。`BridgeSession.cpp` 在分片、加密、FEC 与微突发 Pacing 期间释放 `session_mutex` 避免阻塞输入/控制面，并通过自管道 + TCP fd 的事件驱动 `poll()` 立即唤醒入站控制/触控/反馈/`RequestIdr` 与队列写入（消除 2–5 ms 轮询睡眠延迟）。诊断里的 `abr` 表示控制器目标，`targetMbps` 表示编码器配置值。
@@ -15,10 +15,11 @@
 
 ```sh
 cd apps/macos-host
-make app      # 生成 build/桌伴副屏.app
+make app      # 生成 dist/macos/桌伴副屏.app（GPUI）
 make libusb   # 可选：按 MIN_MACOS_VERSION ?= 15.0 编译独立 libusb 并缓存到 build/
 make dmg      # 自动校验/补编 <= 15.0 兼容 libusb，生成并签名 .dmg/.zip 到 dist/macos/
-make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test、trackpad-keyboard-test、idle-frame-pacer-test、hdr10-pipeline-test、dock-power-policy-test、touch-bar-action-router-test 与 window-snapback-test
+make test     # 运行 macOS 原生后端测试
+make app-test # 构建并检查 GPUI 应用包
 ```
 
 依赖：Xcode 命令行工具、Rust stable 工具链（`make app` / `make test` 会自动构建 `desktop-core/` 与 `apps/macos-host/UsbNetHelper-rs/`）、`libusb`（`brew install libusb`，优先复用已缓存的
@@ -26,31 +27,18 @@ make test     # 打包/参数/minos/链接/脱敏契约检查、usb-byte-io-test
 探测 `/opt/homebrew` 或 `/usr/local`，也可用 `LIBUSB_PREFIX` / `ARCH` / `MIN_MACOS_VERSION` 覆盖）。
 当系统 Homebrew `libusb` 的 `minos` 高于 `15.0` 时，`make dmg` 会自动通过
 `scripts/build-libusb.sh` 从官方源码编译 `15.0` 兼容版本（禁用高版本 SDK 的 `_pipe2`），
-`scripts/package-dmg.sh` 与 `tests/contract.sh` 会校验主程序与内嵌 `libusb-1.0.0.dylib`
+`scripts/package-dmg.sh` 与 `make app-test` 会校验主程序与内嵌 `libusb-1.0.0.dylib`
 均满足 `minos <= LSMinimumSystemVersion`（`15.0`）。
 
-UI 图标从仓库级 [`shared/icons/svg/`](../../shared/icons/svg/) 复制进
-`桌伴副屏.app/Contents/Resources/icons/`，由 `StudioGlyph` 作为 template image
-着色；应用图标和平台品牌符号仍使用各自原生实现。
+GPUI 界面与图标由 `desktop/` 提供。构建产物沿用「桌伴副屏」名称、Bundle ID 和安装路径，可覆盖已有安装。
 
 ## 运行
 
 ```sh
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --list-displays
-open ./build/桌伴副屏.app
-./build/桌伴副屏.app/Contents/MacOS/DeskMate --dry-run  # 只采集编码，不连 USB
+open ../../dist/macos/桌伴副屏.app
+make list-displays
+../../dist/macos/桌伴副屏.app/Contents/MacOS/DeskMate --smoke-test
 ```
-
-参数：
-
-| 参数 | 默认 | 说明 |
-|---|---|---|
-| `--display-id N` | 已保存的选择，或唯一可用的扩展显示器 | 借用一块已存在的 Extended Display |
-| `--create` | 关 | 用 `CGVirtualDisplay` 自建（见下方限制） |
-| `--width/--height` | `2800x1840` | 采集像素尺寸 |
-| `--fps` | `60` | 采集帧率 |
-| `--codec` | `hevc` | `hevc` 或 `h264` |
-| `--dry-run` | 关 | 不建立 USB Session |
 
 从 Finder 打开应用后，主窗口会给出连接、权限或人话故障归因提示（仅在真实遇到 USB 接口访问受阻 `BUSY`/`ACCESS` 时结合 `adb`/`hdc`/`HiSuite` 等疑似占用进程给出停服命令复制，后台正常运行 `adb`/`hdc` 且未阻塞 AOA 时正常共存；另覆盖等待授权超 8 s、疑似不支持 AOA、仅充电线宽限期提示，以及「复制诊断摘要」）。设置可选择扩展显示器（主屏和镜像屏不会列出）；会话已启动时，新的选择会在重开应用后生效。连接诊断可一键复制摘要或全部日志。合盖休眠期间自动抑制误报断连并在唤醒防抖 1.5 s 后重扫 USB 与恢复设备记忆方位 / HiDPI 缩放档位；锁屏且亮屏期间通过 IOKit 防休眠保活并持续实时推流锁屏画面（仅系统息屏或休眠时暂挂推流保活 USB），方便单屏用户触控平板唤醒并解锁，锁屏期间同步保护剪贴板与屏幕布局。关闭主窗口后会自动退出程序坞（Dock）并常驻顶部菜单栏动态状态图标与菜单（重新打开主窗口或弹窗时自动恢复 Dock 图标）。主窗口的「正在发送画面」不代表平板已经出画。
 
@@ -62,7 +50,7 @@ open ./build/桌伴副屏.app
 
 ## 显示来源
 
-默认启用自动虚拟扩展屏：`DisplaySession.createMatchingDevice()` 通过 `DMVirtualDisplay.m`（250 PPI + 像素/逻辑双 mode 发布）为每台接入设备创建独立的 `CGVirtualDisplay`（优先 2x HiDPI，若特定系统版本无法发布 2x 则自动降级为 1x）；同时也支持在设置或 CLI（`--display-id N`）中手动附着已有的外部扩展显示器。
+默认启用自动虚拟扩展屏：`DisplaySession.createMatchingDevice()` 通过 `DMVirtualDisplay.m`（250 PPI + 像素/逻辑双 mode 发布）为每台接入设备创建独立的 `CGVirtualDisplay`（优先 2x HiDPI，若特定系统版本无法发布 2x 则自动降级为 1x）；同时也支持在设置中手动附着已有的外部扩展显示器。
 
 **HiDPI 缩放 3 档**：扩展副屏模式下若虚拟屏满足 HiDPI 条件（`isHiDPICapable`），设备更多操作菜单提供 **较大文字（`largerText`）/ 默认（`standard`）/ 更多空间（`moreSpace`）** 三档 `DisplayScalePreset` 选择（短标签「大字 / 默认 / 紧凑」，逻辑尺寸分别按 `0.8×` / `1.0×` / `1.2×` 换算后重新 `selectHiDPIMode` 并重排虚拟屏拓扑），选择结果按设备持久化到 `PairedDeviceStore.preferredScalePreset`，下次连接自动恢复。
 
@@ -71,6 +59,8 @@ open ./build/桌伴副屏.app
 **应用绝不销毁不是自己创建的显示器**：手动附着模式下退出只做在线检查，不销毁外部显示器。
 
 ## 链路
+
+USB 和局域网任一链路收到 ClientHello 后，主机会用客户端平台重新判断是否属于同一设备。只有匹配唯一时才按名称合并，连接顺序不会影响判断。主机仅在完成会话协商的链路之间选择主链路。USB 会话退出或等待重新握手时，已就绪的局域网链路可接管并请求关键帧。
 
 1. 找到 HDC 设备 `12d1:5000`，发 AOA `GET_PROTOCOL(51)` / `SEND_STRING(52)`（透传基于 `gethostuuid` 生成的确定性 `serialNumber` `dm:v1:macos:<hash16>` 与电脑名 `description` `DeskMate · <主机名>`） /
    `START(53)`，等待 `18d1:2d00` 重新枚举。

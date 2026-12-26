@@ -4,7 +4,7 @@ ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO := $(abspath $(ROOT)/../..)
 BUILD_DIR := $(ROOT)/build
 MODULE_CACHE := $(BUILD_DIR)/module-cache
-APP := $(BUILD_DIR)/桌伴副屏.app
+APP := $(REPO)/dist/macos/桌伴副屏.app
 BIN := $(APP)/Contents/MacOS/DeskMate
 VERSION ?= 2.3.0
 ARCH ?= $(shell uname -m)
@@ -28,7 +28,6 @@ BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURC
 OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
 HID_OBJC_OBJECT := $(OBJ_DIR)/DMVirtualHID.o
 MR_ADAPTER_DYLIB := $(OBJ_DIR)/libDMMediaRemoteAdapter.dylib
-MR_ADAPTER_SCRIPT := $(ROOT)/Resources/dm-mediaremote-adapter.pl
 VIRTUAL_MIC_DRIVER := $(BUILD_DIR)/DeskMateVirtualMic.driver
 VIRTUAL_MIC_BIN := $(VIRTUAL_MIC_DRIVER)/Contents/MacOS/DeskMateVirtualMic
 VIRTUAL_MIC_SRC := $(ROOT)/AudioDriver/DeskMateVirtualMic.cpp
@@ -51,7 +50,6 @@ USB_BYTE_IO_TEST := $(OBJ_DIR)/usb-byte-io-test
 TRACKPAD_KEYBOARD_TEST := $(OBJ_DIR)/trackpad-keyboard-test
 PEN_INPUT_TEST := $(OBJ_DIR)/pen-input-test
 MULTI_FINGER_GESTURE_TEST := $(OBJ_DIR)/multi-finger-gesture-test
-MAIN_MENU_TEST := $(OBJ_DIR)/main-menu-test
 DISPLAY_TOPOLOGY_TEST := $(OBJ_DIR)/display-topology-test
 VIRTUAL_MIC_INSTALL_TEST := $(OBJ_DIR)/virtual-mic-install-test
 VIRTUAL_MIC_DRIVER_TEST := $(OBJ_DIR)/virtual-mic-driver-test
@@ -64,11 +62,9 @@ TOUCH_BAR_LYRICS_TEST := $(OBJ_DIR)/touch-bar-lyrics-test
 AUDIO_CAPTURE_PACKETIZER_TEST := $(OBJ_DIR)/audio-capture-packetizer-test
 WINDOW_SNAPBACK_TEST := $(OBJ_DIR)/window-snapback-test
 LAN_BRIDGE_TEST := $(OBJ_DIR)/lan-bridge-test
-OINK_UI_TEST := $(OBJ_DIR)/oink-ui-test
 TEXT_INPUT_TEST := $(OBJ_DIR)/text-input-test
 UPDATE_MANAGER_TEST := $(OBJ_DIR)/update-manager-test
 
-SWIFT_SOURCES := $(wildcard $(ROOT)/Sources/*.swift)
 INPUT_TEST_SOURCES := \
 	$(ROOT)/Sources/TouchInputMode.swift \
 	$(ROOT)/Sources/MultiFingerGestureRouter.swift \
@@ -78,7 +74,6 @@ INPUT_TEST_SOURCES := \
 	$(ROOT)/Sources/LiveTouchInputSink.swift \
 	$(ROOT)/Sources/InputInjector.swift
 BRIDGE_HEADER := $(ROOT)/Sources/include/DeskMateBridge.h
-GLYPH_SOURCES := $(wildcard $(REPO)/shared/icons/svg/*.svg)
 
 MIN_MACOS_VERSION ?= 15.0
 SDK := $(shell xcrun --sdk macosx --show-sdk-path)
@@ -88,38 +83,21 @@ DIST_LIBUSB_PREFIX := $(BUILD_DIR)/libusb-$(ARCH)-macos$(MIN_MACOS_VERSION)
 DEFAULT_LIBUSB_PREFIX = $(shell if test -f "$(DIST_LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib"; then echo "$(DIST_LIBUSB_PREFIX)"; else brew --prefix libusb 2>/dev/null || (test -d /opt/homebrew && echo /opt/homebrew || echo /usr/local); fi)
 LIBUSB_PREFIX ?= $(DEFAULT_LIBUSB_PREFIX)
 
-FRAMEWORKS := \
-	-framework Accelerate \
-	-framework AppKit \
-	-framework AudioToolbox \
-	-framework CoreAudio \
-	-framework CoreFoundation \
-	-framework CoreGraphics \
-	-framework CoreImage \
-	-framework CoreMedia \
-	-framework CoreVideo \
-	-framework IOKit \
-	-framework ScreenCaptureKit \
-	-framework VideoToolbox \
-	-framework ApplicationServices \
-	-framework ServiceManagement \
-	-framework UserNotifications
-
 CORE_INCLUDES := -I$(REPO)/core/include -I$(REPO)/apps/common/include -I$(ROOT)/include -I$(ROOT)/Sources/include -I$(ROOT)/AudioDriver \
 	-I$(LIBUSB_PREFIX)/include
 CORE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
 	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(CORE_INCLUDES)
 
-.PHONY: all build app libusb dmg zip test clean list-displays help
+.PHONY: all build app app-test check-app helpers libusb dmg zip test clean list-displays help device-foreground
 
 all: app
 
 help:
 	@printf '%s\n' \
-		'make app           Build build/桌伴副屏.app' \
+		'make app           Build the GPUI app in dist/macos/' \
 		'make libusb        Build macOS $(MIN_MACOS_VERSION)-targeted libusb into build/' \
 		'make dmg           Bundle macOS $(MIN_MACOS_VERSION)-compatible libusb and package DeskMate.dmg' \
-		'make test          Build and run host contract checks' \
+		'make test          Run native backend tests' \
 		'make list-displays Print the online display inventory' \
 		'make device-foreground HDC=... Push and start the AOA foreground helper' \
 		'make clean         Remove build output'
@@ -235,52 +213,19 @@ $(USB_NET_HELPER_BIN): $(USB_NET_HELPER_SOURCES) | $(OBJ_DIR)
 	@install_name_tool -delete_rpath "/usr/local/lib" "$@" 2>/dev/null || true
 	@codesign --force --sign - "$@"
 
-build: $(CORE_OBJECTS) $(APP_COMMON_OBJECTS) $(BRIDGE_OBJECTS) $(OBJC_OBJECT) $(HID_OBJC_OBJECT) $(DESKTOP_CORE_LIB) $(MR_ADAPTER_DYLIB) $(MR_ADAPTER_SCRIPT) $(VIRTUAL_MIC_BIN) $(USB_NET_HELPER_BIN) $(ROOT)/Resources/AppIcon.icns $(GLYPH_SOURCES) | $(BUILD_DIR) $(MODULE_CACHE)
-	@rm -rf "$(APP)"
-	@mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources/icons" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL" "$(APP)/Contents/Library/Helpers"
-	@cp -R "$(VIRTUAL_MIC_DRIVER)" "$(APP)/Contents/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
-	@cp -f "$(USB_NET_HELPER_BIN)" "$(APP)/Contents/Library/Helpers/DeskMateUsbNetHelper"
-	@chmod 755 "$(APP)/Contents/Library/Helpers/DeskMateUsbNetHelper"
-	@if test -f "$(LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib"; then \
-		REAL_LIBUSB="$$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib")"; \
-		cp -f "$$REAL_LIBUSB" "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
-		chmod 755 "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
-		install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
-		codesign --force --sign - "$(APP)/Contents/Frameworks/libusb-1.0.0.dylib"; \
-	fi
-	@cp "$(ROOT)/Info.plist" "$(APP)/Contents/Info.plist"
-	@cp "$(ROOT)/Resources/AppIcon.icns" "$(APP)/Contents/Resources/AppIcon.icns"
-	@cp "$(REPO)/shared/icons/svg/"*.svg "$(APP)/Contents/Resources/icons/"
-	@cp "$(MR_ADAPTER_DYLIB)" "$(APP)/Contents/Frameworks/libDMMediaRemoteAdapter.dylib"
-	@cp "$(MR_ADAPTER_SCRIPT)" "$(APP)/Contents/Resources/dm-mediaremote-adapter.pl"
-	@chmod 755 "$(APP)/Contents/Frameworks/libDMMediaRemoteAdapter.dylib" "$(APP)/Contents/Resources/dm-mediaremote-adapter.pl"
-	@printf 'Linking %s\n' "$(BIN)"
-	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
-		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
-		$(SWIFTC) \
-		-sdk "$(SDK)" \
-		-target "$(SWIFT_TARGET)" \
-		-swift-version 5 \
-		-module-cache-path "$(MODULE_CACHE)/swift" \
-		-import-objc-header "$(BRIDGE_HEADER)" \
-		-O \
-		$(FRAMEWORKS) \
-		-Xcc -I$(ROOT)/include \
-		-Xcc -I$(DESKTOP_CORE_INC) \
-		-Xlinker -L$(LIBUSB_PREFIX)/lib \
-		-Xlinker -lusb-1.0 \
-		-Xlinker -lc++ \
-		-Xlinker -rpath -Xlinker $(LIBUSB_PREFIX)/lib \
-		-o "$(BIN)" \
-		$(SWIFT_SOURCES) \
-		$(CORE_OBJECTS) \
-		$(APP_COMMON_OBJECTS) \
-		$(BRIDGE_OBJECTS) \
-		$(OBJC_OBJECT) \
-		$(HID_OBJC_OBJECT) \
-		$(DESKTOP_CORE_LIB)
+build: app
 
-app: build
+helpers: $(MR_ADAPTER_DYLIB) $(VIRTUAL_MIC_BIN) $(USB_NET_HELPER_BIN)
+
+app:
+	@ARCH="$(ARCH)" MIN_MACOS_VERSION="$(MIN_MACOS_VERSION)" LIBUSB_PREFIX="$(LIBUSB_PREFIX)" \
+		bash "$(REPO)/desktop/scripts/package-macos-gpui.sh" --build
+
+app-test: app
+	@$(MAKE) check-app
+
+check-app:
+	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
 
 libusb:
 	@bash "$(ROOT)/scripts/build-libusb.sh" "$(DIST_LIBUSB_PREFIX)" "$(ARCH)" "$(MIN_MACOS_VERSION)"
@@ -298,6 +243,7 @@ dmg:
 	@mkdir -p "$(REPO)/dist/macos"
 	@cp -f "$(DMG)" "$(REPO)/dist/macos/"
 	@cp -f "$(APP_ZIP)" "$(REPO)/dist/macos/"
+	@cd "$(REPO)/dist/macos" && for asset in "$(notdir $(DMG))" "$(notdir $(APP_ZIP))"; do shasum -a 256 "$$asset" > "$$asset.sha256" || exit; done
 	@printf 'Copied macOS packages to %s\n' "$(REPO)/dist/macos/"
 
 zip: dmg
@@ -349,16 +295,13 @@ $(MULTI_FINGER_GESTURE_TEST): $(ROOT)/tests/multi_finger_gesture_test.swift $(IN
 		"$(HID_OBJC_OBJECT)" \
 		"$(DESKTOP_CORE_LIB)" "$<"
 
-$(MAIN_MENU_TEST): $(ROOT)/tests/main_menu_test.swift $(ROOT)/Sources/MainMenu.swift | $(OBJ_DIR)
-	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 $^ -o "$@"
-
 $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sources/PairedDeviceStore.swift $(ROOT)/Sources/DisplayTopology.swift $(DESKTOP_CORE_LIB) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
 		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
 		-module-cache-path "$(MODULE_CACHE)/swift" \
 		-import-objc-header "$(BRIDGE_HEADER)" -O \
-		-framework AppKit -framework CoreGraphics -framework Foundation -framework SwiftUI \
+		-framework AppKit -framework CoreGraphics -framework Foundation \
 		-Xcc -I$(ROOT)/include \
 		-Xcc -I$(DESKTOP_CORE_INC) \
 		-parse-as-library -o "$@" \
@@ -440,16 +383,6 @@ $(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(APP_CO
 		-framework IOKit -framework CoreFoundation \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
-$(OINK_UI_TEST): $(ROOT)/tests/oink_ui_test.swift $(ROOT)/Sources/OinkTheme.swift $(ROOT)/Sources/PerformanceMetrics.swift | $(OBJ_DIR) $(MODULE_CACHE)
-	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
-		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
-		$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 \
-		-module-cache-path "$(MODULE_CACHE)/swift" -O \
-		-framework AppKit -framework Foundation -framework SwiftUI \
-		-parse-as-library -o "$@" \
-		"$(ROOT)/Sources/OinkTheme.swift" \
-		"$(ROOT)/Sources/PerformanceMetrics.swift" "$<"
-
 $(TEXT_INPUT_TEST): $(ROOT)/tests/text_input_test.swift $(INPUT_TEST_SOURCES) $(HID_OBJC_OBJECT) $(DESKTOP_CORE_LIB) $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@CLANG_MODULE_CACHE_PATH="$(MODULE_CACHE)/clang" \
 		SWIFT_MODULE_CACHE_PATH="$(MODULE_CACHE)/swift" \
@@ -473,8 +406,7 @@ $(UPDATE_MANAGER_TEST): $(ROOT)/tests/update_manager_test.swift $(ROOT)/Sources/
 		-parse-as-library -o "$@" \
 		"$(ROOT)/Sources/UpdateManager.swift" "$<"
 
-test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(MAIN_MENU_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(VIRTUAL_MIC_DRIVER_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(TOUCH_BAR_LYRICS_TEST) $(AUDIO_CAPTURE_PACKETIZER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(OINK_UI_TEST) $(TEXT_INPUT_TEST) $(UPDATE_MANAGER_TEST)
-	@EXPECTED_ARCH="$(ARCH)" bash "$(ROOT)/tests/contract.sh" "$(APP)"
+test: $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULTI_FINGER_GESTURE_TEST) $(DISPLAY_TOPOLOGY_TEST) $(VIRTUAL_MIC_INSTALL_TEST) $(VIRTUAL_MIC_DRIVER_TEST) $(USB_NET_HELPER_INSTALL_TEST) $(IDLE_FRAME_PACER_TEST) $(HDR10_PIPELINE_TEST) $(DOCK_POWER_POLICY_TEST) $(TOUCH_BAR_ACTION_ROUTER_TEST) $(TOUCH_BAR_LYRICS_TEST) $(AUDIO_CAPTURE_PACKETIZER_TEST) $(WINDOW_SNAPBACK_TEST) $(LAN_BRIDGE_TEST) $(TEXT_INPUT_TEST) $(UPDATE_MANAGER_TEST)
 	@CARGO_TARGET_DIR="$(DESKTOP_CORE_TARGET_DIR)" "$(CARGO)" test --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 	@LIBUSB_PREFIX="$(LIBUSB_PREFIX)" CARGO_TARGET_DIR="$(USB_NET_HELPER_TARGET_DIR)" "$(CARGO)" test --manifest-path "$(USB_NET_HELPER_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 	@"$(USB_BYTE_IO_TEST)"
@@ -482,7 +414,6 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(TRACKPAD_KEYBOARD_TEST)"
 	@"$(PEN_INPUT_TEST)"
 	@"$(MULTI_FINGER_GESTURE_TEST)"
-	@"$(MAIN_MENU_TEST)"
 	@"$(DISPLAY_TOPOLOGY_TEST)"
 	@"$(VIRTUAL_MIC_INSTALL_TEST)"
 	@"$(VIRTUAL_MIC_DRIVER_TEST)"
@@ -494,7 +425,6 @@ test: app $(USB_BYTE_IO_TEST) $(TRACKPAD_KEYBOARD_TEST) $(PEN_INPUT_TEST) $(MULT
 	@"$(TOUCH_BAR_LYRICS_TEST)"
 	@"$(AUDIO_CAPTURE_PACKETIZER_TEST)"
 	@"$(WINDOW_SNAPBACK_TEST)"
-	@"$(OINK_UI_TEST)"
 	@"$(TEXT_INPUT_TEST)"
 	@"$(UPDATE_MANAGER_TEST)"
 

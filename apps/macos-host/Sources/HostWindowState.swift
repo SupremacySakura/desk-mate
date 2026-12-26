@@ -1,9 +1,16 @@
 import AppKit
-import SwiftUI
+import Combine
 
 struct DisplayChoice: Identifiable, Equatable {
     let id: UInt32
     let title: String
+}
+
+struct AvailableTransportOption: Equatable {
+    let kind: String
+    let label: String
+    let linkID: UInt64
+    let active: Bool
 }
 
 struct ActiveDisplaySessionState: Identifiable, Equatable {
@@ -33,6 +40,10 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let displayID: UInt32?
     let isLan: Bool
     let transportLabel: String
+    var transportKind: String = "usb_aoa"
+    var availableTransports: [AvailableTransportOption] = []
+    var videoEnabled: Bool = true
+    var inputEnabled: Bool = true
     let lanRttMs: Double
     let lanLossPercent: Double
     let lanFecRecovered: UInt64
@@ -191,24 +202,7 @@ final class HostWindowModel: ObservableObject {
     @Published var state = HostWindowState()
     @Published var navMode: HostWindow.NavMode = .devices
     @Published var settingsSection: OinkSettingsSection = .general
-    @Published var settingsSearchQuery: String = ""
-    @Published var scrollTargetSection: OinkSettingsSection? = nil
-    @Published var customHexDraft: String = OinkThemeStore.shared.customAccentHex
-    @Published var showDiagnostics = false
-    @Published var copiedDiagnostics = false
-    @Published var copiedFaultStopCommand = false
-    @Published var copiedFaultSummary = false
-    @Published var copiedPairingPin = false
-    @Published var copiedPairingUri = false
-    @Published var renamingDeviceID: String? = nil
-    @Published var renameDraft: String = ""
-    @Published var mirrorDraft: String = ""
-    @Published var customIdleFpsDraft: String = "60"
-    @Published var openDeviceMenuKey: String? = nil
-    @Published var hoveredDeviceMenuKey: String? = nil
-    @Published var hoveredDropdownRowID: String? = nil
-    @Published var hoveredSidebarItemID: String? = nil
+    var showDiagnostics = false
     @Published var clipboardToastMessage: String? = nil
     @Published var clipboardToastIsWarning = false
-    let topologyInteraction = TopologyInteractionModel()
 }

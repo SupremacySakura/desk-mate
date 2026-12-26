@@ -46,7 +46,7 @@ constexpr unsigned kReadTimeoutMs = 1;
 constexpr unsigned kWriteTimeoutMs = 20;
 constexpr unsigned kAsyncWriteTimeoutMs = 2000;
 constexpr std::size_t kMaxRxBufferBytes = 256U * 1024U;
-constexpr std::size_t kHostSchedulerMaxVideoUrbs = 8;
+constexpr std::size_t kHostSchedulerMaxVideoUrbs = 32;
 constexpr std::size_t kHostSchedulerMaxPendingVideoBytes = 2U * 1024U * 1024U;
 constexpr std::uint64_t kHostSchedulerMaxUnsentFrameAgeNs = 100'000'000ULL;
 constexpr std::uint32_t kUsbIpMaxBitrateKbps = 120'000U;
@@ -173,7 +173,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
 
   static constexpr std::size_t kInTransferCount = 4;
   static constexpr std::size_t kInTransferBytes = 16384;
-  static constexpr std::size_t kOutSlotCount = 8;
+  static constexpr std::size_t kOutSlotCount = 32;
   static constexpr std::size_t kMaxOutTransferBytes = 16384;
 
   struct AsyncState {
@@ -192,6 +192,7 @@ class UsbByteIo final : public deskmate::protocol::ByteIo {
 
     std::atomic<bool> write_blocked{false};
     std::atomic<bool> out_wake_needed{false};
+    std::atomic<std::uint64_t> out_complete_seq{0};
     std::atomic<bool> stop{false};
     std::atomic<bool> closed{false};
     std::atomic<bool> in_failed{false};
@@ -360,10 +361,21 @@ void update_arbiter_usb_link_id(DMBridge *bridge,
                                 std::uint64_t new_link_id);
 void notify_arbiter_usb_connected(DMBridge *bridge,
                                   const std::shared_ptr<DeviceLink> &usb_link);
+void notify_arbiter_lan_updated(DMBridge *bridge,
+                                const std::shared_ptr<DeviceLink> &lan_link);
+void set_arbiter_device_aliases(
+    DMBridge *bridge,
+    std::unordered_map<std::string, std::string> aliases_by_device_id);
+void update_arbiter_session_ready(const std::shared_ptr<DeviceLink> &link,
+                                  bool ready);
 void notify_arbiter_usb_disconnected(
     DMBridge *bridge, const std::shared_ptr<DeviceLink> &usb_link);
 void notify_arbiter_lan_disconnected(
     DMBridge *bridge, const std::shared_ptr<DeviceLink> &lan_link);
+const char *link_transport_kind(const std::shared_ptr<DeviceLink> &link) noexcept;
+const char *transport_kind_label(std::string_view kind) noexcept;
+int32_t switch_link_transport(DMBridge *bridge, std::uint64_t link_id,
+                              const std::string &target_kind);
 
 }  // namespace deskmate::macos_bridge
 
@@ -418,6 +430,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   // Guarded by bridge->lan_mutex.
   std::string arbiter_stable_key;
   std::string arbiter_device_key;
+  bool arbiter_session_ready{false};
   std::atomic<bool> lan_silenced{false};
   std::atomic<bool> usb_silenced{false};
   [[nodiscard]] bool is_link_silenced() const noexcept {
@@ -538,6 +551,7 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string cached_state{"idle"};
   std::string cached_negotiated{"none"};
   std::string cached_client_platform{"unknown"};
+  std::string cached_capability_signature;
   bool cached_input_enabled{false};
   bool cached_clipboard_sync_negotiated{false};
   deskmate::macos_bridge::UsbDeviceIdentity active_device{};
@@ -749,14 +763,26 @@ struct DMBridge {
     std::uint64_t link_id{0};
     bool is_lan{false};
     bool is_usb_ip{false};
+    bool session_ready{false};
     std::string stable_key;
     std::string arbiter_key;
     std::string canonical_name;
     std::string raw_id_token;
+    std::string client_platform;
+    std::string capability_signature;
+  };
+  enum class ManualTransportPreference : std::uint8_t {
+    Auto = 0,
+    UsbAoa = 1,
+    UsbIp = 2,
+    Lan = 3,
   };
   deskmate::lan::DeviceTransportArbiter transport_arbiter;
+  std::unordered_map<std::string, ManualTransportPreference>
+      manual_transport_prefs;
   std::unordered_map<std::string, std::string> arbiter_usb_to_lan_bindings;
   std::unordered_map<std::string, std::string> arbiter_lan_to_usb_bindings;
+  std::unordered_map<std::string, std::string> arbiter_device_aliases;
   std::unordered_map<std::uint64_t, ArbiterLinkRecord>
       arbiter_records_by_link_id;
   std::unordered_map<std::string, std::unordered_set<std::uint64_t>>

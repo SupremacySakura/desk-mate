@@ -73,7 +73,7 @@ enum class UsbLinkSpeed : std::uint8_t {
 };
 
 inline constexpr std::size_t kSafeOutSlotCount = 8U;
-inline constexpr std::size_t kMaxOutSlotCount = 12U;
+inline constexpr std::size_t kMaxOutSlotCount = 32U;
 
 [[nodiscard]] inline const char* usb_link_speed_label(
     UsbLinkSpeed speed) noexcept {
@@ -240,6 +240,12 @@ class LibusbBulkTransport final : public LinkTransport {
   void drain_rx() override;
   void set_stream_fps(int fps) override;
   [[nodiscard]] bool consume_write_blocked() noexcept override;
+  void set_lan_silenced(bool silenced) override {
+    silenced_.store(silenced, std::memory_order_release);
+  }
+  [[nodiscard]] bool is_lan_silenced() const override {
+    return silenced_.load(std::memory_order_acquire);
+  }
 
  private:
   struct OutSlot {
@@ -284,6 +290,8 @@ class LibusbBulkTransport final : public LinkTransport {
   // write_blocked_ (consumed by the link worker) this flag is only cleared by
   // the OUT completion handler, so a slot retiring always wakes the sender.
   std::atomic<bool> out_wake_needed_{false};
+  std::atomic<std::uint64_t> out_complete_seq_{0};
+  std::atomic<bool> silenced_{false};
   std::atomic<std::uint64_t> rx_bytes_{0};
   std::atomic<std::uint64_t> tx_bytes_{0};
   std::atomic<std::uint64_t> bulk_errors_{0};

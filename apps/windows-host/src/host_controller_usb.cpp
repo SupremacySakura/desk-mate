@@ -704,6 +704,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
   auto next_metric_tick = std::chrono::steady_clock::now();
   std::uint64_t handshake_rx_baseline = ch->session->rx_bytes();
   std::optional<deskmate::protocol::SessionState> last_logged_session_state;
+  auto last_observed_peer_platform =
+      deskmate::protocol::ClientPlatform::Unknown;
   std::string last_logged_state;
   bool logged_first_rx = false;
   bool logged_first_frame = false;
@@ -872,6 +874,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       }
       handshake_rx_baseline = ch->session->rx_bytes();
       last_logged_session_state.reset();
+      last_observed_peer_platform =
+          deskmate::protocol::ClientPlatform::Unknown;
       last_logged_state.clear();
       logged_first_rx = false;
       logged_first_frame = false;
@@ -962,6 +966,61 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     }
 
     ch->session->pump();
+
+    // Immediately re-run cross-link arbitration once ClientHello reveals the
+    // authoritative peer platform (e.g. TLS LAN connects with Unknown before
+    // ClientHello arrives). Covers both USB and LAN arrival orders.
+    const auto cur_peer_platform = ch->session->peer_platform();
+    std::string cur_cap_sig;
+    if (const auto& peer_caps = ch->session->peer_capabilities();
+        peer_caps.has_value() && !peer_caps->resolutions.empty()) {
+      std::vector<std::string> res_tokens;
+      res_tokens.reserve(peer_caps->resolutions.size());
+      for (const auto& res : peer_caps->resolutions) {
+        res_tokens.push_back(std::to_string(res.width) + "x" +
+                             std::to_string(res.height) + "@" +
+                             std::to_string(res.refresh_hz));
+      }
+      std::sort(res_tokens.begin(), res_tokens.end());
+      res_tokens.erase(std::unique(res_tokens.begin(), res_tokens.end()),
+                       res_tokens.end());
+      for (std::size_t ri = 0; ri < res_tokens.size(); ++ri) {
+        if (ri > 0) {
+          cur_cap_sig.push_back(',');
+        }
+        cur_cap_sig += res_tokens[ri];
+      }
+    }
+    bool arbiter_meta_changed = false;
+    if (cur_peer_platform != last_observed_peer_platform) {
+      const bool became_known =
+          (cur_peer_platform != deskmate::protocol::ClientPlatform::Unknown);
+      last_observed_peer_platform = cur_peer_platform;
+      if (became_known) {
+        {
+          std::lock_guard lock(mutex_);
+          ch->arbiter_peer_platform = cur_peer_platform;
+        }
+        arbiter_meta_changed = true;
+      }
+    }
+    if (!cur_cap_sig.empty()) {
+      bool sig_updated = false;
+      {
+        std::lock_guard lock(mutex_);
+        if (ch->arbiter_capability_signature != cur_cap_sig) {
+          ch->arbiter_capability_signature = std::move(cur_cap_sig);
+          sig_updated = true;
+        }
+      }
+      if (sig_updated &&
+          cur_peer_platform != deskmate::protocol::ClientPlatform::Unknown) {
+        arbiter_meta_changed = true;
+      }
+    }
+    if (arbiter_meta_changed) {
+      sync_lan_silence_states();
+    }
 
     const auto cur_session_state = ch->session->state();
     const bool state_changed = !last_logged_session_state.has_value() ||
@@ -1107,6 +1166,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         }
         handshake_rx_baseline = ch->session->rx_bytes();
         last_logged_session_state.reset();
+        last_observed_peer_platform =
+            deskmate::protocol::ClientPlatform::Unknown;
         last_logged_state.clear();
         logged_first_rx = false;
         logged_first_frame = false;
@@ -1461,6 +1522,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
         ch->injector != nullptr) {
       auto can_inject_now = [&]() -> bool {
         return allow_input_.load(std::memory_order_acquire) &&
+               ch->input_enabled.load(std::memory_order_acquire) &&
                !screen_locked_.load(std::memory_order_acquire) &&
                !ch->session->is_lan_silenced() &&
                ch->session->lan_silence_generation() == batch_silence_gen &&
@@ -1498,7 +1560,9 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       };
       const auto tb_batch = ch->session->take_touch_bar_messages();
       TouchBarLinkPolicy tb_policy{};
-      tb_policy.allow_input = allow_input_.load(std::memory_order_acquire);
+      tb_policy.allow_input =
+          allow_input_.load(std::memory_order_acquire) &&
+          ch->input_enabled.load(std::memory_order_acquire);
       tb_policy.allow_clipboard_write =
           clipboard_sync_enabled_.load(std::memory_order_acquire);
       tb_policy.screen_locked =
@@ -1662,6 +1726,8 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     {
       const bool tick_allowed =
           allow_input_.load(std::memory_order_acquire) &&
+          ch->input_enabled.load(std::memory_order_acquire) &&
+          !ch->session->is_lan_silenced() &&
           !screen_locked_.load(std::memory_order_acquire) &&
           ch->session->input_requested();
       if (tick_allowed && ch->injector != nullptr) {

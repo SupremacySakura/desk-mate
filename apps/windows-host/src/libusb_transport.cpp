@@ -1,7 +1,3 @@
-#include "libusb_aoa_internal.hpp"
-
-#if DESKMATE_HAVE_LIBUSB
-
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,9 +5,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
 #include <windows.h>
 #include <avrt.h>
 #endif
+
+#include "libusb_aoa_internal.hpp"
+
+#if DESKMATE_HAVE_LIBUSB
 
 #include <algorithm>
 #include <chrono>
@@ -328,11 +329,11 @@ void LibusbBulkTransport::handle_out_complete(libusb_transfer* transfer) {
       break;
   }
   slot->busy.store(false, std::memory_order_release);
+  out_complete_seq_.fetch_add(1, std::memory_order_acq_rel);
   // A queued frame was refused for lack of a free URB; now that one retired,
-  // wake the link worker instead of letting it poll every 1 ms. Use the
-  // dedicated flag: write_blocked_ is consumed by consume_write_blocked() on
-  // the worker thread, so testing it here would always see false.
-  if (out_wake_needed_.exchange(false, std::memory_order_acq_rel)) {
+  // wake the link worker instead of letting it poll every 1 ms.
+  if (out_wake_needed_.exchange(false, std::memory_order_acq_rel) ||
+      write_blocked_.load(std::memory_order_acquire)) {
     notify_rx();
   }
 }
@@ -370,7 +371,7 @@ void LibusbBulkTransport::event_loop() {
     }
     timeval tv{};
     tv.tv_sec = 0;
-    tv.tv_usec = 50'000;
+    tv.tv_usec = 5'000;
     const int rc =
         libusb_handle_events_timeout_completed(context_, &tv, nullptr);
     if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_INTERRUPTED &&
@@ -545,29 +546,36 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
       select_bulk_out_chunk_bytes(source.size(), kMaxOutTransferBytes);
   // Find a free slot; the whole point of the pool is that a submit never
   // blocks the pump thread waiting for the previous URB to retire.
-  // Arm the wake flag *before* scanning: a completion that races with this
-  // write either frees a slot we then take, or sees the flag and notifies.
-  out_wake_needed_.store(true, std::memory_order_release);
+  // Re-check out_complete_seq_ once on contention so a completion racing with
+  // the scan retries immediately instead of sleeping on a coalesced wakeup.
   const std::size_t slot_limit = std::clamp(
       active_out_slots_.load(std::memory_order_acquire), kSafeOutSlotCount,
       kMaxOutSlotCount);
   OutSlot* slot = nullptr;
-  for (std::size_t i = 0; i < slot_limit; ++i) {
-    auto& candidate = out_slots_[i];
-    if (candidate.transfer == nullptr) {
-      continue;
+  for (int attempt = 0; attempt < 2 && slot == nullptr; ++attempt) {
+    const std::uint64_t seq_before =
+        out_complete_seq_.load(std::memory_order_acquire);
+    for (std::size_t i = 0; i < slot_limit; ++i) {
+      auto& candidate = out_slots_[i];
+      if (candidate.transfer == nullptr) {
+        continue;
+      }
+      bool expected = false;
+      if (candidate.busy.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel)) {
+        slot = &candidate;
+        break;
+      }
     }
-    bool expected = false;
-    if (candidate.busy.compare_exchange_strong(
-            expected, true, std::memory_order_acq_rel)) {
-      slot = &candidate;
-      break;
+    if (slot == nullptr) {
+      out_wake_needed_.store(true, std::memory_order_release);
+      if (out_complete_seq_.load(std::memory_order_acquire) != seq_before) {
+        continue;
+      }
+      usb_blocked_count_.fetch_add(1, std::memory_order_relaxed);
+      write_blocked_.store(true, std::memory_order_release);
+      return {deskmate::protocol::IoStatus::WouldBlock, 0};
     }
-  }
-  if (slot == nullptr) {
-    usb_blocked_count_.fetch_add(1, std::memory_order_relaxed);
-    write_blocked_.store(true, std::memory_order_relaxed);
-    return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
   out_wake_needed_.store(false, std::memory_order_release);
   std::memcpy(slot->buffer.data(), source.data(), chunk);
@@ -588,14 +596,17 @@ deskmate::protocol::IoResult LibusbBulkTransport::write(
     slot->busy.store(false, std::memory_order_release);
     out_wake_needed_.store(true, std::memory_order_release);
     report_error("bulk OUT submit failed: " + detail::libusb_text(rc));
-    bulk_errors_.fetch_add(1, std::memory_order_relaxed);
-    write_blocked_.store(true, std::memory_order_relaxed);
+    write_blocked_.store(true, std::memory_order_release);
     if (rc == LIBUSB_ERROR_NO_DEVICE) {
+      bulk_errors_.fetch_add(1, std::memory_order_relaxed);
       closed_.store(true, std::memory_order_release);
       notify_rx();
       return {deskmate::protocol::IoStatus::Closed, 0};
     }
-    trigger_out_slot_fallback();
+    if (rc != LIBUSB_ERROR_NO_MEM && rc != LIBUSB_ERROR_BUSY) {
+      bulk_errors_.fetch_add(1, std::memory_order_relaxed);
+      trigger_out_slot_fallback();
+    }
     return {deskmate::protocol::IoStatus::WouldBlock, 0};
   }
   return {deskmate::protocol::IoStatus::Ok, chunk};

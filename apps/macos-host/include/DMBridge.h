@@ -260,6 +260,12 @@ char *dm_bridge_snapshot(DMBridge *bridge);
 void dm_bridge_set_blocked_devices(DMBridge *bridge,
                                    const char *const *device_ids,
                                    int32_t count);
+/* Syncs persisted display aliases (e.g. custom names from PairedDeviceStore) for device_ids
+   so cross-transport arbitration can match USB devices with generic USB product strings (like "HDC Device"). */
+void dm_bridge_set_device_aliases(DMBridge *bridge,
+                                  const char *const *device_ids,
+                                  const char *const *alias_names,
+                                  int32_t count);
 /* Controls whether newly plugged USB devices automatically trigger AOA handshake. */
 void dm_bridge_set_auto_connect_on_plug(DMBridge *bridge, int32_t enabled);
 /* Updates the list of device IDs that require manual connect instead of auto AOA handshake. */
@@ -337,6 +343,11 @@ int32_t dm_bridge_current_link_intent_for_link(DMBridge *bridge,
                                                uint64_t *generation_out);
 /* Returns 1 if link_id is a LAN link currently silenced by USB priority takeover, 0 otherwise. */
 int32_t dm_bridge_is_lan_silenced_for_link(DMBridge *bridge, uint64_t link_id);
+/* Manually switches the active transport for the device owning `link_id`.
+   `target_transport`: "usb_aoa", "usb_ip", "lan", or "auto" (reset to priority).
+   Returns 0 on success, -1 on invalid arg/missing link, -2 if target transport is offline. */
+int32_t dm_bridge_switch_link_transport(DMBridge *bridge, uint64_t link_id,
+                                        const char *target_transport);
 /* Returns the monotonic arbiter generation for link_id (0 if missing). */
 uint64_t dm_bridge_arbiter_generation_for_link(DMBridge *bridge, uint64_t link_id);
 /* Returns 1 if link_id is not silenced and its current arbiter generation matches `generation`. */

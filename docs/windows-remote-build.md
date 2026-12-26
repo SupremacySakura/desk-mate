@@ -6,34 +6,46 @@ Windows 产物必须在 Windows 上编译（`build-portable.ps1` 依赖 `llvm-mi
 
 ---
 
-## 1. 构建机信息（2026-11-27 实测）
+## 1. 构建机信息（2026-12-26 双轨实测）
 
 | 项 | 值 |
 | --- | --- |
-| 局域网地址 | `192.168.43.4`，SSH 端口 `22` |
-| 登录用户 | `Administrator` |
 | 主机名 | `PC-20261122RWRQ` |
-| 操作系统 | Windows `10.0.26300.9457` |
+| 操作系统 | Windows `10.0.26300.0` |
+| 局域网 WLAN（推荐） | `192.168.101.76`，SSH 端口 `22`（历史热点旧 IP 为 `192.168.43.4`） |
+| Tailscale 地址 | `100.65.120.57`（同一 ED25519 主机指纹 `SHA256:pycFYp5oTqIXZJiNOORGvKNoAet3gc3WAeTfj3E5elY`） |
+| 登录用户 | `Administrator` |
 | 默认 Shell | PowerShell `7.7.0`（`cmd.exe` 亦可用） |
-| 认证方式 | **已配置公钥免密**，`ssh -o BatchMode=yes` 可直接登录 |
-| 仓库所在 Mac | 局域网 `192.168.43.5` |
+| 认证方式 | **已配置公钥免密**（`~/.ssh/windows_ed25519`），`ssh -o BatchMode=yes` 可直接登录 |
+| 仓库所在 Mac | 局域网 `192.168.101.100`（`en1`） |
 
 **不需要密码。** 若某次提示要密码，说明构建机的 `administrators_authorized_keys` 丢了公钥，按第 6 节恢复。
 
-### 远程工具链（路径固定，勿随意改动）
+### 远程工具链（双轨共存，路径固定勿随意改动）
+
+> 现有 `build-portable.ps1` 继续使用 **llvm-mingw + Rust gnullvm**；新建的 `desktop/`（GPUI 0.3.0）使用 **VS 2022 Build Tools MSVC + Windows SDK + Rust MSVC**。两套工具链完全隔离共存。
 
 | 用途 | 路径 / 版本 |
 | --- | --- |
-| C/C++ 编译器 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\clang.exe`（clang 23.1.6） |
-| C++ 编译器 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\clang++.exe` |
-| 静态库工具 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\llvm-ar.exe` |
-| 资源编译 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\llvm-windres.exe`（LLVM 23.1.6） |
-| Rust 工具链 | `rustup` + `x86_64-pc-windows-gnullvm` target（用于静态编译 `desktop-core`；`CARGO_TARGET_DIR` 固定位于 `C:\dm\buildwork\cargo-target`，源码树外） |
+| **轨道 A（现有 `build-portable.ps1`）** | |
+| C/C++ 编译器 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\clang.exe` / `clang++.exe`（clang 23.1.6） |
+| 静态库 / 资源工具 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\llvm-ar.exe` / `llvm-windres.exe` |
+| Rust 默认工具链 | `stable-x86_64-pc-windows-gnullvm`（active, default；`CARGO_TARGET_DIR=C:\dm\buildwork\cargo-target`） |
+| **轨道 B（`desktop/` GPUI 0.3.0 + C++20 shim）** | |
+| VS Build Tools | `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`（`vcvars64.bat` 位于 `VC\Auxiliary\Build\`） |
+| MSVC `cl.exe` / `link.exe` | `VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\`（MSVC `19.44.35230.0`） |
+| Windows 11 SDK / `fxc.exe` | `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe` |
+| CMake / Ninja | `cmake 3.31.6-msvc6` / `ninja 1.12.1`（随 VS 组件安装，`vcvars64.bat` 自动加入 PATH） |
+| Rust MSVC 工具链 | `stable-x86_64-pc-windows-msvc`（`rustc 1.101.0`，已安装 `clippy` 组件） |
+| **共享资产与目录** | |
 | libusb 源码树 | `C:\dm\libusb-1.0.30\libusb\core.c` |
+| libwdi 源码树 | `C:\dm\libwdi-1.5.1\libwdi\libwdi.c` |
 | 解包源码目录 | `C:\dm\src\`（每次全删重建） |
-| 编译中间产物 | `C:\dm\buildwork\`（**必须在源码树外**） |
+| 编译中间产物 | `C:\dm\buildwork\`（**必须在源码树外**；GPUI POC 使用 `C:\dm\buildwork\gpui-poc-target` 与 `C:\dm\buildwork\win-shim-lib`） |
 | 上传的源码包 | `C:\Users\Administrator\dm-src.zip` |
 | 产物校验脚本 | `C:\Users\Administrator\verify-win.ps1` |
+
+> 远程机 C 盘剩余约 `183 GB`，可直连 `crates.io`（HTTP 200）。注意 OpenSSH 非交互会话中 `winget.exe` 可能报 `Access is denied`，如需升级 VS 组件请直接下载微软签名的 `vs_buildtools.exe` 静默执行。
 
 远程已装 `bsdtar 3.8.8`，可直接 `tar -xf` 解 zip。
 
@@ -148,6 +160,31 @@ launch=running_after_8s
 ---
 
 ## 6. 故障恢复
+
+### `kex_exchange_identification: Connection closed by remote host`（旧 IP 被 TUN 代理劫持）
+
+若本机开启了 TUN 模式代理（如 `utun5` / `198.18.0.1`），访问历史旧 IP `192.168.43.4` 会被路由到代理接口并直接断开。排查步骤：
+
+```bash
+route -n get 192.168.43.4          # 若 interface 为 utun* 说明走了代理
+ssh-keygen -lf ~/.ssh/known_hosts  # 比对同一 ED25519 主机指纹寻找当前 WLAN/Tailscale IP
+tailscale status                   # 查看 pc-20261122rwrq 实时 Tailscale IP（当前 100.65.120.57）
+```
+
+确认最新 WLAN IP（当前实测 `192.168.101.76`）后，可通过环境变量覆盖 `build-windows-remote.sh`：
+
+```bash
+DM_WIN_HOST=Administrator@192.168.101.76 bash scripts/build-windows-remote.sh --verify
+```
+
+### SSH 卡死在 `debug1: Next authentication method: publickey`
+
+当 macOS 的 `SSH_AUTH_SOCK`（launchd agent）响应阻塞时，直连指定私钥也会卡在 agent 查询阶段。追加 `-o IdentityAgent=none` 即可绕过并秒级完成认证：
+
+```bash
+ssh -n -i ~/.ssh/windows_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none \
+  -o BatchMode=yes Administrator@192.168.101.76 hostname
+```
 
 ### 提示要密码 / 公钥失效
 

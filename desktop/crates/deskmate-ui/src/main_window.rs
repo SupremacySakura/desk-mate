@@ -1,0 +1,997 @@
+use crate::add_device_pane::render_add_device_canvas;
+use crate::context_menu::{estimate_context_menu_height, render_device_context_menu};
+use crate::settings_pane::render_settings_pane;
+use crate::sidebar::render_sidebar;
+use crate::text_input::StudioTextInput;
+use crate::topology_canvas::{render_topology_stage, DragSession, TopologyCallbacks, GHOST_DISPLAY_ID};
+use deskmate_app::{AppState, DisplayPosition, NavMode, SettingsSection, TopologyState};
+use deskmate_ui_kit::{
+    flat_action_button, glyph, mono_font_family, oink_brand_logo, primary_button,
+    sidebar_toggle_icon, Palette, Radii, Tone,
+};
+use gpui::{
+    div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, App, Bounds, Context,
+    Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, SharedString, Window,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+pub type WindowActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type BackendCommandCallback = Rc<dyn Fn(&str, &str)>;
+pub type ApplyLayoutCallback = Rc<dyn Fn(&deskmate_app::TopologyState)>;
+
+pub struct MainWindowCallbacks {
+    pub on_toggle_perf_panel: WindowActionCallback,
+    pub on_hide_to_tray: WindowActionCallback,
+    pub on_exec_command: BackendCommandCallback,
+    pub on_apply_layout: ApplyLayoutCallback,
+}
+
+/// 1:1 `HostWindow` from `apps/macos-host/Sources/HostWindow.swift`:
+/// - `44px` fused top bar with `72px` macOS traffic-light safe area
+/// - 3-state left sidebar (`226px` expanded / `62px` collapsed) + fixed footer
+/// - Full Oink `well` stage right pane (`.devices` topology, `.add` QR card, `.settings` 10-section detail)
+pub struct StudioMainWindow {
+    state: Entity<AppState>,
+    search_input: Entity<StudioTextInput>,
+    hex_input: Entity<StudioTextInput>,
+    rename_input: Entity<StudioTextInput>,
+    callbacks: MainWindowCallbacks,
+    drag_state: Option<DragSession>,
+    canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    ctx_menu_pos: Rc<RefCell<Option<Point<Pixels>>>>,
+    settings_scroll_handle: ScrollHandle,
+    scroll_spy_suppress_until: Option<Instant>,
+    scroll_spy_scheduled: bool,
+}
+
+impl StudioMainWindow {
+    pub fn new(
+        state: Entity<AppState>,
+        callbacks: MainWindowCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (palette, initial_hex) = {
+            let s = state.read(cx);
+            (
+                Palette::resolve(s.is_dark(), s.accent_preset, s.active_accent_hex()),
+                s.custom_hex_draft.clone(),
+            )
+        };
+
+        let search_input = cx.new(|cx| {
+            let mut input = StudioTextInput::new("", "搜索设置", cx)
+                .with_borderless(true)
+                .with_compact(true);
+            input.set_palette(palette);
+            input
+        });
+        let hex_input = cx.new(|cx| {
+            let mut input = StudioTextInput::new(initial_hex, "#F5B82E", cx).with_compact(true);
+            input.set_palette(palette);
+            input
+        });
+        let rename_input = cx.new(|cx| {
+            let mut input = StudioTextInput::new("", "输入设备名称", cx).with_compact(true);
+            input.set_palette(palette);
+            input
+        });
+
+        // Follow system light/dark appearance automatically.
+        let state_for_appearance = state.clone();
+        cx.observe_window_appearance(window, move |_this, window, cx| {
+            let sys_dark = matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            state_for_appearance.update(cx, |s, cx| {
+                s.system_is_dark = sys_dark;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        cx.observe(&state, |this, state, cx| {
+            let (p, rename_target, rename_draft) = {
+                let s = state.read(cx);
+                (
+                    Palette::resolve(s.is_dark(), s.accent_preset, s.active_accent_hex()),
+                    s.renaming_device_id.clone(),
+                    s.rename_draft.clone(),
+                )
+            };
+            this.search_input.update(cx, |i, cx| {
+                i.set_palette(p);
+                cx.notify();
+            });
+            this.hex_input.update(cx, |i, cx| {
+                i.set_palette(p);
+                cx.notify();
+            });
+            this.rename_input.update(cx, |i, cx| {
+                i.set_palette(p);
+                if rename_target.is_some() && i.content().is_empty() && !rename_draft.is_empty() {
+                    i.set_content(rename_draft, cx);
+                }
+                cx.notify();
+            });
+            cx.notify();
+        })
+        .detach();
+
+        // Real-time Chinese IME search filtering in Settings sidebar; reset scroll to top on query change.
+        let scroll_for_search = ScrollHandle::new();
+        let scroll_search_cb = scroll_for_search.clone();
+        cx.observe(&search_input, move |this, input, cx| {
+            let query = input.read(cx).content().to_string();
+            let changed = this.state.update(cx, |s, cx| {
+                if s.settings_search_query != query {
+                    s.settings_search_query = query;
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                scroll_search_cb.set_offset(point(px(0.0), px(0.0)));
+            }
+        })
+        .detach();
+
+        Self {
+            state,
+            search_input,
+            hex_input,
+            rename_input,
+            callbacks,
+            drag_state: None,
+            canvas_bounds: Rc::new(RefCell::new(None)),
+            ctx_menu_pos: Rc::new(RefCell::new(None)),
+            settings_scroll_handle: scroll_for_search,
+            scroll_spy_suppress_until: None,
+            scroll_spy_scheduled: false,
+        }
+    }
+
+    /// Switches to `NavMode::Settings` (if needed), updates active section highlight, and
+    /// scrolls the right-hand settings pane so `section` lands cleanly at the top.
+    pub fn jump_to_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        let target_idx = self.state.update(cx, |s, cx| {
+            if !section.matches(&s.settings_search_query) {
+                s.settings_search_query.clear();
+            }
+            s.settings_section = section;
+            s.nav_mode = NavMode::Settings;
+            let visible = SettingsSection::filtered(&s.settings_search_query);
+            let idx = visible.iter().position(|item| *item == section).unwrap_or(0);
+            cx.notify();
+            idx
+        });
+        if !self.search_input.read(cx).content().is_empty()
+            && self.state.read(cx).settings_search_query.is_empty()
+        {
+            self.search_input.update(cx, |i, cx| i.set_content("", cx));
+        }
+        // Prevent ScrollSpy from snapping sidebar highlight back during programmatic jump.
+        self.scroll_spy_suppress_until = Some(Instant::now() + Duration::from_millis(350));
+        self.settings_scroll_handle.scroll_to_top_of_item(target_idx);
+        cx.notify();
+    }
+
+    /// Synchronizes left sidebar Settings highlight with the current right-pane scroll offset.
+    pub fn sync_settings_scroll_spy(&mut self, cx: &mut Context<Self>) -> SettingsSection {
+        let current = self.state.read(cx).settings_section;
+        if let Some(until) = self.scroll_spy_suppress_until {
+            if Instant::now() < until {
+                return current;
+            }
+            self.scroll_spy_suppress_until = None;
+        }
+        let visible = SettingsSection::filtered(&self.state.read(cx).settings_search_query);
+        if visible.is_empty() {
+            return current;
+        }
+        let viewport = self.settings_scroll_handle.bounds();
+        let max_scroll = f32::from(self.settings_scroll_handle.max_offset().y).max(0.0);
+        let cur_scroll = (-f32::from(self.settings_scroll_handle.offset().y)).max(0.0);
+
+        let matched = if max_scroll > 10.0 && cur_scroll >= max_scroll - 12.0 {
+            *visible.last().unwrap()
+        } else {
+            let mut active = visible[0];
+            for (idx, sec) in visible.iter().enumerate() {
+                if let Some(item_b) = self.settings_scroll_handle.bounds_for_item(idx) {
+                    let rel_top = f32::from(item_b.origin.y - viewport.origin.y);
+                    if rel_top <= cur_scroll + 44.0 {
+                        active = *sec;
+                    }
+                }
+            }
+            active
+        };
+
+        if matched != current {
+            self.state.update(cx, |s, cx| {
+                s.settings_section = matched;
+                cx.notify();
+            });
+        }
+        matched
+    }
+
+    /// Moves the settings scroll container to `offset_y` (negative scrolls down) and runs ScrollSpy.
+    pub fn test_scroll_spy_at(&mut self, offset_y: f32, cx: &mut Context<Self>) -> SettingsSection {
+        self.scroll_spy_suppress_until = None;
+        self.settings_scroll_handle.set_offset(point(px(0.0), px(offset_y)));
+        self.sync_settings_scroll_spy(cx)
+    }
+
+    /// Schedules a single next-frame ScrollSpy sync after a wheel/trackpad scroll event.
+    fn schedule_scroll_spy(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_spy_scheduled {
+            return;
+        }
+        self.scroll_spy_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(24))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.scroll_spy_scheduled = false;
+                view.sync_settings_scroll_spy(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Current vertical scroll offset of the right-hand settings pane (`<= 0.0` when scrolled down).
+    pub fn settings_scroll_offset_y(&self) -> f32 {
+        f32::from(self.settings_scroll_handle.offset().y)
+    }
+
+    /// Last measured topology stage bounds `(width, height)`.
+    pub fn topology_viewport_size(&self) -> Option<(f32, f32)> {
+        (*self.canvas_bounds.borrow())
+            .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+    }
+}
+
+impl Render for StudioMainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.state.read(cx).clone();
+        let p = Palette::resolve(s.is_dark(), s.accent_preset, s.active_accent_hex());
+        let sidebar_collapsed = s.sidebar_collapsed && s.nav_mode == NavMode::Devices;
+        let sidebar_w = if sidebar_collapsed { 62.0 } else { 226.0 };
+        let vp_size = window.viewport_size();
+        let win_w = f32::from(vp_size.width);
+        let win_h = f32::from(vp_size.height);
+
+        let state_entity = self.state.clone();
+        let ctx_device = s
+            .context_menu_device_id
+            .as_deref()
+            .and_then(|id| s.devices.iter().find(|d| d.id == id))
+            .cloned();
+
+        let st_dismiss = self.state.clone();
+        let on_perf_ctx = self.callbacks.on_toggle_perf_panel.clone();
+        let on_perf_set = self.callbacks.on_toggle_perf_panel.clone();
+        let view_for_section = cx.entity().clone();
+        let on_select_section = Rc::new(move |section, _w: &mut Window, cx: &mut App| {
+            view_for_section.update(cx, |this, cx| {
+                this.jump_to_settings_section(section, cx);
+            });
+        });
+        let nav_key = match s.nav_mode {
+            NavMode::Devices => 0usize,
+            NavMode::Add => 1usize,
+            NavMode::Settings => 2usize,
+        };
+        let view_for_spy = cx.entity().clone();
+        let on_scroll_spy = Rc::new(move |_w: &mut Window, cx: &mut App| {
+            view_for_spy.update(cx, |this, cx| {
+                this.schedule_scroll_spy(cx);
+            });
+        });
+        let right_pane_content = match s.nav_mode {
+            NavMode::Devices => self.render_home_canvas_pane(&p, &s, cx),
+            NavMode::Add => {
+                render_add_device_canvas(&p, &s, state_entity.clone()).into_any_element()
+            }
+            NavMode::Settings => render_settings_pane(
+                &p,
+                &s,
+                state_entity.clone(),
+                self.hex_input.clone(),
+                &self.settings_scroll_handle,
+                on_scroll_spy,
+                move |w, cx| on_perf_set(w, cx),
+                Rc::clone(&self.callbacks.on_exec_command),
+            )
+            .into_any_element(),
+        };
+        let right_pane = if s.reduced_motion {
+            div()
+                .size_full()
+                .child(right_pane_content)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .child(right_pane_content)
+                .with_animation(
+                    ("oink-pane-fade", nav_key),
+                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(0.65 + 0.35 * delta),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("oink-main-window")
+            .size_full()
+            .bg(p.surface)
+            .text_color(p.text)
+            .flex()
+            .flex_col()
+            .relative()
+            .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                st_dismiss.update(cx, |st, cx| {
+                    if st.context_menu_device_id.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            })
+            // 1. 44px Fused Top Bar (`oinkTopBar`)
+            .child(self.render_top_bar(&p, &s, cx))
+            // 2. Body: Left Sidebar + Right Main Pane
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .child(render_sidebar(
+                        &p,
+                        &s,
+                        state_entity.clone(),
+                        self.search_input.clone(),
+                        self.rename_input.clone(),
+                        sidebar_collapsed,
+                        Rc::clone(&self.callbacks.on_exec_command),
+                        on_select_section,
+                        Rc::clone(&self.ctx_menu_pos),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .h_full()
+                            .pt(px(4.0))
+                            .pl(px(8.0))
+                            .pr(px(14.0))
+                            .pb(px(14.0))
+                            .overflow_hidden()
+                            .child(right_pane),
+                    ),
+            )
+            // 3. Right-click Oink segmented context popover with smart 4-way collision avoidance
+            .when_some(ctx_device, |root, dev| {
+                let raw_pos = *self.ctx_menu_pos.borrow();
+                let (rx, ry) = raw_pos
+                    .map(|pt| (f32::from(pt.x), f32::from(pt.y)))
+                    .unwrap_or((sidebar_w + 10.0, 110.0));
+                let est_h = estimate_context_menu_height(&dev);
+                let max_menu_h = (win_h - 56.0).max(200.0);
+                let menu_h = est_h.min(max_menu_h);
+                let menu_x = if rx + 232.0 > win_w - 12.0 {
+                    (rx - 224.0).max(8.0)
+                } else {
+                    rx.clamp(8.0, (win_w - 236.0).max(8.0))
+                };
+                let menu_y = if ry + menu_h <= win_h - 12.0 {
+                    ry.max(48.0)
+                } else if ry - menu_h >= 48.0 {
+                    ry - menu_h
+                } else {
+                    (win_h - menu_h - 12.0).max(48.0)
+                };
+                root.child(
+                    div()
+                        .id("oink-ctx-menu-wrap")
+                        .absolute()
+                        .left(px(menu_x))
+                        .top(px(menu_y))
+                        .max_h(px(max_menu_h))
+                        .overflow_y_scroll()
+                        .child(render_device_context_menu(
+                            &p,
+                            state_entity.clone(),
+                            &dev,
+                            move |w, cx| on_perf_ctx(w, cx),
+                            Rc::clone(&self.callbacks.on_exec_command),
+                        )),
+                )
+            })
+            // 4. Floating toast pill centered horizontally inside right workspace (with subtle slide-up)
+            .when_some(s.toast_message.clone(), |root, msg| {
+                let st_toast = self.state.clone();
+                let base_bottom = if s.nav_mode == NavMode::Devices {
+                    58.0_f32
+                } else {
+                    22.0_f32
+                };
+                let toast_pill = div()
+                    .id("oink-toast-pill")
+                    .px(px(14.0))
+                    .py(px(7.5))
+                    .rounded(Radii::PILL)
+                    .bg(p.pop)
+                    .border_1()
+                    .border_color(p.line2)
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(move |_, _w, cx| {
+                        st_toast.update(cx, |st, cx| {
+                            st.toast_message = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(div().size(px(6.0)).rounded(Radii::PILL).bg(p.success))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(msg.clone()),
+                    );
+
+                let toast_key = SharedString::from(format!("toast-{msg}"));
+                let wrapper = div()
+                    .absolute()
+                    .left(px(sidebar_w))
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(toast_pill);
+
+                root.child(if s.reduced_motion {
+                    wrapper.bottom(px(base_bottom)).into_any_element()
+                } else {
+                    wrapper
+                        .with_animation(
+                            toast_key,
+                            Animation::new(Duration::from_millis(200))
+                                .with_easing(ease_out_quint()),
+                            move |el, t| {
+                                el.bottom(px(base_bottom - 6.0 * (1.0 - t))).opacity(t)
+                            },
+                        )
+                        .into_any_element()
+                })
+            })
+    }
+}
+
+impl StudioMainWindow {
+    fn render_top_bar(&self, p: &Palette, s: &AppState, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_bg = p.hover;
+        let perf_active = s.floating_panel_open;
+        let st_collapse = self.state.clone();
+        let st_back = self.state.clone();
+        let view_upd = cx.entity().clone();
+        let on_toggle_perf = self.callbacks.on_toggle_perf_panel.clone();
+
+        div()
+            .id("oink-topbar")
+            .w_full()
+            .h(px(44.0))
+            .pr(px(14.0))
+            .bg(p.surface)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            // Native macOS traffic-light safe zone (72px); normal 14px margin on Windows/Linux.
+            .child(div().w(px(if cfg!(target_os = "macos") { 72.0 } else { 14.0 })).h(px(1.0)))
+            // Left controls
+            .child(if s.nav_mode == NavMode::Devices {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("topbar-collapse")
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                                cx.stop_propagation();
+                                st_collapse.update(cx, |st, cx| {
+                                    st.sidebar_collapsed = !st.sidebar_collapsed;
+                                    st.sync_config_fields();
+                                    cx.notify();
+                                });
+                            })
+                            .child(sidebar_toggle_icon(14.0, p.text2)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(oink_brand_logo(17.0, p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("桌伴副屏"),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("topbar-back")
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                                cx.stop_propagation();
+                                st_back.update(cx, |st, cx| {
+                                    st.nav_mode = NavMode::Devices;
+                                    cx.notify();
+                                });
+                            })
+                            .child(glyph("back", px(12.5), p.text))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child("返回"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(if s.nav_mode == NavMode::Add {
+                                "添加设备"
+                            } else {
+                                "设置"
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .child(div().flex_1())
+            // Optional global update pill (`v2.2.0`)
+            .when_some(s.update_available_version.clone(), |bar, ver| {
+                bar.child(
+                    div()
+                        .id("topbar-update-badge")
+                        .px(px(9.5))
+                        .py(px(5.5))
+                        .rounded(Radii::PILL)
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.5))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                            cx.stop_propagation();
+                            view_upd.update(cx, |this, cx| {
+                                this.jump_to_settings_section(SettingsSection::System, cx);
+                            });
+                        })
+                        .child(glyph("update", px(11.0), p.accent_deep))
+                        .child(
+                            div()
+                                .font_family(mono_font_family())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_deep)
+                                .child(format!("v{ver}")),
+                        ),
+                )
+            })
+            // 性能窗 capsule button
+            .child(
+                div()
+                    .id("topbar-perf-toggle")
+                    .px(px(11.0))
+                    .py(px(5.5))
+                    .rounded(Radii::PILL)
+                    .bg(if perf_active { p.accent_soft } else { p.well })
+                    .border_1()
+                    .border_color(if perf_active { p.accent_border } else { p.line })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.5))
+                    .cursor_pointer()
+                    .hover(move |st| {
+                        st.bg(if perf_active {
+                            p.accent_soft
+                        } else {
+                            hover_bg
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        on_toggle_perf(w, cx);
+                    })
+                    .child(glyph(
+                        "diagnostics",
+                        px(11.5),
+                        if perf_active { p.accent_deep } else { p.text2 },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if perf_active { p.accent_deep } else { p.text2 })
+                            .child("性能窗"),
+                    ),
+            )
+    }
+
+    fn render_home_canvas_pane(
+        &self,
+        p: &Palette,
+        s: &AppState,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let view_down = cx.entity().clone();
+        let view_move = cx.entity().clone();
+        let view_up = cx.entity().clone();
+        let st_add = self.state.clone();
+        let st_mirror = self.state.clone();
+        let st_refresh = self.state.clone();
+        let st_scale = self.state.clone();
+        let st_switch_tr = self.state.clone();
+        let st_start = self.state.clone();
+        let cmd_start = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_refresh = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_skip_upd = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_mirror = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_scale = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_switch_tr = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_pos_up = Rc::clone(&self.callbacks.on_exec_command);
+        let apply_layout_cb = Rc::clone(&self.callbacks.on_apply_layout);
+        let st_skip_upd = self.state.clone();
+        let view_go_upd = cx.entity().clone();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // Optional one-line banner when service stopped
+            .when(!s.service_running, |col| {
+                col.child(one_line_banner(
+                    p,
+                    Tone::Neutral,
+                    "串流服务已停止",
+                    "启动服务",
+                    s.reduced_motion,
+                    move |_, cx| {
+                        cmd_start("service.set_running", r#"{"enabled":true}"#);
+                        st_start.update(cx, |st, cx| {
+                            st.service_running = true;
+                            cx.notify();
+                        });
+                    },
+                ))
+            })
+            // Optional update callout strip matching `updateCalloutIfNeeded`
+            .when_some(s.update_available_version.clone(), |col, ver| {
+                col.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(8.5))
+                        .rounded(px(14.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(div().size(px(7.0)).rounded(Radii::PILL).bg(p.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(format!("发现新版本 v{ver}")),
+                        )
+                        .child(
+                            flat_action_button("banner-skip-upd", p, "跳过此版本").on_click(
+                                move |_, _w, cx| {
+                                    cmd_skip_upd("update.skip", "{}");
+                                    st_skip_upd.update(cx, |st, cx| {
+                                        st.update_available_version = None;
+                                        cx.notify();
+                                    });
+                                },
+                            ),
+                        )
+                        .child(
+                            primary_button("banner-go-upd", p, "立即更新", s.reduced_motion)
+                                .on_click(move |_, _w, cx| {
+                                    view_go_upd.update(cx, |this, cx| {
+                                        this.jump_to_settings_section(SettingsSection::System, cx);
+                                    });
+                                }),
+                        ),
+                )
+            })
+            // Full proportional multi-display topology well (`SpatialDisplayArrangerView`)
+            .child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(render_topology_stage(
+                    p,
+                    s,
+                    &self.drag_state,
+                    Rc::clone(&self.canvas_bounds),
+                    TopologyCallbacks {
+                        on_down: Rc::new(move |id, offset, is_ghost, frozen_viewport, _w, cx| {
+                            view_down.update(cx, |this, cx| {
+                                this.drag_state = Some(DragSession {
+                                    display_id: id,
+                                    grab_offset_world: offset,
+                                    is_ghost,
+                                    frozen_viewport,
+                                });
+                                this.state.update(cx, |st, cx| {
+                                    st.topology_locked = true;
+                                    st.selected_display_id = Some(id);
+                                    st.local_host_selected = id != GHOST_DISPLAY_ID;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        }),
+                        on_move: Rc::new(move |(local_x, local_y), _w, cx| {
+                            view_move.update(cx, |this, cx| {
+                                let Some(drag) = this.drag_state else {
+                                    return;
+                                };
+                                // Strictly use the frozen viewport captured on pointer down to
+                                // eliminate any rescale feedback flicker loop while dragging.
+                                let vp = drag.frozen_viewport;
+                                let (wx, wy) = vp.canvas_to_world(local_x, local_y);
+                                if drag.is_ghost {
+                                    this.state.update(cx, |st, cx| {
+                                        let Some(primary) = st
+                                            .topology
+                                            .displays()
+                                            .iter()
+                                            .find(|d| d.is_primary)
+                                            .or_else(|| st.topology.displays().first())
+                                        else {
+                                            return;
+                                        };
+                                        let px_c = primary.x + primary.width * 0.5;
+                                        let py_c = primary.y + primary.height * 0.5;
+                                        let dx = (wx - px_c) / primary.width.max(1.0);
+                                        let dy = (wy - py_c) / primary.height.max(1.0);
+                                        let next_pos = if dx.abs() >= dy.abs() {
+                                            if dx >= 0.0 {
+                                                DisplayPosition::Right
+                                            } else {
+                                                DisplayPosition::Left
+                                            }
+                                        } else if dy >= 0.0 {
+                                            DisplayPosition::Bottom
+                                        } else {
+                                            DisplayPosition::Top
+                                        };
+                                        if st.default_position != next_pos {
+                                            st.default_position = next_pos;
+                                            cx.notify();
+                                        }
+                                    });
+                                    return;
+                                }
+                                let cand_x = wx - drag.grab_offset_world.0;
+                                let cand_y = wy - drag.grab_offset_world.1;
+                                this.state.update(cx, |st, cx| {
+                                    let _ = TopologyState::drag_to(
+                                        &mut st.topology,
+                                        drag.display_id,
+                                        cand_x,
+                                        cand_y,
+                                    );
+                                    cx.notify();
+                                });
+                            });
+                        }),
+                        on_up: Rc::new(move |_w, cx| {
+                            let apply_cb = Rc::clone(&apply_layout_cb);
+                            let pos_cb = Rc::clone(&cmd_pos_up);
+                            view_up.update(cx, |this, cx| {
+                                if let Some(drag) = this.drag_state.take() {
+                                    this.state.update(cx, |st, cx| {
+                                        st.topology_locked = false;
+                                        st.topology_lock_until =
+                                            Some(Instant::now() + Duration::from_millis(800));
+                                        st.topology.clear_guides();
+                                        if drag.is_ghost {
+                                            let pos_str = match st.default_position {
+                                                DisplayPosition::Right => "right",
+                                                DisplayPosition::Left => "left",
+                                                DisplayPosition::Top => "top",
+                                                DisplayPosition::Bottom => "bottom",
+                                            };
+                                            pos_cb(
+                                                "display.set_default_position",
+                                                &format!(r#"{{"position":"{pos_str}"}}"#),
+                                            );
+                                        } else {
+                                            st.topology.normalize_primary_origin();
+                                            apply_cb(&st.topology);
+                                        }
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_open_add: Rc::new(move |_w, cx| {
+                            st_add.update(cx, |st, cx| {
+                                st.nav_mode = NavMode::Add;
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_mirror: Rc::new(move |_w, cx| {
+                            let c = Rc::clone(&cmd_mirror);
+                            st_mirror.update(cx, |st, cx| {
+                                let target_id = st.active_perf_device().map(|d| d.id.clone());
+                                if let Some(id) = target_id {
+                                    if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                        d.work_mode = if d.work_mode == 3 { 1 } else { 3 };
+                                        if let Some(link_id) = d.link_id {
+                                            c(
+                                                "session.set_work_mode",
+                                                &format!(
+                                                    r#"{{"link_id":{link_id},"mode":{}}}"#,
+                                                    d.work_mode
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_refresh: Rc::new(move |_w, cx| {
+                            cmd_refresh("display.refresh", "{}");
+                            st_refresh.update(cx, |st, cx| {
+                                st.topology.normalize_primary_origin();
+                                st.toast_message = Some("已刷新并居中显示器拓扑".to_string());
+                                cx.notify();
+                            });
+                        }),
+                        on_select_scale: Rc::new(move |preset, _w, cx| {
+                            let c = Rc::clone(&cmd_scale);
+                            st_scale.update(cx, |st, cx| {
+                                let target_id = st.active_perf_device().map(|d| d.id.clone());
+                                if let Some(id) = target_id {
+                                    if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                        d.scale_preset = preset;
+                                        if let Some(link_id) = d.link_id {
+                                            let p_str = match preset {
+                                                deskmate_app::DisplayScalePreset::LargerText => "largerText",
+                                                deskmate_app::DisplayScalePreset::Default => "standard",
+                                                deskmate_app::DisplayScalePreset::MoreSpace => "moreSpace",
+                                            };
+                                            c(
+                                                "session.set_scale_preset",
+                                                &format!(
+                                                    r#"{{"link_id":{link_id},"preset":"{p_str}"}}"#
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_switch_transport: Rc::new(move |link_id, target_kind, _w, cx| {
+                            cmd_switch_tr(
+                                "session.switch_transport",
+                                &format!(
+                                    r#"{{"link_id":{link_id},"target_transport":"{target_kind}"}}"#
+                                ),
+                            );
+                            st_switch_tr.update(cx, |st, cx| {
+                                if let Some(d) = st.devices.iter_mut().find(|d| d.link_id == Some(link_id)) {
+                                    d.transport_kind = target_kind.clone();
+                                    for o in &mut d.available_transports {
+                                        o.active = o.kind == target_kind;
+                                    }
+                                }
+                                let label = match target_kind.as_str() {
+                                    "usb_ip" => "USB 共享网络",
+                                    "lan" => "局域网",
+                                    _ => "USB 有线",
+                                };
+                                st.toast_message = Some(format!("正在切换连接方式为「{label}」"));
+                                cx.notify();
+                            });
+                        }),
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+}
+
+fn one_line_banner(
+    p: &Palette,
+    tone: Tone,
+    text: &'static str,
+    btn_label: &'static str,
+    reduced_motion: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let (bg, _fg, dot) = tone.colors(p);
+    let border = match tone {
+        Tone::Warning => p.warning_border,
+        Tone::Accent => p.accent_border,
+        Tone::Positive => p.success_border,
+        Tone::Danger => p.danger_border,
+        Tone::Neutral => p.line,
+    };
+    div()
+        .px(px(14.0))
+        .py(px(8.5))
+        .rounded(px(14.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(div().size(px(7.0)).rounded(Radii::PILL).bg(dot))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text)
+                .child(text),
+        )
+        .child(
+            primary_button("home-banner-action", p, btn_label, reduced_motion)
+                .on_click(move |_, w, cx| on_click(w, cx)),
+        )
+}

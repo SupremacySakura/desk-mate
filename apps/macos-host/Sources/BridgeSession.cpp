@@ -818,6 +818,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
     std::uint32_t prev_stream_id = 0;
     std::uint8_t prev_key_epoch = 0;
 
+    bool last_session_ready = false;
     for (;;) {
       if (link->stop_requested.load() || bridge->stop_requested.load()) {
         stopped = true;
@@ -840,6 +841,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       std::vector<deskmate::protocol::MicControlMessage> mic_ctrl_batch;
       std::vector<deskmate::protocol::ReceivedAudioFrame> uplink_batch;
       bool need_publish_intent = false;
+      bool platform_became_known = false;
+      bool session_ready = false;
       {
         std::unique_lock<std::mutex> lock(link->session_mutex);
         if (link->session == nullptr) {
@@ -1672,6 +1675,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               link->needs_keyframe.store(false);
               link->keyframe_request_id.store(0);
             }
+            session_ready = link->session->negotiated_stream().has_value();
             std::string snap_state = state_name(link->session->state());
             std::string snap_negotiated = "none";
             if (const auto &stream = link->session->active_video_stream();
@@ -1756,6 +1760,29 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));
+            std::string snap_cap_sig;
+            if (const auto &peer_caps = link->session->peer_capabilities();
+                peer_caps.has_value() && !peer_caps->resolutions.empty()) {
+              std::vector<std::string> res_tokens;
+              res_tokens.reserve(peer_caps->resolutions.size());
+              for (const auto &res : peer_caps->resolutions) {
+                res_tokens.push_back(std::to_string(res.width) + "x" +
+                                     std::to_string(res.height) + "@" +
+                                     std::to_string(res.refresh_hz));
+              }
+              std::sort(res_tokens.begin(), res_tokens.end());
+              res_tokens.erase(
+                  std::unique(res_tokens.begin(), res_tokens.end()),
+                  res_tokens.end());
+              std::ostringstream cap_out;
+              for (std::size_t ri = 0; ri < res_tokens.size(); ++ri) {
+                if (ri > 0) {
+                  cap_out << ",";
+                }
+                cap_out << res_tokens[ri];
+              }
+              snap_cap_sig = cap_out.str();
+            }
             {
               std::lock_guard snap_lock(link->snapshot_mutex);
               const auto hello_now = std::chrono::steady_clock::now();
@@ -1770,6 +1797,23 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
               link->cached_state = std::move(snap_state);
               link->cached_negotiated = std::move(snap_negotiated);
+              const bool prev_known =
+                  !link->cached_client_platform.empty() &&
+                  link->cached_client_platform != "unknown";
+              const bool next_known =
+                  !snap_platform.empty() && snap_platform != "unknown";
+              if (next_known &&
+                  (!prev_known ||
+                   link->cached_client_platform != snap_platform)) {
+                platform_became_known = true;
+              }
+              if (!snap_cap_sig.empty() &&
+                  link->cached_capability_signature != snap_cap_sig) {
+                link->cached_capability_signature = std::move(snap_cap_sig);
+                if (next_known) {
+                  platform_became_known = true;
+                }
+              }
               link->cached_client_platform = std::move(snap_platform);
               link->cached_input_enabled = snap_input;
               link->cached_clipboard_sync_negotiated = snap_clipboard;
@@ -1919,6 +1963,17 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                 DeviceLink::QueuedPenInputItem{pen, gen_before_pump});
           }
           should_dispatch_input = true;
+        }
+      }
+      if (session_ready != last_session_ready) {
+        update_arbiter_session_ready(link, session_ready);
+        last_session_ready = session_ready;
+      }
+      if (platform_became_known) {
+        if (link->is_lan_link) {
+          notify_arbiter_lan_updated(bridge, link);
+        } else {
+          notify_arbiter_usb_connected(bridge, link);
         }
       }
       if (need_publish_intent) {
@@ -2083,6 +2138,7 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       }
     }
 
+    update_arbiter_session_ready(link, false);
     if (stopped) {
       link->clear_error();
       break;

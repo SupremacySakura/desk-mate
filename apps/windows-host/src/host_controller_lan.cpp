@@ -21,6 +21,70 @@ namespace deskmate::windows {
 
 namespace {
 
+std::string normalize_display_name_words(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  bool prev_space = true;
+  for (unsigned char ch : raw) {
+    if (std::isalnum(ch) != 0 || ch == '.') {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+      prev_space = false;
+    } else if (ch >= 0x80) {
+      // Preserve UTF-8 multibyte device name characters as-is.
+      out.push_back(static_cast<char>(ch));
+      prev_space = false;
+    } else if (!prev_space) {
+      out.push_back(' ');
+      prev_space = true;
+    }
+  }
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool is_generic_device_name(std::string_view norm_name) {
+  if (norm_name.empty()) {
+    return true;
+  }
+  if (norm_name == "deskmate" || norm_name == "usb device" ||
+      norm_name == "harmonyos" || norm_name == "android" ||
+      norm_name == "unknown" || norm_name == "device" ||
+      norm_name == "tablet" || norm_name == "phone" || norm_name == "pad" ||
+      norm_name == "lan" || norm_name == "usb ip") {
+    return true;
+  }
+  if (norm_name.rfind("lan ", 0) == 0 || norm_name.rfind("usb ip ", 0) == 0 ||
+      norm_name.rfind("device ", 0) == 0 ||
+      norm_name.rfind("usbdevice", 0) == 0) {
+    return true;
+  }
+  return false;
+}
+
+bool platforms_compatible_for_merge(deskmate::protocol::ClientPlatform a,
+                                    deskmate::protocol::ClientPlatform b) {
+  return a == deskmate::protocol::ClientPlatform::Unknown ||
+         b == deskmate::protocol::ClientPlatform::Unknown || a == b;
+}
+
+bool names_match_exact_or_word_prefix(std::string_view a, std::string_view b) {
+  if (is_generic_device_name(a) || is_generic_device_name(b)) {
+    return false;
+  }
+  if (a == b) {
+    return true;
+  }
+  const std::string_view shorter = a.size() < b.size() ? a : b;
+  const std::string_view longer = a.size() < b.size() ? b : a;
+  if (shorter.size() < 6 || longer.size() <= shorter.size()) {
+    return false;
+  }
+  return longer.compare(0, shorter.size(), shorter) == 0 &&
+         longer[shorter.size()] == ' ';
+}
+
 std::uint32_t random_lan_u32() {
   std::uint32_t v = 0;
   std::uint8_t buf[4]{};
@@ -940,63 +1004,332 @@ void HostController::notify_arbiter_lan_disconnected(
 }
 
 void HostController::sync_lan_silence_states() {
-  std::vector<std::shared_ptr<LinkChannel>> lan_channels;
-  std::unordered_set<std::string> usb_ip_keys;
-  std::unordered_set<std::string> usb_aoa_keys;
+  struct GroupPresence {
+    bool has_usb_ip{false};
+    bool has_usb_aoa{false};
+    bool has_lan{false};
+  };
+  struct PendingMergeArbiterSync {
+    std::string old_lan_key;
+    std::string new_usb_key;
+    std::uint64_t lan_link_id{0};
+    std::string lan_name;
+    std::string usb_name;
+  };
+  std::vector<std::shared_ptr<LinkChannel>> all_channels;
+  std::unordered_map<std::string, GroupPresence> presence_by_key;
+  std::vector<PendingMergeArbiterSync> merged_links;
   {
     std::lock_guard lock(mutex_);
+    all_channels.reserve(channels_.size());
     for (auto& [id, ch] : channels_) {
       (void)id;
       if (ch == nullptr) {
         continue;
       }
+      all_channels.push_back(ch);
+    }
+
+    // Unambiguous same-platform name / word-boundary prefix cross-link merge:
+    // e.g. USB "HUAWEI MatePad Pro" <-> LAN "HUAWEI MatePad Pro 12.2".
+    // Only merge when the match between a distinct USB key and LAN key is
+    // strictly 1-to-1 and platforms are compatible (never mis-merge two
+    // identically named tablets or cross-platform devices).
+    auto channel_norm_name = [](const std::shared_ptr<LinkChannel>& ch) {
+      return normalize_display_name_words(
+          !ch->device_name.empty() ? ch->device_name : ch->identity.product);
+    };
+    auto channel_platform = [](const std::shared_ptr<LinkChannel>& ch) {
+      auto p = ch->arbiter_peer_platform;
+      if (p == deskmate::protocol::ClientPlatform::Unknown) {
+        p = fallback_client_platform(ch->identity.manufacturer,
+                                     ch->device_name);
+      }
+      return p;
+    };
+
+    std::vector<std::shared_ptr<LinkChannel>> usb_links;
+    std::vector<std::shared_ptr<LinkChannel>> lan_links;
+    for (const auto& ch : all_channels) {
       if (ch->is_lan) {
-        lan_channels.push_back(ch);
-        if (ch->is_usb_ip && !ch->arbiter_key.empty()) {
-          usb_ip_keys.insert(ch->arbiter_key);
+        lan_links.push_back(ch);
+      } else {
+        usb_links.push_back(ch);
+      }
+    }
+
+    std::vector<std::vector<std::size_t>> lan_to_usb(lan_links.size());
+    std::vector<std::unordered_set<std::string>> usb_matched_lkeys(
+        usb_links.size());
+    std::unordered_set<std::string> already_merged_keys;
+    for (const auto& u : usb_links) {
+      const std::string ukey =
+          !u->arbiter_key.empty() ? u->arbiter_key : u->device_id;
+      for (const auto& l : lan_links) {
+        const std::string lkey =
+            !l->arbiter_key.empty() ? l->arbiter_key : l->device_id;
+        if (!ukey.empty() && ukey == lkey) {
+          already_merged_keys.insert(ukey);
+        }
+      }
+    }
+
+    for (std::size_t li = 0; li < lan_links.size(); ++li) {
+      const auto& l = lan_links[li];
+      const std::string lkey =
+          !l->arbiter_key.empty() ? l->arbiter_key : l->device_id;
+      if (lkey.empty() || already_merged_keys.count(lkey) != 0) {
+        continue;
+      }
+      const std::string lname = channel_norm_name(l);
+      const auto lplat = channel_platform(l);
+      const std::string& lcap = l->arbiter_capability_signature;
+      for (std::size_t ui = 0; ui < usb_links.size(); ++ui) {
+        const auto& u = usb_links[ui];
+        const std::string ukey =
+            !u->arbiter_key.empty() ? u->arbiter_key : u->device_id;
+        if (ukey.empty() || ukey == lkey) {
+          continue;
+        }
+        const auto uplat = channel_platform(u);
+        if (!platforms_compatible_for_merge(uplat, lplat)) {
+          continue;
+        }
+        const std::string uname = channel_norm_name(u);
+        const bool name_match = names_match_exact_or_word_prefix(uname, lname);
+        const bool both_explicit_platform =
+            uplat != deskmate::protocol::ClientPlatform::Unknown &&
+            lplat != deskmate::protocol::ClientPlatform::Unknown &&
+            uplat == lplat;
+        const bool both_specific_names =
+            !is_generic_device_name(uname) && !is_generic_device_name(lname);
+        const bool cap_match =
+            both_explicit_platform && !both_specific_names && !lcap.empty() &&
+            !u->arbiter_capability_signature.empty() &&
+            u->arbiter_capability_signature == lcap;
+        if (!name_match && !cap_match) {
+          continue;
+        }
+        lan_to_usb[li].push_back(ui);
+        usb_matched_lkeys[ui].insert(lkey);
+      }
+      if (lan_to_usb[li].size() > 1) {
+        // Ambiguous: multiple USB links matched this LAN link.
+        lan_to_usb[li].clear();
+      }
+    }
+
+    for (std::size_t li = 0; li < lan_links.size(); ++li) {
+      if (lan_to_usb[li].size() != 1) {
+        continue;
+      }
+      const std::size_t ui = lan_to_usb[li].front();
+      if (usb_matched_lkeys[ui].size() != 1) {
+        // Ambiguous: multiple distinct LAN peer keys matched this USB link.
+        continue;
+      }
+      auto& l = lan_links[li];
+      const auto& u = usb_links[ui];
+      const std::string old_key = l->arbiter_key;
+      const std::string new_key =
+          !u->arbiter_key.empty() ? u->arbiter_key : u->device_id;
+      if (new_key.empty() || old_key == new_key) {
+        continue;
+      }
+      l->arbiter_key = new_key;
+      merged_links.push_back(PendingMergeArbiterSync{
+          old_key, new_key, l->link_id, l->device_name, u->device_name});
+    }
+
+    for (const auto& ch : all_channels) {
+      const std::string key =
+          !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+      if (key.empty()) {
+        continue;
+      }
+      auto& grp = presence_by_key[key];
+      if (ch->is_lan) {
+        if (ch->is_usb_ip) {
+          grp.has_usb_ip = true;
+        } else {
+          grp.has_lan = true;
         }
       } else {
-        const std::string key =
-            !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
-        if (!key.empty()) {
-          usb_aoa_keys.insert(key);
-        }
+        grp.has_usb_aoa = true;
       }
     }
   }
-  for (auto& ch : lan_channels) {
-    bool silenced = false;
-    const bool has_usb_ip_for_key = usb_ip_keys.count(ch->arbiter_key) != 0;
-    const bool has_usb_aoa_for_key = usb_aoa_keys.count(ch->arbiter_key) != 0;
-    if (ch->is_usb_ip) {
-      // 3-tier priority: IP-over-USB > USB AOA > Wi-Fi LAN.
-      // Never silence an active USB-IP channel in favor of USB AOA.
-      silenced = false;
-      if (has_usb_aoa_for_key && ch->session != nullptr &&
-          ch->session->is_lan_silenced()) {
-        append_log("[link " + std::to_string(ch->link_id) +
-                   "] USB 共享网络优先级高于 USB AOA，恢复推流");
-      }
-    } else if (has_usb_ip_for_key) {
-      silenced = true;
-    } else {
+
+  for (const auto& m : merged_links) {
+    {
       std::lock_guard llock(lan_mutex_);
-      silenced = lan_arbiter_.is_lan_silenced(ch->arbiter_key);
+      if (!m.old_lan_key.empty()) {
+        (void)lan_arbiter_.on_lan_disconnected(m.old_lan_key);
+      }
+      (void)lan_arbiter_.on_usb_connected(m.new_usb_key);
+      (void)lan_arbiter_.on_lan_connected(m.new_usb_key);
     }
-    if (ch->session != nullptr && ch->session->is_lan_silenced() != silenced) {
+    append_log("[link " + std::to_string(m.lan_link_id) +
+               "] 已自动合并同平台双链路设备：" + m.usb_name + " ↔ " +
+               m.lan_name);
+  }
+
+  for (auto& ch : all_channels) {
+    const std::string key =
+        !ch->arbiter_key.empty() ? ch->arbiter_key : ch->device_id;
+    if (key.empty() || ch->session == nullptr) {
+      continue;
+    }
+    const auto pit = presence_by_key.find(key);
+    if (pit == presence_by_key.end()) {
+      continue;
+    }
+    const GroupPresence& grp = pit->second;
+
+    ManualTransportPreference manual_pref = ManualTransportPreference::Auto;
+    bool arbiter_lan_silenced = false;
+    {
+      std::lock_guard llock(lan_mutex_);
+      if (const auto pref_it = manual_transport_prefs_.find(key);
+          pref_it != manual_transport_prefs_.end()) {
+        manual_pref = pref_it->second;
+      }
+      arbiter_lan_silenced = lan_arbiter_.is_lan_silenced(key);
+    }
+
+    // 1) Honor manual preference when that transport is currently online.
+    // 2) Otherwise fall back to automatic 3-tier priority: USB-IP > USB AOA > LAN.
+    ManualTransportPreference winner = ManualTransportPreference::Auto;
+    std::string reason;
+    if (manual_pref == ManualTransportPreference::UsbIp && grp.has_usb_ip) {
+      winner = ManualTransportPreference::UsbIp;
+      reason = "已手动切换至 USB 共享网络";
+    } else if (manual_pref == ManualTransportPreference::UsbAoa &&
+               grp.has_usb_aoa) {
+      winner = ManualTransportPreference::UsbAoa;
+      reason = "已手动切换至 USB 有线";
+    } else if (manual_pref == ManualTransportPreference::Lan && grp.has_lan) {
+      winner = ManualTransportPreference::Lan;
+      reason = "已手动切换至局域网";
+    } else if (grp.has_usb_ip) {
+      winner = ManualTransportPreference::UsbIp;
+      reason = "检测到同设备 USB 共享网络链路已接管";
+    } else if (grp.has_usb_aoa) {
+      winner = ManualTransportPreference::UsbAoa;
+      reason = "检测到同设备 USB 有线链路已接管";
+    } else if (grp.has_lan && !arbiter_lan_silenced) {
+      winner = ManualTransportPreference::Lan;
+      reason = "局域网链路接管";
+    }
+
+    const bool is_this_winner =
+        (winner == ManualTransportPreference::UsbIp && ch->is_lan &&
+         ch->is_usb_ip) ||
+        (winner == ManualTransportPreference::UsbAoa && !ch->is_lan) ||
+        (winner == ManualTransportPreference::Lan && ch->is_lan &&
+         !ch->is_usb_ip);
+    const bool silenced =
+        (winner != ManualTransportPreference::Auto) ? !is_this_winner
+                                                    : (ch->is_lan &&
+                                                       !ch->is_usb_ip &&
+                                                       arbiter_lan_silenced);
+
+    if (ch->session->is_lan_silenced() != silenced) {
       ch->session->set_lan_silenced(silenced);
       if (silenced) {
         stop_capture_for_channel(ch);
-        append_log("[link " + std::to_string(ch->link_id) +
-                   (has_usb_ip_for_key
-                        ? "] 检测到同设备 USB 共享网络链路已接管，已静默 Wi-Fi 推流"
-                        : "] 检测到同设备 USB 有线链路已接管，已静默局域网推流"));
+        if (ch->injector != nullptr) {
+          std::lock_guard ilock(ch->injector_mutex);
+          ch->injector->reset();
+        }
+        append_log("[link " + std::to_string(ch->link_id) + "] " + reason +
+                   "，已静默当前备用链路");
       } else {
         ch->capture_dirty.store(true, std::memory_order_release);
         request_capture_sync(ch, true);
+        {
+          std::lock_guard wlock(ch->wake_mutex);
+          ch->wakeup = true;
+        }
+        wake_channel(ch);
+        append_log("[link " + std::to_string(ch->link_id) + "] " + reason +
+                   "，恢复推流与输入");
       }
     }
   }
+}
+
+int HostController::switch_link_transport(std::uint64_t link_id,
+                                          const std::string& target_transport) {
+  if (link_id == 0 || target_transport.empty()) {
+    return -1;
+  }
+  ManualTransportPreference target_pref = ManualTransportPreference::Auto;
+  if (target_transport == "auto") {
+    target_pref = ManualTransportPreference::Auto;
+  } else if (target_transport == "usb_aoa" || target_transport == "usb") {
+    target_pref = ManualTransportPreference::UsbAoa;
+  } else if (target_transport == "usb_ip" || target_transport == "usb_net") {
+    target_pref = ManualTransportPreference::UsbIp;
+  } else if (target_transport == "lan" || target_transport == "wifi") {
+    target_pref = ManualTransportPreference::Lan;
+  } else {
+    return -1;
+  }
+
+  std::string key;
+  bool target_online = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end() || it->second == nullptr) {
+      return -1;
+    }
+    key = !it->second->arbiter_key.empty() ? it->second->arbiter_key
+                                           : it->second->device_id;
+    if (key.empty()) {
+      return -1;
+    }
+    if (target_pref == ManualTransportPreference::Auto) {
+      target_online = true;
+    } else {
+      for (const auto& [id, cand] : channels_) {
+        (void)id;
+        if (cand == nullptr) {
+          continue;
+        }
+        const std::string cand_key =
+            !cand->arbiter_key.empty() ? cand->arbiter_key : cand->device_id;
+        if (cand_key != key) {
+          continue;
+        }
+        const bool match =
+            (target_pref == ManualTransportPreference::UsbIp && cand->is_lan &&
+             cand->is_usb_ip) ||
+            (target_pref == ManualTransportPreference::UsbAoa &&
+             !cand->is_lan) ||
+            (target_pref == ManualTransportPreference::Lan && cand->is_lan &&
+             !cand->is_usb_ip);
+        if (match) {
+          target_online = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!target_online) {
+    return -2;
+  }
+  {
+    std::lock_guard llock(lan_mutex_);
+    if (target_pref == ManualTransportPreference::Auto) {
+      manual_transport_prefs_.erase(key);
+    } else {
+      manual_transport_prefs_[key] = target_pref;
+    }
+  }
+  sync_lan_silence_states();
+  return 0;
 }
 
 void HostController::populate_lan_ui_state(HostUiState& view) const {

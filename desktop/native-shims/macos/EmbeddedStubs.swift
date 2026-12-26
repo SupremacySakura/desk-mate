@@ -1,0 +1,180 @@
+import AppKit
+import Foundation
+
+// Adapters for state consumed by the GPUI application.
+
+enum HostWindow {
+    enum NavMode: Equatable {
+        case devices
+        case add
+        case settings
+    }
+}
+
+enum OinkSettingsSection: Equatable {
+    case general
+    case appearance
+    case network
+    case layout
+    case display
+    case touch
+    case clipboard
+    case audio
+    case diagnostics
+    case system
+}
+
+struct PerformanceMonitorSamplePayload {
+    let sample: PerformanceSample
+    let deviceName: String
+    let activeLinkID: UInt64?
+    let availableDevices: [(linkID: UInt64, name: String)]
+}
+
+final class PerformanceMonitorPanelController {
+    var isVisible: Bool = false
+    var onVisibilityChange: ((Bool) -> Void)?
+
+    init(sampleProvider _: @escaping (UInt64?) -> PerformanceMonitorSamplePayload) {}
+
+    func toggle() {
+        isVisible.toggle()
+        onVisibilityChange?(isVisible)
+    }
+
+    func shutdown() {
+        isVisible = false
+    }
+}
+
+extension AppController {
+    func syncDockVisibility() {}
+
+    /// Headless embedded startup: brings up real Bridge, VirtualDisplay, ScreenCaptureKit,
+    /// VideoToolbox, InputInjector, Audio, LanDiscovery, PairedDeviceStore, UpdateManager,
+    /// and system power observers without creating legacy SwiftUI windows or status items.
+    func startEmbedded() {
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "DeskMate real-time extended display streaming"
+        )
+        startupStatus = startupManager.currentStatus()
+        let perfController = PerformanceMonitorPanelController { [weak self] preferredLinkID in
+            guard let self else {
+                return PerformanceMonitorSamplePayload(
+                    sample: PerformanceSample(
+                        timestamp: ProcessInfo.processInfo.systemUptime,
+                        fps: 0,
+                        rttMs: 0,
+                        bitrateMbps: 0,
+                        lossPercent: 0,
+                        fecRecovered: 0,
+                        transportLabel: "离线",
+                        connected: false
+                    ),
+                    deviceName: "未连接设备",
+                    activeLinkID: nil,
+                    availableDevices: []
+                )
+            }
+            return self.currentPerformanceSamplePayload(preferredLinkID: preferredLinkID)
+        }
+        perfController.onVisibilityChange = { [weak self] _ in
+            self?.syncWindow()
+        }
+        self.performanceMonitorController = perfController
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleExternalDisplayParametersChanged()
+            }
+        }
+
+        startTimer()
+        if !options.dryRun {
+            observeSystemEvents()
+        }
+        updateManager.onChange = { [weak self] _ in
+            self?.syncWindow()
+        }
+        lanDiscoveryPublisher.onStateChange = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.syncWindow()
+            }
+        }
+        ClipboardSyncCoordinator.shared.onToast = { [weak self] message, isWarning in
+            self?.showClipboardToast(message, isWarning: isWarning)
+        }
+        if !options.dryRun {
+            updateManager.startBackgroundScheduling()
+        }
+        if autoStartService || options.dryRun {
+            serviceRunning = true
+            prepare()
+        } else {
+            serviceRunning = false
+            lastRawSnapshot = "{\"activeLinkCount\":0,\"links\":[],\"state\":\"stopped\"}"
+            syncWindow()
+        }
+        refreshPairedDevices()
+        syncWindow()
+    }
+
+    /// Graceful headless teardown without calling `NSApplication.terminate`.
+    func stopEmbedded() {
+        terminationPending = true
+        updateManager.stopBackgroundScheduling()
+        performanceMonitorController?.shutdown()
+        powerKeepAlive.release()
+        forceRestoreDefaultInputForVirtualMic()
+        TouchBarCoordinator.shared.reset()
+        ClipboardSyncCoordinator.shared.stop()
+        clipboardToastDismissWorkItem?.cancel()
+        clipboardToastDismissWorkItem = nil
+        wakeDebounceWorkItem?.cancel()
+        wakeDebounceWorkItem = nil
+        layoutVerifyWorkItem?.cancel()
+        layoutVerifyWorkItem = nil
+        timer?.invalidate()
+        timer = nil
+        keyframeTimer?.invalidate()
+        keyframeTimer = nil
+        momentumTimer?.cancel()
+        momentumTimer = nil
+        if let token = activityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            activityToken = nil
+        }
+        serviceRunning = false
+        windowSnapback.cancelAllPendingRestores()
+
+        var seen = Set<ObjectIdentifier>()
+        let allChannels = (Array(channels.values) + (dryRunChannel.map { [$0] } ?? []) + stoppingChannels).filter {
+            seen.insert(ObjectIdentifier($0)).inserted
+        }
+        for channel in allChannels {
+            channel.inputEngine.reset(displayBounds: channel.displaySession?.bounds())
+            channel.captureWanted = false
+            channel.captureRecoveryTask?.cancel()
+            channel.captureRecoveryTask = nil
+            channel.destroyDisplayTask?.cancel()
+            channel.destroyDisplayTask = nil
+            channel.displaySession?.destroy()
+            channel.displaySession = nil
+        }
+        manualPreviewSession?.destroy()
+        manualPreviewSession = nil
+        channels.removeAll()
+        stoppingChannels.removeAll()
+        dryRunChannel = nil
+        lanDiscoveryPublisher.stop()
+        if let handle = bridgeHandle {
+            bridgeHandle = nil
+            handle.invalidateAndDestroy()
+        }
+    }
+}

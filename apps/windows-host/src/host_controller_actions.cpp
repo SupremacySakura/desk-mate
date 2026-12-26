@@ -165,6 +165,54 @@ void HostController::set_input_enabled(bool enabled) {
   }
 }
 
+void HostController::set_link_video_enabled(std::uint64_t link_id,
+                                            bool enabled) {
+  std::shared_ptr<LinkChannel> ch;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end() || it->second == nullptr) {
+      return;
+    }
+    ch = it->second;
+    ch->video_enabled.store(enabled, std::memory_order_release);
+    ch->capture_dirty.store(true, std::memory_order_release);
+  }
+  append_log("[link " + std::to_string(link_id) +
+             (enabled ? "] 已开启该设备画面发送" : "] 已暂停该设备画面发送"));
+  if (!enabled) {
+    stop_capture_for_channel(ch);
+  } else {
+    request_capture_sync(ch, true);
+  }
+  {
+    std::lock_guard wlock(ch->wake_mutex);
+    ch->wakeup = true;
+  }
+  wake_channel(ch);
+}
+
+void HostController::set_link_input_enabled(std::uint64_t link_id,
+                                            bool enabled) {
+  std::shared_ptr<LinkChannel> ch;
+  {
+    std::lock_guard lock(mutex_);
+    auto it = channels_.find(link_id);
+    if (it == channels_.end() || it->second == nullptr) {
+      return;
+    }
+    ch = it->second;
+    ch->input_enabled.store(enabled, std::memory_order_release);
+    if (!enabled && ch->injector != nullptr) {
+      std::lock_guard ilock(ch->injector_mutex);
+      ch->injector->reset();
+    }
+  }
+  append_log("[link " + std::to_string(link_id) +
+             (enabled ? "] 已开启该设备触控与键鼠输入"
+                      : "] 已暂停该设备触控与键鼠输入"));
+}
+
 void HostController::set_clipboard_sync_enabled(bool enabled) {
   std::lock_guard lock(mutex_);
   clipboard_sync_enabled_.store(enabled, std::memory_order_release);

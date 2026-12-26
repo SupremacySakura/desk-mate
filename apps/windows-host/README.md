@@ -38,6 +38,8 @@ Windows 原生自带 **RNDIS** 与 **CDC NCM** 驱动，**不再强制要求下�
 - `--ensure-lan-firewall`：提权检查并放行局域网 / USB 共享网络（含公用网络配置文件）所需的 Windows 防火墙入站规则（`TCP 19820` / `UDP 19821–19822`）
 - `--help`：打印命令行用法
 
+USB 和局域网使用同一握手流程。任一链路收到 ClientHello 后，主机会更新该链路的客户端平台并重新运行设备合并判断。
+
 ## 构建
 
 ### 方式 A：Visual Studio 2022 + CMake + vcpkg

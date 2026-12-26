@@ -954,7 +954,7 @@ export struct VibeCodingPanel {
   }
 
   @Builder
-  private actionCard(act: VibeActionItem) {
+  private actionCard(act: VibeActionItem, profileId: string) {
     Column({ space: 3 }) {
       Row({ space: 4 }) {
         Text(act.label)
@@ -994,7 +994,16 @@ export struct VibeCodingPanel {
     .borderRadius(14)
     .shadow({ radius: 4, color: '#08000000', offsetX: 0, offsetY: 1 })
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.executeAction(act))
+    .onClick(() => {
+      const profile: VibeAgentProfile = this.currentProfile();
+      if (profile.id !== profileId) {
+        return;
+      }
+      const action: VibeActionItem | undefined = profile.actions.find((item: VibeActionItem) => item.id === act.id);
+      if (action !== undefined) {
+        this.executeAction(action);
+      }
+    })
   }
 
   @Builder
@@ -1002,9 +1011,11 @@ export struct VibeCodingPanel {
     Grid() {
       ForEach(this.currentProfile().actions, (act: VibeActionItem) => {
         GridItem() {
-          this.actionCard(act)
+          this.actionCard(act, this.currentProfile().id)
         }
-      }, (act: VibeActionItem) => `${this.currentProfile().id}:${act.id}`)
+      }, (act: VibeActionItem) => JSON.stringify([
+        this.currentProfile().id, act.id, act.label, act.kind, formatVibeActionHint(act, this.osLayout)
+      ]))
     }
     .columnsTemplate('1fr 1fr')
     .columnsGap(8)

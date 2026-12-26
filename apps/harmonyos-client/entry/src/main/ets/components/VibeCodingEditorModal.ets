@@ -1,3 +1,4 @@
+import { ShortcutModifierChip } from './ShortcutModifierChip';
 import {
   backdropScrimTransition,
   modalScaleTransition,
@@ -230,24 +231,6 @@ export struct VibeCodingEditorModal {
   }
 
   @Builder
-  private modifierChip(label: string, active: boolean, onTap: () => void) {
-    Button(label, { type: ButtonType.Normal })
-      .height(30)
-      .padding({ left: 10, right: 10 })
-      .fontSize(11.5)
-      .fontWeight(active ? FontWeight.Medium : FontWeight.Normal)
-      .fontColor(active ? this.theme().onPrimary : this.theme().text2)
-      .backgroundColor(active ? this.theme().primary : this.theme().well)
-      .border({
-        width: 0.8,
-        color: active ? this.theme().primary : this.theme().border
-      })
-      .borderRadius(8)
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-      .onClick(() => onTap())
-  }
-
-  @Builder
   private voiceSettingsTab() {
     Column({ space: 12 }) {
       // Phone mic toggle card
@@ -337,7 +320,7 @@ export struct VibeCodingEditorModal {
               next.dictationPresetId = preset.id as VibeDictationPresetId;
             });
           })
-        }, (preset: VibeDictationPreset) => `preset:${preset.id}`)
+        }, (preset: VibeDictationPreset) => `preset:${preset.id}:${this.draft.dictationPresetId === preset.id}`)
       }
       .width('100%')
 
@@ -351,18 +334,26 @@ export struct VibeCodingEditorModal {
             .alignSelf(ItemAlign.Start)
 
           Row({ space: 6 }) {
-            this.modifierChip(this.osLayout === 'macos' ? '⌃ Ctrl' : 'Ctrl',
-              (this.draft.customHotkey.modMask & VIBE_MOD_CTRL) !== 0,
-              () => this.toggleCustomMod(VIBE_MOD_CTRL))
-            this.modifierChip(this.osLayout === 'macos' ? '⌥ Opt' : 'Alt',
-              (this.draft.customHotkey.modMask & VIBE_MOD_ALT) !== 0,
-              () => this.toggleCustomMod(VIBE_MOD_ALT))
-            this.modifierChip(this.osLayout === 'macos' ? '⇧ Shift' : 'Shift',
-              (this.draft.customHotkey.modMask & VIBE_MOD_SHIFT) !== 0,
-              () => this.toggleCustomMod(VIBE_MOD_SHIFT))
-            this.modifierChip(this.osLayout === 'macos' ? '⌘ Cmd' : 'Win',
-              (this.draft.customHotkey.modMask & VIBE_MOD_META) !== 0,
-              () => this.toggleCustomMod(VIBE_MOD_META))
+            ShortcutModifierChip({
+              label: this.osLayout === 'macos' ? '⌃ Ctrl' : 'Ctrl',
+              selected: (this.draft.customHotkey.modMask & VIBE_MOD_CTRL) !== 0,
+              onToggle: () => this.toggleCustomMod(VIBE_MOD_CTRL)
+            })
+            ShortcutModifierChip({
+              label: this.osLayout === 'macos' ? '⌥ Opt' : 'Alt',
+              selected: (this.draft.customHotkey.modMask & VIBE_MOD_ALT) !== 0,
+              onToggle: () => this.toggleCustomMod(VIBE_MOD_ALT)
+            })
+            ShortcutModifierChip({
+              label: this.osLayout === 'macos' ? '⇧ Shift' : 'Shift',
+              selected: (this.draft.customHotkey.modMask & VIBE_MOD_SHIFT) !== 0,
+              onToggle: () => this.toggleCustomMod(VIBE_MOD_SHIFT)
+            })
+            ShortcutModifierChip({
+              label: this.osLayout === 'macos' ? '⌘ Cmd' : 'Win',
+              selected: (this.draft.customHotkey.modMask & VIBE_MOD_META) !== 0,
+              onToggle: () => this.toggleCustomMod(VIBE_MOD_META)
+            })
           }
           .width('100%')
 
@@ -383,7 +374,7 @@ export struct VibeCodingEditorModal {
                     next.customHotkey.label = formatVibeHotkeyLabel(next.customHotkey, this.osLayout);
                   });
                 })
-            }, (opt: TriggerOption) => `trig:${opt.id}`)
+            }, (opt: TriggerOption) => `trig:${opt.id}:${this.draft.customHotkey.triggerMode === opt.id}`)
           }
           .width('100%')
 
@@ -410,7 +401,7 @@ export struct VibeCodingEditorModal {
                     next.customHotkey.label = formatVibeHotkeyLabel(next.customHotkey, this.osLayout);
                   });
                 })
-            }, (choice: VibeKeyChoice) => `ck:${choice.usage}`)
+            }, (choice: VibeKeyChoice) => `ck:${choice.usage}:${this.draft.customHotkey.primaryUsage === choice.usage}`)
           }
           .width('100%')
         }
@@ -564,7 +555,7 @@ export struct VibeCodingEditorModal {
                 this.selectedProfileId = profile.id;
                 this.selectedSlotIdx = 0;
               })
-          }, (profile: VibeAgentProfile) => `ep:${profile.id}`)
+          }, (profile: VibeAgentProfile) => `ep:${profile.id}:${this.selectedProfileId === profile.id}`)
 
           if (this.activeProfile().builtIn) {
             Button('恢复默认', { type: ButtonType.Normal })
@@ -621,7 +612,10 @@ export struct VibeCodingEditorModal {
           .onClick(() => {
             this.selectedSlotIdx = idx;
           })
-        }, (act: VibeActionItem, idx: number) => `slot:${this.selectedProfileId}:${idx}:${act.id}`)
+        }, (act: VibeActionItem, idx: number) => JSON.stringify([
+          this.selectedProfileId, idx, act.id, this.selectedSlotIdx === idx, act.label,
+          formatVibeActionHint(act, this.osLayout)
+        ]))
 
         if (this.activeProfile().actions.length < VIBE_MAX_ACTIONS_PER_PROFILE) {
           Button({ type: ButtonType.Normal }) {
@@ -720,22 +714,30 @@ export struct VibeCodingEditorModal {
           if (this.activeAction()!.kind === 'key_combo') {
             Column({ space: 8 }) {
               Row({ space: 5 }) {
-                this.modifierChip(this.osLayout === 'macos' ? '主⌘' : '主Ctrl',
-                  this.activeAction()!.usePrimaryMod,
-                  () => {
+                ShortcutModifierChip({
+                  label: this.osLayout === 'macos' ? '主⌘' : '主Ctrl',
+                  selected: this.activeAction()!.usePrimaryMod,
+                  onToggle: () => {
                     this.updateSelectedAction((act: VibeActionItem) => {
                       act.usePrimaryMod = !act.usePrimaryMod;
                     });
-                  })
-                this.modifierChip('Ctrl',
-                  (this.activeAction()!.modMask & VIBE_MOD_CTRL) !== 0,
-                  () => this.toggleActionMod(VIBE_MOD_CTRL))
-                this.modifierChip(this.osLayout === 'macos' ? '⌥' : 'Alt',
-                  (this.activeAction()!.modMask & VIBE_MOD_ALT) !== 0,
-                  () => this.toggleActionMod(VIBE_MOD_ALT))
-                this.modifierChip('⇧',
-                  (this.activeAction()!.modMask & VIBE_MOD_SHIFT) !== 0,
-                  () => this.toggleActionMod(VIBE_MOD_SHIFT))
+                  }
+                })
+                ShortcutModifierChip({
+                  label: 'Ctrl',
+                  selected: (this.activeAction()!.modMask & VIBE_MOD_CTRL) !== 0,
+                  onToggle: () => this.toggleActionMod(VIBE_MOD_CTRL)
+                })
+                ShortcutModifierChip({
+                  label: this.osLayout === 'macos' ? '⌥' : 'Alt',
+                  selected: (this.activeAction()!.modMask & VIBE_MOD_ALT) !== 0,
+                  onToggle: () => this.toggleActionMod(VIBE_MOD_ALT)
+                })
+                ShortcutModifierChip({
+                  label: '⇧',
+                  selected: (this.activeAction()!.modMask & VIBE_MOD_SHIFT) !== 0,
+                  onToggle: () => this.toggleActionMod(VIBE_MOD_SHIFT)
+                })
               }
               .width('100%')
 
@@ -755,7 +757,7 @@ export struct VibeCodingEditorModal {
                         act.primaryUsage = choice.usage;
                       });
                     })
-                }, (choice: VibeKeyChoice) => `ak:${choice.usage}`)
+                }, (choice: VibeKeyChoice) => `ak:${choice.usage}:${this.activeAction()?.primaryUsage === choice.usage}`)
               }
               .width('100%')
 
@@ -777,7 +779,7 @@ export struct VibeCodingEditorModal {
                         act.repeatCount = cnt;
                       });
                     })
-                }, (cnt: number) => `rep:${cnt}`)
+                }, (cnt: number) => `rep:${cnt}:${this.activeAction()?.repeatCount === cnt}`)
               }
               .width('100%')
             }

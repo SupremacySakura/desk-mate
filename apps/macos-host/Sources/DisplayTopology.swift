@@ -1,6 +1,5 @@
 import AppKit
 import CoreGraphics
-import SwiftUI
 
 struct TopologyDisplayItem: Identifiable, Equatable {
     let id: UInt32
@@ -458,32 +457,4 @@ enum DisplayTopologySolver {
 enum TopologySelectedDevice: Equatable {
     case localHost
     case session(UInt64)
-}
-
-final class TopologyInteractionModel: ObservableObject {
-    @Published var selectedDevice: TopologySelectedDevice = .localHost
-    @Published var selectedDisplayID: UInt32? = nil
-    @Published var draggedDisplayID: UInt32? = nil
-    @Published var draggedGroupIDs: Set<UInt32> = []
-    @Published var dragStartItems: [TopologyDisplayItem] = []
-    @Published var previewItems: [TopologyDisplayItem] = []
-    @Published var activeGuides: [TopologyGuideLine] = []
-    @Published var isSwapPreview: Bool = false
-    @Published var refreshHovered: Bool = false
-}
-
-/// Prevents NSWindow.isMovableByWindowBackground from hijacking drag gestures inside the topology canvas.
-final class NonWindowDraggingNSView: NSView {
-    override var mouseDownCanMoveWindow: Bool { false }
-}
-
-struct NonWindowDraggingOverlay: NSViewRepresentable {
-    func makeNSView(context: Context) -> NonWindowDraggingNSView {
-        let view = NonWindowDraggingNSView()
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.clear.cgColor
-        return view
-    }
-
-    func updateNSView(_ nsView: NonWindowDraggingNSView, context: Context) {}
 }

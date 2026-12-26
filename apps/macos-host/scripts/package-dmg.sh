@@ -57,11 +57,11 @@ done
 
 install_name_tool -id "@rpath/libusb-1.0.0.dylib" "$BUNDLED_DYLIB"
 
-if [[ -n "$LIBUSB_LINKED_PATH" ]]; then
+if [[ -n "$LIBUSB_LINKED_PATH" && "$LIBUSB_LINKED_PATH" != "@executable_path/../Frameworks/libusb-1.0.0.dylib" ]]; then
   install_name_tool -change "$LIBUSB_LINKED_PATH" "@executable_path/../Frameworks/libusb-1.0.0.dylib" "$BIN"
 fi
 
-if ! otool -l "$BIN" | grep -q "@executable_path/../Frameworks"; then
+if ! otool -l "$BIN" | grep -F "@executable_path/../Frameworks" >/dev/null; then
   install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN"
 fi
 install_name_tool -delete_rpath "$LIBUSB_PREFIX/lib" "$BIN" 2>/dev/null || true
@@ -87,10 +87,10 @@ if [[ -f "$USB_NET_HELPER" ]]; then
   if [[ -n "$HELPER_LIBUSB" && "$HELPER_LIBUSB" != "@rpath/libusb-1.0.0.dylib" ]]; then
     install_name_tool -change "$HELPER_LIBUSB" "@rpath/libusb-1.0.0.dylib" "$USB_NET_HELPER"
   fi
-  if ! otool -l "$USB_NET_HELPER" | grep -q "@loader_path"; then
+  if ! otool -l "$USB_NET_HELPER" | grep -F "@loader_path" >/dev/null; then
     install_name_tool -add_rpath "@loader_path" "$USB_NET_HELPER"
   fi
-  if ! otool -l "$USB_NET_HELPER" | grep -q "@executable_path/../../Frameworks"; then
+  if ! otool -l "$USB_NET_HELPER" | grep -F "@executable_path/../../Frameworks" >/dev/null; then
     install_name_tool -add_rpath "@executable_path/../../Frameworks" "$USB_NET_HELPER"
   fi
   install_name_tool -delete_rpath "$LIBUSB_PREFIX/lib" "$USB_NET_HELPER" 2>/dev/null || true

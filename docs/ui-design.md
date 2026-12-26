@@ -1,6 +1,6 @@
 # DeskMate UI 设计与动效参考规范
 
-DeskMate 的界面覆盖 macOS SwiftUI、Windows Direct2D、HarmonyOS ArkTS 与 Android 原生视图。为了在四端保持一致的质量基线，所有 UI 设计、实现和评审都应参考仓库 [`skills/`](../skills/) 目录中的设计技能。
+DeskMate 的界面覆盖 macOS GPUI、Windows Direct2D、HarmonyOS ArkTS 与 Android 原生视图。为了在四端保持一致的质量基线，所有 UI 设计、实现和评审都应参考仓库 [`skills/`](../skills/) 目录中的设计技能。
 
 这些技能是从 [emilkowalski/skills](https://github.com/emilkowalski/skills) vendored 的工作流，不是可选的灵感清单。技能提供的是判断交互、动效与组件质量的方法；当技能建议与 DeskMate 的视觉语言、平台约束或现有架构冲突时，以项目现状为准，并记录取舍原因。
 
@@ -11,7 +11,7 @@ DeskMate 的界面覆盖 macOS SwiftUI、Windows Direct2D、HarmonyOS ArkTS 与 
 - 选择第三方 UI、动画或手势组件。
 - 进行 UI 走查、动效审查、原型探索或最差数据测试。
 
-不需要为了使用技能而强行引入不兼容依赖。技能中的 Web 示例可作为交互原则参考，但不得把 Web-only API 或库直接搬进 SwiftUI、Direct2D、ArkTS 或 Android 原生代码。
+不需要为了使用技能而强行引入不兼容依赖。技能中的 Web 示例可作为交互原则参考，但不得把 Web-only API 或库直接搬进 GPUI、Direct2D、ArkTS 或 Android 原生代码。
 
 ## 开始前
 
@@ -40,7 +40,7 @@ DeskMate 的界面覆盖 macOS SwiftUI、Windows Direct2D、HarmonyOS ArkTS 与 
 | 同时生成多个明显不同的 UI 方案并现场切换比较 | [`prototype`](../skills/prototype/SKILL.md) |
 | 用超长文本、空数据、极限数值与非拉丁字符压测 UI | [`break-ui`](../skills/break-ui/SKILL.md) |
 | 把本轮设计修正沉淀为 `DESIGN.md`、项目技能或 lint 规则 | [`learn-taste`](../skills/learn-taste/SKILL.md) |
-| 编写或审查 macOS Host 的 SwiftUI / Swift 代码 | [`write-swift`](../skills/write-swift/SKILL.md) |
+| 编写或审查 macOS Host 的原生 Swift 后端 | [`write-swift`](../skills/write-swift/SKILL.md) |
 | Web 界面在手机上的原生感、100vh、点击高亮与安全区 | [`mobile-native`](../skills/mobile-native/SKILL.md) |
 | React Native / Expo 动画、手势、屏幕转场与触觉反馈 | [`animate-expo`](../skills/animate-expo/SKILL.md) |
 | 使用或排查 Sonner toast | [`ask-sonner`](../skills/ask-sonner/SKILL.md) |

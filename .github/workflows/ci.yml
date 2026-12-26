@@ -90,10 +90,8 @@ jobs:
               -Iapps/windows-host/include -Iapps/common/include -Icore/include "$src"
           done
 
-      # `make test` already builds the .app as a prerequisite; rebuild it
-      # explicitly so the full bundle is compile-checked on its own.
-      - name: Compile-check the macOS .app bundle
-        run: make -C apps/macos-host app LIBUSB_PREFIX="$LIBUSB_PREFIX"
+      - name: Build and check the macOS GPUI bundle
+        run: make -C apps/macos-host app-test LIBUSB_PREFIX="$LIBUSB_PREFIX"
 
   android-apk:
     name: Android APK (offline packaging)

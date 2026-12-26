@@ -1,13 +1,14 @@
 package dev.deskmate.client;
 
 import android.content.Context;
-import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputFilter;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
@@ -19,35 +20,23 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Quiet Squircle modal for customizing Touch Bar scenes, app/category auto-switch bindings,
- * and 4-8 slots with 4 safe action types (shortcut, system_action, text_snippet, modifier_hold).
+ * In-page themed modal editor for Touch Bar scenes, app/category auto-switch bindings,
+ * and 4-8 slots with 4 safe action types. Aligned 1:1 with VibeCodingEditorModal.
  */
 final class TouchBarEditorModal extends FrameLayout {
     interface Callbacks {
         void onChangeConfig(TouchBarCustomScenes.TouchBarConfig next);
         void onClose();
-    }
-
-    private static final int COLOR_SCRIM = 0x8C000000;
-    private static final int COLOR_CARD_BG = 0xEB141822;
-    private static final int COLOR_CARD_BORDER = 0x1EFFFFFF;
-    private static final int COLOR_PANE_BG = 0xFF0F1219;
-    private static final int COLOR_PANE_BORDER = 0x14FFFFFF;
-    private static final int COLOR_INK_PRIMARY = 0xFFF4F6FA;
-    private static final int COLOR_INK_SECONDARY = 0xFFD2D8E4;
-    private static final int COLOR_INK_MUTED = 0xFF848D9E;
-    private int accentColor() {
-        return StudioDrawables.palette(getContext()).accent;
     }
 
     private static final String[] ACTION_IDS = {
@@ -57,9 +46,8 @@ final class TouchBarEditorModal extends FrameLayout {
         TouchBarCustomScenes.ACTION_MODIFIER_HOLD
     };
     private static final String[] ACTION_LABELS = {
-        "快捷键", "系统动作", "短文本", "按住修饰键"
+        "快捷键", "系统动作", "常用文本", "修饰键"
     };
-
     private static final String[] ACCENT_LABELS = {
         "中性", "钴蓝", "琥珀", "翠绿", "紫罗兰", "珊瑚红"
     };
@@ -67,6 +55,7 @@ final class TouchBarEditorModal extends FrameLayout {
     private final boolean isPhone;
     private final Callbacks callbacks;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private StudioDrawables.Palette palette;
 
     private TouchBarCustomScenes.TouchBarConfig config = TouchBarCustomScenes.createDefaultConfig();
     private List<TouchBarCustomScenes.RecentAppRecord> recentApps = new ArrayList<>();
@@ -77,7 +66,7 @@ final class TouchBarEditorModal extends FrameLayout {
 
     private String selectedSceneId = TouchBarCustomScenes.SCENE_ID_GENERAL;
     private int selectedSlotIndex;
-    private int phoneTab; // 0 = scenes/binding, 1 = slots/editor
+    private int activeTab; // 0 = scene/binding, 1 = slots/actions
 
     private boolean renamingScene;
     private String sceneNameDraft = "";
@@ -91,18 +80,14 @@ final class TouchBarEditorModal extends FrameLayout {
     private boolean snippetDirty;
     private boolean suppressSnippetWatcher;
 
-    private final View scrimView;
-    private final LinearLayout modalCard;
+    private final LinearLayout card;
     private final TextView hostBadgeView;
-    private final TextView preferLyricsChip;
-    private final LinearLayout phoneTabBar;
-    private final TextView phoneTabScenesBtn;
-    private final TextView phoneTabSlotsBtn;
-    private final LinearLayout leftPaneHost;
-    private final LinearLayout rightPaneHost;
+    private final TextView tabSceneBtn;
+    private final TextView tabSlotBtn;
+    private final LinearLayout tabBar;
+    private final ScrollView bodyScroll;
+    private final LinearLayout body;
 
-    private ScrollView leftScroll;
-    private ScrollView rightScroll;
     private EditText sceneRenameEdit;
     private EditText slotLabelEdit;
     private EditText snippetEdit;
@@ -136,133 +121,78 @@ final class TouchBarEditorModal extends FrameLayout {
         super(context);
         this.isPhone = isPhone;
         this.callbacks = callbacks;
-        setLayoutParams(new FrameLayout.LayoutParams(
+        this.palette = StudioDrawables.palette(context);
+
+        setLayoutParams(new LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setBackgroundColor(0x88000000);
+        setClickable(true);
+        setFocusable(true);
+        setOnClickListener(v -> closeModal());
 
-        scrimView = new View(context);
-        scrimView.setBackgroundColor(COLOR_SCRIM);
-        scrimView.setOnClickListener(v -> closeModal());
-        addView(scrimView, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        card = new BoundedCardLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        card.setPadding(dp(16f), dp(14f), dp(16f), dp(14f));
+        card.setBackground(StudioDrawables.card(
+            context, palette.cardSolid, palette.hairline, 20f, 1f));
 
-        modalCard = new BoundedCardLayout(context);
-        modalCard.setOrientation(LinearLayout.VERTICAL);
-        modalCard.setPadding(dp(isPhone ? 12f : 16f), dp(isPhone ? 10f : 14f),
-            dp(isPhone ? 12f : 16f), dp(isPhone ? 10f : 14f));
-        modalCard.setBackground(StudioDrawables.card(
-            context, COLOR_CARD_BG, COLOR_CARD_BORDER, 18f, 0.8f));
-        modalCard.setElevation(dp(16f));
-        modalCard.setClickable(true);
-        modalCard.setFocusable(true);
-
-        // Header
+        // Header (matches VibeCodingEditorModal)
         final LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
-        final TextView title = new TextView(context);
-        title.setText("自定义 Touch Bar 场景");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 14f : 15.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(COLOR_INK_PRIMARY);
-        header.addView(title, UiModels.rightMarginLp(context, 8f));
+        final TextView titleView = new TextView(context);
+        titleView.setText("Touch Bar 设置");
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(palette.ink);
+        header.addView(titleView, UiModels.rightMarginLp(context, 8f));
 
         hostBadgeView = new TextView(context);
         hostBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         hostBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
-        hostBadgeView.setTextColor(accentColor());
+        hostBadgeView.setTextColor(palette.accent);
         hostBadgeView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
-        hostBadgeView.setBackground(StudioDrawables.pill(
-            context, StudioDrawables.withAlpha(accentColor(), 0x26),
-            StudioDrawables.withAlpha(accentColor(), 0x66), 0.6f));
-        header.addView(hostBadgeView, UiModels.rightMarginLp(context, 8f));
+        hostBadgeView.setBackground(StudioDrawables.card(
+            context, palette.accentSoft, Color.TRANSPARENT, 6f, 0f));
+        hostBadgeView.setVisibility(isPhone ? GONE : VISIBLE);
+        header.addView(hostBadgeView);
 
         header.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        preferLyricsChip = new TextView(context);
-        preferLyricsChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        preferLyricsChip.setTypeface(Typeface.DEFAULT_BOLD);
-        preferLyricsChip.setGravity(Gravity.CENTER);
-        preferLyricsChip.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
-        UiModels.attachPressScale(preferLyricsChip);
-        preferLyricsChip.setOnClickListener(v -> {
-            flushPendingDrafts();
-            final TouchBarCustomScenes.TouchBarConfig next = config.copy();
-            next.preferAppSceneOverLyrics = !next.preferAppSceneOverLyrics;
-            commitConfig(next, false);
-        });
-        final LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(28f));
-        plLp.rightMargin = dp(8f);
-        header.addView(preferLyricsChip, plLp);
+        final ImageButton closeBtn = makeIconBtn(context, R.drawable.ic_quiet_close, "关闭设置");
+        closeBtn.setOnClickListener(v -> closeModal());
+        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(30f), dp(30f)));
+        card.addView(header, UiModels.bottomMarginLp(context, 10f));
 
-        final TextView doneBtn = new TextView(context);
-        doneBtn.setText("完成");
-        doneBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        doneBtn.setTextColor(Color.WHITE);
-        doneBtn.setGravity(Gravity.CENTER);
-        doneBtn.setPadding(dp(15f), 0, dp(15f), 0);
-        doneBtn.setBackground(StudioDrawables.pill(
-            context, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 0.6f));
-        UiModels.attachPressScale(doneBtn);
-        doneBtn.setOnClickListener(v -> closeModal());
-        header.addView(doneBtn, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(29f)));
-
-        modalCard.addView(header, UiModels.bottomMarginLp(context, isPhone ? 8f : 12f));
-
-        // Phone tab bar
-        phoneTabBar = new LinearLayout(context);
-        phoneTabBar.setOrientation(LinearLayout.HORIZONTAL);
-        phoneTabBar.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
-        phoneTabBar.setBackground(StudioDrawables.card(context, 0xFF0A0D13, 0x14FFFFFF, 10f, 0.6f));
-        phoneTabScenesBtn = makeTabButton(context, "场景与自动切换", 0);
-        phoneTabSlotsBtn = makeTabButton(context, "槽位与动作编辑", 1);
-        final LinearLayout.LayoutParams t1Lp = new LinearLayout.LayoutParams(0, dp(28f), 1f);
+        // Segmented tab bar (matches VibeCodingEditorModal)
+        tabBar = new LinearLayout(context);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
+        tabBar.setBackground(StudioDrawables.card(
+            context, palette.subtle, palette.softHairline, 10f, 0.7f));
+        tabSceneBtn = makeTabButton(context, "场景与绑定", 0);
+        tabSlotBtn = makeTabButton(context, "槽位与动作", 1);
+        final LinearLayout.LayoutParams t1Lp = new LinearLayout.LayoutParams(0, dp(32f), 1f);
         t1Lp.rightMargin = dp(4f);
-        phoneTabBar.addView(phoneTabScenesBtn, t1Lp);
-        phoneTabBar.addView(phoneTabSlotsBtn, new LinearLayout.LayoutParams(0, dp(28f), 1f));
-        phoneTabBar.setVisibility(isPhone ? VISIBLE : GONE);
-        if (isPhone) {
-            modalCard.addView(phoneTabBar, UiModels.bottomMarginLp(context, 8f));
-        }
+        tabBar.addView(tabSceneBtn, t1Lp);
+        tabBar.addView(tabSlotBtn, new LinearLayout.LayoutParams(0, dp(32f), 1f));
+        card.addView(tabBar, UiModels.bottomMarginLp(context, 10f));
 
-        // Body panes
-        final LinearLayout splitBody = new LinearLayout(context);
-        splitBody.setOrientation(LinearLayout.HORIZONTAL);
-
-        leftPaneHost = new LinearLayout(context);
-        leftPaneHost.setOrientation(LinearLayout.VERTICAL);
-        leftPaneHost.setPadding(dp(10f), dp(10f), dp(10f), dp(10f));
-        leftPaneHost.setBackground(StudioDrawables.card(
-            context, COLOR_PANE_BG, COLOR_PANE_BORDER, 14f, 0.6f));
-
-        rightPaneHost = new LinearLayout(context);
-        rightPaneHost.setOrientation(LinearLayout.VERTICAL);
-        rightPaneHost.setPadding(dp(12f), dp(10f), dp(12f), dp(10f));
-        rightPaneHost.setBackground(StudioDrawables.card(
-            context, COLOR_PANE_BG, COLOR_PANE_BORDER, 14f, 0.6f));
-
-        if (isPhone) {
-            splitBody.addView(leftPaneHost, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-            splitBody.addView(rightPaneHost, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        } else {
-            final LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
-                dp(272f), ViewGroup.LayoutParams.MATCH_PARENT);
-            lLp.rightMargin = dp(12f);
-            splitBody.addView(leftPaneHost, lLp);
-            splitBody.addView(rightPaneHost, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        }
-
-        modalCard.addView(splitBody, new LinearLayout.LayoutParams(
+        // Single calm scrollable body
+        bodyScroll = new ScrollView(context);
+        bodyScroll.setVerticalScrollBarEnabled(false);
+        body = new LinearLayout(context);
+        body.setOrientation(LinearLayout.VERTICAL);
+        bodyScroll.addView(body, new LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(bodyScroll, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        addView(modalCard, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        final LayoutParams cardLp = new LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        addView(card, cardLp);
     }
 
     private final class BoundedCardLayout extends LinearLayout {
@@ -274,40 +204,69 @@ final class TouchBarEditorModal extends FrameLayout {
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             final int parentW = MeasureSpec.getSize(widthMeasureSpec);
             final int parentH = MeasureSpec.getSize(heightMeasureSpec);
+            final int hMargin = dp(isPhone ? 12f : 24f);
+            final int vMargin = dp(isPhone ? 18f : 20f);
+            final int maxW = dp(isPhone ? 360f : 620f);
             final int targetW = parentW > 0
-                ? Math.min(Math.round(parentW * (isPhone ? 0.96f : 0.93f)), dp(940f))
-                : dp(900f);
+                ? Math.min(Math.max(dp(280f), parentW - hMargin * 2), maxW)
+                : maxW;
             final int targetH = parentH > 0
-                ? Math.min(Math.round(parentH * (isPhone ? 0.94f : 0.90f)), dp(630f))
-                : dp(580f);
-            if (!isPhone) {
-                final int leftW = Math.min(dp(280f), Math.max(dp(220f), Math.round(targetW * 0.32f)));
-                final ViewGroup.LayoutParams lp = leftPaneHost.getLayoutParams();
-                if (lp != null && lp.width != leftW) {
-                    lp.width = leftW;
-                    leftPaneHost.setLayoutParams(lp);
-                }
-            }
+                ? Math.min(Math.round(parentH * (isPhone ? 0.86f : 0.84f)), parentH - vMargin * 2)
+                : dp(540f);
             super.onMeasure(
                 MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY));
         }
     }
 
+    void updatePalette(StudioDrawables.Palette newPalette) {
+        this.palette = newPalette;
+        refreshCardChrome();
+        if (getVisibility() == VISIBLE) {
+            rebuild(false);
+        }
+    }
+
+    private void refreshCardChrome() {
+        final Context ctx = getContext();
+        card.setBackground(StudioDrawables.card(ctx, palette.cardSolid, palette.hairline, 20f, 1f));
+        hostBadgeView.setTextColor(palette.accent);
+        hostBadgeView.setBackground(StudioDrawables.card(
+            ctx, palette.accentSoft, Color.TRANSPARENT, 6f, 0f));
+        tabBar.setBackground(StudioDrawables.card(
+            ctx, palette.subtle, palette.softHairline, 10f, 0.7f));
+    }
+
     private TextView makeTabButton(Context ctx, String label, int idx) {
         final TextView tv = new TextView(ctx);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setGravity(Gravity.CENTER);
         UiModels.attachPressScale(tv);
         tv.setOnClickListener(v -> {
-            if (phoneTab != idx) {
+            if (activeTab != idx) {
                 flushPendingDrafts();
-                phoneTab = idx;
-                updatePhoneTabVisibility();
+                activeTab = idx;
+                rebuild(true);
             }
         });
         return tv;
+    }
+
+    private void refreshTabStyles() {
+        final TouchBarCustomScenes.TouchBarScene scene = activeScene();
+        tabSceneBtn.setText("场景与绑定");
+        tabSlotBtn.setText("槽位与动作 (" + scene.slots.size() + ")");
+        styleTabButton(tabSceneBtn, activeTab == 0);
+        styleTabButton(tabSlotBtn, activeTab == 1);
+    }
+
+    private void styleTabButton(TextView tv, boolean active) {
+        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setTextColor(active ? palette.accentFg : palette.inkSecondary);
+        tv.setBackground(active
+            ? StudioDrawables.card(getContext(), palette.accent, Color.TRANSPARENT, 8f, 0f)
+            : null);
     }
 
     void open(TouchBarCustomScenes.TouchBarConfig cfg,
@@ -318,6 +277,7 @@ final class TouchBarEditorModal extends FrameLayout {
               String fgAppName,
               int fgAppCategory) {
         clearTimers();
+        this.palette = StudioDrawables.palette(getContext());
         this.config = cfg != null ? cfg.copy() : TouchBarCustomScenes.createDefaultConfig();
         this.recentApps = recents != null ? new ArrayList<>(recents) : new ArrayList<>();
         this.isMac = isMacHost;
@@ -333,19 +293,17 @@ final class TouchBarEditorModal extends FrameLayout {
             this.selectedSceneId = this.config.scenes.get(0).id;
         }
         this.selectedSlotIndex = 0;
-        this.phoneTab = 0;
+        this.activeTab = isPhone ? 1 : 0;
         this.renamingScene = false;
         this.confirmDeleteScene = false;
         this.confirmResetMenu = false;
         syncDraftsFromSelectedSlot();
 
         hostBadgeView.setText(isMac ? "macOS (⌘)" : "Windows (Ctrl)");
+        refreshCardChrome();
         setVisibility(VISIBLE);
-        refreshHeaderControls();
-        updatePhoneTabVisibility();
-        rebuildLeftPane(true);
-        rebuildRightPane(true);
-        animateOpen();
+        rebuild(true);
+        UiModels.animatePanelEnter(card, 12f, true);
     }
 
     void closeModal() {
@@ -373,25 +331,6 @@ final class TouchBarEditorModal extends FrameLayout {
         if (imm != null && getWindowToken() != null) {
             imm.hideSoftInputFromWindow(getWindowToken(), 0);
         }
-    }
-
-    private void animateOpen() {
-        scrimView.animate().cancel();
-        modalCard.animate().cancel();
-        if (!UiModels.areAnimationsEnabled(getContext())) {
-            scrimView.setAlpha(1f);
-            modalCard.setAlpha(1f);
-            modalCard.setScaleX(1f);
-            modalCard.setScaleY(1f);
-            return;
-        }
-        scrimView.setAlpha(0f);
-        scrimView.animate().alpha(1f).setDuration(180L).start();
-        modalCard.setAlpha(0f);
-        modalCard.setScaleX(0.96f);
-        modalCard.setScaleY(0.96f);
-        modalCard.animate().alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(220L).setInterpolator(UiModels.UI_SPRING_INTERPOLATOR).start();
     }
 
     private TouchBarCustomScenes.TouchBarScene activeScene() {
@@ -460,7 +399,7 @@ final class TouchBarEditorModal extends FrameLayout {
         void mutate(TouchBarCustomScenes.TouchBarSlot slot);
     }
 
-    private void mutateSelectedSlot(SlotMutator mutator, boolean rebuildRight) {
+    private void mutateSelectedSlot(SlotMutator mutator, boolean rebuildUi) {
         final TouchBarCustomScenes.TouchBarConfig next = config.copy();
         final TouchBarCustomScenes.TouchBarScene scene =
             TouchBarCustomScenes.findSceneById(next.scenes, selectedSceneId);
@@ -470,12 +409,12 @@ final class TouchBarEditorModal extends FrameLayout {
         if (callbacks != null) {
             callbacks.onChangeConfig(next);
         }
-        if (rebuildRight) {
-            rebuildRightPane(false);
+        if (rebuildUi) {
+            rebuild(false);
         }
     }
 
-    private void commitConfig(TouchBarCustomScenes.TouchBarConfig next, boolean rebuildBoth) {
+    private void commitConfig(TouchBarCustomScenes.TouchBarConfig next, boolean resetScroll) {
         config = next;
         if (TouchBarCustomScenes.findSceneById(config.scenes, selectedSceneId) == null) {
             selectedSceneId = config.scenes.get(0).id;
@@ -490,116 +429,122 @@ final class TouchBarEditorModal extends FrameLayout {
         if (callbacks != null) {
             callbacks.onChangeConfig(next);
         }
-        refreshHeaderControls();
-        if (rebuildBoth) {
-            rebuildLeftPane(false);
-            rebuildRightPane(false);
-        }
+        rebuild(resetScroll);
     }
 
-    private void refreshHeaderControls() {
-        final boolean on = config.preferAppSceneOverLyrics;
-        preferLyricsChip.setText(on ? "专属应用优先于歌词：开" : "专属应用优先于歌词：关");
-        preferLyricsChip.setTextColor(on ? 0xFFB8D4FF : COLOR_INK_MUTED);
-        preferLyricsChip.setBackground(StudioDrawables.pill(
-            getContext(),
-            on ? StudioDrawables.withAlpha(accentColor(), 0x26) : 0xFF1A1F2B,
-            on ? StudioDrawables.withAlpha(accentColor(), 0x55) : 0x18FFFFFF, 0.6f));
-    }
-
-    private void updatePhoneTabVisibility() {
-        if (!isPhone) {
-            leftPaneHost.setVisibility(VISIBLE);
-            rightPaneHost.setVisibility(VISIBLE);
-            return;
-        }
-        leftPaneHost.setVisibility(phoneTab == 0 ? VISIBLE : GONE);
-        rightPaneHost.setVisibility(phoneTab == 1 ? VISIBLE : GONE);
-        styleTabButton(phoneTabScenesBtn, phoneTab == 0);
-        styleTabButton(phoneTabSlotsBtn, phoneTab == 1);
-    }
-
-    private void styleTabButton(TextView tv, boolean active) {
-        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? Color.WHITE : COLOR_INK_MUTED);
-        tv.setBackground(active
-            ? StudioDrawables.card(getContext(), accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 7f, 0.6f)
-            : null);
-    }
-
-    // =========================================================================
-    // Left Pane: Scenes List + Scene Operations + App/Category Binding
-    // =========================================================================
-
-    private void rebuildLeftPane(boolean resetScroll) {
-        final Context ctx = getContext();
-        final int prevY = (!resetScroll && leftScroll != null) ? leftScroll.getScrollY() : 0;
-        leftPaneHost.removeAllViews();
+    private void rebuild(boolean resetScroll) {
+        final int prevY = (!resetScroll && bodyScroll != null) ? bodyScroll.getScrollY() : 0;
+        refreshTabStyles();
+        body.removeAllViews();
         sceneRenameEdit = null;
+        slotLabelEdit = null;
+        snippetEdit = null;
+        snippetByteCounter = null;
 
+        final Context ctx = getContext();
+        if (activeTab == 0) {
+            buildSceneSettingsTab(ctx);
+        } else {
+            buildSlotSettingsTab(ctx);
+        }
+
+        if (resetScroll) {
+            bodyScroll.post(() -> bodyScroll.scrollTo(0, 0));
+        } else if (prevY > 0) {
+            bodyScroll.post(() -> bodyScroll.scrollTo(0, prevY));
+        }
+    }
+
+    // =========================================================================
+    // Tab 0: Scene List, Behavior Toggles & App/Category Auto-Switch Bindings
+    // =========================================================================
+
+    private void buildSceneSettingsTab(Context ctx) {
         final TouchBarCustomScenes.TouchBarScene current = activeScene();
 
-        // Top header: Scene list count + "+ 新建"
-        final LinearLayout hdr = new LinearLayout(ctx);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        // 1. Behavior toggles card
+        final LinearLayout toggleCard = makeSectionCard(ctx);
+        final boolean isPinned = current.id.equals(config.pinnedSceneId);
+        addToggleRow(ctx, toggleCard, "钉选此场景",
+            "开启后暂停前台应用自动切换，锁定当前场景",
+            isPinned, () -> {
+                flushPendingDrafts();
+                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
+                next.pinnedSceneId = isPinned ? "" : current.id;
+                commitConfig(next, false);
+            });
+        toggleCard.addView(UiModels.makeHairlineDivider(ctx, palette.softHairline, 0.7f));
+        addToggleRow(ctx, toggleCard, "参与前台应用自动匹配",
+            "切到已绑定应用或对应分类时自动激活此场景",
+            current.autoSwitchEnabled, () -> {
+                flushPendingDrafts();
+                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
+                final TouchBarCustomScenes.TouchBarScene s =
+                    TouchBarCustomScenes.findSceneById(next.scenes, current.id);
+                if (s != null) s.autoSwitchEnabled = !s.autoSwitchEnabled;
+                commitConfig(next, false);
+            });
+        toggleCard.addView(UiModels.makeHairlineDivider(ctx, palette.softHairline, 0.7f));
+        addToggleRow(ctx, toggleCard, "专属绑定应用优先于歌词胶囊",
+            "命中精准应用绑定时优先显示自定义按键",
+            config.preferAppSceneOverLyrics, () -> {
+                flushPendingDrafts();
+                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
+                next.preferAppSceneOverLyrics = !next.preferAppSceneOverLyrics;
+                commitConfig(next, false);
+            });
+        addSection(ctx, "切换行为", toggleCard);
 
-        final TextView title = new TextView(ctx);
-        title.setText("场景列表 (" + config.scenes.size() + "/" + TouchBarCustomScenes.MAX_SCENES + ")");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(COLOR_INK_SECONDARY);
-        title.setFontFeatureSettings("tnum");
-        hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // 2. Scene list & actions
+        final LinearLayout listHead = new LinearLayout(ctx);
+        listHead.setOrientation(LinearLayout.HORIZONTAL);
+        listHead.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView listLbl = makeMiniLabel(ctx,
+            "场景列表 (" + config.scenes.size() + "/" + TouchBarCustomScenes.MAX_SCENES + ")");
+        listLbl.setFontFeatureSettings("tnum");
+        listHead.addView(listLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final boolean canAdd = config.scenes.size() < TouchBarCustomScenes.MAX_SCENES;
-        final TextView addBtn = new TextView(ctx);
-        addBtn.setText("+ 新建");
-        addBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        addBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        addBtn.setTextColor(Color.WHITE);
-        addBtn.setGravity(Gravity.CENTER);
-        addBtn.setPadding(dp(10f), 0, dp(10f), 0);
-        addBtn.setBackground(StudioDrawables.card(ctx, accentColor(), Color.TRANSPARENT, 7f, 0f));
-        addBtn.setEnabled(canAdd);
-        addBtn.setAlpha(canAdd ? 1f : 0.45f);
-        if (canAdd) {
-            UiModels.attachPressScale(addBtn);
-            addBtn.setOnClickListener(v -> {
-                flushPendingDrafts();
-                final TouchBarCustomScenes.TouchBarConfig next =
-                    TouchBarCustomScenes.createCustomScene(config, null);
-                selectedSceneId = next.scenes.get(next.scenes.size() - 1).id;
-                selectedSlotIndex = 0;
-                renamingScene = true;
-                sceneNameDraft = next.scenes.get(next.scenes.size() - 1).name;
-                confirmDeleteScene = false;
-                confirmResetMenu = false;
-                commitConfig(next, true);
-            });
-        }
-        hdr.addView(addBtn, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(26f)));
-        leftPaneHost.addView(hdr, UiModels.bottomMarginLp(ctx, 8f));
+        final View dupBtn = makeIconTextChip(ctx, R.drawable.ic_quiet_copy, "复制", false, canAdd, () -> {
+            flushPendingDrafts();
+            final TouchBarCustomScenes.TouchBarConfig next =
+                TouchBarCustomScenes.duplicateScene(config, current.id);
+            selectedSceneId = next.scenes.get(next.scenes.size() - 1).id;
+            selectedSlotIndex = 0;
+            commitConfig(next, false);
+        });
+        listHead.addView(dupBtn, UiModels.rightMarginLp(ctx, 6f));
 
-        leftScroll = new ScrollView(ctx);
-        leftScroll.setVerticalScrollBarEnabled(true);
-        final LinearLayout body = new LinearLayout(ctx);
-        body.setOrientation(LinearLayout.VERTICAL);
+        final View newBtn = makePlusTextChip(ctx, "新建场景", canAdd, () -> {
+            flushPendingDrafts();
+            final TouchBarCustomScenes.TouchBarConfig next =
+                TouchBarCustomScenes.createCustomScene(config, null);
+            selectedSceneId = next.scenes.get(next.scenes.size() - 1).id;
+            selectedSlotIndex = 0;
+            renamingScene = true;
+            sceneNameDraft = next.scenes.get(next.scenes.size() - 1).name;
+            confirmDeleteScene = false;
+            confirmResetMenu = false;
+            commitConfig(next, false);
+        });
+        listHead.addView(newBtn);
+        body.addView(listHead, UiModels.bottomMarginLp(ctx, 6f));
 
-        // Scene cards
         for (int i = 0; i < config.scenes.size(); i++) {
             final TouchBarCustomScenes.TouchBarScene s = config.scenes.get(i);
             final boolean sel = s.id.equals(current.id);
             final boolean pinned = s.id.equals(config.pinnedSceneId);
+            final boolean isDefault = s.id.equals(config.defaultSceneId);
 
             final LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(9f), dp(8f), dp(9f), dp(8f));
+            row.setPadding(dp(12f), dp(9f), dp(12f), dp(9f));
             row.setBackground(StudioDrawables.card(
-                ctx, sel ? 0xFF1D2C47 : 0xFF171B25,
-                sel ? 0x705C92FF : 0x12FFFFFF, 10f, 0.6f));
+                ctx,
+                sel ? palette.accentSoft : palette.surface,
+                sel ? palette.accentBorder : palette.hairline,
+                11f, sel ? 1f : 0.7f));
             UiModels.attachPressScale(row);
             row.setOnClickListener(v -> {
                 if (!sel) {
@@ -610,86 +555,86 @@ final class TouchBarEditorModal extends FrameLayout {
                     confirmDeleteScene = false;
                     confirmResetMenu = false;
                     syncDraftsFromSelectedSlot();
-                    rebuildLeftPane(false);
-                    rebuildRightPane(true);
+                    rebuild(false);
                 }
             });
 
             final LinearLayout col = new LinearLayout(ctx);
             col.setOrientation(LinearLayout.VERTICAL);
+
+            final LinearLayout nameRow = new LinearLayout(ctx);
+            nameRow.setOrientation(LinearLayout.HORIZONTAL);
+            nameRow.setGravity(Gravity.CENTER_VERTICAL);
             final TextView nameTv = new TextView(ctx);
-            nameTv.setText(s.name + (pinned ? " · 已钉选" : ""));
-            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            nameTv.setText(s.name);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
             nameTv.setTypeface(Typeface.DEFAULT_BOLD);
-            nameTv.setTextColor(sel ? Color.WHITE : COLOR_INK_SECONDARY);
+            nameTv.setTextColor(sel ? palette.accent : palette.ink);
             nameTv.setMaxLines(1);
             nameTv.setEllipsize(TextUtils.TruncateAt.END);
-            col.addView(nameTv);
+            nameRow.addView(nameTv);
 
-            final String meta = (s.isBuiltIn ? "内置" : "自定义")
-                + " · " + s.slots.size() + " 键"
-                + (s.autoMatchAppIds.isEmpty() ? "" : (" · " + s.autoMatchAppIds.size() + " 应用"));
+            if (pinned || isDefault) {
+                final TextView badge = new TextView(ctx);
+                badge.setText(pinned ? "已钉选" : "默认");
+                badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                badge.setTypeface(Typeface.DEFAULT_BOLD);
+                badge.setTextColor(pinned ? palette.warning : palette.accent);
+                badge.setPadding(dp(6f), dp(1f), dp(6f), dp(1f));
+                badge.setBackground(StudioDrawables.card(
+                    ctx, pinned ? palette.warningSoft : palette.accentSoft, Color.TRANSPARENT, 5f, 0f));
+                final LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                bLp.leftMargin = dp(6f);
+                nameRow.addView(badge, bLp);
+            }
+            col.addView(nameRow);
+
+            final String meta = s.slots.size() + " 个槽位 · " + (s.isBuiltIn ? "内置" : "自定义")
+                + (s.autoMatchAppIds.isEmpty() ? "" : (" · " + s.autoMatchAppIds.size() + " 个应用"));
             final TextView metaTv = new TextView(ctx);
             metaTv.setText(meta);
-            metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            metaTv.setTextColor(sel ? 0xFFA8C6FF : COLOR_INK_MUTED);
-            metaTv.setMaxLines(1);
-            metaTv.setEllipsize(TextUtils.TruncateAt.END);
+            metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            metaTv.setFontFeatureSettings("tnum");
+            metaTv.setTextColor(palette.inkMuted);
             col.addView(metaTv);
 
             row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (sel) {
+                row.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_check, palette.accent, 15f),
+                    new LinearLayout.LayoutParams(dp(15f), dp(15f)));
+            }
             body.addView(row, UiModels.bottomMarginLp(ctx, 6f));
         }
 
-        // Selected scene action chips
-        final WrapFlowLayout actionFlow = new WrapFlowLayout(ctx, dp(5f), dp(5f));
-        actionFlow.addView(makeSmallChip(ctx, "重命名", renamingScene, () -> {
+        // Scene operations row
+        final WrapFlowLayout actionFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
+        actionFlow.addView(makeIconTextChip(ctx, R.drawable.ic_quiet_edit, "重命名", renamingScene, true, () -> {
             renamingScene = !renamingScene;
             sceneNameDraft = current.name;
             confirmDeleteScene = false;
             confirmResetMenu = false;
-            rebuildLeftPane(false);
+            rebuild(false);
         }));
-        final boolean canDup = config.scenes.size() < TouchBarCustomScenes.MAX_SCENES;
-        if (canDup) {
-            actionFlow.addView(makeSmallChip(ctx, "复制", false, () -> {
-                flushPendingDrafts();
-                final TouchBarCustomScenes.TouchBarConfig next =
-                    TouchBarCustomScenes.duplicateScene(config, current.id);
-                selectedSceneId = next.scenes.get(next.scenes.size() - 1).id;
-                selectedSlotIndex = 0;
-                commitConfig(next, true);
-            }));
-        }
-        final boolean isPinned = current.id.equals(config.pinnedSceneId);
-        actionFlow.addView(makeSmallChip(ctx, isPinned ? "取消钉选" : "钉选场景", isPinned, () -> {
+        final boolean isDef = current.id.equals(config.defaultSceneId);
+        actionFlow.addView(makePillChip(ctx, isDef ? "当前默认" : "设为默认", isDef, !isDef, () -> {
             flushPendingDrafts();
             final TouchBarCustomScenes.TouchBarConfig next = config.copy();
-            next.pinnedSceneId = isPinned ? "" : current.id;
-            commitConfig(next, true);
+            next.defaultSceneId = current.id;
+            commitConfig(next, false);
         }));
-        actionFlow.addView(makeSmallChip(ctx, current.autoSwitchEnabled ? "自动切换：开" : "自动切换：关",
-            current.autoSwitchEnabled, () -> {
-                flushPendingDrafts();
-                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
-                final TouchBarCustomScenes.TouchBarScene s =
-                    TouchBarCustomScenes.findSceneById(next.scenes, current.id);
-                if (s != null) s.autoSwitchEnabled = !s.autoSwitchEnabled;
-                commitConfig(next, true);
-            }));
-        if (current.isBuiltIn) {
-            actionFlow.addView(makeSmallChip(ctx, "恢复默认", confirmResetMenu, () -> {
-                confirmResetMenu = !confirmResetMenu;
-                renamingScene = false;
-                confirmDeleteScene = false;
-                rebuildLeftPane(false);
-            }));
-        } else if (config.scenes.size() > 1) {
+        actionFlow.addView(makeIconTextChip(ctx, R.drawable.ic_quiet_refresh, "恢复默认", confirmResetMenu, true, () -> {
+            confirmResetMenu = !confirmResetMenu;
+            renamingScene = false;
+            confirmDeleteScene = false;
+            rebuild(false);
+        }));
+        if (!current.isBuiltIn && config.scenes.size() > 1) {
             actionFlow.addView(makeDangerChip(ctx, "删除", () -> {
                 confirmDeleteScene = !confirmDeleteScene;
                 renamingScene = false;
                 confirmResetMenu = false;
-                rebuildLeftPane(false);
+                rebuild(false);
             }));
         }
         body.addView(actionFlow, UiModels.bottomMarginLp(ctx, 8f));
@@ -699,22 +644,15 @@ final class TouchBarEditorModal extends FrameLayout {
             final LinearLayout bar = new LinearLayout(ctx);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
-            bar.setPadding(dp(8f), dp(6f), dp(8f), dp(6f));
+            bar.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
             bar.setBackground(StudioDrawables.card(
-                ctx, StudioDrawables.withAlpha(accentColor(), 0x1E),
-                StudioDrawables.withAlpha(accentColor(), 0x55), 9f, 0.6f));
+                ctx, palette.accentSoft, palette.accentBorder, 11f, 0.7f));
 
-            sceneRenameEdit = new EditText(ctx);
-            sceneRenameEdit.setSingleLine(true);
+            sceneRenameEdit = makeTextInput(ctx, sceneNameDraft, "输入场景名称（≤16字）", false);
             sceneRenameEdit.setImeOptions(EditorInfo.IME_ACTION_DONE);
             sceneRenameEdit.setFilters(new InputFilter[] {
                 new InputFilter.LengthFilter(TouchBarCustomScenes.MAX_SCENE_NAME_LEN)
             });
-            sceneRenameEdit.setText(sceneNameDraft);
-            sceneRenameEdit.setTextColor(COLOR_INK_PRIMARY);
-            sceneRenameEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            sceneRenameEdit.setPadding(dp(8f), dp(4f), dp(8f), dp(4f));
-            sceneRenameEdit.setBackground(StudioDrawables.card(ctx, 0xFF0C0F16, 0x22FFFFFF, 7f, 0.6f));
             sceneRenameEdit.addTextChangedListener(new TextWatcher() {
                 @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
                 @Override public void onTextChanged(CharSequence s, int a, int b, int c) {}
@@ -722,143 +660,163 @@ final class TouchBarEditorModal extends FrameLayout {
                     sceneNameDraft = s != null ? s.toString() : "";
                 }
             });
-            final LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(0, dp(30f), 1f);
-            eLp.rightMargin = dp(6f);
+            final LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            eLp.rightMargin = dp(8f);
             bar.addView(sceneRenameEdit, eLp);
-            bar.addView(makeSmallChip(ctx, "保存", true, () -> {
+            bar.addView(makePillChip(ctx, "保存", true, true, () -> {
                 final TouchBarCustomScenes.TouchBarConfig next = config.copy();
                 final TouchBarCustomScenes.TouchBarScene s =
                     TouchBarCustomScenes.findSceneById(next.scenes, current.id);
                 if (s != null) s.name = TouchBarCustomScenes.normalizeSceneName(sceneNameDraft);
                 renamingScene = false;
                 hideSoftKeyboard();
-                commitConfig(next, true);
+                commitConfig(next, false);
             }));
-            body.addView(bar, UiModels.bottomMarginLp(ctx, 8f));
+            body.addView(bar, UiModels.bottomMarginLp(ctx, 10f));
         } else if (confirmDeleteScene && !current.isBuiltIn) {
             final LinearLayout bar = new LinearLayout(ctx);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setGravity(Gravity.CENTER_VERTICAL);
-            bar.setPadding(dp(8f), dp(6f), dp(8f), dp(6f));
-            bar.setBackground(StudioDrawables.card(ctx, 0xFF2C161B, 0x55FF5C77, 9f, 0.6f));
+            bar.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
+            bar.setBackground(StudioDrawables.card(
+                ctx, palette.dangerSoft, palette.dangerBorder, 11f, 0.7f));
             final TextView msg = new TextView(ctx);
             msg.setText("确认删除「" + current.name + "」？");
-            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            msg.setTextColor(0xFFFFA8B8);
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            msg.setTextColor(palette.danger);
             bar.addView(msg, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            bar.addView(makeDangerChip(ctx, "确认", () -> {
+            final View confirmBtn = makeSolidChip(ctx, "确认删除", Color.WHITE, palette.danger, () -> {
                 confirmDeleteScene = false;
                 final TouchBarCustomScenes.TouchBarConfig next =
                     TouchBarCustomScenes.deleteScene(config, current.id);
                 selectedSceneId = next.scenes.get(0).id;
                 selectedSlotIndex = 0;
-                commitConfig(next, true);
+                commitConfig(next, false);
+            });
+            bar.addView(confirmBtn, UiModels.rightMarginLp(ctx, 6f));
+            bar.addView(makePillChip(ctx, "取消", false, true, () -> {
+                confirmDeleteScene = false;
+                rebuild(false);
             }));
-            body.addView(bar, UiModels.bottomMarginLp(ctx, 8f));
-        } else if (confirmResetMenu && current.isBuiltIn) {
+            body.addView(bar, UiModels.bottomMarginLp(ctx, 10f));
+        } else if (confirmResetMenu) {
+            final LinearLayout bar = new LinearLayout(ctx);
+            bar.setOrientation(LinearLayout.VERTICAL);
+            bar.setPadding(dp(10f), dp(9f), dp(10f), dp(9f));
+            bar.setBackground(StudioDrawables.card(
+                ctx, palette.warningSoft, palette.warningBorder, 11f, 0.7f));
+            final TextView msg = new TextView(ctx);
+            msg.setText("恢复默认预设：");
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            msg.setTypeface(Typeface.DEFAULT_BOLD);
+            msg.setTextColor(palette.warning);
+            bar.addView(msg, UiModels.bottomMarginLp(ctx, 6f));
+
             final WrapFlowLayout resetFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
-            resetFlow.addView(makeSmallChip(ctx, "重置当前场景", true, () -> {
-                confirmResetMenu = false;
-                commitConfig(TouchBarCustomScenes.resetBuiltInScene(config, current.id), true);
-            }));
-            resetFlow.addView(makeDangerChip(ctx, "重置全部默认", () -> {
+            if (current.isBuiltIn) {
+                resetFlow.addView(makePillChip(ctx, "重置「" + current.name + "」", true, true, () -> {
+                    confirmResetMenu = false;
+                    commitConfig(TouchBarCustomScenes.resetBuiltInScene(config, current.id), false);
+                }));
+            }
+            resetFlow.addView(makePillChip(ctx, "全部恢复默认", false, true, () -> {
                 confirmResetMenu = false;
                 selectedSceneId = TouchBarCustomScenes.SCENE_ID_GENERAL;
                 selectedSlotIndex = 0;
-                commitConfig(TouchBarCustomScenes.createDefaultConfig(), true);
+                commitConfig(TouchBarCustomScenes.createDefaultConfig(), false);
             }));
-            body.addView(resetFlow, UiModels.bottomMarginLp(ctx, 8f));
+            resetFlow.addView(makePillChip(ctx, "取消", false, true, () -> {
+                confirmResetMenu = false;
+                rebuild(false);
+            }));
+            bar.addView(resetFlow);
+            body.addView(bar, UiModels.bottomMarginLp(ctx, 10f));
         }
 
-        // Divider + App Binding Section
-        body.addView(UiModels.makeHairlineDivider(ctx, 0x16FFFFFF, 0.8f), UiModels.bottomMarginLp(ctx, 8f));
-
-        final TextView bindHdr = new TextView(ctx);
-        bindHdr.setText("自动切换绑定（应用优先于分类）");
-        bindHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        bindHdr.setTypeface(Typeface.DEFAULT_BOLD);
-        bindHdr.setTextColor(COLOR_INK_SECONDARY);
-        body.addView(bindHdr, UiModels.bottomMarginLp(ctx, 6f));
-
-        // One-click bind foreground app
+        // 3. App binding card
+        final LinearLayout bindCard = makeSectionCard(ctx);
         final boolean hasFg = !foregroundAppId.isEmpty();
         final boolean fgBound = hasFg && containsIgnoreCase(current.autoMatchAppIds, foregroundAppId);
-        final TextView bindFgBtn = new TextView(ctx);
-        bindFgBtn.setText(hasFg
-            ? (fgBound ? ("已绑定前台：" + foregroundAppName) : ("+ 绑定当前前台应用：" + foregroundAppName))
-            : "暂无电脑前台应用（切到目标应用后自动检测）");
-        bindFgBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        bindFgBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        bindFgBtn.setTextColor(hasFg ? (fgBound ? 0xFF36CF8E : Color.WHITE) : COLOR_INK_MUTED);
-        bindFgBtn.setMaxLines(1);
-        bindFgBtn.setEllipsize(TextUtils.TruncateAt.END);
-        bindFgBtn.setPadding(dp(10f), dp(7f), dp(10f), dp(7f));
-        bindFgBtn.setBackground(StudioDrawables.card(
-            ctx,
-            hasFg ? (fgBound ? 0x2236CF8E : 0xFF22427A) : 0xFF151923,
-            hasFg ? (fgBound ? 0x5536CF8E : 0x665C92FF) : 0x12FFFFFF,
-            9f, 0.6f));
         if (hasFg) {
-            UiModels.attachPressScale(bindFgBtn);
-            bindFgBtn.setOnClickListener(v -> {
-                flushPendingDrafts();
-                final TouchBarCustomScenes.TouchBarConfig next = fgBound
-                    ? TouchBarCustomScenes.unbindAppIdFromScene(config, current.id, foregroundAppId)
-                    : TouchBarCustomScenes.bindAppIdToScene(config, current.id, foregroundAppId);
-                commitConfig(next, true);
-            });
-        }
-        body.addView(bindFgBtn, UiModels.bottomMarginLp(ctx, 7f));
+            final LinearLayout fgRow = new LinearLayout(ctx);
+            fgRow.setOrientation(LinearLayout.HORIZONTAL);
+            fgRow.setGravity(Gravity.CENTER_VERTICAL);
+            fgRow.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
+            fgRow.setBackground(StudioDrawables.card(
+                ctx, palette.accentSoft, palette.accentBorder, 10f, 0.7f));
 
-        // Bound appIds chips
+            final LinearLayout fgCol = new LinearLayout(ctx);
+            fgCol.setOrientation(LinearLayout.VERTICAL);
+            final TextView fgTitle = new TextView(ctx);
+            fgTitle.setText("当前前台：" + foregroundAppName);
+            fgTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            fgTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            fgTitle.setTextColor(palette.ink);
+            fgTitle.setMaxLines(1);
+            fgTitle.setEllipsize(TextUtils.TruncateAt.END);
+            fgCol.addView(fgTitle);
+            final TextView fgSub = new TextView(ctx);
+            fgSub.setText(foregroundAppId);
+            fgSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            fgSub.setTextColor(palette.inkMuted);
+            fgSub.setMaxLines(1);
+            fgSub.setEllipsize(TextUtils.TruncateAt.END);
+            fgCol.addView(fgSub);
+            fgRow.addView(fgCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final View fgBtn = makeSolidChip(ctx,
+                fgBound ? "已绑定" : "绑定到此场景",
+                fgBound ? palette.positive : palette.accentFg,
+                fgBound ? palette.positiveSoft : palette.accent,
+                () -> {
+                    flushPendingDrafts();
+                    final TouchBarCustomScenes.TouchBarConfig next = fgBound
+                        ? TouchBarCustomScenes.unbindAppIdFromScene(config, current.id, foregroundAppId)
+                        : TouchBarCustomScenes.bindAppIdToScene(config, current.id, foregroundAppId);
+                    commitConfig(next, false);
+                });
+            fgRow.addView(fgBtn);
+            bindCard.addView(fgRow, UiModels.bottomMarginLp(ctx, 8f));
+        }
+
         if (!current.autoMatchAppIds.isEmpty()) {
-            final WrapFlowLayout boundFlow = new WrapFlowLayout(ctx, dp(5f), dp(5f));
+            final WrapFlowLayout boundFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
             for (final String boundId : current.autoMatchAppIds) {
-                boundFlow.addView(makeSmallChip(ctx, boundId + " ×", true, () -> {
+                boundFlow.addView(makeRemovableAppChip(ctx, boundId, () -> {
                     flushPendingDrafts();
                     commitConfig(
-                        TouchBarCustomScenes.unbindAppIdFromScene(config, current.id, boundId), true);
+                        TouchBarCustomScenes.unbindAppIdFromScene(config, current.id, boundId), false);
                 }));
             }
-            body.addView(boundFlow, UiModels.bottomMarginLp(ctx, 7f));
+            bindCard.addView(boundFlow, UiModels.bottomMarginLp(ctx, 8f));
         }
 
-        // Recent seen apps
         if (!recentApps.isEmpty()) {
-            final TextView recHdr = new TextView(ctx);
-            recHdr.setText("最近见过的电脑应用（点击绑定/解绑）");
-            recHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            recHdr.setTextColor(COLOR_INK_MUTED);
-            body.addView(recHdr, UiModels.bottomMarginLp(ctx, 4f));
-
-            final WrapFlowLayout recFlow = new WrapFlowLayout(ctx, dp(5f), dp(5f));
+            bindCard.addView(makeMiniLabel(ctx, "最近见过的电脑应用（点击绑定/解绑）"),
+                UiModels.bottomMarginLp(ctx, 5f));
+            final WrapFlowLayout recFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
             final int showCount = Math.min(recentApps.size(), 12);
             for (int i = 0; i < showCount; i++) {
                 final TouchBarCustomScenes.RecentAppRecord rec = recentApps.get(i);
                 final boolean bound = containsIgnoreCase(current.autoMatchAppIds, rec.appId);
-                recFlow.addView(makeSmallChip(ctx, rec.appName, bound, () -> {
+                recFlow.addView(makePillChip(ctx, rec.appName, bound, true, () -> {
                     flushPendingDrafts();
                     final TouchBarCustomScenes.TouchBarConfig next = bound
                         ? TouchBarCustomScenes.unbindAppIdFromScene(config, current.id, rec.appId)
                         : TouchBarCustomScenes.bindAppIdToScene(config, current.id, rec.appId);
-                    commitConfig(next, true);
+                    commitConfig(next, false);
                 }));
             }
-            body.addView(recFlow, UiModels.bottomMarginLp(ctx, 8f));
+            bindCard.addView(recFlow, UiModels.bottomMarginLp(ctx, 8f));
         }
 
-        // 8 Category chips
-        final TextView catHdr = new TextView(ctx);
-        catHdr.setText("按应用分类自动匹配");
-        catHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        catHdr.setTextColor(COLOR_INK_MUTED);
-        body.addView(catHdr, UiModels.bottomMarginLp(ctx, 5f));
-
-        final WrapFlowLayout catFlow = new WrapFlowLayout(ctx, dp(5f), dp(5f));
+        bindCard.addView(makeMiniLabel(ctx, "按应用分类自动匹配"), UiModels.bottomMarginLp(ctx, 5f));
+        final WrapFlowLayout catFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
         for (int cat = TouchBarCustomScenes.APP_CATEGORY_MIN; cat <= TouchBarCustomScenes.APP_CATEGORY_MAX; cat++) {
             final int catVal = cat;
             final boolean active = current.autoMatchCategories.contains(catVal);
-            catFlow.addView(makeSmallChip(ctx, TouchBarCustomScenes.appCategoryName(catVal), active, () -> {
+            catFlow.addView(makePillChip(ctx, TouchBarCustomScenes.appCategoryName(catVal), active, true, () -> {
                 flushPendingDrafts();
                 final TouchBarCustomScenes.TouchBarConfig next = config.copy();
                 final TouchBarCustomScenes.TouchBarScene s =
@@ -870,199 +828,117 @@ final class TouchBarEditorModal extends FrameLayout {
                         s.autoMatchCategories.add(catVal);
                     }
                 }
-                commitConfig(next, true);
+                commitConfig(next, false);
             }));
         }
-        body.addView(catFlow);
-
-        leftScroll.addView(body, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        leftPaneHost.addView(leftScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        if (prevY > 0) {
-            leftScroll.post(() -> {
-                if (leftScroll != null) leftScroll.scrollTo(0, prevY);
-            });
-        }
+        bindCard.addView(catFlow);
+        addSection(ctx, "自动切换绑定（应用优先于分类）", bindCard);
     }
 
     // =========================================================================
-    // Right Pane: Live Touch Bar Preview (4-8 slots) + Slot Action Editor
+    // Tab 1: Scene Quick Bar + 2-Column Slot Grid + Slot Detail Editor Card
     // =========================================================================
 
-    private void rebuildRightPane(boolean resetScroll) {
-        final Context ctx = getContext();
-        final int prevY = (!resetScroll && rightScroll != null) ? rightScroll.getScrollY() : 0;
-        rightPaneHost.removeAllViews();
-        slotLabelEdit = null;
-        snippetEdit = null;
-        snippetByteCounter = null;
-
+    private void buildSlotSettingsTab(Context ctx) {
         final TouchBarCustomScenes.TouchBarScene scene = activeScene();
         final TouchBarCustomScenes.TouchBarSlot slot = activeSlot();
         if (slot == null) return;
 
-        // Top: Preview bar header + slot add/reorder/delete controls
-        final LinearLayout previewHdr = new LinearLayout(ctx);
-        previewHdr.setOrientation(LinearLayout.HORIZONTAL);
-        previewHdr.setGravity(Gravity.CENTER_VERTICAL);
+        // Scene quick switcher row
+        final HorizontalScrollView sceneHsv = new HorizontalScrollView(ctx);
+        sceneHsv.setHorizontalScrollBarEnabled(false);
+        final LinearLayout sceneRow = new LinearLayout(ctx);
+        sceneRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < config.scenes.size(); i++) {
+            final TouchBarCustomScenes.TouchBarScene s = config.scenes.get(i);
+            final boolean sel = s.id.equals(scene.id);
+            final TextView chip = makePillChip(ctx, s.name, sel, true, () -> {
+                if (!sel) {
+                    flushPendingDrafts();
+                    selectedSceneId = s.id;
+                    selectedSlotIndex = 0;
+                    syncDraftsFromSelectedSlot();
+                    rebuild(false);
+                }
+            });
+            final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f));
+            if (i + 1 < config.scenes.size()) lp.rightMargin = dp(6f);
+            sceneRow.addView(chip, lp);
+        }
+        sceneHsv.addView(sceneRow);
+        body.addView(sceneHsv, UiModels.bottomMarginLp(ctx, 10f));
 
-        final TextView pTitle = new TextView(ctx);
-        pTitle.setText("Touch Bar 实时预览（" + scene.slots.size() + "/" + TouchBarCustomScenes.MAX_SLOTS + "）");
-        pTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        pTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        pTitle.setTextColor(COLOR_INK_SECONDARY);
-        pTitle.setFontFeatureSettings("tnum");
-        previewHdr.addView(pTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // 2-column slot grid (matches VibeCodingEditorModal)
+        final boolean canAddSlot = scene.slots.size() < TouchBarCustomScenes.MAX_SLOTS;
+        final int totalTiles = scene.slots.size() + (canAddSlot ? 1 : 0);
+        for (int i = 0; i < totalTiles; i += 2) {
+            final LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(makeSlotTile(ctx, scene, i), weightLp(0, 1f, dp(4f)));
+            if (i + 1 < totalTiles) {
+                row.addView(makeSlotTile(ctx, scene, i + 1), weightLp(dp(4f), 1f, 0));
+            } else {
+                row.addView(new View(ctx), weightLp(dp(4f), 1f, 0));
+            }
+            body.addView(row, UiModels.bottomMarginLp(ctx, 6f));
+        }
+
+        // Selected slot detail editor card
+        final LinearLayout editorCard = makeSectionCard(ctx);
+
+        final LinearLayout edHead = new LinearLayout(ctx);
+        edHead.setOrientation(LinearLayout.HORIZONTAL);
+        edHead.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView edTitle = makeMiniLabel(ctx,
+            "编辑当前槽位 (" + (selectedSlotIndex + 1) + "/" + scene.slots.size() + ")");
+        edTitle.setFontFeatureSettings("tnum");
+        edHead.addView(edTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         final boolean canLeft = selectedSlotIndex > 0;
         final boolean canRight = selectedSlotIndex + 1 < scene.slots.size();
-        final boolean canAddSlot = scene.slots.size() < TouchBarCustomScenes.MAX_SLOTS;
-        final boolean canDelSlot = scene.slots.size() > TouchBarCustomScenes.MIN_SLOTS;
-
-        previewHdr.addView(makeControlBtn(ctx, "←", canLeft, () -> {
+        edHead.addView(makeSmallIconBtn(ctx, R.drawable.ic_quiet_arrow_left, "前移槽位", canLeft, () -> {
             flushPendingDrafts();
             final TouchBarCustomScenes.TouchBarConfig next = config.copy();
             final TouchBarCustomScenes.TouchBarScene s =
                 TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
             if (TouchBarCustomScenes.moveSlotInScene(s, selectedSlotIndex, selectedSlotIndex - 1)) {
                 selectedSlotIndex--;
-                commitConfig(next, true);
+                commitConfig(next, false);
             }
-        }), UiModels.rightMarginLp(ctx, 4f));
+        }), UiModels.rightMarginLp(ctx, 5f));
 
-        previewHdr.addView(makeControlBtn(ctx, "→", canRight, () -> {
+        edHead.addView(makeSmallIconBtn(ctx, R.drawable.ic_quiet_arrow_right, "后移槽位", canRight, () -> {
             flushPendingDrafts();
             final TouchBarCustomScenes.TouchBarConfig next = config.copy();
             final TouchBarCustomScenes.TouchBarScene s =
                 TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
             if (TouchBarCustomScenes.moveSlotInScene(s, selectedSlotIndex, selectedSlotIndex + 1)) {
                 selectedSlotIndex++;
-                commitConfig(next, true);
+                commitConfig(next, false);
             }
-        }), UiModels.rightMarginLp(ctx, 4f));
+        }), UiModels.rightMarginLp(ctx, 5f));
 
-        previewHdr.addView(makeControlBtn(ctx, "+ 槽位", canAddSlot, () -> {
-            flushPendingDrafts();
-            final TouchBarCustomScenes.TouchBarConfig next = config.copy();
-            final TouchBarCustomScenes.TouchBarScene s =
-                TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
-            if (TouchBarCustomScenes.addSlotToScene(s)) {
-                selectedSlotIndex = s.slots.size() - 1;
-                commitConfig(next, true);
-            }
-        }), UiModels.rightMarginLp(ctx, 4f));
-
-        previewHdr.addView(makeControlBtn(ctx, "删除", canDelSlot, () -> {
-            flushPendingDrafts();
-            final TouchBarCustomScenes.TouchBarConfig next = config.copy();
-            final TouchBarCustomScenes.TouchBarScene s =
-                TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
-            if (TouchBarCustomScenes.removeSlotFromScene(s, selectedSlotIndex)) {
-                selectedSlotIndex = Math.min(selectedSlotIndex, s.slots.size() - 1);
-                commitConfig(next, true);
-            }
-        }));
-        rightPaneHost.addView(previewHdr, UiModels.bottomMarginLp(ctx, 6f));
-
-        // Live Touch Bar preview strip
-        final HorizontalScrollView previewHsv = new HorizontalScrollView(ctx);
-        previewHsv.setHorizontalScrollBarEnabled(false);
-        previewHsv.setPadding(dp(6f), dp(6f), dp(6f), dp(6f));
-        previewHsv.setBackground(StudioDrawables.card(ctx, 0xFF0A0D13, 0x24FFFFFF, 12f, 0.8f));
-
-        final LinearLayout previewRow = new LinearLayout(ctx);
-        previewRow.setOrientation(LinearLayout.HORIZONTAL);
-        previewRow.setGravity(Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < scene.slots.size(); i++) {
-            final int idx = i;
-            final TouchBarCustomScenes.TouchBarSlot s = scene.slots.get(i);
-            final boolean sel = (i == selectedSlotIndex);
-            final int accentSolid = accentSolidColor(s.accentColor);
-            final int bg = sel ? accentBgColor(s.accentColor, true) : accentBgColor(s.accentColor, false);
-            final int border = sel ? accentSolid : accentBorderColor(s.accentColor);
-
-            final LinearLayout cap = new LinearLayout(ctx);
-            cap.setOrientation(LinearLayout.HORIZONTAL);
-            cap.setGravity(Gravity.CENTER_VERTICAL);
-            cap.setPadding(dp(9f), dp(5f), dp(9f), dp(5f));
-            cap.setBackground(StudioDrawables.card(ctx, bg, border, 8f, sel ? 1.4f : 0.7f));
-            UiModels.attachPressScale(cap);
-            cap.setOnClickListener(v -> {
-                if (idx != selectedSlotIndex) {
-                    flushPendingDrafts();
-                    selectedSlotIndex = idx;
-                    syncDraftsFromSelectedSlot();
-                    rebuildRightPane(true);
+        if (scene.slots.size() > TouchBarCustomScenes.MIN_SLOTS) {
+            edHead.addView(makeDangerChip(ctx, "删除", () -> {
+                flushPendingDrafts();
+                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
+                final TouchBarCustomScenes.TouchBarScene s =
+                    TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
+                if (TouchBarCustomScenes.removeSlotFromScene(s, selectedSlotIndex)) {
+                    selectedSlotIndex = Math.min(selectedSlotIndex, s.slots.size() - 1);
+                    commitConfig(next, false);
                 }
-            });
-
-            final int iconRes = iconResForName(s.icon);
-            if (iconRes != 0) {
-                final ImageView iv = UiIcons.decorativeImage(ctx, iconRes, accentSolid, 12.5f);
-                final LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(12.5f), dp(12.5f));
-                ivLp.rightMargin = dp(4f);
-                cap.addView(iv, ivLp);
-            }
-
-            final LinearLayout tCol = new LinearLayout(ctx);
-            tCol.setOrientation(LinearLayout.VERTICAL);
-            final TextView lTv = new TextView(ctx);
-            lTv.setText(s.label);
-            lTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            lTv.setTypeface(Typeface.DEFAULT_BOLD);
-            lTv.setTextColor(Color.WHITE);
-            lTv.setMaxLines(1);
-            tCol.addView(lTv);
-
-            final TextView hTv = new TextView(ctx);
-            hTv.setText(TouchBarCustomScenes.formatSlotHint(s, isMac));
-            hTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-            hTv.setTextColor(0x9AFFFFFF);
-            hTv.setMaxLines(1);
-            tCol.addView(hTv);
-            cap.addView(tCol);
-
-            final LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36f));
-            if (i + 1 < scene.slots.size()) cLp.rightMargin = dp(6f);
-            previewRow.addView(cap, cLp);
+            }));
         }
-        previewHsv.addView(previewRow);
-        rightPaneHost.addView(previewHsv, UiModels.bottomMarginLp(ctx, 10f));
+        editorCard.addView(edHead, UiModels.bottomMarginLp(ctx, 10f));
 
-        // Scrollable slot editor
-        rightScroll = new ScrollView(ctx);
-        rightScroll.setVerticalScrollBarEnabled(true);
-        final LinearLayout editorBody = new LinearLayout(ctx);
-        editorBody.setOrientation(LinearLayout.VERTICAL);
-        editorBody.setPadding(0, 0, dp(4f), dp(6f));
-
-        // 1. Label input (1-8 chars)
-        final LinearLayout labelRow = new LinearLayout(ctx);
-        labelRow.setOrientation(LinearLayout.HORIZONTAL);
-        labelRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        final TextView lTitle = new TextView(ctx);
-        lTitle.setText("名称（1–8 字）");
-        lTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        lTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        lTitle.setTextColor(COLOR_INK_SECONDARY);
-        labelRow.addView(lTitle, UiModels.rightMarginLp(ctx, 8f));
-
-        slotLabelEdit = new EditText(ctx);
-        slotLabelEdit.setSingleLine(true);
+        // 1. Label input
+        slotLabelEdit = makeTextInput(ctx, slotLabelDraft, "按钮名称（1–8 字，如：运行、截屏）", false);
         slotLabelEdit.setImeOptions(EditorInfo.IME_ACTION_DONE);
         slotLabelEdit.setFilters(new InputFilter[] {
             new InputFilter.LengthFilter(TouchBarCustomScenes.MAX_LABEL_LEN)
         });
-        slotLabelEdit.setTextColor(COLOR_INK_PRIMARY);
-        slotLabelEdit.setHintTextColor(COLOR_INK_MUTED);
-        slotLabelEdit.setHint("如：运行、截屏、常用语");
-        slotLabelEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        slotLabelEdit.setPadding(dp(10f), 0, dp(10f), 0);
-        slotLabelEdit.setBackground(StudioDrawables.card(ctx, 0xFF0A0D13, 0x1EFFFFFF, 8f, 0.6f));
         suppressLabelWatcher = true;
         slotLabelEdit.setText(slotLabelDraft);
         suppressLabelWatcher = false;
@@ -1081,22 +957,15 @@ final class TouchBarEditorModal extends FrameLayout {
             if (actionId == EditorInfo.IME_ACTION_DONE) {
                 flushPendingDrafts();
                 hideSoftKeyboard();
-                rebuildRightPane(false);
+                rebuild(false);
                 return true;
             }
             return false;
         });
-        labelRow.addView(slotLabelEdit, new LinearLayout.LayoutParams(0, dp(32f), 1f));
-        editorBody.addView(labelRow, UiModels.bottomMarginLp(ctx, 10f));
+        editorCard.addView(slotLabelEdit, UiModels.bottomMarginLp(ctx, 10f));
 
-        // 2. Accent color picker (6 colors)
-        final TextView accHdr = new TextView(ctx);
-        accHdr.setText("强调色");
-        accHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        accHdr.setTypeface(Typeface.DEFAULT_BOLD);
-        accHdr.setTextColor(COLOR_INK_SECONDARY);
-        editorBody.addView(accHdr, UiModels.bottomMarginLp(ctx, 5f));
-
+        // 2. Accent color picker
+        editorCard.addView(makeMiniLabel(ctx, "强调色"), UiModels.bottomMarginLp(ctx, 5f));
         final WrapFlowLayout accentFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
         for (int i = 0; i < TouchBarCustomScenes.ACCENT_COLORS.length; i++) {
             final String accId = TouchBarCustomScenes.ACCENT_COLORS[i];
@@ -1105,10 +974,12 @@ final class TouchBarEditorModal extends FrameLayout {
             final LinearLayout chip = new LinearLayout(ctx);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            chip.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
-            chip.setBackground(StudioDrawables.pill(
-                ctx, sel ? accentBgColor(accId, true) : 0xFF171B25,
-                sel ? swatchCol : 0x18FFFFFF, sel ? 1.2f : 0.6f));
+            chip.setPadding(dp(9f), dp(5f), dp(10f), dp(5f));
+            chip.setBackground(StudioDrawables.card(
+                ctx,
+                sel ? accentBgColor(accId, true) : palette.subtle,
+                sel ? swatchCol : palette.softHairline,
+                8f, sel ? 1.1f : 0.7f));
             final View dot = new View(ctx);
             dot.setBackground(StudioDrawables.circleDot(swatchCol));
             final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(8f), dp(8f));
@@ -1117,7 +988,8 @@ final class TouchBarEditorModal extends FrameLayout {
             final TextView tv = new TextView(ctx);
             tv.setText(ACCENT_LABELS[i]);
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            tv.setTextColor(sel ? Color.WHITE : COLOR_INK_SECONDARY);
+            tv.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            tv.setTextColor(sel ? palette.ink : palette.inkSecondary);
             chip.addView(tv);
             UiModels.attachPressScale(chip);
             chip.setOnClickListener(v -> {
@@ -1126,16 +998,10 @@ final class TouchBarEditorModal extends FrameLayout {
             });
             accentFlow.addView(chip);
         }
-        editorBody.addView(accentFlow, UiModels.bottomMarginLp(ctx, 10f));
+        editorCard.addView(accentFlow, UiModels.bottomMarginLp(ctx, 10f));
 
-        // 3. Icon picker (23-item Quiet Glyph whitelist)
-        final TextView iconHdr = new TextView(ctx);
-        iconHdr.setText("图标（可选）");
-        iconHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        iconHdr.setTypeface(Typeface.DEFAULT_BOLD);
-        iconHdr.setTextColor(COLOR_INK_SECONDARY);
-        editorBody.addView(iconHdr, UiModels.bottomMarginLp(ctx, 5f));
-
+        // 3. Icon picker (Quiet Glyph whitelist)
+        editorCard.addView(makeMiniLabel(ctx, "图标（可选）"), UiModels.bottomMarginLp(ctx, 5f));
         final HorizontalScrollView iconHsv = new HorizontalScrollView(ctx);
         iconHsv.setHorizontalScrollBarEnabled(false);
         final LinearLayout iconRow = new LinearLayout(ctx);
@@ -1145,20 +1011,22 @@ final class TouchBarEditorModal extends FrameLayout {
             final boolean sel = iconName.equals(slot.icon);
             final FrameLayout box = new FrameLayout(ctx);
             box.setBackground(StudioDrawables.card(
-                ctx, sel ? StudioDrawables.withAlpha(accentColor(), 0x38) : 0xFF171B25,
-                sel ? accentColor() : 0x16FFFFFF, 8f, sel ? 1.1f : 0.6f));
+                ctx,
+                sel ? palette.accent : palette.subtle,
+                sel ? Color.TRANSPARENT : palette.softHairline,
+                7f, sel ? 0f : 0.7f));
             if (iconName.isEmpty()) {
                 final TextView noneTv = new TextView(ctx);
                 noneTv.setText("无");
                 noneTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                noneTv.setTextColor(sel ? Color.WHITE : COLOR_INK_MUTED);
-                box.addView(noneTv, new FrameLayout.LayoutParams(
+                noneTv.setTextColor(sel ? palette.accentFg : palette.inkSecondary);
+                box.addView(noneTv, new LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
             } else {
                 final int res = iconResForName(iconName);
                 if (res != 0) {
-                    box.addView(UiIcons.decorativeImage(ctx, res, sel ? Color.WHITE : COLOR_INK_SECONDARY, 14f),
-                        new FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.CENTER));
+                    box.addView(UiIcons.decorativeImage(ctx, res, sel ? palette.accentFg : palette.inkSecondary, 14f),
+                        new LayoutParams(dp(14f), dp(14f), Gravity.CENTER));
                 }
             }
             UiModels.attachPressScale(box);
@@ -1166,36 +1034,30 @@ final class TouchBarEditorModal extends FrameLayout {
                 flushPendingDrafts();
                 mutateSelectedSlot(s -> s.icon = iconName, true);
             });
-            final LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(30f), dp(30f));
+            final LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(30f), dp(28f));
             if (i + 1 < TouchBarCustomScenes.ICON_WHITELIST.length) bLp.rightMargin = dp(5f);
             iconRow.addView(box, bLp);
         }
         iconHsv.addView(iconRow);
-        editorBody.addView(iconHsv, UiModels.bottomMarginLp(ctx, 10f));
+        editorCard.addView(iconHsv, UiModels.bottomMarginLp(ctx, 10f));
 
         // 4. Action Type Segmented Control
-        final TextView actHdr = new TextView(ctx);
-        actHdr.setText("动作类型");
-        actHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        actHdr.setTypeface(Typeface.DEFAULT_BOLD);
-        actHdr.setTextColor(COLOR_INK_SECONDARY);
-        editorBody.addView(actHdr, UiModels.bottomMarginLp(ctx, 5f));
-
         final LinearLayout actSeg = new LinearLayout(ctx);
         actSeg.setOrientation(LinearLayout.HORIZONTAL);
         actSeg.setPadding(dp(3f), dp(3f), dp(3f), dp(3f));
-        actSeg.setBackground(StudioDrawables.card(ctx, 0xFF0A0D13, 0x14FFFFFF, 10f, 0.6f));
+        actSeg.setBackground(StudioDrawables.card(
+            ctx, palette.subtle, palette.softHairline, 10f, 0.7f));
         for (int i = 0; i < ACTION_IDS.length; i++) {
             final String aid = ACTION_IDS[i];
             final boolean active = aid.equals(slot.actionType);
             final TextView opt = new TextView(ctx);
             opt.setText(ACTION_LABELS[i]);
-            opt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            opt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             opt.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            opt.setTextColor(active ? Color.WHITE : COLOR_INK_MUTED);
+            opt.setTextColor(active ? palette.accentFg : palette.inkSecondary);
             opt.setGravity(Gravity.CENTER);
             opt.setBackground(active
-                ? StudioDrawables.card(ctx, accentColor(), StudioDrawables.withAlpha(accentColor(), 0x99), 7f, 0.6f) : null);
+                ? StudioDrawables.card(ctx, palette.accent, Color.TRANSPARENT, 8f, 0f) : null);
             UiModels.attachPressScale(opt);
             opt.setOnClickListener(v -> {
                 if (!aid.equals(slot.actionType)) {
@@ -1203,83 +1065,149 @@ final class TouchBarEditorModal extends FrameLayout {
                     mutateSelectedSlot(s -> {
                         s.actionType = aid;
                         if (TouchBarCustomScenes.ACTION_SHORTCUT.equals(aid) && s.hidUsage == 0) {
-                            s.hidUsage = 0x06; // C
+                            s.hidUsage = 0x06;
                             s.usePrimaryMod = true;
                         }
                     }, true);
                 }
             });
-            final LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, dp(28f), 1f);
+            final LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, dp(30f), 1f);
             if (i + 1 < ACTION_IDS.length) oLp.rightMargin = dp(3f);
             actSeg.addView(opt, oLp);
         }
-        editorBody.addView(actSeg, UiModels.bottomMarginLp(ctx, 10f));
+        editorCard.addView(actSeg, UiModels.bottomMarginLp(ctx, 10f));
 
-        // 5. Action-Specific Configurator
+        // 5. Action-specific controls
         if (TouchBarCustomScenes.ACTION_SHORTCUT.equals(slot.actionType)) {
-            buildShortcutConfigurator(ctx, editorBody, slot);
+            buildShortcutConfigurator(ctx, editorCard, slot);
         } else if (TouchBarCustomScenes.ACTION_SYSTEM.equals(slot.actionType)) {
-            buildSystemActionConfigurator(ctx, editorBody, slot);
+            buildSystemActionConfigurator(ctx, editorCard, slot);
         } else if (TouchBarCustomScenes.ACTION_TEXT_SNIPPET.equals(slot.actionType)) {
-            buildTextSnippetConfigurator(ctx, editorBody, slot);
+            buildTextSnippetConfigurator(ctx, editorCard, slot);
         } else {
-            buildModifierHoldConfigurator(ctx, editorBody, slot);
+            buildModifierHoldConfigurator(ctx, editorCard, slot);
         }
 
-        rightScroll.addView(editorBody, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        rightPaneHost.addView(rightScroll, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(editorCard, UiModels.bottomMarginLp(ctx, 4f));
+    }
 
-        if (prevY > 0) {
-            rightScroll.post(() -> {
-                if (rightScroll != null) rightScroll.scrollTo(0, prevY);
+    private View makeSlotTile(Context ctx, TouchBarCustomScenes.TouchBarScene scene, int idx) {
+        if (idx >= scene.slots.size()) {
+            // "+ 新增槽位" tile matching VibeCodingEditorModal
+            final LinearLayout addTile = new LinearLayout(ctx);
+            addTile.setOrientation(LinearLayout.HORIZONTAL);
+            addTile.setGravity(Gravity.CENTER);
+            addTile.setMinimumHeight(dp(44f));
+            addTile.setBackground(StudioDrawables.card(
+                ctx, palette.accentSoft, palette.accentBorder, 10f, 0.7f));
+            addTile.addView(makePlusIcon(palette.accent, 13f, 10f), UiModels.rightMarginLp(ctx, 5f));
+            final TextView tv = new TextView(ctx);
+            tv.setText("新增槽位");
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setTextColor(palette.accent);
+            addTile.addView(tv);
+            UiModels.attachPressScale(addTile);
+            addTile.setOnClickListener(v -> {
+                flushPendingDrafts();
+                final TouchBarCustomScenes.TouchBarConfig next = config.copy();
+                final TouchBarCustomScenes.TouchBarScene s =
+                    TouchBarCustomScenes.findSceneById(next.scenes, scene.id);
+                if (TouchBarCustomScenes.addSlotToScene(s)) {
+                    selectedSlotIndex = s.slots.size() - 1;
+                    commitConfig(next, false);
+                }
             });
+            return addTile;
         }
+
+        final TouchBarCustomScenes.TouchBarSlot s = scene.slots.get(idx);
+        final boolean sel = (idx == selectedSlotIndex);
+        final LinearLayout tile = new LinearLayout(ctx);
+        tile.setOrientation(LinearLayout.HORIZONTAL);
+        tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
+        final boolean isNeutral = TouchBarCustomScenes.ACCENT_NEUTRAL.equals(s.accentColor)
+            || s.accentColor == null || s.accentColor.isEmpty();
+        final int bg = sel ? palette.accentSoft : (isNeutral ? palette.surface : accentBgColor(s.accentColor, false));
+        final int border = sel ? palette.accentBorder : (isNeutral ? palette.hairline : accentBorderColor(s.accentColor));
+        tile.setBackground(StudioDrawables.card(ctx, bg, border, 10f, sel ? 1f : 0.7f));
+        UiModels.attachPressScale(tile);
+        tile.setOnClickListener(v -> {
+            if (idx != selectedSlotIndex) {
+                flushPendingDrafts();
+                selectedSlotIndex = idx;
+                syncDraftsFromSelectedSlot();
+                rebuild(false);
+            }
+        });
+
+        final int iconRes = iconResForName(s.icon);
+        if (iconRes != 0) {
+            final int iconTint = isNeutral ? (sel ? palette.accent : palette.inkSecondary) : accentSolidColor(s.accentColor);
+            final ImageView iv = UiIcons.decorativeImage(ctx, iconRes, iconTint, 13f);
+            final LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(13f), dp(13f));
+            ivLp.rightMargin = dp(6f);
+            tile.addView(iv, ivLp);
+        }
+
+        final LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        final TextView title = new TextView(ctx);
+        title.setText(s.label);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(sel ? palette.accent : palette.ink);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(title);
+        final TextView hint = new TextView(ctx);
+        hint.setText(TouchBarCustomScenes.formatSlotHint(s, isMac));
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        hint.setTextColor(palette.inkMuted);
+        hint.setMaxLines(1);
+        hint.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(hint);
+        tile.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return tile;
     }
 
     private void buildShortcutConfigurator(Context ctx, LinearLayout parent, TouchBarCustomScenes.TouchBarSlot slot) {
         final TextView modHdr = new TextView(ctx);
-        modHdr.setText("修饰键（" + TouchBarCustomScenes.formatSlotHint(slot, isMac) + "）");
+        modHdr.setText("当前动作：" + TouchBarCustomScenes.formatSlotHint(slot, isMac));
         modHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         modHdr.setTypeface(Typeface.DEFAULT_BOLD);
-        modHdr.setTextColor(COLOR_INK_SECONDARY);
-        parent.addView(modHdr, UiModels.bottomMarginLp(ctx, 6f));
+        modHdr.setTextColor(palette.accent);
+        parent.addView(modHdr, UiModels.bottomMarginLp(ctx, 8f));
 
         final WrapFlowLayout modFlow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
-        modFlow.addView(makeSmallChip(ctx, "自动主修饰 (" + (isMac ? "⌘" : "Ctrl") + ")",
-            slot.usePrimaryMod, () -> mutateSelectedSlot(s -> {
+        modFlow.addView(makePillChip(ctx, "主" + (isMac ? "⌘" : "Ctrl"),
+            slot.usePrimaryMod, true, () -> mutateSelectedSlot(s -> {
                 s.winOverride = null;
                 s.usePrimaryMod = !s.usePrimaryMod;
             }, true)));
-        modFlow.addView(makeSmallChip(ctx, "Ctrl", (slot.modMask & TouchBarCustomScenes.HID_MOD_CTRL) != 0,
-            () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_CTRL)));
-        modFlow.addView(makeSmallChip(ctx, "Shift", (slot.modMask & TouchBarCustomScenes.HID_MOD_SHIFT) != 0,
-            () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_SHIFT)));
-        modFlow.addView(makeSmallChip(ctx, isMac ? "Opt" : "Alt",
+        modFlow.addView(makePillChip(ctx, "Ctrl", (slot.modMask & TouchBarCustomScenes.HID_MOD_CTRL) != 0,
+            true, () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_CTRL)));
+        modFlow.addView(makePillChip(ctx, "Shift", (slot.modMask & TouchBarCustomScenes.HID_MOD_SHIFT) != 0,
+            true, () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_SHIFT)));
+        modFlow.addView(makePillChip(ctx, isMac ? "Opt" : "Alt",
             (slot.modMask & TouchBarCustomScenes.HID_MOD_ALT) != 0,
-            () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_ALT)));
-        modFlow.addView(makeSmallChip(ctx, isMac ? "Cmd" : "Win",
+            true, () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_ALT)));
+        modFlow.addView(makePillChip(ctx, isMac ? "Cmd" : "Win",
             (slot.modMask & TouchBarCustomScenes.HID_MOD_META) != 0,
-            () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_META)));
+            true, () -> toggleSlotModBit(TouchBarCustomScenes.HID_MOD_META)));
         parent.addView(modFlow, UiModels.bottomMarginLp(ctx, 10f));
 
         final TouchBarCustomScenes.ResolvedShortcut resolved =
             TouchBarCustomScenes.resolveShortcutForHost(slot, isMac);
         for (int g = 0; g < TabletExpressKeys.PICKER_GROUPS.size(); g++) {
             final TabletExpressKeys.KeyChoiceGroup group = TabletExpressKeys.PICKER_GROUPS.get(g);
-            final TextView gTitle = new TextView(ctx);
-            gTitle.setText(group.title);
-            gTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            gTitle.setTypeface(Typeface.DEFAULT_BOLD);
-            gTitle.setTextColor(COLOR_INK_MUTED);
-            parent.addView(gTitle, UiModels.bottomMarginLp(ctx, 5f));
-
+            parent.addView(makeMiniLabel(ctx, group.title), UiModels.bottomMarginLp(ctx, 4f));
             final WrapFlowLayout flow = new WrapFlowLayout(ctx, dp(5f), dp(5f));
             for (int c = 0; c < group.choices.size(); c++) {
                 final TabletExpressKeys.KeyChoice choice = group.choices.get(c);
                 final boolean chosen = (resolved.hidUsage == choice.usage);
-                flow.addView(makeSmallChip(ctx, choice.displayLabel(isMac), chosen, () -> {
+                flow.addView(makeKeyChip(ctx, choice.displayLabel(isMac), chosen, () -> {
                     flushPendingDrafts();
                     mutateSelectedSlot(s -> {
                         s.winOverride = null;
@@ -1287,7 +1215,7 @@ final class TouchBarEditorModal extends FrameLayout {
                     }, true);
                 }));
             }
-            parent.addView(flow, UiModels.bottomMarginLp(ctx, 8f));
+            parent.addView(flow, UiModels.bottomMarginLp(ctx, g + 1 < TabletExpressKeys.PICKER_GROUPS.size() ? 8f : 0f));
         }
     }
 
@@ -1301,17 +1229,11 @@ final class TouchBarEditorModal extends FrameLayout {
     }
 
     private void buildSystemActionConfigurator(Context ctx, LinearLayout parent, TouchBarCustomScenes.TouchBarSlot slot) {
-        final TextView hdr = new TextView(ctx);
-        hdr.setText("选择系统动作（直调 Touch Bar 语义动作）");
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hdr.setTypeface(Typeface.DEFAULT_BOLD);
-        hdr.setTextColor(COLOR_INK_SECONDARY);
-        parent.addView(hdr, UiModels.bottomMarginLp(ctx, 8f));
-
+        parent.addView(makeMiniLabel(ctx, "系统语义动作（7 项安全白名单）"), UiModels.bottomMarginLp(ctx, 6f));
         final WrapFlowLayout flow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
         for (final int kind : TouchBarCustomScenes.ALLOWED_SYSTEM_ACTIONS) {
             final boolean sel = (slot.systemActionKind == kind);
-            flow.addView(makeSmallChip(ctx, TouchBarCustomScenes.systemActionLabel(kind), sel, () -> {
+            flow.addView(makePillChip(ctx, TouchBarCustomScenes.systemActionLabel(kind), sel, true, () -> {
                 flushPendingDrafts();
                 mutateSelectedSlot(s -> s.systemActionKind = kind, true);
             }));
@@ -1323,32 +1245,19 @@ final class TouchBarEditorModal extends FrameLayout {
         final LinearLayout hdrRow = new LinearLayout(ctx);
         hdrRow.setOrientation(LinearLayout.HORIZONTAL);
         hdrRow.setGravity(Gravity.CENTER_VERTICAL);
-        final TextView hdr = new TextView(ctx);
-        hdr.setText("短文本内容（写入电脑剪贴板）");
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hdr.setTypeface(Typeface.DEFAULT_BOLD);
-        hdr.setTextColor(COLOR_INK_SECONDARY);
-        hdrRow.addView(hdr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdrRow.addView(makeMiniLabel(ctx, "短文本内容（写入电脑剪贴板）"),
+            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         snippetByteCounter = new TextView(ctx);
         snippetByteCounter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         snippetByteCounter.setFontFeatureSettings("tnum");
-        snippetByteCounter.setTextColor(COLOR_INK_MUTED);
+        snippetByteCounter.setTextColor(palette.accent);
         snippetByteCounter.setText(TouchBarCustomScenes.utf8ByteLength(snippetDraft)
             + " / " + TouchBarCustomScenes.MAX_TEXT_SNIPPET_UTF8_BYTES + " B");
         hdrRow.addView(snippetByteCounter);
         parent.addView(hdrRow, UiModels.bottomMarginLp(ctx, 6f));
 
-        snippetEdit = new EditText(ctx);
-        snippetEdit.setMinLines(3);
-        snippetEdit.setMaxLines(4);
-        snippetEdit.setGravity(Gravity.TOP | Gravity.START);
-        snippetEdit.setHint("输入常用短文本、代码片段或邮箱地址（最多 256 字节 UTF-8）");
-        snippetEdit.setHintTextColor(COLOR_INK_MUTED);
-        snippetEdit.setTextColor(COLOR_INK_PRIMARY);
-        snippetEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        snippetEdit.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
-        snippetEdit.setBackground(StudioDrawables.card(ctx, 0xFF0A0D13, 0x1EFFFFFF, 9f, 0.6f));
+        snippetEdit = makeTextInput(ctx, snippetDraft, "输入常用短文本、代码片段或邮箱地址…", true);
         suppressSnippetWatcher = true;
         snippetEdit.setText(snippetDraft);
         suppressSnippetWatcher = false;
@@ -1376,56 +1285,22 @@ final class TouchBarEditorModal extends FrameLayout {
                 handler.postDelayed(debouncedSnippetCommit, 280L);
             }
         });
-        parent.addView(snippetEdit, UiModels.bottomMarginLp(ctx, 10f));
+        parent.addView(snippetEdit, UiModels.bottomMarginLp(ctx, 8f));
 
-        final LinearLayout pasteCard = new LinearLayout(ctx);
-        pasteCard.setOrientation(LinearLayout.HORIZONTAL);
-        pasteCard.setGravity(Gravity.CENTER_VERTICAL);
-        pasteCard.setPadding(dp(11f), dp(8f), dp(11f), dp(8f));
-        pasteCard.setBackground(StudioDrawables.card(ctx, 0xFF171B25, 0x14FFFFFF, 10f, 0.6f));
-
-        final LinearLayout col = new LinearLayout(ctx);
-        col.setOrientation(LinearLayout.VERTICAL);
-        final TextView t1 = new TextView(ctx);
-        t1.setText("发送后自动粘贴 (" + (isMac ? "⌘V" : "Ctrl+V") + ")");
-        t1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        t1.setTypeface(Typeface.DEFAULT_BOLD);
-        t1.setTextColor(COLOR_INK_PRIMARY);
-        col.addView(t1);
-        final TextView t2 = new TextView(ctx);
-        t2.setText("写入剪贴板约 80ms 后自动发送粘贴键；断连时自动取消防误发");
-        t2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        t2.setTextColor(COLOR_INK_MUTED);
-        col.addView(t2);
-        pasteCard.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final Switch sw = new Switch(ctx);
-        sw.setChecked(slot.autoPaste);
-        sw.setThumbTintList(new ColorStateList(
-            new int[][] { { android.R.attr.state_checked }, {} },
-            new int[] { Color.WHITE, 0xFFE2E6EE }));
-        sw.setTrackTintList(new ColorStateList(
-            new int[][] { { android.R.attr.state_checked }, {} },
-            new int[] { accentColor(), 0xFF343B4B }));
-        sw.setOnCheckedChangeListener((b, checked) -> {
-            flushPendingDrafts();
-            mutateSelectedSlot(s -> s.autoPaste = checked, true);
-        });
-        pasteCard.addView(sw);
-        parent.addView(pasteCard);
+        addToggleRow(ctx, parent,
+            "发送后自动粘贴 (" + (isMac ? "⌘V" : "Ctrl+V") + ")",
+            "写入剪贴板约 80ms 后自动触发粘贴；断连时自动取消",
+            slot.autoPaste, () -> {
+                flushPendingDrafts();
+                mutateSelectedSlot(s -> s.autoPaste = !s.autoPaste, true);
+            });
     }
 
     private void buildModifierHoldConfigurator(Context ctx, LinearLayout parent, TouchBarCustomScenes.TouchBarSlot slot) {
-        final TextView hdr = new TextView(ctx);
-        hdr.setText("选择按住 / 锁定修饰键");
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        hdr.setTypeface(Typeface.DEFAULT_BOLD);
-        hdr.setTextColor(COLOR_INK_SECONDARY);
-        parent.addView(hdr, UiModels.bottomMarginLp(ctx, 6f));
-
+        parent.addView(makeMiniLabel(ctx, "选择按住 / 锁定的修饰键"), UiModels.bottomMarginLp(ctx, 6f));
         final WrapFlowLayout flow = new WrapFlowLayout(ctx, dp(6f), dp(6f));
-        flow.addView(makeSmallChip(ctx, "自动主修饰 (" + (isMac ? "⌘" : "Ctrl") + ")",
-            slot.usePrimaryMod, () -> {
+        flow.addView(makePillChip(ctx, "主" + (isMac ? "⌘" : "Ctrl"),
+            slot.usePrimaryMod, true, () -> {
                 flushPendingDrafts();
                 mutateSelectedSlot(s -> s.usePrimaryMod = true, true);
             }));
@@ -1437,7 +1312,7 @@ final class TouchBarEditorModal extends FrameLayout {
         };
         for (final int u : usages) {
             final boolean sel = !slot.usePrimaryMod && slot.modifierUsage == u;
-            flow.addView(makeSmallChip(ctx, TouchBarCustomScenes.formatModifierLabel(u, isMac), sel, () -> {
+            flow.addView(makePillChip(ctx, TouchBarCustomScenes.formatModifierLabel(u, isMac), sel, true, () -> {
                 flushPendingDrafts();
                 mutateSelectedSlot(s -> {
                     s.usePrimaryMod = false;
@@ -1447,15 +1322,19 @@ final class TouchBarEditorModal extends FrameLayout {
         }
         parent.addView(flow, UiModels.bottomMarginLp(ctx, 10f));
 
-        final TextView tip = new TextView(ctx);
-        tip.setText("短按（< 260ms）切换锁定状态，再次点击释放；长按（≥ 260ms）松手即释放。断连、退后台或切换场景时自动释放，防止卡键。");
-        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tip.setLineSpacing(dp(2f), 1f);
-        tip.setTextColor(COLOR_INK_MUTED);
-        tip.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
+        final LinearLayout tip = new LinearLayout(ctx);
+        tip.setOrientation(LinearLayout.HORIZONTAL);
+        tip.setGravity(Gravity.CENTER_VERTICAL);
+        tip.setPadding(dp(10f), dp(9f), dp(10f), dp(9f));
         tip.setBackground(StudioDrawables.card(
-            ctx, StudioDrawables.withAlpha(accentColor(), 0x1C),
-            StudioDrawables.withAlpha(accentColor(), 0x38), 9f, 0.6f));
+            ctx, palette.accentSoft, palette.accentBorder, 10f, 0.7f));
+        tip.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_info, palette.accent, 14f),
+            UiModels.rightMarginLp(ctx, 8f));
+        final TextView tipTv = new TextView(ctx);
+        tipTv.setText("短按 (<260ms) 切换锁定态，再点释放；长按 (≥260ms) 松手即释放。断连、退后台或切场景时自动释放防卡键。");
+        tipTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tipTv.setTextColor(palette.inkSecondary);
+        tip.addView(tipTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         parent.addView(tip);
     }
 
@@ -1528,56 +1407,299 @@ final class TouchBarEditorModal extends FrameLayout {
         return false;
     }
 
-    private TextView makeSmallChip(Context ctx, String text, boolean active, Runnable onTap) {
+    private LinearLayout makeSectionCard(Context ctx) {
+        final LinearLayout cardBox = new LinearLayout(ctx);
+        cardBox.setOrientation(LinearLayout.VERTICAL);
+        cardBox.setPadding(dp(12f), dp(10f), dp(12f), dp(10f));
+        cardBox.setBackground(StudioDrawables.card(
+            ctx, palette.surface, palette.hairline, 14f, 0.7f));
+        return cardBox;
+    }
+
+    private void addSection(Context ctx, String title, View content) {
+        body.addView(makeMiniLabel(ctx, title), UiModels.bottomMarginLp(ctx, 5f));
+        body.addView(content, UiModels.bottomMarginLp(ctx, 12f));
+    }
+
+    private TextView makeMiniLabel(Context ctx, String text) {
         final TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(palette.inkMuted);
+        return tv;
+    }
+
+    private void addToggleRow(Context ctx, LinearLayout parent, String title, String subtitle,
+                              boolean checked, Runnable onToggle) {
+        final LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7f), 0, dp(7f));
+        row.setOnClickListener(v -> onToggle.run());
+
+        final LinearLayout textCol = new LinearLayout(ctx);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        final TextView tv = new TextView(ctx);
+        tv.setText(title);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(palette.ink);
+        textCol.addView(tv);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            final TextView sv = new TextView(ctx);
+            sv.setText(subtitle);
+            sv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            sv.setTextColor(palette.inkMuted);
+            textCol.addView(sv);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final FrameLayout pill = new FrameLayout(ctx);
+        pill.setBackground(StudioDrawables.pill(
+            ctx, checked ? palette.accent : palette.subtle,
+            checked ? Color.TRANSPARENT : palette.hairline, checked ? 0f : 0.7f));
+        final View knob = new View(ctx);
+        knob.setBackground(StudioDrawables.circleDot(checked ? palette.accentFg : palette.inkMuted));
+        final LayoutParams kLp = new LayoutParams(dp(16f), dp(16f),
+            (checked ? Gravity.END : Gravity.START) | Gravity.CENTER_VERTICAL);
+        kLp.setMargins(dp(3f), 0, dp(3f), 0);
+        pill.addView(knob, kLp);
+        final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(40f), dp(22f));
+        pLp.leftMargin = dp(10f);
+        row.addView(pill, pLp);
+
+        parent.addView(row);
+    }
+
+    private EditText makeTextInput(Context ctx, String initial, String hint, boolean multiLine) {
+        final EditText et = new EditText(ctx);
+        et.setText(initial != null ? initial : "");
+        et.setHint(hint);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        et.setTextColor(palette.ink);
+        et.setHintTextColor(palette.inkMuted);
+        et.setPadding(dp(11f), dp(9f), dp(11f), dp(9f));
+        et.setBackground(StudioDrawables.card(
+            ctx, palette.subtle, palette.hairline, 10f, 0.8f));
+        if (multiLine) {
+            et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            et.setMinLines(2);
+            et.setMaxLines(4);
+            et.setGravity(Gravity.TOP | Gravity.START);
+        } else {
+            et.setSingleLine(true);
+            et.setInputType(InputType.TYPE_CLASS_TEXT);
+        }
+        return et;
+    }
+
+    private TextView makePillChip(Context ctx, String text, boolean active, boolean enabled, Runnable onTap) {
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        tv.setTextColor(active ? Color.WHITE : COLOR_INK_SECONDARY);
+        tv.setTextColor(active ? palette.accentFg : palette.inkSecondary);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(9f), dp(5f), dp(9f), dp(5f));
+        tv.setMaxLines(1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setPadding(dp(10f), dp(5f), dp(10f), dp(5f));
+        tv.setMinHeight(dp(28f));
         tv.setBackground(StudioDrawables.card(
-            ctx, active ? accentColor() : 0xFF1A1F2B,
-            active ? StudioDrawables.withAlpha(accentColor(), 0x99) : 0x16FFFFFF, 8f, 0.6f));
-        tv.setLayoutParams(new ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        UiModels.attachPressScale(tv);
-        tv.setOnClickListener(v -> onTap.run());
-        return tv;
-    }
-
-    private TextView makeDangerChip(Context ctx, String text, Runnable onTap) {
-        final TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(0xFFFF8A9D);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(9f), dp(5f), dp(9f), dp(5f));
-        tv.setBackground(StudioDrawables.card(ctx, 0xFF2D171D, 0x55FF5C77, 8f, 0.6f));
-        tv.setLayoutParams(new ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        UiModels.attachPressScale(tv);
-        tv.setOnClickListener(v -> onTap.run());
-        return tv;
-    }
-
-    private TextView makeControlBtn(Context ctx, String text, boolean enabled, Runnable onTap) {
-        final TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setTextColor(enabled ? COLOR_INK_PRIMARY : COLOR_INK_MUTED);
-        tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(8f), dp(4f), dp(8f), dp(4f));
-        tv.setBackground(StudioDrawables.card(ctx, 0xFF1A202D, 0x1CFFFFFF, 7f, 0.6f));
+            ctx, active ? palette.accent : palette.subtle,
+            active ? Color.TRANSPARENT : palette.softHairline, 8f, active ? 0f : 0.6f));
         tv.setEnabled(enabled);
-        tv.setAlpha(enabled ? 1f : 0.4f);
+        tv.setAlpha(enabled ? 1f : 0.5f);
         if (enabled) {
             UiModels.attachPressScale(tv);
             tv.setOnClickListener(v -> onTap.run());
         }
         return tv;
+    }
+
+    private TextView makeKeyChip(Context ctx, String text, boolean active, Runnable onTap) {
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setTextColor(active ? palette.accentFg : palette.inkSecondary);
+        tv.setGravity(Gravity.CENTER);
+        tv.setMinWidth(dp(34f));
+        tv.setMinHeight(dp(26f));
+        tv.setPadding(dp(8f), dp(4f), dp(8f), dp(4f));
+        tv.setBackground(StudioDrawables.card(
+            ctx, active ? palette.accent : palette.subtle,
+            active ? Color.TRANSPARENT : palette.softHairline, 6f, active ? 0f : 0.6f));
+        UiModels.attachPressScale(tv);
+        tv.setOnClickListener(v -> onTap.run());
+        return tv;
+    }
+
+    private TextView makeSolidChip(Context ctx, String text, int fg, int bg, Runnable onTap) {
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(fg);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(11f), dp(5f), dp(11f), dp(5f));
+        tv.setMinHeight(dp(28f));
+        tv.setBackground(StudioDrawables.card(ctx, bg, Color.TRANSPARENT, 8f, 0f));
+        UiModels.attachPressScale(tv);
+        tv.setOnClickListener(v -> onTap.run());
+        return tv;
+    }
+
+    private View makeIconTextChip(Context ctx, int iconRes, String text, boolean active,
+                                  boolean enabled, Runnable onTap) {
+        final LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(9f), dp(5f), dp(10f), dp(5f));
+        box.setMinimumHeight(dp(28f));
+        box.setBackground(StudioDrawables.card(
+            ctx, active ? palette.accentSoft : palette.subtle,
+            active ? palette.accentBorder : palette.softHairline, 8f, 0.7f));
+        final int fg = active ? palette.accent : palette.inkSecondary;
+        box.addView(UiIcons.decorativeImage(ctx, iconRes, fg, 12f), UiModels.rightMarginLp(ctx, 4f));
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTextColor(fg);
+        box.addView(tv);
+        box.setEnabled(enabled);
+        box.setAlpha(enabled ? 1f : 0.45f);
+        if (enabled) {
+            UiModels.attachPressScale(box);
+            box.setOnClickListener(v -> onTap.run());
+        }
+        return box;
+    }
+
+    private View makePlusTextChip(Context ctx, String text, boolean enabled, Runnable onTap) {
+        final LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(9f), dp(5f), dp(10f), dp(5f));
+        box.setMinimumHeight(dp(28f));
+        box.setBackground(StudioDrawables.card(
+            ctx, palette.accentSoft, palette.accentBorder, 8f, 0.7f));
+        box.addView(makePlusIcon(palette.accent, 12f, 9f), UiModels.rightMarginLp(ctx, 4f));
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(palette.accent);
+        box.addView(tv);
+        box.setEnabled(enabled);
+        box.setAlpha(enabled ? 1f : 0.45f);
+        if (enabled) {
+            UiModels.attachPressScale(box);
+            box.setOnClickListener(v -> onTap.run());
+        }
+        return box;
+    }
+
+    private View makeRemovableAppChip(Context ctx, String label, Runnable onTap) {
+        final LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(9f), dp(4f), dp(7f), dp(4f));
+        box.setMinimumHeight(dp(26f));
+        box.setBackground(StudioDrawables.card(
+            ctx, palette.accentSoft, palette.accentBorder, 8f, 0.7f));
+        final TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTextColor(palette.accent);
+        box.addView(tv, UiModels.rightMarginLp(ctx, 4f));
+        box.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_close, palette.accent, 10f),
+            new LinearLayout.LayoutParams(dp(10f), dp(10f)));
+        UiModels.attachPressScale(box);
+        box.setOnClickListener(v -> onTap.run());
+        return box;
+    }
+
+    private View makeDangerChip(Context ctx, String text, Runnable onTap) {
+        final LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(9f), dp(5f), dp(10f), dp(5f));
+        box.setMinimumHeight(dp(28f));
+        box.setBackground(StudioDrawables.card(
+            ctx, palette.dangerSoft, palette.dangerBorder, 8f, 0.7f));
+        box.addView(UiIcons.decorativeImage(ctx, R.drawable.ic_quiet_trash, palette.danger, 12f),
+            UiModels.rightMarginLp(ctx, 4f));
+        final TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(palette.danger);
+        box.addView(tv);
+        UiModels.attachPressScale(box);
+        box.setOnClickListener(v -> onTap.run());
+        return box;
+    }
+
+    private ImageButton makeIconBtn(Context ctx, int iconRes, String desc) {
+        final ImageButton btn = new ImageButton(ctx);
+        btn.setImageResource(iconRes);
+        btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btn.setPadding(dp(6f), dp(6f), dp(6f), dp(6f));
+        btn.setContentDescription(desc);
+        UiIcons.tint(btn, palette.inkSecondary);
+        btn.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, 9f, 0f));
+        UiModels.attachPressScale(btn);
+        return btn;
+    }
+
+    private View makeSmallIconBtn(Context ctx, int iconRes, String desc, boolean enabled, Runnable onTap) {
+        final FrameLayout btn = new FrameLayout(ctx);
+        btn.setContentDescription(desc);
+        btn.setBackground(StudioDrawables.card(
+            ctx, palette.subtle, palette.softHairline, 7f, 0.7f));
+        btn.addView(UiIcons.decorativeImage(ctx, iconRes,
+            enabled ? palette.inkSecondary : palette.inkMuted, 13f),
+            new LayoutParams(dp(13f), dp(13f), Gravity.CENTER));
+        btn.setEnabled(enabled);
+        btn.setAlpha(enabled ? 1f : 0.4f);
+        if (enabled) {
+            UiModels.attachPressScale(btn);
+            btn.setOnClickListener(v -> onTap.run());
+        }
+        btn.setLayoutParams(new LinearLayout.LayoutParams(dp(28f), dp(26f)));
+        return btn;
+    }
+
+    private FrameLayout makePlusIcon(int color, float boxDp, float armDp) {
+        final FrameLayout box = new FrameLayout(getContext());
+        final int armPx = dp(armDp);
+        final int thickPx = Math.max(2, dp(1.5f));
+        final View hBar = new View(getContext());
+        hBar.setBackground(makeSolidBar(color));
+        box.addView(hBar, new LayoutParams(armPx, thickPx, Gravity.CENTER));
+        final View vBar = new View(getContext());
+        vBar.setBackground(makeSolidBar(color));
+        box.addView(vBar, new LayoutParams(thickPx, armPx, Gravity.CENTER));
+        final int boxPx = dp(boxDp);
+        box.setLayoutParams(new LinearLayout.LayoutParams(boxPx, boxPx));
+        return box;
+    }
+
+    private static GradientDrawable makeSolidBar(int color) {
+        final GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.RECTANGLE);
+        gd.setColor(color);
+        gd.setCornerRadius(2f);
+        return gd;
+    }
+
+    private LinearLayout.LayoutParams weightLp(int leftMargin, float weight, int rightMargin) {
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+        lp.leftMargin = leftMargin;
+        lp.rightMargin = rightMargin;
+        return lp;
     }
 
     private int dp(float val) {

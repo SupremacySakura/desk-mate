@@ -34,22 +34,23 @@ echo "PASS Quiet Glyph resources"
 echo "PASS bundle metadata"
 
 help="$("$BIN" --help 2>&1)"
-grep -q -- '--display-id' <<<"$help" || fail "--help must document --display-id"
-grep -q -- '--codec' <<<"$help" || fail "--help must document --codec"
-echo "PASS help output"
-
-"$BIN" --codec vp9 >/dev/null 2>&1 && fail "invalid codec was accepted"
+grep -q 'DeskMate GPUI' <<<"$help" || fail "the bundle must contain the GPUI app"
+grep -q -- '--list-displays' <<<"$help" || fail "--help must document --list-displays"
+grep -q -- '--smoke-test' <<<"$help" || fail "--help must document --smoke-test"
 "$BIN" --unknown-flag >/dev/null 2>&1 && fail "unknown flag was accepted"
-echo "PASS argument validation"
+echo "PASS GPUI command-line interface"
 
 if grep -q 'CGVirtualDisplaySession\|Gate0VirtualDisplay' "$BIN" 2>/dev/null; then
   fail "probe-era symbol leaked into the product binary"
 fi
 echo "PASS no probe-era symbols"
 
-otool -L "$BIN" | grep -q 'libusb-1.0' || fail "libusb is not linked"
-otool -L "$BIN" | grep -q 'ScreenCaptureKit' || fail "ScreenCaptureKit is not linked"
-otool -L "$BIN" | grep -q 'VideoToolbox' || fail "VideoToolbox is not linked"
+otool -L "$BIN" | grep 'libusb-1.0' >/dev/null || fail "libusb is not linked"
+otool -L "$BIN" | grep 'ScreenCaptureKit' >/dev/null || fail "ScreenCaptureKit is not linked"
+otool -L "$BIN" | grep 'VideoToolbox' >/dev/null || fail "VideoToolbox is not linked"
+if otool -L "$BIN" | grep -F '/SwiftUI.framework/' >/dev/null; then
+  fail "the GPUI app must not link SwiftUI"
+fi
 echo "PASS required frameworks"
 
 if [[ -n "${EXPECTED_ARCH:-}" ]]; then

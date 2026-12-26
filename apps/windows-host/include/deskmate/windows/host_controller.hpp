@@ -64,6 +64,10 @@ class HostController {
   void set_service_running(bool enabled);
   void set_video_enabled(bool enabled);
   void set_input_enabled(bool enabled);
+  void set_link_video_enabled(std::uint64_t link_id, bool enabled);
+  void set_link_input_enabled(std::uint64_t link_id, bool enabled);
+  int switch_link_transport(std::uint64_t link_id,
+                            const std::string& target_transport);
   void set_clipboard_sync_enabled(bool enabled);
   [[nodiscard]] bool should_capture_local_clipboard() const;
   void on_local_clipboard_text(const std::string& utf8);
@@ -176,6 +180,9 @@ class HostController {
     std::string lan_fingerprint;
     std::string lan_peer_ip;
     std::string arbiter_key;
+    deskmate::protocol::ClientPlatform arbiter_peer_platform{
+        deskmate::protocol::ClientPlatform::Unknown};
+    std::string arbiter_capability_signature;
     DisplayPosition position{DisplayPosition::Right};
     std::optional<SavedDisplayPlacement> saved_placement;
     std::optional<std::pair<int, int>> last_applied_origin;
@@ -325,6 +332,8 @@ class HostController {
     std::atomic<bool> mic_permission_denied{false};
     std::atomic<float> mic_rms_level{0.0F};
 
+    std::atomic<bool> video_enabled{true};
+    std::atomic<bool> input_enabled{true};
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> disconnect_requested{false};
     std::atomic<bool> reconnect_requested{false};
@@ -598,7 +607,15 @@ class HostController {
   std::unique_ptr<deskmate::platform::LanPairingSessionManager> lan_pairing_;
   std::unique_ptr<deskmate::platform::LanHostServer> lan_server_;
   std::unique_ptr<deskmate::platform::LanDiscoveryResponder> lan_discovery_;
+  enum class ManualTransportPreference : std::uint8_t {
+    Auto = 0,
+    UsbAoa = 1,
+    UsbIp = 2,
+    Lan = 3,
+  };
   deskmate::lan::DeviceTransportArbiter lan_arbiter_;
+  std::unordered_map<std::string, ManualTransportPreference>
+      manual_transport_prefs_;
   std::thread lan_worker_;
   std::atomic<bool> lan_stop_{false};
   std::string lan_local_ip_;

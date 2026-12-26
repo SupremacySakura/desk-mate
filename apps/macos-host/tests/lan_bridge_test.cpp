@@ -88,6 +88,7 @@ std::shared_ptr<DeviceLink> make_test_usb_link(DMBridge *bridge,
                                                const std::string &serial = "") {
   auto link = std::make_shared<DeviceLink>();
   link->bridge = bridge;
+  link->arbiter_session_ready = true;
   link->link_id = link_id;
   link->is_lan_link = false;
   link->active_device_valid = true;
@@ -102,6 +103,7 @@ std::shared_ptr<DeviceLink> make_test_lan_link(
     const std::string &fingerprint, deskmate::lan::LanPeerIdentity *peer_out) {
   auto link = std::make_shared<DeviceLink>();
   link->bridge = bridge;
+  link->arbiter_session_ready = true;
   link->link_id = link_id;
   link->is_lan_link = true;
   link->lan_fingerprint = fingerprint;
@@ -299,6 +301,368 @@ void test_ordered_text_and_key_fifo_delivery() {
 
   dm_bridge_set_link_text_input_callback(bridge, nullptr, nullptr);
   dm_bridge_destroy(bridge);
+}
+
+void test_unready_usb_cannot_hold_lan_in_standby() {
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  CHECK(bridge != nullptr);
+  if (bridge == nullptr) {
+    return;
+  }
+  auto usb = make_test_usb_link(bridge, 811, "usb:stale", "HDC Device", "stale");
+  usb->arbiter_session_ready = false;
+  deskmate::macos_bridge::bind_arbiter_device_identity(bridge, "usb:serial:stale",
+                                                      "fp-stale");
+  deskmate::macos_bridge::register_and_attach_usb_link(bridge, usb);
+  deskmate::lan::LanPeerIdentity peer{};
+  auto lan = make_test_lan_link(bridge, 812, "HUAWEI MatePad Pro", "fp-stale", &peer);
+  deskmate::macos_bridge::register_and_attach_lan_link(bridge, lan, peer);
+  CHECK(usb->arbiter_device_key == lan->arbiter_device_key);
+  CHECK(!lan->is_link_silenced());
+  CHECK(usb->is_link_silenced());
+
+  deskmate::macos_bridge::update_arbiter_session_ready(usb, true);
+  CHECK(lan->is_link_silenced());
+  CHECK(!usb->is_link_silenced());
+
+  deskmate::macos_bridge::update_arbiter_session_ready(usb, false);
+  CHECK(!lan->is_link_silenced());
+  CHECK(usb->is_link_silenced());
+  CHECK(dm_bridge_needs_keyframe_for_link(bridge, lan->link_id) == 1);
+  dm_bridge_destroy(bridge);
+}
+
+void test_delayed_client_hello_platform_merge() {
+  DMBridge *b = dm_bridge_create(nullptr);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // Exact real-device sequence:
+  // 1. LAN connects first with platform=Unknown, name="HUAWEI MatePad"
+  deskmate::lan::LanPeerIdentity lan_peer{};
+  auto lan_link = make_test_lan_link(b, 801, "HUAWEI MatePad",
+                                     "fp_delayed_hw", &lan_peer);
+  lan_peer.platform = deskmate::protocol::ClientPlatform::Unknown;
+  bool lan_silenced = true;
+  deskmate::macos_bridge::register_and_attach_lan_link(b, lan_link, lan_peer,
+                                                       &lan_silenced);
+  CHECK(!lan_silenced);
+
+  // 2. USB connects with platform=Unknown, name="HUAWEI MatePad Pro"
+  auto usb_link = make_test_usb_link(b, 802, "usb:delayed-hw",
+                                     "HUAWEI MatePad Pro", "SER-DELAYED-HW");
+  {
+    std::lock_guard snap_lock(usb_link->snapshot_mutex);
+    usb_link->cached_client_platform = "unknown";
+  }
+  deskmate::macos_bridge::register_and_attach_usb_link(b, usb_link);
+  CHECK(usb_link->arbiter_device_key != lan_link->arbiter_device_key);
+  CHECK(!lan_link->is_link_silenced());
+  CHECK(!usb_link->is_link_silenced());
+
+  // 3. USB receives ClientHello(HarmonyOS) -> notify_arbiter_usb_connected
+  //    (LAN is still Unknown so still not merged).
+  {
+    std::lock_guard snap_lock(usb_link->snapshot_mutex);
+    usb_link->cached_client_platform = "harmonyos";
+  }
+  deskmate::macos_bridge::notify_arbiter_usb_connected(b, usb_link);
+  CHECK(usb_link->arbiter_device_key != lan_link->arbiter_device_key);
+  CHECK(!lan_link->is_link_silenced());
+
+  // 4. LAN receives ClientHello(HarmonyOS) -> notify_arbiter_lan_updated
+  //    Must auto-merge into same arbiter_key and silence LAN (USB wins).
+  {
+    std::lock_guard snap_lock(lan_link->snapshot_mutex);
+    lan_link->cached_client_platform = "harmonyos";
+  }
+  deskmate::macos_bridge::notify_arbiter_lan_updated(b, lan_link);
+  CHECK(usb_link->arbiter_device_key == lan_link->arbiter_device_key);
+  CHECK(!usb_link->is_link_silenced());
+  CHECK(lan_link->is_link_silenced());
+
+  // 5. Snapshot exposes both transports on the active link.
+  std::string snap = take_cstr(dm_bridge_snapshot(b));
+  CHECK(snap.find("\"availableTransports\":[") != std::string::npos);
+  CHECK(snap.find("\"kind\":\"usb_aoa\"") != std::string::npos);
+  CHECK(snap.find("\"kind\":\"lan\"") != std::string::npos);
+
+  // 6. Manual switch to LAN flips winner cleanly.
+  CHECK(dm_bridge_switch_link_transport(b, 802, "lan") == 0);
+  CHECK(usb_link->is_link_silenced());
+  CHECK(!lan_link->is_link_silenced());
+
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_link);
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_link);
+  {
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(801);
+    b->links.erase(802);
+  }
+  dm_bridge_destroy(b);
+  std::cout << "PASS delayed ClientHello LAN+USB auto-merge and switch\n";
+}
+
+void test_generic_hdc_usb_alias_and_capability_merge() {
+  DMBridge *b = dm_bridge_create(nullptr);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // Case 1: Real-device HarmonyOS USB reports "\"HDC Device\"" while PairedDeviceStore
+  // holds custom alias "HUAWEI MatePad Pro 12.2", and LAN reports "HUAWEI MatePad Pro".
+  {
+    auto usb = make_test_usb_link(b, 851, "usb:59GYD25716204513",
+                                  "\"HDC Device\"", "59GYD25716204513");
+    {
+      std::lock_guard snap_lock(usb->snapshot_mutex);
+      usb->cached_client_platform = "harmonyos";
+    }
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
+
+    deskmate::lan::LanPeerIdentity peer{};
+    auto lan = make_test_lan_link(b, 852, "HUAWEI MatePad Pro",
+                                  "7a48c6f81c356676", &peer);
+    peer.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+    bool lan_silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan, peer,
+                                                         &lan_silenced);
+    // Before alias sync or capability signature, generic "\"HDC Device\"" does not merge.
+    CHECK(!lan_silenced);
+    CHECK(usb->arbiter_device_key != lan->arbiter_device_key);
+
+    // Syncing PairedDeviceStore alias merges immediately and silences LAN.
+    const char *ids[] = {"usb:59GYD25716204513"};
+    const char *names[] = {"HUAWEI MatePad Pro 12.2"};
+    dm_bridge_set_device_aliases(b, ids, names, 1);
+    CHECK(usb->arbiter_device_key == lan->arbiter_device_key);
+    CHECK(!usb->is_link_silenced());
+    CHECK(lan->is_link_silenced());
+    CHECK(dm_bridge_is_lan_silenced_for_link(b, 851) == 0);
+    CHECK(dm_bridge_is_lan_silenced_for_link(b, 852) == 1);
+
+    // Manual switch to LAN silences USB and dm_bridge_is_lan_silenced_for_link reports 1 for USB.
+    CHECK(dm_bridge_switch_link_transport(b, 851, "lan") == 0);
+    CHECK(usb->is_link_silenced());
+    CHECK(!lan->is_link_silenced());
+    CHECK(dm_bridge_is_lan_silenced_for_link(b, 851) == 1);
+    CHECK(dm_bridge_is_lan_silenced_for_link(b, 852) == 0);
+    const auto usb_gen = dm_bridge_arbiter_generation_for_link(b, 851);
+    CHECK(dm_bridge_is_lan_input_generation_valid(b, 851, usb_gen) == 0);
+
+    // Clear aliases and tear down.
+    dm_bridge_set_device_aliases(b, nullptr, nullptr, 0);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(851);
+    b->links.erase(852);
+  }
+
+  // Case 2: No persisted alias at all (USB reports "\"HDC Device\"", LAN reports
+  // "HUAWEI MatePad Pro"): matching same-platform capability signature merges 1-to-1,
+  // while a different resolution/platform device stays separate.
+  {
+    auto usb = make_test_usb_link(b, 861, "usb:hdc-raw-1", "\"HDC Device\"",
+                                  "SER-HDC-RAW-1");
+    {
+      std::lock_guard snap_lock(usb->snapshot_mutex);
+      usb->cached_client_platform = "harmonyos";
+      usb->cached_capability_signature = "2800x1840@60,2800x1840@11988";
+    }
+    deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
+
+    deskmate::lan::LanPeerIdentity peer_phone{};
+    auto lan_phone = make_test_lan_link(b, 862, "HUAWEI Mate 80 Pro Max",
+                                        "fp_mate80", &peer_phone);
+    peer_phone.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+    {
+      std::lock_guard snap_lock(lan_phone->snapshot_mutex);
+      lan_phone->cached_client_platform = "harmonyos";
+      lan_phone->cached_capability_signature = "2346x1320@60";
+    }
+    bool phone_silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(
+        b, lan_phone, peer_phone, &phone_silenced);
+    CHECK(!phone_silenced);
+    CHECK(lan_phone->arbiter_device_key != usb->arbiter_device_key);
+
+    deskmate::lan::LanPeerIdentity peer_tab{};
+    auto lan_tab = make_test_lan_link(b, 863, "HUAWEI MatePad Pro",
+                                      "fp_matepad_cap", &peer_tab);
+    peer_tab.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+    bool tab_silenced = true;
+    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_tab, peer_tab,
+                                                         &tab_silenced);
+    CHECK(!tab_silenced);
+    {
+      std::lock_guard snap_lock(lan_tab->snapshot_mutex);
+      lan_tab->cached_client_platform = "harmonyos";
+      lan_tab->cached_capability_signature = "2800x1840@60,2800x1840@11988";
+    }
+    deskmate::macos_bridge::notify_arbiter_lan_updated(b, lan_tab);
+    CHECK(lan_tab->arbiter_device_key == usb->arbiter_device_key);
+    CHECK(lan_tab->is_link_silenced());
+    CHECK(!usb->is_link_silenced());
+    CHECK(!lan_phone->is_link_silenced());
+
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_phone);
+    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_tab);
+    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb);
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(861);
+    b->links.erase(862);
+    b->links.erase(863);
+  }
+
+  dm_bridge_destroy(b);
+  std::cout << "PASS generic HDC USB alias & capability signature merge\n";
+}
+
+void test_same_platform_prefix_merge_and_ambiguity_guard() {
+  DMBridge *b = dm_bridge_create(nullptr);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  // Case 1: "HUAWEI MatePad Pro" (USB, HarmonyOS) + "HUAWEI MatePad Pro 12.2" (LAN, HarmonyOS)
+  // must merge cleanly via unambiguous word-boundary prefix match and allow manual switching.
+  auto usb1 =
+      make_test_usb_link(b, 701, "usb:hw-1", "HUAWEI MatePad Pro", "SER-HW-1");
+  {
+    std::lock_guard snap_lock(usb1->snapshot_mutex);
+    usb1->cached_client_platform = "harmonyos";
+  }
+  deskmate::macos_bridge::register_and_attach_usb_link(b, usb1);
+
+  deskmate::lan::LanPeerIdentity lan1_peer{};
+  auto lan1 = make_test_lan_link(b, 702, "HUAWEI MatePad Pro 12.2",
+                                 "fp_hw_12_2", &lan1_peer);
+  lan1_peer.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+  bool lan1_silenced = false;
+  deskmate::macos_bridge::register_and_attach_lan_link(b, lan1, lan1_peer,
+                                                       &lan1_silenced);
+  CHECK(lan1_silenced);
+  CHECK(usb1->arbiter_device_key == lan1->arbiter_device_key);
+  CHECK(dm_bridge_switch_link_transport(b, 701, "lan") == 0);
+  CHECK(usb1->is_link_silenced());
+  CHECK(!lan1->is_link_silenced());
+  CHECK(dm_bridge_switch_link_transport(b, 702, "usb_aoa") == 0);
+  CHECK(!usb1->is_link_silenced());
+  CHECK(lan1->is_link_silenced());
+
+  // Case 2: Cross-platform same-name device (Android) must NOT merge with HarmonyOS.
+  deskmate::lan::LanPeerIdentity lan_android_peer{};
+  auto lan_android = make_test_lan_link(b, 703, "HUAWEI MatePad Pro",
+                                        "fp_android_1", &lan_android_peer);
+  lan_android_peer.platform = deskmate::protocol::ClientPlatform::Android;
+  bool lan_android_silenced = true;
+  deskmate::macos_bridge::register_and_attach_lan_link(
+      b, lan_android, lan_android_peer, &lan_android_silenced);
+  CHECK(!lan_android_silenced);
+  CHECK(lan_android->arbiter_device_key != usb1->arbiter_device_key);
+
+  // Case 3: Ambiguous two same-name USB devices must NOT auto-merge a new LAN link.
+  auto usb_a =
+      make_test_usb_link(b, 711, "usb:dup-a", "Xiaomi Pad 6S", "SER-DUP-A");
+  auto usb_b =
+      make_test_usb_link(b, 712, "usb:dup-b", "Xiaomi Pad 6S", "SER-DUP-B");
+  {
+    std::lock_guard snap_lock(usb_a->snapshot_mutex);
+    usb_a->cached_client_platform = "android";
+  }
+  {
+    std::lock_guard snap_lock(usb_b->snapshot_mutex);
+    usb_b->cached_client_platform = "android";
+  }
+  deskmate::macos_bridge::register_and_attach_usb_link(b, usb_a);
+  deskmate::macos_bridge::register_and_attach_usb_link(b, usb_b);
+  deskmate::lan::LanPeerIdentity lan_dup_peer{};
+  auto lan_dup =
+      make_test_lan_link(b, 713, "Xiaomi Pad 6S", "fp_dup_1", &lan_dup_peer);
+  lan_dup_peer.platform = deskmate::protocol::ClientPlatform::Android;
+  bool lan_dup_silenced = true;
+  deskmate::macos_bridge::register_and_attach_lan_link(b, lan_dup, lan_dup_peer,
+                                                       &lan_dup_silenced);
+  CHECK(!lan_dup_silenced);
+  CHECK(lan_dup->arbiter_device_key != usb_a->arbiter_device_key);
+  CHECK(lan_dup->arbiter_device_key != usb_b->arbiter_device_key);
+
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan1);
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb1);
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_android);
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_dup);
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_a);
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_b);
+  {
+    std::lock_guard lock(b->links_mutex);
+    for (uint64_t id : {701ULL, 702ULL, 703ULL, 711ULL, 712ULL, 713ULL}) {
+      b->links.erase(id);
+    }
+  }
+  dm_bridge_destroy(b);
+  std::cout << "PASS same-platform prefix merge and cross-platform/ambiguity guards\n";
+}
+
+void test_manual_transport_switch_and_disconnect_fallback() {
+  DMBridge *b = dm_bridge_create(nullptr);
+  CHECK(b != nullptr);
+  if (b == nullptr) {
+    return;
+  }
+
+  deskmate::lan::LanPeerIdentity wifi_peer{};
+  auto wifi_link =
+      make_test_lan_link(b, 601, "MatePad-Switch", "fp_sw_01", &wifi_peer);
+  wifi_link->is_usb_ip_link = false;
+  auto usb_link =
+      make_test_usb_link(b, 602, "usb:sw-01", "MatePad-Switch", "SER-SW-01");
+  deskmate::macos_bridge::bind_arbiter_device_identity(
+      b, "usb:serial:ser-sw-01", "fp_sw_01");
+
+  bool wifi_silenced = true;
+  deskmate::macos_bridge::register_and_attach_lan_link(
+      b, wifi_link, wifi_peer, &wifi_silenced);
+  CHECK(!wifi_silenced);
+  deskmate::macos_bridge::register_and_attach_usb_link(b, usb_link);
+  // Default priority: USB AOA wins over Wi-Fi LAN.
+  CHECK(!usb_link->is_link_silenced());
+  CHECK(wifi_link->is_link_silenced());
+
+  // Snapshot exposes transportKind and both availableTransports.
+  std::string snap = take_cstr(dm_bridge_snapshot(b));
+  CHECK(snap.find("\"transportKind\":\"usb_aoa\"") != std::string::npos);
+  CHECK(snap.find("\"availableTransports\":[") != std::string::npos);
+  CHECK(snap.find("\"kind\":\"lan\"") != std::string::npos);
+  CHECK(snap.find("\"kind\":\"usb_aoa\"") != std::string::npos);
+
+  // Manual switch to offline usb_ip returns -2 without disturbing active USB AOA.
+  CHECK(dm_bridge_switch_link_transport(b, 602, "usb_ip") == -2);
+  CHECK(!usb_link->is_link_silenced());
+  CHECK(wifi_link->is_link_silenced());
+
+  // Manual switch to online Wi-Fi LAN succeeds and silences USB AOA.
+  CHECK(dm_bridge_switch_link_transport(b, 602, "lan") == 0);
+  CHECK(usb_link->is_link_silenced());
+  CHECK(!wifi_link->is_link_silenced());
+
+  // Disconnect preferred Wi-Fi LAN -> automatic fallback to USB AOA.
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, wifi_link);
+  CHECK(!usb_link->is_link_silenced());
+
+  // Clean up USB link.
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb_link);
+  {
+    std::lock_guard lock(b->links_mutex);
+    b->links.erase(601);
+    b->links.erase(602);
+  }
+  dm_bridge_destroy(b);
+  std::cout << "PASS manual dual-link transport switching and disconnect fallback\n";
 }
 
 void test_arbiter_usb_ip_priority() {
@@ -2173,6 +2537,7 @@ int main() {
         auto usb_link = std::make_shared<DeviceLink>();
         usb_link->bridge = bridge;
         usb_link->link_id = 99902;
+        usb_link->arbiter_session_ready = true;
         usb_link->is_lan_link = false;
         usb_link->active_device_valid = true;
         usb_link->active_device.id = "usb:test-serial";
@@ -2446,6 +2811,11 @@ int main() {
 
   test_arbiter_edge_cases();
   test_arbiter_usb_ip_priority();
+  test_manual_transport_switch_and_disconnect_fallback();
+  test_same_platform_prefix_merge_and_ambiguity_guard();
+  test_delayed_client_hello_platform_merge();
+  test_unready_usb_cannot_hold_lan_in_standby();
+  test_generic_hdc_usb_alias_and_capability_merge();
   test_text_input_callback_and_silence_gating();
   test_ordered_text_and_key_fifo_delivery();
   test_media_recovery_and_diag_contracts();

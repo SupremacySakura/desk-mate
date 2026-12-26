@@ -74,6 +74,8 @@ void HostController::ensure_capture_for_channel(
       ch->capture_force_restart.exchange(false, std::memory_order_acq_rel);
   const bool want_video =
       video_enabled_.load(std::memory_order_acquire) &&
+      ch->video_enabled.load(std::memory_order_acquire) &&
+      !ch->session->is_lan_silenced() &&
       ch->session->capture_requested();
   const auto profile = ch->session->negotiated_profile();
   const auto work_mode = ch->session->work_mode();
