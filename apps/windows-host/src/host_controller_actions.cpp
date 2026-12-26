@@ -683,6 +683,26 @@ void HostController::set_window_snapback_enabled(bool enabled) {
   window_snapback_.set_enabled(enabled);
 }
 
+void HostController::set_idle_fps_policy(bool enabled, int idle_fps) {
+  const int normalized =
+      !enabled ? 0 : (idle_fps < 0 ? -1 : std::clamp(idle_fps, 1, 120));
+  std::lock_guard lock(mutex_);
+  idle_fps_policy_enabled_.store(enabled, std::memory_order_release);
+  idle_fps_.store(normalized, std::memory_order_release);
+  store_.prefs().idle_fps_policy_enabled = enabled;
+  store_.prefs().idle_fps = normalized;
+  store_.save();
+  if (dry_run_capture_ != nullptr) {
+    dry_run_capture_->set_idle_fps_policy(enabled, normalized);
+  }
+  for (auto& [id, ch] : channels_) {
+    (void)id;
+    if (ch->capture != nullptr) {
+      ch->capture->set_idle_fps_policy(enabled, normalized);
+    }
+  }
+}
+
 void HostController::choose_monitor(std::uintptr_t handle) {
   {
     std::lock_guard lock(mutex_);

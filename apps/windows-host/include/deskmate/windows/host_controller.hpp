@@ -83,6 +83,7 @@ class HostController {
   void set_game_touch_multi_finger_gestures(bool enabled);
   void set_auto_virtual_display(bool enabled);
   void set_window_snapback_enabled(bool enabled);
+  void set_idle_fps_policy(bool enabled, int idle_fps);
   void choose_monitor(std::uintptr_t handle);
   void set_default_position(DisplayPosition pos);
   void set_default_virtual_scale_percent(int scale_percent);
@@ -508,6 +509,8 @@ class HostController {
   bool game_touch_multi_finger_gestures_{false};
   bool auto_virtual_display_{true};
   bool window_snapback_enabled_{true};
+  std::atomic<bool> idle_fps_policy_enabled_{true};
+  std::atomic<int> idle_fps_{15};
   DisplayPosition default_position_{DisplayPosition::Right};
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};

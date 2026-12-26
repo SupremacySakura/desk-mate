@@ -575,12 +575,27 @@ fn render_section_card(
                 .child(hairline_divider(p))
                 .child(if state.host_platform == "windows" {
                     let cmd_fw = Rc::clone(&on_exec_command);
+                    let firewall_detail = if state.lan_firewall_fixing {
+                        if state.lan_firewall_fix_message.is_empty() {
+                            "正在请求权限并更新防火墙规则…".to_string()
+                        } else {
+                            state.lan_firewall_fix_message.clone()
+                        }
+                    } else if !state.lan_firewall_fix_message.is_empty() {
+                        state.lan_firewall_fix_message.clone()
+                    } else if state.lan_firewall_public_missing {
+                        "公用网络入站规则缺失，点击修复".to_string()
+                    } else {
+                        "放行 TCP 19820 和 UDP 19821–19822".to_string()
+                    };
                     div()
                         .px(px(16.0))
                         .py(px(11.5))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
@@ -588,28 +603,58 @@ fn render_section_card(
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child("Windows 防火墙与驱动"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("Windows 防火墙与驱动"),
+                                        )
+                                        .child(status_badge(
+                                            p,
+                                            if state.lan_firewall_fixing {
+                                                Tone::Accent
+                                            } else if state.lan_firewall_public_missing {
+                                                Tone::Warning
+                                            } else {
+                                                Tone::Positive
+                                            },
+                                            if state.lan_firewall_fixing {
+                                                "修复中…"
+                                            } else if state.lan_firewall_public_missing {
+                                                "需修复"
+                                            } else {
+                                                "已放行"
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(p.text3)
-                                        .child("放行 TCP 19820 和 UDP 19821–19822"),
+                                        .child(firewall_detail),
                                 ),
                         )
                         .child(
                             secondary_button(
                                 "win-fix-firewall",
                                 p,
-                                "修复防火墙",
+                                if state.lan_firewall_fixing {
+                                    "修复中…"
+                                } else {
+                                    "修复防火墙"
+                                },
                                 state.reduced_motion,
                             )
-                            .on_click(move |_, _w, _| {
-                                cmd_fw("lan.fix_firewall", "{}");
-                            }),
+                            .when(!state.lan_firewall_fixing, |button| {
+                                button.on_click(move |_, _w, _| {
+                                    cmd_fw("lan.fix_firewall", "{}");
+                                })
+                            })
+                            .opacity(if state.lan_firewall_fixing { 0.6 } else { 1.0 }),
                         )
                         .into_any_element()
                 } else {

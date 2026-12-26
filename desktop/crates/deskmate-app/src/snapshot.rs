@@ -274,6 +274,10 @@ pub struct SnapshotLan {
     pub qr_uri: String,
     pub mdns_status: String,
     pub trusted_count: usize,
+    pub firewall_hint: String,
+    pub firewall_public_missing: bool,
+    pub firewall_fixing: bool,
+    pub firewall_fix_message: String,
 }
 
 impl Default for SnapshotLan {
@@ -289,6 +293,10 @@ impl Default for SnapshotLan {
             qr_uri: String::new(),
             mdns_status: String::new(),
             trusted_count: 0,
+            firewall_hint: String::new(),
+            firewall_public_missing: false,
+            firewall_fixing: false,
+            firewall_fix_message: String::new(),
         }
     }
 }
@@ -440,7 +448,9 @@ mod tests {
             }],
             "lan": {
                 "enabled": true, "running": false, "tcp_port": 19820,
-                "pin": "123 456", "trusted_count": 4, "qr_uri": "deskmate://pair"
+                "pin": "123 456", "trusted_count": 4, "qr_uri": "deskmate://pair",
+                "firewall_public_missing": true, "firewall_fixing": true,
+                "firewall_fix_message": "正在更新防火墙规则"
             },
             "audio_mic": { "audio_mute_host": true, "virtual_mic_installed": true },
             "usb_net": { "supported": true, "installed": true, "enabled": true, "routing_mode": "auto" }
@@ -455,6 +465,9 @@ mod tests {
         assert_eq!(snap.topology_displays.len(), 1);
         assert_eq!(snap.lan.pin, "123 456");
         assert_eq!(snap.lan.trusted_count, 4);
+        assert!(snap.lan.firewall_public_missing);
+        assert!(snap.lan.firewall_fixing);
+        assert_eq!(snap.lan.firewall_fix_message, "正在更新防火墙规则");
         assert!(snap.audio_mic.virtual_mic_installed);
         assert!(snap.usb_net.installed);
     }

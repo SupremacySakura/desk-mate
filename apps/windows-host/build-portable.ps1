@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$LibusbSource,
     [string]$OutputDir = '',
-    [string]$WorkDir = ''
+    [string]$WorkDir = '',
+    [switch]$CleanShim
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,13 +43,55 @@ New-Item -ItemType Directory -Force -Path $OutputDir, $libusbHeaderDir, $libusbL
 if ($LASTEXITCODE -ne 0) { throw "MSVC libusb build failed ($LASTEXITCODE)" }
 Copy-Item -LiteralPath (Join-Path $LibusbSource 'libusb/libusb.h') -Destination $libusbHeaderDir -Force
 
+$shimDepsMarker = Join-Path $shim '.deskmate-ninja-deps-acp-v1'
+if ((Test-Path -LiteralPath $shim) -and ($CleanShim -or -not (Test-Path -LiteralPath $shimDepsMarker))) {
+    Remove-Item -Recurse -Force -LiteralPath $shim
+}
+
 $cmakeArgs = @('-S', (Join-Path $RepoRoot 'desktop/native-shims/windows'), '-B', $shim, '-G', 'Ninja',
     '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', '-DDESKMATE_WIN_SHIM_REAL_BACKEND=ON', '-DDESKMATE_SHIM_BUILD_TEST=OFF',
     "-DDESKMATE_LIBUSB_INCLUDE_DIR=$libusbInclude", "-DDESKMATE_LIBUSB_LIBRARY=$libusbLib/libusb-1.0.lib")
-& cmake @cmakeArgs
-if ($LASTEXITCODE -ne 0) { throw "Windows backend configuration failed ($LASTEXITCODE)" }
-& cmake --build $shim
-if ($LASTEXITCODE -ne 0) { throw "Windows backend build failed ($LASTEXITCODE)" }
+
+# Align console output encoding with the system ANSI code page while CMake and
+# Ninja invoke MSVC `/showIncludes`. When a caller (such as remote SSH) forces
+# `[Console]::OutputEncoding = UTF8` on a non-UTF-8 Windows locale (e.g. CP936),
+# cl.exe emits UTF-8 while CMake decodes it as CP_ACP, corrupting
+# `msvc_deps_prefix` in `rules.ninja` and causing Ninja to record 0 header deps.
+$prevOutputEncoding = $null
+$cmakeOutputEncoding = $null
+try {
+    $prevOutputEncoding = [Console]::OutputEncoding
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $cmakeOutputEncoding = [System.Text.Encoding]::Default
+    } else {
+        $acp = 0
+        try {
+            $acp = [int](Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage' -Name 'ACP' -ErrorAction Stop)
+        } catch {
+            $acp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage
+        }
+        if ($acp -gt 0) {
+            [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+            $cmakeOutputEncoding = [System.Text.Encoding]::GetEncoding($acp)
+        }
+    }
+    if ($cmakeOutputEncoding) {
+        [Console]::OutputEncoding = $cmakeOutputEncoding
+    }
+} catch {
+    $prevOutputEncoding = $null
+}
+try {
+    & cmake @cmakeArgs
+    if ($LASTEXITCODE -ne 0) { throw "Windows backend configuration failed ($LASTEXITCODE)" }
+    & cmake --build $shim
+    if ($LASTEXITCODE -ne 0) { throw "Windows backend build failed ($LASTEXITCODE)" }
+} finally {
+    if ($prevOutputEncoding) {
+        try { [Console]::OutputEncoding = $prevOutputEncoding } catch {}
+    }
+}
+Set-Content -LiteralPath $shimDepsMarker -Value 'acp-v1' -Encoding ASCII
 
 $env:DESKMATE_NATIVE_LIB_DIR = $shim
 $env:DESKMATE_LIBUSB_LIB_DIR = $libusbLib

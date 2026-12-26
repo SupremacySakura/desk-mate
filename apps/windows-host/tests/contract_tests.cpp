@@ -467,7 +467,10 @@ void test_settings_store_round_trip() {
   {
     SettingsStore store(tmp);
     CHECK(store.prefs().clipboard_sync_enabled);
+    CHECK(store.prefs().idle_fps_policy_enabled);
+    CHECK(store.prefs().idle_fps == 15);
     store.prefs().auto_virtual_display = false;
+    store.prefs().idle_fps = 45;
     store.prefs().default_position = DisplayPosition::Left;
     store.prefs().allow_input = false;
     store.prefs().clipboard_sync_enabled = false;
@@ -493,6 +496,8 @@ void test_settings_store_round_trip() {
   {
     SettingsStore reloaded(tmp);
     CHECK(!reloaded.prefs().auto_virtual_display);
+    CHECK(reloaded.prefs().idle_fps_policy_enabled);
+    CHECK(reloaded.prefs().idle_fps == 45);
     CHECK(reloaded.prefs().default_position == DisplayPosition::Left);
     CHECK(!reloaded.prefs().allow_input);
     CHECK(!reloaded.prefs().clipboard_sync_enabled);
@@ -504,6 +509,21 @@ void test_settings_store_round_trip() {
     CHECK(!reloaded.is_allowed("usb:SN123"));
     CHECK(reloaded.preferred_position_for("usb:SN123") ==
           DisplayPosition::Top);
+  }
+  {
+    SettingsStore store(tmp);
+    store.prefs().idle_fps_policy_enabled = false;
+    store.prefs().idle_fps = 0;
+    CHECK(store.save());
+    SettingsStore reloaded(tmp);
+    CHECK(!reloaded.prefs().idle_fps_policy_enabled);
+    CHECK(reloaded.prefs().idle_fps == 0);
+    store.prefs().idle_fps_policy_enabled = true;
+    store.prefs().idle_fps = -1;
+    CHECK(store.save());
+    SettingsStore match_target(tmp);
+    CHECK(match_target.prefs().idle_fps_policy_enabled);
+    CHECK(match_target.prefs().idle_fps == -1);
   }
   std::filesystem::remove(tmp);
 }
@@ -1354,14 +1374,16 @@ void test_two_slot_frame_queue_and_touch_capability_helper() {
   CHECK(compat.native_touch_available && !compat.fallback_active);
 }
 
-void test_idle_keepalive_60hz_pacing() {
+void test_idle_keepalive_policy_and_pacing() {
   using deskmate::windows::compute_idle_acquire_wait_ms;
   using deskmate::windows::resolve_idle_keepalive_hz;
 
-  CHECK(resolve_idle_keepalive_hz(120) == 120);
-  CHECK(resolve_idle_keepalive_hz(90) == 90);
-  CHECK(resolve_idle_keepalive_hz(60) == 60);
-  CHECK(resolve_idle_keepalive_hz(30) == 30);
+  CHECK(resolve_idle_keepalive_hz(120, true, -1) == 120);
+  CHECK(resolve_idle_keepalive_hz(90, true, -1) == 90);
+  CHECK(resolve_idle_keepalive_hz(120, false, 0) == 0);
+  CHECK(resolve_idle_keepalive_hz(120, true, 60) == 60);
+  CHECK(resolve_idle_keepalive_hz(30, true, 120) == 30);
+  CHECK(resolve_idle_keepalive_hz(0, true, -1) == 1);
 
   CHECK(compute_idle_acquire_wait_ms(100'000, 116'667, true) == 4U);
   CHECK(compute_idle_acquire_wait_ms(100'000, 0, false) == 8U);
@@ -16462,7 +16484,7 @@ int main(int argc, char** argv) {
   test_session_link_oversized_keyframe_requests_local_idr();
   test_bulk_out_chunking_avoids_usb_packet_multiples();
   test_two_slot_frame_queue_and_touch_capability_helper();
-  test_idle_keepalive_60hz_pacing();
+  test_idle_keepalive_policy_and_pacing();
   test_annex_b_vcl_detection_filters_parameter_sets();
   test_session_link_video_congestion_probe();
   test_bt709_limited_bgra_to_nv12();

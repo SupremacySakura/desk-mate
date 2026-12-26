@@ -146,8 +146,16 @@ int resolve_advertised_refresh_hz(bool explicit_fallback,
   return 144;
 }
 
-double resolve_idle_keepalive_hz(double effective_hz) noexcept {
-  return std::clamp(effective_hz, 1.0, 240.0);
+double resolve_idle_keepalive_hz(double effective_hz, bool enabled,
+                                 int idle_fps) noexcept {
+  if (!enabled) {
+    return 0.0;
+  }
+  const double active_hz = std::clamp(effective_hz, 1.0, 240.0);
+  return idle_fps < 0
+             ? active_hz
+             : std::min(active_hz,
+                        static_cast<double>(std::clamp(idle_fps, 1, 120)));
 }
 
 std::uint32_t compute_idle_acquire_wait_ms(std::int64_t now_us,

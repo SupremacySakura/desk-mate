@@ -78,6 +78,9 @@ HostController::HostController(HostOptions options, std::string settings_path)
   const auto& prefs = store_.prefs();
   auto_virtual_display_ =
       options_.auto_match ? prefs.auto_virtual_display : false;
+  idle_fps_policy_enabled_.store(prefs.idle_fps_policy_enabled,
+                                 std::memory_order_relaxed);
+  idle_fps_.store(prefs.idle_fps, std::memory_order_relaxed);
   default_position_ = prefs.default_position;
   default_virtual_scale_percent_ = prefs.default_virtual_scale_percent;
   allow_input_ = prefs.allow_input;
@@ -303,6 +306,9 @@ void HostController::start_service_internal() {
   if (options_.dry_run) {
     auto capture = make_capture_encoder();
     CaptureOptions cap_opts;
+    cap_opts.idle_fps_policy_enabled =
+        idle_fps_policy_enabled_.load(std::memory_order_acquire);
+    cap_opts.idle_fps = idle_fps_.load(std::memory_order_acquire);
     cap_opts.width = options_.width;
     cap_opts.height = options_.height;
     cap_opts.refresh_hz = options_.refresh_hz;
@@ -332,6 +338,9 @@ void HostController::start_service_internal() {
       dry_run_error_ = err;
       append_log("[dry-run] 采集启动失败: " + err);
     } else {
+      capture->set_idle_fps_policy(
+          idle_fps_policy_enabled_.load(std::memory_order_acquire),
+          idle_fps_.load(std::memory_order_acquire));
       std::lock_guard lock(mutex_);
       dry_run_capture_ = std::move(capture);
       dry_run_error_.clear();
@@ -747,6 +756,9 @@ HostUiState HostController::snapshot_ui_state() {
       describe_touch_capability(touch_mode_, native_touch_available_);
   view.auto_virtual_display = auto_virtual_display_;
   view.window_snapback_enabled = window_snapback_enabled_;
+  view.idle_fps_policy_enabled =
+      idle_fps_policy_enabled_.load(std::memory_order_acquire);
+  view.idle_fps = idle_fps_.load(std::memory_order_acquire);
   view.default_virtual_scale_percent = default_virtual_scale_percent_;
   view.hevc_available = hevc_available_;
   view.hevc_main10_available = hevc_main10_available_;
@@ -1537,7 +1549,15 @@ std::string HostController::build_diagnostic_locked() const {
      << (clipboard_sync_enabled_.load(std::memory_order_acquire) ? "true"
                                                                  : "false")
      << "，窗口归位=" << (window_snapback_enabled_ ? "true" : "false")
-     << "）\n";
+     << "，不活跃补帧=";
+  if (!idle_fps_policy_enabled_.load(std::memory_order_acquire)) {
+    ss << "关闭";
+  } else if (idle_fps_.load(std::memory_order_acquire) < 0) {
+    ss << "跟随目标";
+  } else {
+    ss << idle_fps_.load(std::memory_order_acquire) << " FPS";
+  }
+  ss << "）\n";
   ss << "在线连接数：" << channels_.size() << "（已记录 "
      << store_.prefs().paired_devices.size() << " 台，显示器数 "
      << monitors_.size() << "）\n";

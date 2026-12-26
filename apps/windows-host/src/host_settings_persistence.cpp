@@ -518,6 +518,16 @@ bool SettingsStore::load() {
       root.get_bool("auto_virtual_display", prefs_.auto_virtual_display);
   prefs_.window_snapback_enabled =
       root.get_bool("window_snapback_enabled", prefs_.window_snapback_enabled);
+  prefs_.idle_fps_policy_enabled =
+      root.get_bool("idle_fps_policy_enabled", prefs_.idle_fps_policy_enabled);
+  const auto idle_fps = root.get_i64("idle_fps", prefs_.idle_fps);
+  if (!prefs_.idle_fps_policy_enabled) {
+    prefs_.idle_fps = 0;
+  } else if (idle_fps < 0) {
+    prefs_.idle_fps = -1;
+  } else {
+    prefs_.idle_fps = std::clamp(static_cast<int>(idle_fps), 1, 120);
+  }
   if (const auto pos =
           display_position_from_id(root.get_string("default_position", "right"));
       pos.has_value()) {
@@ -677,6 +687,9 @@ bool SettingsStore::save() const {
       << (prefs_.auto_virtual_display ? "true" : "false") << ",\n";
   out << "  \"window_snapback_enabled\": "
       << (prefs_.window_snapback_enabled ? "true" : "false") << ",\n";
+  out << "  \"idle_fps_policy_enabled\": "
+      << (prefs_.idle_fps_policy_enabled ? "true" : "false") << ",\n";
+  out << "  \"idle_fps\": " << prefs_.idle_fps << ",\n";
   out << "  \"default_position\": \""
       << display_position_id(prefs_.default_position) << "\",\n";
   out << "  \"default_virtual_scale_percent\": "

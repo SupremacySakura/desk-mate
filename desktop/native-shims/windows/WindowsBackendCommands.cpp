@@ -311,9 +311,12 @@ DmHostStatus dispatch_host_controller_command(
         return DM_HOST_OK;
     }
     if (std::strcmp(command_id, "display.set_idle_fps_policy") == 0) {
+        bool enabled = true;
+        json_get_bool(args, "enabled", &enabled);
         int64_t idle_fps = 0;
-        if (json_get_int64(args, "idle_fps", &idle_fps) &&
-            (idle_fps < 1 || idle_fps > 120)) {
+        if (!json_get_int64(args, "idle_fps", &idle_fps) ||
+            (enabled && idle_fps == 0) || idle_fps < -1 || idle_fps > 120 ||
+            (!enabled && idle_fps != 0)) {
             return DM_HOST_ERR_INVALID_ARG;
         }
         int64_t active_fps = 0;
@@ -321,8 +324,7 @@ DmHostStatus dispatch_host_controller_command(
             (active_fps < 1 || active_fps > 240)) {
             return DM_HOST_ERR_INVALID_ARG;
         }
-        // Windows HostController does not yet expose an idle FPS cap setter;
-        // accept and validate cleanly so shared GPUI controls stay responsive.
+        controller.set_idle_fps_policy(enabled, static_cast<int>(idle_fps));
         mark_dirty();
         return DM_HOST_OK;
     }

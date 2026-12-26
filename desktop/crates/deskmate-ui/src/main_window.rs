@@ -44,6 +44,8 @@ pub struct StudioMainWindow {
     settings_scroll_handle: ScrollHandle,
     scroll_spy_suppress_until: Option<Instant>,
     scroll_spy_scheduled: bool,
+    toast_timer_message: Option<String>,
+    toast_timer_generation: u64,
 }
 
 impl StudioMainWindow {
@@ -117,6 +119,7 @@ impl StudioMainWindow {
                 }
                 cx.notify();
             });
+            this.sync_toast_dismissal(cx);
             cx.notify();
         })
         .detach();
@@ -153,7 +156,40 @@ impl StudioMainWindow {
             settings_scroll_handle: scroll_for_search,
             scroll_spy_suppress_until: None,
             scroll_spy_scheduled: false,
+            toast_timer_message: None,
+            toast_timer_generation: 0,
         }
+    }
+
+    fn sync_toast_dismissal(&mut self, cx: &mut Context<Self>) {
+        let message = self.state.read(cx).toast_message.clone();
+        let Some(message) = message else {
+            self.toast_timer_message = None;
+            self.toast_timer_generation = self.toast_timer_generation.wrapping_add(1);
+            return;
+        };
+        if self.toast_timer_message.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        self.toast_timer_message = Some(message.clone());
+        self.toast_timer_generation = self.toast_timer_generation.wrapping_add(1);
+        let generation = self.toast_timer_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_timer_generation != generation {
+                    return;
+                }
+                this.toast_timer_message = None;
+                this.state.update(cx, |state, cx| {
+                    if state.toast_message.as_deref() == Some(message.as_str()) {
+                        state.toast_message = None;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// Switches to `NavMode::Settings` (if needed), updates active section highlight, and

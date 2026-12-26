@@ -190,6 +190,10 @@ pub struct AppState {
     pub lan_qr_remaining_s: u32,
     pub lan_qr_uri: String,
     pub lan_trusted_count: usize,
+    pub lan_firewall_hint: String,
+    pub lan_firewall_public_missing: bool,
+    pub lan_firewall_fixing: bool,
+    pub lan_firewall_fix_message: String,
     pub usb_net_installed: bool,
     pub usb_net_enabled: bool,
     pub usb_net_routing_mode: UsbNetRoutingMode,
@@ -390,6 +394,10 @@ impl AppState {
             lan_qr_remaining_s: 118,
             lan_qr_uri: String::new(),
             lan_trusted_count: 2,
+            lan_firewall_hint: String::new(),
+            lan_firewall_public_missing: false,
+            lan_firewall_fixing: false,
+            lan_firewall_fix_message: String::new(),
             usb_net_installed: true,
             usb_net_enabled: true,
             usb_net_routing_mode: UsbNetRoutingMode::CompanionOnly,
@@ -817,6 +825,11 @@ impl AppState {
             }
         }
         self.lan_trusted_count = snap.lan.trusted_count;
+        self.lan_firewall_hint.clone_from(&snap.lan.firewall_hint);
+        self.lan_firewall_public_missing = snap.lan.firewall_public_missing;
+        self.lan_firewall_fixing = snap.lan.firewall_fixing;
+        self.lan_firewall_fix_message
+            .clone_from(&snap.lan.firewall_fix_message);
 
         if !snap.update.current_version.is_empty() {
             self.app_version = snap.update.current_version.clone();

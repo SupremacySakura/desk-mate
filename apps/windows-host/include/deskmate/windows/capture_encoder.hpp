@@ -363,6 +363,8 @@ struct CaptureOptions {
   std::optional<DisplayPathAddress> strict_virtual_target;
   // Probe/test flag: start directly on Windows.Graphics.Capture.
   bool prefer_wgc_for_test{false};
+  bool idle_fps_policy_enabled{true};
+  int idle_fps{15};
 };
 
 struct EncodedAccessUnit {
@@ -418,6 +420,10 @@ class CaptureEncoder {
   virtual bool start(const CaptureOptions& options, FrameCallback on_frame,
                      FailureCallback on_failure, std::string& error) = 0;
   virtual void request_keyframe() = 0;
+  virtual void set_idle_fps_policy(bool enabled, int idle_fps) {
+    (void)enabled;
+    (void)idle_fps;
+  }
   virtual void set_dynamic_bitrate_kbps(std::uint32_t kbps) { (void)kbps; }
   virtual bool apply_quality_live(
       deskmate::protocol::StreamQualityPreset preset,
@@ -936,7 +942,9 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
 
 // Steady-state idle keepalive matches the active target refresh rate so static
 // desktops maintain the same cadence as active windows without 60 Hz dips.
-[[nodiscard]] double resolve_idle_keepalive_hz(double effective_hz) noexcept;
+[[nodiscard]] double resolve_idle_keepalive_hz(double effective_hz,
+                                               bool enabled,
+                                               int idle_fps) noexcept;
 
 // Two-phase idle AcquireNextFrame timeout: uses short (1..8 ms) DXGI waits
 // until within ~4.5 ms of the deadline, then returns 0 so capture_loop()

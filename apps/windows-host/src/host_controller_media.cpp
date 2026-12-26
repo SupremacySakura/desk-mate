@@ -612,6 +612,9 @@ void HostController::ensure_capture_for_channel(
   startup_stage_timings.stop_prev_ns = steady_now_ns() - stop_prev_begin_ns;
 
   CaptureOptions cap_opts;
+  cap_opts.idle_fps_policy_enabled =
+      idle_fps_policy_enabled_.load(std::memory_order_acquire);
+  cap_opts.idle_fps = idle_fps_.load(std::memory_order_acquire);
   cap_opts.hevc = negotiated_hevc;
   cap_opts.pixel_format = sync_plan.target_pixel_format;
   cap_opts.dynamic_range_mode = color_req.dynamic_range_mode;
@@ -1316,6 +1319,9 @@ void HostController::ensure_capture_for_channel(
     return;
   }
 
+  capture->set_idle_fps_policy(
+      idle_fps_policy_enabled_.load(std::memory_order_acquire),
+      idle_fps_.load(std::memory_order_acquire));
   if (ch->stop_requested.load(std::memory_order_acquire) ||
       ch->finished.load(std::memory_order_acquire) ||
       discovery_stop_.load(std::memory_order_acquire)) {

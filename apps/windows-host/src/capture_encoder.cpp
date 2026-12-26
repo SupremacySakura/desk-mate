@@ -377,6 +377,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     options_.refresh_hz = std::isfinite(options_.refresh_hz)
                               ? std::clamp(options_.refresh_hz, 1.0, 240.0)
                               : 60.0;
+    idle_fps_policy_enabled_.store(options_.idle_fps_policy_enabled,
+                                   std::memory_order_relaxed);
+    idle_fps_.store(options_.idle_fps, std::memory_order_relaxed);
 
     on_frame_ = std::move(on_frame);
     on_failure_ = std::move(on_failure);
@@ -618,6 +621,15 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   void request_keyframe() override {
     force_keyframe_.store(true, std::memory_order_release);
+    signal_work();
+  }
+
+  void set_idle_fps_policy(bool enabled, int idle_fps) override {
+    idle_fps_policy_enabled_.store(enabled, std::memory_order_release);
+    idle_fps_.store(!enabled
+                        ? 0
+                        : (idle_fps < 0 ? -1 : std::clamp(idle_fps, 1, 120)),
+                    std::memory_order_release);
     signal_work();
   }
 
@@ -2736,13 +2748,12 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         std::min(options_.refresh_hz,
                  static_cast<double>(
                      encoder_fps_.load(std::memory_order_acquire))));
-    const double paced_hz =
-        std::clamp(resolve_idle_keepalive_hz(effective_hz), 1.0, 240.0);
-    FramePacer pacer(paced_hz);
+    FramePacer pacer(effective_hz);
     const std::int64_t min_frame_interval_us =
-        compute_min_frame_interval_us(paced_hz);
+        compute_min_frame_interval_us(effective_hz);
     std::int64_t next_tick_us = 0;
     std::int64_t last_submit_us = 0;
+    std::int64_t last_idle_submit_us = 0;
     bool cursor_dirty = false;
 
     auto record_window_max = [](std::uint64_t now_us, std::uint64_t val_us,
@@ -2759,6 +2770,30 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (val_us > out_max_us.load(std::memory_order_relaxed)) {
           out_max_us.store(val_us, std::memory_order_relaxed);
         }
+      }
+    };
+
+    auto submit_cached_frame_if_due = [&](std::uint64_t frame_now_us,
+                                          std::int64_t frame_now_i64,
+                                          bool immediate) {
+      const double idle_hz = resolve_idle_keepalive_hz(
+          effective_hz,
+          idle_fps_policy_enabled_.load(std::memory_order_acquire),
+          idle_fps_.load(std::memory_order_acquire));
+      if (!immediate &&
+          (idle_hz <= 0.0 ||
+           !is_capture_min_interval_satisfied(
+               frame_now_i64, last_idle_submit_us,
+               compute_min_frame_interval_us(idle_hz)))) {
+        return;
+      }
+      const bool submitted = submit_cached_frame(frame_now_us);
+      if (submitted) {
+        last_idle_submit_us = frame_now_i64;
+      }
+      if (!record_capture_submit_result(last_submit_us, frame_now_i64,
+                                        submitted)) {
+        cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
       }
     };
 
@@ -2958,10 +2993,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                          last_submit_us, now_i64,
                          encode_cursor_only_frame(now_us))) {
             cursor_dirty = false;
-          } else if (!record_capture_submit_result(
-                         last_submit_us, now_i64,
-                         submit_cached_frame(now_us))) {
-            cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            submit_cached_frame_if_due(now_us, now_i64, need_immediate);
           }
         }
         continue;
@@ -2998,10 +3031,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (duplication_ == nullptr) {
           if (!options_.strict_virtual_target && !congested &&
               (need_immediate || spacing_ok)) {
-            if (!record_capture_submit_result(last_submit_us, now_i64,
-                                              submit_cached_frame(now_us))) {
-              cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
-            }
+            submit_cached_frame_if_due(now_us, now_i64, need_immediate);
           }
           continue;
         }
@@ -3106,10 +3136,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
         if (!options_.strict_virtual_target && !congested &&
             (need_immediate || spacing_ok)) {
-          if (!record_capture_submit_result(last_submit_us, now_i64,
-                                            submit_cached_frame(now_us))) {
-            cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
-          }
+          submit_cached_frame_if_due(now_us, now_i64, need_immediate);
         }
         continue;
       }
@@ -3172,9 +3199,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
                        last_submit_us, now_i64,
                        encode_cursor_only_frame(now_us))) {
           cursor_dirty = false;
-        } else if (!record_capture_submit_result(last_submit_us, now_i64,
-                                                 submit_cached_frame(now_us))) {
-          cache_fail_count_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          submit_cached_frame_if_due(now_us, now_i64, need_immediate);
         }
       }
     }
@@ -6732,6 +6758,8 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::function<bool()> cursor_fallback_probe_;
   std::atomic<bool> running_{false};
   std::atomic<bool> force_keyframe_{true};
+  std::atomic<bool> idle_fps_policy_enabled_{true};
+  std::atomic<int> idle_fps_{15};
   std::atomic<std::uint32_t> pending_dynamic_bitrate_kbps_{0};
   std::uint32_t last_applied_dynamic_bitrate_kbps_{0};
   std::atomic<std::uint64_t> encoded_frames_{0};

@@ -415,7 +415,8 @@ std::string serialize_host_ui_state_json(
     out += "\"default_position\":" + json_string(default_pos_id ? default_pos_id : "right") + ",";
     out += "\"default_virtual_scale_percent\":" + std::to_string(s.default_virtual_scale_percent) + ",";
     out += "\"negotiated_refresh_label\":" + json_string(s.negotiated_refresh_label) + ",";
-    out += "\"idle_fps_policy\":{\"enabled\":true,\"idle_fps\":15,\"active_fps\":" +
+    out += "\"idle_fps_policy\":{\"enabled\":" + json_bool(s.idle_fps_policy_enabled) +
+           ",\"idle_fps\":" + std::to_string(s.idle_fps) + ",\"active_fps\":" +
            std::to_string(s.negotiated_refresh_hz > 0 ? s.negotiated_refresh_hz : 60) + "},";
     out += "\"touch_input_mode\":" + json_string(touch_id ? touch_id : "compatible") + ",";
     out += "\"multi_finger_gesture_mode\":" + json_string(gesture_id ? gesture_id : "three_or_four") + ",";

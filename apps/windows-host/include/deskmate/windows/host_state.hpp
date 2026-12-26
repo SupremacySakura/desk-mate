@@ -63,6 +63,8 @@ struct PairedDevice {
 struct HostPreferences {
   bool auto_virtual_display{true};
   bool window_snapback_enabled{true};
+  bool idle_fps_policy_enabled{true};
+  int idle_fps{15};
   DisplayPosition default_position{DisplayPosition::Right};
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int default_virtual_scale_percent{0};
@@ -457,6 +459,8 @@ struct HostUiState {
 
   bool auto_virtual_display{true};
   bool window_snapback_enabled{true};
+  bool idle_fps_policy_enabled{true};
+  int idle_fps{15};
   DisplayPosition position{DisplayPosition::Right};
   int default_virtual_scale_percent{0};
   int negotiated_refresh_hz{0};
