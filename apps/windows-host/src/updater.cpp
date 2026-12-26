@@ -1136,6 +1136,19 @@ std::string UpdateManager::skip_available_update() {
   return skipped;
 }
 
+void UpdateManager::clear_skipped_update() {
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->state.skipped_version.clear();
+    if (impl_->state.is_skipped && impl_->state.phase == UpdatePhase::Available) {
+      impl_->state.status_text = "发现新版本 v" + impl_->state.available_version;
+    }
+    impl_->state.is_skipped = false;
+  }
+  impl_->notify_skipped_cleared();
+  impl_->notify_state_change();
+}
+
 void UpdateManager::check_for_updates(bool manual) {
   auto impl = impl_;
   std::string mirror;

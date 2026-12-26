@@ -36,7 +36,7 @@ target_include_directories(deskmate_protocol PUBLIC
 
 add_subdirectory(apps/common)
 
-option(DESKMATE_BUILD_WINDOWS_HOST "Build the Windows host" OFF)
+option(DESKMATE_BUILD_WINDOWS_HOST "Build the Windows native host libraries and contracts" OFF)
 option(DESKMATE_BUILD_ANDROID_CLIENT "Build the Android client native library" OFF)
 option(DESKMATE_BUILD_PLATFORM_TESTS "Build cross-platform contract tests" ON)
 
@@ -50,7 +50,8 @@ endif()
 
 # The link/session library also builds on macOS and Linux so the AOA pump,
 # multi-device routing and 12 KiB fragment policy stay testable without a
-# Windows toolchain. Only the executable (DXGI/MF/SendInput) is Windows-only.
+# Windows toolchain. The production GPUI executable uses the Windows shim
+# and apps/windows-host/build-portable.ps1.
 if(DESKMATE_BUILD_WINDOWS_HOST)
     add_subdirectory(apps/windows-host)
 endif()

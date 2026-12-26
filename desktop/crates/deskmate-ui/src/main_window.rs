@@ -7,7 +7,7 @@ use crate::topology_canvas::{render_topology_stage, DragSession, TopologyCallbac
 use deskmate_app::{AppState, DisplayPosition, NavMode, SettingsSection, TopologyState};
 use deskmate_ui_kit::{
     flat_action_button, glyph, mono_font_family, oink_brand_logo, primary_button,
-    sidebar_toggle_icon, Palette, Radii, Tone,
+    secondary_button, sidebar_toggle_icon, Palette, Radii, Tone,
 };
 use gpui::{
     div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, App, Bounds, Context,
@@ -385,7 +385,7 @@ impl Render for StudioMainWindow {
                 let (rx, ry) = raw_pos
                     .map(|pt| (f32::from(pt.x), f32::from(pt.y)))
                     .unwrap_or((sidebar_w + 10.0, 110.0));
-                let physical_displays = (s.host_platform == "macos" && s.has_real_snapshot)
+                let physical_displays = s.has_real_snapshot
                     .then_some(s.physical_displays.as_slice());
                 let est_h = estimate_context_menu_height(&dev, physical_displays);
                 let max_menu_h = (win_h - 60.0).max(200.0);
@@ -420,6 +420,63 @@ impl Render for StudioMainWindow {
                         )),
                 )
             })
+            .when(
+                s.host_platform == "windows" && s.windows_drivers.uipi_prompt_visible,
+                |root| {
+                    let elevate = Rc::clone(&self.callbacks.on_exec_command);
+                    let dismiss = Rc::clone(&self.callbacks.on_exec_command);
+                    root.child(
+                        div()
+                            .absolute()
+                            .right(px(16.0))
+                            .top(px(52.0))
+                            .w(px(320.0))
+                            .p(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(p.card)
+                            .border_1()
+                            .border_color(p.line)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(div().text_color(p.text).child("当前应用需要更高权限"))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text3)
+                                    .child(s.windows_drivers.uipi_prompt_detail.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(
+                                        secondary_button(
+                                            "dismiss-uipi",
+                                            &p,
+                                            "稍后",
+                                            s.reduced_motion,
+                                        )
+                                        .on_click(
+                                            move |_, _, _| dismiss("uipi.dismiss_prompt", "{}"),
+                                        ),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            "restart-uipi",
+                                            &p,
+                                            "以管理员身份重启",
+                                            s.reduced_motion,
+                                        )
+                                        .on_click(
+                                            move |_, _, _| elevate("uipi.elevated_restart", "{}"),
+                                        ),
+                                    ),
+                            ),
+                    )
+                },
+            )
             // 4. Floating toast pill centered horizontally inside right workspace (with subtle slide-up)
             .when_some(s.toast_message.clone(), |root, msg| {
                 let st_toast = self.state.clone();

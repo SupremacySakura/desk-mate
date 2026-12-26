@@ -1,5 +1,7 @@
 # 桌面端 Rust / C++20 / Swift 语言边界与分阶段引入策略
 
+桌面工作台与 Windows 正式构建已迁移至 GPUI / MSVC。当前实现见 [ADR-0011](./0011-desktop-gpui-rust-architecture.md) 和 [Windows 远程构建](../windows-remote-build.md)。
+
 Status: accepted (2026-12-25)
 
 ## 背景

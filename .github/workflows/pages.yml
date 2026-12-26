@@ -45,7 +45,6 @@ jobs:
         run: |
           python3 scripts/generate-android-icons.py --check
           python3 scripts/generate-harmonyos-glyphs.py --check
-          python3 scripts/generate-windows-glyphs.py --check
 
       - name: Install dependencies
         working-directory: website

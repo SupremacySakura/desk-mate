@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Builds dist/windows/DeskMateHost.exe and dist/windows/drivers/wdi-bind.exe
-# on the LAN Windows machine over SSH.
+# Builds the Windows GPUI host and bundles drivers and an optional installer.
 #
-# The Windows host is a dedicated build box that only needs SSH + the portable
-# llvm-mingw toolchain; see docs/windows-remote-build.md for the environment
+# The Windows host is a dedicated build box with MSVC and llvm-mingw (for wdi-bind); see docs/windows-remote-build.md for the environment
 # contract and troubleshooting.
 #
 # Usage:
@@ -12,20 +10,21 @@
 #   bash scripts/build-windows-remote.sh --skip-installer   # skip Inno Setup installer build
 #
 # Overridable via environment:
-#   DM_WIN_HOST       Administrator@192.168.43.4
+#   DM_WIN_HOST       Administrator@192.168.101.76
 #   DM_WIN_TOOLCHAIN  C:\dm\llvm-mingw-20261117-ucrt-x86_64
 #   DM_WIN_LIBUSB     C:\dm\libusb-1.0.30
 #   DM_WIN_LIBWDI     C:\dm\libwdi-1.5.1
 #   DM_WIN_WORKDIR    C:\dm\buildwork
 #   DM_WIN_SRC        C:\dm\src
 #   DM_WIN_UPLOAD     C:\Users\Administrator\dm-src.zip
+#   DM_WIN_SSH_KEY   Optional private key path
 #   DM_WIN_ISCC       Optional explicit path to Inno Setup 6 ISCC.exe
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$REPO/dist/windows"
 
-HOST="${DM_WIN_HOST:-Administrator@192.168.43.4}"
+HOST="${DM_WIN_HOST:-Administrator@192.168.101.76}"
 TOOLCHAIN="${DM_WIN_TOOLCHAIN:-C:\\dm\\llvm-mingw-20261117-ucrt-x86_64}"
 LIBUSB="${DM_WIN_LIBUSB:-C:\\dm\\libusb-1.0.30}"
 LIBWDI="${DM_WIN_LIBWDI:-C:\\dm\\libwdi-1.5.1}"
@@ -34,7 +33,7 @@ SRC="${DM_WIN_SRC:-C:\\dm\\src}"
 SRC_SCP="${SRC//\\//}"
 UPLOAD="${DM_WIN_UPLOAD:-C:\\Users\\Administrator\\dm-src.zip}"
 
-SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10 -o IdentityAgent=none -o ServerAliveInterval=15 -o ServerAliveCountMax=30)
 SSH_KEY="${DM_WIN_SSH_KEY:-}"
 if [[ -z "$SSH_KEY" && -f "$HOME/.ssh/windows_ed25519" ]]; then
   SSH_KEY="$HOME/.ssh/windows_ed25519"
@@ -75,7 +74,7 @@ for arg in "$@"; do
     --verify) VERIFY=1 ;;
     --skip-installer) SKIP_INSTALLER=1 ;;
     -h|--help)
-      sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -98,8 +97,8 @@ bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
 
 echo "==> Packaging sources"
 rm -f "$ARCHIVE"
-( cd "$REPO" && zip -q -r "$ARCHIVE" core desktop-core apps/common apps/windows-host CMakeLists.txt \
-    -x '*/build/*' -x '*.o' -x 'desktop-core/target/*' )
+( cd "$REPO" && zip -q -r "$ARCHIVE" core desktop-core apps/common apps/windows-host desktop shared/icons CMakeLists.txt \
+    -x '*/build/*' -x '*.o' -x 'desktop-core/target/*' -x 'desktop/target/*' )
 
 echo "==> Uploading to $HOST"
 UPLOAD_SCP="${UPLOAD//\\//}"
@@ -107,6 +106,7 @@ UPLOAD_DIR_WIN="${UPLOAD%\\*}"
 LIBWDI_PARENT_WIN="${LIBWDI%\\*}"
 LIBWDI_TAR_REMOTE_WIN="${UPLOAD_DIR_WIN}\\libwdi-1.5.1.tar.gz"
 LIBWDI_TAR_REMOTE_SCP="${LIBWDI_TAR_REMOTE_WIN//\\//}"
+run_remote_ps "New-Item -ItemType Directory -Force -Path $(ps_sq "$UPLOAD_DIR_WIN") | Out-Null"
 scp "${SSH_OPTS[@]}" "$ARCHIVE" "$HOST:${UPLOAD_SCP}"
 
 # Ensure libwdi-1.5.1 source tree is staged on the Windows build machine.
@@ -151,8 +151,8 @@ exit $LASTEXITCODE
 '
 fi
 
-echo "==> Rebuilding on Windows (full clean, ~30-60s)"
-run_remote_ps "\$src = $(ps_sq "$SRC"); \$upload = $(ps_sq "$UPLOAD"); \$toolchain = $(ps_sq "$TOOLCHAIN"); \$libusb = $(ps_sq "$LIBUSB"); \$workdir = $(ps_sq "$WORKDIR")"$'\n''
+echo "==> Rebuilding on Windows (MSVC + GPUI)"
+run_remote_ps "\$src = $(ps_sq "$SRC"); \$upload = $(ps_sq "$UPLOAD"); \$libusb = $(ps_sq "$LIBUSB"); \$workdir = $(ps_sq "$WORKDIR")"$'\n''
 if (Test-Path -LiteralPath $src) {
   & cmd /c rmdir /s /q $src
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -160,10 +160,10 @@ if (Test-Path -LiteralPath $src) {
 New-Item -ItemType Directory -Force -Path $src | Out-Null
 & tar -xf $upload -C $src
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$out = & powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "$src\apps\windows-host\build-portable.ps1" -ToolchainDir $toolchain -LibusbSource $libusb -WorkDir $workdir 2>&1
-$rc = $LASTEXITCODE
-$out | Select-Object -Last 14
-exit $rc
+$ErrorActionPreference = "Stop"
+$env:CARGO_TERM_COLOR = "never"
+& "$src\apps\windows-host\build-portable.ps1" -LibusbSource $libusb -WorkDir $workdir
+exit $LASTEXITCODE
 '
 
 echo "==> Building standalone LGPL-3.0 wdi-bind.exe on Windows"
@@ -173,6 +173,11 @@ $rc = $LASTEXITCODE
 $out | Select-Object -Last 14
 exit $rc
 '
+
+if [[ "$VERIFY" == "1" ]]; then
+  echo "==> Verifying the packaged GPUI executable on the Windows desktop"
+  run_remote_ps "& powershell -NoProfile -ExecutionPolicy Bypass -File $(ps_sq "$SRC\apps\windows-host\verify-gpui.ps1") -Version $(ps_sq "$VERSION"); exit \$LASTEXITCODE"
+fi
 
 EXE_NAME="桌伴副屏.exe"
 
@@ -241,18 +246,6 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
 
 cat "$DIST/$EXE_NAME.sha256" "$DIST/DeskMate-v${VERSION}-windows-x64.zip.sha256"
 
-if [[ "$VERIFY" == "1" ]]; then
-  # Run verify-win.ps1 before building the installer (and keep installer output
-  # in a separate directory) so Get-ChildItem *.exe in dist\windows always picks
-  # the 64-bit 桌伴副屏.exe rather than the 32-bit Inno Setup bootstrapper.
-  echo "==> Verifying on Windows"
-  VERIFY_OUT="$(run_remote_ps '& powershell -NoProfile -OutputFormat Text -ExecutionPolicy Bypass -File "C:\Users\Administrator\verify-win.ps1"; exit $LASTEXITCODE' | LC_ALL=C tr -d '\r')"
-  printf '%s\n' "$VERIFY_OUT"
-  if ! grep -qx 'pe_machine=0x8664' <<< "$VERIFY_OUT" || ! grep -qx 'launch=running_after_8s' <<< "$VERIFY_OUT"; then
-    echo "error: verify-win.ps1 did not report pe_machine=0x8664 and launch=running_after_8s" >&2
-    exit 1
-  fi
-fi
 
 SETUP_NAME="DeskMate-v${VERSION}-windows-x64-setup.exe"
 if [[ "$SKIP_INSTALLER" == "1" ]]; then

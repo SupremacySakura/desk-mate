@@ -12,6 +12,7 @@
 #include "deskmate/windows/host_state.hpp"
 namespace deskmate::windows {
 class HostController;
+struct HostOptions;
 }
 #endif
 
@@ -61,6 +62,8 @@ std::string query_computer_name();
 #endif
 
 #ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
+const windows::HostOptions& startup_host_options();
+
 std::string serialize_host_ui_state_json(
     const deskmate::windows::HostUiState& state,
     uint64_t revision,

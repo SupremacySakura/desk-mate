@@ -26,12 +26,14 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
                      优先级调度器 · GOP / IDR 恢复门控 · 四时间戳校时
 ```
 
+macOS 和 Windows 共用 `desktop/` 的 GPUI 主窗口和悬浮性能面板。Windows 通过 C ABI 连接 `apps/windows-host/` 的 C++ 主控后端，并在后台窗口处理剪贴板、USB 插拔、显示器变更、锁屏和电源通知。
+
 局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing），音频在双方协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余与 12 ms 乱序去重恢复）** 传输（未支持或 TCP 回退时自动走加密 TCP `MessageType::Audio`）。公共传输层（`apps/common`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，并内置零外部依赖 **Rust** 用户态 RNDIS 后台守护进程 **`DeskMateUsbNetHelper`**（`apps/macos-host/UsbNetHelper-rs/`，已替代原 C++ `apps/macos-host/UsbNetHelper/`，保持完全一致的 `control.sock` JSON IPC 与行为：以 `dev.deskmate.usbnet` LaunchDaemon 运行，经 `feth` 配对接口与 `/dev/bpf*` 桥接以太网帧，默认 `direct_only` 内置轻量 DHCPv4 客户端仅配置子网 IP 并发送 ARP 且不覆盖默认网关/DNS，可选 `share_internet` 交由系统 `ipconfig set fethN DHCP`，通过受 `getpeereid` 保护的 Unix Domain Socket `control.sock` 与 GUI 通信并在检测到 `tetherkit` 时自动避让），仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
 首帧与切流关键帧由 `HostSession` 通过加密 TCP 调度；运行期恢复 IDR 在 UDP 健康且绑定时优先经纯 UDP+FEC 发出并通过 `acknowledge_external_recovery_idr()` 确认（仅在 UDP 异常或发送失败时回退 TCP）。`HostSession` 在 `Reconfiguring`、`Paused` 或收到已退役 `video_stream_id` 的滞后 `RequestIdr` 时静默忽略，避免色彩/模式切换误断连。
 
 macOS 和 Windows 的 USB 与局域网连接分别建立会话。桌面端收到 ClientHello 后更新该链路的客户端平台，再重新仲裁设备归属。仲裁沿用已有的设备身份、配对关联与明确名称匹配规则。分辨率与刷新率列表仅用于会话能力协商，不能用来判定两条链路属于同一台设备。
 
-GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合并成最近的快照，原子替换成功后才更新已保存状态。写入失败会重试，应用退出时会提交当前快照并等待写入结束。macOS 退出还会同步清理嵌入式后端，自更新成功启动替换进程后复用同一退出路径。
+GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合并成最近的快照，原子替换成功后才更新已保存状态。写入失败会重试，应用退出时会提交当前快照并等待写入结束。桌面应用退出时会同步清理嵌入式后端，自更新成功启动替换进程后复用同一退出路径。
 
 ### 核心设计原则
 

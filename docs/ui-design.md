@@ -1,6 +1,6 @@
 # DeskMate UI 设计与动效参考规范
 
-DeskMate 的界面覆盖 macOS GPUI、Windows Direct2D、HarmonyOS ArkTS 与 Android 原生视图。为了在四端保持一致的质量基线，所有 UI 设计、实现和评审都应参考仓库 [`skills/`](../skills/) 目录中的设计技能。
+DeskMate 的界面覆盖 macOS 与 Windows GPUI、HarmonyOS ArkTS 与 Android 原生视图。为了在四端保持一致的质量基线，所有 UI 设计、实现和评审都应参考仓库 [`skills/`](../skills/) 目录中的设计技能。
 
 这些技能是从 [emilkowalski/skills](https://github.com/emilkowalski/skills) vendored 的工作流，不是可选的灵感清单。技能提供的是判断交互、动效与组件质量的方法；当技能建议与 DeskMate 的视觉语言、平台约束或现有架构冲突时，以项目现状为准，并记录取舍原因。
 
@@ -11,7 +11,7 @@ DeskMate 的界面覆盖 macOS GPUI、Windows Direct2D、HarmonyOS ArkTS 与 And
 - 选择第三方 UI、动画或手势组件。
 - 进行 UI 走查、动效审查、原型探索或最差数据测试。
 
-不需要为了使用技能而强行引入不兼容依赖。技能中的 Web 示例可作为交互原则参考，但不得把 Web-only API 或库直接搬进 GPUI、Direct2D、ArkTS 或 Android 原生代码。
+不需要为了使用技能而强行引入不兼容依赖。技能中的 Web 示例可作为交互原则参考，但不得把 Web-only API 或库直接搬进 GPUI、ArkTS 或 Android 原生代码。
 
 ## 开始前
 

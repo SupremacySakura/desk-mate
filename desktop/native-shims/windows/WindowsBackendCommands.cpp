@@ -9,13 +9,36 @@
 #include "deskmate/windows/multi_finger_gesture.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <windows.h>
+#include <shellapi.h>
 #include <optional>
 #include <string>
 
 namespace deskmate::win_shim {
 
 namespace {
+
+DmHostStatus open_shell_target(const wchar_t* target, const wchar_t* verb = L"open") {
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, verb, target, nullptr,
+                                                  nullptr, SW_SHOWNORMAL)) > 32
+               ? DM_HOST_OK : DM_HOST_ERR_INTERNAL;
+}
+
+DmHostStatus run_bundled_driver(const wchar_t* filename, const wchar_t* fallback) {
+    std::wstring exe(32768, L'\0');
+    const DWORD size = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (size == 0 || size >= exe.size()) return DM_HOST_ERR_INTERNAL;
+    exe.resize(size);
+    const auto driver = std::filesystem::path(exe).parent_path() / L"drivers" / filename;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(driver, ec)) {
+        return open_shell_target(driver.c_str(), L"runas");
+    }
+    return open_shell_target(fallback);
+}
 
 bool parse_quality_preset(const std::string& raw,
                           deskmate::protocol::StreamQualityPreset* out) {
@@ -170,7 +193,17 @@ DmHostStatus dispatch_host_controller_command(
         uint64_t link_id = 0;
         std::string device_name;
         if (!json_get_uint64(args, "link_id", &link_id)) return DM_HOST_ERR_INVALID_ARG;
-        json_get_string(args, "device_name", &device_name);
+        uint64_t display_id = 0;
+        if (json_get_uint64(args, "display_id", &display_id)) {
+            const auto snapshot = controller.snapshot_ui_state();
+            const auto& displays = snapshot.physical_displays;
+            const auto it = std::find_if(displays.begin(), displays.end(),
+                [display_id](const auto& display) { return display.display_id == display_id; });
+            if (it == displays.end()) return DM_HOST_ERR_INVALID_ARG;
+            device_name = it->name;
+        } else {
+            json_get_string(args, "device_name", &device_name);
+        }
         controller.set_link_mirror_source(link_id, device_name);
         mark_dirty();
         return DM_HOST_OK;
@@ -511,6 +544,16 @@ DmHostStatus dispatch_host_controller_command(
     }
 
     // Drivers & UIPI
+    if (std::strcmp(command_id, "driver.install_vdd") == 0) {
+        return run_bundled_driver(L"parsec-vdd-0.45.0.0-setup.exe",
+                                  L"https://github.com/nomi-san/parsec-vdd/releases/latest");
+    }
+    if (std::strcmp(command_id, "driver.open_zadig") == 0) {
+        return run_bundled_driver(L"zadig-2.9.exe", L"https://zadig.akeo.ie/");
+    }
+    if (std::strcmp(command_id, "driver.open_display_settings") == 0) {
+        return open_shell_target(L"ms-settings:display");
+    }
     if (std::strcmp(command_id, "driver.bind_winusb") == 0) {
         controller.bind_winusb_driver();
         mark_dirty();
@@ -561,8 +604,7 @@ DmHostStatus dispatch_host_controller_command(
         return DM_HOST_OK;
     }
     if (std::strcmp(command_id, "update.clear_skip") == 0) {
-        // Trigger a manual update check so any skipped version surfaces cleanly.
-        controller.check_for_updates(true);
+        controller.clear_skipped_update();
         mark_dirty();
         return DM_HOST_OK;
     }

@@ -152,6 +152,8 @@ pub struct AppState {
     pub service_running: bool,
     pub app_version: String,
     pub update_phase: UpdatePhase,
+    pub host_restart_requested: bool,
+    pub windows_drivers: crate::snapshot::SnapshotPermissions,
     pub update_available_version: Option<String>,
     pub update_skipped: bool,
     pub update_skipped_version: Option<String>,
@@ -356,6 +358,8 @@ impl AppState {
             service_running: true,
             app_version: "2.1.0".to_string(),
             update_phase: UpdatePhase::Idle,
+            host_restart_requested: false,
+            windows_drivers: Default::default(),
             update_available_version: None,
             update_skipped: false,
             update_skipped_version: None,
@@ -600,7 +604,11 @@ impl AppState {
                     input_enabled: sess.input_enabled,
                     lifecycle: DeviceLifecycle::Online,
                     resolution: sess.stream_summary.clone(),
-                    work_mode: if sess.work_mode == 0 { 1 } else { sess.work_mode },
+                    work_mode: if sess.work_mode == 0 {
+                        1
+                    } else {
+                        sess.work_mode
+                    },
                     scale_preset: parse_scale(&sess.scale_preset),
                     hi_dpi_capable: sess.hidpi_capable,
                     signal_bars,
@@ -753,6 +761,10 @@ impl AppState {
 
         self.screen_permission = snap.permissions_and_drivers.screen_permission;
         self.input_permission = snap.permissions_and_drivers.input_permission;
+        if self.host_platform == "windows" {
+            self.windows_drivers
+                .clone_from(&snap.permissions_and_drivers);
+        }
 
         if is_real {
             self.audio_mute_host = snap.audio_mic.audio_mute_host;
@@ -811,9 +823,11 @@ impl AppState {
         }
         self.auto_check_updates = snap.update.auto_check_updates;
         self.update_phase = snap.update.phase;
+        self.host_restart_requested = snap.status.needs_restart || snap.update.restart_requested;
         self.update_available_version = snap.update.available_version.clone();
         self.update_skipped = snap.update.is_skipped;
-        self.update_skipped_version.clone_from(&snap.update.skipped_version);
+        self.update_skipped_version
+            .clone_from(&snap.update.skipped_version);
         if !snap.update.status_text.is_empty() {
             self.update_status_text = snap.update.status_text.clone();
         }

@@ -136,6 +136,7 @@ class HostController {
 
   void check_for_updates(bool manual = true);
   void skip_available_update();
+  void clear_skipped_update();
   void mark_update_notified(const std::string& version);
   void install_available_update();
   void set_auto_check_updates(bool enabled);

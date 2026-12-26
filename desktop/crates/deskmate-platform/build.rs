@@ -152,13 +152,19 @@ fn link_windows(manifest_dir: &Path, real_backend: bool) {
             .unwrap_or_else(|| PathBuf::from(r"C:\dm\deps\libusb-msvc\lib"));
         println!("cargo:rustc-link-search=native={}", libusb_dir.display());
 
+        for archive in ["deskmate_windows_backend.lib", "deskmate_platform_common.lib", "deskmate_protocol.lib"] {
+            println!("cargo:rerun-if-changed={}", lib_dir.join(archive).display());
+        }
+        println!("cargo:rerun-if-changed={}", libusb_dir.join("libusb-1.0.lib").display());
+
         // Exact verified link order; `deskmate_desktop_core` is NOT linked here because
         // Rust `deskmate-app` provides the single authoritative copy.
         println!("cargo:rustc-link-lib=static=deskmate_windows_shim");
         println!("cargo:rustc-link-lib=static=deskmate_windows_backend");
         println!("cargo:rustc-link-lib=static=deskmate_platform_common");
         println!("cargo:rustc-link-lib=static=deskmate_protocol");
-        println!("cargo:rustc-link-lib=static=libusb-1.0");
+        // Pass the original MSVC archive to the final executable linker.
+        println!("cargo:rustc-link-lib=static:-bundle=libusb-1.0");
 
         for sys_lib in [
             "dwmapi",

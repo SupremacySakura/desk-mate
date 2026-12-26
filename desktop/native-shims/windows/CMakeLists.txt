@@ -172,13 +172,14 @@ if(DESKMATE_WIN_SHIM_REAL_BACKEND)
         target_compile_definitions(deskmate_windows_backend PUBLIC DESKMATE_HAVE_LIBUSB=1)
         message(STATUS "Windows shim real backend: using MSVC libusb at ${DESKMATE_LIBUSB_LIBRARY}")
     else()
-        message(WARNING "MSVC libusb not found at ${DESKMATE_LIBUSB_LIBRARY}; building in stub mode")
+        message(FATAL_ERROR "MSVC libusb not found at ${DESKMATE_LIBUSB_LIBRARY}")
     endif()
     if(MSVC)
         target_compile_options(deskmate_windows_backend PRIVATE /utf-8 /EHsc)
     endif()
 
     target_compile_definitions(deskmate_windows_shim PUBLIC DESKMATE_WIN_SHIM_REAL_BACKEND=1)
+    target_sources(deskmate_windows_shim PRIVATE WindowsHostStartup.cpp WindowsHostEvents.cpp)
     target_include_directories(deskmate_windows_shim PRIVATE
         ${DESKMATE_REPO_ROOT}/core/include
         ${DESKMATE_REPO_ROOT}/apps/common/include

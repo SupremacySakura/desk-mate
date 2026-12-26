@@ -42,7 +42,7 @@ desk-mate/
 | 端 | 要求 |
 | --- | --- |
 | Mac 端 | macOS 15.0+、Xcode 命令行工具（`xcode-select --install`）、Homebrew 安装 `libusb` |
-| Windows 端 | Windows 10 / 11 (x64)、Visual Studio 2022（Desktop C++ & Windows SDK 10.0.22621+）+ CMake 3.20+ + `vcpkg install libusb:x64-windows`；或无 VS 环境直接使用 `apps/windows-host/build-portable.ps1` + `llvm-mingw` + `libusb-1.0.30` |
+| Windows 端 | Windows 10 / 11（x64）、Visual Studio 2022（C++ 桌面开发与 Windows SDK 10.0.22621+）、CMake、Ninja、Rust stable MSVC 与 libusb 1.0.30 源码。 |
 | Android 设备端 | Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线 |
 | 鸿蒙设备端 | HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、DevEco Studio、支持数据传输的 USB-C 数据线 |
 
@@ -134,12 +134,10 @@ python3 scripts/release-manifest.py self-test
 修改 `shared/icons/svg/` 或 `manifest.json` 后：
 
 ```sh
-python3 scripts/generate-windows-glyphs.py
 python3 scripts/generate-harmonyos-glyphs.py
 python3 scripts/generate-android-icons.py
 
 # 只读一致性检查
-python3 scripts/generate-windows-glyphs.py --check
 python3 scripts/generate-harmonyos-glyphs.py --check
 python3 scripts/generate-android-icons.py --check
 ```

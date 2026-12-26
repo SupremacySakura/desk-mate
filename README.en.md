@@ -71,7 +71,7 @@ Under the hood, DeskMate pairs a custom binary protocol over **USB Accessory (AO
 | **Wired USB-C AOA Direct Link** | Full-duplex USB bulk transfers (`usb_byte_io` + `fd_byte_io`), zero Wi-Fi jitter, works offline anywhere. |
 | **Adaptive video over LAN & IP-over-USB** | Auto-detects active **IP-over-USB** (Windows natively ships **RNDIS / CDC NCM** drivers so USB Tethering works out of the box with no AOA driver required, and automatically checks whether Windows Firewall allows inbound `TCP 19820` / `UDP 19821–19822` on the **Public** profile used by USB Tethering adapters — auto-configuring rules when elevated, and offering a one-click **「一键放行防火墙」** / `--ensure-lan-firewall` action for portable or non-elevated runs; macOS uses IOKit USB NIC & `feth*` virtual USB NIC detection, natively supports **CDC NCM**, and ships a **built-in userspace RNDIS helper daemon `DeskMateUsbNetHelper`** — no TetherKit dependency required! After a one-click admin install it runs as a persistent `LaunchDaemon`, defaults to **Direct Display Only** (direct subnet IPv4 on `fethN`, no default gateway or DNS overwrite), offers an optional **Share Phone Internet** mode via macOS DHCP, and automatically yields if third-party TetherKit is running; both desktop hosts display local NICs / USB NIC IPs in diagnostics and skip AOA hijack on tethered devices; HarmonyOS supplements discovery with `SIOCGIFCONF`, active USB ARP neighbor probing (`/proc/net/arp`), and `@kit.NetworkKit` / `ohos.permission.GET_NETWORK_INFO` so pure USB Tethering discovery works even when PC Wi-Fi is off, immediately evicts unreachable cached IPs on connection timeout, and adds a `USB 共享网络` badge plus USB-IP preemption protection, with explicit user-initiated LAN / USB-IP clicks taking precedence over an idle or unhealthy USB link) with arbiter priority **`IP-over-USB (up to 120 Mbps) > USB AOA > Wi-Fi LAN`**. Uses UDP v2 multi-block small-matrix FEC (`1260 B` default Wi-Fi-friendly / `1120 B` Tailscale shards, 2-parity Auto FEC floor for `k >= 2` P-frames, 12 ms out-of-order frame reorder grace window, DSCP `CS4` + macOS `NET_SERVICE_TYPE_VI` QoS, NEON/SSSE3 SIMD FEC & 4-block vectorized ChaCha20, micro-burst pacing), event-driven macOS LAN TCP self-pipe `poll()` wake, and HarmonyOS dedicated high-priority UDP receive thread + jitter-aware `LanFramePacer` (with transient LAN auto-reconnect). Smoother ABR (`jitter > 25 ms`, `×0.85` cut, 4-window recovery) tunes bitrate; recovery IDRs ship directly over pure UDP+FEC when UDP is healthy (falling back to encrypted TCP otherwise). |
 | **Reconnect over LAN** | When you reconnect during a wireless session, HarmonyOS and Android verify the paired computer again and negotiate a new session with your current resolution, refresh rate, and video quality preferences. |
-| **macOS & Windows Hosts** | GPUI Studio on macOS (`desktop/`) and single-binary Direct2D Studio on Windows (`apps/windows-host`), combining the **Quiet Squircle** Light/Dark adaptive theme with a minimalist two-column layout: left `Local / Online / Offline` device sidebar (handshake-identified OS icons, live FPS and edge labels, custom `⋯` action menu, and bottom-left refresh/settings/power toolbar), right full-height full-bleed spatial topology canvas (display-tile selection, group dragging, live FPS labels, floating refresh pill, and a bottom-left status capsule for the selected display's resolution and refresh rate), and a centered two-column categorized Settings view. |
+| **macOS & Windows Hosts** | Shared GPUI Studio on macOS and Windows (`desktop/`), combining the **Quiet Squircle** Light/Dark adaptive theme with a minimalist two-column layout: left `Local / Online / Offline` device sidebar (handshake-identified OS icons, live FPS and edge labels, custom `⋯` action menu, and bottom-left refresh/settings/power toolbar), right full-height full-bleed spatial topology canvas (display-tile selection, group dragging, live FPS labels, floating refresh pill, and a bottom-left status capsule for the selected display's resolution and refresh rate), and a centered two-column categorized Settings view. |
 | **Dedicated Virtual Displays & 3-Tier HiDPI Scaling** | Plug in **2 or more tablets/phones** at once: macOS creates per-device `CGVirtualDisplay`s with 3 pre-published true-2x HiDPI modes, while Windows uses **Parsec VDD** plus Win32 `DisplayConfig` DPI scaling strictly gated to virtual displays (never touching physical monitor resolution or DPI). Switch between **Larger Text / Default / More Space** per device directly from the topology capsule or device `⋯` menu without dropping the stream. |
 | **Mirror Primary Display Mode (Hot-Switch)** | Hot-switch between **Extended Display**, **Mirror Primary Display**, and **Keyboard & Trackpad** across all 4 platforms without dropping USB or audio: switching to Mirror tears down the virtual display immediately, mirrors the chosen physical monitor proportionally (with multi-monitor source selection on desktop hosts and graceful rejection on headless hosts), and maps reverse touch accurately while ignoring letterbox/pillarbox bars. |
 | **Up to 120 Hz HW Video · 10-bit / HDR10 & Text Sharp** | Hardware-accelerated **HEVC / H.264** via `VideoToolbox` / `Media Foundation` and `OH_VideoDecoder` / `AMediaCodec`, with client-side **Output Resolution** (`720p–1600p` + custom), refresh rate (`60 / 90 / 120 Hz`), live hot-updatable **Quality Preset (Standard / Text Sharp)** + **Max Bitrate Cap** (up to `100 Mbps` auto / `150 Mbps` manual on macOS, with `1 Mbps` static-idle clamp after 3 idle frames), and **10-bit / HDR (HEVC Main10 / P010)** dynamic range toggle (`Off 8-bit` / `10-bit SDR` / `True HDR`, falling back seamlessly to `8-bit` whenever unsupported). macOS enforces user bitrate caps via `AverageBitRate` + a 150 ms closed-loop `Quality` feedback controller (with an immediate single-frame P-frame `> 4.5×` spike guard) and `PrioritizeEncodingSpeedOverQuality = true` (omitting `DataRateLimits`/CBR lookahead buffering to hold ~9–11 ms encode latency at 120 FPS) and encodes on a dedicated `.userInteractive` queue with real-time `encMs`/`subMs`/`maxMs` telemetry, while HarmonyOS and Android lock LTPO 120 Hz refresh rates. |
@@ -101,7 +101,7 @@ DeskMate splits transport-agnostic protocol state from platform-native I/O, enco
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │   macOS Host (apps/macos-host)     │   Windows Host (apps/windows-host)    │
-│  GPUI · CGVirtualDisplay        │ Direct2D UI · Parsec VDD / MttVDD     │
+│  GPUI · CGVirtualDisplay        │ GPUI · Parsec VDD / MttVDD     │
 │  ScreenCaptureKit + VideoToolbox   │ DXGI Duplication + Media Foundation   │
 │  CGEvent / Virtual HID             │ WinUSB AOA + SendInput / TouchInject  │
 └────────────────────────────────────┴───────────────────────────────────────┘
@@ -145,7 +145,7 @@ Download the latest artifacts from the [**Official Download Center**](https://su
      ```
 2. **Windows Host (Recommended: `DeskMate-v*-windows-x64-setup.exe`; Portable: `DeskMate-v*-windows-x64.zip`)**
    - **All-in-One Installer (Recommended, `DeskMate-v*-windows-x64-setup.exe`)**: Double-click to run the guided Inno Setup 6 installer, which installs **`桌伴副屏.exe`**, bundles the full `drivers/` utilities, optionally configures launch-at-login, and silently installs **Parsec VDD** (automatically skipped if already installed; preserved by default on uninstall).
-   - **Portable Archive (`DeskMate-v*-windows-x64.zip`)**: Retained for advanced users — extract and double-click the statically linked **`桌伴副屏.exe`** (no VC++ redistributable or external DLLs needed), with `drivers/` bundled inside.
+   - **Portable Archive (`DeskMate-v*-windows-x64.zip`)**: Retained for advanced users — extract and double-click **`桌伴副屏.exe`**, with `drivers/` bundled inside.
    - ⚠️ **First-Time Setup on Windows**: **AOA / WinUSB / UsbDk drivers are no longer mandatory** — enable **USB Tethering** on your phone/tablet for driver-free high-speed IP-over-USB, or connect over private LAN. Only bind WinUSB/UsbDk (see **[Step 1](#step-1-optional-bind-usb-aoa-winusb-driver--check-port-conflicts)**) if you use legacy USB AOA direct mode. **Parsec VDD is only needed for an independent extended virtual screen** (mirroring and peripheral-only modes work without it; see **[Step 2](#step-2-optional-install-parsec-vdd-for-standalone-virtual-extended-displays)**).
 3. **Android Client (`DeskMate-v*-android.apk`)** *(Ready to install)*
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
@@ -192,7 +192,7 @@ In automatic extended mode, each connection keeps its assigned virtual display; 
 #### Prerequisites
 
 - **Mac Host**: macOS 15.0+, Xcode Command Line Tools (`xcode-select --install`), Rust stable toolchain (for `desktop-core/` and `apps/macos-host/UsbNetHelper-rs/`), Homebrew [`libusb`](https://formulae.brew.sh/formula/libusb)
-- **Windows Host**: Windows 10/11 (x64), Visual Studio 2022 (Desktop C++ & Windows SDK 10.0.22621+) + CMake 3.20+ + `vcpkg install libusb:x64-windows` + Rust stable (`x86_64-pc-windows-msvc`; or `apps/windows-host/build-portable.ps1` with portable `llvm-mingw` + `x86_64-pc-windows-gnullvm` + `libusb-1.0.30`)
+- **Windows Host**: Windows 10/11 (x64), Visual Studio 2022 (Desktop C++ and Windows SDK 10.0.22621+), CMake 3.20+, Ninja, Rust stable MSVC, and libusb 1.0.30 source.
 - **Android Client**: Android SDK 35 & NDK 27+ (offline script needs no Gradle/Maven network access), USB-C data cable
 - **HarmonyOS Client**: HarmonyOS NEXT (`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`), **DevEco Studio** (only needed for building & signing the `.hap` from source), USB-C data cable
   > Regular users do not need DevEco Studio: just search **`桌伴副屏`** in **Huawei AppGallery** to install the live `v1.16.0` client (see Option A above).
@@ -213,17 +213,8 @@ In automatic extended mode, each connection keeps its assigned virtual display; 
 
 - **Windows (`apps/windows-host`)**:
   ```powershell
-  # Option 1: Visual Studio 2022 + CMake + vcpkg
-  cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-    -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
-    -DDESKMATE_BUILD_WINDOWS_HOST=ON
-  cmake --build build --config Release
-
-  # Option 2: Portable llvm-mingw + libusb source (produces static single-file exe)
-  powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 `
-    -ToolchainDir C:\dm\llvm-mingw-20261117-ucrt-x86_64 `
-    -LibusbSource C:\dm\libusb-1.0.30 `
-    -OutputDir    C:\dm\build
+  rustup toolchain install stable-x86_64-pc-windows-msvc
+  powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 -LibusbSource C:\dm\libusb-1.0.30
   ```
 
 #### 2. Build & Install the Mobile Client
@@ -331,7 +322,7 @@ desk-mate/
 ├── apps/
 │   ├── common/                # Shared cross-platform adapters (AOA IDs, session profiles, 12 KiB policy, Annex-B)
 │   ├── macos-host/            # macOS native backend (ScreenCaptureKit, VideoToolbox, CGVirtualDisplay, libusb)
-│   ├── windows-host/          # Windows Host app (Direct2D UI, Parsec VDD, DXGI, Media Foundation, WinUSB, SendInput)
+│   ├── windows-host/          # Windows native backend ( Parsec VDD, DXGI, Media Foundation, WinUSB, SendInput)
 │   ├── harmonyos-client/      # HarmonyOS NEXT client (ArkTS UI + C++ N-API native AOA & AVCodec decoder)
 │   └── android-client/        # Android client (UsbManager accessory fd, MediaCodec Surface, MotionEvent touch)
 ├── website/                   # Official Chinese website & online docs portal (Astro + Starlight)

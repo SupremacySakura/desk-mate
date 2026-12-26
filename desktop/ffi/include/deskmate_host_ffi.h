@@ -109,6 +109,12 @@ typedef uint32_t DmHostEventKind;
 #define DM_HOST_EVENT_CLIPBOARD_TOAST 8u
 #define DM_HOST_EVENT_OPEN_UPDATE 9u
 
+#ifdef _WIN32
+/* Real Windows backend only. Run before host creation. -1 starts GPUI, other
+ * values are the exit status of a fully handled command. argv is UTF-8. */
+int32_t dm_host_windows_prepare(int argc, const char* const* argv);
+#endif
+
 typedef struct DmHostEvent {
     DmHostEventKind kind;
     uint32_t code;

@@ -13,6 +13,7 @@
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -207,7 +208,10 @@ std::string serialize_host_ui_state_json(
         out += "\"available_dpi_scale_percents\":";
         append_int_array(out, ch.available_dpi_scale_percents);
         out += ",\"hidpi_capable\":true,";
-        out += "\"mirror_source_display_id\":null,";
+        const auto source = std::find_if(s.physical_displays.begin(), s.physical_displays.end(),
+            [&ch](const auto& display) { return display.name == ch.mirror_source_device_name; });
+        out += "\"mirror_source_display_id\":" +
+               (source == s.physical_displays.end() ? "null" : std::to_string(source->display_id)) + ",";
         out += "\"mirror_source_device_name\":" + json_string(ch.mirror_source_device_name) + ",";
         out += "\"quality_preset\":" + json_string(quality_preset_id(ch.quality_preset)) + ",";
         out += "\"max_bitrate_mbps\":" + std::to_string(ch.max_bitrate_mbps) + ",";
@@ -552,7 +556,7 @@ std::string serialize_host_ui_state_json(
     out += "\"error_message\":" + json_string(s.update.error_message) + ",";
     out += "\"auto_check_updates\":" + json_bool(s.update.auto_check_updates) + ",";
     out += "\"mirror_prefix\":" + json_string(s.update.mirror_prefix) + ",";
-    out += "\"skipped_version\":" + json_string(s.update.skipped_version) + ",";
+    out += "\"skipped_version\":" + (s.update.skipped_version.empty() ? "null" : json_string(s.update.skipped_version)) + ",";
     out += "\"is_skipped\":" + json_bool(s.update.is_skipped) + ",";
     out += "\"last_checked_text\":" + json_string(s.update.last_checked_text) + ",";
     out += "\"restart_requested\":" + json_bool(s.update.restart_requested) + ",";

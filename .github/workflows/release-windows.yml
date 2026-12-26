@@ -99,18 +99,17 @@ jobs:
           "DM_LIBUSB=$libusbDir" >> $env:GITHUB_ENV
           "DM_LIBWDI=$libwdiDir" >> $env:GITHUB_ENV
 
-      - name: Set up Rust toolchain (x86_64-pc-windows-gnullvm)
+      - name: Set up Rust toolchain (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnullvm
+          targets: x86_64-pc-windows-msvc
 
-      - name: Build static Windows host executable (llvm-mingw)
+      - name: Build the Windows GPUI host
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:RUNNER_TEMP 'dm-buildwork'
           & apps\windows-host\build-portable.ps1 `
-            -ToolchainDir $env:DM_TOOLCHAIN `
             -LibusbSource $env:DM_LIBUSB `
             -OutputDir 'dist\windows' `
             -WorkDir $work

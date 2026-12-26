@@ -184,6 +184,7 @@ class UpdateManager {
 
   void check_for_updates(bool manual);
   std::string skip_available_update();
+  void clear_skipped_update();
   void download_and_install(std::function<void()> before_restart);
   void refresh_legacy_artifacts();
   LegacyCleanupSummary cleanup_legacy_artifacts();

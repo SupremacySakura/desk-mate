@@ -454,8 +454,8 @@ macOS 的以下设置在命令参数 `mode` 和对应快照字段使用相同的
   - `apps/windows-host/src/`（35 个业务后端文件 + 1 个 `studio_ui_model.cpp`，合计 36 文件）：
     `aoa_links.cpp`、`audio_capture.cpp`、`capture_encoder.cpp`、`capture_encoder_common.cpp`、`capture_encoder_mft.cpp`、`color_convert.cpp`、`display_path_planner.cpp`、`display_topology.cpp`、`host_controller.cpp`、`host_controller_actions.cpp`、`host_controller_lan.cpp`、`host_controller_media.cpp`、`host_controller_usb.cpp`、`host_settings_persistence.cpp`、`host_state.cpp`、`input_injector.cpp`、`input_synthetic_planner.cpp`、`input_touch_sink.cpp`、`lan_link_transport.cpp`、`libusb_aoa.cpp`、`libusb_transport.cpp`、`monitor_layout.cpp`、`multi_finger_gesture.cpp`、`qr_encoder.cpp`、`touchbar_coordinator.cpp`、`touchbar_lyrics.cpp`、`touchbar_spectrum.cpp`、`trackpad_engine.cpp`、`updater.cpp`、`usb_onboarding.cpp`、`virtual_display.cpp`、`virtual_display_planner.cpp`、`virtual_mic.cpp`、`window_snapback.cpp`、`window_snapback_planner.cpp`
   - **关键保留项**：**`studio_ui_model.cpp` / `studio_ui_model.hpp`**（`host_controller.cpp`、`host_controller_actions.cpp`、`host_state.cpp`、`host_settings_persistence.cpp` 均依赖其中的主题/性能环形缓冲/DPI 工具函数）。
-  - **新 C-ABI 胶水**：`desktop/native-shims/windows/WindowsBackendShim.cpp`（持有 `std::unique_ptr<HostController>` 与隐藏 `HWND_MESSAGE` 窗口承接 `WM_POWERBROADCAST`/`WM_WTSSESSION_CHANGE`/`WM_DEVICECHANGE`/`WM_DISPLAYCHANGE`/`WM_CLIPBOARDUPDATE`）。
-- **剔除（旧 Win32/D2D UI + 入口，共 12 个 `.cpp` + 内部头）**：
+  - **新 C-ABI 胶水**：`desktop/native-shims/windows/WindowsBackendShim.cpp`（持有 `std::unique_ptr<HostController>` 与由 `WindowsHostEvents.cpp` 创建的隐藏顶层窗口承接 `WM_POWERBROADCAST`/`WM_WTSSESSION_CHANGE`/`WM_DEVICECHANGE`/`WM_DISPLAYCHANGE`/`WM_CLIPBOARDUPDATE`）。
+- **剔除（旧 Win32/D2D UI 和入口）**：
   `main.cpp`、`studio_ui.cpp`、`studio_ui_devices.cpp`、`studio_ui_glyph.cpp`、`studio_ui_glyph_data.cpp`、`studio_ui_overview.cpp`、`studio_ui_perf.cpp`、`studio_ui_popover.cpp`、`studio_ui_popup_menu.cpp`、`studio_ui_primitives.cpp`、`studio_ui_settings.cpp`（以及 `studio_ui_internal.hpp`、`studio_ui_glyph_data.hpp`）。
 - **系统链接库（去掉纯 UI 专属库 `d2d1`/`dwrite` 后保留；`window_snapback.cpp` 依赖 `DwmGetWindowAttribute` 故 `dwmapi` 必留）**：
   `dwmapi`、`d3d10`、`d3d11`、`dxgi`、`windowsapp`、`d3dcompiler`、`dxguid`、`mfplat`、`mfreadwrite`、`mfuuid`、`wmcodecdspuuid`、`shcore`、`shell32`、`advapi32`、`wtsapi32`、`winmm`、`avrt`、`winhttp`、`ws2_32`、`iphlpapi`、`bcrypt`、`ntdll`、`userenv`、`synchronization`、`imm32`、`windowscodecs`、`ole32`、`oleaut32`、`user32`、`gdi32`、`setupapi`、`cfgmgr32` + MSVC 编译的 `libusb-1.0.lib`。
@@ -463,6 +463,8 @@ macOS 的以下设置在命令参数 `mode` 和对应快照字段使用相同的
 - **注意避免 `desktop-core` 双重符号**：与 macOS 同理，当被 Rust `desktop/` 链接时，`deskmate_windows_backend.lib` **不要**打包 `deskmate_desktop_core.lib`（仅在 CMake 外部引用头文件），由 Rust workspace 的 `deskmate-app` 统一提供唯一符号源。
 
 ### 3.3 Windows MSVC CRT 决策：`/MD`（默认） vs `/MT`（`+crt-static`）
+
+正式包通过 `build-portable.ps1` 对原生库使用 `/MT`，并为 Rust 启用 `+crt-static`。以下为早期验证记录。
 
 | 维度 | `/MD`（动态 CRT，当前 POC 默认） | `/MT`（静态 CRT，`target-feature=+crt-static`） |
 | --- | --- | --- |

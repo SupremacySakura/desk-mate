@@ -74,7 +74,7 @@ desk-mate/
 ├── apps/
 │   ├── common/                # 跨端共用适配层（AOA ID、Session 配置、12 KiB 策略、Annex-B）
 │   ├── macos-host/            # macOS 主控端（SwiftUI、ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）
-│   ├── windows-host/          # Windows 主控端（Direct2D、Parsec VDD、DXGI、Media Foundation、WinUSB、SendInput）
+│   ├── windows-host/          # Windows 原生后端（Parsec VDD、DXGI、Media Foundation、WinUSB、SendInput）
 │   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS + C++ N-API AOA 通信与 AVCodec 硬解）
 │   └── android-client/        # Android 客户端（UsbManager 配件 fd、MediaCodec Surface、MotionEvent 触控）
 ├── docs/                      # 架构、协议、UI 设计、验证记录与 ADR

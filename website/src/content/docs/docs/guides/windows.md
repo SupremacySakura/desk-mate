@@ -3,14 +3,14 @@ title: Windows 主控端指南
 description: Windows 端 WinUSB / UsbDk 驱动绑定、Parsec VDD 虚拟屏、便携编译与命令行参数。
 ---
 
-Windows 主控端是 Direct2D / DirectWrite 自绘工作台（含系统托盘）：采集走 DXGI Desktop Duplication，硬编走 Media Foundation，虚拟扩展屏走 **Parsec VDD / MttVDD**。
+Windows 主控端是 GPUI 工作台（含系统托盘）：采集走 DXGI Desktop Duplication，硬编走 Media Foundation，虚拟扩展屏走 **Parsec VDD / MttVDD**。
 
 ## 下载与安装方式
 
 可在 [官网下载中心](/desk-mate/#download)（支持切换国内加速线路）或 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取：
 
 - **一体化安装器（`DeskMate-v*-windows-x64-setup.exe`，推荐）**：向导支持在安装主程序时自动静默配置 **Parsec VDD 虚拟屏驱动**（若系统已安装则自动跳过）、创建桌面/开始菜单快捷方式并注册标准卸载入口（默认保留 Parsec VDD）。
-- **绿色便携压缩包（`DeskMate-v*-windows-x64.zip`）**：解压后直接运行静态链接的 `桌伴副屏.exe`（无需 VC++ 运行库），压缩包 `drivers/` 目录已内置 `wdi-bind.exe`、`zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`。若某次 Release 仅发布便携包，官网会自动将其作为主下载入口。
+- **绿色便携压缩包（`DeskMate-v*-windows-x64.zip`）**：解压后直接运行 `桌伴副屏.exe`，压缩包 `drivers/` 目录已内置 `wdi-bind.exe`、`zadig-2.9.exe` 与 `parsec-vdd-0.45.0.0-setup.exe`。若某次 Release 仅发布便携包，官网会自动将其作为主下载入口。
 
 :::note[首次使用说明]
 - **不再强制安装 AOA / WinUSB / UsbDk 驱动**：在手机或平板开启「USB 网络共享」后，Windows 原生自带 RNDIS / CDC NCM 驱动，可直接免驱走高速 **IP-over-USB** 或私有局域网连接。仅在使用传统 USB AOA 通道时才需要执行下方 **步骤 1（可选）**。
@@ -81,33 +81,18 @@ DeskMate 以 `is_virtual` 作为唯一安全边界：**禁止**对物理显示�
 
 ## 构建
 
-### 方式 A：Visual Studio 2022 + CMake + vcpkg
+### 在 Windows 构建 GPUI 工作台
 
-依赖：Visual Studio 2022（Desktop C++ / Windows SDK 10.0.22621+）、CMake 3.20+、libusb 1.0（`vcpkg install libusb:x64-windows`）。
-
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
-  -DDESKMATE_BUILD_WINDOWS_HOST=ON
-cmake --build build --config Release
-```
-
-未找到 libusb 时 CMake 会退化为 stub 构建：链路 / Session 逻辑仍可编译和测试，但 `LibusbAoaDiscovery::initialized()` 返回 false。
-
-### 方式 B：便携 llvm-mingw 构建
+安装 Visual Studio 2022 的 C++ 桌面开发组件、Windows SDK、CMake、Ninja、Rust 与 libusb 1.0.30 源码。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 `
-  -ToolchainDir C:\dm\llvm-mingw-20261117-ucrt-x86_64 `
-  -LibusbSource C:\dm\libusb-1.0.30 `
-  -OutputDir    C:\dm\build
+rustup toolchain install stable-x86_64-pc-windows-msvc
+powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 -LibusbSource C:\dm\libusb-1.0.30
 ```
 
-产出静态链接的单文件 `桌伴副屏.exe`（无 DLL 依赖）。
+产物位于 `dist/windows/桌伴副屏.exe`。
 
-### 方式 C：局域网远程构建机（本仓库默认流程）
-
-Windows 产物无法在 macOS 上交叉编译。本仓库固定使用一台局域网 Windows 构建机（`Administrator@192.168.43.4`，已配置公钥免密）远程编译：
+### 局域网远程构建
 
 ```bash
 bash scripts/build-windows-remote.sh --verify

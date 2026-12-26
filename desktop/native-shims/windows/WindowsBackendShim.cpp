@@ -1,4 +1,7 @@
 #include "WindowsBackendInternal.hpp"
+#ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
+#include "WindowsHostEvents.hpp"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -528,6 +531,7 @@ struct DmHostHandle {
 
 #ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
     std::unique_ptr<deskmate::windows::HostController> controller;
+    std::unique_ptr<deskmate::win_shim::WindowsHostEvents> host_events;
     std::mutex poll_mutex;
     std::condition_variable poll_cv;
     std::thread poll_thread;
@@ -818,14 +822,22 @@ DmHostStatus dm_host_create(DmHostHandle** out_handle) {
     }
 
 #ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
-    deskmate::windows::HostOptions opts{};
-    opts.headless = true;
-    handle->controller = std::make_unique<deskmate::windows::HostController>(opts);
+    handle->controller = std::make_unique<deskmate::windows::HostController>(
+        deskmate::win_shim::startup_host_options());
     handle->controller->set_update_state_changed_callback([handle]() {
         wake_poll_thread(handle);
     });
     handle->controller->start();
-    handle->poll_thread = std::thread(run_poll_loop, handle);
+    try {
+        handle->host_events = std::make_unique<deskmate::win_shim::WindowsHostEvents>(*handle->controller);
+        handle->poll_thread = std::thread(run_poll_loop, handle);
+    } catch (...) {
+        handle->host_events.reset();
+        handle->controller->set_update_state_changed_callback({});
+        handle->controller->stop();
+        delete handle;
+        return DM_HOST_ERR_INTERNAL;
+    }
 #else
     handle->host_name = query_computer_name();
 #endif
@@ -867,6 +879,7 @@ void dm_host_destroy(DmHostHandle* handle) {
 
 #ifdef DESKMATE_WIN_SHIM_REAL_BACKEND
     if (handle->controller != nullptr) {
+        handle->host_events.reset();
         handle->controller->stop();
         handle->controller.reset();
     }

@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", feature = "real-backend"),
+    windows_subsystem = "windows"
+)]
+
 use deskmate_app::{
     default_config_v2_path, load_or_import_config_v2, perf_panel_size, AppState, ConfigV2,
     ConfigWriter, HostStateSnapshot, SettingsSection,
@@ -48,6 +53,10 @@ fn create_platform_backend() -> Arc<dyn PlatformBackend> {
         match NativeHostBackend::new() {
             Ok(native) => return Arc::new(native),
             Err(err) => {
+                if cfg!(all(target_os = "windows", feature = "real-backend")) {
+                    eprintln!("无法启动桌伴副屏主控服务：{err}");
+                    std::process::exit(1);
+                }
                 eprintln!("初始化 NativeHostBackend 失败，回退 MockHostBackend: {err}");
             }
         }
@@ -66,6 +75,8 @@ fn fetch_and_apply_snapshot(
 }
 
 fn main() {
+    #[cfg(all(target_os = "windows", feature = "real-backend"))]
+    prepare_windows_host();
     let smoke_test = std::env::args().any(|a| a == "--smoke-test");
     #[cfg(target_os = "macos")]
     let list_displays = {
@@ -332,6 +343,9 @@ fn main() {
                             }
                             cx.notify();
                         });
+                        if cfg!(target_os = "windows") && state_for_poll.read(cx).host_restart_requested {
+                            cx.quit();
+                        }
                     }
                 });
             })
@@ -464,6 +478,22 @@ fn main() {
                 .detach();
             }
         });
+}
+
+#[cfg(all(target_os = "windows", feature = "real-backend"))]
+fn prepare_windows_host() {
+    use std::ffi::{c_char, CString};
+    extern "C" {
+        fn dm_host_windows_prepare(argc: i32, argv: *const *const c_char) -> i32;
+    }
+    let args: Vec<_> = std::env::args_os()
+        .map(|arg| CString::new(arg.to_string_lossy().as_bytes()).expect("Windows argument"))
+        .collect();
+    let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr()).collect();
+    let result = unsafe { dm_host_windows_prepare(argv.len() as i32, argv.as_ptr()) };
+    if result != -1 {
+        std::process::exit(result);
+    }
 }
 
 fn desktop_application(assets: QuietGlyphAssets, smoke_test: bool) -> gpui::Application {

@@ -243,7 +243,7 @@ func postTabletPoint(
 ### 4.2 纯数位板模式与目标物理屏管理
 
 - 切入 `WorkMode::DrawingTablet` 时，停止 DXGI Desktop Duplication 与 Media Foundation 编码器，调用 `VirtualDisplayManager::remove()` 销毁该设备的 Parsec VDD 虚拟扩展屏。
-- 复用现有物理显示器枚举（`EnumDisplayMonitors` 排除 Parsec 虚拟屏），默认映射主屏，并在 Direct2D 主控端设备菜单/工具区提供「映射显示器」下拉选择；切换或进入模式时同步发送 `ControlOpcode::TabletTargetInfo`。
+- 复用现有物理显示器枚举（`EnumDisplayMonitors` 排除 Parsec 虚拟屏），默认映射主屏，并在 GPUI 主控端设备菜单/工具区提供「映射显示器」下拉选择；切换或进入模式时同步发送 `ControlOpcode::TabletTargetInfo`。
 
 ---
 

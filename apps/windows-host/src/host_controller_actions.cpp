@@ -1647,6 +1647,10 @@ void HostController::skip_available_update() {
   notify_update_ui_changed();
 }
 
+void HostController::clear_skipped_update() {
+  updater_.clear_skipped_update();
+}
+
 void HostController::mark_update_notified(const std::string& version) {
   if (version.empty()) {
     return;

@@ -5,7 +5,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 ## 为什么自绘
 
 - 华为 HarmonyOS 图标库未明确允许 macOS / Windows / Android 使用，通用开发者协议还要求使用华为内容取得事先书面许可。
-- 四端现有图标分别来自 SF Symbols、Direct2D 路径、ArkTS Canvas 和 Android 自定义 View，语义相近但几何不一致。
+- 桌面端共用 GPUI 图标，移动端使用由 SVG 生成的原生资源。
 - Apple 的图标体系强调光学一致、克制和平台原生感，而不是把同一套像素硬贴到所有平台。Quiet Glyph 延续这一原则，同时保持 DeskMate 的 Quiet Squircle 视觉语言。
 
 ## 文件
@@ -99,8 +99,7 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 
 ## 四端接入状态
 
-- **macOS**：`apps/macos-host/Sources/StudioGlyph.swift` 以 template `NSImage` 加载 SVG 并交给 SwiftUI 着色；`apps/macos-host/Makefile` 在打包时把全部 SVG 复制到 `DeskMate.app/Contents/Resources/icons/`。运行时不读取仓库根目录。
-- **Windows**：SVG 在开发机上预生成为 `apps/windows-host/src/studio_ui_glyph_data.{hpp,cpp}`，由 `studio_ui_glyph.cpp` 使用 Direct2D `ID2D1PathGeometry` 缓存绘制。生成的 C++ 数据必须提交，因为远程 Windows 构建包不包含 `shared/`。
+- **macOS 与 Windows**：`deskmate-ui-kit` 在构建 GPUI 工作台时嵌入 SVG。
 - **HarmonyOS**：SVG 预生成为 `apps/harmonyos-client/entry/src/main/ets/components/StudioGlyphData.ets`，由 `StudioGlyph.ets` 使用 `Stack + Path` 并通过 `UIContext.vp2px` 将 24×24 路径坐标按目标 `vp` 尺寸等比换算为物理 `px` 渲染，配合 `ResourceColor` 着色。`circle` / `rect` / `line` 等基础图元在生成时展开为 path。
 - **Android**：SVG 预生成为 `apps/android-client/app/src/main/res/drawable/ic_quiet_*.xml`，由 `UiIcons.java` 使用 framework tint（`ColorStateList`）着色；`SettingsCategoryIconView` 是普通 `ImageView`，不引入第三方图标依赖。
 - **保留原生资产**：应用图标（`.icns` / `.ico` / launcher PNG）、Windows 托盘 `HICON`、系统/品牌 glyph、原生菜单勾选与分辨率分隔符 `×` 不纳入 Quiet Glyph。
@@ -110,12 +109,10 @@ DeskMate 四端统一 UI 图标集。目标不是“画一套华为图标”，�
 修改 `svg/` 或 `manifest.json` 后：
 
 ```sh
-python3 scripts/generate-windows-glyphs.py
 python3 scripts/generate-harmonyos-glyphs.py
 python3 scripts/generate-android-icons.py
 
 # 只读一致性检查
-python3 scripts/generate-windows-glyphs.py --check
 python3 scripts/generate-harmonyos-glyphs.py --check
 python3 scripts/generate-android-icons.py --check
 

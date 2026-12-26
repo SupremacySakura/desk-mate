@@ -1,28 +1,27 @@
+#include "WindowsBackendInternal.hpp"
+#include "WindowsHostEvents.hpp"
+
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/host_controller.hpp"
-#include "deskmate/windows/studio_ui.hpp"
 #include "deskmate/windows/updater.hpp"
 #include "deskmate/windows/usb_onboarding.hpp"
 #include "deskmate/windows/virtual_display.hpp"
 
 #include <charconv>
-#include <chrono>
 #include <cstdio>
-#include <cerrno>
 #include <cstdlib>
+#include <exception>
 #include <limits>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
-#ifdef _WIN32
 #include <windows.h>
-#include <shellapi.h>  // must follow windows.h
 #include <objbase.h>
-#endif
 
 namespace {
+
+deskmate::windows::HostOptions startup_options;
 
 bool parse_u16_arg(const char* text, std::uint16_t& out) {
   if (text == nullptr || text[0] == '\0') {
@@ -89,24 +88,45 @@ bool parse_options(int argc, char** argv,
       ++index;
     } else if (arg == "--help" || arg == "-h") {
       show_help = true;
+    } else if (arg != "--smoke-test") {
+      error = "unknown or incomplete argument " + arg;
+      return false;
     }
   }
   return true;
 }
 
+void attach_cli_console() {
+  const auto saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+  const auto saved_err = GetStdHandle(STD_ERROR_HANDLE);
+  const auto usable = [](HANDLE handle) {
+    return handle && handle != INVALID_HANDLE_VALUE;
+  };
+  if (!usable(saved_out) || !usable(saved_err)) {
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+      FILE* stream = nullptr;
+      if (!usable(saved_out)) freopen_s(&stream, "CONOUT$", "w", stdout);
+      else SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+      if (!usable(saved_err)) freopen_s(&stream, "CONOUT$", "w", stderr);
+      else SetStdHandle(STD_ERROR_HANDLE, saved_err);
+    }
+  }
+}
+
 void print_usage() {
   std::printf(
-      "DeskMate Windows Host\n"
+      "DeskMate GPUI Windows Host\n"
       "  --width N --height N --fps N\n"
       "  --codec hevc|h264\n"
       "  --no-auto-match   Capture at the requested size instead of the\n"
       "                    monitor's native mode\n"
       "  --list-monitors   Print online monitors and exit\n"
       "  --dry-run         Capture and encode locally without USB AOA\n"
-      "  --headless        Run without GUI window (console service mode)\n");
+      "  --headless        Run without GUI window (console service mode)\n"
+      "  --smoke-test      Run GPUI startup diagnostics\n");
 }
 
-int run_deskmate_host(int argc, char** argv) {
+int prepare_host(int argc, char** argv, deskmate::windows::HostOptions& options) {
   for (int index = 1; index < argc; ++index) {
     if (std::string(argv[index]) == "--register-parsec-mode" &&
         index + 3 < argc) {
@@ -136,7 +156,6 @@ int run_deskmate_host(int argc, char** argv) {
     }
   }
   bool show_help = false;
-  deskmate::windows::HostOptions options;
   std::string parse_error;
   if (!parse_options(argc, argv, options, show_help, parse_error)) {
     std::fprintf(stderr, "error: %s\n", parse_error.c_str());
@@ -168,94 +187,60 @@ int run_deskmate_host(int argc, char** argv) {
   deskmate::windows::ensure_installer_version_synced_on_startup(
       startup_args.launched_by_updater && !options.headless);
 
+  if (!options.headless) {
+    return -1;  // Continue into the GPUI application.
+  }
+
   deskmate::windows::HostController controller(options);
   controller.start();
-
-  int exit_code = 0;
-  if (options.headless) {
-    std::printf("DeskMate Windows host running (headless); connect an Android "
-                "or HarmonyOS device over USB-C.\n");
-    std::fflush(stdout);
-#ifdef _WIN32
-    MSG message{};
+  std::printf("DeskMate Windows host running (headless).\n");
+  std::fflush(stdout);
+  MSG message{};
+  {
+    deskmate::win_shim::WindowsHostEvents events(controller);
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
       TranslateMessage(&message);
       DispatchMessageW(&message);
     }
-#else
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-#endif
-  } else {
-    exit_code = deskmate::windows::run_studio_ui(controller);
   }
   controller.stop();
-  return exit_code;
+  return 0;
 }
 
 }  // namespace
 
-#ifdef _WIN32
+namespace deskmate::win_shim {
+const windows::HostOptions& startup_host_options() {
+  return startup_options;
+}
+}  // namespace deskmate::win_shim
 
-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+extern "C" int32_t dm_host_windows_prepare(int argc, const char* const* argv) {
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  // STA COM is required on the UI thread for Direct2D, Shell Tray, and
-  // Clipboard; DXGI/Media Foundation capture threads initialize MTA themselves.
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  const bool com_owned = SUCCEEDED(com);
-
-  int wargc = 0;
-  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-  std::vector<std::string> storage;
-  std::vector<char*> argv;
-  if (wargv != nullptr) {
-    storage.reserve(static_cast<std::size_t>(wargc));
-    argv.reserve(static_cast<std::size_t>(wargc));
-    for (int i = 0; i < wargc; ++i) {
-      const int needed = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr,
-                                             0, nullptr, nullptr);
-      std::string utf8(needed > 1 ? static_cast<std::size_t>(needed - 1) : 0,
-                       '\0');
-      if (needed > 1) {
-        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, utf8.data(), needed,
-                            nullptr, nullptr);
-      }
-      storage.push_back(std::move(utf8));
-      argv.push_back(storage.back().data());
-    }
-    LocalFree(wargv);
-  } else {
-    storage.emplace_back("DeskMateHost.exe");
-    argv.push_back(storage.back().data());
+  std::vector<std::string> storage(argv, argv + argc);
+  std::vector<char*> mutable_argv;
+  mutable_argv.reserve(storage.size() + 1);
+  for (auto& arg : storage) {
+    mutable_argv.push_back(arg.data());
   }
-
-  bool needs_console = false;
-  for (std::size_t i = 1; i < storage.size(); ++i) {
-    if (storage[i] == "--headless" || storage[i] == "--list-monitors" ||
-        storage[i] == "--list-displays" || storage[i] == "--help" ||
-        storage[i] == "-h") {
-      needs_console = true;
+  mutable_argv.push_back(nullptr);
+  for (const auto& arg : storage) {
+    if (arg == "--headless" || arg == "--list-monitors" ||
+        arg == "--list-displays" || arg == "--help" || arg == "-h" ||
+        arg == "--smoke-test") {
+      attach_cli_console();
       break;
     }
   }
-  if (needs_console) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-      FILE* dummy = nullptr;
-      freopen_s(&dummy, "CONOUT$", "w", stdout);
-      freopen_s(&dummy, "CONOUT$", "w", stderr);
-    }
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  int result = 1;
+  try {
+    result = prepare_host(argc, mutable_argv.data(), startup_options);
+  } catch (const std::exception& err) {
+    std::fprintf(stderr, "DeskMate startup failed: %s\n", err.what());
   }
-
-  const int status =
-      run_deskmate_host(static_cast<int>(argv.size()), argv.data());
-  if (com_owned) {
-    CoUninitialize();
-  }
-  return status;
+  std::fflush(stdout);
+  std::fflush(stderr);
+  if (SUCCEEDED(com)) CoUninitialize();
+  return result;
 }
-
-#else
-
-int main(int argc, char** argv) { return run_deskmate_host(argc, argv); }
-
-#endif

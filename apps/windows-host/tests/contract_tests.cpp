@@ -8164,45 +8164,7 @@ void test_windows_qr_encoder_lan_pair_uri() {
   CHECK(qr_long.size == 21 + 4 * (qr_long.version - 1));
 }
 
-void test_windows_zero_win32_native_ui_redline() {
-  const std::filesystem::path src_dir =
-      std::filesystem::path(__FILE__).parent_path().parent_path() / "src";
-  CHECK(std::filesystem::exists(src_dir));
-
-  const std::vector<std::string> forbidden = {
-      "CreatePopupMenu",
-      "TrackPopupMenu",
-      "MessageBox",
-      "DialogBox",
-      "WS_OVERLAPPEDWINDOW",
-      "L\"EDIT\"",
-  };
-  int scanned_files = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(src_dir)) {
-    if (!entry.is_regular_file()) {
-      continue;
-    }
-    const std::string fname = entry.path().filename().string();
-    if (fname.rfind("studio_ui", 0) != 0 ||
-        fname.size() < 4 ||
-        fname.substr(fname.size() - 4) != ".cpp") {
-      continue;
-    }
-    ++scanned_files;
-    std::ifstream in(entry.path(), std::ios::binary);
-    CHECK(in.is_open());
-    const std::string content((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-    for (const auto& token : forbidden) {
-      if (content.find(token) != std::string::npos) {
-        std::fprintf(stderr, "Redline violation in %s: found %s\n",
-                     fname.c_str(), token.c_str());
-        CHECK(false);
-      }
-    }
-  }
-  CHECK(scanned_files >= 8);
-
+void test_windows_installer_firewall_rules() {
   const std::filesystem::path iss_path =
       std::filesystem::path(__FILE__).parent_path().parent_path() /
       "installer" / "DeskMate.iss";
@@ -16561,7 +16523,7 @@ int main(int argc, char** argv) {
   test_windows_perf_ring_buffer_and_stability_grading();
   test_windows_settings_10_groups_and_live_search();
   test_windows_qr_encoder_lan_pair_uri();
-  test_windows_zero_win32_native_ui_redline();
+  test_windows_installer_firewall_rules();
   test_capture_color_request_and_lan_equiv_reuse_matrix();
   test_quality_hot_update_and_startup_timing_diagnostics();
   test_windows_text_input_utf16_conversion();

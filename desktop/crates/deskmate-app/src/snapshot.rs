@@ -40,6 +40,7 @@ pub struct SnapshotStatus {
     pub auto_connect_on_plug: bool,
     pub launch_at_login: bool,
     pub startup_summary: String,
+    pub needs_restart: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -203,6 +204,20 @@ impl Default for SnapshotCaptureAndInput {
 pub struct SnapshotPermissions {
     pub screen_permission: bool,
     pub input_permission: bool,
+    pub uipi_prompt_visible: bool,
+    pub uipi_prompt_detail: String,
+    pub driver_hint: String,
+    pub has_wdi_bind_helper: bool,
+    pub winusb_binding: bool,
+    pub winusb_bind_message: String,
+    pub usbdk_installed: bool,
+    pub usbdk_installing: bool,
+    pub usbdk_install_message: String,
+    pub usb_conflicts_message: String,
+    pub usb_conflicts_resolving: bool,
+    pub usb_conflicts: Vec<SnapshotUsbConflict>,
+    pub vdd_installed: bool,
+    pub vdd_status_detail: String,
 }
 
 impl Default for SnapshotPermissions {
@@ -210,8 +225,29 @@ impl Default for SnapshotPermissions {
         Self {
             screen_permission: true,
             input_permission: true,
+            uipi_prompt_visible: false,
+            uipi_prompt_detail: String::new(),
+            driver_hint: String::new(),
+            has_wdi_bind_helper: false,
+            winusb_binding: false,
+            winusb_bind_message: String::new(),
+            usbdk_installed: false,
+            usbdk_installing: false,
+            usbdk_install_message: String::new(),
+            usb_conflicts_message: String::new(),
+            usb_conflicts_resolving: false,
+            usb_conflicts: Vec::new(),
+            vdd_installed: false,
+            vdd_status_detail: String::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotUsbConflict {
+    pub process_name: String,
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -277,6 +313,7 @@ pub struct SnapshotUpdate {
     pub auto_check_updates: bool,
     pub is_skipped: bool,
     pub skipped_version: Option<String>,
+    pub restart_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +387,34 @@ mod tests {
             assert_eq!(app.update_skipped, skipped);
             assert_eq!(app.update_skipped_version.as_deref(), Some("2.4.0"));
             assert_eq!(app.actionable_update_version(), expected, "{phase}");
+        }
+    }
+
+    #[test]
+    fn applies_windows_drivers_and_restart_requests() {
+        let mut app = crate::AppState::new(Vec::new());
+        for (revision, elevated_restart, update_restart) in
+            [(1, true, false), (2, false, true), (3, false, false)]
+        {
+            let snapshot = serde_json::json!({
+                "revision": revision,
+                "platform": "windows",
+                "status": { "needs_restart": elevated_restart },
+                "update": { "restart_requested": update_restart },
+                "permissions_and_drivers": {
+                    "has_wdi_bind_helper": true,
+                    "vdd_installed": true,
+                    "usb_conflicts": [{ "process_name": "adb.exe" }],
+                },
+            });
+            app.apply_host_snapshot(&HostStateSnapshot::from_json(&snapshot.to_string()).unwrap());
+            assert!(app.windows_drivers.has_wdi_bind_helper);
+            assert!(app.windows_drivers.vdd_installed);
+            assert_eq!(app.windows_drivers.usb_conflicts[0].process_name, "adb.exe");
+            assert_eq!(
+                app.host_restart_requested,
+                elevated_restart || update_restart
+            );
         }
     }
 

@@ -1,6 +1,6 @@
 # DeskMate Windows Host
 
-Windows 主控端：提供 **Alabaster Studio** 自绘工作台界面（Direct2D / DirectWrite + 系统托盘），持续发现 USB AOA 设备、管理 **Parsec VDD / MttVDD** 独立虚拟扩展屏、以 DXGI Desktop Duplication / Media Foundation（支持 8-bit NV12 与 10-bit P010 HEVC Main10 / HDR10）硬编推流，并将 Android / HarmonyOS 回传触控通过 `CreateSyntheticPointerDevice` / `SendInput` 注入系统。
+Windows 主控端：提供与 macOS 共用的 **GPUI** 工作台与 Windows 系统托盘，持续发现 USB AOA 设备、管理 **Parsec VDD / MttVDD** 独立虚拟扩展屏、以 DXGI Desktop Duplication / Media Foundation（支持 8-bit NV12 与 10-bit P010 HEVC Main10 / HDR10）硬编推流，并将 Android / HarmonyOS 回传触控通过 `CreateSyntheticPointerDevice` / `SendInput` 注入系统。
 
 局域网连接时，主机根据 [UDP 反馈](../../docs/lan-protocol-v2.md) 调整 Media Foundation 编码目标。客户端选择的最高码率同时限制自适应码率，弱网下仍可继续降档。
 客户端请求恢复时，主机通过加密 TCP 发送带请求编号的关键帧，随后继续用 UDP 传输。
@@ -28,7 +28,7 @@ Windows 原生自带 **RNDIS** 与 **CDC NCM** 驱动，**不再强制要求下�
 
 ## 运行方式
 
-不带参数直接双击 `桌伴副屏.exe` 会打开 **Alabaster Studio** 工作台（含拓扑布局图、在线副屏管理、系统托盘与诊断日志）；同时保留命令行开关：
+不带参数直接双击 `桌伴副屏.exe` 会打开 **GPUI** 工作台（含拓扑布局图、在线副屏管理、系统托盘与诊断日志）；同时保留命令行开关：
 
 - `--headless`：无界面运行，仅链路与采集
 - `--list-monitors`：打印当前可采集显示器（标注虚拟/主屏信息）后退出
@@ -42,45 +42,26 @@ USB 和局域网使用同一握手流程。任一链路收到 ClientHello 后，
 
 ## 构建
 
-### 方式 A：Visual Studio 2022 + CMake + vcpkg
+### 在 Windows 上构建 GPUI 工作台
 
-依赖：
-- Visual Studio 2022（Desktop C++ / Windows SDK 10.0.22621+）
-- CMake 3.20+
-- Rust stable 工具链（`x86_64-pc-windows-msvc` target，CMake 会自动构建并链接 `desktop-core/`）
-- libusb 1.0（`vcpkg install libusb:x64-windows`）
+安装 Visual Studio 2022 的 C++ 桌面开发组件、Windows SDK 10.0.22621+、CMake 3.20+、Ninja、Rust 和 libusb 1.0.30 源码。
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
-  -DDESKMATE_BUILD_WINDOWS_HOST=ON
-cmake --build build --config Release
+rustup toolchain install stable-x86_64-pc-windows-msvc
+powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 -LibusbSource C:\dm\libusb-1.0.30
 ```
 
-未找到 libusb 时 CMake 会退化为 stub 构建：链路/Session 逻辑仍可编译和测试，但 `LibusbAoaDiscovery::initialized()` 返回 false。
+脚本把 GPUI 应用、真实 C++ 主控后端和 libusb 链接到 `dist/windows/桌伴副屏.exe`。仓库根目录的 CMake 构建用于验证 C++ 原生库和契约测试。
 
-### 方式 B：无 Visual Studio / CMake 的便携构建
-
-可用便携 `llvm-mingw` 工具链（clang + lld + Windows SDK 头文件 + UCRT）配合 Rust `x86_64-pc-windows-gnullvm`（用于静态编译 `desktop-core/`）与 `libusb` 源码直接静态编译出单文件 `桌伴副屏.exe`（无 DLL 依赖）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 `
-  -ToolchainDir C:\dm\llvm-mingw-20261117-ucrt-x86_64 `
-  -LibusbSource C:\dm\libusb-1.0.30 `
-  -OutputDir    C:\dm\build
-```
-
-### 方式 C：从 macOS 驱动局域网 Windows 构建机（本仓库默认流程）
-
-Windows 产物无法在 macOS 上交叉编译。本仓库固定使用一台局域网 Windows 构建机（`Administrator@192.168.43.4`，已配置公钥免密）远程编译，一条命令完成上传、全量编译、取回与打包：
+### 从 macOS 使用 Windows 构建机
 
 ```bash
 bash scripts/build-windows-remote.sh --verify
 ```
 
-地址、工具链路径、SSH 调用规范与故障恢复见 [docs/windows-remote-build.md](../../docs/windows-remote-build.md)。
+详见 [Windows 远程构建](../../docs/windows-remote-build.md)。
 
-### 方式 D：打包 Windows 一体化安装器（Inno Setup 6）
+### 使用 Inno Setup 6 打包安装器
 
 在 `dist\windows\` 已产出 `桌伴副屏.exe`、`README.txt` 与完整 `drivers\` 后，在安装有 Inno Setup 6（`ISCC.exe`）的 Windows 上运行：
 
@@ -93,14 +74,7 @@ powershell -ExecutionPolicy Bypass -File apps/windows-host/installer/build-insta
 
 ## UI 图标与静态路径
 
-Windows 工作台使用 `shared/icons/svg/` 的 Quiet Glyph 设计源，但远端构建包不包含仓库根目录的 `shared/`。因此 SVG 在开发机上预先生成、随 Windows 源码一起提交：
-
-- 生成器：`scripts/generate-windows-glyphs.py`（仅用 Python 标准库）
-- C++ 路径表：`src/studio_ui_glyph_data.hpp` / `src/studio_ui_glyph_data.cpp`
-- Direct2D 绘制：`src/studio_ui_glyph.cpp`，使用 `ID2D1PathGeometry` + solid round stroke；填充几何单独 `FillGeometry`
-- 一致性检查：`python3 scripts/generate-windows-glyphs.py --check`
-
-修改 `shared/icons/svg/` 后须重新运行生成器并提交生成结果，Windows 运行时和构建时均不读取 `shared/`。13–15 DIP 的小图标使用约 1.1 DIP 的光学校正描边，避免机械缩放后过细。应用/托盘 `HICON`、`.ico`、品牌符号、产品插画与原生菜单勾选仍使用各平台原生资源。
+Windows 与 macOS 的 GPUI 工作台在构建时嵌入 `shared/icons/svg/`。Windows 可执行文件的应用图标继续使用 `resources/AppIcon.ico`。
 
 ## 契约测试（任意宿主机）
 

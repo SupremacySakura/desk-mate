@@ -1,6 +1,6 @@
 # Windows Native Shim（C++20 C-ABI v2 静态库与 MSVC 脚手架）
 
-Phase 1B Windows 侧 C-ABI v2 垫片，直接实现正式契约头文件 [`../../ffi/include/deskmate_host_ffi.h`](../../ffi/include/deskmate_host_ffi.h) 的全部 9 个符号：
+Windows GPUI 的 C-ABI v2 适配层，直接实现正式契约头文件 [`../../ffi/include/deskmate_host_ffi.h`](../../ffi/include/deskmate_host_ffi.h) 的基础接口：
 
 - `dm_host_abi_version`（返回 `2u`）
 - `dm_host_create` / `dm_host_destroy`
@@ -11,12 +11,14 @@ Phase 1B Windows 侧 C-ABI v2 垫片，直接实现正式契约头文件 [`../..
 - `dm_host_get_state_json`
 - `dm_host_exec_command`
 
+正式构建入口为 [build-portable.ps1](../../../apps/windows-host/build-portable.ps1)。`WindowsHostStartup.cpp` 保留命令行与更新辅助入口。
+
 ## 两种 CMake 构建模式
 
 | 选项 | 说明 | 产出静态库 |
 | --- | --- | --- |
 | `DESKMATE_WIN_SHIM_REAL_BACKEND=OFF`（默认） | 轻量 Win32 `DisplayConfig` / `Monitor` / `DPI` 垫片（快速单测与 UI 迭代） | `deskmate_windows_shim.lib` |
-| `DESKMATE_WIN_SHIM_REAL_BACKEND=ON` | **Phase 1B 正式模式**：直连真实 `deskmate::windows::HostController`（`core/src` 13 `.cpp` + `apps/common/src` 14 `.cpp` + `apps/windows-host/src` 36 非 UI `.cpp` 含 `virtual_mic.cpp` 与 `studio_ui_model.cpp` + MSVC `libusb-1.0.lib`，零 `d2d1`/`dwrite`） | `deskmate_windows_shim.lib`、`deskmate_windows_backend.lib`、`deskmate_platform_common.lib`、`deskmate_protocol.lib` |
+| `DESKMATE_WIN_SHIM_REAL_BACKEND=ON` | **正式模式**：直连真实 `deskmate::windows::HostController`（`core/src` 13 `.cpp` + `apps/common/src` 14 `.cpp` + `apps/windows-host/src` 36 非 UI `.cpp` 含 `virtual_mic.cpp` 与 `studio_ui_model.cpp` + MSVC `libusb-1.0.lib`，零 `d2d1`/`dwrite`） | `deskmate_windows_shim.lib`、`deskmate_windows_backend.lib`、`deskmate_platform_common.lib`、`deskmate_protocol.lib` |
 
 > **关键约束**：`DESKMATE_WIN_SHIM_REAL_BACKEND=ON` **不会**将 `deskmate_desktop_core.lib` 打包进任何 C++ 静态库，以便 Rust workspace 的 `deskmate-app` 作为唯一符号源链接（避免重复符号）；独立运行 `poc_verify_win.exe` 时由 CMake 自动引用 `DESKMATE_DESKTOP_CORE_LIB` 或调用 Cargo 构建。
 
@@ -82,4 +84,4 @@ C:\dm\buildwork\win-shim-real\poc_verify_win.exe
 - `apps/windows-host/src/studio_ui_model.cpp` 仍被 `HostController` 依赖，已纳入 `deskmate_windows_backend.lib`。
 - 旧 D2D UI（`main.cpp` 及 11 个 `studio_ui*` 渲染文件）已完整剥离。
 - `apps/windows-host/src/libusb_transport.cpp` 已在 `<windows.h>` / `<libusb-1.0/libusb.h>` 前补加 `#include <winsock2.h>` 以解决 MSVC `WIN32_LEAN_AND_MEAN` 下 `struct timeval` 缺失。
-- 后续阶段可继续为 `DmHostHandle` 挂载隐藏 `HWND_MESSAGE` 消息窗口，将 `WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE` / `WM_DEVICECHANGE` / `WM_DISPLAYCHANGE` / `WM_CLIPBOARDUPDATE` 原生转发进 `HostController`。
+- `WindowsHostEvents.cpp` 在独立消息线程接收剪贴板、USB、显示器、电源和锁屏通知。关闭 GPUI 主窗口后，后台主控仍可处理这些通知。

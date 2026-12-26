@@ -101,51 +101,6 @@ build "$BUILD/windows-contract-tests" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}" \
   "$DESKTOP_CORE_LIB"
 
-# The AOA link/session library and the Windows entry point must also compile as
-# one unit; only the platform graphics/input backends are Windows-only.
-build "$BUILD/windows-host-smoke" \
-  -I"$ROOT/apps/windows-host/include" \
-  "$ROOT/apps/windows-host/src/main.cpp" \
-  "$ROOT/apps/windows-host/src/aoa_links.cpp" \
-  "$ROOT/apps/windows-host/src/audio_capture.cpp" \
-  "$ROOT/apps/windows-host/src/virtual_mic.cpp" \
-  "$ROOT/apps/windows-host/src/color_convert.cpp" \
-  "$ROOT/apps/windows-host/src/capture_encoder.cpp" \
-  "$ROOT/apps/windows-host/src/capture_encoder_common.cpp" \
-  "$ROOT/apps/windows-host/src/capture_encoder_mft.cpp" \
-  "$ROOT/apps/windows-host/src/monitor_layout.cpp" \
-  "$ROOT/apps/windows-host/src/display_path_planner.cpp" \
-  "$ROOT/apps/windows-host/src/display_topology.cpp" \
-  "$ROOT/apps/windows-host/src/host_controller.cpp" \
-  "$ROOT/apps/windows-host/src/host_controller_lan.cpp" \
-  "$ROOT/apps/windows-host/src/host_controller_usb.cpp" \
-  "$ROOT/apps/windows-host/src/host_controller_media.cpp" \
-  "$ROOT/apps/windows-host/src/host_controller_actions.cpp" \
-  "$ROOT/apps/windows-host/src/host_settings_persistence.cpp" \
-  "$ROOT/apps/windows-host/src/host_state.cpp" \
-  "$ROOT/apps/windows-host/src/lan_link_transport.cpp" \
-  "$ROOT/apps/windows-host/src/multi_finger_gesture.cpp" \
-  "$ROOT/apps/windows-host/src/qr_encoder.cpp" \
-  "$ROOT/apps/windows-host/src/studio_ui_model.cpp" \
-  "$ROOT/apps/windows-host/src/input_injector.cpp" \
-  "$ROOT/apps/windows-host/src/input_synthetic_planner.cpp" \
-  "$ROOT/apps/windows-host/src/input_touch_sink.cpp" \
-  "$ROOT/apps/windows-host/src/touchbar_coordinator.cpp" \
-  "$ROOT/apps/windows-host/src/touchbar_lyrics.cpp" \
-  "$ROOT/apps/windows-host/src/touchbar_spectrum.cpp" \
-  "$ROOT/apps/windows-host/src/trackpad_engine.cpp" \
-  "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
-  "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
-  "$ROOT/apps/windows-host/src/studio_ui.cpp" \
-  "$ROOT/apps/windows-host/src/updater.cpp" \
-  "$ROOT/apps/windows-host/src/usb_onboarding.cpp" \
-  "$ROOT/apps/windows-host/src/virtual_display.cpp" \
-  "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
-  "$ROOT/apps/windows-host/src/window_snapback.cpp" \
-  "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
-  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}" \
-  "$DESKTOP_CORE_LIB"
-
 build "$BUILD/lan-host-service-tests" \
   "$ROOT/apps/common/tests/lan_host_service_tests.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"

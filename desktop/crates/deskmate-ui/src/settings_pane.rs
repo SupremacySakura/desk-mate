@@ -597,7 +597,7 @@ fn render_section_card(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(p.text3)
-                                        .child("放行局域网发现与视频端口（UDP/TCP 19820）"),
+                                        .child("放行 TCP 19820 和 UDP 19821–19822"),
                                 ),
                         )
                         .child(
@@ -1856,81 +1856,88 @@ fn render_section_card(
             let cmd_ax_req = Rc::clone(&on_exec_command);
             let cmd_ax_rst = on_exec_command;
 
-            oink_card(p)
-                .child(permission_row_with_cmd(p, "屏幕录制权限", state.screen_permission, move |_, _| {
-                    cmd_perm_s("permission.open", r#"{"screen":true}"#);
-                }))
-                .child(hairline_divider(p))
-                .child(
-                    div()
-                        .px(px(16.0))
-                        .py(px(11.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child("辅助功能权限"),
-                                )
-                                .child(status_badge(
-                                    p,
-                                    if state.input_permission {
-                                        Tone::Positive
-                                    } else {
-                                        Tone::Warning
-                                    },
-                                    if state.input_permission {
-                                        "已授权"
-                                    } else {
-                                        "未授权"
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .when(!state.input_permission, |row| {
-                                    row.child(
-                                        primary_button("perm-ax-req", p, "请求授权", true)
-                                            .on_click(move |_, _, _| {
-                                                cmd_ax_req(
-                                                    "permission.request_accessibility",
-                                                    r#"{"reset_stale":false}"#,
-                                                );
-                                            }),
-                                    )
+            let card = if state.host_platform == "windows" {
+                oink_card(p)
+                    .child(windows_driver_settings(p, state, &cmd_chk))
+                    .child(hairline_divider(p))
+            } else {
+                oink_card(p)
+                    .child(permission_row_with_cmd(p, "屏幕录制权限", state.screen_permission, move |_, _| {
+                        cmd_perm_s("permission.open", r#"{"screen":true}"#);
+                    }))
+                    .child(hairline_divider(p))
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(11.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
                                     .child(
-                                        secondary_button("perm-ax-reset", p, "重置旧授权", true)
-                                            .on_click(move |_, _, _| {
-                                                cmd_ax_rst(
-                                                    "permission.request_accessibility",
-                                                    r#"{"reset_stale":true}"#,
-                                                );
-                                            }),
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("辅助功能权限"),
                                     )
-                                })
-                                .child(
-                                    secondary_button("perm-ax-open", p, "打开设置", true)
-                                        .on_click(move |_, _, _| {
-                                            cmd_perm_i("permission.open", r#"{"screen":false}"#);
-                                        }),
-                                ),
-                        ),
-                )
-                .child(hairline_divider(p))
-                .child(permission_row_with_cmd(p, "本地网络权限", state.lan_running, |_, _| {}))
-                .child(hairline_divider(p))
+                                    .child(status_badge(
+                                        p,
+                                        if state.input_permission {
+                                            Tone::Positive
+                                        } else {
+                                            Tone::Warning
+                                        },
+                                        if state.input_permission {
+                                            "已授权"
+                                        } else {
+                                            "未授权"
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(!state.input_permission, |row| {
+                                        row.child(
+                                            primary_button("perm-ax-req", p, "请求授权", true)
+                                                .on_click(move |_, _, _| {
+                                                    cmd_ax_req(
+                                                        "permission.request_accessibility",
+                                                        r#"{"reset_stale":false}"#,
+                                                    );
+                                                }),
+                                        )
+                                        .child(
+                                            secondary_button("perm-ax-reset", p, "重置旧授权", true)
+                                                .on_click(move |_, _, _| {
+                                                    cmd_ax_rst(
+                                                        "permission.request_accessibility",
+                                                        r#"{"reset_stale":true}"#,
+                                                    );
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        secondary_button("perm-ax-open", p, "打开设置", true)
+                                            .on_click(move |_, _, _| {
+                                                cmd_perm_i("permission.open", r#"{"screen":false}"#);
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(hairline_divider(p))
+                    .child(permission_row_with_cmd(p, "本地网络权限", state.lan_running, |_, _| {}))
+                    .child(hairline_divider(p))
+            };
+            card
                 .child(toggle_row(
                     p,
                     "set-auto-update",
@@ -2044,6 +2051,113 @@ fn render_section_card(
                 .into_any_element()
         }
     }
+}
+
+fn windows_driver_settings(
+    p: &Palette,
+    state: &AppState,
+    commands: &BackendCommandCallback,
+) -> impl IntoElement {
+    let drivers = &state.windows_drivers;
+    let action = |id, label, command| {
+        let commands = Rc::clone(commands);
+        secondary_button(id, p, label, state.reduced_motion)
+            .on_click(move |_, _, _| commands(command, "{}"))
+    };
+    let row = |title: &'static str, detail: String, buttons: gpui::Div| {
+        div()
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(title),
+                    )
+                    .when(!detail.is_empty(), |row| {
+                        row.child(div().text_size(px(11.5)).text_color(p.text3).child(detail))
+                    }),
+            )
+            .child(buttons)
+    };
+    let buttons = || div().flex().items_center().flex_wrap().gap(px(6.0));
+    let usb_detail = [&drivers.winusb_bind_message, &drivers.driver_hint]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .map_or_else(
+            || "使用 USB 网络共享时可跳过此项".to_string(),
+            |value| value.clone(),
+        );
+    let usb_actions = buttons()
+        .child(action("win-zadig", "Zadig", "driver.open_zadig"))
+        .when(
+            drivers.has_wdi_bind_helper && !drivers.winusb_binding,
+            |row| row.child(action("win-bind", "绑定 WinUSB", "driver.bind_winusb")),
+        );
+    let conflict_names = drivers
+        .usb_conflicts
+        .iter()
+        .map(|conflict| {
+            if conflict.display_name.is_empty() {
+                conflict.process_name.as_str()
+            } else {
+                conflict.display_name.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、");
+    let conflict_detail = if drivers.usb_conflicts_message.is_empty() {
+        conflict_names
+    } else {
+        drivers.usb_conflicts_message.clone()
+    };
+    div()
+        .child(row(
+            "虚拟屏驱动",
+            drivers.vdd_status_detail.clone(),
+            buttons().child(if drivers.vdd_installed {
+                action("win-display", "显示设置", "driver.open_display_settings")
+            } else {
+                action("win-vdd", "安装驱动", "driver.install_vdd")
+            }),
+        ))
+        .child(hairline_divider(p))
+        .child(row("USB AOA 驱动（可选）", usb_detail, usb_actions))
+        .child(hairline_divider(p))
+        .child(row(
+            "UsbDk（可选）",
+            drivers.usbdk_install_message.clone(),
+            buttons().when(
+                !drivers.usbdk_installed && !drivers.usbdk_installing,
+                |row| row.child(action("win-usbdk", "安装 UsbDk", "driver.install_usbdk")),
+            ),
+        ))
+        .child(hairline_divider(p))
+        .child(row(
+            "USB 端口占用",
+            conflict_detail,
+            buttons().when(!drivers.usb_conflicts_resolving, |row| {
+                row.child(action("win-usb-scan", "扫描", "driver.scan_usb_conflicts"))
+                    .when(!drivers.usb_conflicts.is_empty(), |row| {
+                        row.child(action(
+                            "win-usb-resolve",
+                            "关闭占用进程",
+                            "driver.resolve_usb_conflicts",
+                        ))
+                    })
+            }),
+        ))
 }
 
 fn permission_row_with_cmd(

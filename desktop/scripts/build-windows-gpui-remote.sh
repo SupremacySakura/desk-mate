@@ -2,8 +2,7 @@
 # Builds and verifies the DeskMate GPUI desktop host (`deskmate-desktop.exe`)
 # on the LAN Windows MSVC build machine over SSH.
 #
-# Uses the VS 2022 Build Tools MSVC toolchain (track B, coexisting with the
-# legacy llvm-mingw `scripts/build-windows-remote.sh` track A).
+# Development build with MSVC. For ZIP and Setup use scripts/build-windows-remote.sh.
 #
 # Usage:
 #   bash desktop/scripts/build-windows-gpui-remote.sh                        # real backend + release build
@@ -186,6 +185,7 @@ $out = & cmd.exe /d /c $cmd 2>&1
 $rc = $LASTEXITCODE
 $sw.Stop()
 $warns = @($out | Where-Object { $_ -match "warning C\d+:|warning LNK\d+:" })
+$out | Where-Object { $_ -match "error [A-Z]+[0-9]+:" }
 $out | Where-Object { $_ -notmatch "^注意: 包含文件:" } | Select-Object -Last 30
 Write-Output ("SHIM_BUILD_EXIT=$rc ELAPSED_SEC=" + [math]::Round($sw.Elapsed.TotalSeconds, 2) + " WARNING_COUNT=" + $warns.Count)
 exit $rc
@@ -260,7 +260,7 @@ Remove-Item -Force $outLog,$errLog,$rcFile,$runner -ErrorAction SilentlyContinue
 
 @"
 @echo off
-"$exe" --smoke-test > "$outLog" 2> "$errLog"
+start "" /wait "$exe" --smoke-test > "$outLog" 2> "$errLog"
 echo %ERRORLEVEL% > "$rcFile"
 "@ | Set-Content -Path $runner -Encoding ASCII
 

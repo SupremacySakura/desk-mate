@@ -71,7 +71,7 @@ DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **US
 | **USB-C AOA 有线直连** | 全双工 USB Bulk 传输（`usb_byte_io` + `fd_byte_io`），零无线干扰、无网络环境也能随时开双屏甚至多屏办公。 |
 | **局域网自适应画质与 IP-over-USB 高速链路** | 自动探测活跃 **IP-over-USB**（Windows 原生自带 **RNDIS / CDC NCM** 驱动，开启「USB 网络共享」即可免驱即插即用，并自动检测 Windows 防火墙 **公用 / Public** 配置文件的 `TCP 19820` / `UDP 19821–19822` 入站规则——提权时自动放行，非提权/便携运行时提供 **「一键放行防火墙」** 及 `--ensure-lan-firewall`；macOS 结合 IOKit USB 网卡与 `feth*` 虚拟 USB 网卡识别、原生支持 **CDC NCM**，并**内置用户态 RNDIS 后台服务 `DeskMateUsbNetHelper`**（不再依赖 TetherKit，一次管理员授权后以 `LaunchDaemon` 常驻后台并自动接管 RNDIS 设备，默认 **「仅副屏直连」** 仅配置子网 IP 而不改动默认网关或 DNS、可切换 **「共享手机上网」** 交给系统 DHCP 接管，同时自动避让第三方 TetherKit）；双端诊断界面展示本机网卡 / USB 网卡 IP 并自动跳过共享网络设备的 AOA 劫持；HarmonyOS 结合 `SIOCGIFCONF`、主动 USB ARP 邻居探测 `/proc/net/arp` 与 `@kit.NetworkKit` / `ohos.permission.GET_NETWORK_INFO` 增强纯 USB 共享发现（电脑关闭 Wi-Fi 亦可发现，连接超时后立即剔除不可达缓存 IP），提供 **`USB 共享网络`** 徽标与防抢占保护，且用户显式点击局域网 / USB-IP 连接优先于空闲或异常的 USB 链路）并按 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`** 仲裁；采用 UDP v2 多块小矩阵 FEC（`1260 B` 默认 Wi-Fi 友好分片 / Tailscale `1120 B` 分片、Auto FEC 对 `k >= 2` 的 P 帧保底 2 校验片、12 ms 乱序重组宽限窗、DSCP `CS4` 与 macOS `NET_SERVICE_TYPE_VI` QoS、NEON/SSSE3 SIMD FEC 与 4 块向量化 ChaCha20、微突发平滑 Pacing）；macOS 端采用事件驱动 LAN TCP 自管道 `poll()` 唤醒，HarmonyOS 端采用独立高优先级 UDP 收包线程与抖动感知 `LanFramePacer`（支持瞬时断链自动重连）。按有效丢包与抖动反馈（`jitter > 25 ms`、`×0.85` 降档、4 窗口恢复）动态调节码率，UDP 健康时恢复 IDR 直接经纯 UDP+FEC 发出（否则回退加密 TCP）。 |
 | **无线重连** | 在鸿蒙或 Android 的无线会话中触发重连时，客户端重新验证已配对的电脑，按当前的分辨率、刷新率和画质偏好建立新会话。 |
-| **macOS & Windows 双主控支持** | 提供 GPUI 工作台（`desktop/`）与轻量单文件 Direct2D 工作台（`apps/windows-host`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
+| **macOS & Windows 双主控支持** | 共用 GPUI 工作台（`desktop/`），采用统一 **Quiet Squircle** 浅/深双色风格与极简双栏布局：左侧「本机 / 在线 / 离线」设备栏（握手精准识别并展示对应系统图标、实时 FPS、方位与自定义操作菜单，底部常驻刷新 / 设置 / 启停工具栏），右侧为无标题栏全出血多屏空间拓扑画布（支持屏幕卡片点选、整组拖动、实时 FPS 标注与悬浮「刷新拓扑」胶囊，左下角状态胶囊显示选中屏幕的分辨率与刷新率），点击设置进入居中双栏分类设置页。 |
 | **多设备独立虚拟扩展屏 & HiDPI 快捷缩放** | 支持 **2 台及以上平板 / 手机同时接入**：macOS 自动创建独立 `CGVirtualDisplay`（预发布 3 档真 2x HiDPI 模式秒切不断流），Windows 结合 **Parsec VDD** 自动创建独立虚拟扩展屏并通过 Win32 `DisplayConfig` 仅对虚拟屏调节 DPI（绝不修改物理屏分辨率/DPI）；桌面端拓扑画布左下角胶囊与设备 `⋯` 菜单均支持 **较大文字 / 默认 / 更多空间** 3 档缩放并按设备记忆。 |
 | **镜像主屏模式（热切换）** | 四端同步支持 **扩展副屏 / 镜像主屏 / 键盘与触控板** 不断链热切换：切入镜像后自动销毁虚拟扩展屏、将窗口回收至主屏并等比镜像物理显示器（多物理屏主机可在桌面端指定镜像源，无物理屏主机优雅拒绝），支持黑边防误触与物理屏坐标精确反向触控。 |
 | **最高 120 Hz 硬编硬解 · 真 10-bit / HDR10 & 文字清晰** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**、**最高码率上限**（macOS 自动 `100 Mbps` / 手动最高 `150 Mbps`，静止 3 帧自动钳制至 `1 Mbps`）与 **10-bit / HDR（HEVC Main10 / P010）** 三档动态范围（`关闭 8-bit` / `10-bit SDR` / `真 HDR10 PQ`，任一端不支持自动无感回退 `8-bit`）；macOS 端固定 `PrioritizeEncodingSpeedOverQuality = true`、移除会引发多帧前瞻缓冲的 `DataRateLimits` 并采用 `AverageBitRate` + 150 ms 闭环 `Quality` 反馈（附单帧 P 帧 `> 4.5×` 突发即时降档保护）严格控码（编码延迟稳定在 ~9–11 ms），同时解耦独立 `.userInteractive` 编码队列（诊断日志与性能监控面板实时展示 `encMs`/`subMs`/`maxMs` 编码延迟），双移动端支持 LTPO 120 Hz 刷新率锁定；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、位深/HDR 状态、USB 链路 RTT、硬解耗时与本机电量**。 |
@@ -100,7 +100,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │    macOS Host (apps/macos-host)    │   Windows Host (apps/windows-host)    │
-│  GPUI · CGVirtualDisplay        │ Direct2D UI · Parsec VDD / MttVDD     │
+│  GPUI · CGVirtualDisplay        │ GPUI · Parsec VDD / MttVDD     │
 │  ScreenCaptureKit + VideoToolbox   │ DXGI Duplication + Media Foundation   │
 │  CGEvent / Virtual HID             │ WinUSB AOA + SendInput / TouchInject  │
 └────────────────────────────────────┴───────────────────────────────────────┘
@@ -144,7 +144,7 @@ DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑�
      ```
 2. **Windows 端（推荐：`DeskMate-v*-windows-x64-setup.exe`；绿色便携版：`DeskMate-v*-windows-x64.zip`）**
    - **一体化安装器（推荐，`DeskMate-v*-windows-x64-setup.exe`）**：双击运行中文安装向导，自动完成主程序安装、可选开机自启与 **Parsec VDD 虚拟屏驱动**静默安装（若已安装则自动跳过；卸载默认保留驱动），并同步内置 `drivers\` 工具集。
-   - **绿色便携版（`DeskMate-v*-windows-x64.zip`）**：面向高级用户保留的免安装压缩包，解压后直接双击静态链接的 **`桌伴副屏.exe`**（无需 VC++ 运行库或额外 DLL），内含完整 `drivers\` 目录。
+   - **绿色便携版（`DeskMate-v*-windows-x64.zip`）**：面向高级用户保留的免安装压缩包，解压后直接双击**`桌伴副屏.exe`**，内含完整 `drivers\` 目录。
    - ⚠️ **Windows 首次使用说明**：**不再强制安装 AOA / WinUSB / UsbDk 驱动**——推荐在手机/平板中开启「USB 网络共享」走免驱 IP-over-USB 或直接通过私有局域网连接；仅在使用传统 USB AOA 有线直连模式时才需按下方 **[步骤 1](#步骤-1可选绑定-usb-aoawinusb驱动与排查端口占用)** 绑定 WinUSB 驱动。**Parsec VDD 仅在需要独立扩展虚拟屏时安装**（仅镜像主屏或纯键鼠/数位板模式可不装，见 **[步骤 2](#步骤-2按需安装-parsec-vdd-创建独立虚拟扩展屏)**）。
 3. **Android 端（`DeskMate-v*-android.apk`）** *（下载即装）*
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
@@ -192,7 +192,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 #### 环境要求
 
 - **Mac 端**：macOS 15.0+、Xcode 命令行工具（`xcode-select --install`）、Rust stable 工具链（用于构建 `desktop-core/` 与 `apps/macos-host/UsbNetHelper-rs/`）、Homebrew 安装 [`libusb`](https://formulae.brew.sh/formula/libusb)
-- **Windows 端**：Windows 10/11 (x64)、Visual Studio 2022（Desktop C++ & Windows SDK 10.0.22621+）+ CMake 3.20+ + `vcpkg install libusb:x64-windows` + Rust stable（`x86_64-pc-windows-msvc`；或便携 `apps/windows-host/build-portable.ps1` + `llvm-mingw` + `x86_64-pc-windows-gnullvm` + `libusb-1.0.30`）
+- **Windows 端**：Windows 10/11（x64）、Visual Studio 2022（C++ 桌面开发与 Windows SDK 10.0.22621+）、CMake 3.20+、Ninja、Rust stable MSVC 和 libusb 1.0.30 源码。
 - **Android 设备端**：Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线
 - **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（仅从源码构建与签名安装客户端 `.hap` 时需要）、支持数据传输的 USB-C 数据线
   > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v1.16.0` 客户端（见上方「方式一」）。
@@ -213,17 +213,8 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 - **Windows Host（`apps/windows-host`）**：
   ```powershell
-  # 方式 1：Visual Studio 2022 + CMake + vcpkg
-  cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-    -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake `
-    -DDESKMATE_BUILD_WINDOWS_HOST=ON
-  cmake --build build --config Release
-
-  # 方式 2：无 VS/CMake，用便携 llvm-mingw + libusb 源码直接产出单文件 exe
-  powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 `
-    -ToolchainDir C:\dm\llvm-mingw-20261117-ucrt-x86_64 `
-    -LibusbSource C:\dm\libusb-1.0.30 `
-    -OutputDir    C:\dm\build
+  rustup toolchain install stable-x86_64-pc-windows-msvc
+  powershell -ExecutionPolicy Bypass -File apps/windows-host/build-portable.ps1 -LibusbSource C:\dm\libusb-1.0.30
   ```
 
 #### 第二步：构建并安装移动客户端
@@ -332,7 +323,7 @@ desk-mate/
 ├── apps/
 │   ├── common/                # 跨端共用适配层（AOA ID、Session 配置、12 KiB 策略、Annex-B）
 │   ├── macos-host/            # macOS 原生后端（ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）
-│   ├── windows-host/          # Windows 主控端（Direct2D 工作台、Parsec VDD 虚拟屏、DXGI、Media Foundation、WinUSB、SendInput）
+│   ├── windows-host/          # Windows 主控端（C++ 后端、Parsec VDD 虚拟屏、DXGI、Media Foundation、WinUSB、SendInput）
 │   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS 自适应界面 + C++ N-API AOA 通信与 AVCodec 硬解）
 │   └── android-client/        # Android 客户端（UsbManager 配件 fd、MediaCodec Surface、MotionEvent 触控）
 ├── website/                   # 官方中文宣传站与在线文档门户（Astro + Starlight）

@@ -6,7 +6,7 @@
 
 adaptive
 
-跨平台四端原生应用：桌面主控端运行于 **macOS**（SwiftUI）与 **Windows**（Direct2D），移动接收端运行于 **HarmonyOS NEXT**（ArkTS + C++ N-API）与 **Android**（Java + C++ JNI），按各自平台的操作习惯与深浅色系统主题呈现。
+跨平台四端原生应用：桌面主控端运行于 **macOS** 与 **Windows**（共用 GPUI），移动接收端运行于 **HarmonyOS NEXT**（ArkTS + C++ N-API）与 **Android**（Java + C++ JNI），按各自平台的操作习惯与深浅色系统主题呈现。
 
 ## Users
 

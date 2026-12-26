@@ -59,7 +59,6 @@ jobs:
         run: |
           python3 scripts/generate-android-icons.py --check
           python3 scripts/generate-harmonyos-glyphs.py --check
-          python3 scripts/generate-windows-glyphs.py --check
 
   macos-host:
     name: macOS Host
@@ -184,7 +183,7 @@ jobs:
           retention-days: 7
 
   windows-host:
-    name: Windows Host (compile check)
+    name: Windows Host (GPUI and native tests)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -245,7 +244,7 @@ jobs:
 
       # `core/src/lifecycle.cpp` no longer uses the `__int128` compiler
       # extension, so the host is compiled with the native MSVC `cl.exe`. That
-      # keeps the real `#ifdef _WIN32` Win32/D2D/DXGI/Media Foundation/TouchBar
+      # keeps the real `#ifdef _WIN32` Win32/DXGI/Media Foundation/TouchBar
       # code compile-checked against the exact toolchain that ships releases.
       - name: Configure with MSVC cl
         shell: pwsh
@@ -270,6 +269,27 @@ jobs:
           # silently green job.
           ctest --test-dir build/ci --output-on-failure --no-tests=error
 
+      - name: Build the Windows GPUI host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'dm-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+          $libusbTar = Join-Path $deps 'libusb-1.0.30.tar.gz'
+          $libusbUrl = 'https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz'
+          $libusbSha256 = '2ae28adb0bb9558c86135c4e1c11b320b0805461e207a64a6e520a114094bf07'
+          Write-Host "==> Downloading $libusbUrl"
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $libusbTar $libusbUrl
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download libusb" }
+          $actualLibusbSha = (Get-FileHash -Algorithm SHA256 -Path $libusbTar).Hash.ToLowerInvariant()
+          if ($actualLibusbSha -ne $libusbSha256) {
+            throw "SHA-256 mismatch for libusb-1.0.30.tar.gz (expected $libusbSha256, got $actualLibusbSha)"
+          }
+          & tar -xzf $libusbTar -C $deps
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract libusb" }
+
+          & apps/windows-host/build-portable.ps1 -LibusbSource (Join-Path $deps 'libusb-1.0.30') -WorkDir (Join-Path $env:RUNNER_TEMP 'dm-buildwork')
+
       - name: Compile-check the Inno Setup 6 installer script
         shell: pwsh
         run: |
@@ -281,12 +301,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $driversDir, $outDir | Out-Null
 
           $exeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + '.exe')
-          $builtExe = Get-ChildItem -Path 'build/ci' -Filter $exeName -Recurse -File | Select-Object -First 1
-          if ($builtExe) {
-            Copy-Item -Path $builtExe.FullName -Destination (Join-Path $stage $exeName) -Force
-          } else {
-            [System.IO.File]::WriteAllBytes((Join-Path $stage $exeName), [byte[]]@(0x4D, 0x5A, 0x90, 0x00))
-          }
+          Copy-Item -LiteralPath (Join-Path 'dist/windows' $exeName) -Destination $stage
 
           'DeskMate CI placeholder README' | Set-Content -Path (Join-Path $stage 'README.txt') -Encoding UTF8
           foreach ($drv in @(
