@@ -323,21 +323,50 @@ extension HostWindow {
     @ViewBuilder
     private var updateCalloutIfNeeded: some View {
         let u = state.update
-        let active = (u.phase == .available || u.phase == .downloading ||
-                      u.phase == .verifying || u.phase == .installing)
-        if active {
-            let label = u.phase == .available
-                ? "发现新版本 v\(u.availableVersion ?? "")"
-                : "\(u.statusText) (\(Int((u.progress * 100.0).rounded()))%)"
-            oneLineBanner(
-                tone: .accent,
-                text: label,
-                buttonTitle: u.phase == .available ? "立即更新" : "查看详情",
-                primary: u.phase == .available
-            ) {
-                if u.phase == .available {
-                    installUpdate()
-                } else {
+        if u.hasVisibleUpdate {
+            if u.phase == .available {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(StudioTone.accent.dot)
+                        .frame(width: 7, height: 7)
+
+                    Text("发现新版本 v\(u.availableVersion ?? "")")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(StudioPalette.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    Button("跳过此版本") {
+                        skipUpdate()
+                    }
+                    .buttonStyle(StudioFlatActionStyle())
+                    .fixedSize()
+
+                    Button("立即更新") {
+                        installUpdate()
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .fixedSize()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(StudioTone.accent.background)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(StudioTone.accent.border, lineWidth: 1.0)
+                )
+            } else {
+                oneLineBanner(
+                    tone: .accent,
+                    text: "\(u.statusText) (\(Int((u.progress * 100.0).rounded()))%)",
+                    buttonTitle: "查看详情",
+                    primary: false
+                ) {
                     model.settingsSection = .system
                     model.scrollTargetSection = .system
                     model.navMode = .settings

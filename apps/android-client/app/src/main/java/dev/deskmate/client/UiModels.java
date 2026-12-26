@@ -294,6 +294,12 @@ final class UiModels {
         String trackpadBackend = "unknown";
         long inputCapabilities;
         boolean audioActive;
+        double audioFillMs;
+        double audioTargetMs;
+        double audioRatePpm;
+        long audioUnderruns;
+        long audioTrims;
+        String audioMode = "未启用";
         String transport = "none";
         boolean lanIsUsbIp;
         String lanIp = "";
@@ -491,6 +497,12 @@ final class UiModels {
             snap.trackpadBackend = obj.optString("trackpadBackend", "unknown");
             snap.inputCapabilities = obj.optLong("inputCapabilities", 0L);
             snap.audioActive = obj.optBoolean("audioActive", false);
+            snap.audioFillMs = obj.optDouble("audioFillMs", 0.0);
+            snap.audioTargetMs = obj.optDouble("audioTargetMs", 0.0);
+            snap.audioRatePpm = obj.optDouble("audioRatePpm", 0.0);
+            snap.audioUnderruns = obj.optLong("audioUnderruns", 0L);
+            snap.audioTrims = obj.optLong("audioTrims", 0L);
+            snap.audioMode = obj.optString("audioMode", "未启用");
             snap.transport = obj.optString("transport", "none");
             snap.lanIsUsbIp = obj.optBoolean("lanIsUsbIp", false);
             snap.lanIp = obj.optString("lanIp", "");

@@ -154,15 +154,29 @@ public struct ResolvedMultiFingerPolicy: Equatable {
     ) -> ResolvedMultiFingerPolicy {
         switch mode {
         case .auto:
-            if preferences.prefersFourFingerSystemGestures {
-                return ResolvedMultiFingerPolicy(
-                    systemGestureFingers: [4],
-                    threeFingerDragEnabled: true
-                )
+            var outMode: Int32 = DM_GESTURE_MODE_THREE_OR_FOUR
+            var outThreeFingerDrag: UInt8 = 0
+            dm_gesture_resolve_mac_auto(
+                preferences.threeFingerDrag ? 1 : 0,
+                Int32(preferences.threeFingerVertSwipe),
+                Int32(preferences.fourFingerVertSwipe),
+                Int32(preferences.threeFingerHorizSwipe),
+                Int32(preferences.fourFingerHorizSwipe),
+                &outMode,
+                &outThreeFingerDrag
+            )
+            let fingers: Set<Int>
+            switch outMode {
+            case DM_GESTURE_MODE_FOUR_ONLY:
+                fingers = [4]
+            case DM_GESTURE_MODE_THREE_ONLY:
+                fingers = [3]
+            default:
+                fingers = [3, 4]
             }
             return ResolvedMultiFingerPolicy(
-                systemGestureFingers: [3, 4],
-                threeFingerDragEnabled: false
+                systemGestureFingers: fingers,
+                threeFingerDragEnabled: outThreeFingerDrag != 0
             )
         case .threeFingers:
             return ResolvedMultiFingerPolicy(
@@ -415,16 +429,7 @@ public final class MultiFingerGestureRouter {
 
     private let preferencesProvider: MacTrackpadPreferencesProvider
     private let executor: MacSystemGestureExecutor
-
-    private var tracking = false
-    private var cooldownUntilZero = false
-    private var threeFingerDragActive = false
-    private var stabilizationStart: TimeInterval = 0
-    private var peakFingerCount = 0
-    private var startX: Double = 0
-    private var startY: Double = 0
-    private var lastX: Double = 0
-    private var lastY: Double = 0
+    private var routerHandle: OpaquePointer?
 
     public init(
         mode: MultiFingerGestureMode = .auto,
@@ -440,11 +445,38 @@ public final class MultiFingerGestureRouter {
         self.stabilizationWindowSeconds = stabilizationWindowSeconds
         self.swipeThreshold = swipeThreshold
         self.dragDeadzone = dragDeadzone
+        var cfg = Self.makeGestureConfig(
+            policy: ResolvedMultiFingerPolicy.resolve(
+                mode: mode,
+                preferences: preferencesProvider.currentPreferences()
+            ),
+            stabilizationWindowSeconds: stabilizationWindowSeconds,
+            swipeThreshold: swipeThreshold,
+            dragDeadzone: dragDeadzone
+        )
+        self.routerHandle = dm_gesture_router_create(&cfg)
     }
 
-    public var isThreeFingerDragActive: Bool { threeFingerDragActive }
-    public var isInCooldown: Bool { cooldownUntilZero }
-    public var isActive: Bool { tracking || threeFingerDragActive }
+    deinit {
+        if let routerHandle {
+            dm_gesture_router_destroy(routerHandle)
+        }
+    }
+
+    public var isThreeFingerDragActive: Bool {
+        guard let routerHandle else { return false }
+        return dm_gesture_router_is_dragging(routerHandle) != 0
+    }
+
+    public var isInCooldown: Bool {
+        guard let routerHandle else { return false }
+        return dm_gesture_router_is_cooldown(routerHandle) != 0
+    }
+
+    public var isActive: Bool {
+        guard let routerHandle else { return false }
+        return dm_gesture_router_is_active(routerHandle) != 0
+    }
 
     public func resolvedPolicy() -> ResolvedMultiFingerPolicy {
         ResolvedMultiFingerPolicy.resolve(
@@ -453,21 +485,77 @@ public final class MultiFingerGestureRouter {
         )
     }
 
+    func currentGestureConfig() -> DmGestureConfig {
+        Self.makeGestureConfig(
+            policy: resolvedPolicy(),
+            stabilizationWindowSeconds: stabilizationWindowSeconds,
+            swipeThreshold: swipeThreshold,
+            dragDeadzone: dragDeadzone
+        )
+    }
+
+    func executeShortcutCode(_ shortcut: Int32) -> MacSystemGestureAction? {
+        guard let action = Self.macAction(forShortcut: shortcut) else { return nil }
+        executor.execute(action)
+        return action
+    }
+
+    static func macAction(forShortcut shortcut: Int32) -> MacSystemGestureAction? {
+        switch shortcut {
+        case DM_GESTURE_SHORTCUT_OVERVIEW:
+            return .missionControl
+        case DM_GESTURE_SHORTCUT_EXPOSE_OR_DESKTOP:
+            return .appExpose
+        case DM_GESTURE_SHORTCUT_PREV_WORKSPACE:
+            return .spaceLeft
+        case DM_GESTURE_SHORTCUT_NEXT_WORKSPACE:
+            return .spaceRight
+        default:
+            return nil
+        }
+    }
+
+    private static func makeGestureConfig(
+        policy: ResolvedMultiFingerPolicy,
+        stabilizationWindowSeconds: TimeInterval,
+        swipeThreshold: Double,
+        dragDeadzone: Double
+    ) -> DmGestureConfig {
+        var cfg = dm_gesture_config_default()
+        if policy.systemGestureFingers == [3] {
+            cfg.mode = DM_GESTURE_MODE_THREE_ONLY
+        } else if policy.systemGestureFingers == [4] {
+            cfg.mode = DM_GESTURE_MODE_FOUR_ONLY
+        } else {
+            cfg.mode = DM_GESTURE_MODE_THREE_OR_FOUR
+        }
+        cfg.enable_three_finger_drag = policy.threeFingerDragEnabled ? 1 : 0
+        cfg.implicit_three_finger_drag_in_four_mode = 0
+        cfg.three_finger_alt_tab = 0
+        cfg.use_physical_mm = 0
+        cfg.invert_horizontal_swipe = 1
+        cfg.stabilize_three_finger_swipes = 1
+        cfg.reject_four_finger_into_cooldown = 1
+        cfg.stabilization_window_us = UInt64(max(0.0, stabilizationWindowSeconds * 1_000_000.0).rounded())
+        cfg.norm_swipe_threshold = swipeThreshold
+        cfg.norm_drag_start_threshold = dragDeadzone
+        cfg.norm_axis_dominance_ratio = 1.0
+        return cfg
+    }
+
     /// Resets internal gesture state. Returns true if a 3-finger drag was active
     /// and the caller should emit a leftMouseUp to avoid a stuck button.
     @discardableResult
     public func reset() -> Bool {
-        let wasDragging = threeFingerDragActive
-        tracking = false
-        cooldownUntilZero = false
-        threeFingerDragActive = false
-        stabilizationStart = 0
-        peakFingerCount = 0
-        startX = 0
-        startY = 0
-        lastX = 0
-        lastY = 0
-        return wasDragging
+        guard let routerHandle else { return false }
+        return dm_gesture_router_reset(routerHandle) != 0
+    }
+
+    public func shouldInterceptNativeTouch(fingerCount: Int) -> Bool {
+        guard let routerHandle else { return false }
+        var cfg = currentGestureConfig()
+        dm_gesture_router_set_config(routerHandle, &cfg)
+        return dm_gesture_router_should_intercept(routerHandle, Int32(fingerCount)) != 0
     }
 
     public func processFrame(
@@ -478,122 +566,46 @@ public final class MultiFingerGestureRouter {
         allowThreeFingerDrag: Bool,
         onBeforeSystemGesture: (() -> Void)? = nil
     ) -> MultiFingerGestureStepResult {
-        if contactCount <= 0 {
-            let wasDragging = reset()
-            return wasDragging ? .threeFingerDragEnd : .ignored
-        }
+        guard let routerHandle else { return .ignored }
+        var cfg = currentGestureConfig()
+        dm_gesture_router_set_config(routerHandle, &cfg)
 
-        if cooldownUntilZero {
+        let tsUs = UInt64(max(0.0, timestamp * 1_000_000.0).rounded())
+        var ev = DmGestureTouchEvent(
+            contact_count: Int32(contactCount),
+            allow_three_finger_drag: allowThreeFingerDrag ? 1 : 0,
+            suppressed: 0,
+            _reserved: (0, 0),
+            centroid_x: centroidX,
+            centroid_y: centroidY,
+            width_mm: 120.0,
+            height_mm: 72.0,
+            timestamp_us: tsUs
+        )
+        var action = DmGestureAction()
+        let count = dm_gesture_router_process_event(routerHandle, &ev, &action, 1)
+        guard count > 0 else { return .ignored }
+
+        switch action.kind {
+        case DM_GESTURE_ACTION_PENDING:
+            return .pendingStabilization
+        case DM_GESTURE_ACTION_COOLDOWN:
             return .cooldown
-        }
-
-        if contactCount < 3 {
-            if threeFingerDragActive {
-                threeFingerDragActive = false
-                tracking = false
-                cooldownUntilZero = true
-                return .threeFingerDragEnd
+        case DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN:
+            return .threeFingerDragBegin
+        case DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE:
+            return .threeFingerDragMove(dx: action.drag_dx_norm, dy: action.drag_dy_norm)
+        case DM_GESTURE_ACTION_THREE_FINGER_DRAG_END:
+            return .threeFingerDragEnd
+        case DM_GESTURE_ACTION_SHORTCUT:
+            guard let macAction = Self.macAction(forShortcut: action.shortcut) else {
+                return .cooldown
             }
-            if tracking {
-                tracking = false
-                peakFingerCount = 0
-                stabilizationStart = 0
-            }
+            onBeforeSystemGesture?()
+            executor.execute(macAction)
+            return .triggered(macAction)
+        default:
             return .ignored
         }
-
-        let policy = resolvedPolicy()
-
-        if threeFingerDragActive {
-            if contactCount == 3 {
-                let dx = centroidX - lastX
-                let dy = centroidY - lastY
-                lastX = centroidX
-                lastY = centroidY
-                return .threeFingerDragMove(dx: dx, dy: dy)
-            }
-            // A 4th finger landed after 3-finger drag was already committed:
-            // cleanly release the mouse button and enter cooldown to prevent stuck keys/buttons.
-            threeFingerDragActive = false
-            tracking = false
-            cooldownUntilZero = true
-            return .threeFingerDragEnd
-        }
-
-        if !tracking {
-            if contactCount >= 4 && !policy.allowsFourFingerGesture {
-                cooldownUntilZero = true
-                tracking = false
-                return .cooldown
-            }
-            tracking = true
-            stabilizationStart = timestamp
-            peakFingerCount = contactCount
-            startX = centroidX
-            startY = centroidY
-            lastX = centroidX
-            lastY = centroidY
-            if contactCount == 3 && policy.allowsFourFingerGesture {
-                return .pendingStabilization
-            }
-        } else if contactCount > peakFingerCount {
-            // Smoothly upgrade 3 -> 4 (or 5) fingers during stabilization without
-            // triggering 3-finger drag or 3-finger swipe prematurely.
-            peakFingerCount = contactCount
-            startX = centroidX
-            startY = centroidY
-            lastX = centroidX
-            lastY = centroidY
-            if contactCount >= 4 && !policy.allowsFourFingerGesture {
-                cooldownUntilZero = true
-                tracking = false
-                return .cooldown
-            }
-        }
-
-        if peakFingerCount == 3 && policy.allowsFourFingerGesture
-            && (timestamp - stabilizationStart) < stabilizationWindowSeconds {
-            lastX = centroidX
-            lastY = centroidY
-            return .pendingStabilization
-        }
-
-        let effectiveCount = peakFingerCount >= 4 ? 4 : 3
-
-        if effectiveCount == 3 && policy.threeFingerDragEnabled && allowThreeFingerDrag {
-            let dist = hypot(centroidX - startX, centroidY - startY)
-            if dist >= dragDeadzone {
-                threeFingerDragActive = true
-                lastX = centroidX
-                lastY = centroidY
-                return .threeFingerDragBegin
-            }
-            lastX = centroidX
-            lastY = centroidY
-            return .pendingStabilization
-        }
-
-        if policy.systemGestureFingers.contains(effectiveCount) {
-            let dx = centroidX - startX
-            let dy = centroidY - startY
-            lastX = centroidX
-            lastY = centroidY
-            if max(abs(dx), abs(dy)) >= swipeThreshold {
-                let action: MacSystemGestureAction
-                if abs(dy) >= abs(dx) {
-                    action = dy < 0 ? .missionControl : .appExpose
-                } else {
-                    action = dx > 0 ? .spaceLeft : .spaceRight
-                }
-                onBeforeSystemGesture?()
-                executor.execute(action)
-                cooldownUntilZero = true
-                tracking = false
-                return .triggered(action)
-            }
-            return .pendingStabilization
-        }
-
-        return .ignored
     }
 }

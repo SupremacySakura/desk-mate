@@ -148,7 +148,7 @@ private:
         platform::RecoveryRequestSource obs_source);
     void TriggerRuntimeMain10Fallback(const char *reason);
     void DrainVideo();
-    void DrainAudio();
+    void DrainAudio(platform::LanClientSession *lan_client = nullptr);
     void DrainMicControl();
     void DrainTouchBar();
     void DrainClipboard();
@@ -194,7 +194,9 @@ private:
     std::unique_ptr<AudioPlayer> audio_player_;
     std::chrono::steady_clock::time_point last_audio_frame_at_{};
     bool audio_active_ = false;
+    AudioDiagnostics audio_diag_{};
     std::atomic<bool> audio_playback_enabled_{true};
+    std::atomic<bool> audio_is_lan_{false};
     MicCaptureState mic_{};
     std::atomic<bool> mic_aec_enabled_{true};
     std::atomic<bool> has_pending_mic_uplink_{false};

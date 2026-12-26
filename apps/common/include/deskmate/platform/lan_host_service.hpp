@@ -360,6 +360,8 @@ struct LanLinkMetrics {
   std::uint32_t diag_video_stream_id{1};
   std::uint8_t diag_key_epoch{0};
   PrevStreamLanSummary prev_stream{};
+  bool udp_audio_active{false};
+  std::uint64_t udp_audio_sent{0};
 };
 
 // Formats observation-only UDP lifecycle & fallback diagnostics for Host logs
@@ -582,6 +584,14 @@ class LanUdpVideoSender {
       std::span<const std::uint8_t> annex_b_frame, std::uint64_t timestamp_us,
       bool is_keyframe, bool is_recovery_idr, std::uint64_t now_ns);
 
+  // Independent UDP audio channel ('D','A' wire format with 1-frame forward
+  // redundancy). Active only when both peers negotiated
+  // kLanVideoConfigFlagUdpAudio and the UDP socket is bound and healthy.
+  [[nodiscard]] bool udp_audio_active() const noexcept;
+  [[nodiscard]] bool send_audio_frame(
+      const deskmate::protocol::AudioFrame& frame, std::uint64_t timestamp_us,
+      std::uint64_t now_ns);
+
   [[nodiscard]] bool is_udp_bound() const noexcept;
   [[nodiscard]] bool is_fallback_tcp() const noexcept;
   [[nodiscard]] LanLinkMetrics metrics() const noexcept;
@@ -626,6 +636,7 @@ class LanUdpVideoSender {
 
   bool fallback_tcp_{false};
   bool udp_bound_{false};
+  bool udp_audio_negotiated_{false};
   bool local_udp_open_failed_{false};
   bool host_bind_timeout_latched_{false};
   bool late_bind_recorded_{false};
@@ -633,6 +644,14 @@ class LanUdpVideoSender {
   std::string bound_peer_ip_;
   std::uint16_t bound_peer_port_{0};
   std::optional<std::uint64_t> config_ack_ns_;
+
+  std::uint32_t audio_seq_{0};
+  bool has_prev_audio_{false};
+  std::uint8_t prev_audio_key_epoch_{0};
+  std::uint32_t prev_audio_seq_{0};
+  std::uint64_t prev_audio_ts_us_{0};
+  std::uint64_t prev_audio_sent_ns_{0};
+  deskmate::protocol::AudioFrame prev_audio_frame_{};
 
   LanLinkMetrics metrics_{};
 };

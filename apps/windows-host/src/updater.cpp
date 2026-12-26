@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -343,7 +344,7 @@ bool winhttp_get(
     const std::string& url_utf8,
     const std::function<bool(const std::uint8_t*, std::size_t, std::uint64_t)>&
         on_chunk,
-    std::string& error) {
+    std::string& error, bool no_cache = false) {
   const std::wstring url_w = utf8_to_wide(url_utf8);
   if (url_w.empty()) {
     error = "更新地址无效";
@@ -393,9 +394,11 @@ bool winhttp_get(
     return false;
   }
 
+  const DWORD request_flags =
+      WINHTTP_FLAG_SECURE | (no_cache ? WINHTTP_FLAG_REFRESH : 0UL);
   ScopedHInternet request(WinHttpOpenRequest(
       connect.handle, L"GET", path[0] != L'\0' ? path : L"/", nullptr,
-      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, request_flags));
   if (request.handle == nullptr) {
     error = "创建 HTTP 请求失败 (err=" + std::to_string(GetLastError()) + ")";
     return false;
@@ -405,7 +408,12 @@ bool winhttp_get(
   WinHttpSetOption(request.handle, WINHTTP_OPTION_REDIRECT_POLICY, &redir,
                    sizeof(redir));
 
-  if (!WinHttpSendRequest(request.handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+  const wchar_t* extra_headers =
+      no_cache ? L"Cache-Control: no-cache\r\nPragma: no-cache\r\n"
+               : WINHTTP_NO_ADDITIONAL_HEADERS;
+  const DWORD extra_headers_len =
+      no_cache ? static_cast<DWORD>(-1L) : 0UL;
+  if (!WinHttpSendRequest(request.handle, extra_headers, extra_headers_len,
                           WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
       !WinHttpReceiveResponse(request.handle, nullptr)) {
     error = "请求 GitHub 失败 (err=" + std::to_string(GetLastError()) + ")";
@@ -859,14 +867,209 @@ void write_utf8_file_best_effort(const std::filesystem::path& path,
 
 }  // namespace
 
+namespace {
+
+std::int64_t current_wall_epoch_seconds() noexcept {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+}  // namespace
+
+void UpdateCheckScheduler::reset(std::int64_t now_s) noexcept {
+  has_attempted_ = false;
+  startup_pending_ = true;
+  last_attempt_s_ = 0;
+  retry_count_ = 0;
+  next_check_s_ = now_s + kUpdateStartupDelaySeconds;
+}
+
+void UpdateCheckScheduler::set_auto_check_enabled(bool enabled,
+                                                  std::int64_t now_s) noexcept {
+  if (auto_check_enabled_ == enabled) {
+    return;
+  }
+  auto_check_enabled_ = enabled;
+  retry_count_ = 0;
+  if (enabled) {
+    if (!has_attempted_) {
+      startup_pending_ = false;
+      next_check_s_ = now_s;
+    } else {
+      next_check_s_ =
+          std::max(now_s, last_attempt_s_ + kUpdateMinThrottleIntervalSeconds);
+    }
+  }
+}
+
+void UpdateCheckScheduler::record_attempt(std::int64_t now_s) noexcept {
+  has_attempted_ = true;
+  startup_pending_ = false;
+  last_attempt_s_ = now_s;
+  next_check_s_ = now_s + kUpdatePeriodicIntervalSeconds;
+}
+
+void UpdateCheckScheduler::record_result(bool manual, bool succeeded,
+                                         std::int64_t now_s) noexcept {
+  has_attempted_ = true;
+  startup_pending_ = false;
+  last_attempt_s_ = now_s;
+  if (manual || succeeded) {
+    retry_count_ = 0;
+    next_check_s_ = now_s + kUpdatePeriodicIntervalSeconds;
+    return;
+  }
+  if (retry_count_ < kUpdateRetryBackoffSeconds.size()) {
+    next_check_s_ = now_s + kUpdateRetryBackoffSeconds[retry_count_];
+    ++retry_count_;
+  } else {
+    retry_count_ = 0;
+    next_check_s_ = now_s + kUpdatePeriodicIntervalSeconds;
+  }
+}
+
+bool UpdateCheckScheduler::should_check_on_wake(
+    std::int64_t now_s) const noexcept {
+  if (!auto_check_enabled_) {
+    return false;
+  }
+  if (!has_attempted_) {
+    return !startup_pending_ || now_s >= next_check_s_;
+  }
+  if (now_s < last_attempt_s_) {
+    return false;
+  }
+  return (now_s - last_attempt_s_) >= kUpdateMinThrottleIntervalSeconds;
+}
+
+bool UpdateCheckScheduler::should_check_on_window_shown(
+    std::int64_t now_s) const noexcept {
+  return should_check_on_wake(now_s);
+}
+
+std::int64_t UpdateCheckScheduler::next_wait_seconds(
+    std::int64_t now_s) const noexcept {
+  if (!auto_check_enabled_) {
+    return -1;
+  }
+  if (next_check_s_ <= now_s) {
+    return 0;
+  }
+  return next_check_s_ - now_s;
+}
+
+bool UpdateCheckScheduler::is_due(std::int64_t now_s) const noexcept {
+  return auto_check_enabled_ && now_s >= next_check_s_;
+}
+
+bool should_suppress_update_for_skip(std::string_view candidate_version,
+                                     std::string_view skipped_version,
+                                     bool manual) {
+  if (manual || candidate_version.empty() || skipped_version.empty()) {
+    return false;
+  }
+  return !deskmate::platform::is_newer_version(candidate_version,
+                                               skipped_version);
+}
+
+bool should_emit_update_notification(const UpdateUiState& state,
+                                     std::string_view last_notified_version) {
+  if (state.phase != UpdatePhase::Available || state.is_skipped ||
+      state.available_version.empty()) {
+    return false;
+  }
+  if (last_notified_version.empty()) {
+    return true;
+  }
+  return deskmate::platform::is_newer_version(state.available_version,
+                                              last_notified_version);
+}
+
+std::string format_update_last_checked_text(std::int64_t last_checked_epoch_s,
+                                            std::int64_t now_epoch_s) {
+  if (last_checked_epoch_s <= 0) {
+    return {};
+  }
+  const std::int64_t now =
+      now_epoch_s > 0 ? now_epoch_s : current_wall_epoch_seconds();
+  const std::int64_t diff = std::max<std::int64_t>(0, now - last_checked_epoch_s);
+  if (diff < 60) {
+    return "上次检查：刚刚";
+  }
+  if (diff < 3600) {
+    return "上次检查：" + std::to_string(diff / 60) + " 分钟前";
+  }
+  if (diff < 86400) {
+    return "上次检查：" + std::to_string(diff / 3600) + " 小时前";
+  }
+  if (diff < 86400 * 30) {
+    return "上次检查：" + std::to_string(diff / 86400) + " 天前";
+  }
+  const std::time_t t = static_cast<std::time_t>(last_checked_epoch_s);
+  std::tm tm_val{};
+#ifdef _WIN32
+  localtime_s(&tm_val, &t);
+#else
+  localtime_r(&t, &tm_val);
+#endif
+  char buf[32]{};
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d", tm_val.tm_year + 1900,
+                tm_val.tm_mon + 1, tm_val.tm_mday);
+  return std::string("上次检查：") + buf;
+}
+
 struct UpdateManager::Impl {
   mutable std::mutex mutex;
   UpdateUiState state;
+  UpdateManagerCallbacks callbacks;
   std::string pending_url;
   std::string pending_sha256;
   std::uint64_t pending_size{0};
   std::string pending_signature;
   std::atomic<bool> destroyed{false};
+
+  void notify_state_change() const {
+    std::function<void()> cb;
+    {
+      std::lock_guard lock(mutex);
+      if (destroyed.load(std::memory_order_acquire)) {
+        return;
+      }
+      cb = callbacks.on_state_change;
+    }
+    if (cb) {
+      cb();
+    }
+  }
+
+  void notify_check_completed(bool manual, bool succeeded) const {
+    std::function<void(bool, bool)> cb;
+    {
+      std::lock_guard lock(mutex);
+      if (destroyed.load(std::memory_order_acquire)) {
+        return;
+      }
+      cb = callbacks.on_check_completed;
+    }
+    if (cb) {
+      cb(manual, succeeded);
+    }
+  }
+
+  void notify_skipped_cleared() const {
+    std::function<void()> cb;
+    {
+      std::lock_guard lock(mutex);
+      if (destroyed.load(std::memory_order_acquire)) {
+        return;
+      }
+      cb = callbacks.on_skipped_version_cleared;
+    }
+    if (cb) {
+      cb();
+    }
+  }
 };
 
 UpdateManager::UpdateManager() : impl_(std::make_shared<Impl>()) {}
@@ -874,6 +1077,8 @@ UpdateManager::UpdateManager() : impl_(std::make_shared<Impl>()) {}
 UpdateManager::~UpdateManager() {
   if (impl_ != nullptr) {
     impl_->destroyed.store(true, std::memory_order_release);
+    std::lock_guard lock(impl_->mutex);
+    impl_->callbacks = {};
   }
 }
 
@@ -884,14 +1089,57 @@ void UpdateManager::set_preferences(bool auto_check,
   impl_->state.mirror_prefix = std::move(mirror_prefix);
 }
 
+void UpdateManager::set_skip_and_notification_state(
+    std::string skipped_version, std::string last_notified_version) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->state.skipped_version = std::move(skipped_version);
+  impl_->state.last_notified_version = std::move(last_notified_version);
+  if (impl_->state.phase == UpdatePhase::Available &&
+      !impl_->state.available_version.empty()) {
+    impl_->state.is_skipped = should_suppress_update_for_skip(
+        impl_->state.available_version, impl_->state.skipped_version, false);
+  }
+}
+
+void UpdateManager::set_last_notified_version(std::string version) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->state.last_notified_version = std::move(version);
+}
+
+void UpdateManager::set_callbacks(UpdateManagerCallbacks callbacks) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->callbacks = std::move(callbacks);
+}
+
 UpdateUiState UpdateManager::snapshot() const {
   std::lock_guard lock(impl_->mutex);
-  return impl_->state;
+  UpdateUiState copy = impl_->state;
+  copy.last_checked_text =
+      format_update_last_checked_text(copy.last_checked_epoch_s);
+  return copy;
+}
+
+std::string UpdateManager::skip_available_update() {
+  std::string skipped;
+  {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->state.phase != UpdatePhase::Available ||
+        impl_->state.available_version.empty()) {
+      return {};
+    }
+    impl_->state.skipped_version = impl_->state.available_version;
+    impl_->state.is_skipped = true;
+    impl_->state.status_text = "已跳过 v" + impl_->state.available_version;
+    skipped = impl_->state.skipped_version;
+  }
+  impl_->notify_state_change();
+  return skipped;
 }
 
 void UpdateManager::check_for_updates(bool manual) {
   auto impl = impl_;
   std::string mirror;
+  std::string current_skipped;
   {
     std::lock_guard lock(impl->mutex);
     if (impl->destroyed.load(std::memory_order_acquire) ||
@@ -905,23 +1153,31 @@ void UpdateManager::check_for_updates(bool manual) {
     impl->state.error_message.clear();
     impl->state.status_text = "正在从 GitHub 检查最新版本...";
     mirror = impl->state.mirror_prefix;
+    current_skipped = impl->state.skipped_version;
   }
+  impl->notify_state_change();
 
-  std::thread([impl = std::move(impl), manual, mirror]() {
+  std::thread([impl = std::move(impl), manual, mirror, current_skipped]() {
 #ifndef _WIN32
     (void)mirror;
-    std::lock_guard lock(impl->mutex);
-    if (impl->destroyed.load(std::memory_order_acquire)) {
-      return;
+    (void)current_skipped;
+    {
+      std::lock_guard lock(impl->mutex);
+      if (impl->destroyed.load(std::memory_order_acquire)) {
+        return;
+      }
+      impl->state.last_checked_epoch_s = current_wall_epoch_seconds();
+      if (!manual) {
+        impl->state.phase = UpdatePhase::Idle;
+        impl->state.status_text = "点击检查更新以获取最新版本";
+      } else {
+        impl->state.phase = UpdatePhase::UpToDate;
+        impl->state.status_text =
+            std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
+      }
     }
-    if (!manual) {
-      impl->state.phase = UpdatePhase::Idle;
-      impl->state.status_text = "点击检查更新以获取最新版本";
-    } else {
-      impl->state.phase = UpdatePhase::UpToDate;
-      impl->state.status_text =
-          std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
-    }
+    impl->notify_check_completed(manual, true);
+    impl->notify_state_change();
 #else
     if (impl->destroyed.load(std::memory_order_acquire)) {
       return;
@@ -945,22 +1201,26 @@ void UpdateManager::check_for_updates(bool manual) {
           body.append(reinterpret_cast<const char*>(data), len);
           return true;
         },
-        err);
+        err, /*no_cache=*/true);
 
     if (impl->destroyed.load(std::memory_order_acquire)) {
       return;
     }
     if (!ok) {
-      std::lock_guard lock(impl->mutex);
-      if (!manual && impl->state.phase == UpdatePhase::Checking) {
-        impl->state.phase = UpdatePhase::Idle;
-        impl->state.status_text = "自动检查失败，可稍后手动重试";
-        impl->state.error_message.clear();
-      } else {
-        impl->state.phase = UpdatePhase::Failed;
-        impl->state.status_text = "检查更新失败";
-        impl->state.error_message = err;
+      {
+        std::lock_guard lock(impl->mutex);
+        if (!manual && impl->state.phase == UpdatePhase::Checking) {
+          impl->state.phase = UpdatePhase::Idle;
+          impl->state.status_text = "自动检查失败，将自动重试";
+          impl->state.error_message.clear();
+        } else {
+          impl->state.phase = UpdatePhase::Failed;
+          impl->state.status_text = "检查更新失败";
+          impl->state.error_message = err;
+        }
       }
+      impl->notify_check_completed(manual, false);
+      impl->notify_state_change();
       return;
     }
 
@@ -968,45 +1228,69 @@ void UpdateManager::check_for_updates(bool manual) {
     std::string parse_err;
     if (!deskmate::platform::parse_update_manifest(body, kWindowsPlatformKey,
                                                    manifest, parse_err)) {
-      std::lock_guard lock(impl->mutex);
-      impl->state.phase = manual ? UpdatePhase::Failed : UpdatePhase::Idle;
-      impl->state.status_text = manual ? "解析更新清单失败" : "点击检查更新以获取最新版本";
-      impl->state.error_message = manual ? parse_err : std::string{};
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = manual ? UpdatePhase::Failed : UpdatePhase::Idle;
+        impl->state.status_text =
+            manual ? "解析更新清单失败" : "点击检查更新以获取最新版本";
+        impl->state.error_message = manual ? parse_err : std::string{};
+      }
+      impl->notify_check_completed(manual, false);
+      impl->notify_state_change();
       return;
     }
 
+    const std::int64_t checked_at = current_wall_epoch_seconds();
+
     if (!deskmate::platform::is_newer_version(manifest.version,
                                               kWindowsHostVersion)) {
-      std::lock_guard lock(impl->mutex);
-      impl->pending_url.clear();
-      impl->pending_sha256.clear();
-      impl->pending_size = 0;
-      impl->pending_signature.clear();
-      impl->state.phase = UpdatePhase::UpToDate;
-      impl->state.available_version.clear();
-      impl->state.release_notes.clear();
-      impl->state.status_text =
-          std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
-      impl->state.error_message.clear();
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->pending_url.clear();
+        impl->pending_sha256.clear();
+        impl->pending_size = 0;
+        impl->pending_signature.clear();
+        impl->state.phase = UpdatePhase::UpToDate;
+        impl->state.available_version.clear();
+        impl->state.release_notes.clear();
+        impl->state.is_skipped = false;
+        impl->state.last_checked_epoch_s = checked_at;
+        impl->state.status_text =
+            std::string("已是最新版本 (v") + kWindowsHostVersion + ")";
+        impl->state.error_message.clear();
+      }
+      impl->notify_check_completed(manual, true);
+      impl->notify_state_change();
       return;
     }
 
     if (!manifest.artifact.has_value()) {
-      std::lock_guard lock(impl->mutex);
-      impl->state.phase = UpdatePhase::UpToDate;
-      impl->state.available_version = manifest.version;
-      impl->state.status_text =
-          "发现 v" + manifest.version + "，但暂未包含 windows-x64 安装包";
-      impl->state.error_message.clear();
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = UpdatePhase::UpToDate;
+        impl->state.available_version = manifest.version;
+        impl->state.is_skipped = false;
+        impl->state.last_checked_epoch_s = checked_at;
+        impl->state.status_text =
+            "发现 v" + manifest.version + "，但暂未包含 windows-x64 安装包";
+        impl->state.error_message.clear();
+      }
+      impl->notify_check_completed(manual, true);
+      impl->notify_state_change();
       return;
     }
 
     if (!deskmate::platform::verify_artifact_signature(
             manifest.version, kWindowsPlatformKey, *manifest.artifact)) {
-      std::lock_guard lock(impl->mutex);
-      impl->state.phase = UpdatePhase::Failed;
-      impl->state.status_text = "更新清单签名校验失败";
-      impl->state.error_message = "Ed25519 数字签名校验不通过，已拒绝此更新";
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = UpdatePhase::Failed;
+        impl->state.last_checked_epoch_s = checked_at;
+        impl->state.status_text = "更新清单签名校验失败";
+        impl->state.error_message = "Ed25519 数字签名校验不通过，已拒绝此更新";
+      }
+      impl->notify_check_completed(manual, false);
+      impl->notify_state_change();
       return;
     }
 
@@ -1016,20 +1300,41 @@ void UpdateManager::check_for_updates(bool manual) {
             ? manifest.release_url
             : std::string(deskmate::platform::kDefaultReleasesUrl);
 
-    std::lock_guard lock(impl->mutex);
-    impl->pending_url = manifest.artifact->url;
-    impl->pending_sha256 = manifest.artifact->sha256;
-    impl->pending_size = manifest.artifact->size;
-    impl->pending_signature = manifest.artifact->signature;
-    impl->state.phase = UpdatePhase::Available;
-    impl->state.available_version = manifest.version;
-    impl->state.release_notes = manifest.notes;
-    impl->state.release_url = safe_release_url;
-    impl->state.downloaded_bytes = 0;
-    impl->state.total_bytes = manifest.artifact->size;
-    impl->state.progress = 0.0;
-    impl->state.status_text = "发现新版本 v" + manifest.version;
-    impl->state.error_message.clear();
+    bool cleared_skip = false;
+    {
+      std::lock_guard lock(impl->mutex);
+      const std::string& active_skip = impl->state.skipped_version;
+      if (!active_skip.empty() &&
+          deskmate::platform::is_newer_version(manifest.version, active_skip)) {
+        impl->state.skipped_version.clear();
+        cleared_skip = true;
+      }
+      const bool suppressed = should_suppress_update_for_skip(
+          manifest.version, impl->state.skipped_version, manual);
+
+      impl->pending_url = manifest.artifact->url;
+      impl->pending_sha256 = manifest.artifact->sha256;
+      impl->pending_size = manifest.artifact->size;
+      impl->pending_signature = manifest.artifact->signature;
+      impl->state.phase = UpdatePhase::Available;
+      impl->state.available_version = manifest.version;
+      impl->state.release_notes = manifest.notes;
+      impl->state.release_url = safe_release_url;
+      impl->state.is_skipped = suppressed;
+      impl->state.last_checked_epoch_s = checked_at;
+      impl->state.downloaded_bytes = 0;
+      impl->state.total_bytes = manifest.artifact->size;
+      impl->state.progress = 0.0;
+      impl->state.status_text =
+          suppressed ? ("已跳过 v" + manifest.version)
+                     : ("发现新版本 v" + manifest.version);
+      impl->state.error_message.clear();
+    }
+    if (cleared_skip) {
+      impl->notify_skipped_cleared();
+    }
+    impl->notify_check_completed(manual, true);
+    impl->notify_state_change();
 #endif
   }).detach();
 }
@@ -1066,6 +1371,7 @@ void UpdateManager::download_and_install(
     impl->state.error_message.clear();
     impl->state.status_text = "正在下载 v" + version + "...";
   }
+  impl->notify_state_change();
 
   std::thread([impl = std::move(impl), version, raw_url, expected_sha,
                expected_size, signature, mirror,
@@ -1095,10 +1401,13 @@ void UpdateManager::download_and_install(
     const auto fail_with = [&](const std::string& msg) {
       std::error_code rm_ec;
       std::filesystem::remove_all(work_dir, rm_ec);
-      std::lock_guard lock(impl->mutex);
-      impl->state.phase = UpdatePhase::Failed;
-      impl->state.status_text = "安装更新失败";
-      impl->state.error_message = msg;
+      {
+        std::lock_guard lock(impl->mutex);
+        impl->state.phase = UpdatePhase::Failed;
+        impl->state.status_text = "安装更新失败";
+        impl->state.error_message = msg;
+      }
+      impl->notify_state_change();
     };
 
     const std::filesystem::path zip_path = work_dir / L"update.zip";
@@ -1151,7 +1460,7 @@ void UpdateManager::download_and_install(
           }
           return true;
         },
-        err);
+        err, /*no_cache=*/false);
     out_file.close();
     if (!dl_ok || impl->destroyed.load(std::memory_order_acquire)) {
       if (impl->destroyed.load(std::memory_order_acquire)) {
@@ -1170,6 +1479,7 @@ void UpdateManager::download_and_install(
       impl->state.downloaded_bytes = written;
       impl->state.status_text = "正在校验 SHA-256 与 Ed25519 签名...";
     }
+    impl->notify_state_change();
 
     std::array<std::uint8_t, 32> actual_hash{};
     std::uint64_t actual_size = 0;
@@ -1200,6 +1510,7 @@ void UpdateManager::download_and_install(
       impl->state.phase = UpdatePhase::Installing;
       impl->state.status_text = "正在解压并原地替换程序...";
     }
+    impl->notify_state_change();
 
     const std::filesystem::path extract_dir = work_dir / L"extracted";
     if (!extract_zip_archive(zip_path, extract_dir, err)) {
@@ -1341,6 +1652,7 @@ void UpdateManager::download_and_install(
       impl->state.status_text = "正在重启进入新版本...";
       impl->state.restart_requested = true;
     }
+    impl->notify_state_change();
 #endif
   }).detach();
 }

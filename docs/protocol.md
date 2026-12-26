@@ -222,7 +222,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 | `type` | 名称 | 支持状态 |
 | ---: | --- | --- |
 | `0x01` | Video | 支持；允许分片 |
-| `0x02` | Audio | 支持；不可分片，Session 级消息（`video_stream_id = 0`），8 字节小端音频头（`codec=1 PcmS16Le`、`channels`、`flags`、`sample_rate_hz`）+ PCM 数据（下行默认 48 kHz / 2ch / S16LE，`flags = 0`；上行麦克风默认 48 kHz / 1ch / S16LE，`flags` 置位 `kAudioFlagUplinkMic = 0x0001`，有效标志掩码 `kAudioFlagValidMask = 0x0001`） |
+| `0x02` | Audio | 支持；不可分片，Session 级消息（`video_stream_id = 0`），8 字节小端音频头（`codec=1 PcmS16Le`、`channels`、`flags`、`sample_rate_hz`）+ PCM 数据（Host 下行采集默认 **5 ms / 240 帧 / 960 B**，48 kHz / 2ch / S16LE，`flags = 0`，完全兼容 V1 线缆格式；上行麦克风默认 48 kHz / 1ch / S16LE，`flags` 置位 `kAudioFlagUplinkMic = 0x0001`，有效标志掩码 `kAudioFlagValidMask = 0x0001`） |
 | `0x03` | Input | 支持；不可分片，需匹配非零 `video_stream_id` |
 | `0x04` | Control | 支持；不可分片 |
 | `0x05` | Clock | 支持；不可分片 |
@@ -251,7 +251,7 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `CLIPBOARD_SYNC=0x18`（纯 USB 跨端 UTF-8 文本剪贴板同步分片与 ACK 确认，见下文）、
 `MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
 `SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）、
-`LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
+`LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频/音频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04` 与 `kLanVideoConfigFlagUdpAudio = 0x08`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
 `LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
@@ -438,6 +438,28 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 - **均衡小矩阵、Wi-Fi 分片与 Auto FEC 保底**：每块数据片上限 `kMaxLanV2BlockDataShards = 32`，单帧最多 `kMaxLanV2BlocksPerFrame = 64` 块；默认 LAN 分片载荷为 `1260 B`（`kDefaultLanShardPayload`，Wi-Fi MTU 友好避免 IP 分片；WireGuard/Tailscale 保持 `1120 B`）。`LanFecPolicy` 在 `Auto` 模式下对 `k >= 2` 的 P 帧保底 `2` 片校验（对 `k >= 4` 的关键帧保底 `3` 片，否则 `2` 片）。
 - **在途缓冲、乱序宽限窗、纯 UDP 恢复 IDR 与超时平滑**：重组并发槽位 `kMaxInFlightLanVideoFrames = 8`，默认乱序重组宽限窗为 `12 ms`（`kDefaultLanReorderGraceUs = 12,000 us`），防止轻微 Wi-Fi 乱序触发误判丢帧与无效 IDR；120 Hz 帧过期下限为 `25–35 ms`（`clamp(3 × target_frame_interval_us, 25 ms, 35 ms)`）；发包 Pacing 在总分片 `>= 20`（`kLanPacingShardThreshold`）时按 `8` 片微突发（`kLanPacingBurstSize`）在最长 `750 us`（`kLanPacingMaxSpreadUs`）内摊开；ABR 在 `jitter > 25 ms`（或丢包/不可恢复帧超阈）连续 2 窗后按 `×0.85` 温和降档，连续 4 个健康窗口（约 1 秒）恢复 `+10%`。当 UDP 链路已绑定且健康时，Host 直接经纯 UDP+FEC 发送恢复 IDR 并调用 `HostSession::acknowledge_external_recovery_idr()` 确认；同时 `HostSession` 在 `Reconfiguring`、`Paused` 状态或针对已退役（retired）`video_stream_id` 时会静默忽略滞后的 `RequestIdr`，避免在模式/色彩切换期间误断开会话。
 - **多接口 USB-IP 发现响应（`DM_DISCOVER_RESP_V2`）**：UDP `19822` 广播发现单播响应载荷为 `DM_DISCOVER_RESP_V2 {"v":2,"id":...,"os":...,"name":...,"fp":...,"port":...}`，可选追加 `"usbIps":["<ipv4>",...]` 数组字段，列出主控端经私网校验并去重后的活跃 USB 共享网络接口 IP（空时省略以兼容旧版解析器；客户端收到非数组值时判定为非法响应）。
+
+### 局域网独立 UDP 音频通道（`0x1B` 扩展 · `'D','A'`）
+
+- **能力协商与回退**：双方通过 `LanVideoConfig (0x1B)` 的 `flags` 位 `kLanVideoConfigFlagUdpAudio = 0x08` 协商启用独立 UDP 音频通道；Host 仅在 UDP 套接字打开且健康时于 ACK 中回显 `0x08`。未置位 `0x08` 的旧对端或 TCP 回退链路继续自动走加密 TCP `MessageType::Audio (0x02)`，完全向后兼容。
+- **数据报线缆格式（`1004 B` / 5 ms，零 IP 分片）**：28 字节显式小端 `'D','A'`（`0x44 0x41`）头部（完整作为 ChaCha20-Poly1305 AEAD AAD）+ 16 字节 Poly1305 tag + 加密 PCM 载荷。默认 5 ms 48 kHz 立体声 S16LE PCM（`960 B`）整包仅 `1004 B`，严格低于 Tailscale（`1120 B`）与 Wi-Fi（`1260 B`）分片载荷上限，避免任何 IP 分片。头部偏移如下：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `magic` | `0x44 0x41`（`DA`） |
+| 2 | `version` | `uint8`，当前为 `1` |
+| 3 | `flags` | `uint8`，`kLanUdpAudioFlagRedundant = 0x01`（其余位保留置 0） |
+| 4 | `key_epoch` | `uint8` |
+| 5 | `channels` | `uint8`，默认 `2` |
+| 6 | `reserved` | LE `uint16`，必须为 `0` |
+| 8 | `sample_rate_hz` | LE `uint32`，默认 `48000` |
+| 12 | `seq` | LE `uint32`，单调递增音频包序号 |
+| 16 | `timestamp_us` | LE `uint64` |
+| 24 | `payload_bytes` | LE `uint16`，上限 `4088` |
+| 26 | `reserved2` | LE `uint16`，必须为 `0` |
+
+- **正交 Nonce 域（数学隔离）**：12 字节 Nonce 为 `[0..3] session_nonce`、`[4..7] seq`、`[8] key_epoch`、`[9] is_redundant ? 1 : 0`、`[10..11] = 0x4000`。与 UDP 视频 v1（`0x0000`）和 v2（`0x8000..0x803F`）严格不相交，且同一 `seq` 的主包与冗余包 Nonce 唯一。
+- **1 帧前向冗余与乱序恢复**：当相邻发送间隔 `<= 50 ms`（`kLanUdpAudioRedundancyMaxGapNs`）时，Host 在发送主包 `seq = N` 的同时补发一帧 `seq = N - 1` 的冗余数据报（置位 `kLanUdpAudioFlagRedundant = 0x01`）。接收端 `LanUdpAudioReceiver` 执行解密鉴权、去重与 1 槽位有界乱序重组（`12 ms` 超时刷出 `kLanUdpAudioReorderTimeoutNs`），单包丢失可在 5 ms 后无感恢复，且连续丢包时不卡死阻塞。
 
 ## Golden vectors
 

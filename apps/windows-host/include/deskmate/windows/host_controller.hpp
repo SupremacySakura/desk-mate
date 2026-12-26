@@ -113,6 +113,8 @@ class HostController {
   void handle_host_event(deskmate::protocol::HostEvent event);
   void handle_screen_lock_changed(bool locked);
   void handle_system_resume();
+  void notify_system_resume();
+  void notify_window_shown();
 
   void set_lan_service_enabled(bool enabled);
   void set_lan_preferred_ip(const std::string& ip);
@@ -128,9 +130,12 @@ class HostController {
   void dismiss_usb_conflicts();
 
   void check_for_updates(bool manual = true);
+  void skip_available_update();
+  void mark_update_notified(const std::string& version);
   void install_available_update();
   void set_auto_check_updates(bool enabled);
   void set_update_mirror_prefix(const std::string& prefix);
+  void set_update_state_changed_callback(std::function<void()> callback);
   void set_ui_theme_mode(const std::string& mode);
   void set_ui_accent_preset(const std::string& preset);
   void set_ui_accent_custom_hex(const std::string& hex);
@@ -350,6 +355,10 @@ class HostController {
   void stop_capture_for_channel_locked(const std::shared_ptr<LinkChannel>& ch);
   void sync_audio_capture();
   void stop_audio_capture();
+  void start_spectrum_worker();
+  void stop_spectrum_worker();
+  void enqueue_spectrum_pcm(const std::uint8_t* pcm_data,
+                            std::size_t byte_count);
   void restart_all_captures();
   void refresh_active_captures_after_resume(const char* source);
   struct PreparingDisplayLayout {
@@ -385,6 +394,11 @@ class HostController {
       std::string_view removed_message = {});
   void capture_snapback_before_destroy_unlocked(
       const std::shared_ptr<LinkChannel>& ch);
+  void start_update_scheduler();
+  void stop_update_scheduler();
+  void update_scheduler_loop();
+  void wake_update_scheduler(bool request_immediate_check = false);
+  void notify_update_ui_changed();
   void show_clipboard_toast(std::string text, bool is_warning = false);
   [[nodiscard]] std::shared_ptr<LibusbAoaDiscovery> snapshot_discovery() const;
   void append_log(const std::string& line);
@@ -407,6 +421,15 @@ class HostController {
   VirtualDisplayManager vdd_;
   WindowSnapbackManager window_snapback_;
   UpdateManager updater_;
+  std::mutex update_sched_mutex_;
+  std::condition_variable update_sched_cv_;
+  std::thread update_sched_thread_;
+  bool update_sched_stop_{false};
+  bool update_sched_wakeup_{false};
+  bool update_sched_immediate_{false};
+  UpdateCheckScheduler update_scheduler_;
+  std::mutex update_ui_cb_mutex_;
+  std::function<void()> update_ui_cb_;
   std::thread discovery_thread_;
   std::mutex discovery_mutex_;
   std::condition_variable discovery_cv_;
@@ -431,6 +454,13 @@ class HostController {
   bool audio_active_{false};
   std::string audio_error_;
   std::unique_ptr<AudioCapture> audio_capture_;
+  std::mutex spectrum_lifecycle_mutex_;
+  std::mutex spectrum_mutex_;
+  std::condition_variable spectrum_cv_;
+  std::thread spectrum_thread_;
+  bool spectrum_stop_{false};
+  bool spectrum_has_data_{false};
+  std::vector<std::uint8_t> spectrum_pending_pcm_;
   VirtualMicOutput virtual_mic_;
   std::atomic<std::uint64_t> active_mic_link_id_{0};
   bool vbcable_installed_{false};

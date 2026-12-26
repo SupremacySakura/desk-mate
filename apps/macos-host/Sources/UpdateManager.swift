@@ -52,6 +52,130 @@ struct UpdateStateSnapshot: Equatable {
     var lastCheckedText: String = ""
     var autoCheckEnabled: Bool = true
     var mirrorPrefix: String = ""
+    var skippedVersion: String? = nil
+    var isUpdateSkipped: Bool = false
+    var retryAttempt: Int = 0
+    var nextRetryText: String = ""
+
+    var hasVisibleUpdate: Bool {
+        (phase == .available && !isUpdateSkipped) ||
+            phase == .downloading ||
+            phase == .verifying ||
+            phase == .installing
+    }
+
+    var hasActionableAvailableUpdate: Bool {
+        phase == .available && !isUpdateSkipped
+    }
+}
+
+struct UpdateCheckScheduler: Equatable {
+    static let startupDelaySeconds: TimeInterval = 4.0
+    static let periodicIntervalSeconds: TimeInterval = 7200.0
+    static let eventThrottleSeconds: TimeInterval = 1800.0
+    static let retryBackoffSeconds: [TimeInterval] = [30.0, 120.0, 600.0]
+
+    private(set) var lastAttemptAt: TimeInterval? = nil
+    private(set) var lastSuccessAt: TimeInterval? = nil
+    private(set) var consecutiveAutoFailures: Int = 0
+    private(set) var nextRetryAt: TimeInterval? = nil
+
+    mutating func markCheckStarted(at now: TimeInterval, manual: Bool) {
+        lastAttemptAt = now
+        if manual {
+            consecutiveAutoFailures = 0
+            nextRetryAt = nil
+        }
+    }
+
+    mutating func markCheckSucceeded(at now: TimeInterval) {
+        lastSuccessAt = now
+        consecutiveAutoFailures = 0
+        nextRetryAt = nil
+    }
+
+    @discardableResult
+    mutating func markAutoCheckFailed(at now: TimeInterval) -> TimeInterval? {
+        guard consecutiveAutoFailures < Self.retryBackoffSeconds.count else {
+            nextRetryAt = nil
+            return nil
+        }
+        let delay = Self.retryBackoffSeconds[consecutiveAutoFailures]
+        consecutiveAutoFailures += 1
+        nextRetryAt = now + delay
+        return delay
+    }
+
+    mutating func clearRetry() {
+        consecutiveAutoFailures = 0
+        nextRetryAt = nil
+    }
+
+    func shouldRunEventTriggeredCheck(now: TimeInterval, autoCheckEnabled: Bool) -> Bool {
+        guard autoCheckEnabled else { return false }
+        guard let last = lastAttemptAt ?? lastSuccessAt else { return true }
+        return (now - last) >= Self.eventThrottleSeconds
+    }
+
+    func shouldRunPeriodicCheck(now: TimeInterval, autoCheckEnabled: Bool) -> Bool {
+        guard autoCheckEnabled else { return false }
+        guard let last = lastAttemptAt ?? lastSuccessAt else { return true }
+        return (now - last) >= Self.periodicIntervalSeconds
+    }
+
+    func isRetryDue(now: TimeInterval, autoCheckEnabled: Bool) -> Bool {
+        guard autoCheckEnabled, let retryAt = nextRetryAt else { return false }
+        return now >= retryAt
+    }
+}
+
+enum UpdateVersionPolicy {
+    static func shouldClearSkippedVersion(
+        candidateVersion: String,
+        skippedVersion: String?
+    ) -> Bool {
+        guard let skipped = skippedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !skipped.isEmpty else {
+            return false
+        }
+        if let cand = ParsedSemVer(candidateVersion), let skip = ParsedSemVer(skipped) {
+            return cand > skip
+        }
+        return false
+    }
+
+    static func shouldSurfaceUpdate(
+        candidateVersion: String,
+        skippedVersion: String?,
+        manual: Bool
+    ) -> Bool {
+        if manual { return true }
+        guard let skipped = skippedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !skipped.isEmpty else {
+            return true
+        }
+        if let cand = ParsedSemVer(candidateVersion), let skip = ParsedSemVer(skipped) {
+            return cand > skip
+        }
+        return candidateVersion.trimmingCharacters(in: .whitespacesAndNewlines) != skipped
+    }
+
+    static func shouldSendOneShotNotification(
+        version: String,
+        lastNotifiedVersion: String?
+    ) -> Bool {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return lastNotifiedVersion?.trimmingCharacters(in: .whitespacesAndNewlines) != trimmed
+    }
+
+    static func formatRetryDelay(_ seconds: TimeInterval) -> String {
+        let rounded = Int(seconds.rounded())
+        if rounded >= 60 && rounded % 60 == 0 {
+            return "\(rounded / 60) 分钟后重试"
+        }
+        return "\(max(1, rounded)) 秒后重试"
+    }
 }
 
 struct ParsedSemVer: Comparable {
@@ -121,13 +245,18 @@ private struct DecodedManifest: Decodable {
 }
 
 final class UpdateManager: NSObject, URLSessionDownloadDelegate {
-    private static let autoCheckPref = "autoCheckUpdates"
-    private static let mirrorPrefixPref = "updateMirrorPrefix"
+    static let autoCheckPref = "autoCheckUpdates"
+    static let mirrorPrefixPref = "updateMirrorPrefix"
+    static let skippedVersionPref = "updateSkippedVersion"
+    static let lastNotifiedVersionPref = "updateLastNotifiedVersion"
 
     var onChange: ((UpdateStateSnapshot) -> Void)?
+    var onNewVersionToNotify: ((String, String) -> Void)?
 
+    private let defaults: UserDefaults
     private let lock = NSLock()
     private var state = UpdateStateSnapshot()
+    private var scheduler = UpdateCheckScheduler()
     private var latestArtifact: DecodedManifest.Artifact?
     private var downloadSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
@@ -135,18 +264,31 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var expectedDownloadLimit: UInt64 = UpdateConfig.maxArtifactBytes
     private var downloadCancelledForSize = false
     private var lastProgressPublish = Date.distantPast
+    private var startupWorkItem: DispatchWorkItem?
+    private var periodicTimer: Timer?
+    private var retryWorkItem: DispatchWorkItem?
+    private var lastNotifiedVersion: String?
 
-    override init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         super.init()
         let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.3.0"
         state.currentVersion = ver
-        if UserDefaults.standard.object(forKey: Self.autoCheckPref) != nil {
-            state.autoCheckEnabled = UserDefaults.standard.bool(forKey: Self.autoCheckPref)
+        if defaults.object(forKey: Self.autoCheckPref) != nil {
+            state.autoCheckEnabled = defaults.bool(forKey: Self.autoCheckPref)
         } else {
             state.autoCheckEnabled = true
         }
-        let savedMirror = UserDefaults.standard.string(forKey: Self.mirrorPrefixPref) ?? ""
+        let savedMirror = defaults.string(forKey: Self.mirrorPrefixPref) ?? ""
         state.mirrorPrefix = Self.isValidMirrorPrefix(savedMirror) ? savedMirror.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let savedSkipped = defaults.string(forKey: Self.skippedVersionPref)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.skippedVersion = (savedSkipped?.isEmpty == false) ? savedSkipped : nil
+        let savedNotified = defaults.string(forKey: Self.lastNotifiedVersionPref)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastNotifiedVersion = (savedNotified?.isEmpty == false) ? savedNotified : nil
+    }
+
+    deinit {
+        stopBackgroundScheduling()
     }
 
     func snapshot() -> UpdateStateSnapshot {
@@ -162,15 +304,188 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     }
 
     func setAutoCheckEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: Self.autoCheckPref)
-        mutateState { $0.autoCheckEnabled = enabled }
+        defaults.set(enabled, forKey: Self.autoCheckPref)
+        if !enabled {
+            cancelPendingRetry()
+            lock.lock()
+            scheduler.clearRetry()
+            lock.unlock()
+        }
+        mutateState {
+            $0.autoCheckEnabled = enabled
+            if !enabled {
+                $0.retryAttempt = 0
+                $0.nextRetryText = ""
+            }
+        }
     }
 
     func setMirrorPrefix(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let sanitized = (trimmed.isEmpty || Self.isValidMirrorPrefix(trimmed)) ? trimmed : ""
-        UserDefaults.standard.set(sanitized, forKey: Self.mirrorPrefixPref)
+        defaults.set(sanitized, forKey: Self.mirrorPrefixPref)
         mutateState { $0.mirrorPrefix = sanitized }
+    }
+
+    func skipAvailableVersion() {
+        var skipped: String?
+        mutateState {
+            guard $0.phase == .available,
+                  let version = $0.availableVersion,
+                  !version.isEmpty else {
+                return
+            }
+            skipped = version
+            $0.skippedVersion = version
+            $0.isUpdateSkipped = true
+            $0.statusText = "已跳过版本 v\(version)"
+        }
+        if let skipped {
+            defaults.set(skipped, forKey: Self.skippedVersionPref)
+        }
+    }
+
+    func clearSkippedVersion() {
+        defaults.removeObject(forKey: Self.skippedVersionPref)
+        mutateState {
+            $0.skippedVersion = nil
+            if $0.isUpdateSkipped {
+                $0.isUpdateSkipped = false
+                if $0.phase == .available, let version = $0.availableVersion {
+                    $0.statusText = "发现新版本 v\(version)"
+                }
+            }
+        }
+    }
+
+    func startBackgroundScheduling() {
+        stopBackgroundScheduling()
+        let startup = DispatchWorkItem { [weak self] in
+            guard let self, self.autoCheckEnabled else { return }
+            self.checkForUpdates(manual: false)
+        }
+        lock.lock()
+        startupWorkItem = startup
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + UpdateCheckScheduler.startupDelaySeconds,
+            execute: startup
+        )
+
+        let timer = Timer(
+            timeInterval: UpdateCheckScheduler.periodicIntervalSeconds,
+            repeats: true
+        ) { [weak self] _ in
+            guard let self else { return }
+            let now = Date().timeIntervalSinceReferenceDate
+            self.lock.lock()
+            let enabled = self.state.autoCheckEnabled
+            let due = self.scheduler.shouldRunPeriodicCheck(now: now, autoCheckEnabled: enabled)
+            self.lock.unlock()
+            if due {
+                self.checkForUpdates(manual: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lock.lock()
+        periodicTimer = timer
+        lock.unlock()
+    }
+
+    func stopBackgroundScheduling() {
+        lock.lock()
+        let startup = startupWorkItem
+        startupWorkItem = nil
+        let timer = periodicTimer
+        periodicTimer = nil
+        let retry = retryWorkItem
+        retryWorkItem = nil
+        lock.unlock()
+
+        startup?.cancel()
+        retry?.cancel()
+        timer?.invalidate()
+    }
+
+    func checkForUpdatesIfThrottled(reason: String, now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        lock.lock()
+        let enabled = state.autoCheckEnabled
+        let shouldRun = scheduler.shouldRunEventTriggeredCheck(now: now, autoCheckEnabled: enabled)
+        lock.unlock()
+        guard shouldRun else { return }
+        NSLog("DeskMate: running throttled auto update check (%@)", reason)
+        checkForUpdates(manual: false)
+    }
+
+    private func cancelPendingRetry() {
+        lock.lock()
+        let retry = retryWorkItem
+        retryWorkItem = nil
+        lock.unlock()
+        retry?.cancel()
+    }
+
+    private func scheduleRetry(after delay: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.autoCheckEnabled else { return }
+            self.clearRetryWorkItemReference()
+            self.checkForUpdates(manual: false)
+        }
+        lock.lock()
+        let previous = retryWorkItem
+        retryWorkItem = work
+        lock.unlock()
+        previous?.cancel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func clearRetryWorkItemReference() {
+        lock.lock()
+        retryWorkItem = nil
+        lock.unlock()
+    }
+
+    private func recordCheckSucceeded(at timestamp: TimeInterval) {
+        lock.lock()
+        scheduler.markCheckSucceeded(at: timestamp)
+        lock.unlock()
+    }
+
+    private func evaluateVersionPresentation(
+        version: String,
+        manual: Bool
+    ) -> (effectiveSkipped: String?, shouldClearSkipped: Bool, shouldSurface: Bool, shouldNotify: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        var effectiveSkipped = state.skippedVersion
+        let shouldClearSkipped = UpdateVersionPolicy.shouldClearSkippedVersion(
+            candidateVersion: version,
+            skippedVersion: effectiveSkipped
+        )
+        if shouldClearSkipped {
+            effectiveSkipped = nil
+        }
+        let shouldSurface = UpdateVersionPolicy.shouldSurfaceUpdate(
+            candidateVersion: version,
+            skippedVersion: effectiveSkipped,
+            manual: manual
+        )
+        var shouldNotify = false
+        if shouldSurface && UpdateVersionPolicy.shouldSendOneShotNotification(
+            version: version,
+            lastNotifiedVersion: lastNotifiedVersion
+        ) {
+            lastNotifiedVersion = version
+            shouldNotify = true
+        }
+        return (effectiveSkipped, shouldClearSkipped, shouldSurface, shouldNotify)
+    }
+
+    private func recordAutoCheckFailed(at timestamp: TimeInterval) -> (delay: TimeInterval?, attempt: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let retryDelay = scheduler.markAutoCheckFailed(at: timestamp)
+        return (retryDelay, scheduler.consecutiveAutoFailures)
     }
 
     private func setLatestArtifact(_ artifact: DecodedManifest.Artifact?) {
@@ -218,14 +533,27 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
 
     func checkForUpdates(manual: Bool) {
         let snap = snapshot()
+        if !manual && !snap.autoCheckEnabled {
+            return
+        }
         if snap.phase == .checking || snap.phase == .downloading ||
            snap.phase == .verifying || snap.phase == .installing {
             return
         }
 
+        let startedAt = Date().timeIntervalSinceReferenceDate
+        lock.lock()
+        scheduler.markCheckStarted(at: startedAt, manual: manual)
+        lock.unlock()
+        if manual {
+            cancelPendingRetry()
+        }
+
         mutateState {
             $0.phase = .checking
             $0.errorMessage = nil
+            $0.retryAttempt = manual ? 0 : $0.retryAttempt
+            $0.nextRetryText = manual ? "" : $0.nextRetryText
             $0.statusText = "正在从 GitHub 检查最新版本..."
         }
 
@@ -246,6 +574,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             guard let self else { return }
             do {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+                request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 request.setValue("DeskMate-macOS-Host/\(snap.currentVersion)", forHTTPHeaderField: "User-Agent")
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -269,6 +598,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 }
 
                 let checkedAt = Self.formatCurrentTime()
+                let succeededAt = Date().timeIntervalSinceReferenceDate
+                self.recordCheckSucceeded(at: succeededAt)
+                self.cancelPendingRetry()
 
                 guard candidateSemVer > currentSemVer else {
                     self.setLatestArtifact(nil)
@@ -276,6 +608,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                         $0.phase = .upToDate
                         $0.availableVersion = nil
                         $0.releaseNotes = ""
+                        $0.isUpdateSkipped = false
+                        $0.retryAttempt = 0
+                        $0.nextRetryText = ""
                         $0.lastCheckedText = checkedAt
                         $0.statusText = "已是最新版本 (v\($0.currentVersion))"
                         $0.errorMessage = nil
@@ -288,6 +623,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     self.mutateState {
                         $0.phase = .upToDate
                         $0.availableVersion = decoded.version
+                        $0.isUpdateSkipped = false
+                        $0.retryAttempt = 0
+                        $0.nextRetryText = ""
                         $0.lastCheckedText = checkedAt
                         $0.statusText = "发现 v\(decoded.version)，但暂未包含 \(UpdateConfig.platformKey) 更新包"
                         $0.errorMessage = nil
@@ -313,30 +651,79 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 let relURL = Self.sanitizeReleaseURL(decoded.release_url)
                 self.setLatestArtifact(artifact)
 
+                let notesText = decoded.notes ?? ""
+                let decision = self.evaluateVersionPresentation(version: decoded.version, manual: manual)
+                let effectiveSkipped = decision.effectiveSkipped
+                let shouldClearSkipped = decision.shouldClearSkipped
+                let shouldSurface = decision.shouldSurface
+                let shouldNotify = decision.shouldNotify
+
+                if shouldClearSkipped {
+                    self.defaults.removeObject(forKey: Self.skippedVersionPref)
+                }
+                if shouldNotify {
+                    self.defaults.set(decoded.version, forKey: Self.lastNotifiedVersionPref)
+                }
+
                 self.mutateState {
                     $0.phase = .available
                     $0.availableVersion = decoded.version
-                    $0.releaseNotes = decoded.notes ?? ""
+                    $0.releaseNotes = notesText
                     $0.releaseURL = relURL
                     $0.totalBytes = artifact.size
                     $0.downloadedBytes = 0
                     $0.progress = 0.0
                     $0.lastCheckedText = checkedAt
-                    $0.statusText = "发现新版本 v\(decoded.version)"
+                    $0.skippedVersion = effectiveSkipped
+                    $0.isUpdateSkipped = !shouldSurface
+                    $0.retryAttempt = 0
+                    $0.nextRetryText = ""
+                    $0.statusText = shouldSurface
+                        ? "发现新版本 v\(decoded.version)"
+                        : "已跳过版本 v\(decoded.version)"
                     $0.errorMessage = nil
+                }
+
+                if shouldNotify {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onNewVersionToNotify?(decoded.version, notesText)
+                    }
                 }
             } catch {
                 if !manual {
-                    self.mutateState {
-                        if $0.phase == .checking {
-                            $0.phase = .idle
-                            $0.statusText = "自动检查失败，可稍后手动重试"
-                            $0.errorMessage = nil
+                    let failedAt = Date().timeIntervalSinceReferenceDate
+                    let outcome = self.recordAutoCheckFailed(at: failedAt)
+                    let retryDelay = outcome.delay
+                    let attempt = outcome.attempt
+
+                    if let retryDelay {
+                        let retryText = UpdateVersionPolicy.formatRetryDelay(retryDelay)
+                        self.scheduleRetry(after: retryDelay)
+                        self.mutateState {
+                            if $0.phase == .checking {
+                                $0.phase = .idle
+                                $0.retryAttempt = attempt
+                                $0.nextRetryText = retryText
+                                $0.statusText = "自动检查失败，\(retryText)"
+                                $0.errorMessage = nil
+                            }
+                        }
+                    } else {
+                        self.mutateState {
+                            if $0.phase == .checking {
+                                $0.phase = .idle
+                                $0.retryAttempt = 0
+                                $0.nextRetryText = ""
+                                $0.statusText = "自动检查失败，将在下次周期自动重试"
+                                $0.errorMessage = nil
+                            }
                         }
                     }
                 } else {
                     self.mutateState {
                         $0.phase = .failed
+                        $0.retryAttempt = 0
+                        $0.nextRetryText = ""
                         $0.statusText = "检查更新失败"
                         $0.errorMessage = error.localizedDescription
                     }

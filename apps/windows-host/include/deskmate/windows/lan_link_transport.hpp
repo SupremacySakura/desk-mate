@@ -16,10 +16,21 @@ namespace deskmate::windows {
 
 inline constexpr std::uint32_t kUsbIpMaxBitrateKbps = 120'000U;
 
+// Optional mixin implemented by transports that buffer encrypted outbound
+// records below HostSendScheduler (e.g. LanLinkTransport).
+class EncryptedTxTransport {
+ public:
+  virtual ~EncryptedTxTransport() = default;
+  [[nodiscard]] virtual bool has_pending_encrypted_tx() const noexcept = 0;
+  [[nodiscard]] virtual deskmate::protocol::IoStatus
+  flush_pending_encrypted_tx() = 0;
+};
+
 // LinkTransport implementation backed by an authenticated LAN session
 // (TcpByteIo + EncryptedByteIo for encrypted TCP control + LanUdpVideoSender
 // for UDP/RS-FEC video with seamless TCP fallback).
-class LanLinkTransport final : public LinkTransport {
+class LanLinkTransport final : public LinkTransport,
+                               public EncryptedTxTransport {
  public:
   LanLinkTransport(
       std::unique_ptr<deskmate::platform::TcpByteIo> tcp_io,
@@ -44,6 +55,10 @@ class LanLinkTransport final : public LinkTransport {
   [[nodiscard]] std::uint64_t tx_bytes() const override;
   [[nodiscard]] std::string last_error() const override;
   [[nodiscard]] std::string usb_speed_label() const override;
+  [[nodiscard]] bool consume_write_blocked() noexcept override;
+  [[nodiscard]] bool has_pending_encrypted_tx() const noexcept override;
+  [[nodiscard]] deskmate::protocol::IoStatus flush_pending_encrypted_tx()
+      override;
 
   [[nodiscard]] bool is_lan_transport() const override { return true; }
   [[nodiscard]] bool is_usb_ip_transport() const override { return is_usb_ip_; }
@@ -77,6 +92,8 @@ class LanLinkTransport final : public LinkTransport {
   bool is_usb_ip_{false};
   std::atomic<bool> alive_{true};
   std::atomic<bool> silenced_{false};
+  std::atomic<bool> pending_encrypted_tx_{false};
+  std::atomic<bool> write_blocked_{false};
   mutable std::mutex error_mutex_;
   std::string last_error_;
 };

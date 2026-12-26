@@ -18,7 +18,7 @@ namespace deskmate::protocol {
 
 inline constexpr std::size_t kDefaultMaxVideoUrbs = 2;
 inline constexpr std::size_t kDefaultMaxPendingVideoBytes = 512U * 1024U;
-inline constexpr std::size_t kDefaultMaxPendingAudioPackets = 8;
+inline constexpr std::size_t kDefaultMaxPendingAudioPackets = 6;
 inline constexpr std::size_t kDefaultMaxPendingLowPriorityPackets = 36;
 inline constexpr std::uint64_t kDefaultMaxUnsentFrameAgeNs = 18'000'000ULL;
 inline constexpr std::uint64_t kDefaultRecoveryRetryNs = 150'000'000ULL;

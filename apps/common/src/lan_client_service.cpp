@@ -1211,11 +1211,18 @@ void LanClientSession::disconnect() noexcept {
     key_epoch_ = 0;
     last_bind_sent_us_ = 0;
     reassembler_.reset();
+    audio_receiver_.reset();
     async_ready_frames_.clear();
     control_draining_async_ = false;
     udp_direct_in_flight_ = 0;
     host_udp_port_ = 0;
   }
+  {
+    std::lock_guard<std::mutex> alock(audio_mutex_);
+    received_udp_audio_.clear();
+    udp_audio_callback_ = {};
+  }
+  udp_audio_active_.store(false, std::memory_order_release);
   async_idr_needed_.store(false, std::memory_order_release);
   session_recovery_gated_.store(false, std::memory_order_release);
   udp_.close();
@@ -1236,6 +1243,7 @@ void LanClientSession::disconnect() noexcept {
     stats_.connected = false;
     stats_.is_usb_ip = false;
     stats_.udp_active = false;
+    stats_.udp_audio_active = false;
     stats_.udp_fallback_recoverable = false;
     sync_video_config_stats_locked();
   }
@@ -1305,7 +1313,9 @@ bool LanClientSession::send_video_config(
   deskmate::protocol::LanVideoConfigMessage msg;
   msg.version = deskmate::protocol::kLanVideoConfigEncodingVersion;
   msg.flags = udp_.is_open()
-                  ? deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp
+                  ? static_cast<std::uint8_t>(
+                        deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp |
+                        deskmate::protocol::kLanVideoConfigFlagUdpAudio)
                   : deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
   msg.udp_port = udp_.is_open() ? udp_.local_port() : 0;
   msg.max_shard_payload = max_shard_payload_;
@@ -1416,6 +1426,8 @@ void LanClientSession::reset_stream_stats_locked() noexcept {
   stats_.udp_frames_completed = 0;
   stats_.fec_recovered_frames = 0;
   stats_.unrecoverable_frames = 0;
+  stats_.udp_audio_received = 0;
+  stats_.udp_audio_recovered = 0;
   stats_.rx_bitrate_kbps = 0;
   stats_.rtt_us = 0;
   stats_.jitter_us = 0;
@@ -1436,6 +1448,59 @@ void LanClientSession::sync_renegotiation_stats_locked() noexcept {
   stats_.udp_renegotiate_attempts = udp_renegotiate_attempts_;
   stats_.udp_renegotiate_successes = udp_renegotiate_successes_;
   stats_.udp_fallback_recoverable = recoverable_udp_fallback_;
+}
+
+void LanClientSession::dispatch_udp_audio_frames(
+    std::vector<deskmate::protocol::ReceivedAudioFrame> frames,
+    std::uint64_t audio_received, std::uint64_t audio_recovered) {
+  {
+    std::lock_guard<std::mutex> slock(stats_mutex_);
+    stats_.udp_audio_received = audio_received;
+    stats_.udp_audio_recovered = audio_recovered;
+  }
+  if (frames.empty()) {
+    return;
+  }
+  std::function<void(const deskmate::protocol::ReceivedAudioFrame&)> cb;
+  {
+    std::lock_guard<std::mutex> alock(audio_mutex_);
+    cb = udp_audio_callback_;
+    for (auto& frame : frames) {
+      if (received_udp_audio_.size() >=
+          deskmate::protocol::kMaxQueuedAudioFrames) {
+        received_udp_audio_.pop_front();
+      }
+      received_udp_audio_.push_back(frame);
+    }
+  }
+  if (cb) {
+    for (const auto& frame : frames) {
+      cb(frame);
+    }
+  }
+}
+
+void LanClientSession::set_udp_audio_callback(
+    std::function<void(const deskmate::protocol::ReceivedAudioFrame&)> cb) {
+  std::lock_guard<std::mutex> alock(audio_mutex_);
+  udp_audio_callback_ = std::move(cb);
+}
+
+std::vector<deskmate::protocol::ReceivedAudioFrame>
+LanClientSession::take_udp_audio_frames() {
+  std::vector<deskmate::protocol::ReceivedAudioFrame> out;
+  std::lock_guard<std::mutex> alock(audio_mutex_);
+  out.reserve(received_udp_audio_.size());
+  while (!received_udp_audio_.empty()) {
+    out.push_back(std::move(received_udp_audio_.front()));
+    received_udp_audio_.pop_front();
+  }
+  return out;
+}
+
+bool LanClientSession::udp_audio_active() const noexcept {
+  return connected_ && udp_audio_active_.load(std::memory_order_acquire) &&
+         udp_.is_open();
 }
 
 void LanClientSession::start_udp_rx_thread(
@@ -1604,6 +1669,29 @@ void LanClientSession::udp_rx_loop() {
         }
 
         const std::uint64_t pkt_us = current_steady_us();
+        const std::span<const std::uint8_t> dgram(dgram_buf.data(), res.bytes);
+        if (deskmate::lan::is_lan_udp_audio_datagram(dgram)) {
+          std::vector<deskmate::protocol::ReceivedAudioFrame> audio_frames;
+          std::uint64_t audio_received = 0;
+          std::uint64_t audio_recovered = 0;
+          bool audio_enabled = false;
+          {
+            std::lock_guard<std::mutex> mlock(media_mutex_);
+            if (udp_active_ && audio_receiver_) {
+              audio_enabled = true;
+              audio_frames =
+                  audio_receiver_->feed_datagram(dgram, pkt_us * 1000ULL);
+              const auto& as = audio_receiver_->stats();
+              audio_received = as.emitted_frames;
+              audio_recovered = as.recovered_frames;
+            }
+          }
+          if (audio_enabled) {
+            dispatch_udp_audio_frames(std::move(audio_frames), audio_received,
+                                      audio_recovered);
+          }
+          continue;
+        }
         bool active = false;
         bool renegotiation_succeeded = false;
         std::uint64_t accepted_dgrams = 0;
@@ -1622,9 +1710,7 @@ void LanClientSession::udp_rx_loop() {
           active = true;
           const std::uint64_t prev_accepted =
               reassembler_->stats().accepted_datagrams;
-          auto r = reassembler_->feed_datagram(
-              std::span<const std::uint8_t>(dgram_buf.data(), res.bytes),
-              pkt_us);
+          auto r = reassembler_->feed_datagram(dgram, pkt_us);
           const auto& rs = reassembler_->stats();
           if (rs.accepted_datagrams > prev_accepted) {
             received_any_udp_ = true;
@@ -1687,6 +1773,10 @@ void LanClientSession::udp_rx_loop() {
       std::uint64_t fec_recovered_frames = 0;
       std::uint64_t unrecoverable_frames = 0;
       bool have_frame_stats = false;
+      std::vector<deskmate::protocol::ReceivedAudioFrame> timed_out_audio;
+      std::uint64_t audio_received = 0;
+      std::uint64_t audio_recovered = 0;
+      bool have_audio_timeout = false;
       {
         std::lock_guard<std::mutex> mlock(media_mutex_);
         if (udp_active_ && reassembler_) {
@@ -1710,12 +1800,25 @@ void LanClientSession::udp_rx_loop() {
             have_frame_stats = true;
           }
         }
+        if (udp_active_ && audio_receiver_) {
+          timed_out_audio = audio_receiver_->poll_timeout(now_us * 1000ULL);
+          if (!timed_out_audio.empty()) {
+            const auto& as = audio_receiver_->stats();
+            audio_received = as.emitted_frames;
+            audio_recovered = as.recovered_frames;
+            have_audio_timeout = true;
+          }
+        }
       }
       if (have_frame_stats) {
         std::lock_guard<std::mutex> slock(stats_mutex_);
         stats_.udp_frames_completed = completed_frames;
         stats_.fec_recovered_frames = fec_recovered_frames;
         stats_.unrecoverable_frames = unrecoverable_frames;
+      }
+      if (have_audio_timeout) {
+        dispatch_udp_audio_frames(std::move(timed_out_audio), audio_received,
+                                  audio_recovered);
       }
     }
 
@@ -1745,6 +1848,7 @@ void LanClientSession::handle_video_config_ack(
   }
 
   bool force_tcp = false;
+  bool enable_udp_audio = false;
   bool should_reset_stats = false;
   bool is_self_fallback_echo = false;
   std::uint16_t bound_host_udp_port = 0;
@@ -1796,6 +1900,7 @@ void LanClientSession::handle_video_config_ack(
       fallback_tcp_ = true;
       host_udp_port_ = 0;
       reassembler_.reset();
+      audio_receiver_.reset();
       async_ready_frames_.clear();
     } else {
       host_udp_port_ = ack.udp_port;
@@ -1804,6 +1909,14 @@ void LanClientSession::handle_video_config_ack(
           udp_key_, session_nonce_, ack.video_stream_id, ack.key_epoch);
       reassembler_->set_reorder_grace_us(
           deskmate::lan::kDefaultLanReorderGraceUs);
+      enable_udp_audio =
+          (ack.flags & deskmate::protocol::kLanVideoConfigFlagUdpAudio) != 0;
+      if (enable_udp_audio) {
+        audio_receiver_ = std::make_unique<deskmate::lan::LanUdpAudioReceiver>(
+            udp_key_, session_nonce_, ack.key_epoch);
+      } else {
+        audio_receiver_.reset();
+      }
       legacy_udp_keyframe_for_request_.reset();
       recoverable_udp_fallback_ = false;
       renegotiate_seen_tcp_frame_ = false;
@@ -1819,6 +1932,13 @@ void LanClientSession::handle_video_config_ack(
     }
   }
 
+  udp_audio_active_.store(!force_tcp && enable_udp_audio,
+                          std::memory_order_release);
+  if (force_tcp || !enable_udp_audio) {
+    std::lock_guard<std::mutex> alock(audio_mutex_);
+    received_udp_audio_.clear();
+  }
+
   if (force_tcp) {
     async_idr_needed_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1826,6 +1946,7 @@ void LanClientSession::handle_video_config_ack(
       reset_stream_stats_locked();
     }
     stats_.udp_active = false;
+    stats_.udp_audio_active = false;
     stats_.fallback_tcp = true;
     stats_.transport_label =
         is_self_fallback_echo ? "LAN TCP (Fallback)" : "LAN TCP";
@@ -1842,6 +1963,7 @@ void LanClientSession::handle_video_config_ack(
     reset_stream_stats_locked();
   }
   stats_.udp_active = true;
+  stats_.udp_audio_active = enable_udp_audio;
   stats_.fallback_tcp = false;
   stats_.transport_label = "LAN UDP+FEC";
   stats_.host_udp_port = bound_host_udp_port;
@@ -2032,10 +2154,32 @@ LanMediaPumpOutput LanClientSession::pump_media(
       if (peer_ip != host_ip_) {
         continue;
       }
+      const std::span<const std::uint8_t> dgram(dgram_buf.data(), res.bytes);
+      if (deskmate::lan::is_lan_udp_audio_datagram(dgram)) {
+        std::vector<deskmate::protocol::ReceivedAudioFrame> audio_frames;
+        std::uint64_t audio_received = 0;
+        std::uint64_t audio_recovered = 0;
+        bool audio_enabled = false;
+        {
+          std::lock_guard<std::mutex> mlock(media_mutex_);
+          if (udp_active_ && audio_receiver_) {
+            audio_enabled = true;
+            audio_frames =
+                audio_receiver_->feed_datagram(dgram, now_us * 1000ULL);
+            const auto& as = audio_receiver_->stats();
+            audio_received = as.emitted_frames;
+            audio_recovered = as.recovered_frames;
+          }
+        }
+        if (audio_enabled) {
+          dispatch_udp_audio_frames(std::move(audio_frames), audio_received,
+                                    audio_recovered);
+        }
+        continue;
+      }
       const std::uint64_t prev_accepted =
           reassembler_->stats().accepted_datagrams;
-      auto r = reassembler_->feed_datagram(
-          std::span<const std::uint8_t>(dgram_buf.data(), res.bytes), now_us);
+      auto r = reassembler_->feed_datagram(dgram, now_us);
       bool renegotiation_succeeded = false;
       if (reassembler_->stats().accepted_datagrams > prev_accepted) {
         received_any_udp_ = true;
@@ -2091,6 +2235,7 @@ LanMediaPumpOutput LanClientSession::pump_media(
         fallback_tcp_ = true;
         host_udp_port_ = 0;
         reassembler_.reset();
+        audio_receiver_.reset();
         async_ready_frames_.clear();
         renegotiate_in_flight_ = false;
         renegotiate_seen_tcp_frame_ = false;
@@ -2120,11 +2265,17 @@ LanMediaPumpOutput LanClientSession::pump_media(
   if (do_bind_retry) {
     send_udp_bind_burst();
   } else if (do_fallback_tcp) {
+    udp_audio_active_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> alock(audio_mutex_);
+      received_udp_audio_.clear();
+    }
     async_idr_needed_.store(false, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       reset_stream_stats_locked();
       stats_.udp_active = false;
+      stats_.udp_audio_active = false;
       stats_.fallback_tcp = true;
       stats_.transport_label = "LAN TCP (Fallback)";
       stats_.host_udp_port = 0;
@@ -2150,6 +2301,26 @@ LanMediaPumpOutput LanClientSession::pump_media(
       }
       for (auto& hf : ready_held) {
         emit_udp_frame(std::move(hf), out.udp_frames);
+      }
+    }
+    {
+      std::vector<deskmate::protocol::ReceivedAudioFrame> timed_out_audio;
+      std::uint64_t audio_received = 0;
+      std::uint64_t audio_recovered = 0;
+      {
+        std::lock_guard<std::mutex> mlock(media_mutex_);
+        if (audio_receiver_) {
+          timed_out_audio = audio_receiver_->poll_timeout(now_us * 1000ULL);
+          if (!timed_out_audio.empty()) {
+            const auto& as = audio_receiver_->stats();
+            audio_received = as.emitted_frames;
+            audio_recovered = as.recovered_frames;
+          }
+        }
+      }
+      if (!timed_out_audio.empty()) {
+        dispatch_udp_audio_frames(std::move(timed_out_audio), audio_received,
+                                  audio_recovered);
       }
     }
   }

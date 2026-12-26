@@ -42,6 +42,7 @@ namespace deskmate::windows::studio_ui {
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT kMsgTrayIcon = WM_APP + 101;
+constexpr UINT kMsgUpdateChanged = WM_APP + 102;
 constexpr UINT_PTR kTimerRefreshId = 1;
 constexpr UINT_PTR kTimerCopyResetId = 2;
 constexpr UINT_PTR kTimerCaretId = 3;
@@ -436,7 +437,8 @@ void draw_segment_option(const RenderTarget& t, const D2D1_RECT_F& r,
                          const std::string& label, bool active,
                          IDWriteTextFormat* fmt,
                          std::function<void()> on_click);
-HICON create_tray_hicon(bool connected, bool streaming);
+HICON create_tray_hicon(bool connected, bool streaming,
+                        bool update_available = false);
 
 class StudioWindowController {
  public:
@@ -457,6 +459,7 @@ class StudioWindowController {
   void update_tray_icon();
   void remove_tray_icon();
   void show_main_window();
+  void open_update_settings();
   void toggle_tray_popover();
   void toggle_perf_window();
   void update_refresh_timer();
@@ -565,6 +568,8 @@ class StudioWindowController {
   bool tray_added_{false};
   bool last_tray_linked_{false};
   bool last_tray_streaming_{false};
+  bool last_tray_update_available_{false};
+  std::string last_tray_update_version_;
   bool quitting_{false};
   bool copied_feedback_{false};
   bool copied_summary_feedback_{false};
@@ -592,6 +597,9 @@ class StudioWindowController {
   // ScrollSpy offsets for the 10 continuous settings sections
   std::array<float, 10> settings_section_offsets_{};
   std::array<bool, 10> settings_section_visible_{};
+  float settings_update_card_offset_{0.0F};
+  float settings_detail_origin_y_{0.0F};
+  bool pending_scroll_to_update_{false};
 
   ComPtr<ID2D1HwndRenderTarget> main_rt_;
   ComPtr<ID2D1SolidColorBrush> main_brush_;

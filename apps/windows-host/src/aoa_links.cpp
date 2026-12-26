@@ -1,5 +1,6 @@
 #include "deskmate/windows/aoa_links.hpp"
 #include "deskmate/windows/host_session.hpp"
+#include "deskmate/windows/lan_link_transport.hpp"
 
 #include "deskmate/clock.hpp"
 #include "deskmate/platform/session_profile.hpp"
@@ -707,13 +708,22 @@ bool SessionLink::has_pending_output() const {
     }
   }
   std::lock_guard lock(session_mutex_);
-  return session_ != nullptr &&
-         (!session_->is_terminal() ||
-          session_->failure() ==
-              deskmate::protocol::SessionFailure::PeerDisconnected ||
-          session_->failure() ==
-              deskmate::protocol::SessionFailure::PeerReconnect) &&
-         session_->has_pending_output();
+  const bool session_live_for_tx =
+      session_ != nullptr &&
+      (!session_->is_terminal() ||
+       session_->failure() ==
+           deskmate::protocol::SessionFailure::PeerDisconnected ||
+       session_->failure() ==
+           deskmate::protocol::SessionFailure::PeerReconnect);
+  if (!session_live_for_tx) {
+    return false;
+  }
+  if (const auto* enc_tx =
+          dynamic_cast<const EncryptedTxTransport*>(transport_.get());
+      enc_tx != nullptr && enc_tx->has_pending_encrypted_tx()) {
+    return true;
+  }
+  return session_->has_pending_output();
 }
 
 bool SessionLink::video_congested() const {
@@ -1212,113 +1222,151 @@ void SessionLink::pump() {
   for (const auto& tb : touch_bar_batch) {
     (void)session_->send_touch_bar_message(tb.opcode, tb.body);
   }
+  auto* lan_udp = local_transport->lan_udp_sender();
+  const bool use_udp_audio =
+      lan_udp != nullptr && lan_udp->udp_audio_active();
+  const std::uint64_t audio_now_ns =
+      (use_udp_audio && !audio_batch.empty()) ? clock_.now_ns() : 0ULL;
+  bool queued_tcp_audio = false;
   for (const auto& audio : audio_batch) {
     deskmate::protocol::AudioFrame frame;
     frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
     frame.channels = deskmate::protocol::kDefaultAudioChannels;
     frame.sample_rate_hz = deskmate::protocol::kDefaultAudioSampleRateHz;
     frame.data = audio.pcm;
+    if (use_udp_audio &&
+        lan_udp->send_audio_frame(frame, audio.pts_us, audio_now_ns)) {
+      continue;
+    }
     (void)session_->send_audio_frame(frame, audio.pts_us);
+    queued_tcp_audio = true;
+  }
+  auto* enc_tx = dynamic_cast<EncryptedTxTransport*>(local_transport.get());
+  const bool has_priority_tx = queued_tcp_audio || !touch_bar_batch.empty();
+  // Flush queued audio and Touch Bar messages ahead of the video loop so
+  // LAN UDP RS-FEC encoding / pacing or video submission never delays audio.
+  if (has_priority_tx) {
+    session_->pump();
+  }
+  if (enc_tx != nullptr && enc_tx->has_pending_encrypted_tx()) {
+    const auto flush_status = enc_tx->flush_pending_encrypted_tx();
+    if ((flush_status == deskmate::protocol::IoStatus::Closed ||
+         flush_status == deskmate::protocol::IoStatus::Error) &&
+        !session_->is_terminal()) {
+      session_->pump();
+    }
   }
   const std::uint64_t now_ns = clock_.now_ns();
-  auto* lan_udp = local_transport->lan_udp_sender();
-  if (lan_udp != nullptr) {
-    (void)lan_udp->pump_bind_packets(now_ns);
-  }
-  const bool lan_silenced = local_transport->is_lan_silenced();
-  for (const auto& frame : batch) {
-    if (lan_silenced) {
-      continue;
-    }
-    if (!frame.keyframe &&
-        drop_until_keyframe_.load(std::memory_order_acquire)) {
-      dropped_.fetch_add(1, std::memory_order_relaxed);
-      continue;
-    }
-    bool sent_via_lan_udp = false;
-    bool lan_fallback_attempted = false;
+  if (!session_->is_terminal()) {
     if (lan_udp != nullptr) {
-      const auto& active_stream = session_->active_video_stream();
-      const auto pending_idr = session_->pending_idr_request();
-      const auto before_metrics = lan_udp->metrics();
-      const bool target_udp_ready =
-          before_metrics.udp_bound && !before_metrics.fallback_tcp;
-      const bool stream_ready_for_udp =
-          session_->state() == deskmate::protocol::SessionState::Streaming &&
-          active_stream.has_value() && session_->pending_video_bytes() == 0 &&
-          before_metrics.diag_video_stream_id != 0 &&
-          active_stream->video_stream_id == before_metrics.diag_video_stream_id;
-      // Pure-UDP recovery IDR fast path (aligned with macOS Host): when UDP is
-      // bound and healthy, drop P-frames while awaiting recovery IDR to avoid
-      // TCP fallback stalls and deliver the recovery IDR directly over UDP+FEC.
-      if (pending_idr.has_value() && target_udp_ready && stream_ready_for_udp) {
-        if (!frame.keyframe) {
-          idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
-          local_keyframe_source_.store(
-              deskmate::platform::RecoveryRequestSource::PeerRequest,
-              std::memory_order_release);
-          local_keyframe_pending_.store(true, std::memory_order_release);
-          continue;
-        }
-        const auto recovery_outcome = lan_udp->send_video_frame(
-            frame.bytes, frame.pts_us, /*is_keyframe=*/true,
-            /*is_recovery_idr=*/true, now_ns);
-        if (recovery_outcome ==
-            deskmate::platform::LanVideoSendOutcome::UdpSent) {
-          (void)session_->acknowledge_external_recovery_idr(
-              pending_idr->recovery_id);
-          sent_via_lan_udp = true;
-          sent_.fetch_add(1, std::memory_order_relaxed);
-          drop_until_keyframe_.store(false, std::memory_order_release);
-          last_local_idr_request_ns_.store(0, std::memory_order_release);
+      (void)lan_udp->pump_bind_packets(now_ns);
+    }
+    const bool lan_silenced = local_transport->is_lan_silenced();
+    for (const auto& frame : batch) {
+      if (lan_silenced) {
+        continue;
+      }
+      if (!frame.keyframe &&
+          drop_until_keyframe_.load(std::memory_order_acquire)) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      bool sent_via_lan_udp = false;
+      bool lan_fallback_attempted = false;
+      if (lan_udp != nullptr) {
+        const auto& active_stream = session_->active_video_stream();
+        const auto pending_idr = session_->pending_idr_request();
+        const auto before_metrics = lan_udp->metrics();
+        const bool target_udp_ready =
+            before_metrics.udp_bound && !before_metrics.fallback_tcp;
+        const bool stream_ready_for_udp =
+            session_->state() == deskmate::protocol::SessionState::Streaming &&
+            active_stream.has_value() && session_->pending_video_bytes() == 0 &&
+            before_metrics.diag_video_stream_id != 0 &&
+            active_stream->video_stream_id ==
+                before_metrics.diag_video_stream_id;
+        // Pure-UDP recovery IDR fast path (aligned with macOS Host): when UDP
+        // is bound and healthy, drop P-frames while awaiting recovery IDR to
+        // avoid TCP fallback stalls and deliver the recovery IDR directly over
+        // UDP+FEC.
+        if (pending_idr.has_value() && target_udp_ready &&
+            stream_ready_for_udp) {
+          if (!frame.keyframe) {
+            idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
+            local_keyframe_source_.store(
+                deskmate::platform::RecoveryRequestSource::PeerRequest,
+                std::memory_order_release);
+            local_keyframe_pending_.store(true, std::memory_order_release);
+            continue;
+          }
+          const auto recovery_outcome = lan_udp->send_video_frame(
+              frame.bytes, frame.pts_us, /*is_keyframe=*/true,
+              /*is_recovery_idr=*/true, now_ns);
+          if (recovery_outcome ==
+              deskmate::platform::LanVideoSendOutcome::UdpSent) {
+            (void)session_->acknowledge_external_recovery_idr(
+                pending_idr->recovery_id);
+            sent_via_lan_udp = true;
+            sent_.fetch_add(1, std::memory_order_relaxed);
+            drop_until_keyframe_.store(false, std::memory_order_release);
+            last_local_idr_request_ns_.store(0, std::memory_order_release);
+          } else {
+            lan_fallback_attempted = true;
+          }
         } else {
-          lan_fallback_attempted = true;
+          const auto outcome = lan_udp->try_send_session_frame(
+              *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
+          if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
+            sent_via_lan_udp = true;
+            sent_.fetch_add(1, std::memory_order_relaxed);
+            if (frame.keyframe) {
+              drop_until_keyframe_.store(false, std::memory_order_release);
+              last_local_idr_request_ns_.store(0, std::memory_order_release);
+            }
+          } else {
+            lan_fallback_attempted = true;
+          }
         }
-      } else {
-        const auto outcome = lan_udp->try_send_session_frame(
-            *session_, frame.bytes, frame.pts_us, frame.keyframe, now_ns);
-        if (outcome == deskmate::platform::LanVideoSendOutcome::UdpSent) {
-          sent_via_lan_udp = true;
+      }
+      if (!sent_via_lan_udp) {
+        const auto status = session_->send_video_frame(
+            frame.bytes, frame.pts_us, frame.keyframe);
+        if (lan_fallback_attempted && lan_udp != nullptr) {
+          lan_udp->record_tcp_fallback_queued(
+              status == deskmate::protocol::VideoSendStatus::Sent);
+        }
+        if (status == deskmate::protocol::VideoSendStatus::Sent) {
           sent_.fetch_add(1, std::memory_order_relaxed);
           if (frame.keyframe) {
             drop_until_keyframe_.store(false, std::memory_order_release);
             last_local_idr_request_ns_.store(0, std::memory_order_release);
           }
-        } else {
-          lan_fallback_attempted = true;
+        } else if (status == deskmate::protocol::VideoSendStatus::IdrRequired) {
+          idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
+        } else if (status != deskmate::protocol::VideoSendStatus::NotStreaming &&
+                   status != deskmate::protocol::VideoSendStatus::Paused) {
+          dropped_.fetch_add(1, std::memory_order_relaxed);
+          if (!drop_until_keyframe_.exchange(true, std::memory_order_acq_rel)) {
+            local_forced_keyframe_requests_.fetch_add(
+                1, std::memory_order_relaxed);
+          }
+          local_keyframe_source_.store(
+              deskmate::platform::RecoveryRequestSource::QueueOverflow,
+              std::memory_order_release);
+          local_keyframe_pending_.store(true, std::memory_order_release);
         }
       }
     }
-    if (!sent_via_lan_udp) {
-      const auto status =
-          session_->send_video_frame(frame.bytes, frame.pts_us, frame.keyframe);
-      if (lan_fallback_attempted && lan_udp != nullptr) {
-        lan_udp->record_tcp_fallback_queued(
-            status == deskmate::protocol::VideoSendStatus::Sent);
-      }
-      if (status == deskmate::protocol::VideoSendStatus::Sent) {
-        sent_.fetch_add(1, std::memory_order_relaxed);
-        if (frame.keyframe) {
-          drop_until_keyframe_.store(false, std::memory_order_release);
-          last_local_idr_request_ns_.store(0, std::memory_order_release);
-        }
-      } else if (status == deskmate::protocol::VideoSendStatus::IdrRequired) {
-        idr_wait_rejects_.fetch_add(1, std::memory_order_relaxed);
-      } else if (status != deskmate::protocol::VideoSendStatus::NotStreaming &&
-                 status != deskmate::protocol::VideoSendStatus::Paused) {
-        dropped_.fetch_add(1, std::memory_order_relaxed);
-        if (!drop_until_keyframe_.exchange(true, std::memory_order_acq_rel)) {
-          local_forced_keyframe_requests_.fetch_add(1,
-                                                    std::memory_order_relaxed);
-        }
-        local_keyframe_source_.store(
-            deskmate::platform::RecoveryRequestSource::QueueOverflow,
-            std::memory_order_release);
-        local_keyframe_pending_.store(true, std::memory_order_release);
-      }
+    session_->pump();
+  }
+  if (enc_tx != nullptr && enc_tx->has_pending_encrypted_tx()) {
+    const auto flush_status = enc_tx->flush_pending_encrypted_tx();
+    if ((flush_status == deskmate::protocol::IoStatus::Closed ||
+         flush_status == deskmate::protocol::IoStatus::Error) &&
+        !session_->is_terminal()) {
+      session_->pump();
     }
   }
-  session_->pump();
   if (local_transport->is_lan_silenced()) {
     (void)session_->take_ordered_input_and_text();
     (void)session_->take_pen_input_events();

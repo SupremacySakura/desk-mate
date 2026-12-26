@@ -28,6 +28,7 @@ Windows 产物必须在 Windows 上编译（`build-portable.ps1` 依赖 `llvm-mi
 | C++ 编译器 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\clang++.exe` |
 | 静态库工具 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\llvm-ar.exe` |
 | 资源编译 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64\bin\llvm-windres.exe`（LLVM 23.1.6） |
+| Rust 工具链 | `rustup` + `x86_64-pc-windows-gnullvm` target（用于静态编译 `desktop-core`；`CARGO_TARGET_DIR` 固定位于 `C:\dm\buildwork\cargo-target`，源码树外） |
 | libusb 源码树 | `C:\dm\libusb-1.0.30\libusb\core.c` |
 | 解包源码目录 | `C:\dm\src\`（每次全删重建） |
 | 编译中间产物 | `C:\dm\buildwork\`（**必须在源码树外**） |
@@ -49,8 +50,8 @@ Windows 产物必须在 Windows 上编译（`build-portable.ps1` 依赖 `llvm-mi
 ```bash
 cd /Users/shi/study/frontend/projects/desk-mate
 rm -f /tmp/dm-src.zip
-zip -q -r /tmp/dm-src.zip core apps/common apps/windows-host CMakeLists.txt \
-  -x '*/build/*' -x '*.o'
+zip -q -r /tmp/dm-src.zip core desktop-core apps/common apps/windows-host CMakeLists.txt \
+  -x '*/build/*' -x '*.o' -x 'desktop-core/target/*'
 ```
 
 ### ② 上传
@@ -141,7 +142,7 @@ launch=running_after_8s
 
 ## 5. 两条硬约束
 
-- **`-WorkDir` 必须写 `C:\dm\buildwork`**（源码树外）。漏掉的话 `.o` 会生成到 `apps/windows-host/build/`，下次打包源码时被一起上传，包体积和编译时间都会失控。
+- **`-WorkDir` 必须写 `C:\dm\buildwork`**（源码树外）。漏掉的话 `.o` 会生成到 `apps/windows-host/build/`，下次打包源码时被一起上传，包体积和编译时间都会失控；同时 `build-portable.ps1` 会将 `desktop-core` 的 `CARGO_TARGET_DIR` 固定置于 `C:\dm\buildwork\cargo-target`（打包源码时须排除 `desktop-core/target/`）。
 - **远程 `C:\dm\src` 每次 `rmdir /s /q` 全删重建**，不要试图增量编译。zip 覆盖后文件时间戳会错乱，容易链到旧对象，产生难以解释的链接错误。
 
 ---

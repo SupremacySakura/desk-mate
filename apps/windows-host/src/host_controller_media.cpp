@@ -1936,6 +1936,67 @@ void HostController::stop_audio_capture() {
   if (cap != nullptr) {
     cap->stop();
   }
+  stop_spectrum_worker();
+}
+
+void HostController::start_spectrum_worker() {
+  std::lock_guard lifecycle_lock(spectrum_lifecycle_mutex_);
+  if (spectrum_thread_.joinable()) {
+    return;
+  }
+  {
+    std::lock_guard lock(spectrum_mutex_);
+    spectrum_stop_ = false;
+    spectrum_has_data_ = false;
+    spectrum_pending_pcm_.clear();
+  }
+  spectrum_thread_ = std::thread([this] {
+    std::vector<std::uint8_t> local_pcm;
+    local_pcm.reserve(AudioCapture::kFrameBytes);
+    while (true) {
+      {
+        std::unique_lock lock(spectrum_mutex_);
+        spectrum_cv_.wait(lock, [this] {
+          return spectrum_stop_ || spectrum_has_data_;
+        });
+        if (spectrum_stop_) {
+          break;
+        }
+        local_pcm.swap(spectrum_pending_pcm_);
+        spectrum_has_data_ = false;
+      }
+      if (!local_pcm.empty() && touch_bar_.wants_audio_spectrum()) {
+        touch_bar_.ingest_audio_pcm(local_pcm.data(), local_pcm.size());
+      }
+    }
+  });
+}
+
+void HostController::stop_spectrum_worker() {
+  std::lock_guard lifecycle_lock(spectrum_lifecycle_mutex_);
+  if (!spectrum_thread_.joinable()) {
+    return;
+  }
+  {
+    std::lock_guard lock(spectrum_mutex_);
+    spectrum_stop_ = true;
+    spectrum_has_data_ = false;
+    spectrum_pending_pcm_.clear();
+  }
+  spectrum_cv_.notify_all();
+  spectrum_thread_.join();
+}
+
+void HostController::enqueue_spectrum_pcm(const std::uint8_t* pcm_data,
+                                          std::size_t byte_count) {
+  std::unique_lock<std::mutex> lock(spectrum_mutex_, std::try_to_lock);
+  if (!lock.owns_lock() || spectrum_stop_) {
+    return;
+  }
+  spectrum_pending_pcm_.assign(pcm_data, pcm_data + byte_count);
+  spectrum_has_data_ = true;
+  lock.unlock();
+  spectrum_cv_.notify_one();
 }
 
 void HostController::sync_audio_capture() {
@@ -1978,12 +2039,22 @@ void HostController::sync_audio_capture() {
   }
 
   if (already_running && current_mute == want_mute) {
-    std::lock_guard lock(mutex_);
-    audio_active_ = has_audio_route;
+    {
+      std::lock_guard lock(mutex_);
+      audio_active_ = has_audio_route;
+    }
+    if (want_spectrum) {
+      start_spectrum_worker();
+    } else {
+      stop_spectrum_worker();
+    }
     return;
   }
 
   stop_audio_capture();
+  if (want_spectrum) {
+    start_spectrum_worker();
+  }
   auto capture = std::make_unique<AudioCapture>();
   const bool ok = capture->start(
       want_mute,
@@ -1991,20 +2062,18 @@ void HostController::sync_audio_capture() {
         if (pcm_data == nullptr || byte_count == 0) {
           return;
         }
-        touch_bar_.ingest_audio_pcm(pcm_data, byte_count);
         std::vector<std::shared_ptr<LinkChannel>> targets;
         {
           std::lock_guard lock(mutex_);
-          if (!service_running_ || audio_target_device_ids_.empty()) {
-            return;
-          }
-          for (const auto& [id, ch] : channels_) {
-            (void)id;
-            if (ch->session != nullptr &&
-                ch->session->state() ==
-                    deskmate::protocol::SessionState::Streaming &&
-                audio_target_device_ids_.count(ch->device_id) != 0) {
-              targets.push_back(ch);
+          if (service_running_ && !audio_target_device_ids_.empty()) {
+            for (const auto& [id, ch] : channels_) {
+              (void)id;
+              if (ch->session != nullptr &&
+                  ch->session->state() ==
+                      deskmate::protocol::SessionState::Streaming &&
+                  audio_target_device_ids_.count(ch->device_id) != 0) {
+                targets.push_back(ch);
+              }
             }
           }
         }
@@ -2017,6 +2086,11 @@ void HostController::sync_audio_capture() {
           }
           signal_channel(ch);
         }
+        // Offload spectrum ingestion AFTER low-latency PCM dispatch so FFT
+        // mutex contention never delays the WASAPI Pro Audio thread.
+        if (touch_bar_.wants_audio_spectrum()) {
+          enqueue_spectrum_pcm(pcm_data, byte_count);
+        }
       },
       [this](const std::string& err) {
         {
@@ -2026,6 +2100,9 @@ void HostController::sync_audio_capture() {
         }
         append_log("[audio] 音频采集异常: " + err);
       });
+  if (!ok) {
+    stop_spectrum_worker();
+  }
   std::lock_guard lock(mutex_);
   if (ok) {
     audio_capture_ = std::move(capture);

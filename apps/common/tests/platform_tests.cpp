@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -1020,11 +1021,21 @@ void test_audio_ring_buffer_no_deadlock_and_request_reset() {
   CHECK(rb.pop_or_silence(out.data(), out.size()) == 512);
   CHECK(out[0] == 0x5A);
 
-  // Partial read triggers underrun and unprimes consumer.
+  // Partial read triggers underrun, unprimes consumer, and fades the silence
+  // tail smoothly down to zero instead of hard-stepping to 0.
   std::vector<std::uint8_t> big_out(1024, 0xFF);
   CHECK(rb.pop_or_silence(big_out.data(), big_out.size()) == 512);
   CHECK(big_out[511] == 0x5A);
-  CHECK(big_out[512] == 0);
+  std::int16_t last_real = 0;
+  std::int16_t first_fade = 0;
+  std::int16_t tail_end = 0;
+  std::memcpy(&last_real, big_out.data() + 508, sizeof(last_real));
+  std::memcpy(&first_fade, big_out.data() + 512, sizeof(first_fade));
+  std::memcpy(&tail_end, big_out.data() + 1020, sizeof(tail_end));
+  CHECK(std::abs(first_fade) < std::abs(last_real));
+  CHECK(std::abs(last_real - first_fade) < 1000);
+  CHECK(tail_end == 0);
+  CHECK(rb.diagnostics().underrun_count == 1U);
 
   // Refilling >= prefill must reliably un-silence (no permanent silence deadlock).
   CHECK(rb.push(pcm.data(), 1024) == 1024);
@@ -1036,6 +1047,224 @@ void test_audio_ring_buffer_no_deadlock_and_request_reset() {
   CHECK(rb.pop_or_silence(out.data(), out.size()) == 0);
   CHECK(out[0] == 0);
   CHECK(rb.available_bytes() == 0);
+}
+
+void test_audio_ring_buffer_clock_drift_plus_minus_500ppm() {
+  constexpr std::uint32_t kRate = 48000;
+  constexpr std::size_t kChannels = 2;
+  constexpr std::size_t kFrameBytes = kChannels * sizeof(std::int16_t);
+  constexpr std::size_t kCallbackFrames = 240;  // 5 ms
+  constexpr double kSeconds = 35.0;
+  constexpr std::size_t kSteps = static_cast<std::size_t>(kSeconds * 1000.0 / 5.0);
+
+  auto run_drift_case = [&](double ppm, bool is_lan, bool expect_zero_rate) {
+    deskmate::platform::AudioPcmRingBuffer rb;
+    rb.set_transport_mode(is_lan);
+
+    const double base_target_ms = is_lan ? 18.0 : 12.0;
+    std::uint64_t sample_idx = 0;
+    auto push_frames = [&](std::size_t frames) {
+      std::vector<std::int16_t> buf(frames * kChannels);
+      for (std::size_t i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(sample_idx++) / kRate;
+        const std::int16_t v =
+            static_cast<std::int16_t>(std::lround(12000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * t)));
+        buf[i * 2] = v;
+        buf[i * 2 + 1] = v;
+      }
+      const auto* bytes = reinterpret_cast<const std::uint8_t*>(buf.data());
+      CHECK(rb.push(bytes, buf.size() * sizeof(std::int16_t)) ==
+            buf.size() * sizeof(std::int16_t));
+    };
+
+    // Start right at target fill.
+    push_frames(static_cast<std::size_t>(base_target_ms * 48.0));
+
+    std::vector<std::uint8_t> out(kCallbackFrames * kFrameBytes, 0);
+    double prod_accum = 0.0;
+    double max_fill_ms = 0.0;
+    double min_fill_ms = 1000.0;
+
+    for (std::size_t step = 0; step < kSteps; ++step) {
+      prod_accum += static_cast<double>(kCallbackFrames) * (1.0 + ppm * 1e-6);
+      const std::size_t to_push = static_cast<std::size_t>(prod_accum);
+      prod_accum -= static_cast<double>(to_push);
+      if (to_push > 0) {
+        push_frames(to_push);
+      }
+      const std::size_t got = rb.pop_or_silence(out.data(), out.size());
+      CHECK(got == out.size());
+      const auto d = rb.diagnostics();
+      if (step > 200) {
+        max_fill_ms = std::max(max_fill_ms, d.fill_ms);
+        min_fill_ms = std::min(min_fill_ms, d.fill_ms);
+      }
+    }
+
+    const auto d = rb.diagnostics();
+    CHECK(d.underrun_count == 0U);
+    CHECK(d.trim_count == 0U);
+    CHECK(d.overflow_drop_count == 0U);
+    CHECK(max_fill_ms < base_target_ms + 8.0);
+    CHECK(min_fill_ms > 2.0);
+    CHECK(d.fill_ms < 40.0);
+    if (expect_zero_rate) {
+      CHECK(std::fabs(d.rate_ppm) < 1e-6);
+    } else if (ppm > 0.0) {
+      CHECK(d.rate_ppm > 100.0);
+    } else {
+      CHECK(d.rate_ppm < -100.0);
+    }
+  };
+
+  run_drift_case(0.0, false, true);
+  run_drift_case(500.0, false, false);
+  run_drift_case(-500.0, false, false);
+  run_drift_case(500.0, true, false);
+  run_drift_case(-500.0, true, false);
+}
+
+void test_audio_ring_buffer_burst_trim_and_crossfade() {
+  constexpr std::uint32_t kRate = 48000;
+  constexpr std::size_t kChannels = 2;
+  constexpr std::size_t kFrameBytes = kChannels * sizeof(std::int16_t);
+  constexpr std::size_t kCallbackFrames = 240;  // 5 ms
+
+  deskmate::platform::AudioPcmRingBuffer rb;
+  rb.set_transport_mode(false);  // 12 ms target, 34 ms hard high-water
+
+  std::uint64_t sample_idx = 0;
+  auto make_sine = [&](std::size_t frames) {
+    std::vector<std::int16_t> buf(frames * kChannels);
+    for (std::size_t i = 0; i < frames; ++i) {
+      const double t = static_cast<double>(sample_idx++) / kRate;
+      const std::int16_t v =
+          static_cast<std::int16_t>(std::lround(16000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * t)));
+      buf[i * 2] = v;
+      buf[i * 2 + 1] = v;
+    }
+    return buf;
+  };
+
+  // Prime and play 10 ms to establish smooth sine state.
+  auto initial = make_sine(12 * 48);
+  CHECK(rb.push(reinterpret_cast<const std::uint8_t*>(initial.data()),
+                initial.size() * sizeof(std::int16_t)) ==
+        initial.size() * sizeof(std::int16_t));
+  std::vector<std::uint8_t> out(kCallbackFrames * kFrameBytes, 0);
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == out.size());
+  std::int16_t prev_sample = 0;
+  std::memcpy(&prev_sample, out.data() + (kCallbackFrames - 1U) * kFrameBytes,
+              sizeof(prev_sample));
+
+  // Inject sudden 80 ms burst (total ~87 ms > 34 ms hard high-water).
+  auto burst = make_sine(80 * 48);
+  const std::size_t burst_bytes = burst.size() * sizeof(std::int16_t);
+  CHECK(rb.push(reinterpret_cast<const std::uint8_t*>(burst.data()), burst_bytes) ==
+        burst_bytes);
+
+  // Next callback must trim oldest backlog back near target + 4 ms and crossfade.
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == out.size());
+  const auto diag = rb.diagnostics();
+  CHECK(diag.trim_count == 1U);
+  CHECK(diag.fill_ms <= 16.5);
+  CHECK(diag.fill_ms >= 8.0);
+
+  // Verify no large step discontinuity across the boundary or crossfade window.
+  std::int32_t max_step = 0;
+  for (std::size_t i = 0; i < kCallbackFrames; ++i) {
+    std::int16_t s = 0;
+    std::memcpy(&s, out.data() + i * kFrameBytes, sizeof(s));
+    const std::int32_t diff = std::abs(static_cast<std::int32_t>(s) - prev_sample);
+    max_step = std::max(max_step, diff);
+    prev_sample = s;
+  }
+  // 440 Hz sine amplitude 16000 has max slope ~922/sample; crossfade keeps it
+  // far below a hard jump (~10000-32000).
+  CHECK(max_step < 2500);
+}
+
+void test_audio_ring_buffer_adaptive_underrun_and_decay() {
+  constexpr std::size_t kCallbackFrames = 240;  // 5 ms
+  constexpr std::size_t kFrameBytes = 4;
+
+  deskmate::platform::AudioPcmRingBuffer rb;
+  rb.set_transport_mode(false);
+  CHECK(std::fabs(rb.diagnostics().target_ms - 12.0) < 0.01);
+
+  std::vector<std::uint8_t> pcm_12ms(12 * 48 * kFrameBytes, 0x11);
+  std::vector<std::uint8_t> out(kCallbackFrames * kFrameBytes, 0);
+
+  // Trigger 10 repeated underruns -> target bumps +4 ms each, capped at 40 ms.
+  for (int i = 0; i < 10; ++i) {
+    // Prime with enough audio to enter primed_ state.
+    CHECK(rb.push(pcm_12ms.data(), pcm_12ms.size()) == pcm_12ms.size());
+    CHECK(rb.pop_or_silence(out.data(), out.size()) == out.size());
+    // Drain until underrun occurs.
+    for (int j = 0; j < 4; ++j) {
+      if (rb.pop_or_silence(out.data(), out.size()) == 0) {
+        break;
+      }
+    }
+  }
+  const auto capped = rb.diagnostics();
+  CHECK(capped.underrun_count >= 10U);
+  CHECK(capped.target_ms <= 40.001);
+  CHECK(capped.target_ms >= 39.999);
+
+  // Now reset cleanly, induce a single underrun (12 ms -> 16 ms), then play
+  // 10 s of clean audio -> target decays smoothly back to 12.0 ms baseline.
+  rb.reset();
+  rb.set_transport_mode(false);
+  CHECK(rb.push(pcm_12ms.data(), pcm_12ms.size()) == pcm_12ms.size());
+  CHECK(rb.pop_or_silence(out.data(), out.size()) == out.size());
+  for (int j = 0; j < 4; ++j) {
+    if (rb.pop_or_silence(out.data(), out.size()) == 0) {
+      break;
+    }
+  }
+  CHECK(std::fabs(rb.diagnostics().target_ms - 16.0) < 0.01);
+
+  // Prime with 12 ms (target=16 ms, resume prefill=6 ms) and play 10 s clean.
+  CHECK(rb.push(pcm_12ms.data(), pcm_12ms.size()) == pcm_12ms.size());
+  std::vector<std::uint8_t> pcm_5ms(kCallbackFrames * kFrameBytes, 0x22);
+  for (int step = 0; step < 2000; ++step) {
+    CHECK(rb.push(pcm_5ms.data(), pcm_5ms.size()) == pcm_5ms.size());
+    CHECK(rb.pop_or_silence(out.data(), out.size()) == out.size());
+  }
+  CHECK(std::fabs(rb.diagnostics().target_ms - 12.0) < 0.01);
+
+  // Overflow tracking when producer exceeds capacity without consumer draining.
+  rb.reset();
+  std::vector<std::uint8_t> big(rb.capacity_bytes() + 1024U, 0x33);
+  const std::size_t pushed = rb.push(big.data(), big.size());
+  CHECK(pushed == rb.capacity_bytes());
+  CHECK(rb.diagnostics().overflow_drop_count == 1024U);
+}
+
+void test_audio_ring_buffer_transport_mode_and_format() {
+  deskmate::platform::AudioPcmRingBuffer rb;
+  CHECK(!rb.diagnostics().is_lan);
+  CHECK(std::fabs(rb.diagnostics().target_ms - 12.0) < 0.01);
+
+  rb.set_transport_mode(true);
+  CHECK(rb.diagnostics().is_lan);
+  CHECK(std::fabs(rb.diagnostics().target_ms - 18.0) < 0.01);
+
+  rb.set_transport_mode(false);
+  CHECK(!rb.diagnostics().is_lan);
+  CHECK(std::fabs(rb.diagnostics().target_ms - 12.0) < 0.01);
+
+  // Verify mono 44.1 kHz reconfiguration and playout.
+  rb.configure_format(44100, 1);
+  CHECK(rb.sample_rate_hz() == 44100U);
+  CHECK(rb.channels() == 1U);
+  // 12 ms @ 44.1 kHz mono = ~529 frames = 1058 bytes.
+  std::vector<std::uint8_t> mono_pcm(530 * 2, 0x44);
+  CHECK(rb.push(mono_pcm.data(), mono_pcm.size()) == mono_pcm.size());
+  std::vector<std::uint8_t> mono_out(220 * 2, 0);
+  CHECK(rb.pop_or_silence(mono_out.data(), mono_out.size()) == mono_out.size());
+  CHECK(rb.diagnostics().underrun_count == 0U);
 }
 
 void test_touch_tracker_unpressed_sample_emits_touch_up() {
@@ -1082,6 +1311,10 @@ int main() {
   test_performance_counter_window_zero_cross_and_rollback();
   test_performance_recovery_sources_and_elapsed();
   test_audio_ring_buffer_no_deadlock_and_request_reset();
+  test_audio_ring_buffer_clock_drift_plus_minus_500ppm();
+  test_audio_ring_buffer_burst_trim_and_crossfade();
+  test_audio_ring_buffer_adaptive_underrun_and_decay();
+  test_audio_ring_buffer_transport_mode_and_format();
   test_touch_tracker_unpressed_sample_emits_touch_up();
   if (failures != 0) {
     std::fprintf(stderr, "%d platform test(s) failed\n", failures);

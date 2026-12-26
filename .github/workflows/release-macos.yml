@@ -24,14 +24,21 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
+            rust_target: aarch64-apple-darwin
           - arch: x86_64
             runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Install libusb
         run: |

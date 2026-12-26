@@ -1363,8 +1363,183 @@ void HostController::dismiss_usb_conflicts() {
   usb_conflicts_message_.clear();
 }
 
+void HostController::start_update_scheduler() {
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  bool auto_check = true;
+  {
+    std::lock_guard lock(mutex_);
+    auto_check = store_.prefs().auto_check_updates;
+  }
+  std::lock_guard sched_lock(update_sched_mutex_);
+  if (update_sched_thread_.joinable()) {
+    return;
+  }
+  update_sched_stop_ = false;
+  update_sched_wakeup_ = false;
+  update_sched_immediate_ = false;
+  update_scheduler_.reset(now_s);
+  update_scheduler_.set_auto_check_enabled(auto_check, now_s);
+  update_sched_thread_ = std::thread([this] { update_scheduler_loop(); });
+}
+
+void HostController::stop_update_scheduler() {
+  std::thread to_join;
+  {
+    std::lock_guard sched_lock(update_sched_mutex_);
+    update_sched_stop_ = true;
+    update_sched_wakeup_ = true;
+    update_sched_immediate_ = false;
+    to_join = std::move(update_sched_thread_);
+  }
+  update_sched_cv_.notify_all();
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+}
+
+void HostController::wake_update_scheduler(bool request_immediate_check) {
+  {
+    std::lock_guard sched_lock(update_sched_mutex_);
+    if (request_immediate_check) {
+      update_sched_immediate_ = true;
+    }
+    update_sched_wakeup_ = true;
+  }
+  update_sched_cv_.notify_all();
+}
+
+void HostController::notify_update_ui_changed() {
+  std::function<void()> cb;
+  {
+    std::lock_guard cb_lock(update_ui_cb_mutex_);
+    cb = update_ui_cb_;
+  }
+  if (cb) {
+    cb();
+  }
+}
+
+void HostController::update_scheduler_loop() {
+  for (;;) {
+    bool do_check = false;
+    {
+      std::unique_lock<std::mutex> sched_lock(update_sched_mutex_);
+      if (update_sched_stop_) {
+        return;
+      }
+      const auto now_s =
+          std::chrono::duration_cast<std::chrono::seconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (update_sched_immediate_) {
+        update_sched_immediate_ = false;
+        update_sched_wakeup_ = false;
+        if (update_scheduler_.auto_check_enabled()) {
+          update_scheduler_.record_attempt(now_s);
+          do_check = true;
+        }
+      } else if (update_scheduler_.is_due(now_s)) {
+        update_sched_wakeup_ = false;
+        update_scheduler_.record_attempt(now_s);
+        do_check = true;
+      } else {
+        const std::int64_t wait_s = update_scheduler_.next_wait_seconds(now_s);
+        if (wait_s < 0) {
+          update_sched_cv_.wait(sched_lock, [this] {
+            return update_sched_stop_ || update_sched_wakeup_;
+          });
+        } else {
+          update_sched_cv_.wait_for(
+              sched_lock, std::chrono::seconds(std::max<std::int64_t>(1, wait_s)),
+              [this] { return update_sched_stop_ || update_sched_wakeup_; });
+        }
+        update_sched_wakeup_ = false;
+        continue;
+      }
+    }
+    if (do_check) {
+      updater_.check_for_updates(false);
+    }
+  }
+}
+
 void HostController::check_for_updates(bool manual) {
+  if (manual) {
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    {
+      std::lock_guard sched_lock(update_sched_mutex_);
+      update_scheduler_.record_attempt(now_s);
+      update_sched_wakeup_ = true;
+    }
+    update_sched_cv_.notify_all();
+  }
   updater_.check_for_updates(manual);
+}
+
+void HostController::skip_available_update() {
+  const std::string skipped = updater_.skip_available_update();
+  if (skipped.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    store_.prefs().skipped_update_version = skipped;
+    store_.save();
+  }
+  notify_update_ui_changed();
+}
+
+void HostController::mark_update_notified(const std::string& version) {
+  if (version.empty()) {
+    return;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    if (store_.prefs().last_notified_update_version == version) {
+      return;
+    }
+    store_.prefs().last_notified_update_version = version;
+    store_.save();
+  }
+  updater_.set_last_notified_version(version);
+}
+
+void HostController::set_update_state_changed_callback(
+    std::function<void()> callback) {
+  std::lock_guard cb_lock(update_ui_cb_mutex_);
+  update_ui_cb_ = std::move(callback);
+}
+
+void HostController::notify_system_resume() {
+  bool should_check = false;
+  {
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    std::lock_guard sched_lock(update_sched_mutex_);
+    should_check = update_scheduler_.should_check_on_wake(now_s);
+  }
+  if (should_check) {
+    wake_update_scheduler(true);
+  }
+}
+
+void HostController::notify_window_shown() {
+  bool should_check = false;
+  {
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    std::lock_guard sched_lock(update_sched_mutex_);
+    should_check = update_scheduler_.should_check_on_window_shown(now_s);
+  }
+  if (should_check) {
+    wake_update_scheduler(true);
+  }
 }
 
 void HostController::install_available_update() {
@@ -1396,6 +1571,15 @@ void HostController::set_auto_check_updates(bool enabled) {
     mirror = store_.prefs().update_mirror_prefix;
   }
   updater_.set_preferences(enabled, mirror);
+  {
+    const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count();
+    std::lock_guard sched_lock(update_sched_mutex_);
+    update_scheduler_.set_auto_check_enabled(enabled, now_s);
+    update_sched_wakeup_ = true;
+  }
+  update_sched_cv_.notify_all();
 }
 
 void HostController::set_update_mirror_prefix(const std::string& prefix) {
@@ -1968,6 +2152,7 @@ void HostController::handle_system_resume() {
   system_sleeping_.store(false, std::memory_order_release);
   screen_locked_.store(false, std::memory_order_release);
   append_log("[system] 系统从休眠唤醒，清理休眠缓存并重建虚拟屏/USB 状态");
+  notify_system_resume();
   std::vector<std::shared_ptr<LinkChannel>> standby_to_wake;
   {
     std::lock_guard lock(mutex_);

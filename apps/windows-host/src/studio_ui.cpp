@@ -63,6 +63,7 @@ float StudioWindowController::dpi_scale(HWND hwnd) const {
 }
 
 void StudioWindowController::cleanup() {
+  controller_.set_update_state_changed_callback(nullptr);
   if (clipboard_listener_added_ && main_hwnd_ != nullptr) {
     RemoveClipboardFormatListener(main_hwnd_);
     clipboard_listener_added_ = false;
@@ -136,12 +137,27 @@ void StudioWindowController::update_tray_icon() {
       break;
     }
   }
-  if (state_.linked == last_tray_linked_ && streaming == last_tray_streaming_) {
+  const auto& u = state_.update;
+  const bool update_available =
+      (u.phase == UpdatePhase::Available && !u.is_skipped &&
+       !u.available_version.empty());
+  const std::string update_ver = update_available ? u.available_version : "";
+  const bool emit_balloon =
+      should_emit_update_notification(u, u.last_notified_version);
+
+  if (!emit_balloon && state_.linked == last_tray_linked_ &&
+      streaming == last_tray_streaming_ &&
+      update_available == last_tray_update_available_ &&
+      update_ver == last_tray_update_version_) {
     return;
   }
   last_tray_linked_ = state_.linked;
   last_tray_streaming_ = streaming;
-  HICON next_icon = create_tray_hicon(state_.linked, streaming);
+  last_tray_update_available_ = update_available;
+  last_tray_update_version_ = update_ver;
+
+  HICON next_icon =
+      create_tray_hicon(state_.linked, streaming, update_available);
   NOTIFYICONDATAW nid{};
   nid.cbSize = sizeof(nid);
   nid.hWnd = main_hwnd_;
@@ -149,13 +165,31 @@ void StudioWindowController::update_tray_icon() {
   nid.uFlags = NIF_ICON | NIF_TIP;
   nid.hIcon = next_icon;
   const std::wstring tip =
-      utf8_to_wide("桌伴副屏 · " + state_.badge);
+      update_available
+          ? utf8_to_wide("桌伴副屏 · 发现新版本 v" + update_ver)
+          : utf8_to_wide("桌伴副屏 · " + state_.badge);
   wcsncpy(nid.szTip, tip.c_str(), ARRAYSIZE(nid.szTip) - 1);
+
+  if (emit_balloon) {
+    nid.uFlags |= NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    const std::wstring title = L"桌伴副屏 · 发现新版本";
+    const std::wstring info = utf8_to_wide(
+        "发现新版本 v" + u.available_version + "，点击查看详情并支持原地安全更新。");
+    wcsncpy(nid.szInfoTitle, title.c_str(), ARRAYSIZE(nid.szInfoTitle) - 1);
+    wcsncpy(nid.szInfo, info.c_str(), ARRAYSIZE(nid.szInfo) - 1);
+  }
+
   Shell_NotifyIconW(NIM_MODIFY, &nid);
   if (tray_hicon_ != nullptr) {
     DestroyIcon(tray_hicon_);
   }
   tray_hicon_ = next_icon;
+
+  if (emit_balloon) {
+    controller_.mark_update_notified(u.available_version);
+    state_.update.last_notified_version = u.available_version;
+  }
 }
 
 void StudioWindowController::remove_tray_icon() {
@@ -180,8 +214,18 @@ void StudioWindowController::show_main_window() {
     ShowWindow(main_hwnd_, SW_SHOW);
   }
   SetForegroundWindow(main_hwnd_);
+  controller_.notify_window_shown();
   update_refresh_timer();
   refresh_now();
+}
+
+void StudioWindowController::open_update_settings() {
+  deactivate_all_inputs();
+  settings_search_input_.set_text_silent("");
+  root_mode_ = RootMode::Settings;
+  settings_section_ = SettingsSectionId::System;
+  pending_scroll_to_update_ = true;
+  show_main_window();
 }
 
 void StudioWindowController::toggle_perf_window() {
@@ -211,6 +255,26 @@ void StudioWindowController::show_tray_context_menu() {
   POINT pt{};
   GetCursorPos(&pt);
   std::vector<PopupMenuItem> items;
+  if (state_.update.phase == UpdatePhase::Available &&
+      !state_.update.is_skipped &&
+      !state_.update.available_version.empty()) {
+    items.push_back(PopupMenuItem{
+        PopupMenuItem::Kind::Action,
+        "发现新版本 v" + state_.update.available_version + " · 立即更新",
+        {},
+        false,
+        false,
+        true,
+        {},
+        [this]() {
+          open_update_settings();
+          controller_.install_available_update();
+          refresh_now();
+        },
+        "update",
+    });
+    items.push_back(PopupMenuItem{PopupMenuItem::Kind::Separator});
+  }
   items.push_back(PopupMenuItem{
       PopupMenuItem::Kind::Action,
       "打开主窗口",
@@ -1080,6 +1144,43 @@ void StudioWindowController::draw_custom_header(const RenderTarget& t,
               f_ui_11_b_.Get(), perf_open ? p.accent_deep : p.text_2,
               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   t.add_hit(perf_r, [this]() { toggle_perf_window(); });
+
+  // Global in-app update badge (visible across all tabs/views when unskipped update or progress active)
+  const auto& upd = state_.update;
+  if (upd.has_visible_update()) {
+    std::string badge_lbl;
+    if (upd.phase == UpdatePhase::Downloading) {
+      const int pct =
+          static_cast<int>(std::lround(std::clamp(upd.progress, 0.0, 1.0) * 100.0));
+      badge_lbl = "下载 " + std::to_string(pct) + "%";
+    } else if (upd.phase == UpdatePhase::Verifying) {
+      badge_lbl = "校验更新";
+    } else if (upd.phase == UpdatePhase::Installing) {
+      badge_lbl = "正在更新";
+    } else if (!upd.available_version.empty() && win_w >= 620.0F) {
+      badge_lbl = "v" + upd.available_version + " 可用";
+    } else {
+      badge_lbl = "有更新";
+    }
+    const float text_w = std::ceil(res_.measure(badge_lbl, f_ui_11_b_.Get()).width);
+    const float upd_w = std::clamp(text_w + 34.0F, 72.0F, 138.0F);
+    const float upd_x = perf_x - upd_w - 8.0F;
+    const D2D1_RECT_F upd_r = D2D1::RectF(upd_x, ctrl_y + 1.0F, upd_x + upd_w,
+                                          ctrl_y + ctrl_h - 1.0F);
+    header_interactive_rects_.push_back(upd_r);
+    t.fill_round(upd_r, 14.0F,
+                 t.is_hovered(upd_r) ? p.hover : p.accent_soft);
+    t.stroke_round(upd_r, 14.0F, p.accent, 1.0F);
+    draw_quiet_glyph(t, "update", upd_r.left + 13.0F, cy, 12.5F,
+                     p.accent_deep);
+    t.draw_text(badge_lbl,
+                D2D1::RectF(upd_r.left + 24.0F, upd_r.top, upd_r.right - 8.0F,
+                            upd_r.bottom),
+                f_ui_11_b_.Get(), p.accent_deep,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    t.add_hit(upd_r, [this]() { open_update_settings(); });
+  }
 }
 
 void StudioWindowController::paint_main() {
@@ -1208,7 +1309,20 @@ void StudioWindowController::paint_main() {
       t.stroke_round(stage, 20.0F, theme_.line, 1.0F);
       const float vp_h = stage.bottom - stage.top;
       right_max_scroll_ = std::max(0.0F, content_h - vp_h + 24.0F);
-      right_scroll_y_ = std::clamp(right_scroll_y_, 0.0F, right_max_scroll_);
+      if (pending_scroll_to_update_) {
+        pending_scroll_to_update_ = false;
+        const float target_y =
+            settings_update_card_offset_ > 0.0F
+                ? (settings_update_card_offset_ - 16.0F)
+                : settings_section_offsets_[static_cast<int>(
+                      SettingsSectionId::System)];
+        right_scroll_y_ = std::clamp(target_y, 0.0F, right_max_scroll_);
+        if (main_hwnd_ != nullptr) {
+          InvalidateRect(main_hwnd_, nullptr, FALSE);
+        }
+      } else {
+        right_scroll_y_ = std::clamp(right_scroll_y_, 0.0F, right_max_scroll_);
+      }
     }
   }
 
@@ -1709,11 +1823,16 @@ LRESULT StudioWindowController::handle_main_msg(HWND hwnd, UINT msg, WPARAM wp,
         toggle_tray_popover();
       } else if (lp == WM_LBUTTONDBLCLK) {
         show_main_window();
+      } else if (lp == NIN_BALLOONUSERCLICK) {
+        open_update_settings();
       } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
         show_tray_context_menu();
       }
       return 0;
     }
+    case kMsgUpdateChanged:
+      refresh_now();
+      return 0;
     case WM_CLIPBOARDUPDATE:
       handle_clipboard_update();
       return 0;
@@ -1868,6 +1987,14 @@ int StudioWindowController::run() {
       (AddClipboardFormatListener(main_hwnd_) != FALSE);
 
   install_tray_icon();
+  {
+    const HWND target_hwnd = main_hwnd_;
+    controller_.set_update_state_changed_callback([target_hwnd]() {
+      if (target_hwnd != nullptr && IsWindow(target_hwnd) != FALSE) {
+        PostMessageW(target_hwnd, kMsgUpdateChanged, 0, 0);
+      }
+    });
+  }
   SetWindowPos(main_hwnd_, nullptr, 0, 0, win_w, win_h,
                SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
   ShowWindow(main_hwnd_, SW_SHOW);

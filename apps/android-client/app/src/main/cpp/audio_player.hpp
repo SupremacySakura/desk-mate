@@ -7,8 +7,20 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace deskmate::android {
+
+struct AudioDiagnostics {
+  deskmate::platform::AudioRingDiagnostics ring{};
+  bool is_open{false};
+  bool is_exclusive{false};
+  bool is_low_latency{false};
+  std::int32_t frames_per_burst{0};
+  std::int32_t buffer_size_frames{0};
+  std::int32_t buffer_capacity_frames{0};
+  std::string mode{"未启用"};
+};
 
 class AudioPlayer {
  public:
@@ -19,6 +31,7 @@ class AudioPlayer {
   AudioPlayer& operator=(const AudioPlayer&) = delete;
 
   bool open(std::uint32_t sample_rate_hz, std::uint8_t channels);
+  void set_transport_mode(bool is_lan);
   void push(const std::uint8_t* pcm_data, std::size_t byte_count);
   void reset_buffer();
   void close();
@@ -29,6 +42,7 @@ class AudioPlayer {
   }
   [[nodiscard]] std::uint32_t sample_rate_hz() const { return sample_rate_hz_; }
   [[nodiscard]] std::uint8_t channels() const { return channels_; }
+  [[nodiscard]] AudioDiagnostics diagnostics() const;
 
  private:
   static aaudio_data_callback_result_t data_callback(AAudioStream* stream,
@@ -41,6 +55,13 @@ class AudioPlayer {
   AAudioStream* stream_{nullptr};
   std::uint32_t sample_rate_hz_{0};
   std::uint8_t channels_{0};
+  bool is_lan_{false};
+  bool actual_exclusive_{false};
+  bool actual_low_latency_{false};
+  std::int32_t frames_per_burst_{0};
+  std::int32_t buffer_size_frames_{0};
+  std::int32_t buffer_capacity_frames_{0};
+  std::string actual_mode_{"未启用"};
   std::atomic<bool> needs_reopen_{false};
   deskmate::platform::AudioPcmRingBuffer ring_buffer_;
 };

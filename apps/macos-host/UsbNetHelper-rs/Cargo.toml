@@ -1,0 +1,15 @@
+[package]
+name = "deskmate-usbnet-helper"
+version = "1.0.2"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "DeskMateUsbNetHelper"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+panic = "abort"

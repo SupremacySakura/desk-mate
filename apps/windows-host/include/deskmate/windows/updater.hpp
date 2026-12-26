@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -11,6 +12,15 @@
 #include <vector>
 
 namespace deskmate::windows {
+
+inline constexpr std::int64_t kUpdateStartupDelaySeconds = 4;
+inline constexpr std::int64_t kUpdatePeriodicIntervalSeconds = 2 * 60 * 60;
+inline constexpr std::int64_t kUpdateMinThrottleIntervalSeconds = 30 * 60;
+inline constexpr std::array<std::int64_t, 3> kUpdateRetryBackoffSeconds = {
+    30,
+    120,
+    600,
+};
 
 inline constexpr const char* kWindowsHostVersion = "2.3.0";
 inline constexpr const char* kWindowsInstallerAppId =
@@ -81,10 +91,80 @@ struct UpdateUiState {
   std::string error_message;
   bool auto_check_updates{true};
   std::string mirror_prefix;
+  std::string skipped_version;
+  std::string last_notified_version;
+  bool is_skipped{false};
+  std::int64_t last_checked_epoch_s{0};
+  std::string last_checked_text;
   bool restart_requested{false};
   std::size_t legacy_file_count{0};
   std::uint64_t legacy_total_bytes{0};
   std::string legacy_cleanup_message;
+
+  [[nodiscard]] bool has_visible_update() const noexcept {
+    if (phase == UpdatePhase::Downloading ||
+        phase == UpdatePhase::Verifying ||
+        phase == UpdatePhase::Installing) {
+      return true;
+    }
+    if (phase == UpdatePhase::Available) {
+      return !is_skipped && !available_version.empty();
+    }
+    return false;
+  }
+};
+
+class UpdateCheckScheduler {
+ public:
+  void reset(std::int64_t now_s) noexcept;
+  void set_auto_check_enabled(bool enabled, std::int64_t now_s) noexcept;
+  void record_attempt(std::int64_t now_s) noexcept;
+  void record_result(bool manual, bool succeeded, std::int64_t now_s) noexcept;
+
+  [[nodiscard]] bool should_check_on_wake(std::int64_t now_s) const noexcept;
+  [[nodiscard]] bool should_check_on_window_shown(
+      std::int64_t now_s) const noexcept;
+  [[nodiscard]] std::int64_t next_wait_seconds(
+      std::int64_t now_s) const noexcept;
+  [[nodiscard]] bool is_due(std::int64_t now_s) const noexcept;
+
+  [[nodiscard]] bool auto_check_enabled() const noexcept {
+    return auto_check_enabled_;
+  }
+  [[nodiscard]] std::size_t retry_count() const noexcept {
+    return retry_count_;
+  }
+  [[nodiscard]] std::int64_t last_attempt_s() const noexcept {
+    return last_attempt_s_;
+  }
+  [[nodiscard]] std::int64_t next_check_s() const noexcept {
+    return next_check_s_;
+  }
+  [[nodiscard]] bool has_attempted() const noexcept { return has_attempted_; }
+
+ private:
+  bool auto_check_enabled_{true};
+  bool has_attempted_{false};
+  bool startup_pending_{true};
+  std::int64_t last_attempt_s_{0};
+  std::int64_t next_check_s_{0};
+  std::size_t retry_count_{0};
+};
+
+[[nodiscard]] bool should_suppress_update_for_skip(
+    std::string_view candidate_version, std::string_view skipped_version,
+    bool manual);
+
+[[nodiscard]] bool should_emit_update_notification(
+    const UpdateUiState& state, std::string_view last_notified_version);
+
+[[nodiscard]] std::string format_update_last_checked_text(
+    std::int64_t last_checked_epoch_s, std::int64_t now_epoch_s = 0);
+
+struct UpdateManagerCallbacks {
+  std::function<void()> on_state_change;
+  std::function<void(bool manual, bool succeeded)> on_check_completed;
+  std::function<void()> on_skipped_version_cleared;
 };
 
 class UpdateManager {
@@ -96,9 +176,14 @@ class UpdateManager {
   UpdateManager& operator=(const UpdateManager&) = delete;
 
   void set_preferences(bool auto_check, std::string mirror_prefix);
+  void set_skip_and_notification_state(std::string skipped_version,
+                                       std::string last_notified_version);
+  void set_last_notified_version(std::string version);
+  void set_callbacks(UpdateManagerCallbacks callbacks);
   [[nodiscard]] UpdateUiState snapshot() const;
 
   void check_for_updates(bool manual);
+  std::string skip_available_update();
   void download_and_install(std::function<void()> before_restart);
   void refresh_legacy_artifacts();
   LegacyCleanupSummary cleanup_legacy_artifacts();

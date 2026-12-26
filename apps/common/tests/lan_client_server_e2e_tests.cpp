@@ -3306,6 +3306,338 @@ void test_client_ignores_unauthenticated_garbage_udp_packets() {
   std::filesystem::remove(client_store_path, ec);
 }
 
+void test_udp_audio_negotiation_delivery_and_legacy_fallback() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::platform;
+  using namespace deskmate::lan;
+
+  const std::string host_store_path = make_temp_store_path("udp_audio_host");
+  const std::string client_store_path = make_temp_store_path("udp_audio_client");
+  SteadyClock clock;
+
+  LanIdentityStore host_store;
+  LanIdentityStore client_store;
+  CHECK(host_store.load_or_create(host_store_path));
+  CHECK(client_store.load_or_create(client_store_path));
+
+  LanPairingSessionManager pairing(clock);
+  CHECK(pairing.refresh_pairing());
+
+  LanHostServer server(host_store, pairing, clock);
+  LanHostServerConfig srv_cfg;
+  srv_cfg.tcp_port = 0;
+  srv_cfg.udp_video_port = 0;
+  srv_cfg.host_name = "DeskMate-Audio-E2E";
+  srv_cfg.host_platform = ClientPlatform::MacOS;
+  srv_cfg.allow_loopback = true;
+  srv_cfg.bind_ip = "127.0.0.1";
+  srv_cfg.pbkdf2_iterations = 1000;
+  CHECK(server.start(srv_cfg));
+
+  std::atomic<bool> stop_server{false};
+  std::thread server_thread([&]() {
+    while (!stop_server.load(std::memory_order_acquire)) {
+      server.pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  LanClientSession lan_client(client_store);
+  LanConnectRequest req;
+  req.host_ip = "127.0.0.1";
+  req.tcp_port = server.local_tcp_port();
+  req.pin = pairing.current_pin();
+  req.allow_loopback = true;
+  req.pbkdf2_iterations = 1000;
+  req.device_name = "AudioTablet";
+  req.client_platform = ClientPlatform::Android;
+  CHECK(lan_client.connect(req) == LanClientError::None);
+
+  auto peers = wait_for_accepted_peers(server, 1);
+  stop_server.store(true, std::memory_order_release);
+  server_thread.join();
+  CHECK(peers.size() == 1);
+  if (peers.size() != 1 || !lan_client.is_connected()) {
+    std::error_code ec;
+    std::filesystem::remove(host_store_path, ec);
+    std::filesystem::remove(client_store_path, ec);
+    return;
+  }
+  auto& host_peer = peers[0];
+
+  auto make_audio = [](std::uint8_t tag) {
+    AudioFrame f;
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 2;
+    f.sample_rate_hz = 48000;
+    f.data.resize(960);
+    for (std::size_t i = 0; i < f.data.size(); ++i) {
+      f.data[i] = static_cast<std::uint8_t>((tag * 31U + i) & 0xFFU);
+    }
+    return f;
+  };
+
+  // Before negotiation & bind, UDP audio must be inactive on both ends.
+  CHECK(!host_peer.udp_video->udp_audio_active());
+  CHECK(!lan_client.udp_audio_active());
+  CHECK(!host_peer.udp_video->send_audio_frame(make_audio(0), 1000ULL,
+                                               clock.now_ns()));
+
+  CapabilitySet caps;
+  caps.encoders = {VideoEncoder::H264};
+  caps.pixel_formats = {PixelFormat::Nv12};
+  caps.resolutions = {{1920, 1080, 60}};
+
+  HostSessionConfig host_cfg;
+  host_cfg.capabilities = caps;
+  host_cfg.video_stream_id = 1;
+  host_cfg.host_capabilities.host_os = HostOs::MacOS;
+  host_cfg.host_capabilities.input_capabilities = kInputCapLanUdpFec;
+
+  DeviceSessionConfig dev_cfg;
+  dev_cfg.session_nonce = lan_client.session_nonce();
+  dev_cfg.capabilities = caps;
+  dev_cfg.client_platform = ClientPlatform::Android;
+
+  TestDeviceBoundary boundary;
+  SurfaceOwner surface;
+  (void)surface.attach();
+
+  HostSession host_session(*host_peer.encrypted_io, clock, host_cfg);
+  DeviceSession dev_session(*lan_client.byte_io(), clock, dev_cfg, &boundary,
+                            &surface);
+  (void)dev_session.attach_surface();
+  host_session.start();
+  dev_session.start();
+
+  bool streaming = false;
+  bool sent_idr = false;
+  for (int i = 0; i < 300; ++i) {
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    if (!sent_idr && host_session.state() == SessionState::Streaming) {
+      std::vector<std::uint8_t> idr = {0, 0, 0, 1, 0x65, 1, 2};
+      CHECK(host_session.send_video_frame(idr, 1000ULL, true) ==
+            VideoSendStatus::Sent);
+      sent_idr = true;
+    }
+    if (host_session.state() == SessionState::Streaming &&
+        dev_session.state() == SessionState::Streaming) {
+      streaming = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(streaming);
+
+  // 1) Negotiate LanVideoConfig with kLanVideoConfigFlagUdpAudio (0x08).
+  CHECK(lan_client.send_video_config(dev_session, 1, 0));
+  bool saw_client_audio_flag = false;
+  bool saw_host_audio_flag = false;
+  bool udp_bound = false;
+  std::uint64_t sim_now_us = 100'000ULL;
+  for (int i = 0; i < 150; ++i) {
+    sim_now_us += 2'000ULL;
+    host_session.pump();
+    (void)host_peer.encrypted_io->flush_tx();
+    dev_session.pump();
+    (void)lan_client.flush_tx();
+    for (const auto& msg : host_session.take_lan_video_config_messages()) {
+      saw_client_audio_flag =
+          (msg.flags & kLanVideoConfigFlagUdpAudio) != 0;
+      const auto ack =
+          host_peer.udp_video->handle_video_config(msg, clock.now_ns());
+      saw_host_audio_flag = (ack.flags & kLanVideoConfigFlagUdpAudio) != 0;
+      CHECK(host_session.send_lan_video_config(ack) ==
+            SessionCommandStatus::Ok);
+    }
+    (void)lan_client.pump_media(dev_session, sim_now_us, 16'667ULL, 1'500U);
+    (void)host_peer.udp_video->pump_bind_packets(clock.now_ns());
+    if (host_peer.udp_video->is_udp_bound() && lan_client.stats().udp_active) {
+      udp_bound = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(udp_bound);
+  CHECK(saw_client_audio_flag);
+  CHECK(saw_host_audio_flag);
+  CHECK(host_peer.udp_video->udp_audio_active());
+  CHECK(host_peer.udp_video->metrics().udp_audio_active);
+  CHECK(lan_client.udp_audio_active());
+  CHECK(lan_client.stats().udp_audio_active);
+
+  // 2) Deliver 8 consecutive 5ms frames over dedicated UDP RX thread and
+  //    verify BOTH callback delivery AND take_udp_audio_frames() queue!
+  std::mutex cb_mu;
+  std::vector<ReceivedAudioFrame> cb_frames;
+  lan_client.set_udp_audio_callback([&](const ReceivedAudioFrame& rf) {
+    std::lock_guard<std::mutex> lock(cb_mu);
+    cb_frames.push_back(rf);
+  });
+  lan_client.start_udp_rx_thread();
+
+  const std::uint64_t base_ns = clock.now_ns();
+  for (int i = 0; i < 8; ++i) {
+    const auto af = make_audio(static_cast<std::uint8_t>(i + 1));
+    CHECK(host_peer.udp_video->send_audio_frame(
+        af, static_cast<std::uint64_t>(10'000 + i * 5'000),
+        base_ns + static_cast<std::uint64_t>(i) * 5'000'000ULL));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  for (int wait = 0; wait < 100; ++wait) {
+    std::lock_guard<std::mutex> lock(cb_mu);
+    if (cb_frames.size() >= 8U) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(cb_mu);
+    CHECK(cb_frames.size() == 8U);
+    for (std::size_t i = 0; i < cb_frames.size(); ++i) {
+      CHECK(cb_frames[i].header.seq == static_cast<std::uint32_t>(i + 1));
+      CHECK(cb_frames[i].frame.data ==
+            make_audio(static_cast<std::uint8_t>(i + 1)).data);
+    }
+  }
+  const auto polled = lan_client.take_udp_audio_frames();
+  CHECK(polled.size() == 8U);
+  for (std::size_t i = 0; i < polled.size(); ++i) {
+    CHECK(polled[i].header.seq == static_cast<std::uint32_t>(i + 1));
+  }
+  CHECK(host_peer.udp_video->metrics().udp_audio_sent == 8U);
+  CHECK(lan_client.stats().udp_audio_received == 8U);
+  CHECK(lan_client.stats().udp_audio_recovered == 0U);
+  lan_client.stop_udp_rx_thread();
+
+  // 3) Verify legacy peer negotiation (no kLanVideoConfigFlagUdpAudio):
+  //    Host must not set 0x08 in ACK and udp_audio_active() must be false.
+  LanVideoConfigMessage legacy_req;
+  legacy_req.version = kLanVideoConfigEncodingVersion;
+  legacy_req.flags = kLanVideoConfigFlagMultiBlockUdp;  // no 0x08
+  legacy_req.udp_port = lan_client.stats().local_udp_port;
+  legacy_req.max_shard_payload = kDefaultLanShardPayload;
+  legacy_req.fec_mode = LanFecMode::Auto;
+  legacy_req.key_epoch = 1;
+  legacy_req.video_stream_id = 2;
+  const auto legacy_ack =
+      host_peer.udp_video->handle_video_config(legacy_req, clock.now_ns());
+  CHECK((legacy_ack.flags & kLanVideoConfigFlagAck) != 0);
+  CHECK((legacy_ack.flags & kLanVideoConfigFlagUdpAudio) == 0);
+  CHECK(!host_peer.udp_video->udp_audio_active());
+  CHECK(!host_peer.udp_video->metrics().udp_audio_active);
+  CHECK(!host_peer.udp_video->send_audio_frame(make_audio(9), 50'000ULL,
+                                               clock.now_ns()));
+
+  lan_client.handle_video_config_ack(legacy_ack, sim_now_us + 10'000ULL);
+  CHECK(!lan_client.udp_audio_active());
+  CHECK(!lan_client.stats().udp_audio_active);
+
+  // 5) Fallback TCP disables UDP audio on both sides even if previously active.
+  LanVideoConfigMessage reenable_req = legacy_req;
+  reenable_req.flags =
+      kLanVideoConfigFlagMultiBlockUdp | kLanVideoConfigFlagUdpAudio;
+  const auto reenable_ack =
+      host_peer.udp_video->handle_video_config(reenable_req, clock.now_ns());
+  CHECK((reenable_ack.flags & kLanVideoConfigFlagUdpAudio) != 0);
+  CHECK(host_peer.udp_video->udp_audio_active());
+  lan_client.handle_video_config_ack(reenable_ack, sim_now_us + 20'000ULL);
+  CHECK(lan_client.udp_audio_active());
+
+  LanVideoConfigMessage fb_req = reenable_req;
+  fb_req.flags = kLanVideoConfigFlagFallbackTcp | kLanVideoConfigFlagUdpAudio;
+  const auto fb_ack =
+      host_peer.udp_video->handle_video_config(fb_req, clock.now_ns());
+  CHECK((fb_ack.flags & kLanVideoConfigFlagFallbackTcp) != 0);
+  CHECK((fb_ack.flags & kLanVideoConfigFlagUdpAudio) == 0);
+  CHECK(!host_peer.udp_video->udp_audio_active());
+  CHECK(!host_peer.udp_video->send_audio_frame(make_audio(10), 60'000ULL,
+                                               clock.now_ns()));
+  lan_client.handle_video_config_ack(fb_ack, sim_now_us + 30'000ULL);
+  CHECK(!lan_client.udp_audio_active());
+  CHECK(!lan_client.stats().udp_audio_active);
+
+  lan_client.disconnect();
+  std::error_code ec;
+  std::filesystem::remove(host_store_path, ec);
+  std::filesystem::remove(client_store_path, ec);
+}
+
+void test_udp_audio_single_loss_recovery_loopback() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::platform;
+  using namespace deskmate::lan;
+
+  const std::string client_store_path =
+      make_temp_store_path("udp_audio_loss_client");
+  LanIdentityStore client_store;
+  CHECK(client_store.load_or_create(client_store_path));
+
+  // Hand-wire a loopback UDP sender + proxy loss injector to verify
+  // LanClientSession recovers a single dropped primary packet via redundant.
+  std::array<std::uint8_t, kAeadKeySize> udp_key{};
+  udp_key.fill(0x5AU);
+  const std::uint32_t session_nonce = 0x11223344U;
+  UdpSocket rx_sock;
+  CHECK(rx_sock.bind(0, false, "127.0.0.1"));
+  UdpSocket host_sock;
+  CHECK(host_sock.bind(0, false, "127.0.0.1"));
+
+  LanUdpAudioReceiver rx(udp_key, session_nonce, 0);
+  auto make_audio = [](std::uint8_t tag) {
+    AudioFrame f;
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 2;
+    f.sample_rate_hz = 48000;
+    f.data.assign(960, tag);
+    return f;
+  };
+
+  const auto p1 = encrypt_lan_udp_audio_datagram(
+      udp_key, session_nonce, 0, 1, false, 5000ULL, make_audio(0x11));
+  const auto p3 = encrypt_lan_udp_audio_datagram(
+      udp_key, session_nonce, 0, 3, false, 15000ULL, make_audio(0x33));
+  const auto r2 = encrypt_lan_udp_audio_datagram(
+      udp_key, session_nonce, 0, 2, true, 10000ULL, make_audio(0x22));
+  CHECK(p1.has_value() && p3.has_value() && r2.has_value());
+
+  // Drop primary 2; send primary 1, primary 3, redundant 2 over real UDP socket.
+  CHECK(host_sock.send_to(*p1, "127.0.0.1", rx_sock.local_port(), true).status ==
+        IoStatus::Ok);
+  CHECK(host_sock.send_to(*p3, "127.0.0.1", rx_sock.local_port(), true).status ==
+        IoStatus::Ok);
+  CHECK(host_sock.send_to(*r2, "127.0.0.1", rx_sock.local_port(), true).status ==
+        IoStatus::Ok);
+
+  std::vector<std::uint32_t> seqs;
+  std::array<std::uint8_t, 2048> buf{};
+  std::uint64_t now_ns = 1'000'000ULL;
+  for (int i = 0; i < 50 && seqs.size() < 3U; ++i) {
+    std::string peer_ip;
+    std::uint16_t peer_port = 0;
+    const auto res = rx_sock.recv_from(buf, peer_ip, peer_port, true);
+    if (res.status == IoStatus::Ok && res.bytes > 0) {
+      now_ns += 1'000'000ULL;
+      for (const auto& f : rx.feed_datagram(
+               std::span<const std::uint8_t>(buf.data(), res.bytes), now_ns)) {
+        seqs.push_back(f.header.seq);
+      }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK((seqs == std::vector<std::uint32_t>{1, 2, 3}));
+  CHECK(rx.stats().recovered_frames == 1U);
+
+  std::error_code ec;
+  std::filesystem::remove(client_store_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -3324,6 +3656,8 @@ int main() {
   test_video_config_bounded_ack_retry_and_stale_ack_guard();
   test_prev_stream_lan_summary_and_session_gate_subreasons();
   test_client_ignores_unauthenticated_garbage_udp_packets();
+  test_udp_audio_negotiation_delivery_and_legacy_fallback();
+  test_udp_audio_single_loss_recovery_loopback();
   if (g_failures != 0) {
     std::cerr << g_failures << " LAN client/server E2E test(s) failed.\n";
     return 1;

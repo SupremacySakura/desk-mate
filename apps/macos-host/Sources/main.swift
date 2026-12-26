@@ -111,10 +111,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var preparedForAppUpdateExit = false
     var activeModalCount = 0
     var statusItem: NSStatusItem?
+    var statusUpdateActionMenuItem: NSMenuItem?
     var statusSummaryMenuItem: NSMenuItem?
     var statusServiceToggleMenuItem: NSMenuItem?
     var statusPerfMonitorMenuItem: NSMenuItem?
     var lastStatusSummaryTitle = ""
+    var statusBarShowsUpdateDot = false
+    var statusBarUpdateDotColorHex = ""
+    let updateNotifier = SystemUpdateNotifier()
     var window: NSWindow?
     var performanceMonitorController: PerformanceMonitorPanelController?
     let windowModel = HostWindowModel()
@@ -353,8 +357,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         startTimer()
         if !options.dryRun { observeSystemEvents() }
+        updateNotifier.onOpenUpdate = { [weak self] in
+            self?.showUpdateSection(nil)
+        }
+        updateNotifier.configureIfAvailable()
         updateManager.onChange = { [weak self] _ in
             self?.syncWindow()
+        }
+        updateManager.onNewVersionToNotify = { [weak self] version, notes in
+            self?.updateNotifier.postNewVersionNotification(version: version, notes: notes)
         }
         lanDiscoveryPublisher.onStateChange = { [weak self] _ in
             DispatchQueue.main.async {
@@ -364,10 +375,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ClipboardSyncCoordinator.shared.onToast = { [weak self] message, isWarning in
             self?.showClipboardToast(message, isWarning: isWarning)
         }
-        if !options.dryRun && updateManager.autoCheckEnabled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                self?.updateManager.checkForUpdates(manual: false)
-            }
+        if !options.dryRun {
+            updateManager.startBackgroundScheduling()
         }
         if autoStartService || options.dryRun {
             serviceRunning = true
@@ -626,6 +635,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             wakeDebounceWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            if !options.dryRun {
+                updateManager.checkForUpdatesIfThrottled(reason: source.rawValue)
+            }
 
         case .screenIsUnlocked, .sessionDidBecomeActive:
             syncClipboardSyncCoordinator()
@@ -841,6 +853,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateManager.stopBackgroundScheduling()
         performanceMonitorController?.shutdown()
         powerKeepAlive.release()
         removeStatusItem()

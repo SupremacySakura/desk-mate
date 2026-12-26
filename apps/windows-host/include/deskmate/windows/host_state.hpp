@@ -76,6 +76,8 @@ struct HostPreferences {
   bool auto_connect_on_plug{true};
   bool auto_check_updates{true};
   std::string update_mirror_prefix;
+  std::string skipped_update_version;
+  std::string last_notified_update_version;
   std::string preferred_monitor_name;
   std::set<std::string> audio_target_device_ids;
   bool audio_mute_host{false};

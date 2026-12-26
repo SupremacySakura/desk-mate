@@ -1549,6 +1549,9 @@ void LanUdpVideoSender::refresh_udp_state_locked() noexcept {
   metrics_.udp_open = udp_.is_open();
   metrics_.udp_bound = udp_bound_;
   metrics_.fallback_tcp = fallback_tcp_;
+  metrics_.udp_audio_active =
+      !stopping_ && udp_.is_open() && udp_bound_ && !fallback_tcp_ &&
+      udp_audio_negotiated_;
   metrics_.active_fallback_reason = current_fallback_reason_;
   metrics_.diag_video_stream_id = video_stream_id_;
   metrics_.diag_key_epoch = key_epoch_;
@@ -1725,6 +1728,11 @@ LanUdpVideoSender::handle_video_config(
   const bool client_multi_block =
       (request.flags & deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp) !=
       0;
+  const bool client_udp_audio =
+      (request.flags & deskmate::protocol::kLanVideoConfigFlagUdpAudio) != 0;
+  if (stream_changed) {
+    has_prev_audio_ = false;
+  }
   const bool had_prior_fallback =
       !stream_changed &&
       (fallback_tcp_ || current_fallback_reason_ != LanUdpFallbackReason::None);
@@ -1732,6 +1740,9 @@ LanUdpVideoSender::handle_video_config(
   metrics_.fallback_tcp = fallback_tcp_;
   const bool enable_multi_block =
       client_multi_block && !fallback_tcp_ && udp_.is_open();
+  const bool enable_udp_audio =
+      client_udp_audio && !fallback_tcp_ && udp_.is_open();
+  udp_audio_negotiated_ = enable_udp_audio;
   fragmenter_.set_multi_block_enabled(enable_multi_block);
   if (client_requested_tcp) {
     ++metrics_.client_fallback_flag_events;
@@ -1759,8 +1770,13 @@ LanUdpVideoSender::handle_video_config(
   ack.flags = deskmate::protocol::kLanVideoConfigFlagAck;
   if (fallback_tcp_ || !udp_.is_open()) {
     ack.flags |= deskmate::protocol::kLanVideoConfigFlagFallbackTcp;
-  } else if (enable_multi_block) {
-    ack.flags |= deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp;
+  } else {
+    if (enable_multi_block) {
+      ack.flags |= deskmate::protocol::kLanVideoConfigFlagMultiBlockUdp;
+    }
+    if (enable_udp_audio) {
+      ack.flags |= deskmate::protocol::kLanVideoConfigFlagUdpAudio;
+    }
   }
   ack.udp_port = udp_.is_open() ? udp_.local_port() : 0;
   ack.max_shard_payload = shard_payload;
@@ -2045,6 +2061,7 @@ void LanUdpVideoSender::reset_stream_metrics_locked(
   const std::uint32_t rx_bitrate_kbps = metrics_.rx_bitrate_kbps;
   const bool has_origin = metrics_.has_diag_origin_ns;
   const std::uint64_t origin_ns = metrics_.diag_origin_ns;
+  const std::uint64_t udp_audio_sent = metrics_.udp_audio_sent;
   PrevStreamLanSummary next_prev = metrics_.prev_stream;
   if (stream_changed) {
     const bool has_activity =
@@ -2103,7 +2120,95 @@ void LanUdpVideoSender::reset_stream_metrics_locked(
   metrics_.has_diag_origin_ns = has_origin;
   metrics_.diag_origin_ns = origin_ns;
   metrics_.prev_stream = next_prev;
+  metrics_.udp_audio_sent = udp_audio_sent;
   refresh_udp_state_locked();
+}
+
+bool LanUdpVideoSender::udp_audio_active() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !stopping_ && udp_.is_open() && udp_bound_ && !fallback_tcp_ &&
+         udp_audio_negotiated_;
+}
+
+bool LanUdpVideoSender::send_audio_frame(
+    const deskmate::protocol::AudioFrame& frame, std::uint64_t timestamp_us,
+    std::uint64_t now_ns) {
+  std::optional<std::vector<std::uint8_t>> primary_dgram;
+  std::optional<std::vector<std::uint8_t>> redundant_dgram;
+  std::string peer_ip;
+  std::uint16_t peer_port = 0;
+  bool allow_loopback = false;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || !udp_.is_open() || !udp_bound_ || fallback_tcp_ ||
+        !udp_audio_negotiated_) {
+      return false;
+    }
+
+    const std::uint32_t seq = audio_seq_ + 1U;
+    primary_dgram = deskmate::lan::encrypt_lan_udp_audio_datagram(
+        udp_key_, session_nonce_, key_epoch_, seq, /*is_redundant=*/false,
+        timestamp_us, frame);
+    if (!primary_dgram.has_value()) {
+      return false;
+    }
+
+    const bool send_redundant =
+        has_prev_audio_ && prev_audio_key_epoch_ == key_epoch_ &&
+        prev_audio_seq_ + 1U == seq && now_ns >= prev_audio_sent_ns_ &&
+        (now_ns - prev_audio_sent_ns_) <=
+            deskmate::lan::kLanUdpAudioRedundancyMaxGapNs;
+    if (send_redundant) {
+      redundant_dgram = deskmate::lan::encrypt_lan_udp_audio_datagram(
+          udp_key_, session_nonce_, key_epoch_, prev_audio_seq_,
+          /*is_redundant=*/true, prev_audio_ts_us_, prev_audio_frame_);
+    }
+
+    audio_seq_ = seq;
+    has_prev_audio_ = true;
+    prev_audio_key_epoch_ = key_epoch_;
+    prev_audio_seq_ = seq;
+    prev_audio_ts_us_ = timestamp_us;
+    prev_audio_sent_ns_ = now_ns;
+    prev_audio_frame_ = frame;
+
+    peer_ip = bound_peer_ip_;
+    peer_port = bound_peer_port_;
+    allow_loopback = allow_loopback_;
+    ++in_flight_sends_;
+  }
+
+  struct InFlightSendGuard {
+    LanUdpVideoSender& self;
+    ~InFlightSendGuard() noexcept {
+      std::lock_guard<std::mutex> lock(self.mutex_);
+      if (self.in_flight_sends_ > 0) {
+        --self.in_flight_sends_;
+      }
+      if (self.in_flight_sends_ == 0) {
+        self.send_done_cv_.notify_all();
+      }
+    }
+  } in_flight_guard{*this};
+
+  if (stopping_flag_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const auto primary_res =
+      udp_.send_to(*primary_dgram, peer_ip, peer_port, allow_loopback);
+  if (primary_res.status != deskmate::protocol::IoStatus::Ok ||
+      primary_res.bytes != primary_dgram->size()) {
+    return false;
+  }
+  if (redundant_dgram.has_value() &&
+      !stopping_flag_.load(std::memory_order_acquire)) {
+    (void)udp_.send_to(*redundant_dgram, peer_ip, peer_port, allow_loopback);
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++metrics_.udp_audio_sent;
+  return true;
 }
 
 bool LanUdpVideoSender::is_udp_bound() const noexcept {

@@ -2,6 +2,8 @@
 
 #include <android/log.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #define LOG_TAG "DeskMateAudio"
@@ -10,8 +12,51 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace deskmate::android {
+namespace {
+
+const char* sharing_mode_label(aaudio_sharing_mode_t mode) {
+  return mode == AAUDIO_SHARING_MODE_EXCLUSIVE ? "EXCLUSIVE" : "SHARED";
+}
+
+const char* perf_mode_label(aaudio_performance_mode_t mode) {
+  if (mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY) {
+    return "FAST";
+  }
+  if (mode == AAUDIO_PERFORMANCE_MODE_POWER_SAVING) {
+    return "PS";
+  }
+  return "NORMAL";
+}
+
+std::string format_mode_label(bool is_open, aaudio_sharing_mode_t sharing,
+                              aaudio_performance_mode_t perf,
+                              std::int32_t frames_per_burst,
+                              std::int32_t buffer_size_frames) {
+  if (!is_open) {
+    return "未启用";
+  }
+  char buf[64]{};
+  if (frames_per_burst > 0 && buffer_size_frames > 0) {
+    const int bursts =
+        std::max(1, (buffer_size_frames + frames_per_burst / 2) /
+                        frames_per_burst);
+    std::snprintf(buf, sizeof(buf), "%s %s %dx%df", sharing_mode_label(sharing),
+                  perf_mode_label(perf), bursts, frames_per_burst);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%s %s", sharing_mode_label(sharing),
+                  perf_mode_label(perf));
+  }
+  return std::string(buf);
+}
+
+}  // namespace
 
 AudioPlayer::~AudioPlayer() { close(); }
+
+void AudioPlayer::set_transport_mode(bool is_lan) {
+  is_lan_ = is_lan;
+  ring_buffer_.set_transport_mode(is_lan);
+}
 
 bool AudioPlayer::open(std::uint32_t sample_rate_hz, std::uint8_t channels) {
   if (sample_rate_hz == 0 || channels == 0) {
@@ -23,40 +68,68 @@ bool AudioPlayer::open(std::uint32_t sample_rate_hz, std::uint8_t channels) {
   }
   close();
 
-  AAudioStreamBuilder* builder = nullptr;
-  aaudio_result_t res = AAudio_createStreamBuilder(&builder);
-  if (res != AAUDIO_OK || builder == nullptr) {
-    LOGE("AAudio_createStreamBuilder failed: %s", AAudio_convertResultToText(res));
-    return false;
-  }
+  auto try_open_stream = [&](aaudio_sharing_mode_t sharing_mode,
+                             AAudioStream** out_stream) -> aaudio_result_t {
+    AAudioStreamBuilder* builder = nullptr;
+    aaudio_result_t res = AAudio_createStreamBuilder(&builder);
+    if (res != AAUDIO_OK || builder == nullptr) {
+      LOGE("AAudio_createStreamBuilder failed: %s",
+           AAudio_convertResultToText(res));
+      return res;
+    }
 
-  AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-  AAudioStreamBuilder_setSampleRate(builder,
-                                    static_cast<std::int32_t>(sample_rate_hz));
-  AAudioStreamBuilder_setChannelCount(builder,
-                                      static_cast<std::int32_t>(channels));
-  AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
-  AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-  AAudioStreamBuilder_setPerformanceMode(builder,
-                                         AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(builder,
+                                      static_cast<std::int32_t>(sample_rate_hz));
+    AAudioStreamBuilder_setChannelCount(builder,
+                                        static_cast<std::int32_t>(channels));
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setSharingMode(builder, sharing_mode);
+    AAudioStreamBuilder_setPerformanceMode(builder,
+                                           AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
 #if __ANDROID_API__ >= 28
-  AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA);
+    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
 #endif
-  AAudioStreamBuilder_setDataCallback(builder, &AudioPlayer::data_callback,
-                                      this);
-  AAudioStreamBuilder_setErrorCallback(builder, &AudioPlayer::error_callback,
-                                       this);
+    AAudioStreamBuilder_setDataCallback(builder, &AudioPlayer::data_callback,
+                                        this);
+    AAudioStreamBuilder_setErrorCallback(builder, &AudioPlayer::error_callback,
+                                         this);
+
+    res = AAudioStreamBuilder_openStream(builder, out_stream);
+    AAudioStreamBuilder_delete(builder);
+    return res;
+  };
 
   AAudioStream* stream = nullptr;
-  res = AAudioStreamBuilder_openStream(builder, &stream);
-  AAudioStreamBuilder_delete(builder);
+  aaudio_result_t res =
+      try_open_stream(AAUDIO_SHARING_MODE_EXCLUSIVE, &stream);
+  if (res != AAUDIO_OK || stream == nullptr) {
+    LOGW("AAudio EXCLUSIVE open failed (%s); falling back to SHARED",
+         AAudio_convertResultToText(res));
+    stream = nullptr;
+    res = try_open_stream(AAUDIO_SHARING_MODE_SHARED, &stream);
+  }
   if (res != AAUDIO_OK || stream == nullptr) {
     LOGE("AAudioStreamBuilder_openStream failed: %s",
          AAudio_convertResultToText(res));
     return false;
   }
 
-  ring_buffer_.reset();
+  const std::int32_t frames_per_burst = AAudioStream_getFramesPerBurst(stream);
+  const std::int32_t capacity =
+      AAudioStream_getBufferCapacityInFrames(stream);
+  if (frames_per_burst > 0 && capacity > 0) {
+    const std::int32_t target = std::min(capacity, frames_per_burst * 2);
+    const aaudio_result_t buf_res =
+        AAudioStream_setBufferSizeInFrames(stream, target);
+    if (buf_res < 0) {
+      LOGW("AAudioStream_setBufferSizeInFrames(%d) failed: %s", target,
+           AAudio_convertResultToText(buf_res));
+    }
+  }
+
+  ring_buffer_.set_transport_mode(is_lan_);
+  ring_buffer_.configure_format(sample_rate_hz, channels);
   needs_reopen_.store(false, std::memory_order_release);
   sample_rate_hz_ = sample_rate_hz;
   channels_ = channels;
@@ -72,9 +145,38 @@ bool AudioPlayer::open(std::uint32_t sample_rate_hz, std::uint8_t channels) {
   }
 
   stream_ = stream;
-  LOGI("AAudio stream started %uHz %uch", sample_rate_hz_,
-       static_cast<unsigned>(channels_));
+  const aaudio_sharing_mode_t actual_sharing = AAudioStream_getSharingMode(stream);
+  const aaudio_performance_mode_t actual_perf_mode =
+      AAudioStream_getPerformanceMode(stream);
+  actual_exclusive_ = (actual_sharing == AAUDIO_SHARING_MODE_EXCLUSIVE);
+  actual_low_latency_ =
+      (actual_perf_mode == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+  frames_per_burst_ = AAudioStream_getFramesPerBurst(stream);
+  buffer_size_frames_ = AAudioStream_getBufferSizeInFrames(stream);
+  buffer_capacity_frames_ = AAudioStream_getBufferCapacityInFrames(stream);
+  actual_mode_ = format_mode_label(true, actual_sharing, actual_perf_mode,
+                                   frames_per_burst_, buffer_size_frames_);
+
+  LOGI("AAudio stream started %uHz %uch mode=%s burst=%d buf=%d cap=%d lan=%d",
+       sample_rate_hz_, static_cast<unsigned>(channels_), actual_mode_.c_str(),
+       frames_per_burst_, buffer_size_frames_, buffer_capacity_frames_,
+       is_lan_ ? 1 : 0);
   return true;
+}
+
+AudioDiagnostics AudioPlayer::diagnostics() const {
+  AudioDiagnostics diag{};
+  diag.ring = ring_buffer_.diagnostics();
+  diag.is_open = (stream_ != nullptr);
+  if (diag.is_open) {
+    diag.is_exclusive = actual_exclusive_;
+    diag.is_low_latency = actual_low_latency_;
+    diag.frames_per_burst = frames_per_burst_;
+    diag.buffer_size_frames = buffer_size_frames_;
+    diag.buffer_capacity_frames = buffer_capacity_frames_;
+    diag.mode = actual_mode_;
+  }
+  return diag;
 }
 
 void AudioPlayer::push(const std::uint8_t* pcm_data, std::size_t byte_count) {
@@ -102,6 +204,12 @@ void AudioPlayer::close() {
   ring_buffer_.reset();
   sample_rate_hz_ = 0;
   channels_ = 0;
+  actual_exclusive_ = false;
+  actual_low_latency_ = false;
+  frames_per_burst_ = 0;
+  buffer_size_frames_ = 0;
+  buffer_capacity_frames_ = 0;
+  actual_mode_ = "未启用";
   needs_reopen_.store(false, std::memory_order_release);
 }
 

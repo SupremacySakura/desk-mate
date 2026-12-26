@@ -1,39 +1,39 @@
 #include "deskmate/windows/trackpad_engine.hpp"
+#include "deskmate_desktop_core.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
+#include <vector>
 
 namespace deskmate::windows {
 namespace {
 
-constexpr double kTapMaxDurationS = 0.180;
-constexpr double kTapMaxTravelMm = 3.0;
-constexpr double kTapDragDoubleWindowS = 0.220;
-constexpr double kTapDragReleaseGraceS = 0.150;
-constexpr double kHoldDragDelayS = 0.300;
-constexpr double kHoldDragMaxTravelMm = 2.0;
-constexpr double kTwoFingerTapJoinWindowS = 0.060;
-constexpr double kTwoFingerTapMaxDurationS = 0.220;
-constexpr double kTwoFingerTapMaxTravelMm = 4.0;
 constexpr double kSwipeVerticalThresholdMm = 18.0;
 constexpr double kSwipeHorizontalThresholdMm = 22.0;
-constexpr double kPinchLockDeltaMm = 6.5;
 constexpr double kThreeFingerDragStartMm = 2.0;
-constexpr double kMomentumStepS = 1.0 / 120.0;
-constexpr double kMomentumDecayPerStep = 0.93;
 constexpr double kMomentumStartThresholdUnitsPerS = 60.0;
 constexpr double kMomentumStopThresholdUnitsPerS = 18.0;
-constexpr double kVelocityWindowS = 0.050;
+constexpr double kMomentumDecayPerStep = 0.93;
 
-float clamp01(float v) noexcept { return std::clamp(v, 0.0F, 1.0F); }
-
-double smoothstep(double edge0, double edge1, double x) noexcept {
-  if (edge1 <= edge0) {
-    return x >= edge1 ? 1.0 : 0.0;
+std::uint64_t seconds_to_us(double seconds) noexcept {
+  if (!std::isfinite(seconds) || seconds <= 0.0) {
+    return 0;
   }
-  const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-  return t * t * (3.0 - 2.0 * t);
+  return static_cast<std::uint64_t>(std::llround(seconds * 1.0e6));
+}
+
+std::int32_t to_dm_mode(MultiFingerGestureMode mode) noexcept {
+  switch (mode) {
+    case MultiFingerGestureMode::ThreeOrFourFingers:
+      return DM_GESTURE_MODE_THREE_OR_FOUR;
+    case MultiFingerGestureMode::ThreeFingers:
+      return DM_GESTURE_MODE_THREE_ONLY;
+    case MultiFingerGestureMode::FourFingers:
+      return DM_GESTURE_MODE_FOUR_ONLY;
+  }
+  return DM_GESTURE_MODE_THREE_OR_FOUR;
 }
 
 std::uint16_t modifier_bit_for_hid(std::uint32_t hid_usage) noexcept {
@@ -55,8 +55,9 @@ std::uint16_t modifier_bit_for_hid(std::uint32_t hid_usage) noexcept {
   }
 }
 
-void modifier_scancodes_for_bit(std::uint16_t bit,
-                                 std::pair<WindowsScanCode, WindowsScanCode>& out) noexcept {
+void modifier_scancodes_for_bit(
+    std::uint16_t bit,
+    std::pair<WindowsScanCode, WindowsScanCode>& out) noexcept {
   switch (bit) {
     case deskmate::protocol::kKeyModShift:
       out = {{0x2A, false}, {0x36, false}};
@@ -76,9 +77,53 @@ void modifier_scancodes_for_bit(std::uint16_t bit,
   }
 }
 
+DmTrackpadConfig build_dm_trackpad_config(const TrackpadEngineConfig& cfg,
+                                          MultiFingerGestureMode mode,
+                                          double surface_width_mm,
+                                          bool suppress_taps) noexcept {
+  DmTrackpadConfig out = dm_trackpad_config_default();
+  out.width_mm = std::max(40.0, surface_width_mm);
+  out.height_mm = std::max(30.0, cfg.height_mm);
+  out.one_euro_min_cutoff = cfg.one_euro_min_cutoff;
+  out.one_euro_beta = cfg.one_euro_beta;
+  out.one_euro_d_cutoff = cfg.one_euro_d_cutoff;
+  out.base_counts_per_mm = cfg.base_counts_per_mm;
+  out.pointer_speed_multiplier = 1.8;
+  out.host_pointer_speed_gain = 1.0;
+  out.scroll_speed_multiplier = 1.0;
+  out.scroll_units_per_mm = cfg.scroll_units_per_mm;
+  out.momentum_start_threshold = kMomentumStartThresholdUnitsPerS;
+  out.momentum_stop_threshold = kMomentumStopThresholdUnitsPerS;
+  out.momentum_decay_per_step = kMomentumDecayPerStep;
+  out.pinch_step_mm = 0.0;  // Windows emits continuous Ctrl + wheel zoom.
+  out.invert_scroll_x = 1;
+  out.enable_hold_drag = 1;
+  out.suppress_tap_and_system_gestures = suppress_taps ? 1 : 0;
+
+  DmGestureConfig& g = out.gesture_config;
+  g = dm_gesture_config_default();
+  g.mode = to_dm_mode(mode);
+  g.enable_three_finger_drag = cfg.three_finger_drag ? 1 : 0;
+  g.implicit_three_finger_drag_in_four_mode = 1;
+  g.three_finger_alt_tab = cfg.three_finger_alt_tab ? 1 : 0;
+  g.use_physical_mm = 1;
+  g.invert_horizontal_swipe = 0;
+  g.stabilize_three_finger_swipes = 0;
+  g.reject_four_finger_into_cooldown = 0;
+  g.stabilization_window_us = 45000;
+  g.norm_swipe_threshold = 0.055;
+  g.norm_drag_start_threshold = 0.008;
+  g.norm_axis_dominance_ratio = 1.2;
+  g.mm_vertical_threshold = kSwipeVerticalThresholdMm;
+  g.mm_horizontal_threshold = kSwipeHorizontalThresholdMm;
+  g.mm_drag_start_threshold = kThreeFingerDragStartMm;
+  return out;
+}
+
 }  // namespace
 
-WindowsScanCode hid_usage_to_windows_scancode(std::uint32_t hid_usage) noexcept {
+WindowsScanCode hid_usage_to_windows_scancode(
+    std::uint32_t hid_usage) noexcept {
   // USB HID Usage Page 0x07 (Keyboard/Keypad) -> IBM Set-1 Scan Code.
   static constexpr std::array<std::uint16_t, 26> kAlphaScan = {
       0x1E,  // A (0x04)
@@ -177,7 +222,8 @@ WindowsScanCode hid_usage_to_windows_scancode(std::uint32_t hid_usage) noexcept 
   }
 }
 
-std::uint16_t hid_consumer_to_windows_vk(std::uint32_t consumer_usage) noexcept {
+std::uint16_t hid_consumer_to_windows_vk(
+    std::uint32_t consumer_usage) noexcept {
   switch (consumer_usage) {
     case 0xE9: return 0xAF;  // VK_VOLUME_UP
     case 0xEA: return 0xAE;  // VK_VOLUME_DOWN
@@ -228,93 +274,227 @@ double OneEuroFilter1D::filter(double value, double dt_seconds) noexcept {
   return hat;
 }
 
-TrackpadEngine::TrackpadEngine(TouchInputSink* sink, TrackpadEngineConfig config)
-    : sink_(sink),
-      config_(config),
-      surface_width_mm_(std::max(40.0, config.width_mm)),
-      active_width_mm_(std::max(40.0, config.width_mm)),
-      active_height_mm_(std::max(30.0, config.height_mm)),
-      filter_x_(config.one_euro_min_cutoff, config.one_euro_beta,
-                config.one_euro_d_cutoff),
-      filter_y_(config.one_euro_min_cutoff, config.one_euro_beta,
-                config.one_euro_d_cutoff) {
-  sync_multi_finger_router_config();
+void TrackpadEngine::HandleDeleter::operator()(
+    DmTrackpadEngine* ptr) const noexcept {
+  if (ptr != nullptr) {
+    dm_trackpad_destroy(ptr);
+  }
 }
 
-void TrackpadEngine::sync_multi_finger_router_config() noexcept {
-  MultiFingerGestureConfig cfg = multi_finger_router_.config();
-  cfg.use_physical_mm = true;
-  cfg.invert_horizontal_desktop_swipe = false;
-  cfg.enable_three_finger_drag = config_.three_finger_drag;
-  cfg.three_finger_alt_tab = config_.three_finger_alt_tab;
-  cfg.mm_vertical_threshold = kSwipeVerticalThresholdMm;
-  cfg.mm_horizontal_threshold = kSwipeHorizontalThresholdMm;
-  cfg.mm_drag_start_threshold = kThreeFingerDragStartMm;
-  multi_finger_router_.set_config(cfg);
+TrackpadEngine::TrackpadEngine(TouchInputSink* sink,
+                               TrackpadEngineConfig config)
+    : sink_(sink),
+      config_(config),
+      surface_width_mm_(std::max(40.0, config.width_mm)) {
+  const DmTrackpadConfig dm_cfg = build_dm_trackpad_config(
+      config_, gesture_mode_, surface_width_mm_, suppress_taps_);
+  handle_.reset(dm_trackpad_create(&dm_cfg));
+}
+
+TrackpadEngine::~TrackpadEngine() noexcept = default;
+
+TrackpadEngine::TrackpadEngine(TrackpadEngine&& other) noexcept = default;
+
+TrackpadEngine& TrackpadEngine::operator=(TrackpadEngine&& other) noexcept =
+    default;
+
+void TrackpadEngine::sync_engine_config() noexcept {
+  if (handle_ == nullptr) {
+    return;
+  }
+  const DmTrackpadConfig dm_cfg = build_dm_trackpad_config(
+      config_, gesture_mode_, surface_width_mm_, suppress_taps_);
+  dm_trackpad_set_config(handle_.get(), &dm_cfg);
 }
 
 void TrackpadEngine::set_config(TrackpadEngineConfig config) {
   config_ = config;
   surface_width_mm_ = std::max(40.0, config.width_mm);
-  active_width_mm_ = std::max(40.0, config.width_mm);
-  active_height_mm_ = std::max(30.0, config.height_mm);
-  filter_x_ = OneEuroFilter1D(config.one_euro_min_cutoff, config.one_euro_beta,
-                              config.one_euro_d_cutoff);
-  filter_y_ = OneEuroFilter1D(config.one_euro_min_cutoff, config.one_euro_beta,
-                              config.one_euro_d_cutoff);
-  sync_multi_finger_router_config();
+  sync_engine_config();
 }
 
 void TrackpadEngine::set_multi_finger_gesture_mode(
     MultiFingerGestureMode mode) noexcept {
-  multi_finger_router_.set_mode(mode);
+  gesture_mode_ = mode;
+  sync_engine_config();
 }
 
-double TrackpadEngine::pointer_gain_for_speed_mm_s(double speed_mm_s) noexcept {
-  const double v = std::max(0.0, speed_mm_s);
-  if (v < 30.0) {
-    return 0.8 + 0.2 * smoothstep(0.0, 30.0, v);
-  }
-  if (v <= 250.0) {
-    const double t = (v - 30.0) / 220.0;
-    return 1.0 + 2.2 * std::pow(t, 1.35);
-  }
-  return std::min(4.5, 3.2 + 1.3 * (1.0 - std::exp(-(v - 250.0) / 140.0)));
+void TrackpadEngine::set_surface_width_mm(double width_mm) noexcept {
+  surface_width_mm_ = std::max(40.0, width_mm);
+  sync_engine_config();
 }
 
-double TrackpadEngine::mm_distance(float x1, float y1, float x2,
-                                   float y2) const noexcept {
-  const double dx = static_cast<double>(x2 - x1) * active_width_mm_;
-  const double dy = static_cast<double>(y2 - y1) * active_height_mm_;
-  return std::hypot(dx, dy);
+void TrackpadEngine::set_suppress_taps(bool suppress) noexcept {
+  suppress_taps_ = suppress;
+  sync_engine_config();
 }
 
-void TrackpadEngine::update_aspect_if_present(float dx_field) noexcept {
-  if (dx_field > 0.25F && dx_field < 4.5F) {
-    active_width_mm_ = std::max(40.0, surface_width_mm_);
-    active_height_mm_ =
-        std::clamp(active_width_mm_ / static_cast<double>(dx_field), 40.0,
-                   active_width_mm_ * 1.2);
-  }
+double TrackpadEngine::pointer_gain_for_speed_mm_s(
+    double speed_mm_s) noexcept {
+  return dm_trackpad_pointer_gain_for_speed(speed_mm_s);
 }
 
-double TrackpadEngine::compute_event_time_seconds(
-    const deskmate::protocol::InputEvent& event,
-    double fallback_now_seconds) noexcept {
-  if (event.timestamp_us != 0) {
-    const double ts = static_cast<double>(event.timestamp_us) * 1.0e-6;
-    if (last_client_ts_us_ == 0 || event.timestamp_us >= last_client_ts_us_) {
-      last_client_ts_us_ = event.timestamp_us;
-      last_ts_seconds_ = ts;
-      return ts;
+bool TrackpadEngine::has_active_momentum() const noexcept {
+  return handle_ != nullptr &&
+         dm_trackpad_is_momentum_active(handle_.get()) != 0;
+}
+
+bool TrackpadEngine::has_active_touch_or_momentum() const noexcept {
+  return (handle_ != nullptr &&
+          dm_trackpad_has_active_state(handle_.get()) != 0) ||
+         left_button_held_ || right_button_held_ || pinch_ctrl_held_;
+}
+
+namespace {
+
+template <typename ShortcutFn>
+void dispatch_actions(const DmTrackpadAction* actions, std::size_t count,
+                      TouchInputSink* sink, bool& left_held, bool& right_held,
+                      bool& pinch_ctrl_held,
+                      const std::set<std::pair<std::uint16_t, bool>>& pressed_scancodes,
+                      ShortcutFn&& on_shortcut) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const DmTrackpadAction& a = actions[i];
+    switch (a.kind) {
+      case DM_TP_ACTION_MOVE:
+        if (sink != nullptr && (a.dx != 0 || a.dy != 0)) {
+          sink->post_mouse_relative(a.dx, a.dy);
+        }
+        break;
+      case DM_TP_ACTION_LEFT_DOWN:
+        left_held = true;
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Left, true);
+        }
+        break;
+      case DM_TP_ACTION_LEFT_UP:
+        left_held = false;
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Left, false);
+        }
+        break;
+      case DM_TP_ACTION_RIGHT_DOWN:
+        right_held = true;
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Right, true);
+        }
+        break;
+      case DM_TP_ACTION_RIGHT_UP:
+        right_held = false;
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Right, false);
+        }
+        break;
+      case DM_TP_ACTION_RIGHT_CLICK:
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Right, true);
+          sink->post_mouse_button(MouseButtonKind::Right, false);
+        }
+        break;
+      case DM_TP_ACTION_SCROLL:
+        if (sink != nullptr && (a.dx != 0 || a.dy != 0)) {
+          sink->post_wheel_delta(a.dx, a.dy);
+        }
+        break;
+      case DM_TP_ACTION_PINCH_BEGIN:
+        if (!pinch_ctrl_held) {
+          pinch_ctrl_held = true;
+          if (sink != nullptr && !pressed_scancodes.contains({0x1D, false})) {
+            sink->post_scancode_key(0x1D, false, true);
+          }
+        }
+        break;
+      case DM_TP_ACTION_PINCH_ZOOM:
+        if (!pinch_ctrl_held) {
+          pinch_ctrl_held = true;
+          if (sink != nullptr && !pressed_scancodes.contains({0x1D, false})) {
+            sink->post_scancode_key(0x1D, false, true);
+          }
+        }
+        if (sink != nullptr && a.dx != 0) {
+          sink->post_wheel_delta(0, a.dx);
+        }
+        break;
+      case DM_TP_ACTION_PINCH_END:
+        if (pinch_ctrl_held) {
+          pinch_ctrl_held = false;
+          if (sink != nullptr && !pressed_scancodes.contains({0x1D, false})) {
+            sink->post_scancode_key(0x1D, false, false);
+          }
+        }
+        break;
+      case DM_TP_ACTION_THREE_FINGER_SWIPE:
+      case DM_TP_ACTION_FOUR_FINGER_SWIPE:
+        on_shortcut(a.shortcut);
+        break;
+      case DM_TP_ACTION_CANCEL_DRAG:
+        if (left_held) {
+          left_held = false;
+          if (sink != nullptr) {
+            sink->post_mouse_button(MouseButtonKind::Left, false);
+          }
+        }
+        break;
+      case DM_TP_ACTION_RELEASE_ALL:
+        if (pinch_ctrl_held) {
+          pinch_ctrl_held = false;
+          if (sink != nullptr && !pressed_scancodes.contains({0x1D, false})) {
+            sink->post_scancode_key(0x1D, false, false);
+          }
+        }
+        if (left_held) {
+          left_held = false;
+          if (sink != nullptr) {
+            sink->post_mouse_button(MouseButtonKind::Left, false);
+          }
+        }
+        if (right_held) {
+          right_held = false;
+          if (sink != nullptr) {
+            sink->post_mouse_button(MouseButtonKind::Right, false);
+          }
+        }
+        break;
+      case DM_TP_ACTION_NONE:
+      default:
+        break;
     }
-    // Clock jumped backward -> rebase cleanly.
-    last_client_ts_us_ = event.timestamp_us;
-    last_ts_seconds_ = ts;
-    return ts;
   }
-  last_ts_seconds_ = fallback_now_seconds;
-  return fallback_now_seconds;
+}
+
+}  // namespace
+
+void TrackpadEngine::dispatch_shortcut(int shortcut_code) {
+  switch (shortcut_code) {
+    case DM_GESTURE_SHORTCUT_OVERVIEW:
+      if (sink_ != nullptr) {
+        sink_->post_shortcut(ShortcutKey::TaskView);
+      }
+      break;
+    case DM_GESTURE_SHORTCUT_EXPOSE_OR_DESKTOP:
+      if (sink_ != nullptr) {
+        sink_->post_shortcut(ShortcutKey::ShowDesktop);
+      }
+      break;
+    case DM_GESTURE_SHORTCUT_PREV_WORKSPACE:
+      if (sink_ != nullptr) {
+        sink_->post_shortcut(ShortcutKey::PrevDesktop);
+      }
+      break;
+    case DM_GESTURE_SHORTCUT_NEXT_WORKSPACE:
+      if (sink_ != nullptr) {
+        sink_->post_shortcut(ShortcutKey::NextDesktop);
+      }
+      break;
+    case DM_GESTURE_SHORTCUT_ALT_TAB_NEXT:
+      send_alt_tab(false);
+      break;
+    case DM_GESTURE_SHORTCUT_ALT_TAB_PREV:
+      send_alt_tab(true);
+      break;
+    default:
+      break;
+  }
 }
 
 bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
@@ -326,633 +506,78 @@ bool TrackpadEngine::process_event(const deskmate::protocol::InputEvent& event,
   if ((event.flags & deskmate::protocol::kInputFlagTrackpadSurface) == 0) {
     return false;
   }
-
-  if ((event.flags & deskmate::protocol::kInputFlagTrackpadButtonEvent) != 0) {
-    const bool down = (event.kind == InputKind::TouchDown);
-    const bool is_right = (event.pointer_id == 1U);
-    if (is_right) {
-      if (physical_right_held_ != down) {
-        physical_right_held_ = down;
-        right_button_held_ = down;
-        if (sink_ != nullptr) {
-          sink_->post_mouse_button(MouseButtonKind::Right, down);
-        }
-      }
-    } else {
-      if (down) {
-        stop_momentum();
-        drag_release_pending_ = false;
-        drag_release_deadline_s_ = 0.0;
-        tap_drag_armed_ = false;
-        hold_drag_eligible_ = false;
-      }
-      if (physical_left_held_ != down) {
-        physical_left_held_ = down;
-        set_left_button(down || tap_dragging_ || hold_dragging_ || three_dragging_);
-      }
-    }
-    return true;
+  if (handle_ == nullptr) {
+    return false;
   }
 
-  const double host_now_s = fallback_now_seconds;
-  const double now_s = compute_event_time_seconds(event, fallback_now_seconds);
-  if (event.kind == InputKind::TouchCancel) {
-    reset_touch_only();
-    return true;
-  }
-
-  update_aspect_if_present(event.dx);
-  if (event.dy >= 0.4F && event.dy <= 4.0F) {
-    pointer_speed_multiplier_ = static_cast<double>(event.dy);
-  }
-  if (event.keycode >= 250U && event.keycode <= 4000U) {
-    scroll_speed_multiplier_ = static_cast<double>(event.keycode) / 1000.0;
-  }
-  const float nx = clamp01(event.x);
-  const float ny = clamp01(event.y);
-  const int id = static_cast<int>(event.pointer_id);
-
-  const bool is_mt =
-      (event.flags & deskmate::protocol::kInputFlagMultiTouchFrame) != 0;
-  const int reported_contact_count = static_cast<int>(
-      (event.flags & deskmate::protocol::kInputFlagContactCountMask) >>
-      deskmate::protocol::kInputFlagContactCountShift);
-
+  DmTrackpadTouchInput input{};
   switch (event.kind) {
-    case InputKind::TouchDown: {
-      // Spec: instant brake on any new TouchDown while momentum is active.
-      stop_momentum();
-      if (contacts_.empty()) {
-        gesture_start_time_s_ = now_s;
-        gesture_cooldown_until_zero_ = false;
-        max_fingers_in_gesture_ = 0;
-        max_lifted_travel_in_gesture_mm_ = 0.0;
-        if (drag_release_pending_) {
-          // Relay drag resumed within 150ms grace period.
-          drag_release_pending_ = false;
-          drag_release_deadline_s_ = 0.0;
-          hold_drag_eligible_ = false;
-        } else if ((now_s - recent_tap_up_time_s_) <= kTapDragDoubleWindowS) {
-          tap_drag_armed_ = true;
-          hold_drag_eligible_ = false;
-        } else {
-          tap_drag_armed_ = false;
-          single_down_host_time_s_ = host_now_s;
-          hold_drag_eligible_ = true;
-        }
-      }
-      contacts_[id] = ContactState{id, nx, ny, nx, ny, now_s, 0.0};
-      if (is_mt) {
-        frame_touched_ids_.push_back(id);
-      }
+    case InputKind::TouchDown:
+      input.kind = DM_TP_TOUCH_DOWN;
       break;
-    }
-    case InputKind::TouchMove: {
-      auto it = contacts_.find(id);
-      if (it != contacts_.end()) {
-        it->second.travel_mm +=
-            mm_distance(it->second.norm_x, it->second.norm_y, nx, ny);
-        it->second.norm_x = nx;
-        it->second.norm_y = ny;
-      } else {
-        if (contacts_.empty()) {
-          gesture_start_time_s_ = now_s;
-        }
-        contacts_[id] = ContactState{id, nx, ny, nx, ny, now_s, 0.0};
-      }
-      if (is_mt) {
-        frame_touched_ids_.push_back(id);
-      }
+    case InputKind::TouchMove:
+      input.kind = DM_TP_TOUCH_MOVE;
       break;
-    }
-    case InputKind::TouchUp: {
-      auto it = contacts_.find(id);
-      if (it != contacts_.end()) {
-        max_lifted_travel_in_gesture_mm_ = std::max(
-            max_lifted_travel_in_gesture_mm_, it->second.travel_mm);
-        contacts_.erase(it);
-      }
-      if (is_mt) {
-        frame_saw_up_or_cancel_ = true;
-      }
+    case InputKind::TouchUp:
+      input.kind = DM_TP_TOUCH_UP;
       break;
-    }
+    case InputKind::TouchCancel:
+      input.kind = DM_TP_TOUCH_CANCEL;
+      break;
     case InputKind::Scroll:
     case InputKind::Key:
     case InputKind::Pen:
-    case InputKind::TouchCancel:
       return false;
   }
 
-  const bool commit =
-      !is_mt || (event.flags & deskmate::protocol::kInputFlagFrameCommit) != 0;
-  if (!commit) {
-    return true;
+  input.pointer_id = static_cast<std::int32_t>(event.pointer_id);
+  std::uint32_t flags = 0;
+  if ((event.flags & deskmate::protocol::kInputFlagTrackpadButtonEvent) != 0) {
+    flags |= DM_TP_FLAG_PHYSICAL_BUTTON;
   }
+  if ((event.flags & deskmate::protocol::kInputFlagMultiTouchFrame) != 0) {
+    flags |= DM_TP_FLAG_MULTI_TOUCH_FRAME | DM_TP_FLAG_HAS_CONTACT_COUNT;
+    const std::uint32_t count =
+        (static_cast<std::uint32_t>(event.flags) &
+         deskmate::protocol::kInputFlagContactCountMask) >>
+        deskmate::protocol::kInputFlagContactCountShift;
+    flags |= (count << DM_TP_FLAG_CONTACT_COUNT_SHIFT) &
+             DM_TP_FLAG_CONTACT_COUNT_MASK;
+  }
+  if ((event.flags & deskmate::protocol::kInputFlagFrameCommit) != 0) {
+    flags |= DM_TP_FLAG_FRAME_COMMIT;
+  }
+  input.flags = flags;
+  input.scroll_speed_milli = event.keycode;
+  input.norm_x = event.x;
+  input.norm_y = event.y;
+  input.aspect_ratio = event.dx;
+  input.pointer_speed_override = event.dy;
+  input.client_timestamp_us = event.timestamp_us;
+  input.host_timestamp_us = seconds_to_us(fallback_now_seconds);
 
-  // Reconcile orphaned contacts when a TouchUp was dropped on the wire.
-  if (is_mt) {
-    if (reported_contact_count == 0) {
-      if (frame_saw_up_or_cancel_ && !contacts_.empty()) {
-        for (const auto& [cid, c] : contacts_) {
-          (void)cid;
-          max_lifted_travel_in_gesture_mm_ =
-              std::max(max_lifted_travel_in_gesture_mm_, c.travel_mm);
-        }
-        contacts_.clear();
-      }
-    } else if (reported_contact_count > 0 &&
-               static_cast<int>(contacts_.size()) > reported_contact_count) {
-      auto was_touched_this_frame = [&](int cid) {
-        return std::find(frame_touched_ids_.begin(), frame_touched_ids_.end(),
-                         cid) != frame_touched_ids_.end();
-      };
-      while (static_cast<int>(contacts_.size()) > reported_contact_count) {
-        auto victim = contacts_.end();
-        bool victim_touched = true;
-        for (auto it = contacts_.begin(); it != contacts_.end(); ++it) {
-          const bool touched = was_touched_this_frame(it->first);
-          if (victim == contacts_.end() || (!touched && victim_touched) ||
-              (touched == victim_touched &&
-               it->second.start_time_s < victim->second.start_time_s)) {
-            victim = it;
-            victim_touched = touched;
-          }
-        }
-        if (victim == contacts_.end()) {
-          break;
-        }
-        max_lifted_travel_in_gesture_mm_ =
-            std::max(max_lifted_travel_in_gesture_mm_, victim->second.travel_mm);
-        contacts_.erase(victim);
-      }
-    }
-    frame_touched_ids_.clear();
-    frame_saw_up_or_cancel_ = false;
-  }
-
-  max_fingers_in_gesture_ =
-      std::max(max_fingers_in_gesture_, static_cast<int>(contacts_.size()));
-
-  return evaluate_frame(now_s, host_now_s);
-}
-
-bool TrackpadEngine::evaluate_frame(double client_now_s, double host_now_s) {
-  const std::size_t count = contacts_.size();
-  if (count == 0) {
-    handle_zero_contacts(client_now_s, host_now_s);
-    return true;
-  }
-  if (gesture_cooldown_until_zero_) {
-    return true;
-  }
-  if (count == 1) {
-    if (two_finger_active_) {
-      pending_two_finger_tap_ = two_finger_tap_eligible_;
-      pending_two_finger_momentum_ =
-          two_finger_did_scroll_ && !two_finger_pinch_locked_;
-      two_finger_active_ = false;
-      release_pinch_ctrl();
-      gesture_cooldown_until_zero_ = true;
-      return true;
-    }
-    if (multi_finger_router_.active()) {
-      (void)multi_finger_router_.end_or_drop(1);
-      if (three_dragging_) {
-        set_left_button(false);
-        three_dragging_ = false;
-      }
-      gesture_cooldown_until_zero_ = true;
-      return true;
-    }
-    handle_one_finger(client_now_s, host_now_s);
-    return true;
-  }
-  if (count == 2) {
-    if (multi_finger_router_.active() || max_fingers_in_gesture_ >= 3) {
-      (void)multi_finger_router_.end_or_drop(2);
-      if (three_dragging_) {
-        set_left_button(false);
-        three_dragging_ = false;
-      }
-      gesture_cooldown_until_zero_ = true;
-      return true;
-    }
-    if (tap_dragging_ || hold_dragging_) {
-      set_left_button(false);
-      tap_dragging_ = false;
-      hold_dragging_ = false;
-    }
-    tap_drag_armed_ = false;
-    hold_drag_eligible_ = false;
-    drag_release_pending_ = false;
-    has_single_prev_ = false;
-    handle_two_fingers(client_now_s);
-    return true;
-  }
-  // 3+ contacts: route through unified MultiFingerGestureRouter (supports
-  // 3/4-finger system shortcuts, 45ms stabilization window, and 3-finger drag).
-  if (tap_dragging_ || hold_dragging_) {
-    set_left_button(false);
-    tap_dragging_ = false;
-    hold_dragging_ = false;
-  }
-  tap_drag_armed_ = false;
-  hold_drag_eligible_ = false;
-  drag_release_pending_ = false;
-  two_finger_active_ = false;
-  release_pinch_ctrl();
-  has_single_prev_ = false;
-  handle_multi_fingers(client_now_s);
+  std::array<DmTrackpadAction, 16> actions{};
+  const std::size_t n = dm_trackpad_process_touch(
+      handle_.get(), &input, actions.data(), actions.size());
+  dispatch_actions(actions.data(), std::min(n, actions.size()), sink_,
+                   left_button_held_, right_button_held_, pinch_ctrl_held_,
+                   pressed_scancodes_,
+                   [this](int code) { dispatch_shortcut(code); });
   return true;
 }
 
-void TrackpadEngine::handle_zero_contacts(double client_now_s,
-                                          double host_now_s) {
-  release_pinch_ctrl();
-  if (three_dragging_) {
-    set_left_button(false);
-    three_dragging_ = false;
-  }
-  if (hold_dragging_) {
-    if (!physical_left_held_) {
-      set_left_button(false);
-    }
-    hold_dragging_ = false;
-    hold_drag_eligible_ = false;
-  } else if (tap_dragging_) {
-    // Allow 150ms relay drag grace period before releasing left button (host clock).
-    drag_release_pending_ = true;
-    drag_release_deadline_s_ = host_now_s + kTapDragReleaseGraceS;
-  } else if (physical_left_held_) {
-    // Physical left button is still held: keep left button down across finger
-    // lifts so users can reposition their finger while dragging.
-  } else if (!suppress_taps_ &&
-             ((two_finger_active_ && two_finger_tap_eligible_) ||
-              pending_two_finger_tap_)) {
-    if ((client_now_s - gesture_start_time_s_) < kTwoFingerTapMaxDurationS &&
-        max_lifted_travel_in_gesture_mm_ < kTwoFingerTapMaxTravelMm &&
-        sink_ != nullptr) {
-      sink_->post_mouse_button(MouseButtonKind::Right, true);
-      sink_->post_mouse_button(MouseButtonKind::Right, false);
-    }
-  } else if ((two_finger_active_ && two_finger_did_scroll_ &&
-              !two_finger_pinch_locked_) ||
-             pending_two_finger_momentum_) {
-    launch_momentum(client_now_s, host_now_s);
-  } else if (!suppress_taps_ && max_fingers_in_gesture_ == 1 &&
-             !gesture_cooldown_until_zero_) {
-    const double dur = client_now_s - gesture_start_time_s_;
-    if (dur < kTapMaxDurationS &&
-        max_lifted_travel_in_gesture_mm_ < kTapMaxTravelMm &&
-        sink_ != nullptr) {
-      sink_->post_mouse_button(MouseButtonKind::Left, true);
-      sink_->post_mouse_button(MouseButtonKind::Left, false);
-      recent_tap_up_time_s_ = client_now_s;
-    }
-  }
-
-  has_single_prev_ = false;
-  single_contact_id_ = -1;
-  rem_x_ = 0.0;
-  rem_y_ = 0.0;
-  filter_x_.reset();
-  filter_y_.reset();
-  two_finger_active_ = false;
-  two_finger_tap_eligible_ = false;
-  two_finger_did_scroll_ = false;
-  two_finger_pinch_locked_ = false;
-  pending_two_finger_tap_ = false;
-  pending_two_finger_momentum_ = false;
-  scroll_samples_.clear();
-  multi_finger_router_.reset();
-  three_dragging_ = false;
-  gesture_cooldown_until_zero_ = false;
-  max_fingers_in_gesture_ = 0;
-  max_lifted_travel_in_gesture_mm_ = 0.0;
-  tap_drag_armed_ = false;
-  hold_drag_eligible_ = false;
-}
-
-void TrackpadEngine::handle_one_finger(double client_now_s,
-                                       double host_now_s) {
-  const auto& c = contacts_.begin()->second;
-  if (c.travel_mm >= kHoldDragMaxTravelMm) {
-    hold_drag_eligible_ = false;
-  } else if (hold_drag_eligible_ && !hold_dragging_ && !tap_dragging_ &&
-             (host_now_s - single_down_host_time_s_) >= kHoldDragDelayS) {
-    hold_drag_eligible_ = false;
-    hold_dragging_ = true;
-    set_left_button(true);
-  }
-
-  const double raw_x_mm = static_cast<double>(c.norm_x) * active_width_mm_;
-  const double raw_y_mm = static_cast<double>(c.norm_y) * active_height_mm_;
-  if (!has_single_prev_ || single_contact_id_ != c.id) {
-    has_single_prev_ = true;
-    single_contact_id_ = c.id;
-    filter_x_.reset();
-    filter_y_.reset();
-    (void)filter_x_.filter(raw_x_mm, kMomentumStepS);
-    (void)filter_y_.filter(raw_y_mm, kMomentumStepS);
-    single_prev_filt_x_ = raw_x_mm;
-    single_prev_filt_y_ = raw_y_mm;
-    single_prev_time_s_ = client_now_s;
-    return;
-  }
-
-  const double dt = std::clamp(client_now_s - single_prev_time_s_, 0.001, 0.1);
-  const double filt_x = filter_x_.filter(raw_x_mm, dt);
-  const double filt_y = filter_y_.filter(raw_y_mm, dt);
-  const double fx_mm = filt_x - single_prev_filt_x_;
-  const double fy_mm = filt_y - single_prev_filt_y_;
-  single_prev_filt_x_ = filt_x;
-  single_prev_filt_y_ = filt_y;
-  single_prev_time_s_ = client_now_s;
-
-  if (tap_drag_armed_ && !tap_dragging_ &&
-      (c.travel_mm >= 0.4 || std::hypot(fx_mm, fy_mm) >= 0.25)) {
-    tap_drag_armed_ = false;
-    hold_drag_eligible_ = false;
-    tap_dragging_ = true;
-    set_left_button(true);
-  }
-
-  if (std::abs(fx_mm) > 1.0e-6 || std::abs(fy_mm) > 1.0e-6) {
-    apply_relative_move_mm(fx_mm, fy_mm, dt);
-  }
-}
-
-void TrackpadEngine::apply_relative_move_mm(double fx_mm, double fy_mm,
-                                            double dt_s) {
-  if (sink_ == nullptr) {
-    return;
-  }
-  const double dist_mm = std::hypot(fx_mm, fy_mm);
-  const double speed_mm_s = dist_mm / std::max(0.001, dt_s);
-  const double gain = pointer_gain_for_speed_mm_s(speed_mm_s);
-  const double scale =
-      config_.base_counts_per_mm * pointer_speed_multiplier_ * gain;
-  rem_x_ += fx_mm * scale;
-  rem_y_ += fy_mm * scale;
-  const int ix = static_cast<int>(std::trunc(rem_x_));
-  const int iy = static_cast<int>(std::trunc(rem_y_));
-  if (ix != 0 || iy != 0) {
-    rem_x_ -= static_cast<double>(ix);
-    rem_y_ -= static_cast<double>(iy);
-    sink_->post_mouse_relative(ix, iy);
-  }
-}
-
-void TrackpadEngine::handle_two_fingers(double now_s) {
-  auto it = contacts_.begin();
-  const auto& a = it->second;
-  ++it;
-  const auto& b = it->second;
-  const float mid_x = 0.5F * (a.norm_x + b.norm_x);
-  const float mid_y = 0.5F * (a.norm_y + b.norm_y);
-  const double dist_mm = mm_distance(a.norm_x, a.norm_y, b.norm_x, b.norm_y);
-
-  if (!two_finger_active_) {
-    two_finger_active_ = true;
-    two_finger_did_scroll_ = false;
-    two_finger_pinch_locked_ = false;
-    const double join_delta = std::abs(a.start_time_s - b.start_time_s);
-    two_finger_tap_eligible_ = join_delta <= kTwoFingerTapJoinWindowS &&
-                               a.travel_mm < kTwoFingerTapMaxTravelMm &&
-                               b.travel_mm < kTwoFingerTapMaxTravelMm;
-    two_start_mid_x_ = mid_x;
-    two_start_mid_y_ = mid_y;
-    two_prev_mid_x_ = mid_x;
-    two_prev_mid_y_ = mid_y;
-    two_prev_time_s_ = now_s;
-    two_start_dist_mm_ = dist_mm;
-    two_prev_dist_mm_ = dist_mm;
-    scroll_samples_.clear();
-    pinch_rem_ = 0.0;
-    return;
-  }
-
-  if (a.travel_mm >= kTwoFingerTapMaxTravelMm ||
-      b.travel_mm >= kTwoFingerTapMaxTravelMm) {
-    two_finger_tap_eligible_ = false;
-  }
-
-  const double dt = std::clamp(now_s - two_prev_time_s_, 0.001, 0.1);
-  const double dx_mm =
-      static_cast<double>(mid_x - two_prev_mid_x_) * active_width_mm_;
-  const double dy_mm =
-      static_cast<double>(mid_y - two_prev_mid_y_) * active_height_mm_;
-  const double total_centroid_mm =
-      mm_distance(two_start_mid_x_, two_start_mid_y_, mid_x, mid_y);
-  const double total_dist_delta_mm = std::abs(dist_mm - two_start_dist_mm_);
-  const double step_dist_delta_mm = dist_mm - two_prev_dist_mm_;
-
-  two_prev_mid_x_ = mid_x;
-  two_prev_mid_y_ = mid_y;
-  two_prev_dist_mm_ = dist_mm;
-  two_prev_time_s_ = now_s;
-
-  if (!two_finger_pinch_locked_ && !two_finger_did_scroll_ &&
-      total_dist_delta_mm > kPinchLockDeltaMm &&
-      total_dist_delta_mm > total_centroid_mm * 1.15) {
-    two_finger_pinch_locked_ = true;
-    two_finger_tap_eligible_ = false;
-  }
-
-  if (two_finger_pinch_locked_) {
-    if (!pinch_ctrl_held_ && sink_ != nullptr) {
-      if (!pressed_scancodes_.contains({0x1D, false})) {
-        sink_->post_scancode_key(0x1D, false, true);
-      }
-      pinch_ctrl_held_ = true;
-    }
-    pinch_rem_ += step_dist_delta_mm * config_.scroll_units_per_mm;
-    const int wheel = static_cast<int>(std::trunc(pinch_rem_));
-    if (wheel != 0 && sink_ != nullptr) {
-      pinch_rem_ -= static_cast<double>(wheel);
-      sink_->post_wheel_delta(0, wheel);
-    }
-    return;
-  }
-
-  const double units_x =
-      -dx_mm * config_.scroll_units_per_mm * scroll_speed_multiplier_;
-  const double units_y =
-      dy_mm * config_.scroll_units_per_mm * scroll_speed_multiplier_;
-  if (std::hypot(dx_mm, dy_mm) > 0.25 || total_centroid_mm > 1.5) {
-    two_finger_did_scroll_ = true;
-    two_finger_tap_eligible_ = false;
-    emit_scroll_units(units_x, units_y);
-    scroll_samples_.push_back(
-        ScrollVelocitySample{now_s, units_x / dt, units_y / dt});
-    while (!scroll_samples_.empty() &&
-           (now_s - scroll_samples_.front().timestamp_s) > kVelocityWindowS) {
-      scroll_samples_.pop_front();
-    }
-  }
-}
-
-void TrackpadEngine::handle_multi_fingers(double now_s) {
-  if (contacts_.empty()) {
-    return;
-  }
-  double sum_x = 0.0;
-  double sum_y = 0.0;
-  for (const auto& [id, c] : contacts_) {
-    (void)id;
-    sum_x += c.norm_x;
-    sum_y += c.norm_y;
-  }
-  const float cx =
-      static_cast<float>(sum_x / static_cast<double>(contacts_.size()));
-  const float cy =
-      static_cast<float>(sum_y / static_cast<double>(contacts_.size()));
-
-  const MultiFingerFrameResult res = multi_finger_router_.update(
-      static_cast<int>(contacts_.size()), cx, cy, active_width_mm_,
-      active_height_mm_, now_s, suppress_taps_);
-
-  switch (res.action) {
-    case MultiFingerActionKind::None:
-    case MultiFingerActionKind::CooldownOnly:
-      break;
-    case MultiFingerActionKind::TriggerShortcut:
-      if (sink_ != nullptr) {
-        sink_->post_shortcut(res.shortcut);
-      }
-      break;
-    case MultiFingerActionKind::TriggerAltTab:
-      send_alt_tab(res.alt_tab_reverse);
-      break;
-    case MultiFingerActionKind::ThreeFingerDragBegin:
-      three_dragging_ = true;
-      set_left_button(true);
-      if (std::abs(res.drag_dx_mm) > 1.0e-6 ||
-          std::abs(res.drag_dy_mm) > 1.0e-6) {
-        apply_relative_move_mm(res.drag_dx_mm, res.drag_dy_mm, res.dt_s);
-      }
-      break;
-    case MultiFingerActionKind::ThreeFingerDragMove:
-      if (three_dragging_) {
-        apply_relative_move_mm(res.drag_dx_mm, res.drag_dy_mm, res.dt_s);
-      }
-      break;
-    case MultiFingerActionKind::ThreeFingerDragEnd:
-      if (three_dragging_) {
-        set_left_button(false);
-        three_dragging_ = false;
-      }
-      break;
-  }
-  if (res.entered_cooldown) {
-    gesture_cooldown_until_zero_ = true;
-  }
-}
-
-void TrackpadEngine::emit_scroll_units(double units_x, double units_y) {
-  if (sink_ == nullptr) {
-    return;
-  }
-  scroll_rem_x_ += units_x;
-  scroll_rem_y_ += units_y;
-  const int ix = static_cast<int>(std::trunc(scroll_rem_x_));
-  const int iy = static_cast<int>(std::trunc(scroll_rem_y_));
-  if (ix != 0 || iy != 0) {
-    scroll_rem_x_ -= static_cast<double>(ix);
-    scroll_rem_y_ -= static_cast<double>(iy);
-    sink_->post_wheel_delta(ix, iy);
-  }
-}
-
-void TrackpadEngine::launch_momentum(double client_now_s, double host_now_s) {
-  double sum_w = 0.0;
-  double sum_vx = 0.0;
-  double sum_vy = 0.0;
-  for (const auto& s : scroll_samples_) {
-    const double age = std::max(0.0, client_now_s - s.timestamp_s);
-    if (age > kVelocityWindowS) {
-      continue;
-    }
-    const double w = 1.0 + (kVelocityWindowS - age) / kVelocityWindowS;
-    sum_w += w;
-    sum_vx += w * s.vx_units_s;
-    sum_vy += w * s.vy_units_s;
-  }
-  scroll_samples_.clear();
-  if (sum_w <= 0.0) {
-    return;
-  }
-  const double vx = sum_vx / sum_w;
-  const double vy = sum_vy / sum_w;
-  if (std::hypot(vx, vy) < kMomentumStartThresholdUnitsPerS) {
-    return;
-  }
-  momentum_active_ = true;
-  momentum_vx_ = vx;
-  momentum_vy_ = vy;
-  momentum_last_tick_s_ = host_now_s;
-  momentum_step_accum_s_ = 0.0;
-}
-
-void TrackpadEngine::stop_momentum() noexcept {
-  momentum_active_ = false;
-  momentum_vx_ = 0.0;
-  momentum_vy_ = 0.0;
-  momentum_step_accum_s_ = 0.0;
-  scroll_rem_x_ = 0.0;
-  scroll_rem_y_ = 0.0;
-}
-
 void TrackpadEngine::tick(double now_seconds) {
-  if (contacts_.size() == 1 && hold_drag_eligible_ && !hold_dragging_ &&
-      !tap_dragging_ && !gesture_cooldown_until_zero_ &&
-      (now_seconds - single_down_host_time_s_) >= kHoldDragDelayS &&
-      contacts_.begin()->second.travel_mm < kHoldDragMaxTravelMm) {
-    hold_drag_eligible_ = false;
-    hold_dragging_ = true;
-    set_left_button(true);
-  }
-
-  if (drag_release_pending_ && now_seconds >= drag_release_deadline_s_) {
-    drag_release_pending_ = false;
-    drag_release_deadline_s_ = 0.0;
-    tap_dragging_ = false;
-    set_left_button(false);
-  }
-
-  if (!momentum_active_) {
+  if (handle_ == nullptr) {
     return;
   }
-  if (now_seconds <= momentum_last_tick_s_) {
-    return;
-  }
-  const double elapsed =
-      std::min(0.1, now_seconds - momentum_last_tick_s_);
-  momentum_last_tick_s_ = now_seconds;
-  momentum_step_accum_s_ += elapsed;
-
-  while (momentum_step_accum_s_ >= kMomentumStepS && momentum_active_) {
-    momentum_step_accum_s_ -= kMomentumStepS;
-    emit_scroll_units(momentum_vx_ * kMomentumStepS,
-                      momentum_vy_ * kMomentumStepS);
-    momentum_vx_ *= kMomentumDecayPerStep;
-    momentum_vy_ *= kMomentumDecayPerStep;
-    if (std::hypot(momentum_vx_, momentum_vy_) <
-        kMomentumStopThresholdUnitsPerS) {
-      stop_momentum();
-    }
-  }
-}
-
-void TrackpadEngine::set_left_button(bool down) {
-  if (left_button_held_ == down) {
-    return;
-  }
-  left_button_held_ = down;
-  if (sink_ != nullptr) {
-    sink_->post_mouse_button(MouseButtonKind::Left, down);
-  }
+  std::array<DmTrackpadAction, 32> actions{};
+  const std::uint64_t now_us = seconds_to_us(now_seconds);
+  const std::size_t n = dm_trackpad_tick_momentum(
+      handle_.get(), now_us, actions.data(), actions.size());
+  dispatch_actions(actions.data(), std::min(n, actions.size()), sink_,
+                   left_button_held_, right_button_held_, pinch_ctrl_held_,
+                   pressed_scancodes_,
+                   [this](int code) { dispatch_shortcut(code); });
 }
 
 void TrackpadEngine::release_pinch_ctrl() {
@@ -1069,13 +694,21 @@ bool TrackpadEngine::handle_key_event(
 }
 
 void TrackpadEngine::reset_touch_only() {
-  stop_momentum();
+  if (handle_ != nullptr) {
+    std::array<DmTrackpadAction, 16> actions{};
+    const std::size_t n =
+        dm_trackpad_reset(handle_.get(), actions.data(), actions.size());
+    dispatch_actions(actions.data(), std::min(n, actions.size()), sink_,
+                     left_button_held_, right_button_held_, pinch_ctrl_held_,
+                     pressed_scancodes_,
+                     [this](int code) { dispatch_shortcut(code); });
+  }
   release_pinch_ctrl();
-
-  physical_left_held_ = false;
-  physical_right_held_ = false;
   if (left_button_held_) {
-    set_left_button(false);
+    left_button_held_ = false;
+    if (sink_ != nullptr) {
+      sink_->post_mouse_button(MouseButtonKind::Left, false);
+    }
   }
   if (right_button_held_) {
     right_button_held_ = false;
@@ -1083,35 +716,6 @@ void TrackpadEngine::reset_touch_only() {
       sink_->post_mouse_button(MouseButtonKind::Right, false);
     }
   }
-
-  contacts_.clear();
-  frame_touched_ids_.clear();
-  frame_saw_up_or_cancel_ = false;
-  has_single_prev_ = false;
-  single_contact_id_ = -1;
-  two_finger_active_ = false;
-  two_finger_tap_eligible_ = false;
-  two_finger_did_scroll_ = false;
-  two_finger_pinch_locked_ = false;
-  pending_two_finger_tap_ = false;
-  pending_two_finger_momentum_ = false;
-  scroll_samples_.clear();
-  multi_finger_router_.reset();
-  three_dragging_ = false;
-  tap_drag_armed_ = false;
-  tap_dragging_ = false;
-  drag_release_pending_ = false;
-  drag_release_deadline_s_ = 0.0;
-  hold_drag_eligible_ = false;
-  hold_dragging_ = false;
-  gesture_cooldown_until_zero_ = false;
-  max_fingers_in_gesture_ = 0;
-  max_lifted_travel_in_gesture_mm_ = 0.0;
-  rem_x_ = 0.0;
-  rem_y_ = 0.0;
-  pinch_rem_ = 0.0;
-  filter_x_.reset();
-  filter_y_.reset();
 }
 
 void TrackpadEngine::release_all() {

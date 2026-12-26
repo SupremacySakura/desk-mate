@@ -36,9 +36,14 @@ bool AudioPlayer::open(std::uint32_t sample_rate_hz, std::uint8_t channels) {
   channels_ = channels;
   return true;
 }
+void AudioPlayer::set_transport_mode(bool is_lan) {
+  is_lan_ = is_lan;
+  ring_buffer_.set_transport_mode(is_lan);
+}
 void AudioPlayer::push(const std::uint8_t*, std::size_t) {}
 void AudioPlayer::reset_buffer() {}
 void AudioPlayer::close() {}
+AudioDiagnostics AudioPlayer::diagnostics() const { return AudioDiagnostics{}; }
 
 VideoDecoder::VideoDecoder(int wake_fd) : wake_fd_(wake_fd) {}
 VideoDecoder::~VideoDecoder() = default;

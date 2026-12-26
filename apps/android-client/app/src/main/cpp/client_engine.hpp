@@ -203,6 +203,12 @@ class ClientEngine {
     std::string trackpad_backend{"unknown"};
     std::uint32_t input_capabilities{0};
     bool audio_active{false};
+    double audio_fill_ms{0.0};
+    double audio_target_ms{0.0};
+    double audio_rate_ppm{0.0};
+    std::uint64_t audio_underruns{0};
+    std::uint64_t audio_trims{0};
+    std::string audio_mode{"未启用"};
     std::string transport{"none"};
     bool lan_is_usb_ip{false};
     std::string lan_ip;
@@ -301,7 +307,8 @@ class ClientEngine {
 
   void wake_worker();
   void drain_wake_fd();
-  void pump_session_step();
+  void pump_session_step(
+      deskmate::platform::LanClientSession* lan_session = nullptr);
   void worker_main();
   void lan_worker_main(deskmate::platform::LanConnectRequest req,
                        std::string trust_store_path);
@@ -313,7 +320,8 @@ class ClientEngine {
                        std::vector<deskmate::lan::LanReassembledFrame>& frames);
   bool push_lan_udp_frame(deskmate::lan::LanReassembledFrame&& frame);
   void close_and_reset_decoder();
-  void drain_audio();
+  void drain_audio(
+      deskmate::platform::LanClientSession* lan_session = nullptr);
   void drain_touchbar();
   void drain_clipboard();
   void drain_mic_control();
@@ -475,7 +483,9 @@ class ClientEngine {
   deskmate::protocol::TabletTargetInfoMessage tablet_target_info_{};
   std::chrono::steady_clock::time_point last_audio_frame_at_{};
   std::atomic<bool> audio_playback_enabled_{true};
+  std::atomic<bool> audio_is_lan_{false};
   bool audio_active_{false};
+  AudioDiagnostics audio_diag_{};
   std::string active_transport_{"none"};
   bool lan_is_usb_ip_{false};
   bool lan_user_initiated_{false};

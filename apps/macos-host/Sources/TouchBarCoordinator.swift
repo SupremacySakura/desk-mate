@@ -59,6 +59,15 @@ final class TouchBarCoordinator {
     private let screenLock = ScreenLockAdapter()
     private let spectrumAnalyzer = AudioSpectrumAnalyzer()
     private let spectrumLock = NSLock()
+    private let spectrumQueue = DispatchQueue(label: "dev.deskmate.host.touchbar.spectrum", qos: .utility)
+    private let pendingSpectrumLock = NSLock()
+    private var spectrumJobScheduled = false
+    private var pendingSpectrumBytes: [UInt8] = []
+    private var pendingSpectrumSampleRate: UInt32 = 48_000
+    private var pendingSpectrumChannels: UInt8 = 2
+    private weak var pendingSpectrumBridgeHandle: BridgeHandle?
+    // Accessed exclusively on `spectrumQueue`.
+    private var spectrumWorkPCM = Data()
     private let mediaLock = NSLock()
     private let lyricsService = TouchBarLyricsService()
 
@@ -91,6 +100,12 @@ final class TouchBarCoordinator {
         spectrumLock.lock()
         lastRealSpectrumUptime = 0
         spectrumLock.unlock()
+
+        pendingSpectrumLock.lock()
+        pendingSpectrumBytes.removeAll(keepingCapacity: true)
+        pendingSpectrumBridgeHandle = nil
+        spectrumJobScheduled = false
+        pendingSpectrumLock.unlock()
 
         mediaLock.lock()
         lastSystemPushTime = 0
@@ -229,6 +244,77 @@ final class TouchBarCoordinator {
                 lastArtworkHash = 0
                 lastArtBody = nil
             }
+        }
+    }
+
+    /// Schedules Touch Bar spectrum ingestion asynchronously on a dedicated utility queue
+    /// using a single latest-only pending slot so FFT work never blocks or piles up behind
+    /// the Core Audio capture critical path.
+    func enqueueAudioPCM(
+        _ pcm: UnsafeBufferPointer<UInt8>,
+        sampleRate: UInt32,
+        channels: UInt8,
+        bridgeHandle: BridgeHandle
+    ) {
+        guard !pcm.isEmpty, let base = pcm.baseAddress else { return }
+        guard wantsAudioSpectrum else { return }
+
+        let shouldSchedule: Bool
+        pendingSpectrumLock.lock()
+        if pendingSpectrumBytes.count == pcm.count {
+            pendingSpectrumBytes.withUnsafeMutableBufferPointer { dst in
+                if let dstBase = dst.baseAddress {
+                    memcpy(dstBase, base, pcm.count)
+                }
+            }
+        } else {
+            pendingSpectrumBytes.removeAll(keepingCapacity: true)
+            pendingSpectrumBytes.append(contentsOf: pcm)
+        }
+        pendingSpectrumSampleRate = sampleRate
+        pendingSpectrumChannels = channels
+        pendingSpectrumBridgeHandle = bridgeHandle
+        if spectrumJobScheduled {
+            shouldSchedule = false
+        } else {
+            spectrumJobScheduled = true
+            shouldSchedule = true
+        }
+        pendingSpectrumLock.unlock()
+
+        guard shouldSchedule else { return }
+        spectrumQueue.async { [weak self] in
+            self?.drainPendingSpectrumPCM()
+        }
+    }
+
+    private func drainPendingSpectrumPCM() {
+        pendingSpectrumLock.lock()
+        let sampleRate = pendingSpectrumSampleRate
+        let channels = pendingSpectrumChannels
+        let handle = pendingSpectrumBridgeHandle
+        let byteCount = pendingSpectrumBytes.count
+        if byteCount > 0 {
+            spectrumWorkPCM.removeAll(keepingCapacity: true)
+            pendingSpectrumBytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    spectrumWorkPCM.append(base, count: byteCount)
+                }
+            }
+            pendingSpectrumBytes.removeAll(keepingCapacity: true)
+        }
+        pendingSpectrumBridgeHandle = nil
+        spectrumJobScheduled = false
+        pendingSpectrumLock.unlock()
+
+        guard byteCount > 0, let handle else { return }
+        handle.withBridge { bridge in
+            ingestAudioPCM(
+                spectrumWorkPCM,
+                sampleRate: sampleRate,
+                channels: channels,
+                bridge: bridge
+            )
         }
     }
 

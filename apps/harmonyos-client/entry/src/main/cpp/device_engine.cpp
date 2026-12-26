@@ -19,6 +19,7 @@
 #include <random>
 #include <sstream>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #if defined(__OHOS__) && __has_include(<native_window/external_window.h>)
 #include <native_window/external_window.h>
@@ -524,6 +525,7 @@ bool DeviceEngine::StartSession(int accessory_fd)
         ++sessions_started_;
     }
     running_.store(true);
+    audio_is_lan_.store(false, std::memory_order_release);
     worker_ = std::thread([this] { WorkerMain(); });
     OH_LOG_INFO(LOG_APP, "session worker started fd=%{public}d", accessory_fd);
     return true;
@@ -628,6 +630,7 @@ bool DeviceEngine::StartLan(const std::string &config_json)
         ++sessions_started_;
     }
     running_.store(true);
+    audio_is_lan_.store(true, std::memory_order_release);
     desired_work_mode_.store(1, std::memory_order_release);
     pending_work_mode_.store(0, std::memory_order_release);
     worker_ = std::thread(&DeviceEngine::LanWorkerMain, this, std::move(req),
@@ -2413,13 +2416,35 @@ void DeviceEngine::DrainVideo()
     }
 }
 
-void DeviceEngine::DrainAudio()
+void DeviceEngine::DrainAudio(platform::LanClientSession *lan_client)
 {
     if (session_ == nullptr) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
+    const bool is_lan = audio_is_lan_.load(std::memory_order_acquire);
+    const bool udp_audio_active =
+        lan_client != nullptr && lan_client->udp_audio_active();
+    auto apply_transport_suffix = [&](AudioDiagnostics &diag) {
+        if (is_lan && lan_client != nullptr && diag.is_open &&
+            !diag.mode.empty()) {
+            diag.mode += udp_audio_active ? " · UDP" : " · TCP";
+        }
+    };
     auto frames = session_->take_audio_frames();
+    if (lan_client != nullptr) {
+        auto udp_frames = lan_client->take_udp_audio_frames();
+        if (!udp_frames.empty()) {
+            if (frames.empty()) {
+                frames = std::move(udp_frames);
+            } else {
+                frames.reserve(frames.size() + udp_frames.size());
+                for (auto &frame : udp_frames) {
+                    frames.push_back(std::move(frame));
+                }
+            }
+        }
+    }
     if (session_->state() == SessionState::Paused ||
         !audio_playback_enabled_.load(std::memory_order_acquire)) {
         if (audio_player_ != nullptr) {
@@ -2429,6 +2454,7 @@ void DeviceEngine::DrainAudio()
         last_audio_frame_at_ = {};
         std::lock_guard lock(mutex_);
         audio_active_ = false;
+        audio_diag_ = AudioDiagnostics{};
         return;
     }
     if (frames.empty()) {
@@ -2440,6 +2466,15 @@ void DeviceEngine::DrainAudio()
             last_audio_frame_at_ = {};
             std::lock_guard lock(mutex_);
             audio_active_ = false;
+            audio_diag_ = AudioDiagnostics{};
+            return;
+        }
+        if (audio_player_ != nullptr) {
+            audio_player_->SetTransportMode(is_lan);
+            auto diag = audio_player_->Diagnostics();
+            apply_transport_suffix(diag);
+            std::lock_guard lock(mutex_);
+            audio_diag_ = diag;
         }
         return;
     }
@@ -2452,6 +2487,7 @@ void DeviceEngine::DrainAudio()
         if (audio_player_ == nullptr) {
             audio_player_ = std::make_unique<AudioPlayer>();
         }
+        audio_player_->SetTransportMode(is_lan);
         if (!audio_player_->IsOpen() ||
             audio_player_->sample_rate_hz() != received.frame.sample_rate_hz ||
             audio_player_->channels() != received.frame.channels) {
@@ -2464,10 +2500,15 @@ void DeviceEngine::DrainAudio()
                             received.frame.data.size());
         pushed_any = true;
     }
-    if (pushed_any) {
-        last_audio_frame_at_ = now;
+    if (audio_player_ != nullptr) {
+        auto diag = audio_player_->Diagnostics();
+        apply_transport_suffix(diag);
         std::lock_guard lock(mutex_);
-        audio_active_ = true;
+        audio_diag_ = diag;
+        if (pushed_any) {
+            last_audio_frame_at_ = now;
+            audio_active_ = true;
+        }
     }
 }
 
@@ -2685,6 +2726,11 @@ void DeviceEngine::PumpTimer()
 
 void DeviceEngine::WorkerMain()
 {
+    (void)setpriority(PRIO_PROCESS, 0, -8);
+    audio_is_lan_.store(false, std::memory_order_release);
+    if (audio_player_ != nullptr) {
+        audio_player_->SetTransportMode(false);
+    }
     const int created_wake_fd = wake_fd_.load(std::memory_order_acquire);
     if (created_wake_fd < 0) {
         std::lock_guard lock(mutex_);
@@ -3102,8 +3148,8 @@ void DeviceEngine::WorkerMain()
                     RecoverDecoder("foreground_resume");
                 }
             }
-            DrainVideo();
             DrainAudio();
+            DrainVideo();
             DrainMicControl();
             DrainTouchBar();
             DrainClipboard();
@@ -3395,6 +3441,8 @@ void DeviceEngine::WorkerMain()
         last_audio_frame_at_ = {};
         {
             std::lock_guard lock(mutex_);
+            audio_active_ = false;
+            audio_diag_ = AudioDiagnostics{};
             ++mic_.session_gen;
             ++mic_.request_gen;
             mic_.active_session_gen = 0;
@@ -3513,6 +3561,7 @@ void DeviceEngine::WorkerMain()
     {
         std::lock_guard lock(mutex_);
         audio_active_ = false;
+        audio_diag_ = AudioDiagnostics{};
     }
     session_.reset();
     {
@@ -3747,6 +3796,10 @@ void DeviceEngine::LanWorkerMain(platform::LanConnectRequest req, std::string tr
 bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                                     const std::string &trust_store_path)
 {
+    audio_is_lan_.store(true, std::memory_order_release);
+    if (audio_player_ != nullptr) {
+        audio_player_->SetTransportMode(true);
+    }
     const int created_wake_fd = wake_fd_.load(std::memory_order_acquire);
     if (created_wake_fd < 0) {
         std::lock_guard lock(mutex_);
@@ -3922,6 +3975,14 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     session_->start();
     lan_session_paused_.store(false, std::memory_order_release);
     pending_udp_kf_enqueued_ms_.store(0, std::memory_order_release);
+    lan_client.set_udp_audio_callback(
+        [created_wake_fd](const protocol::ReceivedAudioFrame &) {
+            if (created_wake_fd >= 0) {
+                const std::uint64_t value = 1;
+                const ssize_t written = ::write(created_wake_fd, &value, sizeof(value));
+                (void)written;
+            }
+        });
     lan_client.start_udp_rx_thread(
         [this](deskmate::lan::LanReassembledFrame frame) {
             (void)PushLanUdpFrame(std::move(frame));
@@ -4253,8 +4314,8 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             }
         }
 
+        DrainAudio(&lan_client);
         DrainLanVideo(lan_client);
-        DrainAudio();
         DrainMicControl();
         DrainTouchBar();
         DrainClipboard();
@@ -4478,7 +4539,9 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         }
     }
 
-    // Stop the dedicated UDP RX thread first so no callback runs during teardown.
+    // Stop the dedicated UDP RX thread and clear audio callback first so no
+    // callback runs during teardown.
+    lan_client.set_udp_audio_callback(nullptr);
     lan_client.stop_udp_rx_thread();
     timer.Stop();
     CloseAndResetDecoder();
@@ -4491,6 +4554,7 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     {
         std::lock_guard lock(mutex_);
         audio_active_ = false;
+        audio_diag_ = AudioDiagnostics{};
         host_capabilities_ = protocol::HostCapabilities{};
         clipboard_sync_negotiated_ = false;
         clipboard_outbound_queue_.clear();
@@ -4638,6 +4702,12 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"tabletTargetWidth\":" << tablet_target_width_ << ","
          << "\"tabletTargetHeight\":" << tablet_target_height_ << ","
          << "\"audioActive\":" << (audio_active_ ? "true" : "false") << ","
+         << "\"audioFillMs\":" << audio_diag_.ring.fill_ms << ","
+         << "\"audioTargetMs\":" << audio_diag_.ring.target_ms << ","
+         << "\"audioRatePpm\":" << audio_diag_.ring.rate_ppm << ","
+         << "\"audioUnderruns\":" << audio_diag_.ring.underrun_count << ","
+         << "\"audioTrims\":" << audio_diag_.ring.trim_count << ","
+         << "\"audioMode\":\"" << JsonEscape(audio_diag_.mode) << "\","
          << "\"micRequested\":" << (mic_.requested ? "true" : "false") << ","
          << "\"micActive\":" << (mic_.active ? "true" : "false") << ","
          << "\"micMuted\":" << (mic_.muted ? "true" : "false") << ","

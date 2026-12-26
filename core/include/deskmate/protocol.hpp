@@ -178,9 +178,10 @@ inline constexpr std::uint8_t kLanVideoConfigEncodingVersion = 1;
 inline constexpr std::uint8_t kLanVideoConfigFlagAck = 0x01;
 inline constexpr std::uint8_t kLanVideoConfigFlagFallbackTcp = 0x02;
 inline constexpr std::uint8_t kLanVideoConfigFlagMultiBlockUdp = 0x04;
+inline constexpr std::uint8_t kLanVideoConfigFlagUdpAudio = 0x08;
 inline constexpr std::uint8_t kLanVideoConfigValidFlagsMask =
     kLanVideoConfigFlagAck | kLanVideoConfigFlagFallbackTcp |
-    kLanVideoConfigFlagMultiBlockUdp;
+    kLanVideoConfigFlagMultiBlockUdp | kLanVideoConfigFlagUdpAudio;
 inline constexpr std::uint16_t kLanMinShardPayload = 256;
 inline constexpr std::uint16_t kLanMaxShardPayload = 1400;
 

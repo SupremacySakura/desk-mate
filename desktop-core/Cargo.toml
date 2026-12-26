@@ -1,0 +1,15 @@
+[package]
+name = "deskmate_desktop_core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "deskmate_desktop_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+panic = "abort"

@@ -1300,6 +1300,12 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_str_field(json, "trackpadBackend", snapshot.trackpad_backend);
   append_json_u64_field(json, "inputCapabilities", snapshot.input_capabilities);
   append_json_bool_field(json, "audioActive", snapshot.audio_active);
+  append_json_double_field(json, "audioFillMs", snapshot.audio_fill_ms);
+  append_json_double_field(json, "audioTargetMs", snapshot.audio_target_ms);
+  append_json_double_field(json, "audioRatePpm", snapshot.audio_rate_ppm);
+  append_json_u64_field(json, "audioUnderruns", snapshot.audio_underruns);
+  append_json_u64_field(json, "audioTrims", snapshot.audio_trims);
+  append_json_str_field(json, "audioMode", snapshot.audio_mode);
   append_json_str_field(json, "transport", snapshot.transport);
   append_json_bool_field(json, "lanIsUsbIp", snapshot.lan_is_usb_ip);
   append_json_str_field(json, "lanIp", snapshot.lan_ip);

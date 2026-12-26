@@ -1,59 +1,6 @@
 import CoreGraphics
 import Foundation
 
-/// One-Euro low-pass filter for smooth, low-latency pointer tracking on macOS
-/// when falling back from virtual HID trackpad to Quartz events.
-final class MacOneEuroFilter1D {
-    private let minCutoff: Double
-    private let beta: Double
-    private let dCutoff: Double
-    private var initialized = false
-    private var prevRaw: Double = 0
-    private var prevHat: Double = 0
-    private var prevDHat: Double = 0
-
-    init(minCutoff: Double = 12.0, beta: Double = 0.35, dCutoff: Double = 1.0) {
-        self.minCutoff = minCutoff
-        self.beta = beta
-        self.dCutoff = dCutoff
-    }
-
-    func reset() {
-        initialized = false
-        prevRaw = 0
-        prevHat = 0
-        prevDHat = 0
-    }
-
-    func filter(_ value: Double, dtSeconds: Double) -> Double {
-        if !initialized {
-            initialized = true
-            prevRaw = value
-            prevHat = value
-            prevDHat = 0
-            return value
-        }
-        let dt = min(max(dtSeconds, 0.001), 0.1)
-        let dx = (value - prevRaw) / dt
-        let ad = Self.alpha(cutoffHz: dCutoff, dtSeconds: dt)
-        let dhat = ad * dx + (1.0 - ad) * prevDHat
-        let cutoff = minCutoff + beta * abs(dhat)
-        let a = Self.alpha(cutoffHz: cutoff, dtSeconds: dt)
-        let hat = a * value + (1.0 - a) * prevHat
-        prevRaw = value
-        prevHat = hat
-        prevDHat = dhat
-        return hat
-    }
-
-    private static func alpha(cutoffHz: Double, dtSeconds: Double) -> Double {
-        let safeDt = max(1.0e-4, dtSeconds)
-        let safeCutoff = max(1.0e-3, cutoffHz)
-        let tau = 1.0 / (2.0 * Double.pi * safeCutoff)
-        return 1.0 / (1.0 + tau / safeDt)
-    }
-}
-
 /// Maps USB HID Usage ID (Page 0x07 Keyboard/Keypad) to macOS Carbon CGKeyCode.
 enum HidUsageKeyMap {
     static let modShiftMask: Int = 0x0010
@@ -189,115 +136,122 @@ enum HidUsageKeyMap {
     }
 }
 
-/// Quartz trackpad physics engine used on macOS when IOHIDUserDevice virtual
-/// trackpad is unavailable and client sends `kInputFlagTrackpadSurface` frames.
+/// Quartz trackpad physics engine adapter backed by `desktop-core`'s Rust
+/// `DmTrackpadEngine` (One-Euro filtering, S-curve acceleration, tap/drag/scroll,
+/// pinch zoom, 120 Hz inertia momentum, and multi-finger gesture routing).
 final class QuartzTrackpadSurfaceState {
-    private struct TpContact {
-        let id: Int
-        var normX: Float
-        var normY: Float
-        let startTime: TimeInterval
-        var travelMm: Double = 0
-    }
+    private static let maxActionsPerCall = 32
 
-    private struct ScrollSample {
-        let timestamp: TimeInterval
-        let vxPtsPerS: Double
-        let vyPtsPerS: Double
+    var activeWidthMm: Double = 120.0 {
+        didSet {
+            if activeWidthMm != oldValue {
+                syncConfig()
+            }
+        }
     }
-
-    var activeWidthMm: Double = 120.0
-    var activeHeightMm: Double = 72.0
-    var pointerSpeedMultiplier: Double = 1.8
+    var activeHeightMm: Double = 72.0 {
+        didSet {
+            if activeHeightMm != oldValue {
+                syncConfig()
+            }
+        }
+    }
+    var pointerSpeedMultiplier: Double = 1.8 {
+        didSet {
+            if pointerSpeedMultiplier != oldValue {
+                syncConfig()
+            }
+        }
+    }
     var hostPointerSpeedGain: Double = 1.0 {
         didSet {
             let clamped = hostPointerSpeedGain.isFinite ? max(0.5, min(2.0, hostPointerSpeedGain)) : 1.0
             if hostPointerSpeedGain != clamped {
                 hostPointerSpeedGain = clamped
+                return
+            }
+            if hostPointerSpeedGain != oldValue {
+                syncConfig()
             }
         }
     }
-    var scrollSpeedMultiplier: Double = 1.0
-    var suppressTapAndSystemGestures: Bool = false
-    var multiFingerRouter: MultiFingerGestureRouter
+    var scrollSpeedMultiplier: Double = 1.0 {
+        didSet {
+            if scrollSpeedMultiplier != oldValue {
+                syncConfig()
+            }
+        }
+    }
+    var suppressTapAndSystemGestures: Bool = false {
+        didSet {
+            if suppressTapAndSystemGestures != oldValue {
+                syncConfig()
+            }
+        }
+    }
+    var multiFingerRouter: MultiFingerGestureRouter {
+        didSet {
+            syncGestureConfig()
+        }
+    }
 
     var multiFingerGestureMode: MultiFingerGestureMode {
         get { multiFingerRouter.mode }
-        set { multiFingerRouter.mode = newValue }
+        set {
+            multiFingerRouter.mode = newValue
+            syncGestureConfig()
+        }
     }
 
-    init(multiFingerRouter: MultiFingerGestureRouter = MultiFingerGestureRouter()) {
-        self.multiFingerRouter = multiFingerRouter
-    }
-
-    private var contacts: [Int: TpContact] = [:]
-    private var maxFingers = 0
-    private var maxLiftedTravelMm: Double = 0
-    private var gestureStartTime: TimeInterval = 0
-    private var cooldownUntilZero = false
-
-    private let filterX = MacOneEuroFilter1D()
-    private let filterY = MacOneEuroFilter1D()
-    private var singlePrev: (id: Int, filtX: Double, filtY: Double, clientTime: TimeInterval)?
-    private var remX: Double = 0
-    private var remY: Double = 0
-    private var cachedUnionBounds: CGRect?
-    private var cachedUnionTime: TimeInterval = -10
-
-    private var recentTapUpTime: TimeInterval = -10
-    private var tapDragArmed = false
-    private var tapDragging = false
-    private var dragReleasePending = false
-    private var dragReleaseDeadline: TimeInterval = 0
+    private var engine: OpaquePointer?
+    private var actionBuffer: [DmTrackpadAction]
+    private var activeContactIDs: Set<Int> = []
     private var physicalLeftHeld = false
     private var physicalRightHeld = false
     private var leftButtonHeld = false
+    private var twoDidScroll = false
+    private var threeActive = false
+    private var cachedUnionBounds: CGRect?
+    private var cachedUnionTime: TimeInterval = -10
     var cursorPoint: CGPoint?
 
-    private var twoFingerActive = false
-    private var twoTapEligible = false
-    private var twoDidScroll = false
-    private var twoPinchLocked = false
-    private var pendingTwoTap = false
-    private var pendingTwoMomentum = false
-    private var twoPrevMid: (x: Float, y: Float, time: TimeInterval)?
-    private var twoStartMid: (x: Float, y: Float) = (0, 0)
-    private var twoStartDistMm: Double = 0
-    private var twoPinchRefDistMm: Double = 0
-    private var scrollRemX: Double = 0
-    private var scrollRemY: Double = 0
-    private var scrollSamples: [ScrollSample] = []
-
-    private(set) var momentumActive = false
-    private var momentumBeganPosted = false
-    private var momentumVx: Double = 0
-    private var momentumVy: Double = 0
-    private var momentumLastTick: TimeInterval = 0
-    private var momentumStepAccum: TimeInterval = 0
-
-    private var threeActive = false
-    private var threeDragActive = false
-
-    var hasActiveMomentum: Bool { momentumActive || dragReleasePending }
-    var hasActiveTouchOrMomentum: Bool {
-        !contacts.isEmpty || twoDidScroll || twoPinchLocked || leftButtonHeld ||
-        physicalRightHeld || momentumActive || dragReleasePending || threeActive
+    init(multiFingerRouter: MultiFingerGestureRouter = MultiFingerGestureRouter()) {
+        self.multiFingerRouter = multiFingerRouter
+        self.actionBuffer = [DmTrackpadAction](
+            repeating: DmTrackpadAction(),
+            count: Self.maxActionsPerCall
+        )
+        var cfg = makeTrackpadConfig()
+        self.engine = dm_trackpad_create(&cfg)
     }
+
+    deinit {
+        if let engine {
+            dm_trackpad_destroy(engine)
+        }
+    }
+
+    var momentumActive: Bool {
+        guard let engine else { return false }
+        return dm_trackpad_is_momentum_active(engine) != 0
+    }
+
+    var hasActiveMomentum: Bool {
+        guard let engine else { return false }
+        return dm_trackpad_has_pending_timers(engine) != 0
+    }
+
+    var hasActiveTouchOrMomentum: Bool {
+        guard let engine else { return false }
+        return dm_trackpad_has_active_state(engine) != 0
+    }
+
     var hasSingleFingerLeftButtonHeld: Bool {
-        leftButtonHeld && contacts.count <= 1 && !twoDidScroll && !threeActive
+        leftButtonHeld && activeContactIDs.count <= 1 && !twoDidScroll && !threeActive
     }
 
     func pointerGain(forSpeedMmS speed: Double) -> Double {
-        let v = max(0.0, speed)
-        if v < 30.0 {
-            let t = min(max(v / 30.0, 0.0), 1.0)
-            let smooth = t * t * (3.0 - 2.0 * t)
-            return 0.8 + 0.2 * smooth
-        }
-        if v <= 250.0 {
-            return 1.0 + 2.2 * pow((v - 30.0) / 220.0, 1.35)
-        }
-        return min(4.5, 3.2 + 1.3 * (1.0 - exp(-(v - 250.0) / 140.0)))
+        dm_trackpad_pointer_gain_for_speed(speed)
     }
 
     func process(
@@ -308,100 +262,92 @@ final class QuartzTrackpadSurfaceState {
         hostNow: TimeInterval? = nil,
         surfaceWidthMm: Double = 120.0
     ) -> Bool {
+        guard let engine else { return false }
         let effectiveHostNow = hostNow ?? clientNow
-        if event.dx > 0.25 && event.dx < 4.5 {
+
+        if surfaceWidthMm != activeWidthMm && event.dx > 0.25 && event.dx < 4.5 {
             activeWidthMm = max(40.0, surfaceWidthMm)
-            activeHeightMm = min(max(activeWidthMm / Double(event.dx), 40.0), activeWidthMm * 1.2)
         }
-        if event.dy >= 0.4 && event.dy <= 4.0 {
-            pointerSpeedMultiplier = Double(event.dy)
-        }
-        if event.keycode >= 250 && event.keycode <= 4000 {
-            scrollSpeedMultiplier = Double(event.keycode) / 1000.0
-        }
+        syncGestureConfig()
 
-        if (event.flags & 0x0010) != 0 {
-            let down = (event.kind == .touchDown)
-            let isRight = (event.pointerID == 1)
-            let pt = currentCursor(in: displayBounds, sink: sink)
-            cursorPoint = pt
-            if isRight {
-                if physicalRightHeld != down {
-                    physicalRightHeld = down
-                    sink.postMouse(
-                        type: down ? .rightMouseDown : .rightMouseUp,
-                        at: pt,
-                        button: .right,
-                        deltaX: 0,
-                        deltaY: 0,
-                        clickState: 1
-                    )
-                }
-            } else {
-                if down {
-                    stopMomentum(at: pt, sink: sink)
-                    dragReleasePending = false
-                    dragReleaseDeadline = 0
-                    tapDragArmed = false
-                }
-                if physicalLeftHeld != down {
-                    physicalLeftHeld = down
-                    setLeftButton(down || tapDragging, at: pt, sink: sink)
-                }
-            }
-            return true
-        }
-
-        if event.kind == .touchCancel {
-            reset(displayBounds: displayBounds, sink: sink)
-            return true
-        }
-
-        let nx = min(max(event.x, 0), 1)
-        let ny = min(max(event.y, 0), 1)
-        let id = event.pointerID
-
+        let isPhysicalButton = (event.flags & 0x0010) != 0
+        let kind: Int32
         switch event.kind {
         case .touchDown:
-            stopMomentum(at: currentCursor(in: displayBounds, sink: sink), sink: sink)
-            if contacts.isEmpty {
-                gestureStartTime = clientNow
-                cooldownUntilZero = false
-                maxFingers = 0
-                maxLiftedTravelMm = 0
-                if dragReleasePending {
-                    dragReleasePending = false
-                    dragReleaseDeadline = 0
-                } else if (clientNow - recentTapUpTime) <= 0.220 {
-                    tapDragArmed = true
-                } else {
-                    tapDragArmed = false
-                }
-            }
-            contacts[id] = TpContact(id: id, normX: nx, normY: ny, startTime: clientNow)
+            kind = DM_TP_TOUCH_DOWN
         case .touchMove:
-            if var existing = contacts[id] {
-                existing.travelMm += mmDistance(existing.normX, existing.normY, nx, ny)
-                existing.normX = nx
-                existing.normY = ny
-                contacts[id] = existing
-            } else {
-                if contacts.isEmpty { gestureStartTime = clientNow }
-                contacts[id] = TpContact(id: id, normX: nx, normY: ny, startTime: clientNow)
-            }
+            kind = DM_TP_TOUCH_MOVE
         case .touchUp:
-            if let removed = contacts.removeValue(forKey: id) {
-                maxLiftedTravelMm = max(maxLiftedTravelMm, removed.travelMm)
-            }
-        case .touchCancel, .scroll, .key:
+            kind = DM_TP_TOUCH_UP
+        case .touchCancel:
+            kind = DM_TP_TOUCH_CANCEL
+        case .scroll, .key:
             return false
         }
 
-        maxFingers = max(maxFingers, contacts.count)
-        if event.isMultiTouchFrame && !event.isFrameCommit {
-            return true
+        if isPhysicalButton {
+            if event.pointerID != 1 {
+                physicalLeftHeld = (event.kind == .touchDown)
+            }
+        } else {
+            switch event.kind {
+            case .touchDown, .touchMove:
+                activeContactIDs.insert(event.pointerID)
+            case .touchUp:
+                activeContactIDs.remove(event.pointerID)
+            case .touchCancel:
+                activeContactIDs.removeAll()
+                physicalLeftHeld = false
+                physicalRightHeld = false
+                twoDidScroll = false
+                threeActive = false
+            case .scroll, .key:
+                break
+            }
         }
-        return evaluate(displayBounds: displayBounds, sink: sink, clientNow: clientNow, hostNow: effectiveHostNow)
+
+        var flags: UInt32 = 0
+        if event.isMultiTouchFrame {
+            flags |= DM_TP_FLAG_MULTI_TOUCH_FRAME
+        }
+        if event.isFrameCommit {
+            flags |= DM_TP_FLAG_FRAME_COMMIT
+        }
+        if isPhysicalButton {
+            flags |= DM_TP_FLAG_PHYSICAL_BUTTON
+        }
+
+        let clientUs = UInt64(max(0.0, clientNow * 1_000_000.0).rounded())
+        let hostUs = UInt64(max(0.0, effectiveHostNow * 1_000_000.0).rounded())
+
+        var input = DmTrackpadTouchInput(
+            kind: kind,
+            pointer_id: Int32(event.pointerID),
+            flags: flags,
+            scroll_speed_milli: event.keycode,
+            norm_x: event.x,
+            norm_y: event.y,
+            aspect_ratio: event.dx,
+            pointer_speed_override: event.dy,
+            client_timestamp_us: clientUs,
+            host_timestamp_us: hostUs
+        )
+
+        let count = actionBuffer.withUnsafeMutableBufferPointer { buf in
+            dm_trackpad_process_touch(engine, &input, buf.baseAddress, buf.count)
+        }
+        applyActions(count: count, displayBounds: displayBounds, sink: sink, hostNow: effectiveHostNow)
+
+        if event.kind == .touchCancel {
+            cursorPoint = nil
+            cachedUnionBounds = nil
+        } else if event.kind == .touchUp && activeContactIDs.isEmpty {
+            threeActive = false
+            if !leftButtonHeld && !physicalLeftHeld && !momentumActive && !hasActiveMomentum {
+                cursorPoint = nil
+            }
+        }
+        return true
     }
 
     func process(
@@ -414,38 +360,12 @@ final class QuartzTrackpadSurfaceState {
     }
 
     func tick(displayBounds: CGRect, sink: TouchInputSink, now: TimeInterval) {
-        if dragReleasePending && now >= dragReleaseDeadline {
-            dragReleasePending = false
-            dragReleaseDeadline = 0
-            tapDragging = false
-            setLeftButton(false, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
+        guard let engine else { return }
+        let nowUs = UInt64(max(0.0, now * 1_000_000.0).rounded())
+        let count = actionBuffer.withUnsafeMutableBufferPointer { buf in
+            dm_trackpad_tick_momentum(engine, nowUs, buf.baseAddress, buf.count)
         }
-        guard momentumActive, now > momentumLastTick else { return }
-        let elapsed = min(0.1, now - momentumLastTick)
-        momentumLastTick = now
-        momentumStepAccum += elapsed
-        let step = 1.0 / 120.0
-        let pt = currentCursor(in: displayBounds, sink: sink)
-
-        while momentumStepAccum >= step && momentumActive {
-            momentumStepAccum -= step
-            scrollRemX += momentumVx * step
-            scrollRemY += momentumVy * step
-            let ix = Int32(scrollRemX.rounded(.towardZero))
-            let iy = Int32(scrollRemY.rounded(.towardZero))
-            if ix != 0 || iy != 0 {
-                scrollRemX -= Double(ix)
-                scrollRemY -= Double(iy)
-                let phase: TouchMomentumPhase = momentumBeganPosted ? .continuous : .begin
-                momentumBeganPosted = true
-                sink.postScroll(at: pt, deltaX: ix, deltaY: iy, phase: .ended, momentumPhase: phase)
-            }
-            momentumVx *= 0.93
-            momentumVy *= 0.93
-            if hypot(momentumVx, momentumVy) < 18.0 {
-                stopMomentum(at: pt, sink: sink)
-            }
-        }
+        applyActions(count: count, displayBounds: displayBounds, sink: sink, hostNow: now)
     }
 
     func resetTouchOnly(displayBounds: CGRect?, sink: TouchInputSink) {
@@ -453,308 +373,73 @@ final class QuartzTrackpadSurfaceState {
     }
 
     func reset(displayBounds: CGRect?, sink: TouchInputSink) {
-        let pt = currentCursor(in: displayBounds ?? .zero, sink: sink)
-        stopMomentum(at: pt, sink: sink)
-        if twoDidScroll {
-            sink.postScroll(at: pt, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
+        guard let engine else { return }
+        let count = actionBuffer.withUnsafeMutableBufferPointer { buf in
+            dm_trackpad_reset(engine, buf.baseAddress, buf.count)
         }
+        applyActions(
+            count: count,
+            displayBounds: displayBounds ?? .zero,
+            sink: sink,
+            hostNow: ProcessInfo.processInfo.systemUptime
+        )
+        activeContactIDs.removeAll()
         physicalLeftHeld = false
-        if physicalRightHeld {
-            physicalRightHeld = false
-            sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
-        }
-        if leftButtonHeld {
-            setLeftButton(false, at: pt, sink: sink)
-        }
-        contacts.removeAll()
-        singlePrev = nil
-        filterX.reset()
-        filterY.reset()
-        remX = 0
-        remY = 0
+        physicalRightHeld = false
+        leftButtonHeld = false
+        twoDidScroll = false
+        threeActive = false
         cursorPoint = nil
         cachedUnionBounds = nil
-        twoFingerActive = false
-        twoTapEligible = false
-        twoDidScroll = false
-        twoPinchLocked = false
-        pendingTwoTap = false
-        pendingTwoMomentum = false
-        scrollSamples.removeAll()
         _ = multiFingerRouter.reset()
-        threeActive = false
-        threeDragActive = false
-        tapDragArmed = false
-        tapDragging = false
-        dragReleasePending = false
-        cooldownUntilZero = false
-        maxFingers = 0
-        maxLiftedTravelMm = 0
     }
 
-    private func evaluate(displayBounds: CGRect, sink: TouchInputSink, clientNow: TimeInterval, hostNow: TimeInterval) -> Bool {
-        let count = contacts.count
-        if count == 0 {
-            let cursor = currentCursor(in: displayBounds, sink: sink)
-            let wasRouterDragging = multiFingerRouter.reset()
-            if threeDragActive || wasRouterDragging {
-                threeDragActive = false
-                setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
-            }
-            if twoDidScroll {
-                sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
-            }
-            if tapDragging {
-                dragReleasePending = true
-                dragReleaseDeadline = hostNow + 0.150
-            } else if physicalLeftHeld {
-                // Keep physical press held while user repositions moving finger.
-            } else if !suppressTapAndSystemGestures && ((twoFingerActive && twoTapEligible) || pendingTwoTap) {
-                if (clientNow - gestureStartTime) < 0.220 && maxLiftedTravelMm < 4.0 {
-                    sink.postMouse(type: .rightMouseDown, at: cursor, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
-                    sink.postMouse(type: .rightMouseUp, at: cursor, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
-                }
-            } else if (twoFingerActive && twoDidScroll && !twoPinchLocked) || pendingTwoMomentum {
-                launchMomentum(clientNow: clientNow, hostNow: hostNow)
-            } else if !suppressTapAndSystemGestures && maxFingers == 1 && !cooldownUntilZero {
-                if (clientNow - gestureStartTime) < 0.180 && maxLiftedTravelMm < 3.0 {
-                    sink.postMouse(type: .leftMouseDown, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
-                    sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
-                    recentTapUpTime = clientNow
-                }
-            }
-            singlePrev = nil
-            filterX.reset()
-            filterY.reset()
-            remX = 0
-            remY = 0
-            if !tapDragging && !physicalLeftHeld && !momentumActive {
-                cursorPoint = nil
-            }
-            twoFingerActive = false
-            twoTapEligible = false
-            twoDidScroll = false
-            twoPinchLocked = false
-            pendingTwoTap = false
-            pendingTwoMomentum = false
-            scrollSamples.removeAll()
-            threeActive = false
-            threeDragActive = false
-            tapDragArmed = false
-            cooldownUntilZero = false
-            maxFingers = 0
-            maxLiftedTravelMm = 0
-            return true
-        }
+    private func makeTrackpadConfig() -> DmTrackpadConfig {
+        var cfg = dm_trackpad_config_default()
+        cfg.width_mm = activeWidthMm
+        cfg.height_mm = activeHeightMm
+        cfg.one_euro_min_cutoff = 12.0
+        cfg.one_euro_beta = 0.35
+        cfg.one_euro_d_cutoff = 1.0
+        cfg.base_counts_per_mm = 6.5
+        cfg.pointer_speed_multiplier = pointerSpeedMultiplier
+        cfg.host_pointer_speed_gain = hostPointerSpeedGain
+        cfg.scroll_speed_multiplier = scrollSpeedMultiplier
+        cfg.scroll_units_per_mm = 7.5
+        cfg.momentum_start_threshold = 40.0
+        cfg.momentum_stop_threshold = 18.0
+        cfg.momentum_decay_per_step = 0.93
+        cfg.pinch_step_mm = 5.0
+        cfg.invert_scroll_x = 0
+        cfg.enable_hold_drag = 0
+        cfg.suppress_tap_and_system_gestures = suppressTapAndSystemGestures ? 1 : 0
+        cfg.gesture_config = multiFingerRouter.currentGestureConfig()
+        return cfg
+    }
 
-        if cooldownUntilZero {
-            return true
-        }
+    private func syncConfig() {
+        guard let engine else { return }
+        var cfg = makeTrackpadConfig()
+        dm_trackpad_set_config(engine, &cfg)
+    }
 
-        if count == 1 {
-            if twoFingerActive {
-                pendingTwoTap = twoTapEligible
-                pendingTwoMomentum = twoDidScroll && !twoPinchLocked
-                twoFingerActive = false
-                cooldownUntilZero = true
-                return true
-            }
-            if threeActive || threeDragActive {
-                let wasDragging = multiFingerRouter.reset()
-                if threeDragActive || wasDragging {
-                    threeDragActive = false
-                    setLeftButton(physicalLeftHeld, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
-                }
-                threeActive = false
-                cooldownUntilZero = true
-                return true
-            }
-            guard let c = contacts.values.first else { return false }
-            let rawXMm = Double(c.normX) * activeWidthMm
-            let rawYMm = Double(c.normY) * activeHeightMm
-            if let prev = singlePrev, prev.id == c.id {
-                let dt = min(max(clientNow - prev.clientTime, 0.001), 0.1)
-                let filtX = filterX.filter(rawXMm, dtSeconds: dt)
-                let filtY = filterY.filter(rawYMm, dtSeconds: dt)
-                let fx = filtX - prev.filtX
-                let fy = filtY - prev.filtY
-                singlePrev = (c.id, filtX, filtY, clientNow)
-                if tapDragArmed && !tapDragging && (c.travelMm >= 0.4 || hypot(fx, fy) >= 0.25) {
-                    tapDragArmed = false
-                    tapDragging = true
-                    setLeftButton(true, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
-                }
-                let speed = hypot(fx, fy) / dt
-                let scale = 6.5 * pointerSpeedMultiplier * hostPointerSpeedGain * pointerGain(forSpeedMmS: speed)
-                remX += fx * scale
-                remY += fy * scale
-                let ix = Int64(remX.rounded(.towardZero))
-                let iy = Int64(remY.rounded(.towardZero))
-                if ix != 0 || iy != 0 {
-                    remX -= Double(ix)
-                    remY -= Double(iy)
-                    let cur = currentCursor(in: displayBounds, sink: sink)
-                    let union = unionBounds(fallback: displayBounds, sink: sink, hostNow: hostNow)
-                    let nextPt = CGPoint(
-                        x: min(max(cur.x + CGFloat(ix), union.minX), max(union.minX, union.maxX - 1)),
-                        y: min(max(cur.y + CGFloat(iy), union.minY), max(union.minY, union.maxY - 1))
-                    )
-                    cursorPoint = nextPt
-                    let dragging = tapDragging || physicalLeftHeld
-                    let eventType: CGEventType = dragging ? .leftMouseDragged : .mouseMoved
-                    sink.postMouse(type: eventType, at: nextPt, button: .left, deltaX: ix, deltaY: iy, clickState: dragging ? 1 : 0)
-                }
-            } else {
-                filterX.reset()
-                filterY.reset()
-                _ = filterX.filter(rawXMm, dtSeconds: 1.0 / 120.0)
-                _ = filterY.filter(rawYMm, dtSeconds: 1.0 / 120.0)
-                singlePrev = (c.id, rawXMm, rawYMm, clientNow)
-            }
-            return true
-        }
+    private func syncGestureConfig() {
+        guard let engine else { return }
+        var gCfg = multiFingerRouter.currentGestureConfig()
+        dm_trackpad_set_gesture_config(engine, &gCfg)
+    }
 
-        if count == 2 {
-            if threeActive || threeDragActive {
-                let wasDragging = multiFingerRouter.reset()
-                if threeDragActive || wasDragging {
-                    threeDragActive = false
-                    setLeftButton(physicalLeftHeld, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
-                }
-                threeActive = false
-                cooldownUntilZero = true
-                return true
-            }
-            tapDragArmed = false
-            if tapDragging {
-                tapDragging = false
-                setLeftButton(false, at: currentCursor(in: displayBounds, sink: sink), sink: sink)
-            }
-            singlePrev = nil
-            let sorted = contacts.values.sorted { $0.id < $1.id }
-            let a = sorted[0]
-            let b = sorted[1]
-            let mx = 0.5 * (a.normX + b.normX)
-            let my = 0.5 * (a.normY + b.normY)
-            let distMm = mmDistance(a.normX, a.normY, b.normX, b.normY)
-            if !twoFingerActive {
-                twoFingerActive = true
-                twoDidScroll = false
-                twoPinchLocked = false
-                twoTapEligible = abs(a.startTime - b.startTime) <= 0.060 && a.travelMm < 4.0 && b.travelMm < 4.0
-                twoStartMid = (mx, my)
-                twoPrevMid = (mx, my, clientNow)
-                twoStartDistMm = distMm
-                twoPinchRefDistMm = distMm
-                scrollSamples.removeAll()
-                return true
-            }
-            if a.travelMm >= 4.0 || b.travelMm >= 4.0 {
-                twoTapEligible = false
-            }
-            guard let prev = twoPrevMid else { return true }
-            let dt = min(max(clientNow - prev.time, 0.001), 0.1)
-            let dxMm = Double(mx - prev.x) * activeWidthMm
-            let dyMm = Double(my - prev.y) * activeHeightMm
-            twoPrevMid = (mx, my, clientNow)
-            let centroidMm = mmDistance(twoStartMid.x, twoStartMid.y, mx, my)
-            let distDeltaMm = abs(distMm - twoStartDistMm)
-            if !twoDidScroll && (twoPinchLocked || (distDeltaMm > 6.5 && distDeltaMm > centroidMm * 1.15)) {
-                twoPinchLocked = true
-                twoTapEligible = false
-                let step = distMm - twoPinchRefDistMm
-                if step >= 5.0 {
-                    sink.postShortcut(keyCode: 24, modifiers: .maskCommand)
-                    twoPinchRefDistMm = distMm
-                } else if step <= -5.0 {
-                    sink.postShortcut(keyCode: 27, modifiers: .maskCommand)
-                    twoPinchRefDistMm = distMm
-                }
-                return true
-            }
-            let scrollPtsPerMm = 7.5 * scrollSpeedMultiplier
-            let pxX = dxMm * scrollPtsPerMm
-            let pxY = dyMm * scrollPtsPerMm
-            if hypot(dxMm, dyMm) > 0.25 || centroidMm > 1.5 {
-                scrollRemX += pxX
-                scrollRemY += pxY
-                let ix = Int32(scrollRemX.rounded(.towardZero))
-                let iy = Int32(scrollRemY.rounded(.towardZero))
-                scrollRemX -= Double(ix)
-                scrollRemY -= Double(iy)
-                if ix != 0 || iy != 0 {
-                    let phase: TouchScrollPhase = twoDidScroll ? .changed : .began
-                    let cursor = currentCursor(in: displayBounds, sink: sink)
-                    sink.postScroll(at: cursor, deltaX: ix, deltaY: iy, phase: phase, momentumPhase: .none)
-                    twoDidScroll = true
-                } else if !twoDidScroll {
-                    twoDidScroll = true
-                }
-                twoTapEligible = false
-                scrollSamples.append(ScrollSample(timestamp: clientNow, vxPtsPerS: pxX / dt, vyPtsPerS: pxY / dt))
-                scrollSamples.removeAll { (clientNow - $0.timestamp) > 0.050 }
-            }
-            return true
-        }
+    private func applyActions(count: Int, displayBounds: CGRect, sink: TouchInputSink, hostNow: TimeInterval) {
+        let written = min(count, actionBuffer.count)
+        guard written > 0 else { return }
 
-        // count >= 3: unified MultiFingerGestureRouter (3-finger drag & 3/4-finger Mission Control / Spaces)
-        let cursor = currentCursor(in: displayBounds, sink: sink)
-        if twoDidScroll {
-            sink.postScroll(at: cursor, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .none)
-            twoDidScroll = false
-        }
-        twoFingerActive = false
-        twoTapEligible = false
-        twoPinchLocked = false
-        if tapDragging {
-            tapDragging = false
-            setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
-        }
-        if suppressTapAndSystemGestures {
-            if multiFingerRouter.reset() || threeDragActive {
-                threeDragActive = false
-                setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
-            }
-            threeActive = false
-            return true
-        }
-        let sumX = contacts.values.reduce(Float(0)) { $0 + $1.normX }
-        let sumY = contacts.values.reduce(Float(0)) { $0 + $1.normY }
-        let cx = Double(sumX) / Double(count)
-        let cy = Double(sumY) / Double(count)
-        threeActive = true
-
-        let step = multiFingerRouter.processFrame(
-            contactCount: count,
-            centroidX: cx,
-            centroidY: cy,
-            timestamp: clientNow,
-            allowThreeFingerDrag: true,
-            onBeforeSystemGesture: { [self] in
-                self.stopMomentum(at: cursor, sink: sink)
-                if self.threeDragActive {
-                    self.threeDragActive = false
-                }
-                if self.leftButtonHeld && !self.physicalLeftHeld {
-                    self.setLeftButton(false, at: cursor, sink: sink)
-                }
-            }
-        )
-        switch step {
-        case .threeFingerDragBegin:
-            threeDragActive = true
-            setLeftButton(true, at: cursor, sink: sink)
-        case .threeFingerDragMove(let dx, let dy):
-            let dxMm = dx * activeWidthMm
-            let dyMm = dy * activeHeightMm
-            let scale = 6.5 * pointerSpeedMultiplier * hostPointerSpeedGain
-            remX += dxMm * scale
-            remY += dyMm * scale
-            let ix = Int64(remX.rounded(.towardZero))
-            let iy = Int64(remY.rounded(.towardZero))
-            if ix != 0 || iy != 0 {
-                remX -= Double(ix)
-                remY -= Double(iy)
+        for i in 0..<written {
+            let action = actionBuffer[i]
+            switch action.kind {
+            case DM_TP_ACTION_MOVE:
+                let ix = Int64(action.dx)
+                let iy = Int64(action.dy)
+                guard ix != 0 || iy != 0 else { continue }
                 let cur = currentCursor(in: displayBounds, sink: sink)
                 let union = unionBounds(fallback: displayBounds, sink: sink, hostNow: hostNow)
                 let nextPt = CGPoint(
@@ -762,44 +447,118 @@ final class QuartzTrackpadSurfaceState {
                     y: min(max(cur.y + CGFloat(iy), union.minY), max(union.minY, union.maxY - 1))
                 )
                 cursorPoint = nextPt
-                sink.postMouse(type: .leftMouseDragged, at: nextPt, button: .left, deltaX: ix, deltaY: iy, clickState: 1)
-            }
-        case .threeFingerDragEnd:
-            threeDragActive = false
-            setLeftButton(physicalLeftHeld, at: cursor, sink: sink)
-            cooldownUntilZero = true
-        case .triggered, .cooldown:
-            threeDragActive = false
-            cooldownUntilZero = true
-        case .pendingStabilization, .ignored:
-            break
-        }
-        return true
-    }
+                let dragging = action.dragging != 0
+                let eventType: CGEventType = dragging ? .leftMouseDragged : .mouseMoved
+                sink.postMouse(
+                    type: eventType,
+                    at: nextPt,
+                    button: .left,
+                    deltaX: ix,
+                    deltaY: iy,
+                    clickState: dragging ? 1 : 0
+                )
 
-    private func launchMomentum(clientNow: TimeInterval, hostNow: TimeInterval) {
-        var sumW = 0.0
-        var sumVx = 0.0
-        var sumVy = 0.0
-        for s in scrollSamples {
-            let age = max(0.0, clientNow - s.timestamp)
-            if age > 0.050 { continue }
-            let w = 1.0 + (0.050 - age) / 0.050
-            sumW += w
-            sumVx += w * s.vxPtsPerS
-            sumVy += w * s.vyPtsPerS
+            case DM_TP_ACTION_LEFT_DOWN:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                leftButtonHeld = true
+                sink.postMouse(type: .leftMouseDown, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_LEFT_UP:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                leftButtonHeld = false
+                sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_RIGHT_CLICK:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                sink.postMouse(type: .rightMouseDown, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+                sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_RIGHT_DOWN:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                physicalRightHeld = true
+                sink.postMouse(type: .rightMouseDown, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_RIGHT_UP:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                physicalRightHeld = false
+                sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_SCROLL:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                let scrollPhase: TouchScrollPhase
+                switch action.scroll_phase {
+                case DM_SCROLL_PHASE_BEGAN:
+                    scrollPhase = .began
+                    twoDidScroll = true
+                case DM_SCROLL_PHASE_CHANGED:
+                    scrollPhase = .changed
+                    twoDidScroll = true
+                default:
+                    scrollPhase = .ended
+                    if action.momentum_phase == DM_MOMENTUM_PHASE_NONE {
+                        twoDidScroll = false
+                    }
+                }
+                let momentumPhase: TouchMomentumPhase
+                switch action.momentum_phase {
+                case DM_MOMENTUM_PHASE_BEGAN:
+                    momentumPhase = .begin
+                case DM_MOMENTUM_PHASE_CHANGED:
+                    momentumPhase = .continuous
+                case DM_MOMENTUM_PHASE_ENDED:
+                    momentumPhase = .end
+                default:
+                    momentumPhase = .none
+                }
+                sink.postScroll(
+                    at: pt,
+                    deltaX: action.dx,
+                    deltaY: action.dy,
+                    phase: scrollPhase,
+                    momentumPhase: momentumPhase
+                )
+                if momentumPhase == .end && activeContactIDs.isEmpty && !leftButtonHeld && !physicalLeftHeld {
+                    cursorPoint = nil
+                }
+
+            case DM_TP_ACTION_PINCH_ZOOM:
+                if action.dx > 0 {
+                    sink.postShortcut(keyCode: 24, modifiers: .maskCommand)
+                } else if action.dx < 0 {
+                    sink.postShortcut(keyCode: 27, modifiers: .maskCommand)
+                }
+
+            case DM_TP_ACTION_THREE_FINGER_SWIPE, DM_TP_ACTION_FOUR_FINGER_SWIPE:
+                threeActive = true
+                _ = multiFingerRouter.executeShortcutCode(action.shortcut)
+
+            case DM_TP_ACTION_CANCEL_DRAG:
+                if leftButtonHeld {
+                    let pt = currentCursor(in: displayBounds, sink: sink)
+                    leftButtonHeld = false
+                    sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+                }
+
+            case DM_TP_ACTION_RELEASE_ALL:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                if physicalRightHeld {
+                    physicalRightHeld = false
+                    sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+                }
+                if leftButtonHeld {
+                    leftButtonHeld = false
+                    sink.postMouse(type: .leftMouseUp, at: pt, button: .left, deltaX: 0, deltaY: 0, clickState: 1)
+                }
+
+            default:
+                break
+            }
         }
-        scrollSamples.removeAll()
-        guard sumW > 0 else { return }
-        let vx = sumVx / sumW
-        let vy = sumVy / sumW
-        guard hypot(vx, vy) >= 40.0 else { return }
-        momentumActive = true
-        momentumBeganPosted = false
-        momentumVx = vx
-        momentumVy = vy
-        momentumLastTick = hostNow
-        momentumStepAccum = 0
     }
 
     private func unionBounds(fallback: CGRect, sink: TouchInputSink, hostNow: TimeInterval) -> CGRect {
@@ -812,41 +571,9 @@ final class QuartzTrackpadSurfaceState {
         return fresh
     }
 
-    private func stopMomentum(at point: CGPoint, sink: TouchInputSink) {
-        if momentumActive && momentumBeganPosted {
-            sink.postScroll(at: point, deltaX: 0, deltaY: 0, phase: .ended, momentumPhase: .end)
-        }
-        momentumActive = false
-        momentumBeganPosted = false
-        momentumVx = 0
-        momentumVy = 0
-        momentumStepAccum = 0
-        scrollRemX = 0
-        scrollRemY = 0
-    }
-
-    private func setLeftButton(_ down: Bool, at point: CGPoint, sink: TouchInputSink) {
-        guard leftButtonHeld != down else { return }
-        leftButtonHeld = down
-        sink.postMouse(
-            type: down ? .leftMouseDown : .leftMouseUp,
-            at: point,
-            button: .left,
-            deltaX: 0,
-            deltaY: 0,
-            clickState: 1
-        )
-    }
-
     private func currentCursor(in bounds: CGRect, sink: TouchInputSink) -> CGPoint {
         if let cursorPoint { return cursorPoint }
         if let sys = sink.currentCursorLocation() { return sys }
         return CGPoint(x: bounds.midX, y: bounds.midY)
-    }
-
-    private func mmDistance(_ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float) -> Double {
-        let dx = Double(x2 - x1) * activeWidthMm
-        let dy = Double(y2 - y1) * activeHeightMm
-        return hypot(dx, dy)
     }
 }

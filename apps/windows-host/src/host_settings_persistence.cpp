@@ -546,6 +546,9 @@ bool SettingsStore::load() {
   prefs_.auto_check_updates =
       root.get_bool("auto_check_updates", prefs_.auto_check_updates);
   prefs_.update_mirror_prefix = root.get_string("update_mirror_prefix");
+  prefs_.skipped_update_version = root.get_string("skipped_update_version");
+  prefs_.last_notified_update_version =
+      root.get_string("last_notified_update_version");
   prefs_.preferred_monitor_name = root.get_string("preferred_monitor_name");
   prefs_.lan_service_enabled =
       root.get_bool("lan_service_enabled", prefs_.lan_service_enabled);
@@ -696,6 +699,10 @@ bool SettingsStore::save() const {
       << (prefs_.auto_check_updates ? "true" : "false") << ",\n";
   out << "  \"update_mirror_prefix\": \""
       << json_escape(prefs_.update_mirror_prefix) << "\",\n";
+  out << "  \"skipped_update_version\": \""
+      << json_escape(prefs_.skipped_update_version) << "\",\n";
+  out << "  \"last_notified_update_version\": \""
+      << json_escape(prefs_.last_notified_update_version) << "\",\n";
   out << "  \"preferred_monitor_name\": \""
       << json_escape(prefs_.preferred_monitor_name) << "\",\n";
   out << "  \"lan_service_enabled\": "

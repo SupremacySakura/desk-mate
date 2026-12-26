@@ -258,6 +258,9 @@ class EncryptedByteIo final : public deskmate::protocol::ByteIo {
 
   // Attempts to flush any partially-written encrypted record to `inner_`.
   [[nodiscard]] deskmate::protocol::IoStatus flush_tx();
+  [[nodiscard]] deskmate::protocol::IoStatus flush_pending_tx() {
+    return flush_tx();
+  }
   [[nodiscard]] bool has_pending_tx() const noexcept {
     return tx_offset_ < tx_buf_.size();
   }

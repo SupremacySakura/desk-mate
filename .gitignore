@@ -29,6 +29,10 @@ dist/
 *.exe
 DeskMate-*.zip
 
+# Rust intermediate build artifacts
+desktop-core/target/
+apps/macos-host/UsbNetHelper-rs/target/
+
 # Private signing keys & certificates
 *.key
 *.p12

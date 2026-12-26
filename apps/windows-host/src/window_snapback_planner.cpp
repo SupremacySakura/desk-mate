@@ -1,5 +1,6 @@
 #include "deskmate/windows/window_snapback.hpp"
 #include "deskmate/platform/utf8_path.hpp"
+#include "deskmate_desktop_core.h"
 
 #include <algorithm>
 #include <cctype>
@@ -44,11 +45,20 @@ std::string snapback_trim(std::string_view input) {
 }
 
 std::string normalize_snapback_app_id(std::string_view path_or_name) {
-  const std::size_t slash = path_or_name.find_last_of("\\/");
-  const std::string_view base =
-      (slash == std::string_view::npos) ? path_or_name
-                                        : path_or_name.substr(slash + 1);
-  return snapback_ascii_lower(snapback_trim(base));
+  if (path_or_name.empty()) {
+    return {};
+  }
+  const auto* in_ptr = reinterpret_cast<const std::uint8_t*>(path_or_name.data());
+  const std::size_t need =
+      dm_snapback_normalize_app_id(in_ptr, path_or_name.size(), nullptr, 0);
+  if (need == 0) {
+    return {};
+  }
+  std::string out(need, '\0');
+  (void)dm_snapback_normalize_app_id(
+      in_ptr, path_or_name.size(),
+      reinterpret_cast<std::uint8_t*>(out.data()), out.size());
+  return out;
 }
 
 bool is_snapback_excluded_window_class(std::string_view class_name) {
@@ -150,12 +160,30 @@ SavedDisplayWindow normalize_window_to_work_area(
       candidate.normal_rect.valid() ? candidate.normal_rect
                                     : candidate.current_rect;
   if (work_area.valid() && src.valid()) {
-    const double ww = static_cast<double>(work_area.width);
-    const double wh = static_cast<double>(work_area.height);
-    saved.rel_x = static_cast<double>(src.left - work_area.left) / ww;
-    saved.rel_y = static_cast<double>(src.top - work_area.top) / wh;
-    saved.rel_w = std::max(0.01, static_cast<double>(src.width) / ww);
-    saved.rel_h = std::max(0.01, static_cast<double>(src.height) / wh);
+    const DmSnapbackRect frame{
+        static_cast<double>(src.left),
+        static_cast<double>(src.top),
+        static_cast<double>(src.width),
+        static_cast<double>(src.height),
+    };
+    const DmSnapbackRect work{
+        static_cast<double>(work_area.left),
+        static_cast<double>(work_area.top),
+        static_cast<double>(work_area.width),
+        static_cast<double>(work_area.height),
+    };
+    double rel_x = 0.0;
+    double rel_y = 0.0;
+    double rel_w = 0.0;
+    double rel_h = 0.0;
+    std::uint8_t inferred_zoomed = 0;
+    if (dm_snapback_normalize_window(frame, work, 0.0, 0, &rel_x, &rel_y,
+                                     &rel_w, &rel_h, &inferred_zoomed) != 0) {
+      saved.rel_x = rel_x;
+      saved.rel_y = rel_y;
+      saved.rel_w = rel_w;
+      saved.rel_h = rel_h;
+    }
   }
   return saved;
 }
@@ -166,67 +194,23 @@ SnapbackRect restore_rect_in_work_area(double rel_x, double rel_y, double rel_w,
   if (!work_area.valid()) {
     return {};
   }
-  const int min_w = std::min(200, work_area.width);
-  const int min_h = std::min(150, work_area.height);
-
-  const double safe_w = std::isfinite(rel_w) ? rel_w : 0.6;
-  const double safe_h = std::isfinite(rel_h) ? rel_h : 0.6;
-  const double safe_x = std::isfinite(rel_x) ? rel_x : 0.05;
-  const double safe_y = std::isfinite(rel_y) ? rel_y : 0.05;
-
-  const int raw_w =
-      static_cast<int>(std::lround(safe_w * static_cast<double>(work_area.width)));
-  const int raw_h = static_cast<int>(
-      std::lround(safe_h * static_cast<double>(work_area.height)));
-  const int clamped_w = std::clamp(raw_w, min_w, work_area.width);
-  const int clamped_h = std::clamp(raw_h, min_h, work_area.height);
-
-  const int raw_left =
-      work_area.left +
-      static_cast<int>(std::lround(safe_x * static_cast<double>(work_area.width)));
-  const int raw_top =
-      work_area.top +
-      static_cast<int>(std::lround(safe_y * static_cast<double>(work_area.height)));
-
-  const int max_left = work_area.left + work_area.width - clamped_w;
-  const int max_top = work_area.top + work_area.height - clamped_h;
-  const int clamped_left = std::clamp(raw_left, work_area.left, max_left);
-  const int clamped_top = std::clamp(raw_top, work_area.top, max_top);
-
-  return SnapbackRect{clamped_left, clamped_top, clamped_w, clamped_h};
+  const DmSnapbackRect work{
+      static_cast<double>(work_area.left),
+      static_cast<double>(work_area.top),
+      static_cast<double>(work_area.width),
+      static_cast<double>(work_area.height),
+  };
+  const DmSnapbackRect rect =
+      dm_snapback_restore_rect(rel_x, rel_y, rel_w, rel_h, 0, 0, work);
+  return SnapbackRect{
+      static_cast<int>(std::lround(rect.x)),
+      static_cast<int>(std::lround(rect.y)),
+      static_cast<int>(std::lround(rect.width)),
+      static_cast<int>(std::lround(rect.height)),
+  };
 }
 
 namespace detail {
-
-[[nodiscard]] bool title_prefix_or_substring_match(const std::string& a,
-                                                   const std::string& b,
-                                                   std::size_t& score_out) {
-  const std::string la = snapback_ascii_lower(snapback_trim(a));
-  const std::string lb = snapback_ascii_lower(snapback_trim(b));
-  if (la.size() < 2 || lb.size() < 2) {
-    return false;
-  }
-  if (la.rfind(lb, 0) == 0 || lb.rfind(la, 0) == 0) {
-    score_out = std::min(la.size(), lb.size()) * 2 + 100;
-    return true;
-  }
-  if (la.find(lb) != std::string::npos || lb.find(la) != std::string::npos) {
-    score_out = std::min(la.size(), lb.size());
-    return true;
-  }
-  // Common prefix of at least 6 bytes handles browser/editor tab title changes
-  // such as "Doc.pdf - Chrome" vs "Doc.pdf (Page 2) - Chrome".
-  std::size_t prefix = 0;
-  const std::size_t limit = std::min(la.size(), lb.size());
-  while (prefix < limit && la[prefix] == lb[prefix]) {
-    ++prefix;
-  }
-  if (prefix >= 6) {
-    score_out = prefix;
-    return true;
-  }
-  return false;
-}
 
 std::string snapback_json_escape(std::string_view value) {
   std::string out;
@@ -592,149 +576,88 @@ std::vector<WindowSnapbackMove> plan_window_snapback_moves(
     return moves;
   }
 
-  struct NormalizedCand {
-    std::size_t index{0};
-    std::string app_id;
-    std::string title;
-  };
-  std::vector<NormalizedCand> norm_cands;
-  norm_cands.reserve(candidates.size());
+  std::vector<DmSavedWindow> ffi_saved;
+  ffi_saved.reserve(snapshot.windows.size());
+  for (const auto& s : snapshot.windows) {
+    ffi_saved.push_back(DmSavedWindow{
+        reinterpret_cast<const std::uint8_t*>(s.app_id.data()),
+        s.app_id.size(),
+        reinterpret_cast<const std::uint8_t*>(s.title.data()),
+        s.title.size(),
+        s.window_handle,
+        s.rel_x,
+        s.rel_y,
+        s.rel_w,
+        s.rel_h,
+        static_cast<std::uint8_t>(s.was_maximized ? 1 : 0),
+    });
+  }
+
+  std::vector<std::size_t> orig_cand_indices;
+  std::vector<DmLiveWindow> ffi_cands;
+  orig_cand_indices.reserve(candidates.size());
+  ffi_cands.reserve(candidates.size());
   for (std::size_t i = 0; i < candidates.size(); ++i) {
-    const auto app = normalize_snapback_app_id(candidates[i].app_id);
-    if (candidates[i].window_handle == 0 || app.empty()) {
+    const auto& c = candidates[i];
+    if (c.window_handle == 0) {
       continue;
     }
-    norm_cands.push_back(
-        NormalizedCand{i, app, snapback_trim(candidates[i].title)});
+    orig_cand_indices.push_back(i);
+    ffi_cands.push_back(DmLiveWindow{
+        static_cast<std::uint64_t>(i),
+        c.window_handle,
+        reinterpret_cast<const std::uint8_t*>(c.app_id.data()),
+        c.app_id.size(),
+        reinterpret_cast<const std::uint8_t*>(c.title.data()),
+        c.title.size(),
+        static_cast<std::uint8_t>(c.is_on_target_display ? 1 : 0),
+    });
   }
-  if (norm_cands.empty()) {
+  if (ffi_cands.empty()) {
     return moves;
   }
 
-  std::vector<bool> used_saved(snapshot.windows.size(), false);
-  std::vector<bool> used_cand(norm_cands.size(), false);
+  const DmSnapbackRect work{
+      static_cast<double>(target_work_area.left),
+      static_cast<double>(target_work_area.top),
+      static_cast<double>(target_work_area.width),
+      static_cast<double>(target_work_area.height),
+  };
 
-  auto emit_pair = [&](std::size_t s_idx, std::size_t c_idx, int tier) {
-    used_saved[s_idx] = true;
-    used_cand[c_idx] = true;
-    const auto& cand = candidates[norm_cands[c_idx].index];
-    if (cand.is_on_target_display) {
-      return;
+  std::vector<DmSnapbackMove> ffi_moves(ffi_cands.size());
+  const std::size_t count = dm_snapback_plan_moves(
+      ffi_saved.data(), ffi_saved.size(), ffi_cands.data(), ffi_cands.size(),
+      work, 0, ffi_moves.data(), ffi_moves.size());
+  if (count > ffi_moves.size()) {
+    ffi_moves.resize(count);
+    (void)dm_snapback_plan_moves(
+        ffi_saved.data(), ffi_saved.size(), ffi_cands.data(), ffi_cands.size(),
+        work, 0, ffi_moves.data(), ffi_moves.size());
+  }
+  ffi_moves.resize(count);
+
+  moves.reserve(count);
+  for (const auto& m : ffi_moves) {
+    if (m.candidate_index >= orig_cand_indices.size()) {
+      continue;
     }
-    const auto& saved = snapshot.windows[s_idx];
+    const auto& cand = candidates[orig_cand_indices[m.candidate_index]];
     WindowSnapbackMove mv;
     mv.window_handle = cand.window_handle;
-    mv.app_id = norm_cands[c_idx].app_id;
-    mv.title = norm_cands[c_idx].title;
-    mv.target_rect = restore_rect_in_work_area(
-        saved.rel_x, saved.rel_y, saved.rel_w, saved.rel_h, target_work_area);
-    mv.should_maximize = saved.was_maximized;
-    mv.match_tier = tier;
+    mv.app_id = normalize_snapback_app_id(cand.app_id);
+    mv.title = snapback_trim(cand.title);
+    mv.target_rect = SnapbackRect{
+        static_cast<int>(std::lround(m.target_frame.x)),
+        static_cast<int>(std::lround(m.target_frame.y)),
+        static_cast<int>(std::lround(m.target_frame.width)),
+        static_cast<int>(std::lround(m.target_frame.height)),
+    };
+    mv.should_maximize = m.was_zoomed != 0;
+    mv.match_tier = static_cast<int>(m.match_tier);
     if (mv.target_rect.valid()) {
       moves.push_back(std::move(mv));
     }
-  };
-
-  // Tier 1: exact runtime window handle + same app_id.
-  for (std::size_t s = 0; s < snapshot.windows.size(); ++s) {
-    const auto& saved = snapshot.windows[s];
-    const std::string s_app = normalize_snapback_app_id(saved.app_id);
-    if (saved.window_handle == 0 || s_app.empty()) {
-      continue;
-    }
-    for (std::size_t c = 0; c < norm_cands.size(); ++c) {
-      if (used_cand[c]) {
-        continue;
-      }
-      if (norm_cands[c].app_id == s_app &&
-          candidates[norm_cands[c].index].window_handle ==
-              saved.window_handle) {
-        emit_pair(s, c, 1);
-        break;
-      }
-    }
   }
-
-  // Tier 2: same app_id + exact non-empty title match.
-  for (std::size_t s = 0; s < snapshot.windows.size(); ++s) {
-    if (used_saved[s]) {
-      continue;
-    }
-    const auto& saved = snapshot.windows[s];
-    const std::string s_app = normalize_snapback_app_id(saved.app_id);
-    const std::string s_title = snapback_ascii_lower(snapback_trim(saved.title));
-    if (s_app.empty() || s_title.empty()) {
-      continue;
-    }
-    for (std::size_t c = 0; c < norm_cands.size(); ++c) {
-      if (used_cand[c]) {
-        continue;
-      }
-      if (norm_cands[c].app_id == s_app &&
-          snapback_ascii_lower(norm_cands[c].title) == s_title) {
-        emit_pair(s, c, 2);
-        break;
-      }
-    }
-  }
-
-  // Tier 3: same app_id + title prefix/substring match (best score first).
-  for (std::size_t s = 0; s < snapshot.windows.size(); ++s) {
-    if (used_saved[s]) {
-      continue;
-    }
-    const auto& saved = snapshot.windows[s];
-    const std::string s_app = normalize_snapback_app_id(saved.app_id);
-    if (s_app.empty() || snapback_trim(saved.title).empty()) {
-      continue;
-    }
-    std::optional<std::size_t> best_c;
-    std::size_t best_score = 0;
-    for (std::size_t c = 0; c < norm_cands.size(); ++c) {
-      if (used_cand[c] || norm_cands[c].app_id != s_app) {
-        continue;
-      }
-      std::size_t score = 0;
-      if (detail::title_prefix_or_substring_match(saved.title,
-                                                  norm_cands[c].title, score)) {
-        if (!best_c.has_value() || score > best_score) {
-          best_c = c;
-          best_score = score;
-        }
-      }
-    }
-    if (best_c.has_value()) {
-      emit_pair(s, *best_c, 3);
-    }
-  }
-
-  // Tier 4: sole remaining unmatched window for a given app_id in both pools.
-  std::unordered_map<std::string, std::vector<std::size_t>> rem_saved;
-  std::unordered_map<std::string, std::vector<std::size_t>> rem_cand;
-  for (std::size_t s = 0; s < snapshot.windows.size(); ++s) {
-    if (used_saved[s]) {
-      continue;
-    }
-    const std::string s_app = normalize_snapback_app_id(snapshot.windows[s].app_id);
-    if (!s_app.empty()) {
-      rem_saved[s_app].push_back(s);
-    }
-  }
-  for (std::size_t c = 0; c < norm_cands.size(); ++c) {
-    if (!used_cand[c]) {
-      rem_cand[norm_cands[c].app_id].push_back(c);
-    }
-  }
-  for (const auto& [app, s_list] : rem_saved) {
-    if (s_list.size() != 1U) {
-      continue;
-    }
-    const auto it = rem_cand.find(app);
-    if (it != rem_cand.end() && it->second.size() == 1U) {
-      emit_pair(s_list[0], it->second[0], 4);
-    }
-  }
-
   return moves;
 }
 
@@ -778,19 +701,21 @@ bool WindowSnapbackStore::record_sample(const std::string& device_id,
                 std::chrono::system_clock::now().time_since_epoch())
                 .count();
 
+  const bool has_existing = snapshots_.find(device_id) != snapshots_.end();
+  std::uint32_t empty_count =
+      static_cast<std::uint32_t>(std::max(0, consecutive_empty_[device_id]));
+  const std::int32_t action = dm_snapback_next_empty_action(
+      has_existing ? 1 : 0, windows.empty() ? 1 : 0,
+      display_online_and_extended ? 1 : 0, 1, &empty_count);
+  consecutive_empty_[device_id] = static_cast<int>(empty_count);
+
   if (windows.empty()) {
-    if (!display_online_and_extended) {
-      return false;
-    }
-    int& empty_count = consecutive_empty_[device_id];
-    ++empty_count;
-    if (empty_count < kSnapbackEmptyClearConfirmations) {
-      return false;
-    }
-    const auto erased = snapshots_.erase(device_id);
-    if (erased > 0) {
-      (void)save();
-      return true;
+    if (action == DM_SNAPBACK_ACTION_CLEAR_SNAPSHOT) {
+      const auto erased = snapshots_.erase(device_id);
+      if (erased > 0) {
+        (void)save();
+        return true;
+      }
     }
     return false;
   }

@@ -957,18 +957,65 @@ float StudioWindowController::draw_home_canvas_pane(const RenderTarget& t,
         });
   }
 
-  // Update Available Banner
+  // Update Available / Progress Banner
   {
     const auto& u = state_.update;
-    if (u.phase == UpdatePhase::Available) {
+    if (u.phase == UpdatePhase::Available && u.has_visible_update()) {
       const std::string headline =
           u.available_version.empty()
               ? "发现可用软件更新"
               : ("发现新版本 v" + u.available_version + "，支持原地安全更新。");
-      draw_callout_bar(headline, p.accent_soft, "立即更新", [this] {
-        controller_.install_available_update();
-        refresh_now();
-      });
+      draw_callout_bar(
+          headline, p.accent_soft, "立即更新",
+          [this] {
+            controller_.install_available_update();
+            refresh_now();
+          },
+          "跳过此版本",
+          [this] {
+            controller_.skip_available_update();
+            refresh_now();
+          });
+    } else if (u.phase == UpdatePhase::Downloading ||
+               u.phase == UpdatePhase::Verifying ||
+               u.phase == UpdatePhase::Installing) {
+      const int pct =
+          static_cast<int>(std::lround(std::clamp(u.progress, 0.0, 1.0) * 100.0));
+      std::string headline;
+      if (u.phase == UpdatePhase::Downloading) {
+        headline = "正在下载新版本 v" + u.available_version + "（" +
+                   std::to_string(pct) + "%）…";
+      } else if (u.phase == UpdatePhase::Verifying) {
+        headline = "正在校验更新包 SHA-256 与数字签名…";
+      } else {
+        headline = "正在解压并原地替换程序，稍后自动重启…";
+      }
+      const float bar_h = 50.0F;
+      const D2D1_RECT_F c = D2D1::RectF(x, y, x + w, y + bar_h);
+      t.fill_round(c, 14.0F, p.accent_soft);
+      t.stroke_round(c, 14.0F, p.line, 1.0F);
+      const float btn_w = 84.0F;
+      t.draw_text(headline,
+                  D2D1::RectF(x + 14.0F, y + 2.0F, x + w - btn_w - 24.0F,
+                              y + bar_h - 10.0F),
+                  f_ui_12_b_.Get(), p.text, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      draw_secondary_button(t, x + w - 12.0F - btn_w, y + 9.0F, "查看详情",
+                            f_ui_11_b_.Get(),
+                            [this] { open_update_settings(); }, btn_w);
+      const float prog_x = x + 14.0F;
+      const float prog_y = y + bar_h - 9.0F;
+      const float prog_w = std::max(40.0F, w - 28.0F);
+      t.fill_round(D2D1::RectF(prog_x, prog_y, prog_x + prog_w, prog_y + 3.5F),
+                   1.75F, p.card);
+      const float prog_ratio =
+          (u.phase == UpdatePhase::Downloading)
+              ? static_cast<float>(std::clamp(u.progress, 0.0, 1.0))
+              : 1.0F;
+      const float fill_w = std::max(6.0F, prog_w * prog_ratio);
+      t.fill_round(D2D1::RectF(prog_x, prog_y, prog_x + fill_w, prog_y + 3.5F),
+                   1.75F, p.accent);
+      y += bar_h + 10.0F;
     }
   }
 

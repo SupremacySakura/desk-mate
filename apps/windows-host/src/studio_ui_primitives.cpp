@@ -1094,7 +1094,7 @@ void draw_segment_option(const RenderTarget& t, const D2D1_RECT_F& r,
   t.add_hit(r, std::move(on_click));
 }
 
-HICON create_tray_hicon(bool connected, bool streaming) {
+HICON create_tray_hicon(bool connected, bool streaming, bool update_available) {
   const int size = 32;
   BITMAPV5HEADER bi{};
   bi.bV5Size = sizeof(BITMAPV5HEADER);
@@ -1140,6 +1140,26 @@ HICON create_tray_hicon(bool connected, bool streaming) {
   fill_box(13, 12, 29, 27, accent_col);
   fill_box(15, 14, 27, 25, 0xFFFFFFFFu);
   fill_box(19, 18, 23, 22, accent_col);
+
+  if (update_available) {
+    // Subtle top-right Oink primary accent badge dot with crisp white halo
+    const float cx = 25.0F;
+    const float cy = 6.5F;
+    const float outer_r = 6.0F;
+    const float inner_r = 4.4F;
+    for (int y = 0; y < size; ++y) {
+      for (int x = 0; x < size; ++x) {
+        const float dx = (static_cast<float>(x) + 0.5F) - cx;
+        const float dy = (static_cast<float>(y) + 0.5F) - cy;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 <= inner_r * inner_r) {
+          px[y * size + x] = 0xFF2E7BFFu;
+        } else if (d2 <= outer_r * outer_r) {
+          px[y * size + x] = 0xFFFFFFFFu;
+        }
+      }
+    }
+  }
 
   ICONINFO ii{};
   ii.fIcon = TRUE;

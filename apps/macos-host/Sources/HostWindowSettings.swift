@@ -1106,19 +1106,41 @@ extension HostWindow {
             hairline
 
             HStack(spacing: 12) {
+                let subtitle: String = {
+                    if let err = u.errorMessage, !err.isEmpty {
+                        return err
+                    }
+                    var parts: [String] = [u.statusText]
+                    if !u.lastCheckedText.isEmpty {
+                        parts.append("上次检查 \(u.lastCheckedText)")
+                    }
+                    if !u.nextRetryText.isEmpty && !u.statusText.contains(u.nextRetryText) {
+                        parts.append(u.nextRetryText)
+                    }
+                    return parts.joined(separator: " · ")
+                }()
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text("当前版本 v\(u.currentVersion)")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(StudioPalette.text)
-                    Text(u.errorMessage ?? u.statusText)
+                    Text(subtitle)
                         .font(.system(size: 11.5))
                         .foregroundStyle(u.phase == .failed ? StudioPalette.warning : StudioPalette.text3)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 8)
 
                 if u.phase == .available {
+                    if u.isUpdateSkipped {
+                        Button("恢复提醒") { clearSkippedUpdate() }
+                            .buttonStyle(StudioSecondaryButtonStyle())
+                    } else {
+                        Button("跳过此版本") { skipUpdate() }
+                            .buttonStyle(StudioSecondaryButtonStyle())
+                    }
                     Button("立即更新") { installUpdate() }
                         .buttonStyle(StudioPrimaryButtonStyle())
                 } else {

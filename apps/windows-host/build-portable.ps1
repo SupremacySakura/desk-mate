@@ -89,11 +89,37 @@ $LibusbLib = Join-Path $WorkDir "libusb.a"
 & $Ar rcs $LibusbLib @LibusbObjs
 if ($LASTEXITCODE -ne 0) { throw "llvm-ar failed" }
 
+Write-Host "==> desktop-core (Rust x86_64-pc-windows-gnullvm)"
+$CargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+if (-not $CargoCmd) { $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue }
+$CargoExe = if ($CargoCmd) { $CargoCmd.Source } elseif (Test-Path (Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe")) { Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe" } else { $null }
+if (-not $CargoExe) {
+    throw "cargo.exe not found. Install rustup and run: rustup target add x86_64-pc-windows-gnullvm"
+}
+$CargoTargetDir = Join-Path $WorkDir "cargo-target"
+New-Item -ItemType Directory -Force -Path $CargoTargetDir | Out-Null
+$PrevCargoTargetDir = $env:CARGO_TARGET_DIR
+try {
+    $env:CARGO_TARGET_DIR = $CargoTargetDir
+    & $CargoExe build --release --target x86_64-pc-windows-gnullvm `
+        --manifest-path (Join-Path $RepoRoot "desktop-core\Cargo.toml")
+    if ($LASTEXITCODE -ne 0) { throw "cargo build desktop-core failed" }
+} finally {
+    if ($null -eq $PrevCargoTargetDir) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $PrevCargoTargetDir
+    }
+}
+$DesktopCoreLib = Join-Path $CargoTargetDir "x86_64-pc-windows-gnullvm\release\libdeskmate_desktop_core.a"
+if (-not (Test-Path $DesktopCoreLib)) { throw "missing desktop-core staticlib: $DesktopCoreLib" }
+
 Write-Host "==> DeskMate host"
 $Includes = @(
     "-I", (Join-Path $RepoRoot "core\include"),
     "-I", (Join-Path $RepoRoot "apps\common\include"),
     "-I", (Join-Path $RepoRoot "apps\windows-host\include"),
+    "-I", (Join-Path $RepoRoot "desktop-core\include"),
     "-I", (Join-Path $WorkDir "include")
 )
 # _WIN32_WINNT gates DXGI Desktop Duplication, Media Foundation and
@@ -128,11 +154,11 @@ if ($Windres -and (Test-Path $RcPath)) {
 $ExeName = ([string]([char]0x684C) + [char]0x4F34 + [char]0x526F + [char]0x5C4F + ".exe")
 $Exe = Join-Path $OutputDir $ExeName
 # Windows GUI subsystem (WinMain): attaches console automatically for --headless/--list-monitors.
-& $ClangPP -std=c++20 -O2 -mwindows -o $Exe @Objs @ResObjs $LibusbLib `
+& $ClangPP -std=c++20 -O2 -mwindows -o $Exe @Objs @ResObjs $LibusbLib $DesktopCoreLib `
     -ld2d1 -ldwrite -ldwmapi `
     -ld3d10 -ld3d11 -ldxgi -ld3dcompiler -ldxguid `
     -lmfplat -lmfreadwrite -lmfuuid -lwmcodecdspuuid `
-    -lshcore -lshell32 -ladvapi32 -lwtsapi32 -lwinmm -lavrt -lwinhttp -lws2_32 -liphlpapi -lbcrypt `
+    -lshcore -lshell32 -ladvapi32 -lwtsapi32 -lwinmm -lavrt -lwinhttp -lws2_32 -liphlpapi -lbcrypt -lntdll -luserenv -lsynchronization `
     -limm32 -lwindowscodecs `
     -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lsetupapi -lcfgmgr32 -static
 if ($LASTEXITCODE -ne 0) { throw "link failed" }

@@ -906,7 +906,7 @@ int32_t dm_bridge_submit_audio_for_link(DMBridge *bridge, uint64_t link_id,
   }
   {
     std::lock_guard lock(link->video_mutex);
-    constexpr std::size_t kMaxPendingAudio = 8;
+    constexpr std::size_t kMaxPendingAudio = 6;
     while (link->audio_queue.size() >= kMaxPendingAudio) {
       link->audio_queue.pop_front();
     }

@@ -6,7 +6,7 @@
 
 ## 1. 总体架构
 
-DeskMate 将**传输与平台无关的协议核心（`core/`）**与**双端原生适配层（`apps/macos-host`、`apps/harmonyos-client`）**彻底分离：
+DeskMate 将**传输与平台无关的协议核心（`core/`，C++20）**、**桌面双端共享纯逻辑核心（`desktop-core/`，Rust C-ABI `staticlib`）**与**各端原生适配层**彻底分离（C++/Rust 语言边界详见 [adr/0010-desktop-rust-cpp-boundary.md](./adr/0010-desktop-rust-cpp-boundary.md)）：
 
 ```text
 macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client)
@@ -14,21 +14,26 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 ├─ DisplaySession / CGVirtualDisplay           ├─ UsbManager (USBAccessoryHandle 所有权)
 ├─ ScreenCaptureKit + VideoToolbox             ├─ XComponent 原生多点触控采集
 ├─ InputInjector（四模式触控状态机）            ├─ N-API + DeviceEngine (AVCodec HW 解码)
-└─ Bridge.cpp（libusb 多链路 AOA 中心）         └─ FdByteIo（POLLIN 门控读写）
+├─ UsbNetHelper-rs（Rust 特权 RNDIS 守护）      └─ FdByteIo（POLLIN 门控读写）
+└─ Bridge.cpp（libusb 多链路 AOA 中心）
+                 │                                              │
+                 ├── 桌面共享纯逻辑 (desktop-core/, Rust) ── Windows Host (apps/windows-host)
+                 │   C-ABI 静态库：WindowSnapbackPlanner · DisplayTopology
+                 │   TrackpadEngine · MultiFingerGestureRouter（零外部依赖）
                  │                                              │
                  └────────── 共享 C++20 核心 (core/) ───────────┘
                      32B 显式小端头部 · HostSession / DeviceSession
                      优先级调度器 · GOP / IDR 恢复门控 · 四时间戳校时
 ```
 
-局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing）。公共传输层（`apps/common`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，并内置用户态 RNDIS 后台守护进程 **`DeskMateUsbNetHelper`**（`apps/macos-host/UsbNetHelper/`，以 `dev.deskmate.usbnet` LaunchDaemon 运行：通过 `libusb-1.0` 异步 Bulk 池驱动 RNDIS 协议，经 `feth` 配对接口与 `/dev/bpf*` 桥接以太网帧，默认 `direct_only` 内置轻量 DHCPv4 客户端仅配置子网 IP 并发送 ARP 且不覆盖默认网关/DNS，可选 `share_internet` 交由系统 `ipconfig set fethN DHCP`，通过受 `getpeereid` 保护的 Unix Domain Socket `control.sock` 与 GUI 通信并在检测到 `tetherkit` 时自动避让），仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
+局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing），音频在双方协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余与 12 ms 乱序去重恢复）** 传输（未支持或 TCP 回退时自动走加密 TCP `MessageType::Audio`）。公共传输层（`apps/common`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，并内置零外部依赖 **Rust** 用户态 RNDIS 后台守护进程 **`DeskMateUsbNetHelper`**（`apps/macos-host/UsbNetHelper-rs/`，已替代原 C++ `apps/macos-host/UsbNetHelper/`，保持完全一致的 `control.sock` JSON IPC 与行为：以 `dev.deskmate.usbnet` LaunchDaemon 运行，经 `feth` 配对接口与 `/dev/bpf*` 桥接以太网帧，默认 `direct_only` 内置轻量 DHCPv4 客户端仅配置子网 IP 并发送 ARP 且不覆盖默认网关/DNS，可选 `share_internet` 交由系统 `ipconfig set fethN DHCP`，通过受 `getpeereid` 保护的 Unix Domain Socket `control.sock` 与 GUI 通信并在检测到 `tetherkit` 时自动避让），仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
 首帧与切流关键帧由 `HostSession` 通过加密 TCP 调度；运行期恢复 IDR 在 UDP 健康且绑定时优先经纯 UDP+FEC 发出并通过 `acknowledge_external_recovery_idr()` 确认（仅在 UDP 异常或发送失败时回退 TCP）。`HostSession` 在 `Reconfiguring`、`Paused` 或收到已退役 `video_stream_id` 的滞后 `RequestIdr` 时静默忽略，避免色彩/模式切换误断连。
 
 ### 核心设计原则
 
 1. **有线直连优先**：基于 USB-C AOA（Android Open Accessory）全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
 2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20，通过 `ByteIo`、`MonotonicClock`、`HostBoundary` 与 `DeviceBoundary` 四组抽象接口接入两端平台代码，并以此作为唯一确定性契约测试接缝。
-3. **按需低延迟双向有线音频**：支持将 macOS（Core Audio Process Tap）与 Windows（WASAPI / Process Loopback）系统音频通过 `MessageType::Audio (0x02)`（48 kHz 立体声 S16LE PCM，10 ms 切片）按需路由至 HarmonyOS（OHAudio）与 Android（AAudio）设备播放（该下行链路不申请麦克风权限，且在设备断开、休眠或退出时自动恢复本机扬声器）；同时支持全模式按需开启纯 USB 虚拟麦克风上行（`0x19 MicControl` + `kAudioFlagUplinkMic`，48 kHz 单声道 S16LE PCM），移动端仅在用户主动开启时动态申请普通麦克风权限且不做后台录音。
+3. **按需超低延迟双向有线/局域网音频**：将 macOS（Core Audio Process Tap 低延迟 `BufferFrameSize`、单 tap 禁用漂移补偿并异步解耦 Touch Bar FFT）与 Windows（WASAPI `EVENTCALLBACK` + `IAudioClient3` 低引擎周期、20 ms 缓冲并异步解耦频谱线程）系统音频按 **5 ms（240 帧 / 960 B）** 切片（48 kHz 立体声 S16LE PCM）路由至 HarmonyOS（`OHAudio`，`USAGE_GAME`、`240f` 回调、`FAST` 路径检查）与 Android（`AAudio`，`EXCLUSIVE` 优先回退 `SHARED`、`USAGE_GAME`、`2× framesPerBurst`）播放；双桌面 Host 执行 **audio-before-video** 发送刷写，并修复 `EncryptedByteIo::has_pending_tx()` 消除额外 5 ms 停顿；局域网在协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余）** 传输；双移动端执行 **audio-before-video** 排空并经 **`AudioPcmRingBuffer` 自适应抖动缓冲**（USB 12 ms / LAN 18 ms 基线、`±1.0%` PI 微重采样、2.5 ms 交叉淡变积压裁剪、无爆音欠载淡出），且诊断页展示只读音频延迟遥测。该下行链路不申请麦克风权限且在断开/休眠/退出时自动恢复本机扬声器；同时支持全模式按需开启纯 USB 虚拟麦克风上行（`0x19 MicControl` + `kAudioFlagUplinkMic`，48 kHz 单声道 S16LE PCM），移动端仅在用户主动开启时动态申请普通麦克风权限且不做后台录音。
 4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
 
 ---
@@ -79,6 +84,7 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 - 采用 **Alabaster Studio** 视觉体系（主窗口包含交互式多副屏拓扑布局、在线副屏列表与各自方位/FPS 卡片、已配对设备管理、启动行为/登录项设置与运行诊断日志；应用菜单提供设置、检查更新与 ⌘Q 退出）。
 - 设备更多操作菜单按当前工作模式提供 **扩展 / 镜像 / 键鼠** 三态切换（无物理显示器时隐藏镜像入口）、**副屏方位**、**HiDPI 缩放 3 档**与**镜像源显示器**选择；缩放档位与镜像源分别持久化到 `PairedDeviceStore` 的 `preferredScalePreset` 与 `mirrorSourceDisplayID`，拓扑卡片在推流期间同步展示当前 **画质档位与最高码率** 摘要。
 - 监听系统锁屏/解锁、显示器息屏/亮屏与系统睡眠/唤醒通知（`NSWorkspace` / `DistributedNotificationCenter` + `MacSystemPowerPolicy`）：关闭主窗口时由 `DockVisibilityPolicy` 自动切换为 `.accessory` 退出程序坞并常驻顶部状态栏菜单（`AppControllerStatusBar`），重新打开主窗口或弹窗时自动恢复 `.regular`；锁屏且亮屏期间通过 IOKit 防休眠保活并持续实时推流锁屏画面，仅显示器息屏或系统休眠时暂挂采集与输入同时保活 USB 链路，单屏用户可直接触控平板唤醒息屏并输入密码解锁，锁屏期间同步暂停剪贴板与抑制外部拓扑抖动；异常或停止服务时立即停止编码并销毁由 DeskMate 创建的虚拟显示器，防止窗口滞留或残留幽灵副屏。
+- **双端自动更新与浮窗交互**：macOS 与 Windows 桌面端自动更新采用 **2 小时** 周期检查、**30 分钟** 节流的唤醒/重开检查、`30s → 2m → 10m` 指数退避重试、防缓存请求头、跳过版本持久化、全局应用内徽标、菜单栏/系统托盘提示与一次性系统通知；macOS 悬浮性能监控面板采用原生 `performDrag(with:)` 实现整卡拖拽。
 
 ### 3.5 Windows Host 键盘与触控板引擎（`apps/windows-host/src/trackpad_engine.cpp`、`input_injector.cpp`）
 

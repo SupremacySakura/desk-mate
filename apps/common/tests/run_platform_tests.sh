@@ -12,9 +12,23 @@ FLAGS=(-std=c++20 -Wall -Wextra -Wpedantic -Werror -O1 -g)
 
 mkdir -p "$BUILD"
 
+CARGO="${CARGO:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
+if [[ ! -x "$CARGO" ]]; then
+  echo "error: cargo not found (install Rust via rustup or set CARGO)" >&2
+  exit 1
+fi
+DESKTOP_CORE_TARGET="$BUILD/desktop-core-target"
+DESKTOP_CORE_LIB="$DESKTOP_CORE_TARGET/release/libdeskmate_desktop_core.a"
+
+echo "==> desktop-core (Rust unit tests)"
+"$CARGO" test --manifest-path "$ROOT/desktop-core/Cargo.toml" --target-dir "$DESKTOP_CORE_TARGET"
+
+echo "==> desktop-core (Rust release staticlib)"
+"$CARGO" build --release --manifest-path "$ROOT/desktop-core/Cargo.toml" --target-dir "$DESKTOP_CORE_TARGET"
+
 COMMON_SOURCES=("$ROOT"/apps/common/src/*.cpp)
 CORE_SOURCES=("$ROOT"/core/src/*.cpp)
-INCLUDES=(-I"$ROOT/core/include" -I"$ROOT/apps/common/include")
+INCLUDES=(-I"$ROOT/core/include" -I"$ROOT/apps/common/include" -I"$ROOT/desktop-core/include")
 LINK_FLAGS=()
 if [[ "$(uname -s)" == "Darwin" ]]; then
   LINK_FLAGS=(-framework IOKit -framework CoreFoundation)
@@ -84,7 +98,8 @@ build "$BUILD/windows-contract-tests" \
   "$ROOT/apps/windows-host/src/libusb_aoa.cpp" \
   "$ROOT/apps/windows-host/src/libusb_transport.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback.cpp" \
-  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}" \
+  "$DESKTOP_CORE_LIB"
 
 # The AOA link/session library and the Windows entry point must also compile as
 # one unit; only the platform graphics/input backends are Windows-only.
@@ -128,7 +143,8 @@ build "$BUILD/windows-host-smoke" \
   "$ROOT/apps/windows-host/src/virtual_display_planner.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback.cpp" \
   "$ROOT/apps/windows-host/src/window_snapback_planner.cpp" \
-  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}" \
+  "$DESKTOP_CORE_LIB"
 
 build "$BUILD/lan-host-service-tests" \
   "$ROOT/apps/common/tests/lan_host_service_tests.cpp" \

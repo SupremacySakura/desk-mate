@@ -3,6 +3,7 @@
 #include "deskmate/lan_crypto.hpp"
 #include "deskmate/lan_fec.hpp"
 #include "deskmate/protocol.hpp"
+#include "deskmate/session_types.hpp"
 
 #include <algorithm>
 #include <array>
@@ -377,6 +378,118 @@ class LanAbrController {
   std::uint32_t target_bitrate_kbps_;
   std::uint32_t consecutive_bad_{0};
   std::uint32_t consecutive_good_{0};
+};
+
+// --- Independent LAN UDP Audio Channel ('D','A' wire format) ---
+// Header = 28 bytes (explicit LE, full header passed as AEAD AAD).
+// + 960 B (5ms 48kHz stereo S16LE PCM) + 16 B Poly1305 tag = 1004 B total,
+// strictly below both Wi-Fi (1260 B) and Tailscale (1120 B) shard payload limits.
+inline constexpr std::size_t kLanUdpAudioHeaderSize = 28;
+inline constexpr std::size_t kLanUdpAudioTagSize = 16;
+inline constexpr std::uint8_t kLanUdpAudioVersion = 1;
+inline constexpr std::uint8_t kLanUdpAudioFlagRedundant = 0x01;
+inline constexpr std::uint8_t kLanUdpAudioValidFlagsMask =
+    kLanUdpAudioFlagRedundant;
+inline constexpr std::size_t kMaxLanUdpAudioPayloadBytes = 4088;
+inline constexpr std::uint64_t kLanUdpAudioRedundancyMaxGapNs = 50'000'000ULL;
+inline constexpr std::uint64_t kLanUdpAudioReorderTimeoutNs = 12'000'000ULL;
+
+struct LanUdpAudioHeader {
+  std::array<std::uint8_t, 2> magic{'D', 'A'};
+  std::uint8_t version{kLanUdpAudioVersion};
+  std::uint8_t flags{0};
+  std::uint8_t key_epoch{0};
+  std::uint8_t channels{deskmate::protocol::kDefaultAudioChannels};
+  std::uint16_t reserved{0};
+  std::uint32_t sample_rate_hz{deskmate::protocol::kDefaultAudioSampleRateHz};
+  std::uint32_t seq{0};
+  std::uint64_t timestamp_us{0};
+  std::uint16_t payload_bytes{0};
+  std::uint16_t reserved2{0};
+
+  friend bool operator==(const LanUdpAudioHeader&,
+                         const LanUdpAudioHeader&) = default;
+};
+
+[[nodiscard]] std::array<std::uint8_t, kLanUdpAudioHeaderSize>
+encode_audio_datagram_header(const LanUdpAudioHeader& header) noexcept;
+
+[[nodiscard]] std::optional<LanUdpAudioHeader> decode_audio_datagram_header(
+    std::span<const std::uint8_t> bytes) noexcept;
+
+// Disjoint nonce domain from video shards: bytes [10..11] == 0x4000
+// (video v1 uses 0x0000; video v2 uses 0x8000..0x803F).
+// Also encodes session_nonce, seq, key_epoch, and is_redundant injectively so
+// primary and redundant copies of the same seq always have distinct nonces.
+[[nodiscard]] std::array<std::uint8_t, kAeadNonceSize> build_audio_nonce(
+    std::uint32_t session_nonce, std::uint8_t key_epoch, std::uint32_t seq,
+    bool is_redundant) noexcept;
+
+[[nodiscard]] inline bool is_lan_udp_audio_datagram(
+    std::span<const std::uint8_t> datagram) noexcept {
+  return datagram.size() >= kLanUdpAudioHeaderSize + kLanUdpAudioTagSize &&
+         datagram[0] == 'D' && datagram[1] == 'A';
+}
+
+[[nodiscard]] std::optional<std::vector<std::uint8_t>>
+encrypt_lan_udp_audio_datagram(
+    const std::array<std::uint8_t, kAeadKeySize>& key,
+    std::uint32_t session_nonce, std::uint8_t key_epoch, std::uint32_t seq,
+    bool is_redundant, std::uint64_t timestamp_us,
+    const deskmate::protocol::AudioFrame& frame);
+
+struct LanUdpAudioStats {
+  std::uint64_t accepted_datagrams{0};
+  std::uint64_t rejected_datagrams{0};
+  std::uint64_t emitted_frames{0};
+  std::uint64_t duplicates_dropped{0};
+  std::uint64_t recovered_frames{0};
+  std::uint64_t timeout_flushes{0};
+};
+
+// Decrypts, authenticates, deduplicates, and performs bounded 1-frame reorder
+// so a single lost Wi-Fi datagram is recovered 5 ms later via its redundant
+// copy without stalling on double/burst loss.
+class LanUdpAudioReceiver {
+ public:
+  LanUdpAudioReceiver(std::array<std::uint8_t, kAeadKeySize> udp_key,
+                      std::uint32_t session_nonce,
+                      std::uint8_t key_epoch = 0) noexcept;
+  ~LanUdpAudioReceiver() noexcept;
+
+  void reset(std::uint8_t key_epoch) noexcept;
+
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
+  feed_datagram(std::span<const std::uint8_t> datagram, std::uint64_t now_ns);
+
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
+  feed_decoded_frame(std::uint32_t seq, bool is_redundant,
+                     deskmate::protocol::ReceivedAudioFrame frame,
+                     std::uint64_t now_ns);
+
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
+  poll_timeout(std::uint64_t now_ns);
+
+  [[nodiscard]] const LanUdpAudioStats& stats() const noexcept {
+    return stats_;
+  }
+  [[nodiscard]] std::uint8_t key_epoch() const noexcept { return key_epoch_; }
+
+ private:
+  void maybe_flush_expired_pending(
+      std::uint64_t now_ns,
+      std::vector<deskmate::protocol::ReceivedAudioFrame>& out);
+
+  std::array<std::uint8_t, kAeadKeySize> key_{};
+  std::uint32_t session_nonce_{0};
+  std::uint8_t key_epoch_{0};
+  bool initialized_{false};
+  std::uint32_t expected_seq_{0};
+  std::optional<deskmate::protocol::ReceivedAudioFrame> pending_;
+  std::uint32_t pending_seq_{0};
+  std::uint64_t pending_arrival_ns_{0};
+  std::vector<std::uint8_t> decrypt_scratch_;
+  LanUdpAudioStats stats_{};
 };
 
 }  // namespace deskmate::lan

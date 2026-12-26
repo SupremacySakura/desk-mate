@@ -576,6 +576,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
+    audio_diag_ = AudioDiagnostics{};
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
@@ -613,6 +614,7 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   }
   desired_work_mode_.store(1, std::memory_order_release);
   pending_work_mode_.store(0, std::memory_order_release);
+  audio_is_lan_.store(false, std::memory_order_release);
   stop_requested_.store(false, std::memory_order_release);
   reconnect_requested_.store(false, std::memory_order_release);
   running_.store(true, std::memory_order_release);
@@ -753,6 +755,7 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
   }
   desired_work_mode_.store(1, std::memory_order_release);
   pending_work_mode_.store(0, std::memory_order_release);
+  audio_is_lan_.store(true, std::memory_order_release);
   stop_requested_.store(false, std::memory_order_release);
   lan_stop_requested_.store(false, std::memory_order_release);
   reconnect_requested_.store(false, std::memory_order_release);
@@ -829,6 +832,7 @@ void ClientEngine::reset_lan_state(
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     tablet_target_info_ = deskmate::protocol::TabletTargetInfoMessage{};
     audio_active_ = false;
+    audio_diag_ = AudioDiagnostics{};
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
@@ -1371,6 +1375,7 @@ void ClientEngine::set_audio_playback_enabled(bool enabled) {
     {
       std::lock_guard lock(mutex_);
       audio_active_ = false;
+      audio_diag_ = AudioDiagnostics{};
     }
     wake_worker();
   } else if (!prev) {
@@ -1891,6 +1896,7 @@ void ClientEngine::clear_queues_and_state_for_teardown(const char* next_state,
     std::scoped_lock lock(mutex_, input_mutex_);
     state_ = next_state;
     audio_active_ = false;
+    audio_diag_ = AudioDiagnostics{};
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
@@ -2265,12 +2271,35 @@ void ClientEngine::drain_video() {
   }
 }
 
-void ClientEngine::drain_audio() {
+void ClientEngine::drain_audio(
+    deskmate::platform::LanClientSession* lan_session) {
   if (session_ == nullptr) {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
+  const bool is_lan = audio_is_lan_.load(std::memory_order_acquire);
+  const bool udp_audio_active =
+      lan_session != nullptr && lan_session->udp_audio_active();
+  auto apply_transport_suffix = [&](AudioDiagnostics& diag) {
+    if (is_lan && lan_session != nullptr && diag.is_open &&
+        !diag.mode.empty()) {
+      diag.mode += udp_audio_active ? " · UDP" : " · TCP";
+    }
+  };
   auto frames = session_->take_audio_frames();
+  if (lan_session != nullptr) {
+    auto udp_frames = lan_session->take_udp_audio_frames();
+    if (!udp_frames.empty()) {
+      if (frames.empty()) {
+        frames = std::move(udp_frames);
+      } else {
+        frames.reserve(frames.size() + udp_frames.size());
+        for (auto& frame : udp_frames) {
+          frames.push_back(std::move(frame));
+        }
+      }
+    }
+  }
   if (!audio_playback_enabled_.load(std::memory_order_acquire)) {
     if (audio_player_ != nullptr) {
       audio_player_->close();
@@ -2279,6 +2308,7 @@ void ClientEngine::drain_audio() {
     last_audio_frame_at_ = {};
     std::lock_guard lock(mutex_);
     audio_active_ = false;
+    audio_diag_ = AudioDiagnostics{};
     return;
   }
   if (session_->state() == deskmate::protocol::SessionState::Paused) {
@@ -2289,17 +2319,27 @@ void ClientEngine::drain_audio() {
     last_audio_frame_at_ = {};
     std::lock_guard lock(mutex_);
     audio_active_ = false;
+    audio_diag_ = AudioDiagnostics{};
     return;
   }
   if (frames.empty()) {
     if (audio_player_ != nullptr && audio_player_->is_open() &&
         last_audio_frame_at_.time_since_epoch().count() != 0 &&
-        (now - last_audio_frame_at_) >= std::chrono::milliseconds(3000)) {
+        (now - last_audio_frame_at_) >= std::chrono::milliseconds(5000)) {
       audio_player_->close();
       audio_player_.reset();
       last_audio_frame_at_ = {};
       std::lock_guard lock(mutex_);
       audio_active_ = false;
+      audio_diag_ = AudioDiagnostics{};
+      return;
+    }
+    if (audio_player_ != nullptr) {
+      audio_player_->set_transport_mode(is_lan);
+      auto diag = audio_player_->diagnostics();
+      apply_transport_suffix(diag);
+      std::lock_guard lock(mutex_);
+      audio_diag_ = diag;
     }
     return;
   }
@@ -2312,6 +2352,7 @@ void ClientEngine::drain_audio() {
     if (audio_player_ == nullptr) {
       audio_player_ = std::make_unique<AudioPlayer>();
     }
+    audio_player_->set_transport_mode(is_lan);
     if (!audio_player_->is_open() || audio_player_->needs_reopen() ||
         audio_player_->sample_rate_hz() != received.frame.sample_rate_hz ||
         audio_player_->channels() != received.frame.channels) {
@@ -2323,10 +2364,15 @@ void ClientEngine::drain_audio() {
     audio_player_->push(received.frame.data.data(), received.frame.data.size());
     pushed_any = true;
   }
-  if (pushed_any) {
-    last_audio_frame_at_ = now;
+  if (audio_player_ != nullptr) {
+    auto diag = audio_player_->diagnostics();
+    apply_transport_suffix(diag);
     std::lock_guard lock(mutex_);
-    audio_active_ = true;
+    audio_diag_ = diag;
+    if (pushed_any) {
+      last_audio_frame_at_ = now;
+      audio_active_ = true;
+    }
   }
 }
 
@@ -2488,7 +2534,8 @@ void ClientEngine::drain_mic_control() {
   }
 }
 
-void ClientEngine::pump_session_step() {
+void ClientEngine::pump_session_step(
+    deskmate::platform::LanClientSession* lan_session) {
   if (has_pending_input_.load(std::memory_order_acquire) ||
       has_pending_text_input_.load(std::memory_order_acquire)) {
     drain_ordered_input_and_text();
@@ -2605,10 +2652,10 @@ void ClientEngine::pump_session_step() {
   if (decoder_dirty_.exchange(false, std::memory_order_acq_rel)) {
     (void)ensure_decoder();
   }
+  drain_audio(lan_session);
   observe_auto_recovery();
   drain_video();
   observe_auto_recovery();
-  drain_audio();
   drain_touchbar();
   drain_clipboard();
   drain_mic_control();
@@ -2621,6 +2668,10 @@ void ClientEngine::worker_main() {
   (void)pthread_setname_np(pthread_self(), "dm-usb-worker");
 #endif
   (void)setpriority(PRIO_PROCESS, 0, -8);
+  audio_is_lan_.store(false, std::memory_order_release);
+  if (audio_player_ != nullptr) {
+    audio_player_->set_transport_mode(false);
+  }
 
   {
     std::lock_guard lock(io_mutex_);
@@ -3263,6 +3314,10 @@ void ClientEngine::lan_worker_main(deskmate::platform::LanConnectRequest req,
   (void)pthread_setname_np(pthread_self(), "dm-lan-worker");
 #endif
   (void)setpriority(PRIO_PROCESS, 0, -8);
+  audio_is_lan_.store(true, std::memory_order_release);
+  if (audio_player_ != nullptr) {
+    audio_player_->set_transport_mode(true);
+  }
 
   lan_auto_reconnect_attempts_ = 0;
   while (!lan_stop_requested_.load(std::memory_order_acquire) &&
@@ -3296,6 +3351,10 @@ bool ClientEngine::run_lan_connection(
     deskmate::platform::LanConnectRequest& req,
     const std::string& trust_store_path) {
   drain_wake_fd();
+  audio_is_lan_.store(true, std::memory_order_release);
+  if (audio_player_ != nullptr) {
+    audio_player_->set_transport_mode(true);
+  }
   const int local_wake_fd = wake_fd_.load(std::memory_order_acquire);
 
   deskmate::platform::LanIdentityStore store;
@@ -3460,6 +3519,14 @@ bool ClientEngine::run_lan_connection(
       *lan_session.byte_io(), clock, std::move(config), boundary_.get());
   session_->start();
   lan_session_paused_.store(false, std::memory_order_release);
+  lan_session.set_udp_audio_callback(
+      [local_wake_fd](const deskmate::protocol::ReceivedAudioFrame&) {
+        if (local_wake_fd >= 0) {
+          const std::uint64_t one = 1;
+          const ssize_t written = ::write(local_wake_fd, &one, sizeof(one));
+          (void)written;
+        }
+      });
   lan_session.start_udp_rx_thread(
       [this](deskmate::lan::LanReassembledFrame frame) {
         (void)push_lan_udp_frame(std::move(frame));
@@ -3542,7 +3609,7 @@ bool ClientEngine::run_lan_connection(
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    pump_session_step();
+    pump_session_step(&lan_session);
 
     const std::uint64_t now_us = steady_now_us();
     std::uint32_t active_sid = 0;
@@ -3772,7 +3839,9 @@ bool ClientEngine::run_lan_connection(
     }
   }
 
-  // Stop the dedicated UDP RX thread first so no callback runs during teardown.
+  // Stop the dedicated UDP RX thread and clear audio callback first so no
+  // callback runs during teardown.
+  lan_session.set_udp_audio_callback(nullptr);
   lan_session.stop_udp_rx_thread();
 
   if (!running_.load(std::memory_order_acquire)) {
@@ -3902,6 +3971,12 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
             host_capabilities_.trackpad_backend));
     copy.input_capabilities = host_capabilities_.input_capabilities;
     copy.audio_active = audio_active_;
+    copy.audio_fill_ms = audio_diag_.ring.fill_ms;
+    copy.audio_target_ms = audio_diag_.ring.target_ms;
+    copy.audio_rate_ppm = audio_diag_.ring.rate_ppm;
+    copy.audio_underruns = audio_diag_.ring.underrun_count;
+    copy.audio_trims = audio_diag_.ring.trim_count;
+    copy.audio_mode = audio_diag_.mode;
     copy.transport = active_transport_;
     copy.lan_is_usb_ip = lan_is_usb_ip_;
     copy.lan_ip = lan_ip_;

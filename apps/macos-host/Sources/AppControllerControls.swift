@@ -302,24 +302,24 @@ extension AppController {
             audioPipeline = AudioCapturePipeline(
                 onPacket: { [weak self, weak activeBridgeHandle] pcm, sampleRate, channels, ptsUs in
                     guard let self, let handle = activeBridgeHandle ?? self.bridgeHandle else { return }
+                    // 1. Critical path: submit 5 ms PCM to active device links immediately,
+                    //    before any Touch Bar locks or FFT spectrum processing.
                     handle.withBridge { bridge in
-                        TouchBarCoordinator.shared.ingestAudioPCM(
-                            pcm,
-                            sampleRate: sampleRate,
-                            channels: channels,
-                            bridge: bridge
-                        )
                         self.audioRoutingLock.lock()
                         let links = self.activeAudioLinkIDs
                         self.audioRoutingLock.unlock()
-                        guard !links.isEmpty else { return }
-                        pcm.withUnsafeBytes { raw in
-                            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-                            for linkID in links {
-                                _ = dm_bridge_submit_audio_for_link(bridge, linkID, base, pcm.count, sampleRate, channels, ptsUs)
-                            }
+                        guard !links.isEmpty, let base = pcm.baseAddress else { return }
+                        for linkID in links {
+                            _ = dm_bridge_submit_audio_for_link(bridge, linkID, base, pcm.count, sampleRate, channels, ptsUs)
                         }
                     }
+                    // 2. Non-critical path: latest-only async spectrum dispatch on utility queue.
+                    TouchBarCoordinator.shared.enqueueAudioPCM(
+                        pcm,
+                        sampleRate: sampleRate,
+                        channels: channels,
+                        bridgeHandle: handle
+                    )
                 },
                 onError: { [weak self] message in
                     DispatchQueue.main.async {

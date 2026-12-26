@@ -180,6 +180,9 @@ struct LanClientStats {
   std::uint32_t acked_video_stream_id{0};
   std::uint8_t video_config_retries{0};
   bool video_config_acked{false};
+  bool udp_audio_active{false};
+  std::uint64_t udp_audio_received{0};
+  std::uint64_t udp_audio_recovered{0};
   LanClientError last_error{LanClientError::None};
   std::string last_error_detail;
 };
@@ -269,10 +272,21 @@ class LanClientSession {
   }
 
   void note_tcp_fallback_frame() noexcept;
+
+  // Independent UDP audio channel ('D','A' wire format).
+  void set_udp_audio_callback(
+      std::function<void(const deskmate::protocol::ReceivedAudioFrame&)> cb);
+  [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
+  take_udp_audio_frames();
+  [[nodiscard]] bool udp_audio_active() const noexcept;
+
   [[nodiscard]] LanClientStats stats() const;
 
  private:
   void send_udp_bind_burst();
+  void dispatch_udp_audio_frames(
+      std::vector<deskmate::protocol::ReceivedAudioFrame> frames,
+      std::uint64_t audio_received, std::uint64_t audio_recovered);
   void udp_rx_loop();
   void reset_stream_stats_locked() noexcept;
   void reset_udp_renegotiation_state() noexcept;
@@ -287,6 +301,7 @@ class LanClientSession {
   std::unique_ptr<deskmate::lan::EncryptedByteIo> encrypted_io_;
   UdpSocket udp_;
   std::unique_ptr<deskmate::lan::LanVideoReassembler> reassembler_;
+  std::unique_ptr<deskmate::lan::LanUdpAudioReceiver> audio_receiver_;
 
   std::array<std::uint8_t, deskmate::lan::kAeadKeySize> udp_key_{};
   std::uint32_t session_nonce_{0};
@@ -347,7 +362,13 @@ class LanClientSession {
   std::atomic<bool> udp_rx_stop_{false};
   std::atomic<bool> session_recovery_gated_{false};
   std::atomic<bool> async_idr_needed_{false};
+  std::atomic<bool> udp_audio_active_{false};
   std::atomic<std::uint64_t> target_frame_interval_us_{16'667ULL};
+
+  mutable std::mutex audio_mutex_;
+  std::deque<deskmate::protocol::ReceivedAudioFrame> received_udp_audio_;
+  std::function<void(const deskmate::protocol::ReceivedAudioFrame&)>
+      udp_audio_callback_;
 
   mutable std::mutex stats_mutex_;
   LanClientStats stats_{};

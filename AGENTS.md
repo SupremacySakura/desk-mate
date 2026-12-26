@@ -12,11 +12,22 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - 领域术语表：[GLOSSARY.md](./GLOSSARY.md)
 - 架构决策记录：[docs/adr/](./docs/adr/)
 
+## Desktop C++ vs Rust 语言边界
+
+完整决策记录见 [docs/adr/0010-desktop-rust-cpp-boundary.md](./docs/adr/0010-desktop-rust-cpp-boundary.md)：
+
+- **四端共享核心**（`core/`、`apps/common/`，含 Android 离线打包与 HarmonyOS NEXT NDK）→ **C++20**（零外部依赖）。
+- **桌面双端共享纯逻辑与高权限守护进程** → **Rust**（零外部 crate 依赖）：
+  - `desktop-core/`：C-ABI `staticlib`（窗口回弹规划 `WindowSnapbackPlanner`、多屏拓扑 `DisplayTopology`、触控板物理引擎 `TrackpadEngine`、多指手势路由 `MultiFingerGestureRouter`）。
+  - `apps/macos-host/UsbNetHelper-rs/`：macOS root 特权 RNDIS / DHCP / BPF 守护进程（已替代原 C++ `UsbNetHelper/`）。
+- **原生 UI 与系统框架**：macOS → **Swift / Objective-C**；Windows → **C++20**。
+
 ## Build & Test Commands
 
 - 共享 C++20 核心单元测试：`make test`
+- 桌面共享 Rust 核心测试与检查：`cargo test --manifest-path desktop-core/Cargo.toml`、`cargo clippy --manifest-path desktop-core/Cargo.toml -- -D warnings`（`make -C apps/macos-host test`、`run_platform_tests.sh`、Windows CMake MSVC 与 `build-portable.ps1` 的 `x86_64-pc-windows-gnullvm` 构建均会自动编译并链接 `desktop-core/`）
 - 跨平台通用层、Windows 契约与 Android fd 测试：`bash apps/common/tests/run_platform_tests.sh`
-- macOS Host 编译与契约/多链路测试：`make -C apps/macos-host test`
+- macOS Host 编译与契约/多链路测试：`make -C apps/macos-host test`（同时构建 `desktop-core/` 与 `apps/macos-host/UsbNetHelper-rs/`）
 - Android 配件 fd 契约测试：`bash apps/common/tests/run_android_io_test.sh`
 - Windows Host 打包（局域网远程构建）：`bash scripts/build-windows-remote.sh [--verify]`
 
@@ -24,20 +35,21 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 
 每个 PR 与 `main` 推送都会跑 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：
 
-- `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`run_platform_tests.sh`、更新清单自测与三个图标生成器 `--check`
-- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app`
+- `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`desktop-core` `cargo test`、`run_platform_tests.sh`、更新清单自测与三个图标生成器 `--check`
+- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app`（含 `desktop-core` 与 `UsbNetHelper-rs` Rust 编译）
 - `android-apk`（`ubuntu-latest`）：`package_apk.sh` 离线打包 + `zipalign` / `apksigner` / `aapt2` 校验
-- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja 编译 `apps/windows-host` 并运行 CTest（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
+- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 编译 `desktop-core` 与 `apps/windows-host` 并运行 CTest（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
 
 ## Remote Windows Build（Windows 端必须远程编译）
 
-`桌伴副屏.exe` 只能在 Windows 上编译（`build-portable.ps1` 依赖 llvm-mingw 的 Windows SDK 头与 UCRT，macOS 无法交叉产出可用二进制）。仓库所在的 Mac 通过局域网 SSH 使用专用构建机，**无需用户再提供地址或密码**：
+`桌伴副屏.exe` 只能在 Windows 上编译（`build-portable.ps1` 依赖 llvm-mingw 的 Windows SDK 头、UCRT 与 Rust `x86_64-pc-windows-gnullvm`，macOS 无法交叉产出可用二进制）。仓库所在的 Mac 通过局域网 SSH 使用专用构建机，**无需用户再提供地址或密码**：
 
 | 项 | 值 |
 | --- | --- |
 | 地址 | `192.168.43.4:22`，用户 `Administrator`，已配置公钥免密 |
 | 主机名 / 系统 | `PC-20261122RWRQ` / Windows `10.0.26300`（PowerShell 7.7） |
 | 工具链 | `C:\dm\llvm-mingw-20261117-ucrt-x86_64`（clang 23.1.6） |
+| Rust 工具链 | `rustup` + `x86_64-pc-windows-gnullvm` target（`CARGO_TARGET_DIR` 固定位于 `C:\dm\buildwork\cargo-target`，源码树外） |
 | libusb 源码 | `C:\dm\libusb-1.0.30` |
 | 解包目录 / 中间产物 | `C:\dm\src`（每次全删重建）/ `C:\dm\buildwork`（**必须在源码树外**） |
 | 产物校验脚本 | `C:\Users\Administrator\verify-win.ps1` |

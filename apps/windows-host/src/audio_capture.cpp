@@ -7,6 +7,181 @@
 #include <utility>
 #include <vector>
 
+namespace deskmate::windows {
+
+namespace {
+
+uint64_t steady_now_us() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+int16_t float_to_s16(float sample) {
+  const float clamped = std::clamp(sample, -1.0F, 1.0F);
+  const float scaled = clamped * 32767.0F;
+  return static_cast<int16_t>(std::lrintf(scaled));
+}
+
+float read_sample_as_float(const uint8_t* ptr, PcmSampleEncoding enc) {
+  switch (enc) {
+    case PcmSampleEncoding::Float32: {
+      float v = 0.0F;
+      std::memcpy(&v, ptr, sizeof(float));
+      return v;
+    }
+    case PcmSampleEncoding::Int16: {
+      int16_t v = 0;
+      std::memcpy(&v, ptr, sizeof(int16_t));
+      return static_cast<float>(v) / 32768.0F;
+    }
+    case PcmSampleEncoding::Int24: {
+      const int32_t v =
+          (static_cast<int32_t>(ptr[0])) |
+          (static_cast<int32_t>(ptr[1]) << 8) |
+          (static_cast<int32_t>(static_cast<int8_t>(ptr[2])) << 16);
+      return static_cast<float>(v) / 8388608.0F;
+    }
+    case PcmSampleEncoding::Int32: {
+      int32_t v = 0;
+      std::memcpy(&v, ptr, sizeof(int32_t));
+      return static_cast<float>(v) / 2147483648.0F;
+    }
+    case PcmSampleEncoding::Unsupported:
+      return 0.0F;
+  }
+  return 0.0F;
+}
+
+}  // namespace
+
+void PcmConverterAndPacketizer::reset(uint32_t input_sample_rate,
+                                      uint16_t input_channels,
+                                      PcmSampleEncoding encoding,
+                                      uint16_t bytes_per_sample) {
+  input_rate_ =
+      input_sample_rate > 0 ? input_sample_rate : AudioCapture::kSampleRateHz;
+  input_channels_ = input_channels > 0 ? input_channels : AudioCapture::kChannels;
+  encoding_ = encoding;
+  bytes_per_sample_ = bytes_per_sample;
+  resample_phase_ = 0.0;
+  has_prev_sample_ = false;
+  prev_l_ = 0.0F;
+  prev_r_ = 0.0F;
+  packet_buffer_.clear();
+  packet_buffer_.reserve(AudioCapture::kFrameBytes);
+}
+
+void PcmConverterAndPacketizer::push(const uint8_t* data, uint32_t num_frames,
+                                     bool silent,
+                                     const AudioCapture::PcmCallback& on_pcm) {
+  if (num_frames == 0 || !on_pcm) {
+    return;
+  }
+
+  // Fast path: 48 kHz stereo S16LE with no resampling needed.
+  if (input_rate_ == AudioCapture::kSampleRateHz &&
+      input_channels_ == AudioCapture::kChannels &&
+      encoding_ == PcmSampleEncoding::Int16) {
+    const size_t total_bytes = static_cast<size_t>(num_frames) * 4;
+    size_t offset = 0;
+    while (offset < total_bytes) {
+      const size_t need = AudioCapture::kFrameBytes - packet_buffer_.size();
+      const size_t chunk = std::min(need, total_bytes - offset);
+      if (silent || data == nullptr) {
+        packet_buffer_.insert(packet_buffer_.end(), chunk, 0);
+      } else {
+        packet_buffer_.insert(packet_buffer_.end(), data + offset,
+                              data + offset + chunk);
+      }
+      offset += chunk;
+      if (packet_buffer_.size() == AudioCapture::kFrameBytes) {
+        on_pcm(packet_buffer_.data(), packet_buffer_.size(), steady_now_us());
+        packet_buffer_.clear();
+      }
+    }
+    return;
+  }
+
+  stereo_scratch_.resize(static_cast<size_t>(num_frames) * 2);
+  if (silent || data == nullptr) {
+    std::fill(stereo_scratch_.begin(), stereo_scratch_.end(), 0.0F);
+  } else {
+    const size_t frame_stride =
+        static_cast<size_t>(input_channels_) * bytes_per_sample_;
+    for (uint32_t i = 0; i < num_frames; ++i) {
+      const uint8_t* frame_ptr = data + static_cast<size_t>(i) * frame_stride;
+      const float left = read_sample_as_float(frame_ptr, encoding_);
+      const float right =
+          input_channels_ >= 2
+              ? read_sample_as_float(frame_ptr + bytes_per_sample_, encoding_)
+              : left;
+      stereo_scratch_[static_cast<size_t>(i) * 2] = left;
+      stereo_scratch_[static_cast<size_t>(i) * 2 + 1] = right;
+    }
+  }
+
+  if (input_rate_ == AudioCapture::kSampleRateHz) {
+    for (uint32_t i = 0; i < num_frames; ++i) {
+      emit_stereo_sample(stereo_scratch_[static_cast<size_t>(i) * 2],
+                         stereo_scratch_[static_cast<size_t>(i) * 2 + 1],
+                         on_pcm);
+    }
+    return;
+  }
+
+  const double step = static_cast<double>(input_rate_) /
+                      static_cast<double>(AudioCapture::kSampleRateHz);
+  if (!has_prev_sample_) {
+    prev_l_ = stereo_scratch_[0];
+    prev_r_ = stereo_scratch_[1];
+    has_prev_sample_ = true;
+  }
+
+  // Linear interpolation across the input block.
+  double pos = resample_phase_;
+  while (pos < static_cast<double>(num_frames)) {
+    const int idx0 = static_cast<int>(std::floor(pos));
+    const double frac = pos - static_cast<double>(idx0);
+    float l0 = prev_l_;
+    float r0 = prev_r_;
+    if (idx0 >= 0) {
+      l0 = stereo_scratch_[static_cast<size_t>(idx0) * 2];
+      r0 = stereo_scratch_[static_cast<size_t>(idx0) * 2 + 1];
+    }
+    const int idx1 = std::min(idx0 + 1, static_cast<int>(num_frames) - 1);
+    const float l1 = stereo_scratch_[static_cast<size_t>(idx1) * 2];
+    const float r1 = stereo_scratch_[static_cast<size_t>(idx1) * 2 + 1];
+
+    const float out_l = l0 + static_cast<float>(frac) * (l1 - l0);
+    const float out_r = r0 + static_cast<float>(frac) * (r1 - r0);
+    emit_stereo_sample(out_l, out_r, on_pcm);
+    pos += step;
+  }
+  resample_phase_ = pos - static_cast<double>(num_frames);
+  prev_l_ = stereo_scratch_[static_cast<size_t>(num_frames - 1) * 2];
+  prev_r_ = stereo_scratch_[static_cast<size_t>(num_frames - 1) * 2 + 1];
+}
+
+void PcmConverterAndPacketizer::emit_stereo_sample(
+    float l, float r, const AudioCapture::PcmCallback& on_pcm) {
+  const int16_t s_l = float_to_s16(l);
+  const int16_t s_r = float_to_s16(r);
+  const size_t base = packet_buffer_.size();
+  packet_buffer_.resize(base + 4);
+  packet_buffer_[base] = static_cast<uint8_t>(s_l & 0xFF);
+  packet_buffer_[base + 1] = static_cast<uint8_t>((s_l >> 8) & 0xFF);
+  packet_buffer_[base + 2] = static_cast<uint8_t>(s_r & 0xFF);
+  packet_buffer_[base + 3] = static_cast<uint8_t>((s_r >> 8) & 0xFF);
+  if (packet_buffer_.size() == AudioCapture::kFrameBytes) {
+    on_pcm(packet_buffer_.data(), packet_buffer_.size(), steady_now_us());
+    packet_buffer_.clear();
+  }
+}
+
+}  // namespace deskmate::windows
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -60,12 +235,54 @@ using ActivateAudioInterfaceAsyncFn = HRESULT(WINAPI*)(
 constexpr GUID kIidAgileObject = {
     0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
 
+// IID_IAudioClient3: {7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}
+constexpr GUID kIidAudioClient3 = {
+    0x7ed4ee07, 0x8e67, 0x4cd4, {0x8c, 0x1a, 0x2b, 0x7a, 0x59, 0x87, 0xad, 0x42}};
+
+// Minimal local COM vtable layout for IAudioClient3 (inheriting IAudioClient
+// with the 3 IAudioClient2 slots padded) so both MSVC and llvm-mingw compile
+// cleanly with zero SDK-version or UUID-link dependencies.
+struct LocalIAudioClient3 : public IAudioClient {
+  // IAudioClient2 vtable slots (unused, preserved for exact slot alignment).
+  virtual HRESULT STDMETHODCALLTYPE IsOffloadCapableSlot(int, BOOL*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetClientPropertiesSlot(const void*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetBufferSizeLimitsSlot(
+      const WAVEFORMATEX*, BOOL, REFERENCE_TIME*, REFERENCE_TIME*) = 0;
+
+  // IAudioClient3 vtable slots.
+  virtual HRESULT STDMETHODCALLTYPE GetSharedModeEnginePeriod(
+      const WAVEFORMATEX* format, UINT32* default_period_in_frames,
+      UINT32* fundamental_period_in_frames, UINT32* min_period_in_frames,
+      UINT32* max_period_in_frames) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetCurrentSharedModeEnginePeriod(
+      WAVEFORMATEX** format, UINT32* current_period_in_frames) = 0;
+  virtual HRESULT STDMETHODCALLTYPE InitializeSharedAudioStream(
+      DWORD stream_flags, UINT32 period_in_frames, const WAVEFORMATEX* format,
+      LPCGUID audio_session_guid) = 0;
+};
+
 // llvm-mingw exposes the KSDATAFORMAT subtype declarations but does not link
 // their GUID definitions from ksmedia.h, so keep local copies here.
 constexpr GUID kKsDataFormatSubtypePcm = {
     0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 constexpr GUID kKsDataFormatSubtypeIeeeFloat = {
     0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+
+constexpr REFERENCE_TIME kBufferDuration100Ns = 200000;  // 20 ms
+constexpr DWORD kEventWaitTimeoutMs = 15;
+constexpr DWORD kPollingWaitMs = 2;
+
+struct HandleGuard {
+  HANDLE handle = nullptr;
+  ~HandleGuard() {
+    if (handle != nullptr) {
+      CloseHandle(handle);
+    }
+  }
+  HandleGuard(const HandleGuard&) = delete;
+  HandleGuard& operator=(const HandleGuard&) = delete;
+  explicit HandleGuard(HANDLE h = nullptr) : handle(h) {}
+};
 
 class ProcessLoopbackCompletionHandler final : public IActivateAudioInterfaceCompletionHandler {
  public:
@@ -193,6 +410,22 @@ struct EndpointMuteGuard {
   ~EndpointMuteGuard() { restore(); }
 };
 
+void fill_process_loopback_format(WAVEFORMATEX* out_format) {
+  if (out_format == nullptr) {
+    return;
+  }
+  // Process loopback clients accept a standard 48 kHz 2ch 16-bit PCM format directly.
+  std::memset(out_format, 0, sizeof(WAVEFORMATEX));
+  out_format->wFormatTag = WAVE_FORMAT_PCM;
+  out_format->nChannels = AudioCapture::kChannels;
+  out_format->nSamplesPerSec = AudioCapture::kSampleRateHz;
+  out_format->wBitsPerSample = 16;
+  out_format->nBlockAlign =
+      static_cast<WORD>(out_format->nChannels * (out_format->wBitsPerSample / 8));
+  out_format->nAvgBytesPerSec = out_format->nSamplesPerSec * out_format->nBlockAlign;
+  out_format->cbSize = 0;
+}
+
 IAudioClient* try_activate_process_loopback(WAVEFORMATEX* out_format) {
   HMODULE mmdevapi = LoadLibraryW(L"mmdevapi.dll");
   if (mmdevapi == nullptr) {
@@ -230,220 +463,104 @@ IAudioClient* try_activate_process_loopback(WAVEFORMATEX* out_format) {
   handler->Release();
   FreeLibrary(mmdevapi);
 
-  if (client != nullptr && out_format != nullptr) {
-    // Process loopback clients accept a standard 48 kHz 2ch 16-bit PCM format directly.
-    std::memset(out_format, 0, sizeof(WAVEFORMATEX));
-    out_format->wFormatTag = WAVE_FORMAT_PCM;
-    out_format->nChannels = AudioCapture::kChannels;
-    out_format->nSamplesPerSec = AudioCapture::kSampleRateHz;
-    out_format->wBitsPerSample = 16;
-    out_format->nBlockAlign = static_cast<WORD>(out_format->nChannels * (out_format->wBitsPerSample / 8));
-    out_format->nAvgBytesPerSec = out_format->nSamplesPerSec * out_format->nBlockAlign;
-    out_format->cbSize = 0;
+  if (client != nullptr) {
+    fill_process_loopback_format(out_format);
   }
   return client;
 }
 
-uint64_t steady_now_us() {
-  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count());
-}
-
-int16_t float_to_s16(float sample) {
-  const float clamped = std::clamp(sample, -1.0F, 1.0F);
-  const float scaled = clamped * 32767.0F;
-  return static_cast<int16_t>(std::lrintf(scaled));
-}
-
-enum class SampleEncoding {
-  Float32,
-  Int16,
-  Int24,
-  Int32,
-  Unsupported,
-};
-
-SampleEncoding detect_encoding(const WAVEFORMATEX* fmt) {
+PcmSampleEncoding detect_encoding(const WAVEFORMATEX* fmt) {
   if (fmt == nullptr) {
-    return SampleEncoding::Unsupported;
+    return PcmSampleEncoding::Unsupported;
   }
   if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && fmt->wBitsPerSample == 32) {
-    return SampleEncoding::Float32;
+    return PcmSampleEncoding::Float32;
   }
   if (fmt->wFormatTag == WAVE_FORMAT_PCM) {
-    if (fmt->wBitsPerSample == 16) return SampleEncoding::Int16;
-    if (fmt->wBitsPerSample == 24) return SampleEncoding::Int24;
-    if (fmt->wBitsPerSample == 32) return SampleEncoding::Int32;
-    return SampleEncoding::Unsupported;
+    if (fmt->wBitsPerSample == 16) return PcmSampleEncoding::Int16;
+    if (fmt->wBitsPerSample == 24) return PcmSampleEncoding::Int24;
+    if (fmt->wBitsPerSample == 32) return PcmSampleEncoding::Int32;
+    return PcmSampleEncoding::Unsupported;
   }
   if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
     const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-    if (IsEqualGUID(ext->SubFormat, kKsDataFormatSubtypeIeeeFloat) && fmt->wBitsPerSample == 32) {
-      return SampleEncoding::Float32;
+    if (IsEqualGUID(ext->SubFormat, kKsDataFormatSubtypeIeeeFloat) &&
+        fmt->wBitsPerSample == 32) {
+      return PcmSampleEncoding::Float32;
     }
     if (IsEqualGUID(ext->SubFormat, kKsDataFormatSubtypePcm)) {
-      if (fmt->wBitsPerSample == 16) return SampleEncoding::Int16;
-      if (fmt->wBitsPerSample == 24) return SampleEncoding::Int24;
-      if (fmt->wBitsPerSample == 32) return SampleEncoding::Int32;
+      if (fmt->wBitsPerSample == 16) return PcmSampleEncoding::Int16;
+      if (fmt->wBitsPerSample == 24) return PcmSampleEncoding::Int24;
+      if (fmt->wBitsPerSample == 32) return PcmSampleEncoding::Int32;
     }
   }
-  return SampleEncoding::Unsupported;
+  return PcmSampleEncoding::Unsupported;
 }
 
-float read_sample_as_float(const uint8_t* ptr, SampleEncoding enc) {
-  switch (enc) {
-    case SampleEncoding::Float32: {
-      float v = 0.0F;
-      std::memcpy(&v, ptr, sizeof(float));
-      return v;
-    }
-    case SampleEncoding::Int16: {
-      int16_t v = 0;
-      std::memcpy(&v, ptr, sizeof(int16_t));
-      return static_cast<float>(v) / 32768.0F;
-    }
-    case SampleEncoding::Int24: {
-      int32_t v = (static_cast<int32_t>(ptr[0])) | (static_cast<int32_t>(ptr[1]) << 8) |
-                  (static_cast<int32_t>(static_cast<int8_t>(ptr[2])) << 16);
-      return static_cast<float>(v) / 8388608.0F;
-    }
-    case SampleEncoding::Int32: {
-      int32_t v = 0;
-      std::memcpy(&v, ptr, sizeof(int32_t));
-      return static_cast<float>(v) / 2147483648.0F;
-    }
-    default:
-      return 0.0F;
+bool try_init_render_client_low_latency(IAudioClient* client,
+                                        DWORD stream_flags,
+                                        const WAVEFORMATEX* mix_format) {
+  if (client == nullptr || mix_format == nullptr) {
+    return false;
   }
+  LocalIAudioClient3* client3 = nullptr;
+  const HRESULT qi_hr = client->QueryInterface(
+      kIidAudioClient3, reinterpret_cast<void**>(&client3));
+  if (FAILED(qi_hr) || client3 == nullptr) {
+    return false;
+  }
+  UINT32 default_period = 0;
+  UINT32 fundamental_period = 0;
+  UINT32 min_period = 0;
+  UINT32 max_period = 0;
+  const HRESULT period_hr = client3->GetSharedModeEnginePeriod(
+      mix_format, &default_period, &fundamental_period, &min_period, &max_period);
+  bool ok = false;
+  if (SUCCEEDED(period_hr) && min_period > 0 && min_period < default_period &&
+      (fundamental_period == 0 || (min_period % fundamental_period) == 0)) {
+    const HRESULT init_hr = client3->InitializeSharedAudioStream(
+        stream_flags, min_period, mix_format, nullptr);
+    ok = SUCCEEDED(init_hr);
+  }
+  client3->Release();
+  return ok;
 }
 
-class PcmConverterAndPacketizer {
- public:
-  void reset(uint32_t input_sample_rate, uint16_t input_channels, SampleEncoding encoding,
-             uint16_t bytes_per_sample) {
-    input_rate_ = input_sample_rate > 0 ? input_sample_rate : AudioCapture::kSampleRateHz;
-    input_channels_ = input_channels > 0 ? input_channels : 2;
-    encoding_ = encoding;
-    bytes_per_sample_ = bytes_per_sample;
-    resample_phase_ = 0.0;
-    has_prev_sample_ = false;
-    prev_l_ = 0.0F;
-    prev_r_ = 0.0F;
-    packet_buffer_.clear();
-    packet_buffer_.reserve(AudioCapture::kFrameBytes);
+HRESULT init_and_bind_event(IAudioClient* client, DWORD stream_flags,
+                            const WAVEFORMATEX* mix_format,
+                            HANDLE capture_event, bool try_audioclient3) {
+  if (try_audioclient3 &&
+      try_init_render_client_low_latency(client, stream_flags, mix_format)) {
+    if (capture_event != nullptr) {
+      return client->SetEventHandle(capture_event);
+    }
+    return S_OK;
   }
-
-  void push(const uint8_t* data, uint32_t num_frames, bool silent,
-            const AudioCapture::PcmCallback& on_pcm) {
-    if (num_frames == 0 || !on_pcm) {
-      return;
-    }
-
-    // Fast path: 48 kHz stereo S16LE with no resampling needed.
-    if (input_rate_ == AudioCapture::kSampleRateHz && input_channels_ == 2 &&
-        encoding_ == SampleEncoding::Int16) {
-      const size_t total_bytes = static_cast<size_t>(num_frames) * 4;
-      size_t offset = 0;
-      while (offset < total_bytes) {
-        const size_t need = AudioCapture::kFrameBytes - packet_buffer_.size();
-        const size_t chunk = std::min(need, total_bytes - offset);
-        if (silent || data == nullptr) {
-          packet_buffer_.insert(packet_buffer_.end(), chunk, 0);
-        } else {
-          packet_buffer_.insert(packet_buffer_.end(), data + offset, data + offset + chunk);
-        }
-        offset += chunk;
-        if (packet_buffer_.size() == AudioCapture::kFrameBytes) {
-          on_pcm(packet_buffer_.data(), packet_buffer_.size(), steady_now_us());
-          packet_buffer_.clear();
-        }
-      }
-      return;
-    }
-
-    stereo_scratch_.resize(static_cast<size_t>(num_frames) * 2);
-    if (silent || data == nullptr) {
-      std::fill(stereo_scratch_.begin(), stereo_scratch_.end(), 0.0F);
-    } else {
-      const size_t frame_stride = static_cast<size_t>(input_channels_) * bytes_per_sample_;
-      for (uint32_t i = 0; i < num_frames; ++i) {
-        const uint8_t* frame_ptr = data + static_cast<size_t>(i) * frame_stride;
-        const float left = read_sample_as_float(frame_ptr, encoding_);
-        const float right =
-            input_channels_ >= 2 ? read_sample_as_float(frame_ptr + bytes_per_sample_, encoding_) : left;
-        stereo_scratch_[static_cast<size_t>(i) * 2] = left;
-        stereo_scratch_[static_cast<size_t>(i) * 2 + 1] = right;
-      }
-    }
-
-    if (input_rate_ == AudioCapture::kSampleRateHz) {
-      for (uint32_t i = 0; i < num_frames; ++i) {
-        emit_stereo_sample(stereo_scratch_[static_cast<size_t>(i) * 2],
-                           stereo_scratch_[static_cast<size_t>(i) * 2 + 1], on_pcm);
-      }
-      return;
-    }
-
-    const double step = static_cast<double>(input_rate_) / static_cast<double>(AudioCapture::kSampleRateHz);
-    if (!has_prev_sample_) {
-      prev_l_ = stereo_scratch_[0];
-      prev_r_ = stereo_scratch_[1];
-      has_prev_sample_ = true;
-    }
-
-    // Linear interpolation across the input block.
-    double pos = resample_phase_;
-    while (pos < static_cast<double>(num_frames)) {
-      const int idx0 = static_cast<int>(std::floor(pos));
-      const double frac = pos - static_cast<double>(idx0);
-      float l0 = prev_l_;
-      float r0 = prev_r_;
-      if (idx0 >= 0) {
-        l0 = stereo_scratch_[static_cast<size_t>(idx0) * 2];
-        r0 = stereo_scratch_[static_cast<size_t>(idx0) * 2 + 1];
-      }
-      const int idx1 = std::min(idx0 + 1, static_cast<int>(num_frames) - 1);
-      const float l1 = stereo_scratch_[static_cast<size_t>(idx1) * 2];
-      const float r1 = stereo_scratch_[static_cast<size_t>(idx1) * 2 + 1];
-
-      const float out_l = l0 + static_cast<float>(frac) * (l1 - l0);
-      const float out_r = r0 + static_cast<float>(frac) * (r1 - r0);
-      emit_stereo_sample(out_l, out_r, on_pcm);
-      pos += step;
-    }
-    resample_phase_ = pos - static_cast<double>(num_frames);
-    prev_l_ = stereo_scratch_[static_cast<size_t>(num_frames - 1) * 2];
-    prev_r_ = stereo_scratch_[static_cast<size_t>(num_frames - 1) * 2 + 1];
+  const HRESULT hr =
+      client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags,
+                         kBufferDuration100Ns, 0, mix_format, nullptr);
+  if (FAILED(hr)) {
+    return hr;
   }
-
- private:
-  void emit_stereo_sample(float l, float r, const AudioCapture::PcmCallback& on_pcm) {
-    const int16_t s_l = float_to_s16(l);
-    const int16_t s_r = float_to_s16(r);
-    const size_t base = packet_buffer_.size();
-    packet_buffer_.resize(base + 4);
-    packet_buffer_[base] = static_cast<uint8_t>(s_l & 0xFF);
-    packet_buffer_[base + 1] = static_cast<uint8_t>((s_l >> 8) & 0xFF);
-    packet_buffer_[base + 2] = static_cast<uint8_t>(s_r & 0xFF);
-    packet_buffer_[base + 3] = static_cast<uint8_t>((s_r >> 8) & 0xFF);
-    if (packet_buffer_.size() == AudioCapture::kFrameBytes) {
-      on_pcm(packet_buffer_.data(), packet_buffer_.size(), steady_now_us());
-      packet_buffer_.clear();
-    }
+  if (capture_event != nullptr) {
+    return client->SetEventHandle(capture_event);
   }
+  return S_OK;
+}
 
-  uint32_t input_rate_ = AudioCapture::kSampleRateHz;
-  uint16_t input_channels_ = 2;
-  SampleEncoding encoding_ = SampleEncoding::Float32;
-  uint16_t bytes_per_sample_ = 4;
-  double resample_phase_ = 0.0;
-  bool has_prev_sample_ = false;
-  float prev_l_ = 0.0F;
-  float prev_r_ = 0.0F;
-  std::vector<float> stereo_scratch_;
-  std::vector<uint8_t> packet_buffer_;
-};
+IAudioClient* activate_render_client(IMMDevice* render_device) {
+  if (render_device == nullptr) {
+    return nullptr;
+  }
+  IAudioClient* client = nullptr;
+  const HRESULT hr =
+      render_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(&client));
+  if (FAILED(hr)) {
+    return nullptr;
+  }
+  return client;
+}
 
 }  // namespace
 
@@ -545,6 +662,7 @@ void AudioCapture::worker_loop() {
     }
 
     IAudioClient* audio_client = nullptr;
+    IMMDevice* render_device = nullptr;
     WAVEFORMATEX* mix_format = nullptr;
     WAVEFORMATEX local_process_format{};
     bool own_mix_format_co_mem = false;
@@ -560,7 +678,6 @@ void AudioCapture::worker_loop() {
     }
 
     if (audio_client == nullptr) {
-      IMMDevice* render_device = nullptr;
       hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &render_device);
       if (FAILED(hr) || render_device == nullptr) {
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &render_device);
@@ -570,10 +687,9 @@ void AudioCapture::worker_loop() {
         report_error("No default Windows audio playback device found.");
         break;
       }
-      hr = render_device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                   reinterpret_cast<void**>(&audio_client));
-      render_device->Release();
-      if (FAILED(hr) || audio_client == nullptr) {
+      audio_client = activate_render_client(render_device);
+      if (audio_client == nullptr) {
+        render_device->Release();
         enumerator->Release();
         report_error("Failed to activate Windows WASAPI audio client.");
         break;
@@ -581,6 +697,7 @@ void AudioCapture::worker_loop() {
       hr = audio_client->GetMixFormat(&mix_format);
       if (FAILED(hr) || mix_format == nullptr) {
         audio_client->Release();
+        render_device->Release();
         enumerator->Release();
         report_error("Failed to query WASAPI mix format.");
         break;
@@ -588,23 +705,86 @@ void AudioCapture::worker_loop() {
       own_mix_format_co_mem = true;
     }
 
-    const SampleEncoding encoding = detect_encoding(mix_format);
-    if (encoding == SampleEncoding::Unsupported) {
+    const PcmSampleEncoding encoding = detect_encoding(mix_format);
+    if (encoding == PcmSampleEncoding::Unsupported) {
       if (own_mix_format_co_mem) CoTaskMemFree(mix_format);
       audio_client->Release();
+      if (render_device != nullptr) render_device->Release();
       enumerator->Release();
       report_error("Unsupported Windows audio mix format.");
       break;
     }
 
-    constexpr REFERENCE_TIME kBufferDuration100Ns = 400000;  // 40 ms
-    const DWORD stream_flags =
-        AUDCLNT_STREAMFLAGS_LOOPBACK | (using_process_loopback ? AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM : 0);
-    hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, kBufferDuration100Ns, 0,
-                                  mix_format, nullptr);
-    if (FAILED(hr)) {
+    HandleGuard capture_event_guard(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    const DWORD base_flags =
+        AUDCLNT_STREAMFLAGS_LOOPBACK |
+        (using_process_loopback ? AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM : 0);
+
+    bool initialized = false;
+    bool use_event_callback = false;
+
+    // Attempt event-driven loopback first (and IAudioClient3 low-latency engine
+    // period on standard render loopback). Fall back cleanly to a fresh client
+    // without EVENTCALLBACK if a driver rejects event-driven loopback.
+    if (capture_event_guard.handle != nullptr) {
+      const DWORD event_flags = base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+      if (!using_process_loopback) {
+        hr = init_and_bind_event(audio_client, event_flags, mix_format,
+                                 capture_event_guard.handle, true);
+        if (FAILED(hr)) {
+          // InitializeSharedAudioStream may have left the client tainted on
+          // quirky drivers; retry standard Initialize on a fresh client.
+          audio_client->Release();
+          audio_client = activate_render_client(render_device);
+          if (audio_client != nullptr) {
+            hr = init_and_bind_event(audio_client, event_flags, mix_format,
+                                     capture_event_guard.handle, false);
+          }
+        }
+      } else {
+        hr = init_and_bind_event(audio_client, event_flags, mix_format,
+                                 capture_event_guard.handle, false);
+      }
+      if (SUCCEEDED(hr) && audio_client != nullptr) {
+        initialized = true;
+        use_event_callback = true;
+      }
+    }
+
+    if (!initialized) {
+      if (audio_client != nullptr) {
+        audio_client->Release();
+        audio_client = nullptr;
+      }
+      if (using_process_loopback) {
+        audio_client = try_activate_process_loopback(&local_process_format);
+        mix_format = &local_process_format;
+      } else {
+        audio_client = activate_render_client(render_device);
+      }
+      if (audio_client != nullptr) {
+        hr = init_and_bind_event(audio_client, base_flags, mix_format, nullptr,
+                                 !using_process_loopback);
+        if (FAILED(hr) && !using_process_loopback) {
+          audio_client->Release();
+          audio_client = activate_render_client(render_device);
+          if (audio_client != nullptr) {
+            hr = init_and_bind_event(audio_client, base_flags, mix_format,
+                                     nullptr, false);
+          }
+        }
+        initialized = SUCCEEDED(hr) && audio_client != nullptr;
+      }
+    }
+
+    if (render_device != nullptr) {
+      render_device->Release();
+      render_device = nullptr;
+    }
+
+    if (!initialized || audio_client == nullptr) {
       if (own_mix_format_co_mem) CoTaskMemFree(mix_format);
-      audio_client->Release();
+      if (audio_client != nullptr) audio_client->Release();
       enumerator->Release();
       if (using_process_loopback) {
         disable_process_loopback = true;
@@ -658,8 +838,19 @@ void AudioCapture::worker_loop() {
       }
 
       if (next_packet_frames == 0) {
-        if (WaitForSingleObject(static_cast<HANDLE>(stop_event_), 5) == WAIT_OBJECT_0) {
-          break;
+        if (use_event_callback) {
+          HANDLE wait_handles[2] = {static_cast<HANDLE>(stop_event_),
+                                    capture_event_guard.handle};
+          const DWORD wait_rc =
+              WaitForMultipleObjects(2, wait_handles, FALSE, kEventWaitTimeoutMs);
+          if (wait_rc == WAIT_OBJECT_0) {
+            break;
+          }
+        } else {
+          if (WaitForSingleObject(static_cast<HANDLE>(stop_event_),
+                                  kPollingWaitMs) == WAIT_OBJECT_0) {
+            break;
+          }
         }
         continue;
       }

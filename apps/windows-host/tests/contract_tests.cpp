@@ -8,6 +8,7 @@
 #include "deskmate/platform/session_profile.hpp"
 #include "deskmate/platform/utf8_path.hpp"
 #include "deskmate/windows/aoa_links.hpp"
+#include "deskmate/windows/audio_capture.hpp"
 #include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/capture_sync_worker.hpp"
 #include "deskmate/windows/color_convert.hpp"
@@ -15324,6 +15325,635 @@ void test_windows_clone_topology_and_watchdogs_p0_p5() {
   }
 }
 
+void test_windows_update_scheduler_skip_and_notifications() {
+  using deskmate::windows::SettingsStore;
+  using deskmate::windows::UpdateCheckScheduler;
+  using deskmate::windows::UpdatePhase;
+  using deskmate::windows::UpdateUiState;
+  using deskmate::windows::format_update_last_checked_text;
+  using deskmate::windows::kUpdateMinThrottleIntervalSeconds;
+  using deskmate::windows::kUpdatePeriodicIntervalSeconds;
+  using deskmate::windows::kUpdateStartupDelaySeconds;
+  using deskmate::windows::should_emit_update_notification;
+  using deskmate::windows::should_suppress_update_for_skip;
+
+  // 1. Constants match aligned spec: 4s startup, 2h periodic, 30m throttle.
+  CHECK(kUpdateStartupDelaySeconds == 4);
+  CHECK(kUpdatePeriodicIntervalSeconds == 7200);
+  CHECK(kUpdateMinThrottleIntervalSeconds == 1800);
+
+  // 2. Startup delay and 2h periodic schedule.
+  {
+    UpdateCheckScheduler s;
+    s.reset(1000);
+    CHECK(!s.is_due(1000));
+    CHECK(!s.is_due(1003));
+    CHECK(s.next_wait_seconds(1000) == 4);
+    CHECK(s.is_due(1004));
+    // Startup pending blocks premature wake/window-shown checks before 4s.
+    CHECK(!s.should_check_on_wake(1001));
+    CHECK(!s.should_check_on_window_shown(1002));
+    CHECK(s.should_check_on_wake(1004));
+
+    s.record_attempt(1004);
+    s.record_result(/*manual=*/false, /*succeeded=*/true, 1005);
+    CHECK(s.retry_count() == 0);
+    CHECK(s.next_check_s() == 1005 + 7200);
+    CHECK(!s.is_due(1005 + 7199));
+    CHECK(s.is_due(1005 + 7200));
+  }
+
+  // 3. 30m throttle on system resume & window reopen (plus disabled & negative delta).
+  {
+    UpdateCheckScheduler s;
+    s.reset(0);
+    s.record_attempt(1000);
+    s.record_result(/*manual=*/false, /*succeeded=*/true, 1000);
+    CHECK(!s.should_check_on_wake(999));
+    CHECK(!s.should_check_on_wake(1000 + 1799));
+    CHECK(!s.should_check_on_window_shown(1000 + 1799));
+    CHECK(s.should_check_on_wake(1000 + 1800));
+    CHECK(s.should_check_on_window_shown(1000 + 1800));
+
+    // Disabling auto-check suppresses scheduled & wake/reopen checks.
+    s.set_auto_check_enabled(false, 1000 + 2000);
+    CHECK(s.next_wait_seconds(1000 + 2000) == -1);
+    CHECK(!s.is_due(1000 + 10000));
+    CHECK(!s.should_check_on_wake(1000 + 10000));
+    CHECK(!s.should_check_on_window_shown(1000 + 10000));
+
+    // Re-enabling after >=30m makes check immediately due; within 30m throttles.
+    s.set_auto_check_enabled(true, 1000 + 1200);
+    CHECK(s.next_wait_seconds(1000 + 1200) == 600);
+    s.set_auto_check_enabled(false, 1000 + 1200);
+    s.set_auto_check_enabled(true, 1000 + 2000);
+    CHECK(s.next_wait_seconds(1000 + 2000) == 0);
+    CHECK(s.is_due(1000 + 2000));
+  }
+
+  // 4. Exponential retry backoff: 30s -> 120s -> 600s (max 3 retries), then 2h periodic.
+  {
+    UpdateCheckScheduler s;
+    s.reset(0);
+    s.record_result(false, false, 100);
+    CHECK(s.retry_count() == 1);
+    CHECK(s.next_check_s() == 130);
+
+    s.record_result(false, false, 130);
+    CHECK(s.retry_count() == 2);
+    CHECK(s.next_check_s() == 250);
+
+    s.record_result(false, false, 250);
+    CHECK(s.retry_count() == 3);
+    CHECK(s.next_check_s() == 850);
+
+    // 4th consecutive failure exhausts retries -> returns to 2h periodic and resets counter.
+    s.record_result(false, false, 850);
+    CHECK(s.retry_count() == 0);
+    CHECK(s.next_check_s() == 850 + 7200);
+
+    // Success resets retry count mid-backoff.
+    s.record_result(false, false, 10000);
+    CHECK(s.retry_count() == 1);
+    CHECK(s.next_check_s() == 10030);
+    s.record_result(false, true, 10030);
+    CHECK(s.retry_count() == 0);
+    CHECK(s.next_check_s() == 10030 + 7200);
+
+    // Manual check (even if failing) resets retry count and schedules 2h periodic.
+    s.record_result(false, false, 20000);
+    CHECK(s.retry_count() == 1);
+    s.record_result(true, false, 20010);
+    CHECK(s.retry_count() == 0);
+    CHECK(s.next_check_s() == 20010 + 7200);
+  }
+
+  // 5. Skip-version persistence round-trip & backwards-compatible load.
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "deskmate-update-prefs-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const auto path = (dir / "settings.json").string();
+
+    // Legacy file without new keys loads cleanly with empty defaults.
+    {
+      std::ofstream out(path, std::ios::binary);
+      out << "{\"auto_check_updates\": true, \"update_mirror_prefix\": \"\"}\n";
+    }
+    {
+      SettingsStore legacy(path);
+      CHECK(legacy.prefs().auto_check_updates);
+      CHECK(legacy.prefs().skipped_update_version.empty());
+      CHECK(legacy.prefs().last_notified_update_version.empty());
+      legacy.prefs().skipped_update_version = "2.4.0";
+      legacy.prefs().last_notified_update_version = "2.4.0";
+      CHECK(legacy.save());
+    }
+    {
+      SettingsStore reloaded(path);
+      CHECK(reloaded.prefs().skipped_update_version == "2.4.0");
+      CHECK(reloaded.prefs().last_notified_update_version == "2.4.0");
+    }
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // 6. Skip suppression on auto check, visibility on manual, auto-clear on newer version.
+  {
+    CHECK(should_suppress_update_for_skip("2.4.0", "2.4.0", false));
+    CHECK(should_suppress_update_for_skip("2.3.9", "2.4.0", false));
+    CHECK(!should_suppress_update_for_skip("2.4.1", "2.4.0", false));
+    CHECK(!should_suppress_update_for_skip("2.4.0", "2.4.0", true));
+    CHECK(!should_suppress_update_for_skip("2.4.0", "", false));
+  }
+
+  // 7. UpdateUiState::has_visible_update() and one-shot notification dedup.
+  {
+    UpdateUiState u;
+    u.phase = UpdatePhase::Idle;
+    CHECK(!u.has_visible_update());
+    CHECK(!should_emit_update_notification(u, ""));
+
+    u.phase = UpdatePhase::Available;
+    u.available_version = "2.4.0";
+    u.is_skipped = false;
+    CHECK(u.has_visible_update());
+    CHECK(should_emit_update_notification(u, ""));
+    CHECK(should_emit_update_notification(u, "2.3.9"));
+    CHECK(!should_emit_update_notification(u, "2.4.0"));
+    CHECK(!should_emit_update_notification(u, "2.5.0"));
+
+    u.is_skipped = true;
+    CHECK(!u.has_visible_update());
+    CHECK(!should_emit_update_notification(u, ""));
+
+    u.is_skipped = false;
+    u.phase = UpdatePhase::Downloading;
+    CHECK(u.has_visible_update());
+    CHECK(!should_emit_update_notification(u, ""));
+    u.phase = UpdatePhase::Verifying;
+    CHECK(u.has_visible_update());
+    u.phase = UpdatePhase::Installing;
+    CHECK(u.has_visible_update());
+    u.phase = UpdatePhase::UpToDate;
+    CHECK(!u.has_visible_update());
+    u.phase = UpdatePhase::Failed;
+    CHECK(!u.has_visible_update());
+  }
+
+  // 8. format_update_last_checked_text.
+  {
+    CHECK(format_update_last_checked_text(0, 1000).empty());
+    CHECK(format_update_last_checked_text(1000, 1020) == "上次检查：刚刚");
+    CHECK(format_update_last_checked_text(1000, 1000 + 300) ==
+          "上次检查：5 分钟前");
+    CHECK(format_update_last_checked_text(1000, 1000 + 7200) ==
+          "上次检查：2 小时前");
+    CHECK(format_update_last_checked_text(1000, 1000 + 172800) ==
+          "上次检查：2 天前");
+  }
+}
+
+void test_audio_capture_5ms_packetizer_and_resampler() {
+  using deskmate::windows::AudioCapture;
+  using deskmate::windows::PcmConverterAndPacketizer;
+  using deskmate::windows::PcmSampleEncoding;
+
+  static_assert(AudioCapture::kSampleRateHz == 48000U);
+  static_assert(AudioCapture::kChannels == 2U);
+  static_assert(AudioCapture::kFrameSamplesPerChannel == 240U);
+  static_assert(AudioCapture::kFrameBytes == 960U);
+
+  auto read_s16 = [](const std::vector<std::uint8_t>& bytes,
+                     std::size_t idx) -> std::int16_t {
+    const std::uint16_t u =
+        static_cast<std::uint16_t>(bytes[idx * 2]) |
+        static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[idx * 2 + 1]) << 8U);
+    return static_cast<std::int16_t>(u);
+  };
+
+  // 1. 48 kHz stereo S16LE fast-path: exact 5 ms (240 frame / 960 B) chunks
+  // and sample continuity across split pushes.
+  {
+    PcmConverterAndPacketizer pkt;
+    pkt.reset(48000, 2, PcmSampleEncoding::Int16, 2);
+
+    std::vector<std::vector<std::uint8_t>> packets;
+    auto cb = [&](const std::uint8_t* data, std::size_t size, std::uint64_t pts) {
+      CHECK(pts > 0U);
+      packets.emplace_back(data, data + size);
+    };
+
+    std::vector<std::uint8_t> pcm(600U * 4U);
+    for (std::uint32_t i = 0; i < 600U; ++i) {
+      const std::int16_t l = static_cast<std::int16_t>(i * 10U - 3000);
+      const std::int16_t r = static_cast<std::int16_t>(3000 - i * 10U);
+      std::memcpy(&pcm[i * 4U], &l, 2);
+      std::memcpy(&pcm[i * 4U + 2U], &r, 2);
+    }
+
+    pkt.push(pcm.data(), 600U, false, cb);
+    CHECK(packets.size() == 2U);
+    CHECK(packets[0].size() == 960U);
+    CHECK(packets[1].size() == 960U);
+    CHECK(pkt.buffered_bytes() == 120U * 4U);
+
+    // Push remaining 120 frames to complete the 3rd 5 ms packet.
+    std::vector<std::uint8_t> tail(120U * 4U);
+    for (std::uint32_t i = 0; i < 120U; ++i) {
+      const std::uint32_t idx = 600U + i;
+      const std::int16_t l = static_cast<std::int16_t>(idx * 10U - 3000);
+      const std::int16_t r = static_cast<std::int16_t>(3000 - idx * 10U);
+      std::memcpy(&tail[i * 4U], &l, 2);
+      std::memcpy(&tail[i * 4U + 2U], &r, 2);
+    }
+    pkt.push(tail.data(), 120U, false, cb);
+    CHECK(packets.size() == 3U);
+    CHECK(packets[2].size() == 960U);
+    CHECK(pkt.buffered_bytes() == 0U);
+
+    for (std::uint32_t i = 0; i < 720U; ++i) {
+      const auto& p = packets[i / 240U];
+      const std::size_t off = (i % 240U) * 2U;
+      CHECK(read_s16(p, off) == static_cast<std::int16_t>(i * 10U - 3000));
+      CHECK(read_s16(p, off + 1U) == static_cast<std::int16_t>(3000 - i * 10U));
+    }
+  }
+
+  // 2. 48 kHz Float32 conversion with clamping + silence injection.
+  {
+    PcmConverterAndPacketizer pkt;
+    pkt.reset(48000, 2, PcmSampleEncoding::Float32, 4);
+
+    std::vector<std::vector<std::uint8_t>> packets;
+    auto cb = [&](const std::uint8_t* data, std::size_t size, std::uint64_t) {
+      packets.emplace_back(data, data + size);
+    };
+
+    std::vector<float> floats(240U * 2U);
+    for (std::size_t i = 0; i < 240U; ++i) {
+      floats[i * 2U] = (i == 0) ? 1.5F : ((i == 1) ? -1.5F : 0.5F);
+      floats[i * 2U + 1U] = -0.25F;
+    }
+    pkt.push(reinterpret_cast<const std::uint8_t*>(floats.data()), 240U, false, cb);
+    CHECK(packets.size() == 1U);
+    CHECK(packets[0].size() == 960U);
+    CHECK(read_s16(packets[0], 0U) == 32767);
+    CHECK(read_s16(packets[0], 2U) == -32767);
+    CHECK(std::abs(read_s16(packets[0], 4U) - 16384) <= 1);
+    CHECK(std::abs(read_s16(packets[0], 1U) - (-8192)) <= 1);
+
+    // Silence packet must emit exact zeros.
+    pkt.push(reinterpret_cast<const std::uint8_t*>(floats.data()), 240U, true, cb);
+    CHECK(packets.size() == 2U);
+    CHECK(packets[1].size() == 960U);
+    for (std::uint8_t b : packets[1]) {
+      CHECK(b == 0U);
+    }
+  }
+
+  // 3. 44.1 kHz stereo Float32 linear resampling across multiple input blocks.
+  {
+    PcmConverterAndPacketizer pkt;
+    pkt.reset(44100, 2, PcmSampleEncoding::Float32, 4);
+
+    std::vector<std::vector<std::uint8_t>> packets;
+    auto cb = [&](const std::uint8_t* data, std::size_t size, std::uint64_t) {
+      packets.emplace_back(data, data + size);
+    };
+
+    // Feed 10 blocks of 441 frames (100 ms total) of a continuous linear ramp
+    // so we can verify both exact packet count/size and sample continuity.
+    constexpr std::uint32_t kBlocks = 10U;
+    constexpr std::uint32_t kBlockFrames = 441U;
+    constexpr double kTotalInputFrames = static_cast<double>(kBlocks * kBlockFrames);
+    for (std::uint32_t b = 0; b < kBlocks; ++b) {
+      std::vector<float> block(kBlockFrames * 2U);
+      for (std::uint32_t i = 0; i < kBlockFrames; ++i) {
+        const double global_idx = static_cast<double>(b * kBlockFrames + i);
+        const float ramp = static_cast<float>(global_idx / kTotalInputFrames);
+        block[i * 2U] = ramp;
+        block[i * 2U + 1U] = -ramp;
+      }
+      pkt.push(reinterpret_cast<const std::uint8_t*>(block.data()), kBlockFrames,
+               false, cb);
+    }
+
+    // 100 ms @ 48 kHz = 4800 frames = 20 packets of 240 frames (allow +/- 1
+    // frame rounding edge leaving 19 or 20 full packets).
+    CHECK(packets.size() == 20U || packets.size() == 19U);
+    std::int16_t prev_l = -1;
+    std::int16_t prev_r = 1;
+    for (const auto& p : packets) {
+      CHECK(p.size() == 960U);
+      for (std::size_t i = 0; i < 240U; ++i) {
+        const std::int16_t l = read_s16(p, i * 2U);
+        const std::int16_t r = read_s16(p, i * 2U + 1U);
+        CHECK(l >= prev_l);
+        CHECK(r <= prev_r);
+        CHECK(std::abs(l + r) <= 1);
+        if (prev_l >= 0) {
+          // Each 48 kHz step advances the ramp by ~7 samples; ensure no jump.
+          CHECK((l - prev_l) <= 32);
+        }
+        prev_l = l;
+        prev_r = r;
+      }
+    }
+
+    // reset() discards partial packet buffer cleanly.
+    pkt.reset(48000, 2, PcmSampleEncoding::Int16, 2);
+    CHECK(pkt.buffered_bytes() == 0U);
+  }
+}
+
+void test_session_link_audio_flush_and_pending_encrypted_tx() {
+  using namespace deskmate::protocol;
+  using namespace deskmate::windows;
+
+  struct DuplexState {
+    std::mutex mutex;
+    std::vector<std::uint8_t> host_to_client_raw;
+    std::vector<std::uint8_t> client_to_host_raw;
+    std::vector<std::uint8_t> wire_packet_types;
+    bool block_host_writes{false};
+    int flush_calls{0};
+    int max_bytes_per_write{0};
+  };
+  auto state = std::make_shared<DuplexState>();
+
+  class HostInnerPipe final : public ByteIo {
+   public:
+    explicit HostInnerPipe(std::shared_ptr<DuplexState> s)
+        : state_(std::move(s)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(state_->mutex);
+      if (state_->client_to_host_raw.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n =
+          std::min(dst.size(), state_->client_to_host_raw.size());
+      std::memcpy(dst.data(), state_->client_to_host_raw.data(), n);
+      state_->client_to_host_raw.erase(
+          state_->client_to_host_raw.begin(),
+          state_->client_to_host_raw.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(state_->mutex);
+      if (state_->block_host_writes) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n =
+          state_->max_bytes_per_write > 0
+              ? std::min<std::size_t>(
+                    src.size(), static_cast<std::size_t>(
+                                    state_->max_bytes_per_write))
+              : src.size();
+      state_->host_to_client_raw.insert(state_->host_to_client_raw.end(),
+                                        src.data(), src.data() + n);
+      return {IoStatus::Ok, n};
+    }
+
+   private:
+    std::shared_ptr<DuplexState> state_;
+  };
+
+  class ClientInnerPipe final : public ByteIo {
+   public:
+    explicit ClientInnerPipe(std::shared_ptr<DuplexState> s)
+        : state_(std::move(s)) {}
+    IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(state_->mutex);
+      if (state_->host_to_client_raw.empty()) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n =
+          std::min(dst.size(), state_->host_to_client_raw.size());
+      std::memcpy(dst.data(), state_->host_to_client_raw.data(), n);
+      state_->host_to_client_raw.erase(
+          state_->host_to_client_raw.begin(),
+          state_->host_to_client_raw.begin() + static_cast<std::ptrdiff_t>(n));
+      return {IoStatus::Ok, n};
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(state_->mutex);
+      state_->client_to_host_raw.insert(state_->client_to_host_raw.end(),
+                                        src.begin(), src.end());
+      return {IoStatus::Ok, src.size()};
+    }
+
+   private:
+    std::shared_ptr<DuplexState> state_;
+  };
+
+  class RecordingEncryptedTransport final : public LinkTransport,
+                                            public EncryptedTxTransport {
+   public:
+    RecordingEncryptedTransport(
+        std::shared_ptr<DuplexState> s,
+        std::array<std::uint8_t, deskmate::lan::kAeadKeySize> tx_key,
+        std::array<std::uint8_t, deskmate::lan::kAeadKeySize> rx_key,
+        std::uint32_t nonce)
+        : state_(std::move(s)),
+          inner_(state_),
+          enc_(inner_, tx_key, rx_key, nonce) {}
+
+    IoResult read(std::span<std::uint8_t> dst) override {
+      const auto res = enc_.read(dst);
+      pending_tx_.store(enc_.has_pending_tx(), std::memory_order_release);
+      return res;
+    }
+    IoResult write(std::span<const std::uint8_t> src) override {
+      if (src.size() >= kWireHeaderSize) {
+        std::lock_guard lock(state_->mutex);
+        state_->wire_packet_types.push_back(src[3]);
+      }
+      const auto res = enc_.write(src);
+      const bool pending = enc_.has_pending_tx();
+      pending_tx_.store(pending, std::memory_order_release);
+      if (res.status == IoStatus::WouldBlock || pending) {
+        write_blocked_.store(true, std::memory_order_release);
+      }
+      return res;
+    }
+    IoResult write_with_completion(
+        std::span<const std::uint8_t> src,
+        std::function<void(WriteCompletion)> on_complete) override {
+      if (src.size() >= kWireHeaderSize) {
+        std::lock_guard lock(state_->mutex);
+        state_->wire_packet_types.push_back(src[3]);
+      }
+      const auto res = enc_.write_with_completion(src, std::move(on_complete));
+      const bool pending = enc_.has_pending_tx();
+      pending_tx_.store(pending, std::memory_order_release);
+      if (res.status == IoStatus::WouldBlock || pending) {
+        write_blocked_.store(true, std::memory_order_release);
+      }
+      return res;
+    }
+    [[nodiscard]] bool alive() const override { return !enc_.failed(); }
+    [[nodiscard]] bool consume_write_blocked() noexcept override {
+      return write_blocked_.exchange(false, std::memory_order_acq_rel);
+    }
+    [[nodiscard]] bool has_pending_encrypted_tx() const noexcept override {
+      return pending_tx_.load(std::memory_order_acquire);
+    }
+    IoStatus flush_pending_encrypted_tx() override {
+      {
+        std::lock_guard lock(state_->mutex);
+        ++state_->flush_calls;
+      }
+      const auto st = enc_.flush_pending_tx();
+      const bool pending = enc_.has_pending_tx();
+      pending_tx_.store(pending, std::memory_order_release);
+      if (st == IoStatus::WouldBlock || pending) {
+        write_blocked_.store(true, std::memory_order_release);
+      }
+      return st;
+    }
+
+   private:
+    std::shared_ptr<DuplexState> state_;
+    HostInnerPipe inner_;
+    deskmate::lan::EncryptedByteIo enc_;
+    std::atomic<bool> pending_tx_{false};
+    std::atomic<bool> write_blocked_{false};
+  };
+
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> k_h2c{};
+  std::array<std::uint8_t, deskmate::lan::kAeadKeySize> k_c2h{};
+  k_h2c.fill(0x11);
+  k_c2h.fill(0x22);
+  constexpr std::uint32_t kNonce = 0x12345678U;
+
+  deskmate::platform::AoaIdentity id;
+  id.product = "AudioTestPad";
+  id.port_path = "3:4";
+  SessionLink host_link(
+      std::make_unique<RecordingEncryptedTransport>(state, k_h2c, k_c2h,
+                                                    kNonce),
+      id, 42U, 0xCAFEBABEU, 1U, 1920, 1200, 60, false, true);
+
+  ClientInnerPipe client_inner(state);
+  deskmate::lan::EncryptedByteIo client_enc(client_inner, k_c2h, k_h2c, kNonce);
+  DeviceSessionConfig dev_cfg{};
+  dev_cfg.session_nonce = 999U;
+  dev_cfg.client_platform = ClientPlatform::Android;
+  dev_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  dev_cfg.capabilities.encoders = {VideoEncoder::H264};
+  dev_cfg.capabilities.pixel_formats = {PixelFormat::Nv12};
+  ManualClock clock;
+  DeviceSession client_session(client_enc, clock, dev_cfg, nullptr);
+  client_session.start();
+
+  for (int i = 0; i < 30; ++i) {
+    host_link.pump();
+    client_session.pump();
+    clock.advance_ns(5'000'000ULL);
+  }
+  CHECK(host_link.state() == SessionState::Streaming);
+  // Prime with an initial IDR so subsequent P-frames are accepted.
+  host_link.submit_video(
+      std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x65, 0x88}, 1000U,
+      true);
+  for (int i = 0; i < 5; ++i) {
+    host_link.pump();
+    client_session.pump();
+  }
+  CHECK(client_session.state() == SessionState::Streaming);
+
+  // 1. Verify audio is flushed strictly ahead of video in the same pump().
+  {
+    std::lock_guard lock(state->mutex);
+    state->wire_packet_types.clear();
+  }
+  std::vector<std::uint8_t> pcm_chunk(960U, 0x5A);
+  host_link.submit_audio(pcm_chunk, 2000U);
+  host_link.submit_video(
+      std::vector<std::uint8_t>{0x00, 0x00, 0x00, 0x01, 0x41, 0x9A}, 2001U,
+      false);
+  host_link.pump();
+  {
+    std::lock_guard lock(state->mutex);
+    const auto audio_type = static_cast<std::uint8_t>(MessageType::Audio);
+    const auto video_type = static_cast<std::uint8_t>(MessageType::Video);
+    std::size_t first_audio = state->wire_packet_types.size();
+    std::size_t first_video = state->wire_packet_types.size();
+    for (std::size_t i = 0; i < state->wire_packet_types.size(); ++i) {
+      if (first_audio == state->wire_packet_types.size() &&
+          state->wire_packet_types[i] == audio_type) {
+        first_audio = i;
+      }
+      if (first_video == state->wire_packet_types.size() &&
+          state->wire_packet_types[i] == video_type) {
+        first_video = i;
+      }
+    }
+    CHECK(first_audio < state->wire_packet_types.size());
+    CHECK(first_video < state->wire_packet_types.size());
+    CHECK(first_audio < first_video);
+  }
+  // Drain client side before next sub-test.
+  for (int i = 0; i < 5; ++i) {
+    client_session.pump();
+  }
+  (void)client_session.take_audio_frames();
+
+  // 2. Verify kMaxPendingAudioFrames == 6 drop-oldest cap behavior.
+  for (std::uint8_t marker = 1; marker <= 8; ++marker) {
+    std::vector<std::uint8_t> tagged_pcm(960U, marker);
+    host_link.submit_audio(std::move(tagged_pcm),
+                           3000U + static_cast<std::uint64_t>(marker) * 5000U);
+  }
+  std::vector<ReceivedAudioFrame> received_audio;
+  for (int i = 0; i < 10; ++i) {
+    host_link.pump();
+    client_session.pump();
+    auto chunk = client_session.take_audio_frames();
+    for (auto& f : chunk) {
+      received_audio.push_back(std::move(f));
+    }
+  }
+  CHECK(received_audio.size() == 6U);
+  for (std::size_t i = 0; i < 6U; ++i) {
+    const std::uint8_t expected = static_cast<std::uint8_t>(i + 3U);
+    CHECK(received_audio[i].frame.data.size() == 960U);
+    CHECK(received_audio[i].frame.data[0] == expected);
+  }
+
+  // 3. Verify SessionLink::has_pending_output() stays true while
+  //    EncryptedByteIo holds buffered ciphertext and clears once flushed.
+  {
+    std::lock_guard lock(state->mutex);
+    state->block_host_writes = true;
+    state->flush_calls = 0;
+  }
+  host_link.submit_audio(std::vector<std::uint8_t>(960U, 0x7E), 50000U);
+  host_link.pump();
+  CHECK(host_link.has_pending_output());
+  CHECK(host_link.consume_write_blocked());
+
+  // Unblock underlying TCP pipe and pump again -> flushed cleanly!
+  {
+    std::lock_guard lock(state->mutex);
+    state->block_host_writes = false;
+  }
+  host_link.pump();
+  CHECK(!host_link.has_pending_output());
+  {
+    std::lock_guard lock(state->mutex);
+    CHECK(state->flush_calls >= 2);
+  }
+  client_session.pump();
+  auto flushed_audio = client_session.take_audio_frames();
+  CHECK(flushed_audio.size() == 1U);
+  CHECK(flushed_audio[0].frame.data[0] == 0x7E);
+
+  host_link.stop();
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -15455,6 +16085,9 @@ int main(int argc, char** argv) {
   test_windows_phase1b_security_contracts();
   test_windows_phase4_regressions();
   test_windows_clone_topology_and_watchdogs_p0_p5();
+  test_windows_update_scheduler_skip_and_notifications();
+  test_audio_capture_5ms_packetizer_and_resampler();
+  test_session_link_audio_flush_and_pending_encrypted_tx();
 
   if (failures != 0) {
     return 1;

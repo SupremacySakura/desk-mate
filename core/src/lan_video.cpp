@@ -1231,4 +1231,316 @@ std::uint32_t LanAbrController::update(
   return target_bitrate_kbps_;
 }
 
+// --- Independent LAN UDP Audio Channel ('D','A') ---
+
+std::array<std::uint8_t, kLanUdpAudioHeaderSize> encode_audio_datagram_header(
+    const LanUdpAudioHeader& header) noexcept {
+  std::array<std::uint8_t, kLanUdpAudioHeaderSize> out{};
+  out[0] = header.magic[0];
+  out[1] = header.magic[1];
+  out[2] = header.version;
+  out[3] = header.flags;
+  out[4] = header.key_epoch;
+  out[5] = header.channels;
+  write_le16(out.data() + 6, header.reserved);
+  write_le32(out.data() + 8, header.sample_rate_hz);
+  write_le32(out.data() + 12, header.seq);
+  write_le64(out.data() + 16, header.timestamp_us);
+  write_le16(out.data() + 24, header.payload_bytes);
+  write_le16(out.data() + 26, header.reserved2);
+  return out;
+}
+
+std::optional<LanUdpAudioHeader> decode_audio_datagram_header(
+    std::span<const std::uint8_t> bytes) noexcept {
+  if (bytes.size() < kLanUdpAudioHeaderSize) {
+    return std::nullopt;
+  }
+  if (bytes[0] != 'D' || bytes[1] != 'A') {
+    return std::nullopt;
+  }
+  if (bytes[2] != kLanUdpAudioVersion) {
+    return std::nullopt;
+  }
+  if ((bytes[3] & static_cast<std::uint8_t>(~kLanUdpAudioValidFlagsMask)) !=
+      0) {
+    return std::nullopt;
+  }
+  const std::uint8_t channels = bytes[5];
+  const std::uint16_t reserved = read_le16(bytes.data() + 6);
+  const std::uint32_t sample_rate_hz = read_le32(bytes.data() + 8);
+  const std::uint16_t payload_bytes = read_le16(bytes.data() + 24);
+  const std::uint16_t reserved2 = read_le16(bytes.data() + 26);
+
+  if ((channels != 1U && channels != 2U) || reserved != 0U || reserved2 != 0U) {
+    return std::nullopt;
+  }
+  if (sample_rate_hz < deskmate::protocol::kMinAudioSampleRateHz ||
+      sample_rate_hz > deskmate::protocol::kMaxAudioSampleRateHz) {
+    return std::nullopt;
+  }
+  if (payload_bytes == 0U || payload_bytes > kMaxLanUdpAudioPayloadBytes) {
+    return std::nullopt;
+  }
+  const std::size_t frame_stride = static_cast<std::size_t>(channels) * 2U;
+  if ((payload_bytes % frame_stride) != 0U) {
+    return std::nullopt;
+  }
+
+  LanUdpAudioHeader hdr;
+  hdr.magic = {bytes[0], bytes[1]};
+  hdr.version = bytes[2];
+  hdr.flags = bytes[3];
+  hdr.key_epoch = bytes[4];
+  hdr.channels = channels;
+  hdr.reserved = reserved;
+  hdr.sample_rate_hz = sample_rate_hz;
+  hdr.seq = read_le32(bytes.data() + 12);
+  hdr.timestamp_us = read_le64(bytes.data() + 16);
+  hdr.payload_bytes = payload_bytes;
+  hdr.reserved2 = reserved2;
+  return hdr;
+}
+
+std::array<std::uint8_t, kAeadNonceSize> build_audio_nonce(
+    std::uint32_t session_nonce, std::uint8_t key_epoch, std::uint32_t seq,
+    bool is_redundant) noexcept {
+  std::array<std::uint8_t, kAeadNonceSize> nonce{};
+  write_le32(nonce.data() + 0, session_nonce);
+  write_le32(nonce.data() + 4, seq);
+  nonce[8] = key_epoch;
+  nonce[9] = is_redundant ? 1U : 0U;
+  // Strictly disjoint from video v1 (0x0000) and video v2 (0x8000..0x803F).
+  write_le16(nonce.data() + 10, 0x4000U);
+  return nonce;
+}
+
+std::optional<std::vector<std::uint8_t>> encrypt_lan_udp_audio_datagram(
+    const std::array<std::uint8_t, kAeadKeySize>& key,
+    std::uint32_t session_nonce, std::uint8_t key_epoch, std::uint32_t seq,
+    bool is_redundant, std::uint64_t timestamp_us,
+    const deskmate::protocol::AudioFrame& frame) {
+  if (session_nonce == 0U) {
+    return std::nullopt;
+  }
+  if (frame.codec != deskmate::protocol::AudioCodec::PcmS16Le) {
+    return std::nullopt;
+  }
+  if (frame.channels != 1U && frame.channels != 2U) {
+    return std::nullopt;
+  }
+  if (frame.sample_rate_hz < deskmate::protocol::kMinAudioSampleRateHz ||
+      frame.sample_rate_hz > deskmate::protocol::kMaxAudioSampleRateHz) {
+    return std::nullopt;
+  }
+  if ((frame.flags &
+       static_cast<std::uint16_t>(~deskmate::protocol::kAudioFlagValidMask)) !=
+          0U ||
+      (frame.flags & deskmate::protocol::kAudioFlagUplinkMic) != 0U) {
+    return std::nullopt;
+  }
+  if (frame.data.empty() || frame.data.size() > kMaxLanUdpAudioPayloadBytes) {
+    return std::nullopt;
+  }
+  const std::size_t frame_stride =
+      static_cast<std::size_t>(frame.channels) * 2U;
+  if ((frame.data.size() % frame_stride) != 0U) {
+    return std::nullopt;
+  }
+
+  LanUdpAudioHeader hdr;
+  hdr.version = kLanUdpAudioVersion;
+  hdr.flags = is_redundant ? kLanUdpAudioFlagRedundant : 0U;
+  hdr.key_epoch = key_epoch;
+  hdr.channels = frame.channels;
+  hdr.sample_rate_hz = frame.sample_rate_hz;
+  hdr.seq = seq;
+  hdr.timestamp_us = timestamp_us;
+  hdr.payload_bytes = static_cast<std::uint16_t>(frame.data.size());
+
+  const auto encoded_hdr = encode_audio_datagram_header(hdr);
+  std::vector<std::uint8_t> dgram(kLanUdpAudioHeaderSize + kLanUdpAudioTagSize +
+                                  frame.data.size());
+  std::memcpy(dgram.data(), encoded_hdr.data(), kLanUdpAudioHeaderSize);
+
+  const auto nonce =
+      build_audio_nonce(session_nonce, key_epoch, seq, is_redundant);
+  const std::span<const std::uint8_t> aad(dgram.data(), kLanUdpAudioHeaderSize);
+  const std::span<const std::uint8_t> plain(frame.data.data(),
+                                            frame.data.size());
+  aead_seal(key, nonce, aad, plain,
+            std::span<std::uint8_t>(
+                dgram.data() + kLanUdpAudioHeaderSize + kLanUdpAudioTagSize,
+                frame.data.size()),
+            std::span<std::uint8_t, kLanUdpAudioTagSize>(
+                dgram.data() + kLanUdpAudioHeaderSize, kLanUdpAudioTagSize));
+  return dgram;
+}
+
+LanUdpAudioReceiver::LanUdpAudioReceiver(
+    std::array<std::uint8_t, kAeadKeySize> udp_key, std::uint32_t session_nonce,
+    std::uint8_t key_epoch) noexcept
+    : key_(udp_key), session_nonce_(session_nonce), key_epoch_(key_epoch) {}
+
+LanUdpAudioReceiver::~LanUdpAudioReceiver() noexcept {
+  secure_zero(key_.data(), key_.size());
+}
+
+void LanUdpAudioReceiver::reset(std::uint8_t key_epoch) noexcept {
+  key_epoch_ = key_epoch;
+  initialized_ = false;
+  expected_seq_ = 0;
+  pending_.reset();
+  pending_seq_ = 0;
+  pending_arrival_ns_ = 0;
+}
+
+void LanUdpAudioReceiver::maybe_flush_expired_pending(
+    std::uint64_t now_ns,
+    std::vector<deskmate::protocol::ReceivedAudioFrame>& out) {
+  if (!pending_.has_value()) {
+    return;
+  }
+  if (now_ns >= pending_arrival_ns_ &&
+      (now_ns - pending_arrival_ns_) > kLanUdpAudioReorderTimeoutNs) {
+    out.push_back(std::move(*pending_));
+    pending_.reset();
+    expected_seq_ = pending_seq_ + 1U;
+    ++stats_.emitted_frames;
+    ++stats_.timeout_flushes;
+  }
+}
+
+std::vector<deskmate::protocol::ReceivedAudioFrame>
+LanUdpAudioReceiver::feed_datagram(std::span<const std::uint8_t> datagram,
+                                   std::uint64_t now_ns) {
+  std::vector<deskmate::protocol::ReceivedAudioFrame> out;
+  if (datagram.size() < kLanUdpAudioHeaderSize + kLanUdpAudioTagSize) {
+    ++stats_.rejected_datagrams;
+    return out;
+  }
+  const auto hdr_opt = decode_audio_datagram_header(datagram);
+  if (!hdr_opt.has_value()) {
+    ++stats_.rejected_datagrams;
+    return out;
+  }
+  const LanUdpAudioHeader& hdr = *hdr_opt;
+  if (hdr.key_epoch != key_epoch_) {
+    ++stats_.rejected_datagrams;
+    return out;
+  }
+  const std::size_t expected_size =
+      kLanUdpAudioHeaderSize + kLanUdpAudioTagSize + hdr.payload_bytes;
+  if (datagram.size() != expected_size) {
+    ++stats_.rejected_datagrams;
+    return out;
+  }
+
+  const bool is_redundant = (hdr.flags & kLanUdpAudioFlagRedundant) != 0U;
+  decrypt_scratch_.resize(hdr.payload_bytes);
+  const auto nonce =
+      build_audio_nonce(session_nonce_, hdr.key_epoch, hdr.seq, is_redundant);
+  const std::span<const std::uint8_t> aad =
+      datagram.first(kLanUdpAudioHeaderSize);
+  const std::span<const std::uint8_t, kLanUdpAudioTagSize> tag(
+      datagram.data() + kLanUdpAudioHeaderSize, kLanUdpAudioTagSize);
+  const std::span<const std::uint8_t> ct =
+      datagram.subspan(kLanUdpAudioHeaderSize + kLanUdpAudioTagSize);
+  if (!aead_open(key_, nonce, aad, ct, tag, decrypt_scratch_)) {
+    ++stats_.rejected_datagrams;
+    return out;
+  }
+
+  ++stats_.accepted_datagrams;
+
+  deskmate::protocol::ReceivedAudioFrame received;
+  received.header.magic = {'D', 'A'};
+  received.header.version = hdr.version;
+  received.header.type =
+      static_cast<std::uint8_t>(deskmate::protocol::MessageType::Audio);
+  received.header.flags = hdr.flags;
+  received.header.session_nonce = session_nonce_;
+  received.header.video_stream_id = 0;
+  received.header.seq = hdr.seq;
+  received.header.payload_len = hdr.payload_bytes;
+  received.header.timestamp_us = hdr.timestamp_us;
+  received.frame.codec = deskmate::protocol::AudioCodec::PcmS16Le;
+  received.frame.channels = hdr.channels;
+  received.frame.flags = 0;
+  received.frame.sample_rate_hz = hdr.sample_rate_hz;
+  received.frame.data.assign(decrypt_scratch_.begin(), decrypt_scratch_.end());
+
+  return feed_decoded_frame(hdr.seq, is_redundant, std::move(received), now_ns);
+}
+
+std::vector<deskmate::protocol::ReceivedAudioFrame>
+LanUdpAudioReceiver::feed_decoded_frame(
+    std::uint32_t seq, bool is_redundant,
+    deskmate::protocol::ReceivedAudioFrame frame, std::uint64_t now_ns) {
+  std::vector<deskmate::protocol::ReceivedAudioFrame> out;
+  maybe_flush_expired_pending(now_ns, out);
+
+  if (!initialized_) {
+    initialized_ = true;
+    expected_seq_ = seq + 1U;
+    if (is_redundant) {
+      ++stats_.recovered_frames;
+    }
+    ++stats_.emitted_frames;
+    out.push_back(std::move(frame));
+    return out;
+  }
+
+  if (seq_is_older(seq, expected_seq_)) {
+    ++stats_.duplicates_dropped;
+    return out;
+  }
+
+  if (seq == expected_seq_) {
+    if (is_redundant) {
+      ++stats_.recovered_frames;
+    }
+    ++stats_.emitted_frames;
+    out.push_back(std::move(frame));
+    expected_seq_ = seq + 1U;
+    if (pending_.has_value() && pending_seq_ == expected_seq_) {
+      out.push_back(std::move(*pending_));
+      pending_.reset();
+      expected_seq_ = pending_seq_ + 1U;
+      ++stats_.emitted_frames;
+    }
+    return out;
+  }
+
+  if (seq == expected_seq_ + 1U) {
+    if (pending_.has_value()) {
+      ++stats_.duplicates_dropped;
+      return out;
+    }
+    pending_ = std::move(frame);
+    pending_seq_ = seq;
+    pending_arrival_ns_ = now_ns;
+    return out;
+  }
+
+  // seq > expected_seq_ + 1: flush any pending frame and fast-forward so
+  // burst loss never accumulates audio latency.
+  if (pending_.has_value()) {
+    out.push_back(std::move(*pending_));
+    pending_.reset();
+    ++stats_.emitted_frames;
+  }
+  ++stats_.emitted_frames;
+  out.push_back(std::move(frame));
+  expected_seq_ = seq + 1U;
+  return out;
+}
+
+std::vector<deskmate::protocol::ReceivedAudioFrame>
+LanUdpAudioReceiver::poll_timeout(std::uint64_t now_ns) {
+  std::vector<deskmate::protocol::ReceivedAudioFrame> out;
+  maybe_flush_expired_pending(now_ns, out);
+  return out;
+}
+
 }  // namespace deskmate::lan

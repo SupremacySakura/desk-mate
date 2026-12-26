@@ -3532,6 +3532,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         d.detailRows.add(new String[] { "实时码率", d.bitrateMbps > 0.05 ? String.format(Locale.US, "%.1f Mbps", d.bitrateMbps) : "--" });
         d.detailRows.add(new String[] { "丢帧累计", String.valueOf(d.framesDropped) });
         if (engine != null) {
+            final String audioModeLabel = (engine.audioMode != null && !engine.audioMode.isEmpty())
+                ? engine.audioMode : "未启用";
+            d.detailRows.add(new String[] { "音频通路", audioModeLabel });
+            d.detailRows.add(new String[] {
+                "音频缓冲",
+                engine.audioActive || !"未启用".equals(audioModeLabel)
+                    ? String.format(Locale.US,
+                        "%.1f / %.1f ms · 漂移 %+.0f ppm · 欠载 %d · 裁剪 %d",
+                        engine.audioFillMs,
+                        engine.audioTargetMs,
+                        engine.audioRatePpm,
+                        engine.audioUnderruns,
+                        engine.audioTrims)
+                    : "未启用"
+            });
             final String targetCap = engine.targetBitrateKbps > 0L
                 ? String.format(Locale.US, "%d kbps（客户端上限）", engine.targetBitrateKbps)
                 : "自动（未设置客户端上限）";

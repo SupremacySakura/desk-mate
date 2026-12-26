@@ -2909,6 +2909,371 @@ void test_sha_empty_update_and_recovery_id_hygiene() {
   CHECK_EQ(gate.recovery_id().value_or(0U), 11U);
 }
 
+void test_encrypted_byte_io_partial_tx_and_flush_pending() {
+  class PartialWriteIo final : public ByteIo {
+   public:
+    explicit PartialWriteIo(ByteIo& inner) : inner_(inner) {}
+
+    IoResult read(std::span<std::uint8_t> dst) override {
+      return inner_.read(dst);
+    }
+
+    IoResult write(std::span<const std::uint8_t> src) override {
+      if (allow_bytes_ == 0) {
+        return {IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(src.size(), allow_bytes_);
+      const auto res = inner_.write(src.first(n));
+      if (res.status == IoStatus::Ok) {
+        allow_bytes_ -= res.bytes;
+      }
+      return res;
+    }
+
+    void cancel() override { inner_.cancel(); }
+    void set_allow_bytes(std::size_t n) { allow_bytes_ = n; }
+
+   private:
+    ByteIo& inner_;
+    std::size_t allow_bytes_{0};
+  };
+
+  MemoryPipe pipe;
+  auto raw_a = pipe.end_a();
+  auto raw_b = pipe.end_b();
+  PartialWriteIo partial(raw_a);
+
+  std::array<std::uint8_t, 32> k1{};
+  std::array<std::uint8_t, 32> k2{};
+  k1.fill(0x41);
+  k2.fill(0x82);
+
+  EncryptedByteIo enc_a(partial, k1, k2, 0xCAFEBABEU);
+  EncryptedByteIo enc_b(raw_b, k2, k1, 0xCAFEBABEU);
+
+  const auto msg = as_bytes("partial-tx-encrypted-audio-packet-payload");
+  bool completion_called = false;
+  IoStatus completion_status = IoStatus::Error;
+  std::size_t completion_bytes = 0;
+
+  // Allow only 7 bytes of the encrypted record header+tag+ciphertext.
+  partial.set_allow_bytes(7);
+  const auto wr = enc_a.write_with_completion(
+      msg, [&](WriteCompletion c) {
+        completion_called = true;
+        completion_status = c.status;
+        completion_bytes = c.completed_bytes;
+      });
+  CHECK_EQ(wr.status, IoStatus::Ok);
+  CHECK_EQ(wr.bytes, msg.size());
+  CHECK(enc_a.has_pending_tx());
+  CHECK(!completion_called);
+
+  // Calling flush_pending_tx() while still blocked keeps has_pending_tx() true.
+  CHECK_EQ(enc_a.flush_pending_tx(), IoStatus::WouldBlock);
+  CHECK(enc_a.has_pending_tx());
+  CHECK(!completion_called);
+
+  // Trickle out another 12 bytes -> still pending.
+  partial.set_allow_bytes(12);
+  CHECK_EQ(enc_a.flush_pending_tx(), IoStatus::WouldBlock);
+  CHECK(enc_a.has_pending_tx());
+  CHECK(!completion_called);
+
+  // Unblock socket -> flush_pending_tx() completes and clears has_pending_tx().
+  partial.set_allow_bytes(1024);
+  CHECK_EQ(enc_a.flush_pending_tx(), IoStatus::Ok);
+  CHECK(!enc_a.has_pending_tx());
+  CHECK(completion_called);
+  CHECK_EQ(completion_status, IoStatus::Ok);
+  CHECK_EQ(completion_bytes, msg.size());
+
+  // Peer decrypts the exact plaintext message.
+  std::array<std::uint8_t, 128> rx{};
+  const auto rd = enc_b.read(rx);
+  CHECK_EQ(rd.status, IoStatus::Ok);
+  CHECK_EQ(rd.bytes, msg.size());
+  CHECK(std::equal(rx.begin(), rx.begin() + rd.bytes, msg.begin(), msg.end()));
+}
+
+void test_udp_audio_codec_and_receiver() {
+  // 1) Capability flag & config round-trip.
+  CHECK_EQ(kLanVideoConfigFlagUdpAudio, 0x08U);
+  CHECK((kLanVideoConfigValidFlagsMask & kLanVideoConfigFlagUdpAudio) != 0);
+  LanVideoConfigMessage cfg;
+  cfg.flags = kLanVideoConfigFlagAck | kLanVideoConfigFlagMultiBlockUdp |
+              kLanVideoConfigFlagUdpAudio;
+  cfg.udp_port = 19821;
+  cfg.max_shard_payload = kDefaultLanShardPayload;
+  cfg.fec_mode = LanFecMode::Auto;
+  cfg.key_epoch = 3;
+  cfg.video_stream_id = 42;
+  const auto enc_cfg = encode_lan_video_config(cfg);
+  CHECK(enc_cfg.has_value());
+  const auto dec_cfg = decode_lan_video_config(enc_cfg.value());
+  CHECK(dec_cfg.has_value());
+  CHECK(dec_cfg.value() == cfg);
+
+  // 2) MTU safety checks for 5 ms 48 kHz stereo S16LE PCM (960 B).
+  static_assert(kLanUdpAudioHeaderSize == 28);
+  static_assert(kLanUdpAudioTagSize == 16);
+  static_assert(kLanUdpAudioHeaderSize + 960 + kLanUdpAudioTagSize == 1004);
+  static_assert(1004 < kTailscaleLanShardPayload);
+  static_assert(1004 < kDefaultLanShardPayload);
+  static_assert(1004 + 8 + 20 < 1280);
+
+  // 3) Header encode/decode round-trip & malformed rejection.
+  LanUdpAudioHeader hdr;
+  hdr.flags = kLanUdpAudioFlagRedundant;
+  hdr.key_epoch = 5;
+  hdr.channels = 2;
+  hdr.sample_rate_hz = 48000;
+  hdr.seq = 0x12345678U;
+  hdr.timestamp_us = 0x0102030405060708ULL;
+  hdr.payload_bytes = 960;
+  const auto encoded_hdr = encode_audio_datagram_header(hdr);
+  const auto decoded_hdr = decode_audio_datagram_header(encoded_hdr);
+  CHECK(decoded_hdr.has_value());
+  CHECK(decoded_hdr.value() == hdr);
+
+  auto bad_hdr = encoded_hdr;
+  bad_hdr[0] = 'X';
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[1] = 'V';
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[2] = 2;
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[3] = 0x02;  // unknown flag
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[5] = 3;  // invalid channels
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[6] = 1;  // reserved != 0
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[24] = 0;  // payload_bytes == 0
+  bad_hdr[25] = 0;
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[24] = 1;  // misaligned S16LE stereo payload
+  bad_hdr[25] = 0;
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+  bad_hdr = encoded_hdr;
+  bad_hdr[26] = 1;  // reserved2 != 0
+  CHECK(!decode_audio_datagram_header(bad_hdr).has_value());
+
+  // 4) Nonce uniqueness between primary, redundant, video v1, and video v2.
+  const std::uint32_t session_nonce = 0xA5B6C7D8U;
+  const auto n_pri = build_audio_nonce(session_nonce, 1, 100, false);
+  const auto n_red = build_audio_nonce(session_nonce, 1, 100, true);
+  const auto n_next = build_audio_nonce(session_nonce, 1, 101, false);
+  const auto n_ep = build_audio_nonce(session_nonce, 2, 100, false);
+  const auto n_v1 = build_shard_nonce(session_nonce, 1, 100, 0);
+  const auto n_v2 = build_shard_nonce_v2(session_nonce, 1, 100, 0, 0);
+  CHECK(n_pri != n_red);
+  CHECK(n_pri != n_next);
+  CHECK(n_pri != n_ep);
+  CHECK(n_pri != n_v1);
+  CHECK(n_red != n_v1);
+  CHECK(n_pri != n_v2);
+  CHECK(n_red != n_v2);
+  CHECK_EQ(n_pri[10], 0x00U);
+  CHECK_EQ(n_pri[11], 0x40U);
+  CHECK_EQ(n_v1[10], 0x00U);
+  CHECK_EQ(n_v1[11], 0x00U);
+  CHECK((n_v2[11] & 0x80U) != 0);
+
+  // 5) AEAD encrypt/decrypt round-trip + tamper/wrong-key/epoch rejections.
+  std::array<std::uint8_t, kAeadKeySize> key{};
+  for (std::size_t i = 0; i < key.size(); ++i) {
+    key[i] = static_cast<std::uint8_t>(0x30U + i);
+  }
+  std::array<std::uint8_t, kAeadKeySize> wrong_key = key;
+  wrong_key[0] ^= 0xFFU;
+
+  auto make_audio_frame = [](std::uint8_t seed) {
+    AudioFrame f;
+    f.codec = AudioCodec::PcmS16Le;
+    f.channels = 2;
+    f.sample_rate_hz = 48000;
+    f.data.resize(960);
+    for (std::size_t i = 0; i < f.data.size(); ++i) {
+      f.data[i] = static_cast<std::uint8_t>((seed + i * 7U) & 0xFFU);
+    }
+    return f;
+  };
+
+  const AudioFrame f1 = make_audio_frame(1);
+  const auto dg1 = encrypt_lan_udp_audio_datagram(
+      key, session_nonce, 0, 1, false, 10'000ULL, f1);
+  CHECK(dg1.has_value());
+  CHECK_EQ(dg1->size(), 1004U);
+  CHECK(is_lan_udp_audio_datagram(*dg1));
+
+  // Reject wrong key.
+  {
+    LanUdpAudioReceiver rx(wrong_key, session_nonce, 0);
+    CHECK(rx.feed_datagram(*dg1, 1'000'000ULL).empty());
+    CHECK_EQ(rx.stats().rejected_datagrams, 1U);
+  }
+  // Reject wrong session nonce.
+  {
+    LanUdpAudioReceiver rx(key, session_nonce ^ 1U, 0);
+    CHECK(rx.feed_datagram(*dg1, 1'000'000ULL).empty());
+    CHECK_EQ(rx.stats().rejected_datagrams, 1U);
+  }
+  // Reject wrong key epoch.
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 1);
+    CHECK(rx.feed_datagram(*dg1, 1'000'000ULL).empty());
+    CHECK_EQ(rx.stats().rejected_datagrams, 1U);
+  }
+  // Reject tampered header (AAD), tag, ciphertext, wrong magic.
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    auto bad_aad = *dg1;
+    bad_aad[12] ^= 0x01U;  // seq bit
+    CHECK(rx.feed_datagram(bad_aad, 1'000'000ULL).empty());
+    auto bad_tag = *dg1;
+    bad_tag[kLanUdpAudioHeaderSize] ^= 0x80U;
+    CHECK(rx.feed_datagram(bad_tag, 1'000'000ULL).empty());
+    auto bad_ct = *dg1;
+    bad_ct[bad_ct.size() - 1] ^= 0x01U;
+    CHECK(rx.feed_datagram(bad_ct, 1'000'000ULL).empty());
+    auto bad_magic = *dg1;
+    bad_magic[1] = 'V';
+    CHECK(!is_lan_udp_audio_datagram(bad_magic));
+    CHECK(rx.feed_datagram(bad_magic, 1'000'000ULL).empty());
+    CHECK_EQ(rx.stats().rejected_datagrams, 4U);
+  }
+
+  // 6) Zero-loss dedup: primary + redundant for seq 1..4 emit [1,2,3,4].
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    std::vector<std::uint32_t> emitted_seqs;
+    for (std::uint32_t s = 1; s <= 4; ++s) {
+      const auto f = make_audio_frame(static_cast<std::uint8_t>(s));
+      const auto pri = encrypt_lan_udp_audio_datagram(
+          key, session_nonce, 0, s, false, s * 5000ULL, f);
+      CHECK(pri.has_value());
+      for (const auto& r : rx.feed_datagram(*pri, s * 5'000'000ULL)) {
+        emitted_seqs.push_back(r.header.seq);
+        CHECK(r.frame.data == f.data);
+        CHECK_EQ(r.header.timestamp_us, s * 5000ULL);
+      }
+      if (s > 1) {
+        const auto pf = make_audio_frame(static_cast<std::uint8_t>(s - 1));
+        const auto red = encrypt_lan_udp_audio_datagram(
+            key, session_nonce, 0, s - 1, true, (s - 1) * 5000ULL, pf);
+        CHECK(red.has_value());
+        CHECK(rx.feed_datagram(*red, s * 5'000'000ULL + 100'000ULL).empty());
+      }
+    }
+    CHECK((emitted_seqs == std::vector<std::uint32_t>{1, 2, 3, 4}));
+    CHECK_EQ(rx.stats().duplicates_dropped, 3U);
+    CHECK_EQ(rx.stats().recovered_frames, 0U);
+  }
+
+  // 7) Single-packet loss recovery via redundant frame 5 ms later.
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    const auto p1 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 1, false, 5000ULL, make_audio_frame(1));
+    // Primary 2 is LOST.
+    const auto p3 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 3, false, 15000ULL, make_audio_frame(3));
+    const auto r2 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 2, true, 10000ULL, make_audio_frame(2));
+    const auto o1 = rx.feed_datagram(*p1, 5'000'000ULL);
+    CHECK_EQ(o1.size(), 1U);
+    CHECK_EQ(o1[0].header.seq, 1U);
+    // Primary 3 is stashed in 1-slot pending buffer.
+    CHECK(rx.feed_datagram(*p3, 15'000'000ULL).empty());
+    // Redundant 2 fills gap -> emits [2, 3] immediately!
+    const auto o23 = rx.feed_datagram(*r2, 15'100'000ULL);
+    CHECK_EQ(o23.size(), 2U);
+    CHECK_EQ(o23[0].header.seq, 2U);
+    CHECK_EQ(o23[1].header.seq, 3U);
+    CHECK(o23[0].frame.data == make_audio_frame(2).data);
+    CHECK(o23[1].frame.data == make_audio_frame(3).data);
+    CHECK_EQ(rx.stats().recovered_frames, 1U);
+  }
+
+  // 8) Double-loss fast-forward (both with empty and occupied pending slot).
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    const auto p1 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 1, false, 5000ULL, make_audio_frame(1));
+    // 2 and 3 lost -> 4 arrives -> immediate fast-forward to 4.
+    const auto p4 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 4, false, 20000ULL, make_audio_frame(4));
+    const auto r3 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 3, true, 15000ULL, make_audio_frame(3));
+    CHECK_EQ(rx.feed_datagram(*p1, 5'000'000ULL).size(), 1U);
+    const auto o4 = rx.feed_datagram(*p4, 20'000'000ULL);
+    CHECK_EQ(o4.size(), 1U);
+    CHECK_EQ(o4[0].header.seq, 4U);
+    CHECK(rx.feed_datagram(*r3, 20'100'000ULL).empty());
+    CHECK_EQ(rx.stats().duplicates_dropped, 1U);
+
+    // Now 5 lost, 6 stashed, 7 arrives -> flush [6, 7] immediately.
+    const auto p6 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 6, false, 30000ULL, make_audio_frame(6));
+    const auto p7 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 7, false, 35000ULL, make_audio_frame(7));
+    CHECK(rx.feed_datagram(*p6, 30'000'000ULL).empty());
+    const auto o67 = rx.feed_datagram(*p7, 35'000'000ULL);
+    CHECK_EQ(o67.size(), 2U);
+    CHECK_EQ(o67[0].header.seq, 6U);
+    CHECK_EQ(o67[1].header.seq, 7U);
+  }
+
+  // 9) Timeout flush (>12 ms wait on pending slot).
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    const auto p1 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 1, false, 5000ULL, make_audio_frame(1));
+    const auto p3 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 3, false, 15000ULL, make_audio_frame(3));
+    const auto late_r2 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, 2, true, 10000ULL, make_audio_frame(2));
+    CHECK_EQ(rx.feed_datagram(*p1, 1'000'000ULL).size(), 1U);
+    CHECK(rx.feed_datagram(*p3, 10'000'000ULL).empty());
+    CHECK(rx.poll_timeout(20'000'000ULL).empty());
+    const auto flushed = rx.poll_timeout(22'000'001ULL);
+    CHECK_EQ(flushed.size(), 1U);
+    CHECK_EQ(flushed[0].header.seq, 3U);
+    CHECK_EQ(rx.stats().timeout_flushes, 1U);
+    CHECK(rx.feed_datagram(*late_r2, 23'000'000ULL).empty());
+    CHECK_EQ(rx.stats().duplicates_dropped, 1U);
+  }
+
+  // 10) 32-bit sequence wrap-around including recovery.
+  {
+    LanUdpAudioReceiver rx(key, session_nonce, 0);
+    const std::uint32_t s0 = 0xFFFFFFFEU;
+    const std::uint32_t s1 = 0xFFFFFFFFU;
+    const std::uint32_t s2 = 0U;
+    const auto p0 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, s0, false, 1000ULL, make_audio_frame(10));
+    const auto p2 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, s2, false, 11000ULL, make_audio_frame(12));
+    const auto r1 = encrypt_lan_udp_audio_datagram(
+        key, session_nonce, 0, s1, true, 6000ULL, make_audio_frame(11));
+    CHECK_EQ(rx.feed_datagram(*p0, 1'000'000ULL)[0].header.seq, s0);
+    CHECK(rx.feed_datagram(*p2, 11'000'000ULL).empty());
+    const auto out = rx.feed_datagram(*r1, 11'100'000ULL);
+    CHECK_EQ(out.size(), 2U);
+    CHECK_EQ(out[0].header.seq, s1);
+    CHECK_EQ(out[1].header.seq, s2);
+    CHECK_EQ(rx.stats().recovered_frames, 1U);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2933,6 +3298,8 @@ int main() {
        test_sha_empty_update_and_recovery_id_hygiene},
       {"encrypted_byte_io_and_full_session",
        test_encrypted_byte_io_and_full_session},
+      {"encrypted_byte_io_partial_tx_and_flush_pending",
+       test_encrypted_byte_io_partial_tx_and_flush_pending},
       {"rs_fec_and_policy", test_rs_fec_and_policy},
       {"simd_gf256_bit_exact", test_simd_gf256_bit_exact},
       {"chacha20_multiblock_vectors", test_chacha20_multiblock_vectors},
@@ -2943,6 +3310,7 @@ int main() {
       {"lan_feedback_loss_and_windows", test_lan_feedback_loss_and_windows},
       {"lan_reorder_grace_window", test_lan_reorder_grace_window},
       {"protocol_0x1b_0x1c_and_arbiter", test_protocol_0x1b_0x1c_and_arbiter},
+      {"udp_audio_codec_and_receiver", test_udp_audio_codec_and_receiver},
   };
 
   for (const auto& t : tests) {

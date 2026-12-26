@@ -86,6 +86,8 @@ float StudioWindowController::draw_settings_detail_pane(const RenderTarget& t,
                                                         float w) {
   const ThemePalette& p = *t.theme;
   const float start_y = y;
+  settings_detail_origin_y_ = start_y;
+  settings_update_card_offset_ = 0.0F;
   const float col_w = std::min(680.0F, w);
   const float col_x = x + std::max(0.0F, (w - col_w) * 0.5F);
 
@@ -1278,6 +1280,7 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
 
   // Card B: Software Update & Mirror Input (100% D2DTextInput)
   const auto& upd = state_.update;
+  settings_update_card_offset_ = y - settings_detail_origin_y_;
   const bool upd_busy =
       (upd.phase == UpdatePhase::Checking ||
        upd.phase == UpdatePhase::Downloading ||
@@ -1302,8 +1305,13 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
     upd_badge = "已是最新";
     upd_tone = Tone::Positive;
   } else if (upd.phase == UpdatePhase::Available) {
-    upd_badge = "v" + upd.available_version + " 可用";
-    upd_tone = Tone::Accent;
+    if (upd.is_skipped) {
+      upd_badge = "已跳过 v" + upd.available_version;
+      upd_tone = Tone::Neutral;
+    } else {
+      upd_badge = "v" + upd.available_version + " 可用";
+      upd_tone = Tone::Accent;
+    }
   } else if (upd.phase == UpdatePhase::Downloading) {
     upd_badge =
         "下载中 " +
@@ -1326,10 +1334,19 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
               f_ui_12_b_.Get(), p.text);
   draw_status_badge(t, x + 148.0F, y + 8.0F, upd_badge, upd_tone,
                     f_ui_10_b_.Get());
-  const std::string upd_sub =
+  std::string upd_sub =
       !upd.error_message.empty() ? upd.error_message : upd.status_text;
+  if (!upd_busy && !upd.last_checked_text.empty()) {
+    if (!upd_sub.empty()) {
+      upd_sub += " · ";
+    }
+    upd_sub += upd.last_checked_text;
+  }
+  const bool show_skip_btn =
+      (upd.phase == UpdatePhase::Available && !upd.is_skipped);
   const float upd_btn_reserve =
-      (upd.phase == UpdatePhase::Available) ? 284.0F : 196.0F;
+      show_skip_btn ? 314.0F
+                    : ((upd.phase == UpdatePhase::Available) ? 260.0F : 196.0F);
   t.draw_text(
       upd_sub,
       D2D1::RectF(x + 16.0F, y + 32.0F, x + w - upd_btn_reserve, y + 50.0F),
@@ -1337,21 +1354,34 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
 
   draw_secondary_button(
-      t, x + w - 94.0F, y + 13.0F, "Releases", f_ui_10_b_.Get(),
-      [rel = upd.release_url] { open_shell_target_utf8(rel); }, 78.0F);
+      t, x + w - 90.0F, y + 13.0F, "Releases", f_ui_10_b_.Get(),
+      [rel = upd.release_url] { open_shell_target_utf8(rel); }, 74.0F);
   if (upd.phase == UpdatePhase::Available) {
-    draw_secondary_button(t, x + w - 182.0F, y + 13.0F, "重检", f_ui_11_.Get(),
+    float bx = x + w - 90.0F - 6.0F - 52.0F;
+    draw_secondary_button(t, bx, y + 13.0F, "重检", f_ui_11_.Get(),
                           [this] {
                             controller_.check_for_updates(true);
                             refresh_now();
-                          }, 56.0F);
-    draw_primary_button(t, x + w - 280.0F, y + 12.0F, "立即更新",
-                        f_ui_11_b_.Get(), [this] {
+                          },
+                          52.0F);
+    if (show_skip_btn) {
+      bx -= (6.0F + 52.0F);
+      draw_secondary_button(t, bx, y + 13.0F, "跳过", f_ui_11_.Get(),
+                            [this] {
+                              controller_.skip_available_update();
+                              refresh_now();
+                            },
+                            52.0F);
+    }
+    bx -= (6.0F + 84.0F);
+    draw_primary_button(t, bx, y + 12.0F, "立即更新", f_ui_11_b_.Get(),
+                        [this] {
                           controller_.install_available_update();
                           refresh_now();
-                        }, 90.0F);
+                        },
+                        84.0F);
   } else if (!upd_busy) {
-    draw_primary_button(t, x + w - 190.0F, y + 12.0F, "检查更新",
+    draw_primary_button(t, x + w - 186.0F, y + 12.0F, "检查更新",
                         f_ui_11_b_.Get(), [this] {
                           controller_.check_for_updates(true);
                           refresh_now();
@@ -1373,8 +1403,8 @@ float StudioWindowController::draw_settings_system(const RenderTarget& t,
   t.line(x, y, x + w, y, p.line, 1.0F);
 
   y = draw_toggle_row(
-      t, x, y, w, "启动时自动检查更新",
-      "通过 Ed25519 签名校验新版本并原地替换，无需重装驱动。",
+      t, x, y, w, "自动检查更新",
+      "每 2 小时及唤醒/打开窗口时静默检查，通过 Ed25519 签名校验新版本。",
       upd.auto_check_updates, [this] {
         controller_.set_auto_check_updates(!state_.update.auto_check_updates);
         refresh_now();

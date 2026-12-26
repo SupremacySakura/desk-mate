@@ -1,6 +1,9 @@
 #pragma once
 
+#include <memory>
 #include <string>
+
+struct DmMultiFingerRouter;
 
 namespace deskmate::windows {
 
@@ -64,25 +67,27 @@ struct MultiFingerFrameResult {
 
 // Shared pure state machine for 3-finger / 4-finger system gestures and
 // 3-finger drag across all Windows display touch modes and TrackpadEngine.
+// Backed by desktop-core (Rust) over the C-ABI with an RAII handle.
 class MultiFingerGestureRouter {
  public:
-  explicit MultiFingerGestureRouter(MultiFingerGestureConfig config = {}) noexcept
-      : config_(config) {}
+  explicit MultiFingerGestureRouter(MultiFingerGestureConfig config = {}) noexcept;
+  ~MultiFingerGestureRouter() noexcept;
 
-  void set_config(MultiFingerGestureConfig config) noexcept { config_ = config; }
+  MultiFingerGestureRouter(const MultiFingerGestureRouter&) = delete;
+  MultiFingerGestureRouter& operator=(const MultiFingerGestureRouter&) = delete;
+  MultiFingerGestureRouter(MultiFingerGestureRouter&& other) noexcept;
+  MultiFingerGestureRouter& operator=(MultiFingerGestureRouter&& other) noexcept;
+
+  void set_config(MultiFingerGestureConfig config) noexcept;
   [[nodiscard]] const MultiFingerGestureConfig& config() const noexcept {
     return config_;
   }
-  void set_mode(MultiFingerGestureMode mode) noexcept { config_.mode = mode; }
+  void set_mode(MultiFingerGestureMode mode) noexcept;
   [[nodiscard]] MultiFingerGestureMode mode() const noexcept {
     return config_.mode;
   }
-  void set_three_finger_drag(bool enabled) noexcept {
-    config_.enable_three_finger_drag = enabled;
-  }
-  void set_three_finger_alt_tab(bool enabled) noexcept {
-    config_.three_finger_alt_tab = enabled;
-  }
+  void set_three_finger_drag(bool enabled) noexcept;
+  void set_three_finger_alt_tab(bool enabled) noexcept;
 
   // Returns true when NativeTouch should relinquish kernel PT_TOUCH contacts
   // and hand the multi-finger gesture to this router.
@@ -103,30 +108,22 @@ class MultiFingerGestureRouter {
 
   void reset() noexcept;
 
-  [[nodiscard]] bool active() const noexcept { return active_; }
-  [[nodiscard]] bool dragging() const noexcept { return dragging_; }
+  [[nodiscard]] bool active() const noexcept;
+  [[nodiscard]] bool dragging() const noexcept;
   [[nodiscard]] bool triggered() const noexcept { return triggered_; }
   [[nodiscard]] int active_finger_count() const noexcept {
     return active_finger_count_;
   }
 
  private:
-  [[nodiscard]] bool allows_system_shortcut_for(int finger_count) const noexcept;
-  [[nodiscard]] bool allows_three_finger_drag() const noexcept;
-  [[nodiscard]] bool can_upgrade_to_four() const noexcept;
+  struct HandleDeleter {
+    void operator()(DmMultiFingerRouter* ptr) const noexcept;
+  };
 
   MultiFingerGestureConfig config_{};
-  bool active_{false};
-  bool dragging_{false};
+  std::unique_ptr<DmMultiFingerRouter, HandleDeleter> handle_;
   bool triggered_{false};
-  bool cooldown_{false};
   int active_finger_count_{0};
-  double gesture_start_time_s_{0.0};
-  double prev_time_s_{0.0};
-  float start_cx_{0.0F};
-  float start_cy_{0.0F};
-  float prev_cx_{0.0F};
-  float prev_cy_{0.0F};
 };
 
 }  // namespace deskmate::windows

@@ -178,7 +178,7 @@ class SessionLink final : public LinkSession {
   void observe_config_first_frame_locked();
 
   static constexpr std::size_t kMaxPendingVideoFrames = 16;
-  static constexpr std::size_t kMaxPendingAudioFrames = 8;
+  static constexpr std::size_t kMaxPendingAudioFrames = 6;
   static constexpr std::size_t kMaxPendingTouchBarMessages = 32;
 
   std::uint64_t link_id_;

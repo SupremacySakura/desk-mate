@@ -66,6 +66,8 @@ struct HostWindow: View {
     let copyText: (String) -> Void
     let checkForUpdates: () -> Void
     let installUpdate: () -> Void
+    let skipUpdate: () -> Void
+    let clearSkippedUpdate: () -> Void
     let setAutoCheckUpdates: (Bool) -> Void
     let setUpdateMirrorPrefix: (String) -> Void
     let openReleasesPage: () -> Void
@@ -235,6 +237,10 @@ struct HostWindow: View {
 
             Spacer(minLength: 12)
 
+            if state.update.hasVisibleUpdate {
+                globalUpdateBadge
+            }
+
             Button {
                 togglePerformanceMonitor()
             } label: {
@@ -266,6 +272,50 @@ struct HostWindow: View {
         }
         .padding(.trailing, 14)
         .background(StudioPalette.surface)
+    }
+
+    private var globalUpdateBadge: some View {
+        let u = state.update
+        let hovered = (model.hoveredSidebarItemID == "topbar:update")
+        let labelText: String = {
+            if u.phase == .available, let version = u.availableVersion, !version.isEmpty {
+                return "v\(version)"
+            }
+            let pct = Int((u.progress * 100.0).rounded())
+            return "更新 \(pct)%"
+        }()
+
+        return Button {
+            model.settingsSection = .system
+            model.scrollTargetSection = .system
+            model.navMode = .settings
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(labelText)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(theme.accentDeepColor)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 5.5)
+            .background(
+                Capsule()
+                    .fill(hovered ? theme.accentSoftColor.opacity(0.95) : theme.accentSoftColor)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(theme.accentBorderColor, lineWidth: 1.0)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            setHover("topbar:update", hovering)
+        }
+        .help(u.phase == .available ? "发现新版本 \(u.availableVersion.map { "v\($0)" } ?? "")，点击查看详情" : u.statusText)
+        .accessibilityLabel(u.phase == .available ? "发现新版本，点击查看更新详情" : "正在更新，点击查看详情")
     }
 
     // MARK: - Three-State Left Sidebar

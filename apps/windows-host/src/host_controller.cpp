@@ -108,6 +108,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   perf_window_x_ = prefs.perf_window_x;
   perf_window_y_ = prefs.perf_window_y;
   updater_.set_preferences(prefs.auto_check_updates, prefs.update_mirror_prefix);
+  updater_.set_skip_and_notification_state(prefs.skipped_update_version,
+                                           prefs.last_notified_update_version);
   window_snapback_enabled_ = prefs.window_snapback_enabled;
   window_snapback_.set_storage_path(
       WindowSnapbackManager::default_storage_path_for_settings(store_.path()));
@@ -133,6 +135,54 @@ HostController::HostController(HostOptions options, std::string settings_path)
   uipi_guard_.set_self_elevated(is_elevated_);
   relaunch_lifecycle_ = std::make_shared<RelaunchLifecycle>();
   relaunch_lifecycle_->owner = this;
+  {
+    auto lifecycle = relaunch_lifecycle_;
+    UpdateManagerCallbacks cbs;
+    cbs.on_state_change = [lifecycle]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard life_lock(lifecycle->mutex);
+        if (!lifecycle->alive || lifecycle->owner == nullptr) {
+          return;
+        }
+        HostController* owner = lifecycle->owner;
+        std::lock_guard cb_lock(owner->update_ui_cb_mutex_);
+        cb = owner->update_ui_cb_;
+      }
+      if (cb) {
+        cb();
+      }
+    };
+    cbs.on_check_completed = [lifecycle](bool manual, bool succeeded) {
+      std::lock_guard life_lock(lifecycle->mutex);
+      if (!lifecycle->alive || lifecycle->owner == nullptr) {
+        return;
+      }
+      HostController* owner = lifecycle->owner;
+      const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+      {
+        std::lock_guard sched_lock(owner->update_sched_mutex_);
+        owner->update_scheduler_.record_result(manual, succeeded, now_s);
+        owner->update_sched_wakeup_ = true;
+      }
+      owner->update_sched_cv_.notify_all();
+    };
+    cbs.on_skipped_version_cleared = [lifecycle]() {
+      std::lock_guard life_lock(lifecycle->mutex);
+      if (!lifecycle->alive || lifecycle->owner == nullptr) {
+        return;
+      }
+      HostController* owner = lifecycle->owner;
+      std::lock_guard lock(owner->mutex_);
+      if (!owner->store_.prefs().skipped_update_version.empty()) {
+        owner->store_.prefs().skipped_update_version.clear();
+        owner->store_.save();
+      }
+    };
+    updater_.set_callbacks(std::move(cbs));
+  }
 
   startup_status_ = startup_manager_.current_status();
   {
@@ -193,29 +243,8 @@ void HostController::start() {
   if (auto_start_service_ || options_.dry_run || options_.headless) {
     start_service_internal();
   }
-  if (!options_.dry_run && store_.prefs().auto_check_updates) {
-    std::shared_ptr<RelaunchLifecycle> lifecycle;
-    {
-      std::lock_guard lock(mutex_);
-      lifecycle = relaunch_lifecycle_;
-    }
-    if (lifecycle != nullptr) {
-      std::thread([lifecycle = std::move(lifecycle)]() {
-        std::this_thread::sleep_for(std::chrono::seconds(4));
-        std::lock_guard life_lock(lifecycle->mutex);
-        if (!lifecycle->alive || lifecycle->owner == nullptr) {
-          return;
-        }
-        HostController* owner = lifecycle->owner;
-        {
-          std::lock_guard lock(owner->mutex_);
-          if (!owner->started_ || !owner->store_.prefs().auto_check_updates) {
-            return;
-          }
-        }
-        owner->updater_.check_for_updates(false);
-      }).detach();
-    }
+  if (!options_.dry_run) {
+    start_update_scheduler();
   }
 }
 
@@ -225,6 +254,8 @@ void HostController::stop() {
     relaunch_lifecycle_->alive = false;
     relaunch_lifecycle_->owner = nullptr;
   }
+  updater_.set_callbacks({});
+  stop_update_scheduler();
   bool was_started = false;
   {
     std::lock_guard lock(mutex_);

@@ -95,7 +95,23 @@ enum WindowSnapbackPlanner {
     ]
 
     static func normalizeAppId(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let utf8 = Array(raw.utf8)
+        guard !utf8.isEmpty else { return "" }
+        return utf8.withUnsafeBufferPointer { src in
+            var out = [UInt8](repeating: 0, count: utf8.count)
+            let needed = out.withUnsafeMutableBufferPointer { dst in
+                dm_snapback_normalize_app_id(src.baseAddress, src.count, dst.baseAddress, dst.count)
+            }
+            if needed == 0 { return "" }
+            if needed <= out.count {
+                return String(decoding: out.prefix(needed), as: UTF8.self)
+            }
+            var larger = [UInt8](repeating: 0, count: needed)
+            let written = larger.withUnsafeMutableBufferPointer { dst in
+                dm_snapback_normalize_app_id(src.baseAddress, src.count, dst.baseAddress, dst.count)
+            }
+            return String(decoding: larger.prefix(min(written, larger.count)), as: UTF8.self)
+        }
     }
 
     static func normalizeTitle(_ raw: String) -> String {
@@ -133,17 +149,31 @@ enum WindowSnapbackPlanner {
         wasZoomed: Bool? = nil
     ) -> SavedDisplayWindow? {
         let normApp = normalizeAppId(appId)
-        guard !normApp.isEmpty,
-              workArea.width > 1.0, workArea.height > 1.0,
-              frame.width >= 40.0, frame.height >= 40.0 else {
+        guard !normApp.isEmpty else {
             return nil
         }
 
-        let relX = (frame.x - workArea.x) / workArea.width
-        let relY = (frame.y - workArea.y) / workArea.height
-        let relW = frame.width / workArea.width
-        let relH = frame.height / workArea.height
-        let inferredZoomed = wasZoomed ?? (relW >= 0.98 && relH >= 0.98)
+        let cFrame = DmSnapbackRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
+        let cWork = DmSnapbackRect(x: workArea.x, y: workArea.y, width: workArea.width, height: workArea.height)
+        var relX = 0.0
+        var relY = 0.0
+        var relW = 0.0
+        var relH = 0.0
+        var outZoomed: UInt8 = 0
+        let ok = dm_snapback_normalize_window(
+            cFrame,
+            cWork,
+            40.0,
+            wasZoomed == nil ? 1 : 0,
+            &relX,
+            &relY,
+            &relW,
+            &relH,
+            &outZoomed
+        )
+        guard ok != 0 else {
+            return nil
+        }
 
         return SavedDisplayWindow(
             appId: normApp,
@@ -153,31 +183,22 @@ enum WindowSnapbackPlanner {
             relY: relY,
             relW: relW,
             relH: relH,
-            wasZoomed: inferredZoomed
+            wasZoomed: wasZoomed ?? (outZoomed != 0)
         )
     }
 
     static func restoreFrame(saved: SavedDisplayWindow, workArea: SnapbackRect) -> SnapbackRect {
-        guard workArea.width > 0.0, workArea.height > 0.0 else {
-            return workArea
-        }
-
-        let minW = min(minClampedWidth, workArea.width)
-        let minH = min(minClampedHeight, workArea.height)
-        let desiredW = saved.wasZoomed ? workArea.width : (saved.relW * workArea.width).rounded()
-        let desiredH = saved.wasZoomed ? workArea.height : (saved.relH * workArea.height).rounded()
-        let clampedW = min(workArea.width, max(minW, desiredW))
-        let clampedH = min(workArea.height, max(minH, desiredH))
-
-        let desiredX = saved.wasZoomed ? workArea.x : (workArea.x + (saved.relX * workArea.width).rounded())
-        let desiredY = saved.wasZoomed ? workArea.y : (workArea.y + (saved.relY * workArea.height).rounded())
-        let maxOriginX = workArea.x + max(0.0, workArea.width - clampedW)
-        let maxOriginY = workArea.y + max(0.0, workArea.height - clampedH)
-
-        let clampedX = min(maxOriginX, max(workArea.x, desiredX))
-        let clampedY = min(maxOriginY, max(workArea.y, desiredY))
-
-        return SnapbackRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+        let cWork = DmSnapbackRect(x: workArea.x, y: workArea.y, width: workArea.width, height: workArea.height)
+        let result = dm_snapback_restore_rect(
+            saved.relX,
+            saved.relY,
+            saved.relW,
+            saved.relH,
+            saved.wasZoomed ? 1 : 0,
+            1,
+            cWork
+        )
+        return SnapbackRect(x: result.x, y: result.y, width: result.width, height: result.height)
     }
 
     static func planRestore(
@@ -190,111 +211,113 @@ enum WindowSnapbackPlanner {
             return []
         }
 
-        var usedSaved = Set<Int>()
-        var usedCandidates = Set<Int>()
-        var moves: [WindowSnapbackMove] = []
+        var pinnedBuffers: [UnsafeMutableBufferPointer<UInt8>] = []
+        defer {
+            for buf in pinnedBuffers {
+                buf.deallocate()
+            }
+        }
 
-        func claim(savedIndex: Int, candidateIndex: Int, tier: Int) {
-            usedSaved.insert(savedIndex)
-            usedCandidates.insert(candidateIndex)
-            let cand = candidates[candidateIndex]
-            guard !cand.onTargetDisplay else { return }
-            let saved = savedWindows[savedIndex]
-            let targetFrame = restoreFrame(saved: saved, workArea: targetWorkArea)
+        func pinUTF8(_ s: String) -> (UnsafePointer<UInt8>?, Int) {
+            let bytes = Array(s.utf8)
+            guard !bytes.isEmpty else { return (nil, 0) }
+            let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: bytes.count)
+            _ = buf.initialize(from: bytes)
+            pinnedBuffers.append(buf)
+            return (UnsafePointer(buf.baseAddress), bytes.count)
+        }
+
+        let cSaved: [DmSavedWindow] = savedWindows.map { saved in
+            let app = pinUTF8(saved.appId)
+            let title = pinUTF8(saved.title)
+            return DmSavedWindow(
+                app_id_ptr: app.0,
+                app_id_len: app.1,
+                title_ptr: title.0,
+                title_len: title.1,
+                window_handle: UInt64(bitPattern: saved.windowNumber),
+                rel_x: saved.relX,
+                rel_y: saved.relY,
+                rel_w: saved.relW,
+                rel_h: saved.relH,
+                was_zoomed: saved.wasZoomed ? 1 : 0
+            )
+        }
+
+        let cCandidates: [DmLiveWindow] = candidates.enumerated().map { idx, cand in
+            let app = pinUTF8(cand.appId)
+            let title = pinUTF8(cand.title)
+            return DmLiveWindow(
+                candidate_id: UInt64(idx),
+                window_handle: UInt64(bitPattern: cand.windowNumber),
+                app_id_ptr: app.0,
+                app_id_len: app.1,
+                title_ptr: title.0,
+                title_len: title.1,
+                on_target_display: cand.onTargetDisplay ? 1 : 0
+            )
+        }
+
+        let cWork = DmSnapbackRect(
+            x: targetWorkArea.x,
+            y: targetWorkArea.y,
+            width: targetWorkArea.width,
+            height: targetWorkArea.height
+        )
+
+        var outMoves = [DmSnapbackMove](
+            repeating: DmSnapbackMove(
+                candidate_index: 0,
+                match_tier: 0,
+                candidate_id: 0,
+                window_handle: 0,
+                target_frame: DmSnapbackRect(x: 0, y: 0, width: 0, height: 0),
+                was_zoomed: 0
+            ),
+            count: candidates.count
+        )
+
+        let moveCount = cSaved.withUnsafeBufferPointer { savedBuf in
+            cCandidates.withUnsafeBufferPointer { candBuf in
+                outMoves.withUnsafeMutableBufferPointer { outBuf in
+                    dm_snapback_plan_moves(
+                        savedBuf.baseAddress,
+                        savedBuf.count,
+                        candBuf.baseAddress,
+                        candBuf.count,
+                        cWork,
+                        1,
+                        outBuf.baseAddress,
+                        outBuf.count
+                    )
+                }
+            }
+        }
+
+        let count = min(moveCount, outMoves.count)
+        var moves: [WindowSnapbackMove] = []
+        moves.reserveCapacity(count)
+        for i in 0..<count {
+            let m = outMoves[i]
+            let idx = Int(m.candidate_index)
+            guard idx >= 0 && idx < candidates.count else { continue }
+            let cand = candidates[idx]
             moves.append(
                 WindowSnapbackMove(
                     candidateId: cand.candidateId,
                     windowNumber: cand.windowNumber,
                     appId: normalizeAppId(cand.appId),
-                    targetFrame: targetFrame,
-                    wasZoomed: saved.wasZoomed,
-                    matchTier: tier
+                    targetFrame: SnapbackRect(
+                        x: m.target_frame.x,
+                        y: m.target_frame.y,
+                        width: m.target_frame.width,
+                        height: m.target_frame.height
+                    ),
+                    wasZoomed: m.was_zoomed != 0,
+                    matchTier: Int(m.match_tier)
                 )
             )
         }
-
-        // Tier 1: exact runtime windowNumber + same appId
-        for (sIdx, saved) in savedWindows.enumerated() where !usedSaved.contains(sIdx) {
-            guard saved.windowNumber != 0 else { continue }
-            let sApp = normalizeAppId(saved.appId)
-            guard !sApp.isEmpty else { continue }
-            if let cIdx = candidates.indices.first(where: { idx in
-                !usedCandidates.contains(idx) &&
-                candidates[idx].windowNumber == saved.windowNumber &&
-                normalizeAppId(candidates[idx].appId) == sApp
-            }) {
-                claim(savedIndex: sIdx, candidateIndex: cIdx, tier: 1)
-            }
-        }
-
-        // Tier 2: same appId + exact title
-        for (sIdx, saved) in savedWindows.enumerated() where !usedSaved.contains(sIdx) {
-            let sApp = normalizeAppId(saved.appId)
-            let sTitle = normalizeTitle(saved.title)
-            guard !sApp.isEmpty, !sTitle.isEmpty else { continue }
-            if let cIdx = candidates.indices.first(where: { idx in
-                !usedCandidates.contains(idx) &&
-                normalizeAppId(candidates[idx].appId) == sApp &&
-                normalizeTitle(candidates[idx].title) == sTitle
-            }) {
-                claim(savedIndex: sIdx, candidateIndex: cIdx, tier: 2)
-            }
-        }
-
-        // Tier 3: same appId + prefix/substring title match
-        for (sIdx, saved) in savedWindows.enumerated() where !usedSaved.contains(sIdx) {
-            let sApp = normalizeAppId(saved.appId)
-            let sTitle = normalizeTitle(saved.title)
-            guard !sApp.isEmpty, !sTitle.isEmpty else { continue }
-            let sLower = sTitle.lowercased()
-
-            var bestIdx: Int?
-            var bestScore = 0
-            for cIdx in candidates.indices where !usedCandidates.contains(cIdx) {
-                guard normalizeAppId(candidates[cIdx].appId) == sApp else { continue }
-                let cTitle = normalizeTitle(candidates[cIdx].title)
-                guard !cTitle.isEmpty else { continue }
-                let cLower = cTitle.lowercased()
-
-                let score: Int
-                if cLower.hasPrefix(sLower) || sLower.hasPrefix(cLower) {
-                    score = 1000 + min(cLower.count, sLower.count)
-                } else if cLower.contains(sLower) || sLower.contains(cLower) {
-                    score = 500 + min(cLower.count, sLower.count)
-                } else {
-                    score = 0
-                }
-                if score > bestScore {
-                    bestScore = score
-                    bestIdx = cIdx
-                }
-            }
-            if let bestIdx {
-                claim(savedIndex: sIdx, candidateIndex: bestIdx, tier: 3)
-            }
-        }
-
-        // Tier 4: sole remaining unmatched window for the same appId in both snapshot and candidates
-        var remainingSavedByApp: [String: [Int]] = [:]
-        for (sIdx, saved) in savedWindows.enumerated() where !usedSaved.contains(sIdx) {
-            let sApp = normalizeAppId(saved.appId)
-            guard !sApp.isEmpty else { continue }
-            remainingSavedByApp[sApp, default: []].append(sIdx)
-        }
-        var remainingCandsByApp: [String: [Int]] = [:]
-        for cIdx in candidates.indices where !usedCandidates.contains(cIdx) {
-            let cApp = normalizeAppId(candidates[cIdx].appId)
-            guard !cApp.isEmpty else { continue }
-            remainingCandsByApp[cApp, default: []].append(cIdx)
-        }
-        for appId in remainingSavedByApp.keys.sorted() {
-            guard let sList = remainingSavedByApp[appId], sList.count == 1,
-                  let cList = remainingCandsByApp[appId], cList.count == 1 else {
-                continue
-            }
-            claim(savedIndex: sList[0], candidateIndex: cList[0], tier: 4)
-        }
-
         return moves
     }
 }
@@ -353,13 +376,24 @@ final class WindowSnapbackStore: @unchecked Sendable {
         now: Double = Date().timeIntervalSince1970
     ) -> Bool {
         let key = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, displayOnlineAndActive else { return false }
+        guard !key.isEmpty else { return false }
 
         lock.lock()
         defer { lock.unlock() }
 
-        if !windows.isEmpty {
-            consecutiveEmptyCounts[key] = 0
+        let hasExisting = snapshots[key].map { !$0.windows.isEmpty } ?? false
+        var consecutiveEmpty = UInt32(max(0, consecutiveEmptyCounts[key] ?? 0))
+        let action = dm_snapback_next_empty_action(
+            hasExisting ? 1 : 0,
+            windows.isEmpty ? 1 : 0,
+            displayOnlineAndActive ? 1 : 0,
+            allowEmptyClear ? 1 : 0,
+            &consecutiveEmpty
+        )
+        consecutiveEmptyCounts[key] = Int(consecutiveEmpty)
+
+        switch action {
+        case DM_SNAPBACK_ACTION_STORE_NON_EMPTY:
             let capped = Array(windows.prefix(WindowSnapbackPlanner.maxWindowsPerDevice))
             let next = WindowSnapbackSnapshot(deviceId: key, updatedAt: now, windows: capped)
             let changed = snapshots[key]?.windows != capped
@@ -368,25 +402,13 @@ final class WindowSnapbackStore: @unchecked Sendable {
                 saveLocked()
             }
             return true
-        }
-
-        // Empty sample: protect against accidental empty overwrite during teardown.
-        guard allowEmptyClear else {
-            return false
-        }
-        guard let existing = snapshots[key], !existing.windows.isEmpty else {
-            consecutiveEmptyCounts[key] = 0
-            return false
-        }
-        let nextEmptyCount = (consecutiveEmptyCounts[key] ?? 0) + 1
-        consecutiveEmptyCounts[key] = nextEmptyCount
-        if nextEmptyCount >= WindowSnapbackPlanner.requiredConsecutiveEmptySamples {
+        case DM_SNAPBACK_ACTION_CLEAR_SNAPSHOT:
             snapshots.removeValue(forKey: key)
-            consecutiveEmptyCounts[key] = 0
             saveLocked()
             return true
+        default:
+            return false
         }
-        return false
     }
 
     private func loadLocked() {

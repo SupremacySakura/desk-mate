@@ -98,8 +98,8 @@ bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
 
 echo "==> Packaging sources"
 rm -f "$ARCHIVE"
-( cd "$REPO" && zip -q -r "$ARCHIVE" core apps/common apps/windows-host CMakeLists.txt \
-    -x '*/build/*' -x '*.o' )
+( cd "$REPO" && zip -q -r "$ARCHIVE" core desktop-core apps/common apps/windows-host CMakeLists.txt \
+    -x '*/build/*' -x '*.o' -x 'desktop-core/target/*' )
 
 echo "==> Uploading to $HOST"
 UPLOAD_SCP="${UPLOAD//\\//}"

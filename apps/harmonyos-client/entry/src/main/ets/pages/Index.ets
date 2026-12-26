@@ -4010,6 +4010,13 @@ struct Index {
       { label: '输出规格', value: `${parsed.resolution || parsed.profile || '未协商'}（目标：${resTargetLabel} · ${refreshLabel} / 屏幕 ${parsed.displayResolution || ''}@${parsed.displayRefreshHz || 0}Hz）` },
       { label: '实时性能', value: `Rx ${this.rxFps} / Rd ${this.fps} FPS · ${this.bitrateMbps.toFixed(1)} Mbps · 丢帧 ${this.dropRatePct.toFixed(2)}%` },
       { label: '链路与解码延迟', value: `${rowRttLabel} ${rowRttMs >= 0 ? rowRttMs.toFixed(1) + ' ms' : '--'} · 解码 ${this.decodeAvgMs >= 0 ? this.decodeAvgMs.toFixed(2) + ' ms' : '--'}` },
+      { label: '音频通路', value: parsed.audioMode !== undefined && parsed.audioMode.length > 0 ? parsed.audioMode : '未启用' },
+      {
+        label: '音频缓冲',
+        value: (parsed.audioActive === true || (parsed.audioMode !== undefined && parsed.audioMode !== '未启用'))
+          ? `${(parsed.audioFillMs || 0).toFixed(1)} / ${(parsed.audioTargetMs || 0).toFixed(1)} ms · 漂移 ${(parsed.audioRatePpm || 0) >= 0 ? '+' : ''}${Math.round(parsed.audioRatePpm || 0)} ppm · 欠载 ${parsed.audioUnderruns || 0} · 裁剪 ${parsed.audioTrims || 0}`
+          : '未启用'
+      },
       { label: '解码抖动(5s)', value: `push ${pushAvg}/${pushMax}ms (实时${winPushMax}ms, 2x:${parsed.decoderPushJitter2x || 0} 3x:${parsed.decoderPushJitter3x || 0}) · out ${outMin}/${outAvg}/${outMax}ms (实时${winOutMax}ms, 2x:${parsed.decoderOutJitter2x || 0} 3x:${parsed.decoderOutJitter3x || 0}) · 排队 ${qWaitAvg}/${qWaitMax}ms (深${parsed.decoderQueueDepthMax || 0}) · ${parsed.decoderFrames5s || 0}帧` },
       { label: '帧统计', value: `收 ${parsed.framesReceived} · 交 ${parsed.decoderSubmitted} · 渲 ${parsed.decoderRendered} · 丢 ${dropped} · 错 ${parsed.decoderErrors || 0}` },
       { label: '触控转发', value: `已发送 ${parsed.inputSent} · 丢弃 ${parsed.inputRejected}` },

@@ -769,11 +769,21 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             (void)link->session->send_touch_bar_message(tb_msg.opcode,
                                                         tb_msg.body);
           }
-          for (const DeviceLink::PendingAudio &audio : audio_batch) {
-            (void)link->session->send_audio_frame(audio.frame, audio.pts_us);
-          }
           const std::uint64_t now_ns =
               link->clock != nullptr ? link->clock->now_ns() : 0ULL;
+          const bool use_udp_audio =
+              link->is_lan_link && link->lan_udp_video != nullptr &&
+              link->lan_udp_video->udp_audio_active();
+          bool queued_tcp_audio = false;
+          for (const DeviceLink::PendingAudio &audio : audio_batch) {
+            if (use_udp_audio &&
+                link->lan_udp_video->send_audio_frame(audio.frame, audio.pts_us,
+                                                      now_ns)) {
+              continue;
+            }
+            (void)link->session->send_audio_frame(audio.frame, audio.pts_us);
+            queued_tcp_audio = true;
+          }
           const std::uint64_t before_lan_tx_bytes =
               (link->is_lan_link && link->lan_tcp_io != nullptr)
                   ? link->lan_tcp_io->tx_bytes()
@@ -782,12 +792,38 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               (link->is_lan_link && link->lan_tcp_io != nullptr)
                   ? link->lan_tcp_io->rx_bytes()
                   : 0ULL;
-          bool lan_made_progress =
-              !audio_batch.empty() || !tb_tx_batch.empty();
+          bool lan_made_progress = queued_tcp_audio || !tb_tx_batch.empty();
+          silenced_before_pump = link->is_link_silenced();
+          gen_before_pump =
+              link->arbiter_generation.load(std::memory_order_acquire);
+          // Flush queued audio and Touch Bar messages immediately before
+          // entering the synchronous video loop (which may run LAN UDP
+          // RS-FEC encoding, ChaCha20 encryption, and burst-pacing sleeps).
+          if (lan_made_progress) {
+            link->session->pump();
+          }
+          if (link->is_lan_link && link->lan_encrypted_io != nullptr &&
+              link->lan_encrypted_io->has_pending_tx()) {
+            const auto flush_status =
+                link->lan_encrypted_io->flush_pending_tx();
+            if ((flush_status == deskmate::protocol::IoStatus::Closed ||
+                 flush_status == deskmate::protocol::IoStatus::Error) &&
+                !link->session->is_terminal()) {
+              link->log("[link " + std::to_string(link->link_id) +
+                        "] encrypted TCP flush failed before video (" +
+                        (flush_status == deskmate::protocol::IoStatus::Closed
+                             ? "closed"
+                             : "error") +
+                        ")");
+              link->session->pump();
+            }
+          }
+          terminal = link->session->is_terminal();
           deskmate::platform::LanLinkMetrics before_cfg_metrics{};
           std::uint32_t orig_stream_id = 0;
           std::uint8_t orig_key_epoch = 0;
-          if (link->is_lan_link && link->lan_udp_video != nullptr) {
+          if (!terminal && link->is_lan_link &&
+              link->lan_udp_video != nullptr) {
             const auto pre_pump_metrics = link->lan_udp_video->metrics();
             orig_stream_id = have_prev_lan_metrics
                                  ? prev_stream_id
@@ -845,7 +881,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
             }
           }
-          for (const DeviceLink::PendingVideo &frame : batch) {
+          if (!terminal) {
+            for (const DeviceLink::PendingVideo &frame : batch) {
             if (link->is_link_silenced()) {
               link->perf_inactive.fetch_add(1, std::memory_order_relaxed);
               continue;
@@ -1061,13 +1098,38 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
               }
             }
           }
-          if (terminal) {
+          }
+          if (link->session == nullptr) {
+            terminal = true;
             break;
           }
-          silenced_before_pump = link->is_link_silenced();
-          gen_before_pump =
-              link->arbiter_generation.load(std::memory_order_acquire);
-          link->session->pump();
+          bool lan_tx_pending = false;
+          bool lan_tx_would_block = false;
+          if (!terminal) {
+            link->session->pump();
+          }
+          if (link->is_lan_link && link->lan_encrypted_io != nullptr &&
+              link->lan_encrypted_io->has_pending_tx()) {
+            const auto flush_status =
+                link->lan_encrypted_io->flush_pending_tx();
+            if (flush_status == deskmate::protocol::IoStatus::Closed ||
+                flush_status == deskmate::protocol::IoStatus::Error) {
+              link->log("[link " + std::to_string(link->link_id) +
+                        "] encrypted TCP flush failed (" +
+                        (flush_status == deskmate::protocol::IoStatus::Closed
+                             ? "closed"
+                             : "error") +
+                        ")");
+              if (!link->session->is_terminal()) {
+                link->session->pump();
+              }
+            } else {
+              lan_tx_pending = link->lan_encrypted_io->has_pending_tx();
+              lan_tx_would_block =
+                  lan_tx_pending &&
+                  flush_status == deskmate::protocol::IoStatus::WouldBlock;
+            }
+          }
           if (link->session->state() ==
                   deskmate::protocol::SessionState::Streaming &&
               link->reconnect_started_at !=
@@ -1429,9 +1491,13 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
           }
           terminal = link->session->is_terminal();
           has_pending_output =
-              !terminal && link->session->has_pending_output();
+              !terminal &&
+              (link->session->has_pending_output() || lan_tx_pending);
           if (link->io != nullptr) {
             write_blocked = link->io->consume_write_blocked();
+          }
+          if (!terminal && lan_tx_would_block) {
+            write_blocked = true;
           }
           // B1 lock order fix: only extract input/pen batches while holding
           // session_mutex; validate generation and enqueue under

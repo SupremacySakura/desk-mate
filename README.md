@@ -78,12 +78,12 @@ DeskMate 只需一根 USB 数据线，即可把闲置或手边的鸿蒙 / Androi
 | **数位屏直画 & 纯数位板模式（压感 / 倾角 / 悬停）** | 纯用户态免驱手写笔支持（macOS `CGEvent` 原生数位笔字段 / Windows 10 1809+ Win32 `CreateSyntheticPointerDevice` Windows Ink 通路；HarmonyOS NEXT 与 Android 平板全端支持 M-Pencil / Stylus）：在「扩展副屏 / 镜像主屏」画面上可直接以最高优先级落笔直画，支持 **450 ms 抬笔防误触保护窗（悬停自动续期）**、跨抬笔持久化掌压屏蔽与 HUD 一键 **「仅笔防误触」** 锁；平板端还可热切入零视频流 **纯数位板模式**（自动销毁虚拟屏、深色 OLED 画布等比居中映射指定物理显示器，支持铺满切换与左右手可折叠 Multi-Profile ExpressKeys 快捷栏与编辑器）；双端客户端均支持 **自定义压感曲线**（`轻柔 / 线性 / 偏硬 / 自定义` 三次贝塞尔曲线与旁路本地实时试笔预览）与 **笔手并行双指画布手势**（双指缩放/平移/旋转在 Windows 优先直通原生 `PT_TOUCH`、macOS 映射平滑缩放，双指轻点撤销、三指轻点重做，扩展/镜像屏内置默认 **用笔后 10 秒内自动激活** 防误触门控，在纯数位板顶栏「压感 / 手势」入口与「设置 → 键鼠与触控 → 数位笔与手写笔」可调；Windows 绘画软件请开启 Windows Ink / Tablet PC 模式，若目标软件以管理员运行主控端亦需提权）。 |
 | **多模式反向触控 & 触屏游戏模式** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**（Windows 升级 `PT_TOUCH` 适配多屏负坐标与帧级触点对账防幽灵触点），Windows 端新增 **触屏游戏模式（卡牌/策略直控）**（单指跨屏绝对定位点击/拖拽、28/32 ms 按压保底、双指取消与防误切桌面），并适配桌面端四向拓扑映射。 |
 | **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控」布局切换与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎。 |
-| **电脑音频多设备路由 & 纯 USB 虚拟麦克风** | 通过 USB 通道双向传输音频：下行将 macOS（Core Audio Process Tap）或 Windows（WASAPI Loopback）系统音频低延迟送到平板/手机播放；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用。 |
+| **电脑音频多设备路由 & 纯 USB 虚拟麦克风** | 通过有线或局域网双向传输超低延迟音频：下行将 macOS（Core Audio Process Tap 低延迟周期）或 Windows（WASAPI `EVENTCALLBACK` / `IAudioClient3`）系统音频按 **5 ms** 切片送到平板/手机播放，局域网优先经带 **1 帧前向冗余** 的独立 `'DA'` UDP 音频通道传输，移动端经 `AudioPcmRingBuffer` 自适应抖动缓冲（USB 12 ms / LAN 18 ms、PI 微重采样与无爆音欠载淡出）由 `OHAudio` / `AAudio` 低延迟输出并在诊断页展示只读音频延迟遥测；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用。 |
 | **全链路 10-bit / HDR10 透传 & Display P3** | 支持在客户端「设置 → 显示与画质」切换 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（`SetColorProfile 0x1A` 轻量重配，旧主机或硬件不支持时自动无感回退 8-bit）：macOS 支持 `DMVirtualDisplay` EDR 探针与 `VideoToolbox` Main10（含 P010 静止补帧，并在「设置 → 显示与布局」支持自定义屏幕不活跃帧率：关闭 / `30–120 FPS` / 跟随副屏刷新率，默认 `60 FPS` 不断流热生效）；Windows 新增 `scRGB/PQ → P010` GPU 着色器与硬件 Main10 MFT，自动识别 MttVDD 系统 HDR 并在默认 Parsec VDD 下走 10-bit SDR；移动端探测 `OH_AVCapability` / `MediaCodec` Main10 并驱动 HDR Surface 渲染。 |
 | **屏幕排列记忆 & 插线自动连接开关** | 双桌面端按设备持久化「锚点显示器 + 精确相对偏移 `(dx, dy)`」并同步回写系统显示设置中的手动拖拽，冷连、USB 重连、休眠唤醒与切模式后自动贴边恢复；桌面端新增「插入设备时自动连接」全局开关与单设备「设为仅手动连接」菜单（关闭后不自动发 AOA START、在左侧展示「待连接设备」按需手动连接），Android 端同步提供「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断。 |
 | **纯 USB 跨端文本剪贴板同步** | macOS 与 Windows 桌面端支持通过 USB AOA 控制通道直接同步 UTF-8 纯文本剪贴板（零网络、零额外权限，Windows 基于 `AddClipboardFormatListener` 零轮询，macOS 仅在已协商连接时按需检查 `NSPasteboard`）；单条上限 64 KB（65,536 字节，超限弹出轻提示跳过），内置 1500 ms FNV-1a 防回环守卫，可在「设置 → 通用」开关。 |
 | **平板 & 手机全端适配** | 手机端在连接前自动保持**竖屏**浏览，进入副屏画面后支持**横屏 / 竖屏 / 自动旋转**三档方向设置（默认横屏，全屏可拖拽停靠 HUD 悬浮栏支持一键翻转、一键切入键鼠模式并自动同链路软重连，自动旋转带 600 ms 防抖）；鸿蒙与 Android 双端首页均采用**活跃主机主卡 + 可扩展工作模式卡片**与**折叠连接指引 / 最近主机记录**架构（平板横屏多列网格、手机竖屏独立垂直滚动），并同步支持**画面安全区**（横竖屏自动避让挖孔与手机四角 R 角，提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换，并保持异比例分辨率等比居中显示），以及设备授权控制、自定义备注名、方位记忆与 Windows 系统托盘控制。 |
-| **应用内签名自动更新** | macOS、Windows 主控端与 Android 客户端均支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub HTTPS 加速前缀；Windows 绿色目录直接原地替换、`%ProgramFiles%` 受保护目录自动一次性 UAC 提权更新并同步卸载注册表 `DisplayVersion`（免重装驱动、普通权限重启），macOS 免触发 Quarantine 隔离，Android 通过 JNI 验签与 `PackageInstaller.Session` 原地升级（自动检查默认关闭，仅按需申请安装未知应用权限）。 |
+| **应用内签名自动更新** | macOS、Windows 主控端与 Android 客户端均支持直接从 GitHub Releases 检查更新（基于 `update-manifest.json` 的 **SHA-256 + Ed25519** 双重校验），支持可选 GitHub HTTPS 加速前缀；桌面端内置 **2 小时周期检查、唤醒/重开 30 分钟节流检查、`30s → 2m → 10m` 指数退避重试、跳过版本持久化** 与 **应用内徽标 / 菜单栏或托盘提示 / 一次性系统通知** 多入口触达。Windows 绿色目录直接原地替换、`%ProgramFiles%` 受保护目录自动一次性 UAC 提权更新并同步卸载注册表 `DisplayVersion`（免重装驱动、普通权限重启），macOS 免触发 Quarantine 隔离，Android 通过 JNI 验签与 `PackageInstaller.Session` 原地升级（自动检查默认关闭，仅按需申请安装未知应用权限）。 |
 | **休眠唤醒自愈、菜单栏常驻与 5 类诊断** | 双端主控（`willSleep/didWake` 1.5 s 防抖、`WM_POWERBROADCAST` 1.2 s 防抖）识别系统休眠后不再误报意外断连，唤醒自动清理过期 USB 句柄、探测并重建 Parsec VDD 虚拟屏与 HiDPI/多屏拓扑偏好；macOS 端关闭主窗口后自动退出程序坞并常驻顶部菜单栏图标（提供状态摘要与快捷控制），并在锁屏亮屏期间保持实时推流方便单屏触控平板解锁（仅系统息屏/休眠时暂挂推流保活 USB）；跨平台共享归因引擎支持 **Windows 缺 WinUSB / 端口被占用（adb·hdc·手机助手）/ 待授权 / 疑似不支持 AOA / 仅充电线** 5 类人话提示，并支持四端（macOS / Windows / HarmonyOS / Android）零权限一键复制结构化诊断摘要。 |
 
 ---
@@ -185,8 +185,8 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 #### 环境要求
 
-- **Mac 端**：macOS 15.0+、Xcode 命令行工具（`xcode-select --install`）、Homebrew 安装 [`libusb`](https://formulae.brew.sh/formula/libusb)
-- **Windows 端**：Windows 10/11 (x64)、Visual Studio 2022（Desktop C++ & Windows SDK 10.0.22621+）+ CMake 3.20+ + `vcpkg install libusb:x64-windows`（或无 VS 环境直接使用 `apps/windows-host/build-portable.ps1` + `llvm-mingw` + `libusb-1.0.30`）
+- **Mac 端**：macOS 15.0+、Xcode 命令行工具（`xcode-select --install`）、Rust stable 工具链（用于构建 `desktop-core/` 与 `apps/macos-host/UsbNetHelper-rs/`）、Homebrew 安装 [`libusb`](https://formulae.brew.sh/formula/libusb)
+- **Windows 端**：Windows 10/11 (x64)、Visual Studio 2022（Desktop C++ & Windows SDK 10.0.22621+）+ CMake 3.20+ + `vcpkg install libusb:x64-windows` + Rust stable（`x86_64-pc-windows-msvc`；或便携 `apps/windows-host/build-portable.ps1` + `llvm-mingw` + `x86_64-pc-windows-gnullvm` + `libusb-1.0.30`）
 - **Android 设备端**：Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线
 - **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（仅从源码构建与签名安装客户端 `.hap` 时需要）、支持数据传输的 USB-C 数据线
   > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v1.16.0` 客户端（见上方「方式一」）。
@@ -333,6 +333,7 @@ make -C apps/macos-host test
 ```text
 desk-mate/
 ├── core/                      # 跨平台 C++20 核心库：线缆协议、Session 状态机、发送调度器与单元测试
+├── desktop-core/              # 桌面双端共享 Rust C-ABI 静态库：窗口回弹、多屏拓扑、触控板与多指手势引擎
 ├── apps/
 │   ├── common/                # 跨端共用适配层（AOA ID、Session 配置、12 KiB 策略、Annex-B）
 │   ├── macos-host/            # macOS 主控端（SwiftUI 界面、ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）

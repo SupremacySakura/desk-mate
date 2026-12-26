@@ -193,6 +193,12 @@ export interface EngineSnapshot {
   trackpadBackend?: string;
   inputCapabilities?: number;
   audioActive?: boolean;
+  audioFillMs?: number;
+  audioTargetMs?: number;
+  audioRatePpm?: number;
+  audioUnderruns?: number;
+  audioTrims?: number;
+  audioMode?: string;
   micRequested?: boolean;
   micActive?: boolean;
   micMuted?: boolean;

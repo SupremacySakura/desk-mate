@@ -1,6 +1,90 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UserNotifications
+
+final class SystemUpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
+    private static let categoryID = "dev.deskmate.host.update"
+    var onOpenUpdate: (() -> Void)?
+    private var configured = false
+
+    static var canUseUserNotifications: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" &&
+            Bundle.main.bundleIdentifier != nil
+    }
+
+    func configureIfAvailable() {
+        guard Self.canUseUserNotifications, !configured else { return }
+        configured = true
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+    }
+
+    func postNewVersionNotification(version: String, notes: String) {
+        guard Self.canUseUserNotifications else { return }
+        configureIfAvailable()
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            let send = {
+                let content = UNMutableNotificationContent()
+                content.title = "桌伴副屏有新版本 v\(version)"
+                let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                content.body = trimmedNotes.isEmpty
+                    ? "点击查看更新内容并一键升级。"
+                    : String(trimmedNotes.prefix(120))
+                content.categoryIdentifier = Self.categoryID
+                content.sound = .default
+                let request = UNNotificationRequest(
+                    identifier: "deskmate-update-\(version)",
+                    content: content,
+                    trigger: nil
+                )
+                center.add(request) { error in
+                    if let error {
+                        NSLog("DeskMate: failed to post update notification: %@", error.localizedDescription)
+                    }
+                }
+            }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                send()
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted {
+                        send()
+                    }
+                }
+            case .denied:
+                break
+            @unknown default:
+                break
+            }
+            _ = self
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if response.notification.request.content.categoryIdentifier == Self.categoryID {
+            DispatchQueue.main.async { [weak self] in
+                self?.onOpenUpdate?()
+            }
+        }
+        completionHandler()
+    }
+}
 
 extension DockActivationPolicy {
     var nsActivationPolicy: NSApplication.ActivationPolicy {
@@ -24,6 +108,16 @@ extension AppController {
 
         let menu = NSMenu()
         menu.autoenablesItems = false
+
+        let updateActionItem = NSMenuItem(
+            title: "发现新版本 · 立即更新",
+            action: #selector(showUpdateSection(_:)),
+            keyEquivalent: ""
+        )
+        updateActionItem.target = self
+        updateActionItem.isEnabled = true
+        updateActionItem.isHidden = true
+        menu.addItem(updateActionItem)
 
         let summaryItem = NSMenuItem(title: "服务运行中 · 等待 USB 连接", action: nil, keyEquivalent: "")
         summaryItem.isEnabled = false
@@ -78,6 +172,7 @@ extension AppController {
 
         item.menu = menu
         self.statusItem = item
+        self.statusUpdateActionMenuItem = updateActionItem
         self.statusSummaryMenuItem = summaryItem
         self.statusServiceToggleMenuItem = toggleServiceItem
         self.statusPerfMonitorMenuItem = perfMonitorItem
@@ -85,22 +180,93 @@ extension AppController {
         syncStatusBarMenu()
     }
 
-    private static func makeStatusBarIcon() -> NSImage? {
-        if let url = Bundle.main.url(forResource: "display", withExtension: "svg", subdirectory: "icons"),
-           let image = NSImage(contentsOf: url) {
-            image.size = NSSize(width: 18, height: 18)
-            image.isTemplate = true
-            return image
+    private static func makeStatusBarIcon(showsUpdateDot: Bool = false, accentColor: NSColor? = nil) -> NSImage? {
+        let baseImage: NSImage? = {
+            if let url = Bundle.main.url(forResource: "display", withExtension: "svg", subdirectory: "icons"),
+               let image = NSImage(contentsOf: url) {
+                image.size = NSSize(width: 18, height: 18)
+                image.isTemplate = true
+                return image
+            }
+            if let fallback = NSImage(systemSymbolName: "display", accessibilityDescription: "桌伴副屏") {
+                fallback.isTemplate = true
+                return fallback
+            }
+            return nil
+        }()
+        guard showsUpdateDot, let baseImage else {
+            return baseImage
         }
-        if let fallback = NSImage(systemSymbolName: "display", accessibilityDescription: "桌伴副屏") {
-            fallback.isTemplate = true
-            return fallback
+        let dotColor = accentColor ?? NSColor.controlAccentColor
+        let composite = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            let tintedBase = NSImage(size: rect.size, flipped: false) { drawRect in
+                baseImage.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                NSColor.labelColor.set()
+                drawRect.fill(using: .sourceIn)
+                return true
+            }
+            tintedBase.draw(in: rect)
+
+            let dotSize: CGFloat = 6.0
+            let dotRect = NSRect(
+                x: rect.maxX - dotSize - 0.5,
+                y: rect.maxY - dotSize - 0.5,
+                width: dotSize,
+                height: dotSize
+            )
+            let knockoutRect = dotRect.insetBy(dx: -1.1, dy: -1.1)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: knockoutRect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
         }
-        return nil
+        composite.isTemplate = false
+        return composite
     }
 
     func syncStatusBarMenu() {
-        guard statusItem != nil else { return }
+        guard let item = statusItem else { return }
+
+        let update = updateManager.snapshot()
+        let showUpdateDot = update.hasVisibleUpdate
+        let accentHex = OinkThemeStore.shared.activeAccentHex
+        if showUpdateDot != statusBarShowsUpdateDot || (showUpdateDot && accentHex != statusBarUpdateDotColorHex) {
+            if let button = item.button {
+                button.image = Self.makeStatusBarIcon(
+                    showsUpdateDot: showUpdateDot,
+                    accentColor: NSColor(OinkThemeStore.shared.accentColor)
+                )
+            }
+            statusBarShowsUpdateDot = showUpdateDot
+            statusBarUpdateDotColorHex = accentHex
+        }
+        if let button = item.button {
+            let desiredTip = (showUpdateDot && update.phase == .available)
+                ? "桌伴副屏 · 发现新版本 v\(update.availableVersion ?? "")"
+                : "桌伴副屏"
+            if button.toolTip != desiredTip {
+                button.toolTip = desiredTip
+            }
+        }
+
+        if let updateItem = statusUpdateActionMenuItem {
+            updateItem.isHidden = !showUpdateDot
+            if showUpdateDot {
+                let desiredTitle: String
+                if update.phase == .available, let version = update.availableVersion, !version.isEmpty {
+                    desiredTitle = "发现新版本 v\(version) · 立即更新"
+                } else {
+                    let pct = Int((update.progress * 100.0).rounded())
+                    desiredTitle = "正在更新 v\(update.availableVersion ?? "") (\(pct)%)"
+                }
+                if updateItem.title != desiredTitle {
+                    updateItem.title = desiredTitle
+                }
+            }
+        }
 
         let summaryTitle: String
         if options.dryRun {
@@ -139,10 +305,13 @@ extension AppController {
         guard let item = statusItem else { return }
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
+        statusUpdateActionMenuItem = nil
         statusSummaryMenuItem = nil
         statusServiceToggleMenuItem = nil
         statusPerfMonitorMenuItem = nil
         lastStatusSummaryTitle = ""
+        statusBarShowsUpdateDot = false
+        statusBarUpdateDotColorHex = ""
     }
 
     @objc func toggleServiceFromStatusBar(_ sender: Any?) {
@@ -194,6 +363,9 @@ extension AppController {
         window.makeKeyAndOrderFront(nil)
         syncWindow()
         NSApp.activate(ignoringOtherApps: true)
+        if !options.dryRun {
+            updateManager.checkForUpdatesIfThrottled(reason: "window_reopen")
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
             if window.isMiniaturized {
@@ -207,6 +379,13 @@ extension AppController {
 
     @objc func showSettings(_ sender: Any?) {
         windowModel.navMode = .settings
+        showWindow()
+    }
+
+    @objc func showUpdateSection(_ sender: Any?) {
+        windowModel.navMode = .settings
+        windowModel.settingsSection = .system
+        windowModel.scrollTargetSection = .system
         showWindow()
     }
 
@@ -298,6 +477,8 @@ extension AppController {
             copyText: { [weak self] text in self?.copyText(text) },
             checkForUpdates: { [weak self] in self?.updateManager.checkForUpdates(manual: true) },
             installUpdate: { [weak self] in self?.installAvailableUpdate() },
+            skipUpdate: { [weak self] in self?.updateManager.skipAvailableVersion() },
+            clearSkippedUpdate: { [weak self] in self?.updateManager.clearSkippedVersion() },
             setAutoCheckUpdates: { [weak self] enabled in self?.updateManager.setAutoCheckEnabled(enabled) },
             setUpdateMirrorPrefix: { [weak self] prefix in self?.updateManager.setMirrorPrefix(prefix) },
             openReleasesPage: { [weak self] in self?.updateManager.openReleasesPage() },
@@ -319,6 +500,7 @@ extension AppController {
         let state = await MainActor.run { () -> ([DeviceChannel], BridgeHandle?) in
             self.preparedForAppUpdateExit = true
             self.terminationPending = true
+            self.updateManager.stopBackgroundScheduling()
             self.powerKeepAlive.release()
             self.performanceMonitorController?.shutdown()
             self.removeStatusItem()
