@@ -39,6 +39,9 @@ export const startMicCapture: (
 ) => boolean;
 export const stopMicCapture: () => boolean;
 export const setMicLocalMuted: (muted: boolean) => boolean;
+export const setMicMuted: (muted: boolean) => boolean;
+export const requestMicHotStandby: (enabled: boolean) => boolean;
+export const micRmsLevel: () => number;
 export const reportMicPermissionDenied: () => boolean;
 export const setPreferredCodec: (codec: string) => boolean;
 export const setPreferredRefreshHz: (refreshHz: number) => boolean;

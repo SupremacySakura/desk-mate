@@ -92,6 +92,14 @@ enum HidUsageKeyMap {
         case 0x50: return 123  // LeftArrow
         case 0x51: return 125  // DownArrow
         case 0x52: return 126  // UpArrow
+        case 0x68: return 105  // F13
+        case 0x69: return 107  // F14
+        case 0x6A: return 113  // F15
+        case 0x6B: return 106  // F16
+        case 0x6C: return 64   // F17
+        case 0x6D: return 79   // F18
+        case 0x6E: return 80   // F19
+        case 0x6F: return 90   // F20
         case 0xE0: return 59   // Left Control
         case 0xE1: return 56   // Left Shift
         case 0xE2: return 58   // Left Option

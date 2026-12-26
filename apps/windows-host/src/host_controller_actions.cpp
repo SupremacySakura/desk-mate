@@ -342,6 +342,24 @@ void HostController::set_audio_mute_host(bool muted) {
   sync_audio_capture();
 }
 
+void HostController::set_auto_switch_default_input_for_virtual_mic(
+    bool enabled) {
+  bool mic_active = false;
+  {
+    std::lock_guard lock(mutex_);
+    auto_switch_default_input_for_virtual_mic_ = enabled;
+    store_.prefs().auto_switch_default_input_for_virtual_mic = enabled;
+    store_.save();
+    mic_active = (active_mic_link_id_.load(std::memory_order_acquire) != 0) &&
+                 virtual_mic_.running();
+  }
+  std::string switch_log;
+  virtual_mic_.sync_default_input(mic_active, enabled, &switch_log);
+  if (!switch_log.empty()) {
+    append_log("[mic] " + switch_log);
+  }
+}
+
 void HostController::refresh_virtual_mic_driver() {
   const auto status = VirtualMicOutput::probe_vbcable();
   {
@@ -441,10 +459,22 @@ void HostController::toggle_link_mic(std::uint64_t link_id) {
     return;
   }
 
+  bool auto_switch = true;
+  {
+    std::lock_guard lock(mutex_);
+    auto_switch = auto_switch_default_input_for_virtual_mic_;
+  }
+
   active_mic_link_id_.store(link_id, std::memory_order_release);
   target->mic_enabled.store(true, std::memory_order_release);
   target->mic_muted.store(false, std::memory_order_release);
+  target->mic_permission_denied.store(false, std::memory_order_release);
   target->mic_rms_level.store(0.0F, std::memory_order_release);
+  std::string switch_log;
+  virtual_mic_.sync_default_input(true, auto_switch, &switch_log);
+  if (!switch_log.empty()) {
+    append_log("[mic] " + switch_log);
+  }
   deskmate::protocol::MicControlMessage start_msg{};
   start_msg.command = deskmate::protocol::MicControlCommand::Start;
   start_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;

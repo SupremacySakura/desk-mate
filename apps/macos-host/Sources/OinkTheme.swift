@@ -203,7 +203,7 @@ enum OinkSettingsSection: String, CaseIterable, Identifiable, Equatable {
         case .clipboard:
             return "剪贴板 同步 纯文本 双向 64KB"
         case .audio:
-            return "音频 扬声器 输出 静音 麦克风 虚拟麦克风 插件"
+            return "音频 扬声器 输出 静音 麦克风 虚拟麦克风 默认麦克风 自动切换 Vibe 插件"
         case .diagnostics:
             return "诊断 稳定性 性能窗 监测 延迟 帧率 丢包 复制 日志"
         case .system:

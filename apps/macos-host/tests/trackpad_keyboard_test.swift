@@ -130,6 +130,32 @@ struct TrackpadKeyboardTestMain {
         assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0x04) == 0, "HID A -> 0")
         assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0x28) == 36, "HID Enter -> 36")
         assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xE3) == 55, "HID LeftCmd -> 55")
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0x46) == 105, "HID PrintScreen -> 105")
+        // F13..F20 (USB HID Page 0x07 usages 0x68..0x6F)
+        let f13ToF20: [(UInt32, CGKeyCode, String)] = [
+            (0x68, 105, "F13"),
+            (0x69, 107, "F14"),
+            (0x6A, 113, "F15"),
+            (0x6B, 106, "F16"),
+            (0x6C, 64, "F17"),
+            (0x6D, 79, "F18"),
+            (0x6E, 80, "F19"),
+            (0x6F, 90, "F20"),
+        ]
+        for (usage, expected, name) in f13ToF20 {
+            assertTrue(
+                HidUsageKeyMap.cgKeyCode(forHidUsage: usage) == expected,
+                "HID \(name) (0x\(String(usage, radix: 16))) -> \(expected)"
+            )
+        }
+        // Right modifiers & Fn/Globe
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xE4) == 62, "HID RightCtrl -> 62")
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xE5) == 60, "HID RightShift -> 60")
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xE6) == 61, "HID RightOption -> 61")
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xE7) == 54, "HID RightCmd -> 54")
+        assertTrue(HidUsageKeyMap.modifierBit(forHidUsage: 0xE6) == HidUsageKeyMap.modAltMask, "HID RightOption modifierBit -> modAltMask")
+        assertTrue(HidUsageKeyMap.cgFlag(forModifierBit: HidUsageKeyMap.modifierBit(forHidUsage: 0xE6)) == .maskAlternate, "HID RightOption flag -> .maskAlternate")
+        assertTrue(HidUsageKeyMap.cgKeyCode(forHidUsage: 0xFF) == 63, "HID Fn/Globe -> 63")
 
         let sink = MockMacSink()
         let tp = QuartzTrackpadSurfaceState()

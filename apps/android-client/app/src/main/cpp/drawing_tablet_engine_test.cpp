@@ -930,6 +930,134 @@ void test_hevc444_discovery_and_three_tier_arbitration() {
   ::unlink(store_path.c_str());
 }
 
+void test_live_engine_mic_hot_standby_and_driver_fallback() {
+  int sv[2]{-1, -1};
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const int cflags = ::fcntl(sv[0], F_GETFL, 0);
+  CHECK(cflags >= 0);
+  CHECK(::fcntl(sv[0], F_SETFL, cflags | O_NONBLOCK) == 0);
+
+  NonBlockingSocketIo host_io(sv[1]);
+  deskmate::protocol::SteadyClock clock;
+  deskmate::protocol::HostSessionConfig host_cfg;
+  host_cfg.video_stream_id = 1;
+  host_cfg.accept_device_resolution = true;
+  host_cfg.capabilities.encoders = {deskmate::protocol::VideoEncoder::H264};
+  host_cfg.capabilities.pixel_formats = {deskmate::protocol::PixelFormat::Nv12};
+  host_cfg.capabilities.resolutions = {{1920, 1200, 60}};
+  host_cfg.host_capabilities = deskmate::protocol::HostCapabilities{
+      deskmate::protocol::HostOs::MacOS,
+      deskmate::protocol::TrackpadBackend::NativeVirtualHid,
+      static_cast<std::uint16_t>(deskmate::protocol::kInputCapHidKeyboard |
+                                 deskmate::protocol::kInputCapMicUplink |
+                                 deskmate::protocol::kInputCapTextInput)};
+
+  deskmate::protocol::HostSession host(host_io, clock, host_cfg);
+  host.start();
+
+  ANativeWindow fake_window;
+  deskmate::android::ClientEngine engine;
+  std::string start_err;
+  CHECK(engine.start(sv[0], &fake_window, 1920, 1200, 60, start_err));
+
+  bool sent_idr = false;
+  CHECK(pump_until(host, [&]() {
+    if (!sent_idr &&
+        host.state() == deskmate::protocol::SessionState::Streaming) {
+      const std::array<std::uint8_t, 8> idr{0x00, 0x00, 0x00, 0x01,
+                                            0x65, 0x88, 0x80, 0x20};
+      (void)host.send_video_frame(idr, 1000ULL, true);
+      sent_idr = true;
+    }
+    return host.state() == deskmate::protocol::SessionState::Streaming &&
+           engine.snapshot().state == "streaming";
+  }));
+
+  // 1) Hot-standby starts muted and sends Start + Mute immediately.
+  CHECK(engine.request_mic_hot_standby(true));
+  auto snap = engine.snapshot();
+  CHECK(snap.mic_hot_standby);
+  CHECK(snap.mic_muted);
+  CHECK(!snap.mic_driver_unavailable);
+  CHECK(!snap.mic_host_ack);
+
+  std::vector<deskmate::protocol::MicControlMessage> host_msgs;
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_mic_control_messages();
+    host_msgs.insert(host_msgs.end(), batch.begin(), batch.end());
+    return host_msgs.size() >= 2U;
+  }));
+  CHECK(host_msgs[0].command == deskmate::protocol::MicControlCommand::Start);
+  CHECK(host_msgs[0].sample_rate_hz == 48000U);
+  CHECK(host_msgs[0].channels == 1U);
+  CHECK(host_msgs[1].command == deskmate::protocol::MicControlCommand::Mute);
+
+  // While muted in hot-standby, uplink PCM is suppressed.
+  const std::array<std::uint8_t, 320> pcm{};
+  CHECK(!engine.send_uplink_mic_pcm(pcm.data(), pcm.size(), 48000, 1,
+                                    deskmate::protocol::kAudioFlagUplinkMic));
+
+  // 2) Host Ack sets mic_host_ack.
+  deskmate::protocol::MicControlMessage ack_msg{};
+  ack_msg.command = deskmate::protocol::MicControlCommand::StatusReport;
+  ack_msg.flags = deskmate::protocol::kMicControlFlagAck;
+  ack_msg.sample_rate_hz = 48000;
+  ack_msg.channels = 1;
+  CHECK(host.send_mic_control(ack_msg) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() { return engine.snapshot().mic_host_ack; }));
+
+  // 3) Unmute enables immediate uplink PCM and sends Unmute command.
+  CHECK(engine.set_mic_muted(false));
+  CHECK(!engine.snapshot().mic_muted);
+  CHECK(engine.send_uplink_mic_pcm(pcm.data(), pcm.size(), 48000, 1,
+                                   deskmate::protocol::kAudioFlagUplinkMic));
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_mic_control_messages();
+    host_msgs.insert(host_msgs.end(), batch.begin(), batch.end());
+    return !host.take_uplink_audio_frames().empty() &&
+           host_msgs.back().command ==
+               deskmate::protocol::MicControlCommand::Unmute;
+  }));
+
+  // 4) DriverUnavailable tears down hot-standby cleanly and mutes.
+  deskmate::protocol::MicControlMessage unavail_msg{};
+  unavail_msg.command = deskmate::protocol::MicControlCommand::StatusReport;
+  unavail_msg.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
+  unavail_msg.sample_rate_hz = 48000;
+  unavail_msg.channels = 1;
+  CHECK(host.send_mic_control(unavail_msg) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  CHECK(pump_until(host, [&]() {
+    const auto s = engine.snapshot();
+    return s.mic_driver_unavailable && !s.mic_host_ack && !s.mic_hot_standby &&
+           s.mic_muted;
+  }));
+  CHECK(!engine.send_uplink_mic_pcm(pcm.data(), pcm.size(), 48000, 1,
+                                    deskmate::protocol::kAudioFlagUplinkMic));
+
+  // 5) Re-enabling and then disabling hot-standby sends Stop.
+  CHECK(engine.request_mic_hot_standby(true));
+  CHECK(engine.request_mic_hot_standby(false));
+  CHECK(!engine.snapshot().mic_hot_standby);
+  CHECK(pump_until(host, [&]() {
+    auto batch = host.take_mic_control_messages();
+    host_msgs.insert(host_msgs.end(), batch.begin(), batch.end());
+    return !host_msgs.empty() &&
+           host_msgs.back().command ==
+               deskmate::protocol::MicControlCommand::Stop;
+  }));
+
+  engine.request_stop();
+  host_io.cancel();
+  ::shutdown(sv[0], SHUT_RDWR);
+  ::shutdown(sv[1], SHUT_RDWR);
+  engine.stop();
+  host.stop();
+  ::close(sv[0]);
+  ::close(sv[1]);
+}
+
 }  // namespace
 
 int main() {
@@ -938,6 +1066,7 @@ int main() {
   test_diagnostic_bitrate_separation_and_reset();
   test_live_engine_drawing_tablet_and_pen_flow();
   test_live_engine_mic_uplink_generation_gate();
+  test_live_engine_mic_hot_standby_and_driver_fallback();
   test_live_engine_text_input_fifo_and_teardown();
   test_hevc444_discovery_and_three_tier_arbitration();
   if (failures != 0) {

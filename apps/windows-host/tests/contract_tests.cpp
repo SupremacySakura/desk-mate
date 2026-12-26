@@ -5105,6 +5105,129 @@ void test_windows_virtual_mic_vbcable_match_and_ring_buffer() {
   CHECK(ring.available_frames() == 0U);
 }
 
+void test_windows_vibe_coding_f13_f20_and_default_input_guard() {
+  using namespace deskmate::windows;
+
+  // 1. F13-F20 (HID Page 0x07 0x68..0x6F) -> Windows Set-1 0x64..0x6B (non-extended).
+  for (std::uint32_t i = 0; i < 8; ++i) {
+    const auto sc = hid_usage_to_windows_scancode(0x68U + i);
+    CHECK(sc.scancode == static_cast<std::uint16_t>(0x64U + i));
+    CHECK(!sc.extended);
+  }
+  // Right Ctrl (0xE4), Right Alt (0xE6), Right Win (0xE7) -> extended Set-1 scan codes.
+  {
+    const auto rctrl = hid_usage_to_windows_scancode(0xE4U);
+    CHECK(rctrl.scancode == 0x1DU && rctrl.extended);
+    const auto ralt = hid_usage_to_windows_scancode(0xE6U);
+    CHECK(ralt.scancode == 0x38U && ralt.extended);
+    const auto rwin = hid_usage_to_windows_scancode(0xE7U);
+    CHECK(rwin.scancode == 0x5CU && rwin.extended);
+  }
+
+  // 2. VB-Cable Output capture endpoint friendly-name matcher.
+  CHECK(is_vbcable_output_name("CABLE Output (VB-Audio Virtual Cable)"));
+  CHECK(is_vbcable_output_name("cable output"));
+  CHECK(is_vbcable_output_name("VB-Audio Virtual Cable Output"));
+  CHECK(is_vbcable_output_name("VB-Audio Virtual Cable (Output)"));
+  CHECK(!is_vbcable_output_name("CABLE Input (VB-Audio Virtual Cable)"));
+  CHECK(!is_vbcable_output_name("VB-Audio Virtual Cable"));
+  CHECK(!is_vbcable_output_name("Microphone (Realtek Audio)"));
+  CHECK(!is_vbcable_output_name("Speakers (Realtek Audio)"));
+  CHECK(!is_vbcable_output_name(""));
+
+  // 3. DefaultInputAutoSwitchGuard lifecycle.
+  {
+    DefaultInputAutoSwitchGuard guard;
+    const std::string kRealtek = "{0.0.1.00000000}.{realtek}";
+    const std::string kHeadset = "{0.0.1.00000000}.{headset}";
+    const std::string kCable = "{0.0.1.00000000}.{cable}";
+
+    // Empty device IDs are safe no-ops.
+    CHECK(!guard.sync(true, true, "", kCable).has_value());
+    CHECK(!guard.sync(true, true, kRealtek, "").has_value());
+    CHECK(!guard.has_saved_default());
+
+    // Auto-switch disabled does not switch.
+    CHECK(!guard.sync(true, false, kRealtek, kCable).has_value());
+    CHECK(!guard.has_saved_default());
+
+    // Activate: saves previous default and switches to CABLE Output.
+    const auto sw = guard.sync(true, true, kRealtek, kCable);
+    CHECK(sw.has_value() && *sw == kCable);
+    CHECK(guard.has_saved_default());
+    CHECK(guard.previous_default_id() == kRealtek);
+
+    // Steady active: no redundant switch.
+    CHECK(!guard.sync(true, true, kCable, kCable).has_value());
+    CHECK(guard.previous_default_id() == kRealtek);
+
+    // Deactivate: restores previous default when still on virtual mic.
+    const auto rest = guard.sync(false, true, kCable, kCable);
+    CHECK(rest.has_value() && *rest == kRealtek);
+    CHECK(!guard.has_saved_default());
+
+    // Toggle off while active restores previous default; toggle back on switches again.
+    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
+    CHECK(guard.sync(true, false, kCable, kCable) == kRealtek);
+    CHECK(!guard.has_saved_default());
+    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
+
+    // Shutdown/sleep force_restore restores previous default.
+    CHECK(guard.force_restore(kCable, kCable) == kRealtek);
+    CHECK(!guard.has_saved_default());
+
+    // Manual user override mid-session (detected during active sync): do not fight user.
+    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
+    CHECK(!guard.sync(true, true, kHeadset, kCable).has_value());
+    CHECK(!guard.has_saved_default());
+    CHECK(!guard.sync(false, true, kHeadset, kCable).has_value());
+
+    // Manual user override mid-session (detected on deactivate/force_restore): do not overwrite.
+    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
+    CHECK(!guard.force_restore(kHeadset, kCable).has_value());
+    CHECK(!guard.has_saved_default());
+
+    // Starting when user already selected CABLE Output leaves it alone on stop.
+    CHECK(!guard.sync(true, true, kCable, kCable).has_value());
+    CHECK(!guard.has_saved_default());
+    CHECK(!guard.sync(false, true, kCable, kCable).has_value());
+  }
+
+  // 4. Settings persistence round-trip & legacy default `true`.
+#ifdef _WIN32
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_autoswitch_mic_test.json")
+          .string();
+#else
+  const std::string tmp = "/tmp/deskmate_autoswitch_mic_test.json";
+#endif
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+
+  // Legacy config omitting the key defaults to true.
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << R"({"audio_mute_host": false})";
+  }
+  {
+    SettingsStore legacy(tmp);
+    CHECK(legacy.prefs().auto_switch_default_input_for_virtual_mic);
+    legacy.prefs().auto_switch_default_input_for_virtual_mic = false;
+    CHECK(legacy.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(!reloaded.prefs().auto_switch_default_input_for_virtual_mic);
+    reloaded.prefs().auto_switch_default_input_for_virtual_mic = true;
+    CHECK(reloaded.save());
+  }
+  {
+    SettingsStore reloaded2(tmp);
+    CHECK(reloaded2.prefs().auto_switch_default_input_for_virtual_mic);
+  }
+  std::filesystem::remove(tmp, ec);
+}
+
 std::uint16_t float_to_fp16_bits_for_test(float value) {
   std::uint32_t bits = 0;
   std::memcpy(&bits, &value, sizeof(bits));
@@ -16039,6 +16162,7 @@ int main(int argc, char** argv) {
   test_windows_display_placement_persistence_and_resolution();
   test_windows_auto_connect_policy_and_settings_persistence();
   test_windows_virtual_mic_vbcable_match_and_ring_buffer();
+  test_windows_vibe_coding_f13_f20_and_default_input_guard();
   test_pq_oetf_eotf_roundtrip_and_clamping();
   test_scrgb_fp16_to_p010_bt2020_pq_accuracy();
   test_r10g10b10a2_and_sdr10_to_p010_accuracy();

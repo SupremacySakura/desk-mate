@@ -71,6 +71,7 @@ class HostController {
   void handle_remote_clipboard_text(const std::string& utf8);
   void set_audio_device_enabled(const std::string& device_id, bool enabled);
   void set_audio_mute_host(bool muted);
+  void set_auto_switch_default_input_for_virtual_mic(bool enabled);
   void toggle_link_mic(std::uint64_t link_id);
   void refresh_virtual_mic_driver();
   void set_touch_input_mode(TouchInputMode mode);
@@ -321,6 +322,7 @@ class HostController {
     std::atomic<bool> wakeup{false};
     std::atomic<bool> mic_enabled{false};
     std::atomic<bool> mic_muted{false};
+    std::atomic<bool> mic_permission_denied{false};
     std::atomic<float> mic_rms_level{0.0F};
 
     std::atomic<bool> stop_requested{false};
@@ -466,6 +468,7 @@ class HostController {
   bool vbcable_installed_{false};
   std::string vbcable_device_name_;
   std::string vbcable_status_detail_;
+  bool auto_switch_default_input_for_virtual_mic_{true};
   TouchBarCoordinator touch_bar_;
   TouchInputMode touch_mode_{TouchInputMode::CompatibleGestures};
   std::atomic<TouchInputMode> touch_mode_atomic_{

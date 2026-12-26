@@ -229,6 +229,8 @@ fi
 "$BUILD/harmonyos-lan-video-recovery-tests"
 echo "==> HarmonyOS real ArkTS DisplayRecoveryWatchdog.ets tests"
 python3 "$ROOT/apps/harmonyos-client/tests/run_display_recovery_watchdog_arkts_test.py"
+echo "==> HarmonyOS real ArkTS VibeCodingModel/VibePttController tests"
+python3 "$ROOT/apps/harmonyos-client/tests/run_vibe_coding_arkts_test.py"
 "$BUILD/android-qr-decoder-tests"
 
 echo "all platform test suites passed"

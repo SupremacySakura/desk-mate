@@ -148,6 +148,10 @@ final class NativeBridge {
     static native boolean setMicCaptureGate(long handle, boolean active,
                                             long sessionGen, long requestGen);
 
+    static native boolean requestMicHotStandby(long handle, boolean enabled);
+
+    static native boolean setMicMuted(long handle, boolean muted);
+
     static native boolean sendUplinkMicPcm(long handle, byte[] pcmBytes,
                                            int length, int sampleRateHz,
                                            int channels, int flags);

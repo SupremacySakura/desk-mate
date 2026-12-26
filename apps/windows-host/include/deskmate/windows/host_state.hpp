@@ -81,6 +81,7 @@ struct HostPreferences {
   std::string preferred_monitor_name;
   std::set<std::string> audio_target_device_ids;
   bool audio_mute_host{false};
+  bool auto_switch_default_input_for_virtual_mic{true};
   bool lan_service_enabled{true};
   std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
   std::string lan_transport_preference{"usb_first"};
@@ -481,6 +482,7 @@ struct HostUiState {
   bool vbcable_installed{false};
   std::string vbcable_device_name;
   std::string vbcable_status_detail;
+  bool auto_switch_default_input_for_virtual_mic{true};
   bool can_retry{false};
   std::string fault_kind{"none"};
   std::string fault_title;

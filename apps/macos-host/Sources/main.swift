@@ -134,6 +134,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var audioError: String? = nil
     var virtualMicBusy = false
     var virtualMicStatusMessage: String? = nil
+    var autoSwitchDefaultInputForVirtualMic = true
+    var defaultInputAutoSwitchGuard = DefaultInputAutoSwitchGuard()
     var audioPipeline: AudioCapturePipeline?
     var audioRetryAfterUptime: TimeInterval = 0
     let audioRoutingLock = NSLock()
@@ -170,6 +172,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let clipboardSyncPreference = "clipboardSyncEnabled"
     static let audioTargetsPreference = "audioTargetDeviceIDs"
     static let audioMuteHostPreference = "audioMuteHost"
+    static let autoSwitchDefaultInputPreference = "autoSwitchDefaultInputForVirtualMic"
     static let touchModePreference = "touchInputMode"
     static let autoStartPreference = "autoStartService"
     static let autoConnectOnPlugPreference = "autoConnectOnPlug"
@@ -255,6 +258,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if UserDefaults.standard.object(forKey: Self.audioMuteHostPreference) != nil {
             self.audioMuteHost = UserDefaults.standard.bool(forKey: Self.audioMuteHostPreference)
+        }
+        if UserDefaults.standard.object(forKey: Self.autoSwitchDefaultInputPreference) != nil {
+            self.autoSwitchDefaultInputForVirtualMic = UserDefaults.standard.bool(forKey: Self.autoSwitchDefaultInputPreference)
+        } else {
+            self.autoSwitchDefaultInputForVirtualMic = true
         }
         if let rawMode = UserDefaults.standard.string(forKey: Self.touchModePreference),
            let parsedMode = TouchInputMode(rawValue: rawMode) {
@@ -771,6 +779,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if event == DM_HOST_EVENT_WILL_SLEEP {
             windowSnapback.cancelAllPendingRestores()
             stopAudioCapture()
+            forceRestoreDefaultInputForVirtualMic()
             ClipboardSyncCoordinator.shared.stop()
             clipboardToastDismissWorkItem?.cancel()
             clipboardToastDismissWorkItem = nil
@@ -856,6 +865,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateManager.stopBackgroundScheduling()
         performanceMonitorController?.shutdown()
         powerKeepAlive.release()
+        forceRestoreDefaultInputForVirtualMic()
         removeStatusItem()
         TouchBarCoordinator.shared.reset()
         ClipboardSyncCoordinator.shared.stop()

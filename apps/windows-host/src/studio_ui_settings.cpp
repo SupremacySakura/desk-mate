@@ -849,7 +849,7 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
   }
   const bool has_err = !state_.audio_error.empty();
   const float top = y;
-  const float card_h = 56.0F + 56.0F + 56.0F + (has_err ? 36.0F : 0.0F);
+  const float card_h = 56.0F + 56.0F + 56.0F + 56.0F + (has_err ? 36.0F : 0.0F);
   t.fill_round(D2D1::RectF(x, top, x + w, top + card_h), 16.0F, p.card);
 
   t.draw_text("音频输出状态",
@@ -911,6 +911,16 @@ float StudioWindowController::draw_settings_audio(const RenderTarget& t,
       },
       94.0F);
   y += 56.0F;
+  t.line(x, y, x + w, y, p.line, 1.0F);
+
+  y = draw_toggle_row(
+      t, x, y, w, "自动切换系统默认麦克风",
+      "开启虚拟麦克风时自动设为 CABLE Output，结束或断开后自动恢复。",
+      state_.auto_switch_default_input_for_virtual_mic, [this] {
+        controller_.set_auto_switch_default_input_for_virtual_mic(
+            !state_.auto_switch_default_input_for_virtual_mic);
+        refresh_now();
+      });
 
   if (has_err) {
     t.line(x, y, x + w, y, p.line, 1.0F);

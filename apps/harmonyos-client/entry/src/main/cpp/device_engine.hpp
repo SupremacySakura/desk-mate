@@ -78,6 +78,12 @@ public:
                          std::optional<bool> aec_enabled_override = std::nullopt);
     bool StopMicCapture();
     bool SetMicLocalMuted(bool muted);
+    bool SetMicMuted(bool muted);
+    bool RequestMicHotStandby(bool enabled);
+    float MicRmsLevel() const noexcept
+    {
+        return mic_rms_level_.load(std::memory_order_acquire);
+    }
     bool ReportMicPermissionDenied();
     bool SendTouchBarSubscribe(std::uint16_t feature_mask, std::uint8_t flags,
                                std::uint8_t spectrum_hz,
@@ -199,6 +205,10 @@ private:
     std::atomic<bool> audio_is_lan_{false};
     MicCaptureState mic_{};
     std::atomic<bool> mic_aec_enabled_{true};
+    std::atomic<float> mic_rms_level_{0.0f};
+    std::atomic<bool> mic_vibe_standby_{false};
+    std::atomic<bool> mic_driver_unavailable_{false};
+    std::atomic<bool> mic_host_ack_{false};
     std::atomic<bool> has_pending_mic_uplink_{false};
     std::atomic<bool> has_pending_mic_control_{false};
     std::optional<protocol::StreamProfile> pending_profile_;

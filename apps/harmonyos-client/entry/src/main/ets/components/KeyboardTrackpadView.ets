@@ -52,10 +52,18 @@ import { TouchBarModifierBridge, TouchBarPanel } from './TouchBarPanel';
 import { KeyboardPalmClock } from '../deskmate/KeyboardFeedback';
 import { KeyboardPanel } from './KeyboardPanel';
 import { TrackpadPanel } from './TrackpadPanel';
+import {
+  createDefaultVibeCodingConfig,
+  parseVibeCodingConfigJson,
+  serializeVibeCodingConfig,
+  VibeCodingConfig
+} from '../deskmate/VibeCodingModel';
+import { VibeCodingPanel } from './VibeCodingPanel';
+import { VibeCodingEditorModal } from './VibeCodingEditorModal';
 
 export { KeyboardPalmClock } from '../deskmate/KeyboardFeedback';
 
-type PeripheralLayoutMode = 'split' | 'keyboard' | 'trackpad';
+export type PeripheralLayoutMode = 'split' | 'keyboard' | 'trackpad' | 'vibe';
 
 interface PeripheralLayoutOption {
   id: PeripheralLayoutMode;
@@ -65,12 +73,14 @@ interface PeripheralLayoutOption {
 const PERIPHERAL_LAYOUT_OPTIONS: Array<PeripheralLayoutOption> = [
   { id: 'split', label: '键鼠' },
   { id: 'keyboard', label: '键盘' },
-  { id: 'trackpad', label: '触控' }
+  { id: 'trackpad', label: '触控' },
+  { id: 'vibe', label: 'Vibe' }
 ];
 
 const PHONE_PERIPHERAL_LAYOUT_OPTIONS: Array<PeripheralLayoutOption> = [
   { id: 'keyboard', label: '键盘' },
-  { id: 'trackpad', label: '触控' }
+  { id: 'trackpad', label: '触控' },
+  { id: 'vibe', label: 'Vibe' }
 ];
 
 @Component
@@ -95,6 +105,10 @@ export struct KeyboardTrackpadView {
   @Prop reconnectToken: number = 0;
   @Prop @Watch('onTouchBarConfigJsonChanged') touchBarConfigJson: string = '';
   @Prop @Watch('onTouchBarRecentAppsJsonChanged') touchBarRecentAppsJson: string = '[]';
+  @Prop @Watch('onVibeConfigJsonChanged') vibeConfigJson: string = '';
+  @Prop micDriverUnavailable: boolean = false;
+  @Prop micHostAck: boolean = false;
+  @Prop micActive: boolean = false;
   @Prop @Watch('onExternalReleaseModifiers') releaseModifiersToken: number = 0;
   @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
@@ -112,6 +126,9 @@ export struct KeyboardTrackpadView {
   onTouchBarConfigChanged: (json: string) => void = () => {};
   onTouchBarRecentAppsChanged: (json: string) => void = () => {};
   onTouchBarClipboardTextSent: (text: string) => void = () => {};
+  onVibeConfigChanged: (json: string) => void = () => {};
+  onRequestVibeMicStandby: (enabled: boolean) => void = () => {};
+  onLayoutModeChanged: (mode: string) => void = () => {};
   onModalOpenChanged: (open: boolean) => void = () => {};
 
   @State private osLayout: KeyboardOsLayout = 'macos';
@@ -128,17 +145,64 @@ export struct KeyboardTrackpadView {
   @State private foregroundAppId: string = '';
   @State private foregroundAppName: string = '';
   @State private localReleaseModifiersToken: number = 0;
+  @State private vibeConfig: VibeCodingConfig = createDefaultVibeCodingConfig();
+  @State private vibeEditorOpen: boolean = false;
+  @State private vibeEditorProfileId: string = 'cli_agent';
+  @State private vibeAbortToken: number = 0;
 
   private readonly palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   private readonly modifierBridge: TouchBarModifierBridge = new TouchBarModifierBridge();
   private lastSyncedConfigJson: string = '';
   private lastSyncedRecentAppsJson: string = '';
+  private lastSyncedVibeConfigJson: string = '';
+  private vibeMicStandbyRequested: boolean = false;
 
   aboutToAppear(): void {
     this.syncDefaultOsLayout();
     this.onDeviceFormChanged();
     this.onTouchBarConfigJsonChanged();
     this.onTouchBarRecentAppsJsonChanged();
+    this.onVibeConfigJsonChanged();
+    this.onLayoutModeChanged(this.layoutMode);
+  }
+
+  private onVibeConfigJsonChanged(): void {
+    if (this.vibeConfigJson === this.lastSyncedVibeConfigJson && this.lastSyncedVibeConfigJson.length > 0) {
+      return;
+    }
+    this.vibeConfig = parseVibeCodingConfigJson(this.vibeConfigJson);
+    this.lastSyncedVibeConfigJson = this.vibeConfigJson;
+    this.syncVibeMicStandby();
+  }
+
+  private handleVibeConfigChange(next: VibeCodingConfig): void {
+    this.vibeConfig = next;
+    const json: string = serializeVibeCodingConfig(next);
+    this.lastSyncedVibeConfigJson = json;
+    this.onVibeConfigChanged(json);
+    this.syncVibeMicStandby();
+  }
+
+  private syncVibeMicStandby(): void {
+    const shouldStandby: boolean = this.layoutMode === 'vibe' && this.vibeConfig.phoneMicEnabled;
+    if (shouldStandby !== this.vibeMicStandbyRequested) {
+      this.vibeMicStandbyRequested = shouldStandby;
+      this.onRequestVibeMicStandby(shouldStandby);
+    }
+  }
+
+  private openVibeEditor(profileId: string): void {
+    this.vibeAbortToken += 1;
+    this.emitSafetyReleaseAll();
+    this.tuningPanelExpanded = false;
+    this.vibeEditorProfileId = profileId;
+    this.vibeEditorOpen = true;
+    this.onModalOpenChanged(true);
+  }
+
+  private closeVibeEditor(): void {
+    this.vibeEditorOpen = false;
+    this.onModalOpenChanged(false);
   }
 
   private onTouchBarConfigJsonChanged(): void {
@@ -159,11 +223,15 @@ export struct KeyboardTrackpadView {
 
   private onExternalReleaseModifiers(): void {
     this.localReleaseModifiersToken += 1;
+    this.vibeAbortToken += 1;
   }
 
   private onDismissModalTokenChanged(): void {
     if (this.touchBarEditorOpen) {
       this.closeTouchBarEditor();
+    }
+    if (this.vibeEditorOpen) {
+      this.closeVibeEditor();
     }
   }
 
@@ -204,9 +272,18 @@ export struct KeyboardTrackpadView {
   }
 
   aboutToDisappear(): void {
+    this.vibeAbortToken += 1;
+    if (this.vibeMicStandbyRequested) {
+      this.vibeMicStandbyRequested = false;
+      this.onRequestVibeMicStandby(false);
+    }
     this.emitSafetyReleaseAll();
     if (this.touchBarEditorOpen) {
       this.touchBarEditorOpen = false;
+      this.onModalOpenChanged(false);
+    }
+    if (this.vibeEditorOpen) {
+      this.vibeEditorOpen = false;
       this.onModalOpenChanged(false);
     }
   }
@@ -283,9 +360,13 @@ export struct KeyboardTrackpadView {
     if (nextMode === this.layoutMode) {
       return;
     }
+    const leavingVibe: boolean = this.layoutMode === 'vibe' && nextMode !== 'vibe';
+    if (leavingVibe) {
+      this.vibeAbortToken += 1;
+    }
     this.localReleaseModifiersToken += 1;
     native.sendInput(KEY_KIND, 0, HID_FLAG_RELEASE_ALL, 0, 0, 0, 0, 0);
-    if (nextMode === 'keyboard') {
+    if (nextMode === 'keyboard' || nextMode === 'vibe') {
       native.sendInput(TP_KIND_CANCEL, 0, TP_FLAG_SURFACE, 0, 0, 0, 0, 0);
     }
     this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.30, 1.0), () => {
@@ -296,6 +377,8 @@ export struct KeyboardTrackpadView {
         this.touchBarExpanded = false;
       }
     });
+    this.onLayoutModeChanged(nextMode);
+    this.syncVibeMicStandby();
   }
 
   @Builder
@@ -564,36 +647,38 @@ export struct KeyboardTrackpadView {
         this.onReturnHome();
       })
 
-      Row({ space: 6 }) {
-        Row()
-          .width(6.5)
-          .height(6.5)
-          .borderRadius(3.25)
-          .backgroundColor(this.reconnectState === 'failed'
-            ? this.theme().danger
-            : (this.reconnectState === 'reconnecting'
-              ? this.theme().unpaired
-              : this.theme().online))
-          .shadow({ radius: 5, color: this.reconnectState === 'failed'
-            ? hexWithAlpha(this.theme().danger, 0x66)
-            : (this.reconnectState === 'reconnecting'
-              ? hexWithAlpha(this.theme().unpaired, 0x66)
-              : hexWithAlpha(this.theme().online, 0x66)), offsetX: 0, offsetY: 0 })
-        Text(this.isPhone ? hostOsDisplayName(this.hostOs) : `${this.hostName} · ${trackpadBackendLabel(this.trackpadBackend)}`)
-          .fontSize(this.isPhone ? 11 : 11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (!(this.isPhone && this.layoutMode === 'vibe')) {
+        Row({ space: 6 }) {
+          Row()
+            .width(6.5)
+            .height(6.5)
+            .borderRadius(3.25)
+            .backgroundColor(this.reconnectState === 'failed'
+              ? this.theme().danger
+              : (this.reconnectState === 'reconnecting'
+                ? this.theme().unpaired
+                : this.theme().online))
+            .shadow({ radius: 5, color: this.reconnectState === 'failed'
+              ? hexWithAlpha(this.theme().danger, 0x66)
+              : (this.reconnectState === 'reconnecting'
+                ? hexWithAlpha(this.theme().unpaired, 0x66)
+                : hexWithAlpha(this.theme().online, 0x66)), offsetX: 0, offsetY: 0 })
+          Text(this.isPhone ? hostOsDisplayName(this.hostOs) : `${this.hostName} · ${trackpadBackendLabel(this.trackpadBackend)}`)
+            .fontSize(this.isPhone ? 11 : 11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .height(this.isPhone ? 30 : 34)
+        .padding({ left: 10, right: 11 })
+        .backgroundColor(this.theme().card)
+        .border({ width: 0.8, color: this.theme().border })
+        .borderRadius(this.isPhone ? 9 : 10)
+        .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
+        .constraintSize({ maxWidth: this.isPhone ? 96 : 240 })
+        .flexShrink(0)
       }
-      .height(this.isPhone ? 30 : 34)
-      .padding({ left: 10, right: 11 })
-      .backgroundColor(this.theme().card)
-      .border({ width: 0.8, color: this.theme().border })
-      .borderRadius(this.isPhone ? 9 : 10)
-      .shadow({ radius: 5, color: '#0C000000', offsetX: 0, offsetY: 1 })
-      .constraintSize({ maxWidth: this.isPhone ? 96 : 240 })
-      .flexShrink(0)
 
       Blank()
 
@@ -687,9 +772,9 @@ export struct KeyboardTrackpadView {
         .onClick(() => this.toggleTuningPanel())
       }
 
-      Button('切回副屏', { type: ButtonType.Normal })
+      Button(this.isPhone && this.layoutMode === 'vibe' ? '副屏' : '切回副屏', { type: ButtonType.Normal })
         .height(this.isPhone ? 30 : 34)
-        .padding({ left: this.isPhone ? 10 : 12, right: this.isPhone ? 10 : 12 })
+        .padding({ left: this.isPhone ? 9 : 12, right: this.isPhone ? 9 : 12 })
         .fontSize(this.isPhone ? 11.5 : 12)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.theme().onPrimary)
@@ -785,40 +870,69 @@ export struct KeyboardTrackpadView {
           this.tuningDrawer()
         }
 
-        TouchBarPanel({
-          osLayout: this.osLayout,
-          isPhone: this.isPhone,
-          keyboardHaptics: this.keyboardHaptics,
-          fnActive: this.fnActive,
-          expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
-          reconnectToken: this.reconnectToken,
-          config: this.touchBarConfig,
-          recentApps: this.touchBarRecentApps,
-          releaseModifiersToken: this.localReleaseModifiersToken,
-          modifierBridge: this.modifierBridge,
-          onTouchBarActivity: () => {
-            this.palmClock.lastKeyDownAtMs = Date.now();
-          },
-          onRequestOpenEditor: (sceneId: string) => {
-            this.openTouchBarEditor(sceneId);
-          },
-          onClipboardTextSent: (text: string) => {
-            this.onTouchBarClipboardTextSent(text);
-          },
-          onRecentAppsChanged: (next: Array<TouchBarRecentApp>) => {
-            this.handleTouchBarRecentAppsChange(next);
-          },
-          onActiveSceneChanged: (sceneId: string, sceneName: string) => {
-            this.activeSceneId = sceneId;
-            this.activeSceneName = sceneName;
-          },
-          onForegroundAppChanged: (appId: string, appName: string) => {
-            this.foregroundAppId = appId;
-            this.foregroundAppName = appName;
-          }
-        })
+        Column() {
+          TouchBarPanel({
+            osLayout: this.osLayout,
+            isPhone: this.isPhone,
+            keyboardHaptics: this.keyboardHaptics,
+            fnActive: this.fnActive,
+            expandedDeck: this.layoutMode === 'keyboard' && this.touchBarExpanded,
+            reconnectToken: this.reconnectToken,
+            config: this.touchBarConfig,
+            recentApps: this.touchBarRecentApps,
+            releaseModifiersToken: this.localReleaseModifiersToken,
+            modifierBridge: this.modifierBridge,
+            onTouchBarActivity: () => {
+              this.palmClock.lastKeyDownAtMs = Date.now();
+            },
+            onRequestOpenEditor: (sceneId: string) => {
+              this.openTouchBarEditor(sceneId);
+            },
+            onClipboardTextSent: (text: string) => {
+              this.onTouchBarClipboardTextSent(text);
+            },
+            onRecentAppsChanged: (next: Array<TouchBarRecentApp>) => {
+              this.handleTouchBarRecentAppsChange(next);
+            },
+            onActiveSceneChanged: (sceneId: string, sceneName: string) => {
+              this.activeSceneId = sceneId;
+              this.activeSceneName = sceneName;
+            },
+            onForegroundAppChanged: (appId: string, appName: string) => {
+              this.foregroundAppId = appId;
+              this.foregroundAppName = appName;
+            }
+          })
+        }
+        .width('100%')
+        .visibility(this.layoutMode === 'vibe' ? Visibility.None : Visibility.Visible)
 
-        if (this.layoutMode === 'keyboard' || (this.isPhone && this.layoutMode === 'split')) {
+        if (this.layoutMode === 'vibe') {
+          Column() {
+            VibeCodingPanel({
+              isPhone: this.isPhone,
+              osLayout: this.osLayout,
+              keyboardHaptics: this.keyboardHaptics,
+              foregroundAppId: this.foregroundAppId,
+              foregroundAppName: this.foregroundAppName,
+              micDriverUnavailable: this.micDriverUnavailable,
+              micHostAck: this.micHostAck,
+              micActive: this.micActive,
+              config: this.vibeConfig,
+              abortToken: this.vibeAbortToken,
+              onOpenEditor: (profileId: string) => {
+                this.openVibeEditor(profileId);
+              },
+              onSelectProfileId: (profileId: string) => {
+                const next: VibeCodingConfig = parseVibeCodingConfigJson(serializeVibeCodingConfig(this.vibeConfig));
+                next.activeProfileId = profileId;
+                this.handleVibeConfigChange(next);
+              }
+            })
+          }
+          .width('100%')
+          .layoutWeight(1)
+        } else if (this.layoutMode === 'keyboard' || (this.isPhone && this.layoutMode === 'split')) {
           if (!this.isPhone) {
             Column()
               .width('100%')
@@ -926,6 +1040,23 @@ export struct KeyboardTrackpadView {
           },
           onClose: () => {
             this.closeTouchBarEditor();
+          }
+        })
+      }
+
+      if (this.vibeEditorOpen) {
+        VibeCodingEditorModal({
+          config: this.vibeConfig,
+          osLayout: this.osLayout,
+          isPhone: this.isPhone,
+          initialProfileId: this.vibeEditorProfileId,
+          foregroundAppId: this.foregroundAppId,
+          foregroundAppName: this.foregroundAppName,
+          onChangeConfig: (next: VibeCodingConfig) => {
+            this.handleVibeConfigChange(next);
+          },
+          onClose: () => {
+            this.closeVibeEditor();
           }
         })
       }

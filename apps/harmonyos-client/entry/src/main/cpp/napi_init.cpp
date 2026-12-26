@@ -980,6 +980,43 @@ napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
         env, deskmate::device::DeviceEngine::Instance().SetMicLocalMuted(muted));
 }
 
+napi_value SetMicMuted(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool muted = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &muted) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().SetMicMuted(muted));
+}
+
+napi_value RequestMicHotStandby(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    bool enabled = false;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 1 || napi_get_value_bool(env, argv[0], &enabled) != napi_ok) {
+        return Boolean(env, false);
+    }
+    return Boolean(
+        env, deskmate::device::DeviceEngine::Instance().RequestMicHotStandby(enabled));
+}
+
+napi_value MicRmsLevel(napi_env env, napi_callback_info)
+{
+    napi_value result = nullptr;
+    const double level = static_cast<double>(
+        deskmate::device::DeviceEngine::Instance().MicRmsLevel());
+    if (napi_create_double(env, level, &result) != napi_ok) {
+        return nullptr;
+    }
+    return result;
+}
+
 napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
 {
     return Boolean(
@@ -1656,6 +1693,12 @@ napi_value Init(napi_env env, napi_value exports)
         {"stopMicCapture", nullptr, StopMicCapture, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"setMicLocalMuted", nullptr, SetMicLocalMuted, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"setMicMuted", nullptr, SetMicMuted, nullptr, nullptr, nullptr,
+         napi_default, nullptr},
+        {"requestMicHotStandby", nullptr, RequestMicHotStandby, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"micRmsLevel", nullptr, MicRmsLevel, nullptr, nullptr, nullptr,
          napi_default, nullptr},
         {"reportMicPermissionDenied", nullptr, ReportMicPermissionDenied, nullptr,
          nullptr, nullptr, napi_default, nullptr},

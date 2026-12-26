@@ -297,11 +297,157 @@ private func testFailurePathsNeverSwallowErrorsOrRestartCoreAudio() {
   print("PASS VirtualMicManager failure paths return non-zero and never restart coreaudiod")
 }
 
+private func testDefaultInputAutoSwitchGuard() {
+  let builtInMic: UInt32 = 42
+  let virtualMic: UInt32 = 99
+  let airPods: UInt32 = 77
+
+  // 1. Activate -> saves previous default and returns virtual mic ID; idempotent while active.
+  var guardState = DefaultInputAutoSwitchGuard()
+  let switchTarget = guardState.sync(
+    virtualMicActive: true,
+    autoSwitchEnabled: true,
+    currentDefaultInputID: builtInMic,
+    virtualMicDeviceID: virtualMic
+  )
+  check(switchTarget == virtualMic, "Activating virtual mic must switch default input to virtual mic")
+  check(guardState.switchedToVirtualMic, "Guard must record switchedToVirtualMic = true")
+  check(guardState.savedPreviousInputDeviceID == builtInMic, "Guard must save previous default input ID")
+  let repeatActive = guardState.sync(
+    virtualMicActive: true,
+    autoSwitchEnabled: true,
+    currentDefaultInputID: virtualMic,
+    virtualMicDeviceID: virtualMic
+  )
+  check(repeatActive == nil, "Repeated sync while already switched must be a no-op")
+  check(guardState.savedPreviousInputDeviceID == builtInMic, "Saved previous ID must not be overwritten")
+
+  // 2. Deactivate while still on virtual mic -> restores saved default.
+  let restoreTarget = guardState.sync(
+    virtualMicActive: false,
+    autoSwitchEnabled: true,
+    currentDefaultInputID: virtualMic,
+    virtualMicDeviceID: virtualMic
+  )
+  check(restoreTarget == builtInMic, "Deactivating virtual mic must restore previous default input")
+  check(!guardState.switchedToVirtualMic && guardState.savedPreviousInputDeviceID == nil,
+        "Guard must clear saved state after restore")
+
+  // 3. User manually switched to AirPods mid-session -> deactivate must NOT clobber AirPods.
+  let switchTarget2 = guardState.sync(
+    virtualMicActive: true,
+    autoSwitchEnabled: true,
+    currentDefaultInputID: builtInMic,
+    virtualMicDeviceID: virtualMic
+  )
+  check(switchTarget2 == virtualMic, "Second activation must switch again")
+  let noClobber = guardState.sync(
+    virtualMicActive: false,
+    autoSwitchEnabled: true,
+    currentDefaultInputID: airPods,
+    virtualMicDeviceID: virtualMic
+  )
+  check(noClobber == nil, "Must not yank user off manually selected AirPods on deactivate")
+  check(!guardState.switchedToVirtualMic && guardState.savedPreviousInputDeviceID == nil,
+        "Guard must still clear tracking state after manual override")
+
+  // 4. Disabling toggle while active -> restores previous default immediately.
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: builtInMic,
+      virtualMicDeviceID: virtualMic
+    ) == virtualMic,
+    "Activation before toggle-off check must switch"
+  )
+  let restoreOnToggleOff = guardState.sync(
+    virtualMicActive: true,
+    autoSwitchEnabled: false,
+    currentDefaultInputID: virtualMic,
+    virtualMicDeviceID: virtualMic
+  )
+  check(restoreOnToggleOff == builtInMic, "Disabling auto-switch while active must restore previous default")
+
+  // 5. Force restore on sleep/shutdown (with virtual mic present, manually changed, or unloaded).
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: builtInMic,
+      virtualMicDeviceID: virtualMic
+    ) == virtualMic,
+    "Activation before forceRestore check must switch"
+  )
+  check(
+    guardState.forceRestoreIfSwitched(currentDefaultInputID: virtualMic, virtualMicDeviceID: virtualMic) == builtInMic,
+    "forceRestoreIfSwitched must restore previous default when still on virtual mic"
+  )
+  check(
+    guardState.forceRestoreIfSwitched(currentDefaultInputID: virtualMic, virtualMicDeviceID: virtualMic) == nil,
+    "forceRestoreIfSwitched must be idempotent"
+  )
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: builtInMic,
+      virtualMicDeviceID: virtualMic
+    ) == virtualMic,
+    "Activation before manual-override forceRestore check must switch"
+  )
+  check(
+    guardState.forceRestoreIfSwitched(currentDefaultInputID: airPods, virtualMicDeviceID: virtualMic) == nil,
+    "forceRestoreIfSwitched must not clobber user's manual selection"
+  )
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: builtInMic,
+      virtualMicDeviceID: virtualMic
+    ) == virtualMic,
+    "Activation before missing-driver forceRestore check must switch"
+  )
+  check(
+    guardState.forceRestoreIfSwitched(currentDefaultInputID: 0, virtualMicDeviceID: nil) == builtInMic,
+    "forceRestoreIfSwitched must restore saved device if virtual mic device disappeared"
+  )
+
+  // 6. Missing virtual mic device -> safe no-op without arming guard.
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: builtInMic,
+      virtualMicDeviceID: nil
+    ) == nil,
+    "Missing virtual mic device must safely no-op"
+  )
+  check(!guardState.switchedToVirtualMic && guardState.savedPreviousInputDeviceID == nil,
+        "Missing virtual mic device must not arm guard")
+
+  // 7. Already using virtual mic before activation -> do not arm guard.
+  check(
+    guardState.sync(
+      virtualMicActive: true,
+      autoSwitchEnabled: true,
+      currentDefaultInputID: virtualMic,
+      virtualMicDeviceID: virtualMic
+    ) == nil,
+    "Already-selected virtual mic must not switch or arm guard"
+  )
+  check(!guardState.switchedToVirtualMic, "Already-selected virtual mic must not arm guard")
+
+  print("PASS DefaultInputAutoSwitchGuard state machine tests")
+}
+
 @main
 private enum VirtualMicInstallTest {
   static func main() {
     testGeneratedInstallScriptContract()
     testFailurePathsNeverSwallowErrorsOrRestartCoreAudio()
     testTempDirPermissionsWithoutSudo()
+    testDefaultInputAutoSwitchGuard()
   }
 }

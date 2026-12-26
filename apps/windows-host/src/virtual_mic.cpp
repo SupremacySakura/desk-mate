@@ -1,6 +1,7 @@
 #include "deskmate/windows/virtual_mic.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -44,6 +45,51 @@ constexpr PROPERTYKEY kDeviceFriendlyNameKey = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
     14};
 
+// Undocumented Vista–Win11 COM class & interface for switching the default
+// audio endpoint without requiring external headers or third-party libraries.
+constexpr CLSID kClsidPolicyConfigClient = {
+    0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+constexpr IID kIidPolicyConfig = {
+    0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+
+struct DeviceShareMode;
+
+// Exact vtable layout matching Windows IPolicyConfig (12 methods after IUnknown):
+//  0..2  IUnknown
+//  3     GetMixFormat
+//  4     GetDeviceFormat
+//  5     ResetDeviceFormat
+//  6     SetDeviceFormat
+//  7     GetProcessingPeriod
+//  8     SetProcessingPeriod
+//  9     GetShareMode
+//  10    SetShareMode
+//  11    GetPropertyValue
+//  12    SetPropertyValue
+//  13    SetDefaultEndpoint
+//  14    SetEndpointVisibility
+struct IPolicyConfig : public IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+  virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*,
+                                                    WAVEFORMATEX*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64,
+                                                        PINT64) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, DeviceShareMode*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, DeviceShareMode*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, BOOL,
+                                                     const PROPERTYKEY&,
+                                                     PROPVARIANT*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, BOOL,
+                                                     const PROPERTYKEY&,
+                                                     PROPVARIANT*) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId,
+                                                       ERole role) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
 std::string wide_to_utf8(const wchar_t* wide) {
   if (wide == nullptr || wide[0] == L'\0') {
     return {};
@@ -56,6 +102,129 @@ std::string wide_to_utf8(const wchar_t* wide) {
   std::string out(static_cast<std::size_t>(len - 1), '\0');
   WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), len, nullptr, nullptr);
   return out;
+}
+
+std::wstring utf8_to_wide(const std::string& utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  const int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+  if (len <= 1) {
+    return {};
+  }
+  std::wstring out(static_cast<std::size_t>(len - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, out.data(), len);
+  return out;
+}
+
+std::string read_device_id_utf8(IMMDevice* dev) {
+  if (dev == nullptr) {
+    return {};
+  }
+  LPWSTR id_w = nullptr;
+  if (FAILED(dev->GetId(&id_w)) || id_w == nullptr) {
+    return {};
+  }
+  std::string id = wide_to_utf8(id_w);
+  CoTaskMemFree(id_w);
+  return id;
+}
+
+std::string find_vbcable_capture_id(IMMDeviceEnumerator* enumerator,
+                                    std::string* friendly_name_out = nullptr) {
+  if (friendly_name_out != nullptr) {
+    friendly_name_out->clear();
+  }
+  if (enumerator == nullptr) {
+    return {};
+  }
+  IMMDeviceCollection* collection = nullptr;
+  HRESULT hr = enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE,
+                                              &collection);
+  if (FAILED(hr) || collection == nullptr) {
+    return {};
+  }
+  UINT count = 0;
+  std::string matched_id;
+  if (SUCCEEDED(collection->GetCount(&count))) {
+    for (UINT i = 0; i < count; ++i) {
+      IMMDevice* dev = nullptr;
+      if (FAILED(collection->Item(i, &dev)) || dev == nullptr) {
+        continue;
+      }
+      IPropertyStore* props = nullptr;
+      if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) &&
+          props != nullptr) {
+        PROPVARIANT var_name;
+        PropVariantInit(&var_name);
+        if (SUCCEEDED(props->GetValue(kDeviceFriendlyNameKey, &var_name)) &&
+            var_name.vt == VT_LPWSTR && var_name.pwszVal != nullptr) {
+          const std::string name = wide_to_utf8(var_name.pwszVal);
+          if (is_vbcable_output_name(name)) {
+            matched_id = read_device_id_utf8(dev);
+            if (friendly_name_out != nullptr) {
+              *friendly_name_out = name;
+            }
+          }
+        }
+        PropVariantClear(&var_name);
+        props->Release();
+      }
+      dev->Release();
+      if (!matched_id.empty()) {
+        break;
+      }
+    }
+  }
+  collection->Release();
+  return matched_id;
+}
+
+std::string query_default_capture_id(IMMDeviceEnumerator* enumerator) {
+  if (enumerator == nullptr) {
+    return {};
+  }
+  IMMDevice* dev = nullptr;
+  if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) ||
+      dev == nullptr) {
+    return {};
+  }
+  std::string id = read_device_id_utf8(dev);
+  dev->Release();
+  return id;
+}
+
+bool set_default_capture_endpoint(const std::string& device_id_utf8,
+                                  std::string* log_out) {
+  if (device_id_utf8.empty()) {
+    return false;
+  }
+  static std::atomic<bool> com_failure_logged{false};
+  IPolicyConfig* policy = nullptr;
+  HRESULT hr = CoCreateInstance(kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                kIidPolicyConfig,
+                                reinterpret_cast<void**>(&policy));
+  if (FAILED(hr) || policy == nullptr) {
+    if (!com_failure_logged.exchange(true, std::memory_order_acq_rel)) {
+      const std::string msg =
+          "IPolicyConfig 不可用，跳过默认录音设备自动切换";
+      OutputDebugStringA((msg + "\n").c_str());
+      if (log_out != nullptr) {
+        *log_out = msg;
+      }
+    }
+    return false;
+  }
+  const std::wstring wide_id = utf8_to_wide(device_id_utf8);
+  bool ok = false;
+  if (!wide_id.empty()) {
+    const HRESULT hr_console = policy->SetDefaultEndpoint(wide_id.c_str(), eConsole);
+    const HRESULT hr_comms =
+        policy->SetDefaultEndpoint(wide_id.c_str(), eCommunications);
+    ok = SUCCEEDED(hr_console) && SUCCEEDED(hr_comms);
+  }
+  policy->Release();
+  return ok;
 }
 
 IMMDevice* find_vbcable_render_device(IMMDeviceEnumerator* enumerator,
@@ -154,6 +323,62 @@ bool is_vbcable_input_name(std::string_view friendly_name) noexcept {
     return true;
   }
   return false;
+}
+
+bool is_vbcable_output_name(std::string_view friendly_name) noexcept {
+  if (friendly_name.empty()) {
+    return false;
+  }
+  const std::string lower = to_lower_ascii(friendly_name);
+  if (lower.find("cable output") != std::string::npos) {
+    return true;
+  }
+  if (lower.find("vb-audio virtual cable") != std::string::npos &&
+      lower.find("output") != std::string::npos &&
+      lower.find("input") == std::string::npos) {
+    return true;
+  }
+  return false;
+}
+
+std::optional<std::string> DefaultInputAutoSwitchGuard::sync(
+    bool virtual_mic_active, bool auto_switch_enabled,
+    const std::string& current_default_id,
+    const std::string& virtual_mic_id) {
+  if (virtual_mic_active && auto_switch_enabled) {
+    if (virtual_mic_id.empty()) {
+      return std::nullopt;
+    }
+    if (!previous_default_id_.empty()) {
+      // We already switched during this session. If the user manually changed
+      // away from the virtual mic, drop the saved device and do not fight them.
+      if (current_default_id != virtual_mic_id) {
+        previous_default_id_.clear();
+      }
+      return std::nullopt;
+    }
+    if (current_default_id.empty() || current_default_id == virtual_mic_id) {
+      return std::nullopt;
+    }
+    previous_default_id_ = current_default_id;
+    return virtual_mic_id;
+  }
+
+  if (previous_default_id_.empty()) {
+    return std::nullopt;
+  }
+  std::string restore_id = std::move(previous_default_id_);
+  previous_default_id_.clear();
+  if (!virtual_mic_id.empty() && current_default_id == virtual_mic_id) {
+    return restore_id;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> DefaultInputAutoSwitchGuard::force_restore(
+    const std::string& current_default_id,
+    const std::string& virtual_mic_id) {
+  return sync(false, false, current_default_id, virtual_mic_id);
 }
 
 VirtualMicRingBuffer::VirtualMicRingBuffer() : buffer_(kCapacityFrames, 0.0F) {}
@@ -339,20 +564,74 @@ bool VirtualMicOutput::start(std::string* error_out) {
 }
 
 void VirtualMicOutput::stop() {
-  std::lock_guard lock(lifecycle_mutex_);
-  stop_requested_.store(true, std::memory_order_release);
-  if (stop_event_ != nullptr) {
-    SetEvent(static_cast<HANDLE>(stop_event_));
+  {
+    std::lock_guard lock(lifecycle_mutex_);
+    stop_requested_.store(true, std::memory_order_release);
+    if (stop_event_ != nullptr) {
+      SetEvent(static_cast<HANDLE>(stop_event_));
+    }
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    if (stop_event_ != nullptr) {
+      CloseHandle(static_cast<HANDLE>(stop_event_));
+      stop_event_ = nullptr;
+    }
+    ring_.clear();
+    running_.store(false, std::memory_order_release);
   }
-  if (worker_.joinable()) {
-    worker_.join();
+  force_restore_default_input();
+}
+
+void VirtualMicOutput::sync_default_input(bool active, bool auto_switch_enabled,
+                                          std::string* log_out) {
+  std::lock_guard guard_lock(default_input_mutex_);
+  if (!(active && auto_switch_enabled) &&
+      !default_input_guard_.has_saved_default()) {
+    return;
   }
-  if (stop_event_ != nullptr) {
-    CloseHandle(static_cast<HANDLE>(stop_event_));
-    stop_event_ = nullptr;
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_init = SUCCEEDED(co_hr);
+  IMMDeviceEnumerator* enumerator = nullptr;
+  const HRESULT hr = CoCreateInstance(
+      __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+  if (SUCCEEDED(hr) && enumerator != nullptr) {
+    std::string vm_name;
+    const std::string vm_id = find_vbcable_capture_id(enumerator, &vm_name);
+    const std::string current_id = query_default_capture_id(enumerator);
+    const std::optional<std::string> target_id =
+        default_input_guard_.sync(active, auto_switch_enabled, current_id,
+                                  vm_id);
+    if (target_id.has_value()) {
+      std::string err_log;
+      if (set_default_capture_endpoint(*target_id, &err_log)) {
+        if (log_out != nullptr) {
+          *log_out = (*target_id == vm_id)
+                         ? ("已自动将系统默认录音设备切换至 " +
+                            (vm_name.empty() ? "CABLE Output" : vm_name))
+                         : "已自动恢复原系统默认录音设备";
+        }
+      } else {
+        // Failed to switch — if we were trying to switch to virtual mic, clear
+        // saved default so shutdown does not attempt a spurious restore.
+        if (active && auto_switch_enabled && *target_id == vm_id) {
+          (void)default_input_guard_.force_restore("", "");
+        }
+        if (log_out != nullptr && !err_log.empty()) {
+          *log_out = err_log;
+        }
+      }
+    }
+    enumerator->Release();
   }
-  ring_.clear();
-  running_.store(false, std::memory_order_release);
+  if (com_init) {
+    CoUninitialize();
+  }
+}
+
+void VirtualMicOutput::force_restore_default_input(std::string* log_out) {
+  sync_default_input(false, false, log_out);
 }
 
 void VirtualMicOutput::worker_loop() {
@@ -561,9 +840,23 @@ bool VirtualMicOutput::start(std::string* error_out) {
 }
 
 void VirtualMicOutput::stop() {
-  std::lock_guard lock(lifecycle_mutex_);
-  ring_.clear();
-  running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(lifecycle_mutex_);
+    ring_.clear();
+    running_.store(false, std::memory_order_release);
+  }
+  force_restore_default_input();
+}
+
+void VirtualMicOutput::sync_default_input(bool active, bool auto_switch_enabled,
+                                          std::string* log_out) {
+  (void)active;
+  (void)auto_switch_enabled;
+  (void)log_out;
+}
+
+void VirtualMicOutput::force_restore_default_input(std::string* log_out) {
+  (void)log_out;
 }
 
 void VirtualMicOutput::worker_loop() {}

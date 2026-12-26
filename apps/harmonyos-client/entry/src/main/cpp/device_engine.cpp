@@ -315,21 +315,35 @@ private:
 
 class OhosMicCapturerBackend final : public IMicCapturerBackend {
 public:
-    explicit OhosMicCapturerBackend(bool aec_ns_enabled)
-        : aec_ns_requested_(aec_ns_enabled) {}
+    explicit OhosMicCapturerBackend(bool aec_ns_enabled,
+                                    std::atomic<float> *rms_sink = nullptr)
+        : aec_ns_requested_(aec_ns_enabled), rms_sink_(rms_sink)
+    {
+        inner_.SetRmsSink(rms_sink_);
+    }
+    ~OhosMicCapturerBackend() override
+    {
+        inner_.SetRmsSink(nullptr);
+    }
 
     bool Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
               PcmCallback on_pcm) override
     {
+        inner_.SetRmsSink(rms_sink_);
         return inner_.Open(sample_rate_hz, channels, aec_ns_requested_,
                            std::move(on_pcm));
     }
-    void Close() override { inner_.Close(); }
+    void Close() override
+    {
+        inner_.Close();
+        inner_.SetRmsSink(nullptr);
+    }
     void SetMuted(bool muted) override { inner_.SetMuted(muted); }
     bool aec_ns_enabled() const override { return inner_.aec_ns_enabled(); }
 
 private:
     bool aec_ns_requested_ = true;
+    std::atomic<float> *rms_sink_ = nullptr;
     MicCapturer inner_;
 };
 
@@ -972,6 +986,9 @@ void DeviceEngine::NoteLifecycle(const std::string &event)
             wake = true;
         } else if (event == "background") {
             release_on_background = true;
+            mic_vibe_standby_.store(false, std::memory_order_release);
+            mic_host_ack_.store(false, std::memory_order_release);
+            mic_rms_level_.store(0.0f, std::memory_order_release);
             ++mic_.request_gen;
             mic_.uplink_queue.clear();
             has_pending_mic_uplink_.store(false, std::memory_order_release);
@@ -1367,8 +1384,8 @@ bool DeviceEngine::StartMicCapture(std::uint64_t expected_session_gen,
             (void)written;
         }
     };
-    hooks.create_backend = [use_aec_ns]() -> std::unique_ptr<IMicCapturerBackend> {
-        return std::make_unique<OhosMicCapturerBackend>(use_aec_ns);
+    hooks.create_backend = [this, use_aec_ns]() -> std::unique_ptr<IMicCapturerBackend> {
+        return std::make_unique<OhosMicCapturerBackend>(use_aec_ns, &mic_rms_level_);
     };
     const bool started = StartMicCaptureWithCleanup(
         mutex_, mic_, has_pending_mic_uplink_, has_pending_mic_control_, hooks,
@@ -1382,6 +1399,9 @@ bool DeviceEngine::StartMicCapture(std::uint64_t expected_session_gen,
 
 bool DeviceEngine::StopMicCapture()
 {
+    mic_vibe_standby_.store(false, std::memory_order_release);
+    mic_host_ack_.store(false, std::memory_order_release);
+    mic_rms_level_.store(0.0f, std::memory_order_release);
     {
         std::lock_guard lock(mutex_);
         ++mic_.request_gen;
@@ -1406,6 +1426,9 @@ bool DeviceEngine::StopMicCapture()
 
 bool DeviceEngine::SetMicLocalMuted(bool muted)
 {
+    if (muted) {
+        mic_rms_level_.store(0.0f, std::memory_order_release);
+    }
     {
         std::lock_guard lock(mutex_);
         mic_.muted = muted;
@@ -1435,8 +1458,100 @@ bool DeviceEngine::SetMicLocalMuted(bool muted)
     return true;
 }
 
+bool DeviceEngine::SetMicMuted(bool muted)
+{
+    return SetMicLocalMuted(muted);
+}
+
+bool DeviceEngine::RequestMicHotStandby(bool enabled)
+{
+    if (!enabled) {
+        mic_vibe_standby_.store(false, std::memory_order_release);
+        mic_driver_unavailable_.store(false, std::memory_order_release);
+        mic_host_ack_.store(false, std::memory_order_release);
+        mic_rms_level_.store(0.0f, std::memory_order_release);
+        {
+            std::lock_guard lock(mutex_);
+            ++mic_.request_gen;
+            mic_.requested = false;
+            mic_.muted = false;
+            mic_.uplink_queue.clear();
+            has_pending_mic_uplink_.store(false, std::memory_order_release);
+            protocol::MicControlMessage stop_msg{};
+            stop_msg.command = protocol::MicControlCommand::Stop;
+            stop_msg.flags = 0;
+            stop_msg.sample_rate_hz = 48000;
+            stop_msg.channels = 1;
+            EnqueueMicControlLocked(stop_msg);
+        }
+        StopMicCaptureInternal();
+        const int fd = wake_fd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t written = ::write(fd, &value, sizeof(value));
+            (void)written;
+        }
+        return true;
+    }
+
+    if (!running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    bool accepted = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (session_state_ == "streaming" && lifecycle_ != "background") {
+            mic_vibe_standby_.store(true, std::memory_order_release);
+            mic_driver_unavailable_.store(false, std::memory_order_release);
+            mic_host_ack_.store(false, std::memory_order_release);
+            mic_rms_level_.store(0.0f, std::memory_order_release);
+            mic_.requested = true;
+            mic_.muted = true;
+            if (mic_.capturer != nullptr) {
+                mic_.capturer->SetMuted(true);
+            }
+            ++mic_.request_gen;
+            ++mic_.control_seq;
+            mic_.uplink_queue.clear();
+            has_pending_mic_uplink_.store(false, std::memory_order_release);
+            if (mic_.active) {
+                mic_.active_session_gen = mic_.session_gen;
+                mic_.active_request_gen = mic_.request_gen;
+            }
+            // Start host virtual mic stream immediately in muted warm standby
+            // so zero ambient audio leaks before the user presses PTT.
+            protocol::MicControlMessage start_msg{};
+            start_msg.command = protocol::MicControlCommand::Start;
+            start_msg.flags = 0;
+            start_msg.sample_rate_hz = 48000;
+            start_msg.channels = 1;
+            EnqueueMicControlLocked(start_msg);
+
+            protocol::MicControlMessage mute_msg{};
+            mute_msg.command = protocol::MicControlCommand::Mute;
+            mute_msg.flags = 0;
+            mute_msg.sample_rate_hz = 48000;
+            mute_msg.channels = 1;
+            EnqueueMicControlLocked(mute_msg);
+            accepted = true;
+        }
+    }
+    if (accepted) {
+        const int fd = wake_fd_.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            const std::uint64_t value = 1;
+            const ssize_t written = ::write(fd, &value, sizeof(value));
+            (void)written;
+        }
+    }
+    return accepted;
+}
+
 bool DeviceEngine::ReportMicPermissionDenied()
 {
+    mic_vibe_standby_.store(false, std::memory_order_release);
+    mic_host_ack_.store(false, std::memory_order_release);
+    mic_rms_level_.store(0.0f, std::memory_order_release);
     {
         std::lock_guard lock(mutex_);
         ++mic_.request_gen;
@@ -2581,6 +2696,16 @@ void DeviceEngine::DrainMicControl()
                 }
                 break;
             }
+            case protocol::MicControlCommand::StatusReport: {
+                if ((msg.flags & protocol::kMicControlFlagDriverUnavailable) != 0U) {
+                    mic_driver_unavailable_.store(true, std::memory_order_release);
+                    mic_host_ack_.store(false, std::memory_order_release);
+                } else if ((msg.flags & protocol::kMicControlFlagAck) != 0U) {
+                    mic_driver_unavailable_.store(false, std::memory_order_release);
+                    mic_host_ack_.store(true, std::memory_order_release);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -2838,6 +2963,10 @@ void DeviceEngine::WorkerMain()
             mic_.active_request_gen = 0;
             mic_.requested = false;
             mic_.muted = false;
+            mic_vibe_standby_.store(false, std::memory_order_release);
+            mic_driver_unavailable_.store(false, std::memory_order_release);
+            mic_host_ack_.store(false, std::memory_order_release);
+            mic_rms_level_.store(0.0f, std::memory_order_release);
             mic_.uplink_queue.clear();
             mic_.control_outbound_queue.clear();
             has_pending_mic_uplink_.store(false, std::memory_order_release);
@@ -3450,6 +3579,10 @@ void DeviceEngine::WorkerMain()
             audio_active_ = false;
             mic_.requested = false;
             mic_.muted = false;
+            mic_vibe_standby_.store(false, std::memory_order_release);
+            mic_driver_unavailable_.store(false, std::memory_order_release);
+            mic_host_ack_.store(false, std::memory_order_release);
+            mic_rms_level_.store(0.0f, std::memory_order_release);
             mic_.control_outbound_queue.clear();
             has_pending_mic_control_.store(false, std::memory_order_release);
             clipboard_sync_negotiated_ = false;
@@ -3951,6 +4084,10 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
         mic_.active_request_gen = 0;
         mic_.requested = false;
         mic_.muted = false;
+        mic_vibe_standby_.store(false, std::memory_order_release);
+        mic_driver_unavailable_.store(false, std::memory_order_release);
+        mic_host_ack_.store(false, std::memory_order_release);
+        mic_rms_level_.store(0.0f, std::memory_order_release);
         mic_.uplink_queue.clear();
         mic_.control_outbound_queue.clear();
         has_pending_mic_uplink_.store(false, std::memory_order_release);
@@ -4712,6 +4849,9 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"micActive\":" << (mic_.active ? "true" : "false") << ","
          << "\"micMuted\":" << (mic_.muted ? "true" : "false") << ","
          << "\"micAecNsEnabled\":" << (mic_.aec_ns_enabled ? "true" : "false") << ","
+         << "\"micDriverUnavailable\":" << (mic_driver_unavailable_.load(std::memory_order_acquire) ? "true" : "false") << ","
+         << "\"micHostAck\":" << (mic_host_ack_.load(std::memory_order_acquire) ? "true" : "false") << ","
+         << "\"micRms\":" << mic_rms_level_.load(std::memory_order_acquire) << ","
          << "\"micControlSeq\":" << mic_.control_seq << ","
          << "\"micSessionGen\":" << mic_.session_gen << ","
          << "\"micRequestGen\":" << mic_.request_gen << ","

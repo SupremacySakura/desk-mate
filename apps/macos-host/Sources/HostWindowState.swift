@@ -146,6 +146,7 @@ struct HostWindowState: Equatable {
     var virtualMicDriverInstalled = false
     var virtualMicBusy = false
     var virtualMicStatusMessage: String? = nil
+    var autoSwitchDefaultInputForVirtualMic = true
     var touchInputMode: TouchInputMode = .compatibleGestures
     var multiFingerGestureMode: MultiFingerGestureMode = .auto
     var resolvedMultiFingerPolicySummary = ""

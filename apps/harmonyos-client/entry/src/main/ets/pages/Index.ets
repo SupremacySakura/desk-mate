@@ -165,6 +165,7 @@ import {
   TOUCH_BAR_CONFIG_STORAGE_KEY,
   TOUCH_BAR_RECENT_APPS_STORAGE_KEY
 } from '../deskmate/TouchBarCustomScenes';
+import { VIBE_CODING_CONFIG_STORAGE_KEY } from '../deskmate/VibeCodingModel';
 import native from 'libdeskmate_device.so';
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
 import { batteryInfo, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
@@ -199,6 +200,7 @@ PersistentStorage.persistProp(CANVAS_GESTURES_STORAGE_KEY_PEN_ONLY, false);
 PersistentStorage.persistProp(CLIPBOARD_SYNC_RECEIVE_KEY, true);
 PersistentStorage.persistProp(TOUCH_BAR_CONFIG_STORAGE_KEY, '');
 PersistentStorage.persistProp(TOUCH_BAR_RECENT_APPS_STORAGE_KEY, '[]');
+PersistentStorage.persistProp(VIBE_CODING_CONFIG_STORAGE_KEY, '');
 PersistentStorage.persistProp('deskMateDefaultConnectMode', DEFAULT_CONNECT_MODE_STAY_HOME);
 PersistentStorage.persistProp('deskMateLastWorkMode', '');
 PersistentStorage.persistProp('deskMateLanFecMode', 0);
@@ -253,6 +255,7 @@ struct Index {
   @StorageLink(CLIPBOARD_SYNC_RECEIVE_KEY) private clipboardSyncReceive: boolean = true;
   @StorageLink(TOUCH_BAR_CONFIG_STORAGE_KEY) private touchBarConfigJson: string = '';
   @StorageLink(TOUCH_BAR_RECENT_APPS_STORAGE_KEY) private touchBarRecentAppsJson: string = '[]';
+  @StorageLink(VIBE_CODING_CONFIG_STORAGE_KEY) private vibeConfigJson: string = '';
   @StorageLink('deskMateDefaultConnectMode') private defaultConnectMode: string = DEFAULT_CONNECT_MODE_STAY_HOME;
   @StorageLink('deskMateLastWorkMode') private lastWorkMode: string = '';
   @StorageLink('deskMateLanFecMode') private lanFecMode: number = 0;
@@ -314,6 +317,10 @@ struct Index {
   @StorageProp('deskMateAppInForeground') @Watch('onAppForegroundChanged') private appInForeground: boolean = true;
   @State private micActive: boolean = false;
   @State private micMuted: boolean = false;
+  @State private micDriverUnavailable: boolean = false;
+  @State private micHostAck: boolean = false;
+  @State private keyboardLayoutMode: string = 'split';
+  private vibeMicStandbyRequested: boolean = false;
   private audioDownlinkActive: boolean = false;
   private micGate: MicSessionGate = new MicSessionGate();
   private micEchoHintShownThisSession: boolean = false;
@@ -1045,6 +1052,9 @@ struct Index {
   }
 
   private resolveTargetWindowOrientation(): window.Orientation {
+    if (this.page === 'keyboard' && this.isPhone && this.keyboardLayoutMode === 'vibe') {
+      return window.Orientation.AUTO_ROTATION_PORTRAIT;
+    }
     if (this.page === 'keyboard' || this.page === 'drawing_tablet') {
       return preferredOrientationForPage(this.isPhone, true, 'landscape', true);
     }
@@ -1562,6 +1572,8 @@ struct Index {
         }
         this.micActive = parsed.micActive === true;
         this.micMuted = parsed.micMuted === true;
+        this.micDriverUnavailable = parsed.micDriverUnavailable === true;
+        this.micHostAck = parsed.micHostAck === true;
         this.audioDownlinkActive = parsed.audioActive === true;
         this.evaluateMicGate(parsed);
         const keyboardSessionReady: boolean =
@@ -2146,6 +2158,8 @@ struct Index {
     }
     this.micActive = parsed.micActive === true;
     this.micMuted = parsed.micMuted === true;
+    this.micDriverUnavailable = parsed.micDriverUnavailable === true;
+    this.micHostAck = parsed.micHostAck === true;
     this.audioDownlinkActive = parsed.audioActive === true;
     this.evaluateMicGate(parsed);
     if (this.audioDownlinkActive && this.micActive && !this.micMuted && !this.micEchoHintShownThisSession) {
@@ -2297,8 +2311,17 @@ struct Index {
   private onAppForegroundChanged(): void {
     if (!this.appInForeground) {
       this.micGate.onTrueBackground();
+      if (this.vibeMicStandbyRequested) {
+        this.vibeMicStandbyRequested = false;
+        try {
+          native.requestMicHotStandby(false);
+        } catch (_err) {
+          // Guard older native binary.
+        }
+      }
       this.micActive = false;
       this.micMuted = false;
+      this.micHostAck = false;
       this.closeDisplayKeyboard(true);
       if (this.page === 'keyboard') {
         this.sendReleaseAllAndCancel();
@@ -2398,9 +2421,11 @@ struct Index {
           this.micAecEnabled
         );
         if (started) {
+          this.latestEngineJson = native.snapshotJson();
+          const afterStart: EngineSnapshot | undefined = this.parseEngine();
           this.micActive = true;
-          this.micMuted = false;
-          if (this.audioDownlinkActive && (!this.micEchoHintShownThisSession || !this.micAecEnabled)) {
+          this.micMuted = afterStart?.micMuted === true;
+          if (!this.micMuted && this.audioDownlinkActive && (!this.micEchoHintShownThisSession || !this.micAecEnabled)) {
             this.micEchoHintShownThisSession = true;
             this.showToast(
               this.micAecEnabled
@@ -2445,6 +2470,34 @@ struct Index {
       }
       this.micActive = false;
       this.micMuted = false;
+    }
+  }
+
+  private handleRequestVibeMicStandby(enabled: boolean): void {
+    this.vibeMicStandbyRequested = enabled;
+    if (!enabled) {
+      try {
+        native.requestMicHotStandby(false);
+      } catch (_err) {
+        // Older native binary guard.
+      }
+      this.micActive = false;
+      this.micMuted = false;
+      this.micHostAck = false;
+      this.micDriverUnavailable = false;
+      return;
+    }
+    if (this.link.state !== 'connected' || !this.appInForeground) {
+      return;
+    }
+    try {
+      const ok: boolean = native.requestMicHotStandby(true);
+      if (ok) {
+        this.latestEngineJson = native.snapshotJson();
+        this.evaluateMicGate(this.parseEngine());
+      }
+    } catch (_err) {
+      // Older native binary guard.
     }
   }
 
@@ -4692,6 +4745,10 @@ struct Index {
           reconnectToken: this.keyboardReconnectToken,
           touchBarConfigJson: this.touchBarConfigJson,
           touchBarRecentAppsJson: this.touchBarRecentAppsJson,
+          vibeConfigJson: this.vibeConfigJson,
+          micDriverUnavailable: this.micDriverUnavailable,
+          micHostAck: this.micHostAck,
+          micActive: this.micActive,
           releaseModifiersToken: this.keyboardReleaseModifiersToken,
           dismissModalToken: this.keyboardDismissModalToken,
           onTouchBarConfigChanged: (json: string) => {
@@ -4699,6 +4756,20 @@ struct Index {
           },
           onTouchBarRecentAppsChanged: (json: string) => {
             this.touchBarRecentAppsJson = json;
+          },
+          onVibeConfigChanged: (json: string) => {
+            this.vibeConfigJson = json;
+          },
+          onRequestVibeMicStandby: (enabled: boolean) => {
+            this.handleRequestVibeMicStandby(enabled);
+          },
+          onLayoutModeChanged: (mode: string) => {
+            if (this.keyboardLayoutMode !== mode) {
+              this.keyboardLayoutMode = mode;
+              if (this.page === 'keyboard' && this.isPhone) {
+                this.applyOrientationForPage();
+              }
+            }
           },
           onTouchBarClipboardTextSent: (text: string) => {
             const bytes: Uint8Array = encodeUtf8Bytes(text);

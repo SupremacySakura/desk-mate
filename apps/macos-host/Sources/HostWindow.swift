@@ -34,6 +34,7 @@ struct HostWindow: View {
     let toggleLinkMic: (UInt64) -> Void
     let installVirtualMicDriver: () -> Void
     let uninstallVirtualMicDriver: () -> Void
+    let setAutoSwitchDefaultInputForVirtualMic: (Bool) -> Void
     let setTouchInputMode: (TouchInputMode) -> Void
     let setMultiFingerGestureMode: (MultiFingerGestureMode) -> Void
     let setPointerSpeedGain: (Double) -> Void

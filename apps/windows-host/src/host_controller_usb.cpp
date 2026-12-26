@@ -1534,6 +1534,7 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
       const auto mic_msgs = ch->session->take_mic_control_messages();
       for (const auto& msg : mic_msgs) {
         if ((msg.flags & deskmate::protocol::kMicControlFlagPermissionDenied) != 0) {
+          ch->mic_permission_denied.store(true, std::memory_order_release);
           ch->mic_enabled.store(false, std::memory_order_release);
           ch->mic_muted.store(false, std::memory_order_release);
           ch->mic_rms_level.store(0.0F, std::memory_order_release);
@@ -1543,6 +1544,98 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
           }
           show_clipboard_toast("设备端未授予麦克风权限，请在设备上允许后重试", true);
           append_log("[link " + std::to_string(ch->link_id) + "] 设备端拒绝麦克风权限，已复位开关");
+        } else if (msg.command == deskmate::protocol::MicControlCommand::Start) {
+          if (ch->session->is_lan_silenced()) {
+            continue;
+          }
+          const std::uint8_t eff_ch =
+              (msg.channels >= 1 && msg.channels <= 2)
+                  ? msg.channels
+                  : deskmate::protocol::kDefaultMicChannels;
+          const std::uint32_t eff_rate =
+              (msg.sample_rate_hz >= deskmate::protocol::kMinAudioSampleRateHz &&
+               msg.sample_rate_hz <= deskmate::protocol::kMaxAudioSampleRateHz)
+                  ? msg.sample_rate_hz
+                  : deskmate::protocol::kDefaultMicSampleRateHz;
+          bool has_driver = false;
+          bool auto_switch = true;
+          std::shared_ptr<LinkChannel> previous;
+          {
+            std::lock_guard lock(mutex_);
+            has_driver = vbcable_installed_;
+            auto_switch = auto_switch_default_input_for_virtual_mic_;
+            const std::uint64_t prev_id =
+                active_mic_link_id_.load(std::memory_order_acquire);
+            if (prev_id != 0 && prev_id != ch->link_id) {
+              if (auto pit = channels_.find(prev_id); pit != channels_.end()) {
+                previous = pit->second;
+              }
+            }
+          }
+          if (!has_driver) {
+            refresh_virtual_mic_driver();
+            std::lock_guard lock(mutex_);
+            has_driver = vbcable_installed_;
+          }
+          if (!has_driver) {
+            ch->mic_enabled.store(false, std::memory_order_release);
+            deskmate::protocol::MicControlMessage reply{};
+            reply.command = deskmate::protocol::MicControlCommand::StatusReport;
+            reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
+            reply.channels = eff_ch;
+            reply.sample_rate_hz = eff_rate;
+            (void)ch->session->send_mic_control(reply);
+            append_log("[link " + std::to_string(ch->link_id) +
+                       "] 设备端请求开启麦克风，但未检测到 VB-Cable 驱动");
+            continue;
+          }
+          if (previous != nullptr) {
+            previous->mic_enabled.store(false, std::memory_order_release);
+            previous->mic_muted.store(false, std::memory_order_release);
+            previous->mic_rms_level.store(0.0F, std::memory_order_release);
+            if (previous->session != nullptr) {
+              deskmate::protocol::MicControlMessage stop_prev{};
+              stop_prev.command = deskmate::protocol::MicControlCommand::Stop;
+              (void)previous->session->send_mic_control(stop_prev);
+              {
+                std::lock_guard wlock(previous->wake_mutex);
+                previous->wakeup = true;
+              }
+              wake_channel(previous);
+            }
+          }
+          std::string start_err;
+          if (!virtual_mic_.start(&start_err)) {
+            ch->mic_enabled.store(false, std::memory_order_release);
+            deskmate::protocol::MicControlMessage reply{};
+            reply.command = deskmate::protocol::MicControlCommand::StatusReport;
+            reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
+            reply.channels = eff_ch;
+            reply.sample_rate_hz = eff_rate;
+            (void)ch->session->send_mic_control(reply);
+            append_log("[link " + std::to_string(ch->link_id) +
+                       "] 设备端请求开启麦克风，启动 VB-Cable 失败: " + start_err);
+            continue;
+          }
+          active_mic_link_id_.store(ch->link_id, std::memory_order_release);
+          ch->mic_enabled.store(true, std::memory_order_release);
+          ch->mic_muted.store(false, std::memory_order_release);
+          ch->mic_permission_denied.store(false, std::memory_order_release);
+          ch->mic_rms_level.store(0.0F, std::memory_order_release);
+          std::string switch_log;
+          virtual_mic_.sync_default_input(true, auto_switch, &switch_log);
+          if (!switch_log.empty()) {
+            append_log("[mic] " + switch_log);
+          }
+          deskmate::protocol::MicControlMessage ack{};
+          ack.command = deskmate::protocol::MicControlCommand::StatusReport;
+          ack.flags = deskmate::protocol::kMicControlFlagAck;
+          ack.channels = eff_ch;
+          ack.sample_rate_hz = eff_rate;
+          (void)ch->session->send_mic_control(ack);
+          append_log("[link " + std::to_string(ch->link_id) +
+                     "] 已接受设备端麦克风热待机 -> " +
+                     virtual_mic_.active_device_name());
         } else if (msg.command == deskmate::protocol::MicControlCommand::Mute) {
           ch->mic_muted.store(true, std::memory_order_release);
           ch->mic_rms_level.store(0.0F, std::memory_order_release);

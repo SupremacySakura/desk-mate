@@ -89,6 +89,8 @@ HostController::HostController(HostOptions options, std::string settings_path)
   game_touch_multi_finger_gestures_ = prefs.game_touch_multi_finger_gestures;
   audio_target_device_ids_ = prefs.audio_target_device_ids;
   audio_mute_host_ = prefs.audio_mute_host;
+  auto_switch_default_input_for_virtual_mic_ =
+      prefs.auto_switch_default_input_for_virtual_mic;
   auto_start_service_ = prefs.auto_start_service;
   auto_connect_on_plug_.store(prefs.auto_connect_on_plug,
                               std::memory_order_relaxed);
@@ -678,6 +680,8 @@ HostUiState HostController::snapshot_ui_state() {
   view.vbcable_installed = vbcable_installed_;
   view.vbcable_device_name = vbcable_device_name_;
   view.vbcable_status_detail = vbcable_status_detail_;
+  view.auto_switch_default_input_for_virtual_mic =
+      auto_switch_default_input_for_virtual_mic_;
 
   view.service_running = service_running_;
   view.auto_start_service = auto_start_service_;

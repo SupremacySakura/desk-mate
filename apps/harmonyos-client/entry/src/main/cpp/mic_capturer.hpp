@@ -27,14 +27,23 @@ public:
               bool aec_ns_enabled, PcmCallback callback);
     void Close();
 
-    void SetMuted(bool muted) { muted_.store(muted, std::memory_order_release); }
+    void SetMuted(bool muted);
+    void SetRmsSink(std::atomic<float> *sink) noexcept
+    {
+        rms_sink_.store(sink, std::memory_order_release);
+    }
     [[nodiscard]] bool IsMuted() const { return muted_.load(std::memory_order_acquire); }
+    [[nodiscard]] float RmsLevel() const noexcept
+    {
+        return rms_level_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool IsOpen() const { return capturer_ != nullptr; }
     [[nodiscard]] bool aec_ns_enabled() const { return aec_ns_enabled_; }
     [[nodiscard]] std::uint32_t sample_rate_hz() const { return sample_rate_hz_; }
     [[nodiscard]] std::uint8_t channels() const { return channels_; }
 
 private:
+    void StoreRmsLevel(float level) noexcept;
     static std::int32_t OnReadData(OH_AudioCapturer *capturer, void *user_data,
                                    void *buffer, std::int32_t length);
     static std::int32_t OnInterruptEvent(OH_AudioCapturer *capturer,
@@ -51,6 +60,8 @@ private:
     bool aec_ns_enabled_ = false;
     std::atomic<bool> muted_{false};
     std::atomic<bool> reset_accum_{false};
+    std::atomic<float> rms_level_{0.0f};
+    std::atomic<std::atomic<float> *> rms_sink_{nullptr};
     PcmCallback callback_;
     std::vector<std::uint8_t> accum_;
 };

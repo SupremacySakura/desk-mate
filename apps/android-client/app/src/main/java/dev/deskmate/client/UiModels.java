@@ -285,6 +285,10 @@ final class UiModels {
         boolean hostSupportsMicUplink;
         boolean micRequested;
         boolean micRemoteMuted;
+        boolean micDriverUnavailable;
+        boolean micHostAck;
+        boolean micHotStandby;
+        boolean micMuted = true;
         long micControlSeq;
         long micSessionGen;
         long micRequestGen;
@@ -488,6 +492,10 @@ final class UiModels {
             snap.hostSupportsMicUplink = obj.optBoolean("hostSupportsMicUplink", false);
             snap.micRequested = obj.optBoolean("micRequested", false);
             snap.micRemoteMuted = obj.optBoolean("micRemoteMuted", false);
+            snap.micDriverUnavailable = obj.optBoolean("micDriverUnavailable", false);
+            snap.micHostAck = obj.optBoolean("micHostAck", false);
+            snap.micHotStandby = obj.optBoolean("micHotStandby", false);
+            snap.micMuted = obj.optBoolean("micMuted", true);
             snap.micControlSeq = obj.optLong("micControlSeq", 0L);
             snap.micSessionGen = obj.optLong("micSessionGen", 0L);
             snap.micRequestGen = obj.optLong("micRequestGen", 0L);

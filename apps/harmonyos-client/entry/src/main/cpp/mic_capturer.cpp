@@ -1,6 +1,7 @@
 #include "mic_capturer.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <hilog/log.h>
 
@@ -98,6 +99,26 @@ bool MicCapturer::Open(std::uint32_t sample_rate_hz, std::uint8_t channels,
     return true;
 }
 
+void MicCapturer::StoreRmsLevel(float level) noexcept
+{
+    const float clamped = std::isfinite(level)
+                              ? std::clamp(level, 0.0f, 1.0f)
+                              : 0.0f;
+    rms_level_.store(clamped, std::memory_order_release);
+    std::atomic<float> *sink = rms_sink_.load(std::memory_order_acquire);
+    if (sink != nullptr) {
+        sink->store(clamped, std::memory_order_release);
+    }
+}
+
+void MicCapturer::SetMuted(bool muted)
+{
+    muted_.store(muted, std::memory_order_release);
+    if (muted) {
+        StoreRmsLevel(0.0f);
+    }
+}
+
 void MicCapturer::Close()
 {
     if (capturer_ != nullptr) {
@@ -110,6 +131,7 @@ void MicCapturer::Close()
     aec_ns_enabled_ = false;
     muted_.store(false, std::memory_order_release);
     reset_accum_.store(false, std::memory_order_release);
+    StoreRmsLevel(0.0f);
 }
 
 std::int32_t MicCapturer::OnReadData(OH_AudioCapturer *, void *user_data,
@@ -127,7 +149,24 @@ std::int32_t MicCapturer::OnReadData(OH_AudioCapturer *, void *user_data,
     }
     if (self->muted_.load(std::memory_order_acquire)) {
         self->accum_.clear();
+        self->StoreRmsLevel(0.0f);
         return 0;
+    }
+
+    const std::size_t sample_count =
+        static_cast<std::size_t>(length) / sizeof(std::int16_t);
+    if (sample_count > 0) {
+        const auto *bytes_pcm = static_cast<const std::uint8_t *>(buffer);
+        double sum_sq = 0.0;
+        for (std::size_t i = 0; i < sample_count; ++i) {
+            std::int16_t s = 0;
+            std::memcpy(&s, bytes_pcm + i * sizeof(std::int16_t), sizeof(s));
+            const double norm = static_cast<double>(s) / 32768.0;
+            sum_sq += norm * norm;
+        }
+        const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(sample_count)));
+        // Scale gently so conversational speech fills ~0.35..0.90 on the UI meter.
+        self->StoreRmsLevel(std::clamp(rms * 3.2f, 0.0f, 1.0f));
     }
 
     const auto *bytes = static_cast<const std::uint8_t *>(buffer);

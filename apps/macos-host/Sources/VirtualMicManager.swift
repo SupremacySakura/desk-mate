@@ -1,4 +1,60 @@
+import CoreAudio
 import Foundation
+
+struct DefaultInputAutoSwitchGuard: Equatable {
+    private(set) var savedPreviousInputDeviceID: UInt32?
+    private(set) var switchedToVirtualMic: Bool = false
+
+    mutating func sync(
+        virtualMicActive: Bool,
+        autoSwitchEnabled: Bool,
+        currentDefaultInputID: UInt32,
+        virtualMicDeviceID: UInt32?
+    ) -> UInt32? {
+        if virtualMicActive && autoSwitchEnabled {
+            guard !switchedToVirtualMic,
+                  let virtualMicDeviceID,
+                  virtualMicDeviceID != 0 else {
+                return nil
+            }
+            if currentDefaultInputID == virtualMicDeviceID {
+                return nil
+            }
+            savedPreviousInputDeviceID = currentDefaultInputID != 0 ? currentDefaultInputID : nil
+            switchedToVirtualMic = true
+            return virtualMicDeviceID
+        }
+
+        guard switchedToVirtualMic else { return nil }
+        let saved = savedPreviousInputDeviceID
+        switchedToVirtualMic = false
+        savedPreviousInputDeviceID = nil
+        guard let saved, saved != 0,
+              let virtualMicDeviceID,
+              currentDefaultInputID == virtualMicDeviceID else {
+            return nil
+        }
+        return saved
+    }
+
+    mutating func forceRestoreIfSwitched(
+        currentDefaultInputID: UInt32,
+        virtualMicDeviceID: UInt32?
+    ) -> UInt32? {
+        guard switchedToVirtualMic else { return nil }
+        let saved = savedPreviousInputDeviceID
+        switchedToVirtualMic = false
+        savedPreviousInputDeviceID = nil
+        guard let saved, saved != 0 else { return nil }
+        if let virtualMicDeviceID, currentDefaultInputID != virtualMicDeviceID {
+            return nil
+        }
+        if currentDefaultInputID == saved {
+            return nil
+        }
+        return saved
+    }
+}
 
 enum VirtualMicError: LocalizedError {
     case bundledDriverMissing
@@ -19,10 +75,129 @@ enum VirtualMicError: LocalizedError {
 
 enum VirtualMicManager {
     static let driverName = "DeskMateVirtualMic.driver"
+    static let driverDeviceUID = "dev.deskmate.virtualmic.device"
+    static let driverDeviceName = "桌伴副屏麦克风 (DeskMate Mic)"
     static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/DeskMateVirtualMic.driver"
     static let shmDir = "/Library/Application Support/DeskMate/VirtualMic"
     static let shmPath = "/Library/Application Support/DeskMate/VirtualMic/mic_ring_v2.shm"
     static let legacyShmPath = "/tmp/deskmate_virtual_mic_v1.shm"
+
+    static func currentDefaultInputDeviceID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID: AudioDeviceID = kAudioObjectUnknown
+        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &deviceID
+        )
+        guard status == noErr, deviceID != kAudioObjectUnknown else {
+            return nil
+        }
+        return deviceID
+    }
+
+    static func findDeskMateVirtualMicDeviceID() -> AudioDeviceID? {
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize >= UInt32(MemoryLayout<AudioDeviceID>.size) else {
+            return nil
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else {
+            return nil
+        }
+
+        for deviceID in deviceIDs where deviceID != kAudioObjectUnknown {
+            guard hasInputStreams(deviceID) else { continue }
+            if let uid = copyStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID),
+               (uid == driverDeviceUID || uid.contains("dev.deskmate") || uid.localizedCaseInsensitiveContains("DeskMate")) {
+                return deviceID
+            }
+            if let name = copyStringProperty(deviceID, selector: kAudioObjectPropertyName),
+               (name.localizedCaseInsensitiveContains("DeskMate") || name.contains("桌伴副屏")) {
+                return deviceID
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func setDefaultInputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        guard deviceID != kAudioObjectUnknown else { return false }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var target = deviceID
+        let dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            dataSize,
+            &target
+        )
+        return status == noErr
+    }
+
+    private static func hasInputStreams(_ deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr else {
+            return false
+        }
+        return size >= UInt32(MemoryLayout<AudioStreamID>.size)
+    }
+
+    private static func copyStringProperty(
+        _ objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector
+    ) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &value)
+        guard status == noErr, let cfString = value?.takeRetainedValue() else {
+            return nil
+        }
+        return cfString as String
+    }
 
     static func isDriverInstalled() -> Bool {
         FileManager.default.fileExists(atPath: installedDriverPath)

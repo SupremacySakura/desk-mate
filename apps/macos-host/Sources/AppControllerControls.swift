@@ -112,6 +112,50 @@ extension AppController {
         syncWindow()
     }
 
+    func setAutoSwitchDefaultInputForVirtualMic(_ enabled: Bool) {
+        autoSwitchDefaultInputForVirtualMic = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoSwitchDefaultInputPreference)
+        syncDefaultInputForVirtualMic()
+        syncWindow()
+    }
+
+    func syncDefaultInputForVirtualMic() {
+        let anyMicActive = serviceRunning && !options.dryRun && channels.values.contains {
+            $0.micEnabled && !$0.removedFromBridge
+        }
+        // Fast-path: avoid querying CoreAudio HAL when already in steady state.
+        if !anyMicActive && !defaultInputAutoSwitchGuard.switchedToVirtualMic {
+            return
+        }
+        if anyMicActive && autoSwitchDefaultInputForVirtualMic && defaultInputAutoSwitchGuard.switchedToVirtualMic {
+            return
+        }
+        let currentID = VirtualMicManager.currentDefaultInputDeviceID() ?? 0
+        let virtualMicID = VirtualMicManager.findDeskMateVirtualMicDeviceID()
+        guard let targetID = defaultInputAutoSwitchGuard.sync(
+            virtualMicActive: anyMicActive,
+            autoSwitchEnabled: autoSwitchDefaultInputForVirtualMic,
+            currentDefaultInputID: currentID,
+            virtualMicDeviceID: virtualMicID
+        ) else {
+            return
+        }
+        _ = VirtualMicManager.setDefaultInputDevice(targetID)
+    }
+
+    func forceRestoreDefaultInputForVirtualMic() {
+        guard defaultInputAutoSwitchGuard.switchedToVirtualMic else { return }
+        let currentID = VirtualMicManager.currentDefaultInputDeviceID() ?? 0
+        let virtualMicID = VirtualMicManager.findDeskMateVirtualMicDeviceID()
+        guard let restoreID = defaultInputAutoSwitchGuard.forceRestoreIfSwitched(
+            currentDefaultInputID: currentID,
+            virtualMicDeviceID: virtualMicID
+        ) else {
+            return
+        }
+        _ = VirtualMicManager.setDefaultInputDevice(restoreID)
+    }
+
     func toggleLinkMic(_ linkID: UInt64) {
         guard let channel = channels[linkID], bridgeHandle?.isValid == true else { return }
         if channel.micEnabled {
@@ -119,6 +163,7 @@ extension AppController {
             channel.micEnabled = false
             channel.micMuted = false
             channel.micRmsLevel = 0.0
+            syncDefaultInputForVirtualMic()
             syncWindow()
             return
         }
@@ -158,6 +203,7 @@ extension AppController {
             channel.micRmsLevel = 0.0
             showClipboardToast("当前设备暂不支持纯 USB 麦克风上行", isWarning: true)
         }
+        syncDefaultInputForVirtualMic()
         syncWindow()
     }
 
@@ -228,6 +274,7 @@ extension AppController {
                             self.showClipboardToast(msg, isWarning: true)
                         }
                     }
+                    self.syncDefaultInputForVirtualMic()
                 }
             case .failure(let error):
                 self.virtualMicStatusMessage = error.localizedDescription
@@ -239,6 +286,7 @@ extension AppController {
 
     func uninstallVirtualMicDriver() {
         guard !virtualMicBusy else { return }
+        forceRestoreDefaultInputForVirtualMic()
         _ = withBridge { bridge in
             for channel in channels.values where channel.micEnabled {
                 _ = dm_bridge_send_mic_control_for_link(bridge, channel.linkID, 2, 0, 48000, 1)
@@ -917,6 +965,7 @@ extension AppController {
             lanDiscoveryPublisher.stop()
             syncPowerKeepAlive()
             stopAudioCapture()
+            forceRestoreDefaultInputForVirtualMic()
             TouchBarCoordinator.shared.reset()
             ClipboardSyncCoordinator.shared.stop()
             var seen = Set<ObjectIdentifier>()

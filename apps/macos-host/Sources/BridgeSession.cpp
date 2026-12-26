@@ -659,7 +659,77 @@ void handle_mic_control_message_locked(
     }
   };
 
-  if (mmsg.command == deskmate::protocol::MicControlCommand::StatusReport) {
+  if (mmsg.command == deskmate::protocol::MicControlCommand::Start) {
+    const std::uint32_t eff_rate =
+        mmsg.sample_rate_hz > 0 ? mmsg.sample_rate_hz : 48000U;
+    const std::uint8_t eff_channels = mmsg.channels > 0 ? mmsg.channels : 1U;
+    cleanup_legacy_virtual_mic_shm(link->bridge);
+    std::string shm_error;
+    bool shm_ready = false;
+    {
+      std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
+      shm_ready = ensure_virtual_mic_shm_open_locked(link->bridge, &shm_error);
+    }
+    if (!shm_ready) {
+      link->log("[virtual-mic] mobile Start rejected; shared ring unavailable: " +
+                shm_error);
+      clear_mic_state();
+      bool sent_unavailable = false;
+      {
+        std::lock_guard lock(link->session_mutex);
+        if (link->session != nullptr) {
+          deskmate::protocol::MicControlMessage reply{};
+          reply.command = deskmate::protocol::MicControlCommand::StatusReport;
+          reply.flags = deskmate::protocol::kMicControlFlagDriverUnavailable;
+          reply.sample_rate_hz = eff_rate;
+          reply.channels = eff_channels;
+          sent_unavailable =
+              link->session->send_mic_control(reply) ==
+              deskmate::protocol::SessionCommandStatus::Ok;
+        }
+      }
+      if (sent_unavailable) {
+        signal_link_tx_wakeup(link);
+      }
+      return;
+    }
+
+    stop_other_active_mic_links(link->bridge, link->link_id, eff_rate,
+                                eff_channels);
+
+    bool ack_sent = false;
+    {
+      std::lock_guard lock(link->session_mutex);
+      if (link->session != nullptr) {
+        deskmate::protocol::MicControlMessage ack{};
+        ack.command = deskmate::protocol::MicControlCommand::StatusReport;
+        ack.flags = deskmate::protocol::kMicControlFlagAck;
+        ack.sample_rate_hz = eff_rate;
+        ack.channels = eff_channels;
+        ack_sent = link->session->send_mic_control(ack) ==
+                   deskmate::protocol::SessionCommandStatus::Ok;
+      }
+    }
+    if (!ack_sent) {
+      clear_mic_state();
+      return;
+    }
+
+    link->mic_enabled.store(true, std::memory_order_release);
+    link->mic_muted.store(false, std::memory_order_release);
+    link->mic_permission_denied.store(false, std::memory_order_release);
+    link->mic_aec_ns_enabled.store(
+        (mmsg.flags & deskmate::protocol::kMicControlFlagAecNsEnabled) != 0,
+        std::memory_order_release);
+    link->bridge->active_mic_link_id.store(link->link_id,
+                                           std::memory_order_release);
+    {
+      std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
+      link->bridge->virtual_mic_shm.set_active(true);
+      link->bridge->virtual_mic_shm.set_muted(false);
+    }
+    signal_link_tx_wakeup(link);
+  } else if (mmsg.command == deskmate::protocol::MicControlCommand::StatusReport) {
     if ((mmsg.flags & deskmate::protocol::kMicControlFlagPermissionDenied) !=
         0) {
       link->mic_permission_denied.store(true, std::memory_order_release);
@@ -745,6 +815,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
       std::vector<deskmate::protocol::OrderedHostInputItem> ordered_input_batch;
       std::vector<deskmate::protocol::PenInputEvent> pending_pen_batch;
       std::vector<deskmate::protocol::ReceivedClipboardText> clipboard_rx_batch;
+      std::vector<deskmate::protocol::MicControlMessage> mic_ctrl_batch;
+      std::vector<deskmate::protocol::ReceivedAudioFrame> uplink_batch;
       bool need_publish_intent = false;
       {
         std::unique_lock<std::mutex> lock(link->session_mutex);
@@ -1657,81 +1729,8 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   static_cast<std::int32_t>(color_profile.dynamic_range_mode);
               link->cached_color_profile_revision = color_rev;
             }
-            const auto mic_ctrl_batch = link->session->take_mic_control_messages();
-            for (const auto &mmsg : mic_ctrl_batch) {
-              handle_mic_control_message_locked(link, mmsg);
-            }
-            const auto uplink_batch = link->session->take_uplink_audio_frames();
-            if (!uplink_batch.empty()) {
-              const bool active_owner =
-                  link->mic_enabled.load(std::memory_order_acquire) &&
-                  !link->mic_muted.load(std::memory_order_acquire) &&
-                  link->bridge->active_mic_link_id.load(std::memory_order_acquire) == link->link_id;
-              if (active_owner) {
-                std::string shm_error;
-                bool shm_ok = false;
-                float peak_rms = 0.0F;
-                {
-                  std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
-                  shm_ok = ensure_virtual_mic_shm_open_locked(link->bridge,
-                                                              &shm_error);
-                  if (shm_ok) {
-                    for (const auto &received : uplink_batch) {
-                      if (received.frame.codec !=
-                              deskmate::protocol::AudioCodec::PcmS16Le ||
-                          received.frame.data.empty()) {
-                        continue;
-                      }
-                      const float rms =
-                          link->bridge->virtual_mic_shm.write_pcm_s16le(
-                              received.frame.data.data(),
-                              received.frame.data.size(),
-                              received.frame.sample_rate_hz,
-                              received.frame.channels);
-                      if (rms > peak_rms) peak_rms = rms;
-                    }
-                  }
-                }
-                if (!shm_ok) {
-                  link->log("[virtual-mic] runtime shm open failed: " +
-                            shm_error + "; stopping active mic source");
-                  deskmate::protocol::MicControlMessage stop_msg{};
-                  stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
-                  stop_msg.flags = 0;
-                  stop_msg.sample_rate_hz = 48000U;
-                  stop_msg.channels = 1U;
-                  (void)link->session->send_mic_control(stop_msg);
-                  link->mic_enabled.store(false, std::memory_order_release);
-                  link->mic_muted.store(false, std::memory_order_release);
-                  link->mic_aec_ns_enabled.store(false,
-                                                 std::memory_order_release);
-                  link->mic_rms_level.store(0.0F, std::memory_order_release);
-                  link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
-                  if (link->bridge->active_mic_link_id.load(
-                          std::memory_order_acquire) == link->link_id) {
-                    link->bridge->active_mic_link_id.store(
-                        0ULL, std::memory_order_release);
-                    std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
-                    link->bridge->virtual_mic_shm.reset_silence();
-                  }
-                } else {
-                  const float prev =
-                      link->mic_rms_level.load(std::memory_order_relaxed);
-                  const float smoothed = std::max(peak_rms, prev * 0.65F);
-                  link->mic_rms_level.store(smoothed, std::memory_order_relaxed);
-                  link->mic_last_frame_ns.store(
-                      deskmate::macos_mic::monotonic_now_ns(),
-                      std::memory_order_relaxed);
-                }
-              }
-            } else if (link->mic_enabled.load(std::memory_order_relaxed)) {
-              const auto last_ns = link->mic_last_frame_ns.load(std::memory_order_relaxed);
-              const auto now_ns = deskmate::macos_mic::monotonic_now_ns();
-              if (last_ns > 0ULL && now_ns > last_ns && (now_ns - last_ns) > 120'000'000ULL) {
-                const float prev = link->mic_rms_level.load(std::memory_order_relaxed);
-                link->mic_rms_level.store(prev * 0.7F, std::memory_order_relaxed);
-              }
-            }
+            mic_ctrl_batch = link->session->take_mic_control_messages();
+            uplink_batch = link->session->take_uplink_audio_frames();
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));
@@ -1767,6 +1766,94 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                link->pending_input_intent >= 0);
           link->pending_capture_intent = -1;
           link->pending_input_intent = -1;
+        }
+      }
+      // Handle mic control messages and uplink PCM outside session_mutex so
+      // single-owner arbitration can safely lock other links without ABBA
+      // deadlock while preserving exact FIFO ordering (e.g. Start -> Mute).
+      for (const auto &mmsg : mic_ctrl_batch) {
+        handle_mic_control_message_locked(link, mmsg);
+      }
+      if (!uplink_batch.empty()) {
+        const bool active_owner =
+            link->mic_enabled.load(std::memory_order_acquire) &&
+            !link->mic_muted.load(std::memory_order_acquire) &&
+            link->bridge->active_mic_link_id.load(std::memory_order_acquire) ==
+                link->link_id;
+        if (active_owner) {
+          std::string shm_error;
+          bool shm_ok = false;
+          float peak_rms = 0.0F;
+          {
+            std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
+            shm_ok = ensure_virtual_mic_shm_open_locked(link->bridge,
+                                                        &shm_error);
+            if (shm_ok) {
+              for (const auto &received : uplink_batch) {
+                if (received.frame.codec !=
+                        deskmate::protocol::AudioCodec::PcmS16Le ||
+                    received.frame.data.empty()) {
+                  continue;
+                }
+                const float rms =
+                    link->bridge->virtual_mic_shm.write_pcm_s16le(
+                        received.frame.data.data(), received.frame.data.size(),
+                        received.frame.sample_rate_hz,
+                        received.frame.channels);
+                if (rms > peak_rms) peak_rms = rms;
+              }
+            }
+          }
+          if (!shm_ok) {
+            link->log("[virtual-mic] runtime shm open failed: " + shm_error +
+                      "; stopping active mic source");
+            bool sent_stop = false;
+            {
+              std::lock_guard lock(link->session_mutex);
+              if (link->session != nullptr) {
+                deskmate::protocol::MicControlMessage stop_msg{};
+                stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+                stop_msg.flags = 0;
+                stop_msg.sample_rate_hz = 48000U;
+                stop_msg.channels = 1U;
+                sent_stop = link->session->send_mic_control(stop_msg) ==
+                            deskmate::protocol::SessionCommandStatus::Ok;
+              }
+            }
+            if (sent_stop) {
+              signal_link_tx_wakeup(link);
+            }
+            link->mic_enabled.store(false, std::memory_order_release);
+            link->mic_muted.store(false, std::memory_order_release);
+            link->mic_aec_ns_enabled.store(false, std::memory_order_release);
+            link->mic_rms_level.store(0.0F, std::memory_order_release);
+            link->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+            if (link->bridge->active_mic_link_id.load(
+                    std::memory_order_acquire) == link->link_id) {
+              link->bridge->active_mic_link_id.store(
+                  0ULL, std::memory_order_release);
+              std::lock_guard mic_lock(link->bridge->virtual_mic_mutex);
+              link->bridge->virtual_mic_shm.reset_silence();
+            }
+          } else {
+            const float prev =
+                link->mic_rms_level.load(std::memory_order_relaxed);
+            const float smoothed = std::max(peak_rms, prev * 0.65F);
+            link->mic_rms_level.store(smoothed, std::memory_order_relaxed);
+            link->mic_last_frame_ns.store(
+                deskmate::macos_mic::monotonic_now_ns(),
+                std::memory_order_relaxed);
+          }
+        }
+      } else if (link->mic_enabled.load(std::memory_order_relaxed)) {
+        const auto last_ns =
+            link->mic_last_frame_ns.load(std::memory_order_relaxed);
+        const auto now_ns = deskmate::macos_mic::monotonic_now_ns();
+        if (last_ns > 0ULL && now_ns > last_ns &&
+            (now_ns - last_ns) > 120'000'000ULL) {
+          const float prev =
+              link->mic_rms_level.load(std::memory_order_relaxed);
+          link->mic_rms_level.store(prev * 0.7F, std::memory_order_relaxed);
         }
       }
       // B1 & M1: session_mutex is released; validate against generation and

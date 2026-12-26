@@ -41,12 +41,18 @@ final class KeyboardTrackpadView extends FrameLayout {
         void onTouchBarConfigChanged(String configJson);
         void onTouchBarRecentAppsChanged(String recentAppsJson);
         void onTouchBarClipboardTextSent(String text);
+        void onVibeModeChanged(boolean active);
+        void onVibeSettingsChanged(VibeCodingModel.Settings settings);
+        void onVibeSetMicMuted(boolean muted);
+        void onVibeTogglePhoneMic();
+        float getVibeLiveRmsLevel();
     }
 
-    private enum LayoutMode {
+    enum LayoutMode {
         SPLIT("键鼠"),
         KEYBOARD("键盘"),
-        TRACKPAD("触控");
+        TRACKPAD("触控"),
+        VIBE("Vibe");
 
         final String label;
         LayoutMode(String label) { this.label = label; }
@@ -82,6 +88,14 @@ final class KeyboardTrackpadView extends FrameLayout {
     // Shell root + modal overlay
     private LinearLayout contentRoot;
     private TouchBarEditorModal touchBarEditorModal;
+    private VibeCodingEditorModal vibeEditorModal;
+    private VibeCodingModel.Settings vibeSettings = VibeCodingModel.Settings.defaults();
+    private boolean vibeConnected;
+    private boolean vibeMicDriverUnavailable;
+    private boolean vibeMicHostAck;
+    private boolean vibeMicPermissionGranted;
+    private String vibeLastForegroundAppId = "";
+    private long vibeLastAppPollAtMs;
 
     // Toolbar & banner views
     private View statusDot;
@@ -111,6 +125,7 @@ final class KeyboardTrackpadView extends FrameLayout {
     private LinearLayout bodySlot;
     private KeyboardPanelView keyboardPanel;
     private TrackpadPanelView trackpadPanel;
+    private VibeCodingPanelView vibePanel;
 
     KeyboardTrackpadView(Context context, long nativeHandle, boolean isPhone, Callbacks callbacks) {
         super(context);
@@ -140,6 +155,69 @@ final class KeyboardTrackpadView extends FrameLayout {
         }
         if (keyboardPanel != null) keyboardPanel.updatePalette(palette);
         if (trackpadPanel != null) trackpadPanel.updatePalette(palette);
+        if (vibePanel != null) vibePanel.updatePalette(palette);
+        if (vibeEditorModal != null) vibeEditorModal.updatePalette(palette);
+    }
+
+    boolean isVibeMode() {
+        return layoutMode == LayoutMode.VIBE;
+    }
+
+    void setVibeSettings(VibeCodingModel.Settings settings) {
+        this.vibeSettings = settings != null
+            ? VibeCodingModel.parseSettings(VibeCodingModel.serializeSettings(settings))
+            : VibeCodingModel.Settings.defaults();
+        if (vibePanel != null) {
+            vibePanel.setSettings(this.vibeSettings);
+        }
+    }
+
+    void updateVibeSessionState(boolean connected,
+                                boolean micDriverUnavailable,
+                                boolean micHostAck,
+                                boolean micPermissionGranted) {
+        this.vibeConnected = connected;
+        this.vibeMicDriverUnavailable = micDriverUnavailable;
+        this.vibeMicHostAck = micHostAck;
+        this.vibeMicPermissionGranted = micPermissionGranted;
+        if (layoutMode == LayoutMode.VIBE && nativeHandle != 0L) {
+            final long now = System.currentTimeMillis();
+            if (now - vibeLastAppPollAtMs >= 300L) {
+                vibeLastAppPollAtMs = now;
+                pollVibeForegroundApp();
+            }
+        }
+        if (vibePanel != null) {
+            final boolean isWin = VibeCodingModel.isWindowsHost(handshakeHostOs)
+                || VibeCodingModel.isWindowsHost(hostOs);
+            vibePanel.updateSessionState(
+                connected, isWin, micDriverUnavailable, micHostAck,
+                micPermissionGranted, keyboardHaptics, trackpadSpeed,
+                trackpadScrollSpeed, vibeLastForegroundAppId);
+        }
+    }
+
+    private void pollVibeForegroundApp() {
+        try {
+            final String json = NativeBridge.touchBarStateJson(nativeHandle);
+            if (json == null || json.isEmpty()) return;
+            final org.json.JSONObject root = new org.json.JSONObject(json);
+            final org.json.JSONObject sys = root.optJSONObject("system");
+            if (sys != null) {
+                final String appId = sys.optString("appId", "").trim();
+                if (!appId.isEmpty()) {
+                    vibeLastForegroundAppId = appId;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Ignore malformed state JSON.
+        }
+    }
+
+    void abortVibeSafety() {
+        if (vibePanel != null) {
+            vibePanel.abortSafety();
+        }
     }
 
     void setMultiFingerGestureConfig(boolean threeFingerEnabled, boolean macFourFingerEnabled) {
@@ -162,6 +240,10 @@ final class KeyboardTrackpadView extends FrameLayout {
     }
 
     boolean handleBackPressed() {
+        if (vibeEditorModal != null && vibeEditorModal.getVisibility() == VISIBLE) {
+            vibeEditorModal.closeModal();
+            return true;
+        }
         if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
             touchBarEditorModal.closeModal();
             return true;
@@ -206,8 +288,11 @@ final class KeyboardTrackpadView extends FrameLayout {
     }
 
     void onActivated() {
-        if (touchBarPanel != null) {
+        if (touchBarPanel != null && layoutMode != LayoutMode.VIBE) {
             touchBarPanel.startPolling();
+        }
+        if (vibePanel != null && layoutMode == LayoutMode.VIBE) {
+            vibePanel.onActivated();
         }
     }
 
@@ -217,8 +302,12 @@ final class KeyboardTrackpadView extends FrameLayout {
         if (touchBarEditorModal != null && touchBarEditorModal.getVisibility() == VISIBLE) {
             touchBarEditorModal.closeModal();
         }
+        if (vibeEditorModal != null && vibeEditorModal.getVisibility() == VISIBLE) {
+            vibeEditorModal.closeModal();
+        }
         if (keyboardPanel != null) keyboardPanel.clearAllState();
         if (trackpadPanel != null) trackpadPanel.clearAllState();
+        if (vibePanel != null) vibePanel.onDeactivated();
         if (touchBarPanel != null) touchBarPanel.stopPolling();
     }
 
@@ -348,8 +437,8 @@ final class KeyboardTrackpadView extends FrameLayout {
         segTrack.setPadding(dp(2.5f), dp(2.5f), dp(2.5f), dp(2.5f));
         segTrack.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, btnR, 0f));
         final LayoutMode[] modes = isPhone
-            ? new LayoutMode[] { LayoutMode.KEYBOARD, LayoutMode.TRACKPAD }
-            : new LayoutMode[] { LayoutMode.SPLIT, LayoutMode.KEYBOARD, LayoutMode.TRACKPAD };
+            ? new LayoutMode[] { LayoutMode.KEYBOARD, LayoutMode.TRACKPAD, LayoutMode.VIBE }
+            : new LayoutMode[] { LayoutMode.SPLIT, LayoutMode.KEYBOARD, LayoutMode.TRACKPAD, LayoutMode.VIBE };
         for (final LayoutMode m : modes) {
             final TextView seg = new TextView(ctx);
             seg.setText(m.label);
@@ -502,6 +591,29 @@ final class KeyboardTrackpadView extends FrameLayout {
         });
         touchBarEditorModal.setVisibility(GONE);
         addView(touchBarEditorModal, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 7. Vibe Coding settings & slot editor modal
+        vibeEditorModal = new VibeCodingEditorModal(ctx, isPhone,
+            new VibeCodingEditorModal.Callbacks() {
+                @Override
+                public void onSettingsChanged(VibeCodingModel.Settings settings) {
+                    vibeSettings = settings;
+                    if (vibePanel != null) {
+                        vibePanel.setSettings(settings);
+                    }
+                    callbacks.onVibeSettingsChanged(settings);
+                }
+
+                @Override
+                public void onClose() {
+                    if (vibeEditorModal != null) {
+                        vibeEditorModal.setVisibility(GONE);
+                    }
+                }
+            });
+        vibeEditorModal.setVisibility(GONE);
+        addView(vibeEditorModal, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
@@ -743,15 +855,33 @@ final class KeyboardTrackpadView extends FrameLayout {
     private void setLayoutMode(LayoutMode next) {
         if (isPhone && next == LayoutMode.SPLIT) return;
         if (next == layoutMode) return;
+        final boolean wasVibe = (layoutMode == LayoutMode.VIBE);
+        final boolean enteringVibe = (next == LayoutMode.VIBE);
         releaseAllTouchBarModifiers();
+        if (wasVibe && vibePanel != null) {
+            vibePanel.onDeactivated();
+        }
         emitSafetyReleaseAll();
         layoutMode = next;
         touchBarExpanded = (next == LayoutMode.KEYBOARD && !isPhone);
         if (touchBarPanel != null) {
-            touchBarPanel.updateProps(isMacLayout, keyboardHaptics, fnActive, touchBarExpanded);
+            touchBarPanel.setVisibility(enteringVibe ? GONE : VISIBLE);
+            if (enteringVibe) {
+                touchBarPanel.stopPolling();
+            } else {
+                touchBarPanel.startPolling();
+                touchBarPanel.updateProps(isMacLayout, keyboardHaptics, fnActive, touchBarExpanded);
+            }
+        }
+        if (enteringVibe && tuningExpanded) {
+            tuningExpanded = false;
+            if (tuningDrawer != null) tuningDrawer.setVisibility(GONE);
         }
         refreshChrome();
         rebuildBody();
+        if (wasVibe != enteringVibe) {
+            callbacks.onVibeModeChanged(enteringVibe);
+        }
         UiModels.animateCardSwap(bodySlot);
     }
 
@@ -787,8 +917,52 @@ final class KeyboardTrackpadView extends FrameLayout {
         final Context ctx = getContext();
         keyboardPanel = null;
         trackpadPanel = null;
+        vibePanel = null;
 
-        if (layoutMode == LayoutMode.KEYBOARD || (isPhone && layoutMode == LayoutMode.SPLIT)) {
+        if (layoutMode == LayoutMode.VIBE) {
+            vibePanel = new VibeCodingPanelView(ctx, nativeHandle, isPhone, palette,
+                new VibeCodingPanelView.Callbacks() {
+                    @Override
+                    public void onSettingsChanged(VibeCodingModel.Settings settings) {
+                        vibeSettings = settings;
+                        callbacks.onVibeSettingsChanged(settings);
+                    }
+
+                    @Override
+                    public void onSetMicMuted(boolean muted) {
+                        callbacks.onVibeSetMicMuted(muted);
+                    }
+
+                    @Override
+                    public void onRequestOpenSettings(int slotIndex) {
+                        if (vibeEditorModal != null) {
+                            final boolean isWin = VibeCodingModel.isWindowsHost(handshakeHostOs)
+                                || VibeCodingModel.isWindowsHost(hostOs);
+                            vibeEditorModal.open(vibeSettings, isWin, slotIndex);
+                        }
+                    }
+
+                    @Override
+                    public void onTogglePhoneMic() {
+                        callbacks.onVibeTogglePhoneMic();
+                    }
+
+                    @Override
+                    public float getLiveRmsLevel() {
+                        return callbacks.getVibeLiveRmsLevel();
+                    }
+                });
+            vibePanel.setSettings(vibeSettings);
+            final boolean isWin = VibeCodingModel.isWindowsHost(handshakeHostOs)
+                || VibeCodingModel.isWindowsHost(hostOs);
+            vibePanel.updateSessionState(
+                vibeConnected, isWin, vibeMicDriverUnavailable, vibeMicHostAck,
+                vibeMicPermissionGranted, keyboardHaptics, trackpadSpeed,
+                trackpadScrollSpeed, vibeLastForegroundAppId);
+            bodySlot.addView(vibePanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            vibePanel.onActivated();
+        } else if (layoutMode == LayoutMode.KEYBOARD || (isPhone && layoutMode == LayoutMode.SPLIT)) {
             if (!isPhone) {
                 bodySlot.addView(new View(ctx), new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, touchBarExpanded ? 25f : 33f));

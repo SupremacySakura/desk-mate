@@ -93,6 +93,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final int REQ_POST_NOTIFICATIONS = 1001;
     private static final int REQ_RECORD_AUDIO = 1002;
     private static final int REQ_CAMERA_QR = 1003;
+    private static final int REQ_RECORD_AUDIO_VIBE = 1004;
 
     private static final long DISPLAY_DISCONNECTED_TIMEOUT_MS = 2000L;
     private static final long DISPLAY_RECONNECT_FALLBACK_MS = 5000L;
@@ -182,6 +183,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean micActive = false;
     private boolean micMuted = false;
     private boolean micHeadphoneHintShown = false;
+    private VibeCodingModel.Settings vibeSettings = VibeCodingModel.Settings.defaults();
+    private boolean keyboardVibeActive = false;
+    private boolean vibeMicStandbyActive = false;
+    private long vibeMicStandbyStartedAtMs = 0L;
+    private boolean vibeDriverHintShown = false;
     private boolean askedNotificationPermission;
     private volatile long nativeHandle;
     private Surface surface;
@@ -441,6 +447,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             prefs.getString(UpdatePolicy.PREF_MIRROR_PREFIX, ""));
         UiModels.setReduceMotion(reduceMotion);
         micCapturer.setNoiseSuppressionEnabled(micNoiseSuppression);
+        vibeSettings = VibeCodingStore.load(this);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
             prefs.getFloat(KEY_TRACKPAD_SPEED, UiModels.DEFAULT_TRACKPAD_SPEED));
@@ -598,7 +605,72 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             System.currentTimeMillis());
                     }
                 }
+
+                @Override
+                public void onVibeModeChanged(boolean active) {
+                    keyboardVibeActive = active;
+                    vibeDriverHintShown = false;
+                    DeviceLayout.applyWindowPresentation(
+                        MainActivity.this, isPhone, page == UiModels.Page.DISPLAY,
+                        effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
+                        page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
+                    if (active) {
+                        startVibeMicStandbyIfEligible(true);
+                    } else {
+                        stopVibeMicStandby();
+                    }
+                    updateKeyboardViewState();
+                }
+
+                @Override
+                public void onVibeSettingsChanged(VibeCodingModel.Settings settings) {
+                    vibeSettings = settings != null
+                        ? VibeCodingModel.parseSettings(VibeCodingModel.serializeSettings(settings))
+                        : VibeCodingModel.Settings.defaults();
+                    VibeCodingStore.save(MainActivity.this, vibeSettings);
+                    if (keyboardVibeActive && page == UiModels.Page.KEYBOARD) {
+                        if (vibeSettings.phoneMicEnabled) {
+                            startVibeMicStandbyIfEligible(true);
+                        } else {
+                            stopVibeMicStandby();
+                        }
+                    }
+                    updateKeyboardViewState();
+                }
+
+                @Override
+                public void onVibeSetMicMuted(boolean muted) {
+                    if (!vibeMicStandbyActive) {
+                        return;
+                    }
+                    micMuted = muted;
+                    micCapturer.setMuted(muted);
+                    if (nativeHandle != 0L) {
+                        NativeBridge.setMicMuted(nativeHandle, muted);
+                    }
+                }
+
+                @Override
+                public void onVibeTogglePhoneMic() {
+                    vibeSettings.phoneMicEnabled = !vibeSettings.phoneMicEnabled;
+                    VibeCodingStore.save(MainActivity.this, vibeSettings);
+                    if (keyboardTrackpadView != null) {
+                        keyboardTrackpadView.setVibeSettings(vibeSettings);
+                    }
+                    if (vibeSettings.phoneMicEnabled) {
+                        startVibeMicStandbyIfEligible(true);
+                    } else {
+                        stopVibeMicStandby();
+                    }
+                    updateKeyboardViewState();
+                }
+
+                @Override
+                public float getVibeLiveRmsLevel() {
+                    return vibeMicStandbyActive ? micCapturer.getRmsLevel() : 0f;
+                }
             });
+        keyboardTrackpadView.setVibeSettings(vibeSettings);
         keyboardTrackpadView.setMultiFingerGestureConfig(threeFingerGesture, macFourFingerGesture);
         keyboardTrackpadView.loadTouchBarPreferences(
             prefs.getString(TouchBarCustomScenes.STORAGE_KEY_CONFIG, ""),
@@ -835,6 +907,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayInput.cancelActiveFingers();
         if (page == UiModels.Page.KEYBOARD || page == UiModels.Page.DRAWING_TABLET) {
             if (keyboardTrackpadView != null && page == UiModels.Page.KEYBOARD) {
+                keyboardTrackpadView.abortVibeSafety();
+                stopVibeMicStandby();
                 keyboardTrackpadView.onDeactivated();
             }
             if (drawingTabletView != null && page == UiModels.Page.DRAWING_TABLET) {
@@ -888,7 +962,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
             effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
-            page == UiModels.Page.DRAWING_TABLET);
+            page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
         if (rootView != null) {
             rootView.requestApplyInsets();
         }
@@ -1870,6 +1944,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     fps = 0;
                     rxFps = 0;
                     if (keyboardTrackpadView != null) {
+                        keyboardTrackpadView.abortVibeSafety();
+                        stopVibeMicStandby();
                         keyboardTrackpadView.releaseAllTouchBarModifiers();
                     }
                     if ("peer_disconnected".equals(engine.failure) || !autoReconnect) {
@@ -2436,6 +2512,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             hideDisplayGestureToastImmediate();
         }
         if (leavingKeyboard && keyboardTrackpadView != null) {
+            keyboardTrackpadView.abortVibeSafety();
+            stopVibeMicStandby();
             keyboardTrackpadView.onDeactivated();
         }
         if (leavingTablet && drawingTabletView != null) {
@@ -2452,6 +2530,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         if (enteringKeyboard && keyboardTrackpadView != null) {
             keyboardTrackpadView.onActivated();
+            if (keyboardVibeActive) {
+                startVibeMicStandbyIfEligible(true);
+            }
         }
         if (enteringTablet && drawingTabletView != null) {
             drawingTabletView.onActivated();
@@ -2460,7 +2541,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
             effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
-            page == UiModels.Page.DRAWING_TABLET);
+            page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
         final boolean shellPageSwap = (target == UiModels.Page.HOME
             || target == UiModels.Page.PC_MODES
             || target == UiModels.Page.SETTINGS
@@ -2804,7 +2885,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
             effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
-            page == UiModels.Page.DRAWING_TABLET);
+            page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
         if (isTransportConnected()) {
             orientationChangedWhileConnected = true;
         }
@@ -2817,7 +2898,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         DeviceLayout.applyWindowPresentation(
             this, isPhone, page == UiModels.Page.DISPLAY,
             effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
-            page == UiModels.Page.DRAWING_TABLET);
+            page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
         if (isTransportConnected() && started && nativeHandle != 0L) {
@@ -2966,6 +3047,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             keyboardHaptics, trackpadSpeed, trackpadScrollSpeed,
             keyboardReconnectState, keyboardReconnectAttempt,
             KEYBOARD_RECONNECT_DELAYS_MS.length);
+        final boolean hasMicPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+            || checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        final boolean connected = isTransportConnected()
+            && engine != null && "streaming".equals(engine.session);
+        keyboardTrackpadView.updateVibeSessionState(
+            connected,
+            engine != null && engine.micDriverUnavailable,
+            engine != null && engine.micHostAck,
+            hasMicPerm);
     }
 
     private void updateDrawingTabletViewState() {
@@ -4737,6 +4828,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (snap == null) {
             return;
         }
+        if (vibeMicStandbyActive) {
+            if (snap.micDriverUnavailable) {
+                stopVibeMicStandby();
+                if (!vibeDriverHintShown) {
+                    vibeDriverHintShown = true;
+                    showToast("电脑未安装虚拟麦驱动，已降级为仅发听写热键");
+                }
+                updateKeyboardViewState();
+            } else if (!snap.micHotStandby
+                    && (System.currentTimeMillis() - vibeMicStandbyStartedAtMs) > 900L) {
+                // Host preempted / stopped hot-standby cleanly.
+                stopVibeMicStandby();
+                updateKeyboardViewState();
+            }
+            return;
+        }
         final boolean streaming = "streaming".equals(snap.session);
         final MicSessionGate.HostSyncResult res = micGate.onHostSnapshot(
             streaming, snap.micSessionGen, snap.micRequestGen,
@@ -4868,9 +4975,88 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         updateDisplayHudState();
     }
 
+    private void startVibeMicStandbyIfEligible(boolean allowRequestPermission) {
+        if (page != UiModels.Page.KEYBOARD || !keyboardVibeActive
+                || !vibeSettings.phoneMicEnabled || nativeHandle == 0L
+                || !isTransportConnected()) {
+            return;
+        }
+        if (engine != null && engine.micDriverUnavailable) {
+            return;
+        }
+        final boolean hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+            || checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!hasPerm) {
+            if (allowRequestPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                requestPermissions(
+                    new String[] { Manifest.permission.RECORD_AUDIO },
+                    REQ_RECORD_AUDIO_VIBE);
+            }
+            return;
+        }
+        if (vibeMicStandbyActive) {
+            return;
+        }
+        final UiModels.EngineSnapshot live = UiModels.parseEngine(NativeBridge.snapshot(nativeHandle));
+        if (live == null || !"streaming".equals(live.session) || live.micDriverUnavailable) {
+            return;
+        }
+        // Stop any conflicting host-initiated capture before entering Vibe hot-standby.
+        if (micActive || micCapturer.isRunning()) {
+            stopLocalMicCapture(false);
+        }
+        micCapturer.setMuted(true);
+        final boolean startedOk = micCapturer.start((pcm, len, sampleRate, channels) -> {
+            final long handle = nativeHandle;
+            if (handle != 0L && vibeMicStandbyActive) {
+                NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
+            }
+        });
+        if (!startedOk) {
+            showToast("手机麦克风启动失败，已切换为仅发听写热键");
+            return;
+        }
+        final boolean nativeOk = NativeBridge.requestMicHotStandby(nativeHandle, true);
+        if (!nativeOk) {
+            micCapturer.stop();
+            return;
+        }
+        vibeMicStandbyActive = true;
+        vibeMicStandbyStartedAtMs = System.currentTimeMillis();
+        micMuted = true;
+        updateKeyboardViewState();
+    }
+
+    private void stopVibeMicStandby() {
+        final boolean wasActive = vibeMicStandbyActive;
+        vibeMicStandbyActive = false;
+        vibeMicStandbyStartedAtMs = 0L;
+        if (wasActive) {
+            micCapturer.setMuted(true);
+            micCapturer.stop();
+            micMuted = true;
+            if (nativeHandle != 0L) {
+                NativeBridge.requestMicHotStandby(nativeHandle, false);
+            }
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO_VIBE) {
+            final boolean granted = grantResults != null && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted && page == UiModels.Page.KEYBOARD && keyboardVibeActive
+                    && vibeSettings.phoneMicEnabled) {
+                startVibeMicStandbyIfEligible(false);
+            } else if (!granted) {
+                showToast("未授予麦克风权限，已切换为仅发听写热键模式");
+            }
+            updateKeyboardViewState();
+            return;
+        }
         if (requestCode == REQ_RECORD_AUDIO) {
             final MicSessionGate.PermissionToken token = pendingMicPermissionToken;
             pendingMicPermissionToken = null;

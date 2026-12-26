@@ -191,6 +191,14 @@ WindowsScanCode hid_usage_to_windows_scancode(
     case 0x43: return {0x44, false};  // F10
     case 0x44: return {0x57, false};  // F11
     case 0x45: return {0x58, false};  // F12
+    case 0x68: return {0x64, false};  // F13
+    case 0x69: return {0x65, false};  // F14
+    case 0x6A: return {0x66, false};  // F15
+    case 0x6B: return {0x67, false};  // F16
+    case 0x6C: return {0x68, false};  // F17
+    case 0x6D: return {0x69, false};  // F18
+    case 0x6E: return {0x6A, false};  // F19
+    case 0x6F: return {0x6B, false};  // F20
     case 0x46: return {0x37, true};   // PrintScreen
     case 0x47: return {0x46, false};  // ScrollLock
     case 0x48: return {0x45, false};  // Pause

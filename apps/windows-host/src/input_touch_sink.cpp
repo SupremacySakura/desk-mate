@@ -644,10 +644,20 @@ class Win32TouchInputSink final : public TouchInputSink {
                          bool down) override {
     INPUT input{};
     input.type = INPUT_KEYBOARD;
-    input.ki.wScan = scancode;
-    input.ki.dwFlags = KEYEVENTF_SCANCODE |
-                       (extended ? KEYEVENTF_EXTENDEDKEY : 0) |
-                       (down ? 0 : KEYEVENTF_KEYUP);
+    // Standard Windows layouts map Set-1 scan codes 0x64..0x6B to VK_F13..VK_F20.
+    // On custom layouts where VSC->VK translation returns 0, fall back to explicit
+    // VK_F13..VK_F20 so dictation/hotkey listeners still receive the key.
+    if (!extended && scancode >= 0x64 && scancode <= 0x6B &&
+        MapVirtualKeyW(scancode, MAPVK_VSC_TO_VK_EX) == 0) {
+      input.ki.wVk = static_cast<WORD>(VK_F13 + (scancode - 0x64));
+      input.ki.wScan = scancode;
+      input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    } else {
+      input.ki.wScan = scancode;
+      input.ki.dwFlags = KEYEVENTF_SCANCODE |
+                         (extended ? KEYEVENTF_EXTENDEDKEY : 0) |
+                         (down ? 0 : KEYEVENTF_KEYUP);
+    }
     const bool ok = SendInput(1, &input, sizeof(input)) == 1;
     if (!ok) {
       handle_signal_a_failure(GetLastError(), false, 0, 0);

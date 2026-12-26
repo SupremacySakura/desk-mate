@@ -539,6 +539,10 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
     mic_uplink_queue_.clear();
     mic_requested_ = false;
     mic_remote_muted_ = false;
+    mic_hot_standby_ = false;
+    mic_muted_ = true;
+    mic_driver_unavailable_ = false;
+    mic_host_ack_ = false;
     mic_capture_active_ = false;
     mic_active_session_gen_ = 0;
     mic_active_request_gen_ = 0;
@@ -794,6 +798,10 @@ void ClientEngine::reset_lan_state(
     mic_uplink_queue_.clear();
     mic_requested_ = false;
     mic_remote_muted_ = false;
+    mic_hot_standby_ = false;
+    mic_muted_ = true;
+    mic_driver_unavailable_ = false;
+    mic_host_ack_ = false;
     mic_capture_active_ = false;
     mic_active_session_gen_ = 0;
     mic_active_request_gen_ = 0;
@@ -1196,9 +1204,14 @@ void ClientEngine::stop() {
     mic_capture_active_ = false;
     mic_active_session_gen_ = 0;
     mic_active_request_gen_ = 0;
-    if (mic_requested_ || mic_remote_muted_) {
+    if (mic_requested_ || mic_remote_muted_ || mic_hot_standby_ ||
+        mic_driver_unavailable_ || mic_host_ack_) {
       mic_requested_ = false;
       mic_remote_muted_ = false;
+      mic_hot_standby_ = false;
+      mic_muted_ = true;
+      mic_driver_unavailable_ = false;
+      mic_host_ack_ = false;
       ++mic_control_seq_;
     }
     ++mic_request_gen_;
@@ -1697,6 +1710,110 @@ bool ClientEngine::set_mic_capture_gate(bool active,
   return true;
 }
 
+bool ClientEngine::request_mic_hot_standby(bool enabled) {
+  if (enabled) {
+    if (!running()) {
+      return false;
+    }
+    bool is_streaming = false;
+    {
+      std::lock_guard state_lock(mutex_);
+      is_streaming = (state_ == "streaming");
+    }
+    if (!is_streaming) {
+      return false;
+    }
+    {
+      std::lock_guard lock(mic_mutex_);
+      mic_driver_unavailable_ = false;
+      mic_host_ack_ = false;
+      mic_hot_standby_ = true;
+      mic_muted_ = true;
+      mic_uplink_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+
+      deskmate::protocol::MicControlMessage start_msg;
+      start_msg.command = deskmate::protocol::MicControlCommand::Start;
+      start_msg.flags = 0;
+      start_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+      start_msg.channels = deskmate::protocol::kDefaultMicChannels;
+
+      deskmate::protocol::MicControlMessage mute_msg;
+      mute_msg.command = deskmate::protocol::MicControlCommand::Mute;
+      mute_msg.flags = 0;
+      mute_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+      mute_msg.channels = deskmate::protocol::kDefaultMicChannels;
+
+      while (mic_control_outbound_queue_.size() > 14) {
+        mic_control_outbound_queue_.pop_front();
+      }
+      mic_control_outbound_queue_.push_back(start_msg);
+      mic_control_outbound_queue_.push_back(mute_msg);
+      has_pending_mic_control_.store(true, std::memory_order_release);
+      ++mic_control_seq_;
+    }
+    wake_worker();
+    return true;
+  }
+
+  {
+    std::lock_guard lock(mic_mutex_);
+    const bool was_standby = mic_hot_standby_;
+    mic_hot_standby_ = false;
+    mic_muted_ = true;
+    mic_uplink_queue_.clear();
+    has_pending_mic_uplink_.store(false, std::memory_order_release);
+    if (was_standby && running()) {
+      deskmate::protocol::MicControlMessage stop_msg;
+      stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+      stop_msg.flags = 0;
+      stop_msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+      stop_msg.channels = deskmate::protocol::kDefaultMicChannels;
+      if (mic_control_outbound_queue_.size() >= 16) {
+        mic_control_outbound_queue_.pop_front();
+      }
+      mic_control_outbound_queue_.push_back(stop_msg);
+      has_pending_mic_control_.store(true, std::memory_order_release);
+    }
+    ++mic_control_seq_;
+  }
+  if (running()) {
+    wake_worker();
+  }
+  return true;
+}
+
+bool ClientEngine::set_mic_muted(bool muted) {
+  bool should_wake = false;
+  {
+    std::lock_guard lock(mic_mutex_);
+    mic_muted_ = muted;
+    if (muted) {
+      mic_uplink_queue_.clear();
+      has_pending_mic_uplink_.store(false, std::memory_order_release);
+    }
+    if (running() && (mic_hot_standby_ || mic_requested_ || mic_capture_active_)) {
+      deskmate::protocol::MicControlMessage msg;
+      msg.command = muted ? deskmate::protocol::MicControlCommand::Mute
+                          : deskmate::protocol::MicControlCommand::Unmute;
+      msg.flags = 0;
+      msg.sample_rate_hz = deskmate::protocol::kDefaultMicSampleRateHz;
+      msg.channels = deskmate::protocol::kDefaultMicChannels;
+      if (mic_control_outbound_queue_.size() >= 16) {
+        mic_control_outbound_queue_.pop_front();
+      }
+      mic_control_outbound_queue_.push_back(msg);
+      has_pending_mic_control_.store(true, std::memory_order_release);
+      should_wake = true;
+    }
+    ++mic_control_seq_;
+  }
+  if (should_wake) {
+    wake_worker();
+  }
+  return true;
+}
+
 bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
                                        std::size_t bytes,
                                        std::uint32_t sample_rate_hz,
@@ -1714,10 +1831,15 @@ bool ClientEngine::send_uplink_mic_pcm(const std::uint8_t* pcm,
   frame.data.assign(pcm, pcm + bytes);
   {
     std::lock_guard lock(mic_mutex_);
-    if (!mic_capture_active_ || !mic_requested_ || mic_remote_muted_ ||
-        mic_session_gen_ == 0 ||
-        mic_active_session_gen_ != mic_session_gen_ ||
-        mic_active_request_gen_ != mic_request_gen_) {
+    const bool host_gate_ok =
+        mic_capture_active_ && mic_requested_ && !mic_remote_muted_ &&
+        !mic_muted_ && mic_session_gen_ != 0 &&
+        mic_active_session_gen_ == mic_session_gen_ &&
+        mic_active_request_gen_ == mic_request_gen_;
+    const bool standby_gate_ok =
+        mic_hot_standby_ && !mic_driver_unavailable_ && !mic_remote_muted_ &&
+        !mic_muted_ && mic_session_gen_ != 0;
+    if (!host_gate_ok && !standby_gate_ok) {
       return false;
     }
     if (mic_uplink_queue_.size() >= 8) {
@@ -2036,10 +2158,15 @@ void ClientEngine::flush_mic_uplink() {
   bool allowed = false;
   {
     std::lock_guard lock(mic_mutex_);
-    allowed = mic_capture_active_ && mic_requested_ && !mic_remote_muted_ &&
-              mic_session_gen_ != 0 &&
-              mic_active_session_gen_ == mic_session_gen_ &&
-              mic_active_request_gen_ == mic_request_gen_;
+    const bool host_gate_ok =
+        mic_capture_active_ && mic_requested_ && !mic_remote_muted_ &&
+        !mic_muted_ && mic_session_gen_ != 0 &&
+        mic_active_session_gen_ == mic_session_gen_ &&
+        mic_active_request_gen_ == mic_request_gen_;
+    const bool standby_gate_ok =
+        mic_hot_standby_ && !mic_driver_unavailable_ && !mic_remote_muted_ &&
+        !mic_muted_ && mic_session_gen_ != 0;
+    allowed = host_gate_ok || standby_gate_ok;
     if (allowed) {
       pending.swap(mic_uplink_queue_);
     } else {
@@ -2504,12 +2631,17 @@ void ClientEngine::drain_mic_control() {
       case deskmate::protocol::MicControlCommand::Start:
         mic_requested_ = true;
         mic_remote_muted_ = false;
+        if (!mic_hot_standby_) {
+          mic_muted_ = false;
+        }
         ++mic_request_gen_;
         ++mic_control_seq_;
         break;
       case deskmate::protocol::MicControlCommand::Stop:
         mic_requested_ = false;
+        mic_hot_standby_ = false;
         mic_remote_muted_ = false;
+        mic_muted_ = true;
         mic_capture_active_ = false;
         mic_active_session_gen_ = 0;
         mic_active_request_gen_ = 0;
@@ -2527,6 +2659,22 @@ void ClientEngine::drain_mic_control() {
       case deskmate::protocol::MicControlCommand::Unmute:
         mic_remote_muted_ = false;
         ++mic_control_seq_;
+        break;
+      case deskmate::protocol::MicControlCommand::StatusReport:
+        if ((msg.flags & deskmate::protocol::kMicControlFlagDriverUnavailable) !=
+            0) {
+          mic_driver_unavailable_ = true;
+          mic_host_ack_ = false;
+          mic_hot_standby_ = false;
+          mic_muted_ = true;
+          mic_uplink_queue_.clear();
+          has_pending_mic_uplink_.store(false, std::memory_order_release);
+          ++mic_control_seq_;
+        } else if ((msg.flags & deskmate::protocol::kMicControlFlagAck) != 0) {
+          mic_host_ack_ = true;
+          mic_driver_unavailable_ = false;
+          ++mic_control_seq_;
+        }
         break;
       default:
         break;
@@ -3150,9 +3298,14 @@ void ClientEngine::worker_main() {
       mic_capture_active_ = false;
       mic_active_session_gen_ = 0;
       mic_active_request_gen_ = 0;
-      if (mic_requested_ || mic_remote_muted_) {
+      if (mic_requested_ || mic_remote_muted_ || mic_hot_standby_ ||
+          mic_driver_unavailable_ || mic_host_ack_) {
         mic_requested_ = false;
         mic_remote_muted_ = false;
+        mic_hot_standby_ = false;
+        mic_muted_ = true;
+        mic_driver_unavailable_ = false;
+        mic_host_ack_ = false;
         ++mic_control_seq_;
       }
       ++mic_request_gen_;
@@ -3502,6 +3655,10 @@ bool ClientEngine::run_lan_connection(
     ++mic_request_gen_;
     mic_requested_ = false;
     mic_remote_muted_ = false;
+    mic_hot_standby_ = false;
+    mic_muted_ = true;
+    mic_driver_unavailable_ = false;
+    mic_host_ack_ = false;
     mic_capture_active_ = false;
     mic_active_session_gen_ = 0;
     mic_active_request_gen_ = 0;
@@ -3872,9 +4029,14 @@ bool ClientEngine::run_lan_connection(
     mic_capture_active_ = false;
     mic_active_session_gen_ = 0;
     mic_active_request_gen_ = 0;
-    if (mic_requested_ || mic_remote_muted_) {
+    if (mic_requested_ || mic_remote_muted_ || mic_hot_standby_ ||
+        mic_driver_unavailable_ || mic_host_ack_) {
       mic_requested_ = false;
       mic_remote_muted_ = false;
+      mic_hot_standby_ = false;
+      mic_muted_ = true;
+      mic_driver_unavailable_ = false;
+      mic_host_ack_ = false;
       ++mic_control_seq_;
     }
     ++mic_request_gen_;
@@ -4006,6 +4168,10 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
     std::lock_guard mic_lock(mic_mutex_);
     copy.mic_requested = mic_requested_;
     copy.mic_remote_muted = mic_remote_muted_;
+    copy.mic_driver_unavailable = mic_driver_unavailable_;
+    copy.mic_host_ack = mic_host_ack_;
+    copy.mic_hot_standby = mic_hot_standby_;
+    copy.mic_muted = mic_muted_ || mic_remote_muted_;
     copy.mic_control_seq = mic_control_seq_;
     copy.mic_session_gen = mic_session_gen_;
     copy.mic_request_gen = mic_request_gen_;

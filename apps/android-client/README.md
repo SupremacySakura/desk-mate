@@ -108,7 +108,12 @@ app/src/main/java/.../TabletExpressKeys.java    纯 Java ExpressKeys 多方案�
 app/src/main/java/.../DrawingTabletView.java    纯数位板极简深色 OLED 画布、零延迟手写笔准星、等比映射框与左右手可折叠 ExpressKeys 快捷键栏
 app/src/main/java/.../ExpressKeysEditorModal.java 全功能 ExpressKeys 方案管理与槽位快捷键可视化编辑弹窗
 app/src/main/java/.../KeyboardLayout.java       HID/触控板/Touch Bar 协议常量、Mac/Win 14.5u 键位表与分级触觉反馈
-app/src/main/java/.../KeyboardTrackpadView.java 键盘与触控板工作台（Canvas 零 Diff 键盘、掌压抑制多点触控板、顶栏与调校抽屉）
+app/src/main/java/.../KeyboardTrackpadView.java 键盘与触控板工作台（Canvas 零 Diff 键盘、掌压抑制多点触控板、顶栏含 Vibe 入口与调校抽屉）
+app/src/main/java/.../VibeCodingModel.java    纯 Java Vibe Coding 听写预设、3 套可编辑 8 槽位 AI 方案与 350 ms 防抖自动切换
+app/src/main/java/.../VibePttController.java  纯 Java Vibe PTT 四向手势（左滑取消/上滑锁定/右滑自动发送）状态机
+app/src/main/java/.../VibeCodingStore.java    Vibe Coding 配置本地持久化（SharedPreferences）
+app/src/main/java/.../VibeCodingPanelView.java 手机竖屏单手遥控 / 平板横屏双栏 Vibe 控制台（波形、动作网格、核心控制条、PTT 按钮）
+app/src/main/java/.../VibeCodingEditorModal.java Vibe Coding 听写热键与 8 槽位动作可视化编辑弹窗
 app/src/main/java/.../TouchBarPanelView.java    跨平台 OLED Touch Bar（实时歌词/频谱/封面流光、5 模式中栏、fn F1-F12 与 Control Strip）
 app/src/main/java/.../TouchBarFluidSliderView.java  60fps 粒子流光亮度/音量滑条（棘轮触觉与橡皮筋回弹）
 app/src/main/java/.../SettingsCategoryIconView.java  设置分类共享图标视图
@@ -160,7 +165,8 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
   - 平板端首页支持热切入零视频流 **纯数位板模式（`WorkMode::DrawingTablet = 4`）**（手机形态隐藏该入口）：呈现 `#07090D` OLED 深色画布、0 ms 零延迟手写笔准星、按 `TabletTargetInfo` 等比居中计算的有效感应边框（支持「等比约束 / 铺满全屏」即时切换），以及左/右手可换侧、可折叠的 ExpressKeys 快捷键栏（含通用绘画 / 笔记批注 / 设计通用 3 套内置预设与完整方案管理、槽位可视化编辑器；复用 HID 键盘/Consumer 通道与软橡皮、笔右键切换）。
   - **自定义压感曲线与旁路实时试笔预览**：数位板模式顶部工具栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔」均支持弹出深色 OLED 压感曲线编辑器，提供 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 预设、双控制点三次贝塞尔曲线 1:1 拖拽、一键「恢复线性」，以及严格仅本地绘制（绝不向主机发包）的变粗细实时试笔区与等宽数字「原始 → 映射」读数。
   - **笔手并行双指画布手势（含 10 秒笔激活门控）**：纯数位板支持双指缩放/平移（复用 `TrackpadSurface` 通道）、双指轻点撤销（`⌘Z` / `Ctrl+Z`）与三指轻点重做（`⇧⌘Z` / `Ctrl+Y`），并屏蔽单指误触、大面积掌压与落笔期间的多指干扰；触发撤销/重做时在顶部展示克制的 Quiet Squircle 轻提示胶囊（遵循系统减弱动态效果）；数位屏直画默认仅在用笔后 10 秒内激活撤销/重做拦截（可在设置切换为「始终启用」或在纯数位板顶栏快捷开关），确保日常纯手指浏览绝不误触。
-- 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控」三态与手机「键盘 / 触控」二态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率 + 自定义 Touch Bar 场景入口）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
+- 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控 / Vibe」四态与手机「键盘 / 触控 / Vibe」三态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率 + 自定义 Touch Bar 场景入口）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
+- **Vibe Coding 模式（「键盘与触控板 → Vibe」标签页，对齐鸿蒙版）**：低延迟按住说话无线麦克风 + AI Agent 指令控制台（零端侧 ASR）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（`SCREEN_ORIENTATION_SENSOR_PORTRAIT`；切回 `键盘` / `触控` 恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + `200 ms` 尾音保持，松手提交不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（默认 `350 ms`，可调范围 `150–1000 ms`）；内置 6 套听写热键预设（**豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义**，自定义支持 `Fn`、`右 Option/Alt`、`右 Ctrl`、`右 Cmd/Win` 与 `F13–F20`）和 3 套可编辑 8 槽位方案（`CLI Agent`、`IDE Agent`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、前台应用 `350 ms` 防抖自动切换/手动锁定及可视化弹窗编辑。仅在进入 `Vibe` 且开启手机麦时按需申请 `RECORD_AUDIO` 并发送 `MicControlCommand::Start` + `Mute` 热待机（离开 / 退后台 / 断连发 `Stop`）；主机未就绪虚拟麦驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时自动降级为纯热键遥控模式。
 - Mac 停止串流服务时，扩展屏、镜像、键盘与触控板和数位板模式都会返回首页。
 - 后台保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `connectedDevice|mediaPlayback` 类型 `BackgroundAudioService`（零新增权限、零 `microphone` 后台类型、零后台录音）。已连接且处于全部 4 个工作模式（扩展副屏、镜像主屏、键盘与触控板、数位板）期间自动维持 `connectedDevice` 前台服务保活；仅在 `audioActive && audioOutputEnabled` 时动态叠加 `mediaPlayback` 与 `MediaSession`，停播或关闭音频开关立即回落并释放 `MediaSession`；通知按当前传输通道（USB / Wi-Fi）如实展示；断连、返回首页、`onDestroy` 或 `onTaskRemoved` 立即停服撤通知；Android 12+ 后台启动受限时于返回前台自动补启。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。

@@ -228,6 +228,7 @@ extension AppController {
                 }
             }
         }
+        syncDefaultInputForVirtualMic()
     }
 
     func refreshSnapshotFromBridge() {
@@ -440,6 +441,7 @@ extension AppController {
     }
 
     func syncWindow() {
+        syncDefaultInputForVirtualMic()
         if let window, !window.isVisible {
             syncStatusBarMenu()
             return
@@ -557,6 +559,7 @@ extension AppController {
         view.virtualMicDriverInstalled = VirtualMicManager.isDriverInstalled()
         view.virtualMicBusy = virtualMicBusy
         view.virtualMicStatusMessage = virtualMicStatusMessage
+        view.autoSwitchDefaultInputForVirtualMic = autoSwitchDefaultInputForVirtualMic
         view.touchInputMode = touchInputMode
         view.multiFingerGestureMode = multiFingerGestureMode
         view.resolvedMultiFingerPolicySummary = ResolvedMultiFingerPolicy.resolve(

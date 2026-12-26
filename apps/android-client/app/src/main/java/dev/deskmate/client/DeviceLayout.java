@@ -160,8 +160,17 @@ final class DeviceLayout {
     static int preferredOrientationForPage(boolean isPhone, boolean inDisplay,
                                            String orientationMode, boolean inKeyboard,
                                            boolean inDrawingTablet) {
+        return preferredOrientationForPage(isPhone, inDisplay, orientationMode, inKeyboard,
+            inDrawingTablet, false);
+    }
+
+    static int preferredOrientationForPage(boolean isPhone, boolean inDisplay,
+                                           String orientationMode, boolean inKeyboard,
+                                           boolean inDrawingTablet, boolean inVibeMode) {
         if (inKeyboard) {
-            return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+            return (isPhone && inVibeMode)
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
         }
         if (inDrawingTablet) {
             return isPhone
@@ -595,6 +604,14 @@ final class DeviceLayout {
     static void applyWindowPresentation(Activity activity, boolean isPhone,
                                         boolean inDisplay, String orientationMode,
                                         boolean inKeyboard, boolean inDrawingTablet) {
+        applyWindowPresentation(activity, isPhone, inDisplay, orientationMode,
+            inKeyboard, inDrawingTablet, false);
+    }
+
+    static void applyWindowPresentation(Activity activity, boolean isPhone,
+                                        boolean inDisplay, String orientationMode,
+                                        boolean inKeyboard, boolean inDrawingTablet,
+                                        boolean inVibeMode) {
         final Window window = activity.getWindow();
         if (window == null) {
             return;
@@ -660,7 +677,7 @@ final class DeviceLayout {
         }
 
         final int targetOrientation = preferredOrientationForPage(
-            isPhone, inDisplay, orientationMode, inKeyboard, inDrawingTablet);
+            isPhone, inDisplay, orientationMode, inKeyboard, inDrawingTablet, inVibeMode);
         if (activity.getRequestedOrientation() != targetOrientation) {
             activity.setRequestedOrientation(targetOrientation);
         }

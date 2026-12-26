@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -14,6 +15,40 @@ namespace deskmate::windows {
 /// Returns true if a Windows audio render endpoint friendly name corresponds
 /// to VB-Audio Virtual Cable's playback input ("CABLE Input").
 bool is_vbcable_input_name(std::string_view friendly_name) noexcept;
+
+/// Returns true if a Windows audio capture endpoint friendly name corresponds
+/// to VB-Audio Virtual Cable's recording output ("CABLE Output").
+bool is_vbcable_output_name(std::string_view friendly_name) noexcept;
+
+/// Pure, cross-platform state machine guaranteeing safe temporary switching of
+/// the system default recording device to the virtual microphone.
+///
+/// - Saves `previous_default_id_` when switching from a non-virtual device.
+/// - Never fights the user if they manually pick another mic mid-session.
+/// - Restores `previous_default_id_` on deactivation, toggle-off, or forced
+///   shutdown/sleep ONLY if the current default is still `virtual_mic_id`.
+class DefaultInputAutoSwitchGuard {
+ public:
+  [[nodiscard]] std::optional<std::string> sync(
+      bool virtual_mic_active, bool auto_switch_enabled,
+      const std::string& current_default_id,
+      const std::string& virtual_mic_id);
+
+  [[nodiscard]] std::optional<std::string> force_restore(
+      const std::string& current_default_id,
+      const std::string& virtual_mic_id);
+
+  [[nodiscard]] const std::string& previous_default_id() const noexcept {
+    return previous_default_id_;
+  }
+
+  [[nodiscard]] bool has_saved_default() const noexcept {
+    return !previous_default_id_.empty();
+  }
+
+ private:
+  std::string previous_default_id_;
+};
 
 /// Thread-safe bounded ring buffer storing 48 kHz mono float32 uplink mic
 /// samples for low-latency WASAPI playback into VB-Cable.
@@ -78,6 +113,16 @@ class VirtualMicOutput {
   void silence() noexcept;
   std::string active_device_name() const;
 
+  /// Synchronizes the Windows default recording device with the virtual mic
+  /// lifecycle when `auto_switch_enabled` is true. Safe no-op on non-Windows
+  /// or if VB-Cable Output / IPolicyConfig is unavailable.
+  void sync_default_input(bool active, bool auto_switch_enabled,
+                          std::string* log_out = nullptr);
+
+  /// Guarantees restoration of the saved default recording device on stop,
+  /// shutdown, or sleep (if the user has not manually switched away).
+  void force_restore_default_input(std::string* log_out = nullptr);
+
  private:
   void worker_loop();
 
@@ -92,6 +137,9 @@ class VirtualMicOutput {
 
   mutable std::mutex info_mutex_;
   std::string active_device_name_;
+
+  std::mutex default_input_mutex_;
+  DefaultInputAutoSwitchGuard default_input_guard_;
 };
 
 }  // namespace deskmate::windows

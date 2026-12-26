@@ -28,6 +28,7 @@ final class MicCapturer {
     private final AtomicBoolean muted = new AtomicBoolean(false);
     private volatile boolean noiseSuppressionEnabled = true;
     private volatile boolean aecNsEnabled;
+    private volatile float rmsLevel;
 
     private AudioRecord audioRecord;
     private AcousticEchoCanceler aec;
@@ -110,6 +111,14 @@ final class MicCapturer {
         }
         releaseEffects();
         aecNsEnabled = false;
+        rmsLevel = 0.0f;
+    }
+
+    float getRmsLevel() {
+        if (!running.get() || muted.get()) {
+            return 0.0f;
+        }
+        return rmsLevel;
     }
 
     boolean isRunning() {
@@ -142,6 +151,9 @@ final class MicCapturer {
 
     void setMuted(boolean value) {
         muted.set(value);
+        if (value) {
+            rmsLevel = 0.0f;
+        }
     }
 
     boolean isMuted() {
@@ -215,14 +227,35 @@ final class MicCapturer {
                     break;
                 }
                 if (offset > 0 && !muted.get()) {
+                    rmsLevel = computeNormalizedRms(buf, offset);
                     listener.onPcmChunk(buf, offset, SAMPLE_RATE_HZ, CHANNELS);
+                } else {
+                    rmsLevel = 0.0f;
                 }
             }
         } finally {
+            rmsLevel = 0.0f;
             try {
                 record.release();
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private static float computeNormalizedRms(byte[] pcmLe16, int length) {
+        final int sampleCount = length / 2;
+        if (sampleCount <= 0) {
+            return 0.0f;
+        }
+        double sumSq = 0.0;
+        for (int i = 0; i + 1 < length; i += 2) {
+            final short s = (short) ((pcmLe16[i] & 0xFF) | (pcmLe16[i + 1] << 8));
+            final double norm = s / 32768.0;
+            sumSq += norm * norm;
+        }
+        final double rms = Math.sqrt(sumSq / sampleCount);
+        // Gentle speech-oriented boost so typical conversational speech fills the waveform clearly.
+        final double boosted = Math.min(1.0, rms * 3.8);
+        return (float) boosted;
     }
 }

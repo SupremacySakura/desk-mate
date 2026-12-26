@@ -318,6 +318,9 @@ void link_worker(std::shared_ptr<DeviceLink> link);
 void cleanup_legacy_virtual_mic_shm(DMBridge *bridge);
 bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
                                         std::string *error_out = nullptr);
+void stop_other_active_mic_links(DMBridge *bridge, std::uint64_t keep_link_id,
+                                 std::uint32_t eff_rate,
+                                 std::uint8_t eff_channels);
 void handle_mic_control_message_locked(
     const std::shared_ptr<DeviceLink> &link,
     const deskmate::protocol::MicControlMessage &mmsg);

@@ -60,7 +60,11 @@ make device-foreground HDC=$HDC BUNDLE=com.supremacy.deskmate
 
 - **全页统一顶部栏**：首页、系统设置、连接诊断与关于页共享同一套顶部导航规范（统一留白、按钮尺寸与当前页高亮态）。首页左侧展示应用品牌与本机设备名称胶囊（手机竖屏窄屏下自动隐藏设备标签），右侧收拢「添加网络主机（预留）」「连接诊断」与「系统设置」入口；子页面左侧提供一致的返回图标按钮、页面标题与实时状态胶囊，右侧保留同位诊断/设置快捷图标。
 - **已连接 / 断开 / 异常态主机主卡**：基于桌面端 AOA 透传的 `serialNumber`（`dm:v1:<os>:<hash16>`）与主机名精准识别不同电脑，集中展示当前 USB 主机名称/系统标签、实时规格性能摘要（编码格式、分辨率、FPS、码率、音频就绪）与快捷「断开连接 / 重新连接 / 重试连接」操作；下方采用数据驱动的 `WorkModeItem` 模式卡片区，支持「扩展副屏」「镜像主屏」与「键盘与触控板」三种真实模式；主机未回报镜像能力（`kInputCapMirrorDisplay`）时「镜像主屏」卡片置灰（`available=false`，标签改为「需更新主机」），点击仅提示升级电脑端而不切换模式。
-- **键盘与触控板模式（`< 300 ms` 不断连热切换）**：依据主控端 `StreamPrepare` 回报的 `hostOs` 自动切换 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘 + 顶部快捷功能键，手机端进入自动横屏（支持与副屏一致的退出恢复竖屏）；顶栏提供「键鼠 / 键盘 / 触控」三态布局分段切换器与统一「调校」抽屉（内含 Mac/Win 键位切换、指针/滚动倍率滑块与「自定义 Touch Bar 场景」入口），顶部深色 OLED Touch Bar 支持最多 12 套自定义场景与 4–8 槽位可视化编辑（内置 4 套预设、支持组合快捷键/系统动作/≤256B 短文本/修饰键锁定，并按电脑前台应用 `350 ms` 防抖自动切换或手动钉选）；键盘区与多点触控板区相互独立上报事件以支持跨区和弦操作（如 `Cmd+点击`），并内置修饰键锁定、75 ms 击键掌压抑制、9 vp 边缘死区、设置页「按键轻振反馈」开关（`ohos.permission.VIBRATE`）及全屏 HUD「键鼠」热切换入口。
+- **键盘与触控板模式（`< 300 ms` 不断连热切换）**：依据主控端 `StreamPrepare` 回报的 `hostOs` 自动切换 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）5 行笔电键盘 + 顶部快捷功能键，手机端进入自动横屏（支持与副屏一致的退出恢复竖屏）；顶栏提供「键鼠 / 键盘 / 触控 / Vibe」四态布局分段切换器（手机端为「键盘 / 触控 / Vibe」）与统一「调校」抽屉（内含 Mac/Win 键位切换、指针/滚动倍率滑块与「自定义 Touch Bar 场景」入口），顶部深色 OLED Touch Bar 支持最多 12 套自定义场景与 4–8 槽位可视化编辑（内置 4 套预设、支持组合快捷键/系统动作/≤256B 短文本/修饰键锁定，并按电脑前台应用 `350 ms` 防抖自动切换或手动钉选）；键盘区与多点触控板区相互独立上报事件以支持跨区和弦操作（如 `Cmd+点击`），并内置修饰键锁定、75 ms 击键掌压抑制、9 vp 边缘死区、设置页「按键轻振反馈」开关（`ohos.permission.VIBRATE`）及全屏 HUD「键鼠」热切换入口。
+- **Vibe Coding 模式（「键盘与触控板 → Vibe」标签页）**：将手机或平板变成低延迟按住说话无线麦克风与 AI Agent 指令控制台（纯手机收音 + 电脑听写热键桥接，零端侧 ASR）。
+  - **自适应方向与布局**：**手机端**切入 `Vibe` 动态切换为**竖屏单手遥控布局**（`AUTO_ROTATION_PORTRAIT`；切回 `键盘` / `触控` 恢复横屏），集成实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc 打断`、`⌃C 强停`、`↑`、`↓`、`↵ 发送`）、合成双指纵向滚动条（直通桌面端 `TrackpadEngine`）与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**（左侧波形 / 触控与滚动区 / 核心控制条 / PTT 按钮，右侧方案切换与 8 槽位网格）。
+  - **PTT 四向手势与按需授权**：长按说话（`0 ms` 解除静音 + `40 ms` 前置按键延迟 + 可调尾音保持 `80–500 ms` 默认 `200 ms`，松手提交文本不回车）、**左滑取消**（`cancelSendsEsc` 可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟 `150–900 ms` 默认 `350 ms`）；仅在进入 `Vibe` 且开启手机麦时经 `requestMicHotStandby(true)` 触发 `MicControlCommand::Start` + 立即 `Mute` 与 `ohos.permission.MICROPHONE` 按需授权，离开 / 切后台 / 断连立即发 `Stop`。电脑端未就绪虚拟麦驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时无缝降级为纯热键遥控模式。
+  - **热键预设与可编辑 AI 方案**：内置 6 套听写热键预设（**豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows 语音输入 `Win+H` / Claude Code `/voice` / 自定义热键**，自定义支持 `Fn`、`右 Option/Alt`、`右 Ctrl`、`右 Cmd/Win` 与 `F13–F20`）及 3 套可编辑 8 槽位方案（`CLI Agent · Claude / Codex`、`IDE Agent · Cursor / VS Code`、`通用终端 / 自由模式`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、前台应用 `350 ms` 防抖自动切换/手动锁定与可视化编辑器弹窗（`VibeCodingEditorModal.ets`）。
 - **全屏触控与手写笔直画（`DisplayHudOverlay`）**：全屏悬浮栏保持空白穿透且移除外层 `zIndex` 拦截，确保扩展屏与镜像模式下的手指触控与 `M-Pencil` 手写笔输入完整透传。
 - **未连接 / 授权态与多电脑最近记录**：顶部展示紧凑动态状态胶囊与默认收起的「连接指引」折叠面板，下方附带紧凑「电脑端下载」提示卡（纯文本展示官网与 GitHub Releases 下载地址，支持免权限 `pasteboard.setData()` 本地复制，复制链接时不发起网络请求，也不拉起浏览器）；随后按不同电脑唯一标识分别持久化展示「最近连接过的电脑」离线卡片及「添加网络主机」预留入口，并在「系统设置 → 关于」与关于页常驻保留桌面端下载信息。平板横屏采用多列网格（统一 `1040vp` 宽度对齐）、手机竖屏采用 `Scroll` 单列自适应排布，并全局响应系统「减弱动态效果」无障碍设置。
 
@@ -74,12 +78,14 @@ entry/src/main/ets/deskmate/DeviceLayout.ets    平板/手机形态判断、安�
 entry/src/main/ets/deskmate/Motion.ets          共享弹簧动效、动量投射、边缘橡皮筋阻力与减弱动态效果适配
 entry/src/main/ets/deskmate/UiModels.ets        UI 状态、工作模式目录（WorkModeItem）、最近主机持久化模型与设置分类
 entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID 定义与 macOS / Windows 笔电键盘映射表
+entry/src/main/ets/deskmate/VibeCodingModel.ets Vibe Coding 听写预设、3 套可编辑 8 槽位 AI 方案与 JSON 序列化模型
+entry/src/main/ets/deskmate/VibePttController.ets Vibe Coding 按住说话四向手势（取消/锁定/自动发送）与防卡键状态机
 entry/src/main/ets/deskmate/PenInputRouter.ets  手写笔悬停/压感/倾角采集、压感曲线映射与路由
 entry/src/main/ets/deskmate/PressureCurve.ets   压感曲线预设（轻柔/线性/偏硬/自定义）、257 点 LUT 评估与持久化模型
 entry/src/main/ets/deskmate/CanvasGestureRecognizer.ets 笔手并行双指/三指画布手势、掌压滤波与 10 秒激活门控状态机
 entry/src/main/ets/deskmate/TabletExpressKeys.ets 数位板 ExpressKeys 多方案模型、内置预设与 JSON 容错读写
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、横屏模式方向切换与常驻 XComponent Surface
-entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、纯数位板画布、压感曲线试笔弹窗、电脑端下载提示卡、分类设置页、诊断页与全屏浮窗组件
+entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、Vibe 控制台与编辑弹窗（VibeCodingPanel / VibeCodingEditorModal）、纯数位板画布、压感曲线试笔弹窗、电脑端下载提示卡、分类设置页、诊断页与全屏浮窗组件
 entry/src/main/ets/components/StudioGlyph.ets    共享 Quiet Glyph 图标组件（Stack + Path，vp2px 坐标缩放与 ResourceColor 着色）
 entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
 entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface

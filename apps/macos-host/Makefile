@@ -367,7 +367,7 @@ $(DISPLAY_TOPOLOGY_TEST): $(ROOT)/tests/display_topology_test.swift $(ROOT)/Sour
 		"$(DESKTOP_CORE_LIB)" "$<"
 
 $(VIRTUAL_MIC_INSTALL_TEST): $(ROOT)/tests/virtual_mic_install_test.swift $(ROOT)/Sources/VirtualMicManager.swift | $(OBJ_DIR)
-	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -parse-as-library $^ -o "$@"
+	@$(SWIFTC) -sdk "$(SDK)" -target "$(SWIFT_TARGET)" -swift-version 5 -framework CoreAudio -parse-as-library $^ -o "$@"
 
 $(VIRTUAL_MIC_DRIVER_TEST): $(ROOT)/tests/virtual_mic_driver_test.cpp $(VIRTUAL_MIC_SRC) $(VIRTUAL_MIC_SHM) | $(OBJ_DIR)
 	@xcrun --sdk macosx clang++ -std=c++20 -Wall -Wextra -O2 \

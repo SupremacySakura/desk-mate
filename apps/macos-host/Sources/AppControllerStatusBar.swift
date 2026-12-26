@@ -445,6 +445,7 @@ extension AppController {
             toggleLinkMic: { [weak self] linkID in self?.toggleLinkMic(linkID) },
             installVirtualMicDriver: { [weak self] in self?.installVirtualMicDriver(autoEnableLinkID: nil) },
             uninstallVirtualMicDriver: { [weak self] in self?.uninstallVirtualMicDriver() },
+            setAutoSwitchDefaultInputForVirtualMic: { [weak self] enabled in self?.setAutoSwitchDefaultInputForVirtualMic(enabled) },
             setTouchInputMode: { [weak self] mode in self?.setTouchInputMode(mode) },
             setMultiFingerGestureMode: { [weak self] mode in self?.setMultiFingerGestureMode(mode) },
             setPointerSpeedGain: { [weak self] gain in self?.setPointerSpeedGain(gain) },

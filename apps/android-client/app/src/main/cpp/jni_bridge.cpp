@@ -1015,6 +1015,27 @@ Java_dev_deskmate_client_NativeBridge_setMicCaptureGate(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_requestMicHotStandby(
+    JNIEnv*, jobject, jlong handle, jboolean enabled) {
+  auto engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->request_mic_hot_standby(enabled == JNI_TRUE) ? JNI_TRUE
+                                                              : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_deskmate_client_NativeBridge_setMicMuted(
+    JNIEnv*, jobject, jlong handle, jboolean muted) {
+  auto engine = from_handle(handle);
+  if (engine == nullptr) {
+    return JNI_FALSE;
+  }
+  return engine->set_mic_muted(muted == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_dev_deskmate_client_NativeBridge_sendUplinkMicPcm(
     JNIEnv* env, jobject, jlong handle, jbyteArray pcm_bytes, jint length,
     jint sample_rate_hz, jint channels, jint flags) {
@@ -1291,6 +1312,11 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
                          snapshot.host_supports_mic_uplink);
   append_json_bool_field(json, "micRequested", snapshot.mic_requested);
   append_json_bool_field(json, "micRemoteMuted", snapshot.mic_remote_muted);
+  append_json_bool_field(json, "micDriverUnavailable",
+                         snapshot.mic_driver_unavailable);
+  append_json_bool_field(json, "micHostAck", snapshot.mic_host_ack);
+  append_json_bool_field(json, "micHotStandby", snapshot.mic_hot_standby);
+  append_json_bool_field(json, "micMuted", snapshot.mic_muted);
   append_json_u64_field(json, "micControlSeq", snapshot.mic_control_seq);
   append_json_u64_field(json, "micSessionGen", snapshot.mic_session_gen);
   append_json_u64_field(json, "micRequestGen", snapshot.mic_request_gen);

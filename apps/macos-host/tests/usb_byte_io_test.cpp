@@ -2038,12 +2038,130 @@ bool test_single_active_mic_source_and_switching() {
     return false;
   }
 
-  // 8. Restore valid SHM path, restart A, write audio, then disconnect A via
-  //    teardown_link: owner -> 0 & SHM zeroed.
+  // 7b. Mobile-initiated MicControlCommand::Start while SHM is unavailable
+  //     must NOT enable mic_enabled or claim ownership, and must reply with
+  //     StatusReport(kMicControlFlagDriverUnavailable).
+  {
+    MicControlMessage mobile_start{};
+    mobile_start.command = MicControlCommand::Start;
+    mobile_start.flags = 0;
+    mobile_start.sample_rate_hz = 48000U;
+    mobile_start.channels = 1U;
+    handle_mic_control_message_locked(linkA, mobile_start);
+    linkA->session->pump();
+    devA->pump();
+    const auto unavail_msgs = devA->take_mic_control_messages();
+    const bool got_unavail =
+        unavail_msgs.size() == 1 &&
+        unavail_msgs[0].command == MicControlCommand::StatusReport &&
+        (unavail_msgs[0].flags & kMicControlFlagDriverUnavailable) != 0;
+    if (!got_unavail || linkA->mic_enabled.load() ||
+        bridge->active_mic_link_id.load() != 0) {
+      std::fprintf(stderr,
+                   "FAIL mobile Start with unavailable SHM did not reply DriverUnavailable or enabled mic\n");
+      reader.close();
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+  }
+
+  // 8. Restore valid SHM path, test mobile-initiated Start (Ack + snapshot JSON
+  //    activeMicLinkId), single-owner arbitration on mobile Start from B,
+  //    Mute hot-standby state, then restart A and disconnect A via teardown_link.
   {
     std::lock_guard mic_lock(bridge->virtual_mic_mutex);
     bridge->virtual_mic_shm_path_override = shm_path;
     bridge->legacy_mic_shm_path_override.clear();
+  }
+  {
+    MicControlMessage mobile_start_a{};
+    mobile_start_a.command = MicControlCommand::Start;
+    mobile_start_a.flags = 0;
+    mobile_start_a.sample_rate_hz = 48000U;
+    mobile_start_a.channels = 1U;
+    handle_mic_control_message_locked(linkA, mobile_start_a);
+    linkA->session->pump();
+    devA->pump();
+    const auto ack_a = devA->take_mic_control_messages();
+    const bool got_ack_a =
+        ack_a.size() == 1 &&
+        ack_a[0].command == MicControlCommand::StatusReport &&
+        (ack_a[0].flags & kMicControlFlagAck) != 0;
+    char *snap_cstr = dm_bridge_snapshot(bridge);
+    const std::string snap_str = snap_cstr != nullptr ? snap_cstr : "";
+    std::free(snap_cstr);
+    if (!got_ack_a || !linkA->mic_enabled.load() ||
+        bridge->active_mic_link_id.load() != 1 ||
+        snap_str.find("\"activeMicLinkId\":1") == std::string::npos ||
+        snap_str.find("\"micEnabled\":true") == std::string::npos) {
+      std::fprintf(stderr,
+                   "FAIL mobile Start(A) with ready SHM did not Ack/claim/expose snapshot\n");
+      reader.close();
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+
+    // Mobile Start from a fresh link C preempts A with Stop and claims owner=3,
+    // followed by Mute (note: linkB->session was intentionally reset in step 5).
+    std::shared_ptr<DeviceLink> linkC;
+    std::unique_ptr<DeviceSession> devC;
+    std::unique_ptr<MemoryPipeIo> hostIoC, devIoC;
+    if (!make_pair(3, 0x3003, linkC, devC, hostIoC, devIoC)) {
+      std::fprintf(stderr, "FAIL could not establish streaming session C for mobile mic test\n");
+      reader.close();
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
+    {
+      std::lock_guard lock(bridge->links_mutex);
+      bridge->links.emplace(3, linkC);
+    }
+    MicControlMessage mobile_start_c{};
+    mobile_start_c.command = MicControlCommand::Start;
+    mobile_start_c.flags = 0;
+    mobile_start_c.sample_rate_hz = 48000U;
+    mobile_start_c.channels = 1U;
+    MicControlMessage mobile_mute_c{};
+    mobile_mute_c.command = MicControlCommand::Mute;
+    mobile_mute_c.flags = 0;
+    mobile_mute_c.sample_rate_hz = 48000U;
+    mobile_mute_c.channels = 1U;
+    handle_mic_control_message_locked(linkC, mobile_start_c);
+    handle_mic_control_message_locked(linkC, mobile_mute_c);
+    linkA->session->pump();
+    linkC->session->pump();
+    devA->pump();
+    devC->pump();
+    const auto a_preempt = devA->take_mic_control_messages();
+    const auto c_ack = devC->take_mic_control_messages();
+    bool a_got_stop = false;
+    for (const auto &m : a_preempt) {
+      if (m.command == MicControlCommand::Stop) a_got_stop = true;
+    }
+    bool c_got_ack = false;
+    for (const auto &m : c_ack) {
+      if (m.command == MicControlCommand::StatusReport &&
+          (m.flags & kMicControlFlagAck) != 0) {
+        c_got_ack = true;
+      }
+    }
+    if (!a_got_stop || !c_got_ack || linkA->mic_enabled.load() ||
+        !linkC->mic_enabled.load() || !linkC->mic_muted.load() ||
+        bridge->active_mic_link_id.load() != 3) {
+      std::fprintf(stderr,
+                   "FAIL mobile Start(C)+Mute preemption violated single-owner contract\n");
+      reader.close();
+      dm_bridge_destroy(bridge);
+      ::unlink(shm_path.c_str());
+      ::rmdir(temp_dir);
+      return false;
+    }
   }
   if (dm_bridge_send_mic_control_for_link(bridge, 1, 1, 0, 48000, 1) != 0) {
     std::fprintf(stderr, "FAIL restart A before disconnect test failed\n");

@@ -1030,6 +1030,15 @@ extension HostWindow {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 11.5)
+
+            hairline
+
+            controlToggleRow(
+                title: "手机收音时自动切换系统默认麦克风",
+                subtitle: "开启虚拟麦或 Vibe 模式收音时自动切至 DeskMate Mic，结束或断连后自动还原",
+                isOn: state.autoSwitchDefaultInputForVirtualMic,
+                action: { setAutoSwitchDefaultInputForVirtualMic(!state.autoSwitchDefaultInputForVirtualMic) }
+            )
         }
     }
 

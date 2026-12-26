@@ -35,6 +35,8 @@ struct BridgeLinkSnapshot: Decodable {
     let deviceSerial: String
     let clientPlatform: String?
     let workMode: Int32?
+    let micEnabled: Bool?
+    let micMuted: Bool?
     let qualityPreset: Int32?
     let maxBitrateMbps: Int32?
     let clipboardSyncNegotiated: Bool?
@@ -151,6 +153,7 @@ struct BridgeLinkSnapshot: Decodable {
 
 struct BridgeSnapshot: Decodable {
     let activeLinkCount: Int
+    let activeMicLinkId: UInt64?
     let links: [BridgeLinkSnapshot]
     let blockedDevices: [String]
     let pendingConnectDevices: [ScannedUsbDevice]?

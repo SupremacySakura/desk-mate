@@ -591,6 +591,8 @@ bool SettingsStore::load() {
   prefs_.perf_window_y =
       static_cast<int>(root.get_i64("perf_window_y", prefs_.perf_window_y));
   prefs_.audio_mute_host = root.get_bool("audio_mute_host", false);
+  prefs_.auto_switch_default_input_for_virtual_mic =
+      root.get_bool("auto_switch_default_input_for_virtual_mic", true);
   prefs_.audio_target_device_ids.clear();
   if (const auto* audio_arr = root.find("audio_target_device_ids");
       audio_arr != nullptr && audio_arr->type == JsonValue::Type::Array) {
@@ -733,6 +735,9 @@ bool SettingsStore::save() const {
   out << "  \"perf_window_y\": " << prefs_.perf_window_y << ",\n";
   out << "  \"audio_mute_host\": "
       << (prefs_.audio_mute_host ? "true" : "false") << ",\n";
+  out << "  \"auto_switch_default_input_for_virtual_mic\": "
+      << (prefs_.auto_switch_default_input_for_virtual_mic ? "true" : "false")
+      << ",\n";
   out << "  \"audio_target_device_ids\": [";
   {
     std::size_t idx = 0;

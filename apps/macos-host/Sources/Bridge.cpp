@@ -67,6 +67,58 @@ bool ensure_virtual_mic_shm_open_locked(DMBridge *bridge,
   return false;
 }
 
+void stop_other_active_mic_links(DMBridge *bridge, std::uint64_t keep_link_id,
+                                 std::uint32_t eff_rate,
+                                 std::uint8_t eff_channels) {
+  if (bridge == nullptr) {
+    return;
+  }
+  // Enforce single active mic source: before starting a new device, explicitly
+  // send Stop to any other active link, clear its UI/RMS state, and zero the
+  // HAL shared ring so no stale PCM leaks across device switches.
+  const std::uint64_t prev_owner =
+      bridge->active_mic_link_id.load(std::memory_order_acquire);
+  const bool switching_source =
+      (prev_owner != 0ULL && prev_owner != keep_link_id);
+  const auto all_links = snapshot_links(bridge);
+  bool stopped_any_other = false;
+  for (const auto &other : all_links) {
+    if (other == nullptr || other->link_id == keep_link_id) {
+      continue;
+    }
+    const bool was_other_active =
+        other->link_id == prev_owner ||
+        other->mic_enabled.load(std::memory_order_acquire);
+    if (!was_other_active) {
+      continue;
+    }
+    stopped_any_other = true;
+    {
+      std::lock_guard lock(other->session_mutex);
+      if (other->session != nullptr) {
+        deskmate::protocol::MicControlMessage stop_msg{};
+        stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
+        stop_msg.flags = 0;
+        stop_msg.sample_rate_hz = eff_rate;
+        stop_msg.channels = eff_channels;
+        (void)other->session->send_mic_control(stop_msg);
+      }
+    }
+    other->mic_enabled.store(false, std::memory_order_release);
+    other->mic_muted.store(false, std::memory_order_release);
+    other->mic_aec_ns_enabled.store(false, std::memory_order_release);
+    other->mic_rms_level.store(0.0F, std::memory_order_release);
+    other->mic_last_frame_ns.store(0ULL, std::memory_order_release);
+    signal_link_tx_wakeup(other);
+  }
+  if (switching_source || stopped_any_other) {
+    bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
+    std::lock_guard mic_lock(bridge->virtual_mic_mutex);
+    bridge->virtual_mic_shm.reset_silence();
+    bridge->virtual_mic_shm.set_muted(false);
+  }
+}
+
 }  // namespace deskmate::macos_bridge
 
 namespace {
@@ -411,53 +463,7 @@ int32_t dm_bridge_send_mic_control_for_link(DMBridge *bridge, uint64_t link_id,
       return -2;
     }
 
-    // Enforce single active mic source: before starting a new device, explicitly
-    // send Stop to any other active link, clear its UI/RMS state, and zero the
-    // HAL shared ring so no stale PCM leaks across device switches.
-    const std::uint64_t prev_owner =
-        bridge->active_mic_link_id.load(std::memory_order_acquire);
-    const bool switching_source = (prev_owner != 0ULL && prev_owner != link_id);
-    const auto all_links = snapshot_links(bridge);
-    bool stopped_any_other = false;
-    for (const auto &other : all_links) {
-      if (other == nullptr || other->link_id == link_id) {
-        continue;
-      }
-      const bool was_other_active =
-          other->link_id == prev_owner ||
-          other->mic_enabled.load(std::memory_order_acquire);
-      if (!was_other_active) {
-        continue;
-      }
-      stopped_any_other = true;
-      {
-        std::lock_guard lock(other->session_mutex);
-        if (other->session != nullptr) {
-          deskmate::protocol::MicControlMessage stop_msg{};
-          stop_msg.command = deskmate::protocol::MicControlCommand::Stop;
-          stop_msg.flags = 0;
-          stop_msg.sample_rate_hz = eff_rate;
-          stop_msg.channels = eff_channels;
-          (void)other->session->send_mic_control(stop_msg);
-        }
-      }
-      other->mic_enabled.store(false, std::memory_order_release);
-      other->mic_muted.store(false, std::memory_order_release);
-      other->mic_aec_ns_enabled.store(false, std::memory_order_release);
-      other->mic_rms_level.store(0.0F, std::memory_order_release);
-      other->mic_last_frame_ns.store(0ULL, std::memory_order_release);
-      {
-        std::lock_guard video_lock(other->video_mutex);
-        other->tx_wakeup = true;
-      }
-      other->notify_wake();
-    }
-    if (switching_source || stopped_any_other) {
-      bridge->active_mic_link_id.store(0ULL, std::memory_order_release);
-      std::lock_guard mic_lock(bridge->virtual_mic_mutex);
-      bridge->virtual_mic_shm.reset_silence();
-      bridge->virtual_mic_shm.set_muted(false);
-    }
+    stop_other_active_mic_links(bridge, link_id, eff_rate, eff_channels);
   }
 
   int32_t result = -1;
@@ -2067,6 +2073,12 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"clientPlatform\":\""
                << json_escape(client_platform) << "\""
                << ",\"workMode\":" << link->cached_work_mode.load()
+               << ",\"micEnabled\":"
+               << (link->mic_enabled.load(std::memory_order_acquire) ? "true"
+                                                                     : "false")
+               << ",\"micMuted\":"
+               << (link->mic_muted.load(std::memory_order_acquire) ? "true"
+                                                                   : "false")
                << ",\"qualityPreset\":" << snap_quality_preset
                << ",\"maxBitrateMbps\":" << snap_max_bitrate_mbps
                << ",\"isLan\":" << (link->is_lan_link ? "true" : "false")
@@ -2446,6 +2458,8 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                        << ",\"linkId\":" << recent_disconnect.link_id
                        << ",\"atUnixMs\":" << recent_disconnect.at_unix_ms << "}";
   json << "{\"activeLinkCount\":" << current_links.size()
+       << ",\"activeMicLinkId\":"
+       << bridge->active_mic_link_id.load(std::memory_order_acquire)
        << ",\"standbyLinkCount\":" << standby_count
        << ",\"standbyStatus\":\"" << json_escape(standby_status) << "\""
        << ",\"links\":" << links_json.str()

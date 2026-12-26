@@ -252,7 +252,8 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `MIC_CONTROL=0x19`（纯 USB 麦克风启停、静音与状态上报控制，8 字节定长小端载荷）、
 `SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）、
 `LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频/音频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04` 与 `kLanVideoConfigFlagUdpAudio = 0x08`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
-`LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）。
+`LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
+`TEXT_INPUT=0x1D`（UTF-8 短文本 / Prompt 宏注入，4 字节定长头 + UTF-8 载荷，上限 `4000 B`，详见下文）。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -296,7 +297,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 纯 USB 麦克风上行（`kInputCapMicUplink`）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`）、`bit13` (`0x2000`) UTF-8 文本注入能力（`kInputCapTextInput`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
@@ -361,6 +362,9 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 上行音频通道复用 `MessageType::Audio (0x02)` 与 8 字节音频头：
 - `DeviceSession::send_uplink_audio_frame()` 自动置位 `AudioFrame::flags |= kAudioFlagUplinkMic (0x0001)` 并校验整包载荷不超过 `kMaxNonVideoPayload (4096)` 字节；数据进入 `EndpointCore::audio_outbound_` 有界高优队列（上限 `kMaxQueuedAudioFrames = 16`，队列满时丢弃最旧帧保实时低延迟），调度优先级严格低于主 `outbound_`（Control / Input / RequestIdr，不阻塞或反压视频恢复与反向输入）且严格高于 `low_priority_outbound_`（ClipboardSync）。
 - `HostSession::process_audio()` 校验 `kAudioFlagUplinkMic` 后存入有界 `received_uplink_audio_frames_` 队列（上限 `kMaxQueuedAudioFrames = 16`，满时丢旧帧）供宿主通过 `take_uplink_audio_frames()` 读取；在 `pause()`、`request_disconnect()`、`stop()`、终态失败与会话重置时彻底排空。`DeviceSession::process_audio()` 忽略携带 `kAudioFlagUplinkMic` 的包，`HostSession::send_audio_frame()` 拒绝携带 `kAudioFlagUplinkMic` 的下行帧，确保全双工双向音频严格隔离。
+- **移动端发起虚拟麦热待机流程（Vibe Coding 模式，零线缆破坏性变更）**：移动端进入 Vibe 模式且开启手机麦时发送 `MicControlCommand::Start` 并立即跟随 `Mute`（保持热待机）；Host 收到 `Start` 后校验虚拟麦克风驱动（macOS `DeskMate Mic` HAL 共享缓冲 / Windows `VB-Cable`），若已有其他活动麦源则向旧链路发 `Stop` 抢占，然后回复 `StatusReport(kMicControlFlagAck = 0x01)`；若驱动未安装或打开失败，则回复 `StatusReport(kMicControlFlagDriverUnavailable = 0x08)` 供客户端无缝降级为纯听写热键模式。PTT 按下发 `Unmute`、松开发 `Mute`、离开/退后台/断连发 `Stop`。
+
+`TEXT_INPUT` (`0x1D`) 用于 Vibe Coding 模式下的 UTF-8 Prompt 宏与短文本直接注入（受 `kInputCapTextInput = 0x2000` 能力位门控，仅在 `Streaming` 下有效）：body 由 **4 字节**头（`kTextInputHeaderSize = 4`，`kTextInputEncodingVersion = 1`）与紧随其后的 UTF-8 文本组成，单条文本上限 `kMaxTextInputBytes = 4000` 字节，接收队列上限 `kMaxQueuedTextInputMessages = 64`。
 
 `SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步色彩空间（sRGB / Display P3）与 10-bit / HDR10 动态范围策略，同时保持与 `v1.20.0` 及未来版本的双向兼容：
 
@@ -395,7 +399,7 @@ Input body 固定为 28 字节，全部显式小端（包头 32 字节的 `Heade
 | 8 | `y` | `float32`，副屏或触控板区域归一化坐标 `0..1` |
 | 12 | `dx` | `float32`，滚动增量（或触控板宽高比等元信息） |
 | 16 | `dy` | `float32`，滚动增量 |
-| 20 | `keycode` | `uint32`，仅 `KEY` 使用；统一采用 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）；常规按键非零，置位 `ReleaseAll (0x0008)` 时允许为 0 |
+| 20 | `keycode` | `uint32`，仅 `KEY` 使用；统一采用 USB HID Usage ID（Page `0x07` / Consumer Page `0x0C`）；含用于无冲突自定义听写热键的 `F13–F20`（`0x68..0x6F`）以及 `Fn (0xFF)`、`Right Ctrl (0xE4)`、`Right Option/Alt (0xE6)`、`Right Cmd/Win (0xE7)`；常规按键非零，置位 `ReleaseAll (0x0008)` 时允许为 0 |
 | 24 | reserved | `uint32`，必须为 0 |
 
 `x`/`y`/`dx`/`dy` 必须为有限值；保留位非零、长度不符或未知 `kind` 会被丢弃而不
