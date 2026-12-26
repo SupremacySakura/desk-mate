@@ -147,25 +147,43 @@ impl DisplayScalePreset {
 pub enum TouchInputMode {
     #[default]
     CompatibleGestures,
-    DirectPointer,
-    RelativeTrackpad,
+    NativeTouch,
+    VirtualTrackpad,
+    SingleTouchOnly,
     GameTouch,
 }
 
 impl TouchInputMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::NativeTouch,
+        Self::VirtualTrackpad,
         Self::CompatibleGestures,
-        Self::DirectPointer,
-        Self::RelativeTrackpad,
+        Self::SingleTouchOnly,
         Self::GameTouch,
     ];
 
-    pub fn short_label(self) -> &'static str {
+    pub fn host_id(self) -> &'static str {
+        match self {
+            Self::NativeTouch => "native_touch",
+            Self::VirtualTrackpad => "virtual_trackpad",
+            Self::CompatibleGestures => "compatible_gestures",
+            Self::SingleTouchOnly => "single_touch_only",
+            Self::GameTouch => "game_touch",
+        }
+    }
+
+    pub fn from_host_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.host_id() == id)
+    }
+
+    pub fn short_label(self, windows: bool) -> &'static str {
         match self {
             Self::CompatibleGestures => "兼容手势",
-            Self::DirectPointer => "直控指针",
-            Self::RelativeTrackpad => "触控板",
-            Self::GameTouch => "游戏触控",
+            Self::NativeTouch => "原生触控",
+            Self::VirtualTrackpad if windows => "虚拟触控板",
+            Self::VirtualTrackpad => "虚拟妙控板",
+            Self::SingleTouchOnly => "仅单点触控",
+            Self::GameTouch => "触屏游戏",
         }
     }
 }
@@ -174,23 +192,39 @@ impl TouchInputMode {
 #[serde(rename_all = "snake_case")]
 pub enum MultiFingerGestureMode {
     #[default]
+    Auto,
     ThreeOrFourFingers,
-    ThreeFingersOnly,
-    FourFingersOnly,
+    ThreeFingers,
+    FourFingers,
 }
 
 impl MultiFingerGestureMode {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
         Self::ThreeOrFourFingers,
-        Self::ThreeFingersOnly,
-        Self::FourFingersOnly,
+        Self::ThreeFingers,
+        Self::FourFingers,
     ];
+
+    pub fn host_id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ThreeOrFourFingers => "three_or_four_fingers",
+            Self::ThreeFingers => "three_fingers",
+            Self::FourFingers => "four_fingers",
+        }
+    }
+
+    pub fn from_host_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.host_id() == id)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Auto => "跟随系统",
             Self::ThreeOrFourFingers => "三指或四指",
-            Self::ThreeFingersOnly => "仅三指",
-            Self::FourFingersOnly => "仅四指",
+            Self::ThreeFingers => "仅三指",
+            Self::FourFingers => "仅四指",
         }
     }
 }
@@ -225,10 +259,21 @@ pub enum UsbNetRoutingMode {
 impl UsbNetRoutingMode {
     pub const ALL: [Self; 2] = [Self::CompanionOnly, Self::ShareInternet];
 
+    pub fn host_id(self) -> &'static str {
+        match self {
+            Self::CompanionOnly => "direct_only",
+            Self::ShareInternet => "share_internet",
+        }
+    }
+
+    pub fn from_host_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.host_id() == id)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::CompanionOnly => "仅副屏直连",
-            Self::ShareInternet => "共享上网",
+            Self::ShareInternet => "共享手机上网",
         }
     }
 }
@@ -236,6 +281,62 @@ impl UsbNetRoutingMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AppState, HostStateSnapshot};
+
+    #[test]
+    fn macos_input_and_usb_settings_use_the_same_ids_for_commands_and_snapshots() {
+        let mut state = AppState::new(Vec::new());
+        let mut snapshot = HostStateSnapshot::from_json(
+            r#"{"platform":"macos","status":{"guidance":"等待设备连接"}}"#,
+        )
+        .unwrap();
+
+        for (mode, id) in [
+            (TouchInputMode::NativeTouch, "native_touch"),
+            (TouchInputMode::VirtualTrackpad, "virtual_trackpad"),
+            (TouchInputMode::CompatibleGestures, "compatible_gestures"),
+            (TouchInputMode::SingleTouchOnly, "single_touch_only"),
+        ] {
+            assert_eq!(mode.host_id(), id);
+            snapshot.capture_and_input.touch_input_mode = id.to_owned();
+            state.apply_host_snapshot(&snapshot);
+            assert_eq!(state.touch_input_mode, mode);
+        }
+        for (mode, id) in [
+            (MultiFingerGestureMode::Auto, "auto"),
+            (
+                MultiFingerGestureMode::ThreeOrFourFingers,
+                "three_or_four_fingers",
+            ),
+            (MultiFingerGestureMode::ThreeFingers, "three_fingers"),
+            (MultiFingerGestureMode::FourFingers, "four_fingers"),
+        ] {
+            assert_eq!(mode.host_id(), id);
+            snapshot.capture_and_input.multi_finger_gesture_mode = id.to_owned();
+            state.apply_host_snapshot(&snapshot);
+            assert_eq!(state.multi_finger_gesture_mode, mode);
+        }
+        for (mode, id) in [
+            (UsbNetRoutingMode::ShareInternet, "share_internet"),
+            (UsbNetRoutingMode::CompanionOnly, "direct_only"),
+        ] {
+            assert_eq!(mode.host_id(), id);
+            snapshot.usb_net.routing_mode = id.to_owned();
+            state.apply_host_snapshot(&snapshot);
+            assert_eq!(state.usb_net_routing_mode, mode);
+        }
+
+        snapshot.capture_and_input.touch_input_mode = "unknown_touch_mode".to_owned();
+        snapshot.capture_and_input.multi_finger_gesture_mode.clear();
+        snapshot.usb_net.routing_mode = "unknown_share_mode".to_owned();
+        state.apply_host_snapshot(&snapshot);
+        assert_eq!(state.touch_input_mode, TouchInputMode::SingleTouchOnly);
+        assert_eq!(
+            state.multi_finger_gesture_mode,
+            MultiFingerGestureMode::FourFingers
+        );
+        assert_eq!(state.usb_net_routing_mode, UsbNetRoutingMode::CompanionOnly);
+    }
 
     #[test]
     fn settings_section_search_matches_chinese_and_english_keywords() {

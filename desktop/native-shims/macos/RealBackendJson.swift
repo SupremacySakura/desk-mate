@@ -83,6 +83,7 @@ enum RealBackendJson {
             ]
         }
 
+        let manualOnlyDeviceIDs = Set(state.pairedDevices.filter { $0.manualConnectOnly == true }.map(\.id))
         let pendingDevices: [[String: Any]] = state.pendingConnectDevices.map { d in
             [
                 "id": d.id,
@@ -91,7 +92,7 @@ enum RealBackendJson {
                 "serial": d.serial,
                 "platform": d.platform.rawValue,
                 "in_accessory_mode": d.inAccessoryMode,
-                "manual_only": false,
+                "manual_only": manualOnlyDeviceIDs.contains(d.id),
             ]
         }
 
@@ -180,7 +181,15 @@ enum RealBackendJson {
             "pending_devices": pendingDevices,
             "paired_devices": pairedDevices,
             "topology_displays": topologyDisplays,
-            "physical_displays": [],
+            "physical_displays": state.physicalDisplays.map { display in
+                [
+                    "id": display.id,
+                    "name": display.name,
+                    "is_primary": display.isPrimary,
+                    "pixel_width": display.pixelWidth,
+                    "pixel_height": display.pixelHeight,
+                ] as [String: Any]
+            },
             "display_choices": state.choices.map { ["id": $0.id, "title": $0.title] },
             "selected_display_id": state.selected.map { $0 as Any } ?? NSNull(),
             "capture_and_input": [

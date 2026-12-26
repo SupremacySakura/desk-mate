@@ -316,6 +316,10 @@ private final class MacHostBackend {
         }
 
         switch id {
+        case "host.shutdown":
+            clearEventCallback()
+            return DmHostStatus(DM_HOST_OK)
+
         case "service.set_running":
             guard let enabled = parsed["enabled"] as? Bool else {
                 return DmHostStatus(DM_HOST_ERR_INVALID_ARG)

@@ -392,7 +392,6 @@ fn render_section_card(
             let st_plug = st.clone();
             let st_lan = st.clone();
             let st_add = st.clone();
-            let st_route = st.clone();
             let st_rndis = st.clone();
             let cmd_lan = Rc::clone(&on_exec_command);
             let addr = format!("{}:{}", state.lan_local_ip, state.lan_tcp_port);
@@ -726,45 +725,28 @@ fn render_section_card(
                                             }),
                                         ),
                                 )
-                                .child(
-                                    div().w(px(210.0)).child(
-                                        segment_bar(p).children(
-                                            UsbNetRoutingMode::ALL.into_iter().map(|rm| {
-                                                let s_r = st_route.clone();
-                                                let cmd = Rc::clone(&cmd_route);
-                                                segment_option(
-                                                    SharedString::from(format!(
-                                                        "usbnet-mode-{}",
-                                                        rm.label()
-                                                    )),
-                                                    p,
-                                                    rm.label(),
-                                                    rm,
-                                                    state.usb_net_routing_mode == rm,
-                                                    true,
-                                                    move |m, _, cx| {
-                                                        let mode_str = match m {
-                                                            UsbNetRoutingMode::CompanionOnly => {
-                                                                "directOnly"
-                                                            }
-                                                            UsbNetRoutingMode::ShareInternet => {
-                                                                "fullNat"
-                                                            }
-                                                        };
-                                                        cmd(
-                                                            "usb_net.set_routing_mode",
-                                                            &format!(r#"{{"mode":"{mode_str}"}}"#),
-                                                        );
-                                                        s_r.update(cx, |s, cx| {
-                                                            s.usb_net_routing_mode = m;
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                )
-                                            }),
-                                        ),
-                                    ),
-                                ),
+                                .child(div().w(px(210.0)).child(segment_bar(p).children(
+                                    UsbNetRoutingMode::ALL.into_iter().map(|rm| {
+                                        let cmd = Rc::clone(&cmd_route);
+                                        segment_option(
+                                            SharedString::from(format!(
+                                                "usbnet-mode-{}",
+                                                rm.label()
+                                            )),
+                                            p,
+                                            rm.label(),
+                                            rm,
+                                            state.usb_net_routing_mode == rm,
+                                            true,
+                                            move |m, _, _| {
+                                                cmd(
+                                                    "usb_net.set_routing_mode",
+                                                    &format!(r#"{{"mode":"{}"}}"#, m.host_id()),
+                                                );
+                                            },
+                                        )
+                                    }),
+                                ))),
                         )
                         .into_any_element()
                 })
@@ -1150,8 +1132,6 @@ fn render_section_card(
         }
         SettingsSection::Touch => {
             let st_in = st.clone();
-            let st_tm = st.clone();
-            let st_mg = st.clone();
             let st_dec = st.clone();
             let st_inc = st;
             let cmd_in = Rc::clone(&on_exec_command);
@@ -1159,6 +1139,8 @@ fn render_section_card(
             let cmd_mg = Rc::clone(&on_exec_command);
             let cmd_dec = Rc::clone(&on_exec_command);
             let cmd_inc = on_exec_command;
+            let windows = state.host_platform == "windows"
+                || (state.host_platform == "mock" && cfg!(target_os = "windows"));
 
             oink_card(p)
                 .child(toggle_row(
@@ -1200,34 +1182,31 @@ fn render_section_card(
                                 .child("触控模式"),
                         )
                         .child(
-                            segment_bar(p).children(TouchInputMode::ALL.into_iter().map(|m| {
-                                let s = st_tm.clone();
-                                let c = Rc::clone(&cmd_tm);
-                                segment_option(
-                                    SharedString::from(format!("touch-mode-{}", m.short_label())),
-                                    p,
-                                    m.short_label(),
-                                    m,
-                                    state.touch_input_mode == m,
-                                    true,
-                                    move |v, _, cx| {
-                                        let mode_str = match v {
-                                            TouchInputMode::CompatibleGestures => "compatibleGestures",
-                                            TouchInputMode::RelativeTrackpad => "relativeTrackpad",
-                                            TouchInputMode::DirectPointer => "directPointer",
-                                            TouchInputMode::GameTouch => "gameTouch",
-                                        };
-                                        c(
-                                            "touch.set_mode",
-                                            &format!(r#"{{"mode":"{mode_str}"}}"#),
-                                        );
-                                        s.update(cx, |st, cx| {
-                                            st.touch_input_mode = v;
-                                            cx.notify();
-                                        });
-                                    },
-                                )
-                            })),
+                            segment_bar(p).children(
+                                TouchInputMode::ALL
+                                    .into_iter()
+                                    .filter(|mode| windows || *mode != TouchInputMode::GameTouch)
+                                    .map(|m| {
+                                        let c = Rc::clone(&cmd_tm);
+                                        segment_option(
+                                            SharedString::from(format!(
+                                                "touch-mode-{}",
+                                                m.host_id()
+                                            )),
+                                            p,
+                                            m.short_label(windows),
+                                            m,
+                                            state.touch_input_mode == m,
+                                            true,
+                                            move |v, _, _| {
+                                                c(
+                                                    "touch.set_mode",
+                                                    &format!(r#"{{"mode":"{}"}}"#, v.host_id()),
+                                                );
+                                            },
+                                        )
+                                    }),
+                            ),
                         ),
                 )
                 .child(hairline_divider(p))
@@ -1245,35 +1224,32 @@ fn render_section_card(
                                 .text_color(p.text)
                                 .child("三指手势与四指调度中心"),
                         )
-                        .child(segment_bar(p).children(
-                            MultiFingerGestureMode::ALL.into_iter().map(|m| {
-                                let s = st_mg.clone();
-                                let c = Rc::clone(&cmd_mg);
-                                segment_option(
-                                    SharedString::from(format!("mg-mode-{}", m.label())),
-                                    p,
-                                    m.label(),
-                                    m,
-                                    state.multi_finger_gesture_mode == m,
-                                    true,
-                                    move |v, _, cx| {
-                                        let g_str = match v {
-                                            MultiFingerGestureMode::ThreeOrFourFingers => "auto",
-                                            MultiFingerGestureMode::ThreeFingersOnly => "threeOnly",
-                                            MultiFingerGestureMode::FourFingersOnly => "fourOnly",
-                                        };
-                                        c(
-                                            "touch.set_gesture_mode",
-                                            &format!(r#"{{"mode":"{g_str}"}}"#),
-                                        );
-                                        s.update(cx, |st, cx| {
-                                            st.multi_finger_gesture_mode = v;
-                                            cx.notify();
-                                        });
-                                    },
-                                )
-                            }),
-                        )),
+                        .child(
+                            segment_bar(p).children(
+                                MultiFingerGestureMode::ALL
+                                    .into_iter()
+                                    .filter(|mode| {
+                                        !windows || *mode != MultiFingerGestureMode::Auto
+                                    })
+                                    .map(|m| {
+                                        let c = Rc::clone(&cmd_mg);
+                                        segment_option(
+                                            SharedString::from(format!("mg-mode-{}", m.host_id())),
+                                            p,
+                                            m.label(),
+                                            m,
+                                            state.multi_finger_gesture_mode == m,
+                                            true,
+                                            move |v, _, _| {
+                                                c(
+                                                    "touch.set_gesture_mode",
+                                                    &format!(r#"{{"mode":"{}"}}"#, v.host_id()),
+                                                );
+                                            },
+                                        )
+                                    }),
+                            ),
+                        ),
                 )
                 .child(hairline_divider(p))
                 .child(
@@ -1869,9 +1845,7 @@ fn render_section_card(
         }
         SettingsSection::System => {
             let st_upd = st.clone();
-            let st_chk = st.clone();
-            let st_skip = st.clone();
-            let st_unskip = st;
+            let st_chk = st;
             let cmd_upd = Rc::clone(&on_exec_command);
             let cmd_chk = Rc::clone(&on_exec_command);
             let cmd_inst = Rc::clone(&on_exec_command);
@@ -2013,53 +1987,42 @@ fn render_section_card(
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .when(state.update_available_version.is_some(), |row| {
-                                    let is_skipped = state.update_skipped;
-                                    row.when(!is_skipped, |r| {
-                                        r.child(
-                                            primary_button(
-                                                "sys-install-upd",
-                                                p,
-                                                "立即安装",
-                                                state.reduced_motion,
-                                            )
-                                            .on_click(move |_, _, _| {
-                                                cmd_inst("update.install", "{}");
-                                            }),
+                                .when(state.actionable_update_version().is_some(), |row| {
+                                    row.child(
+                                        primary_button(
+                                            "sys-install-upd",
+                                            p,
+                                            "立即安装",
+                                            state.reduced_motion,
                                         )
-                                        .child(
-                                            secondary_button(
-                                                "sys-skip-upd",
-                                                p,
-                                                "跳过此版本",
-                                                state.reduced_motion,
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                cmd_skip("update.skip", "{}");
-                                                st_skip.update(cx, |s, cx| {
-                                                    s.update_skipped = true;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        .on_click(move |_, _, _| {
+                                            cmd_inst("update.install", "{}");
+                                        }),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            "sys-skip-upd",
+                                            p,
+                                            "跳过此版本",
+                                            state.reduced_motion,
                                         )
-                                    })
-                                    .when(is_skipped, |r| {
-                                        r.child(
-                                            secondary_button(
-                                                "sys-clear-skip",
-                                                p,
-                                                "恢复提醒",
-                                                state.reduced_motion,
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                cmd_unskip("update.clear_skip", "{}");
-                                                st_unskip.update(cx, |s, cx| {
-                                                    s.update_skipped = false;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        .on_click(move |_, _, _| {
+                                            cmd_skip("update.skip", "{}");
+                                        }),
+                                    )
+                                })
+                                .when(state.update_skipped_version.is_some(), |row| {
+                                    row.child(
+                                        secondary_button(
+                                            "sys-clear-skip",
+                                            p,
+                                            "恢复提醒",
+                                            state.reduced_motion,
                                         )
-                                    })
+                                        .on_click(move |_, _, _| {
+                                            cmd_unskip("update.clear_skip", "{}");
+                                        }),
+                                    )
                                 })
                                 .child(
                                     secondary_button(

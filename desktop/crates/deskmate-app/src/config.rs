@@ -1,7 +1,7 @@
 use crate::theme::{AccentPreset, AppearanceMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
@@ -179,14 +179,16 @@ impl ConfigV2 {
 
     /// Atomically writes `config-v2.json` via temp file + rename.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, path)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&json)?;
+        temp.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
 }

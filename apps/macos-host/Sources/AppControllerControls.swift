@@ -1399,9 +1399,11 @@ extension AppController {
     }
 
     func setUsbNetRoutingMode(_ mode: UsbNetRoutingMode) {
-        usbNetState.routingMode = mode
-        syncWindow()
-        guard usbNetState.installed else { return }
+        guard usbNetState.installed || UsbNetHelperManager.isHelperInstalled() else {
+            usbNetState.routingMode = mode
+            syncWindow()
+            return
+        }
         usbNetHelperClient.setConfig(routingMode: mode) { [weak self] result in
             guard let self else { return }
             switch result {

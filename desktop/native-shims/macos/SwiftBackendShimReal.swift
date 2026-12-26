@@ -49,6 +49,7 @@ private func parseScalePreset(_ raw: String?) -> DisplayScalePreset? {
 
 private final class EmbeddedMacBackend {
     private let lock = NSLock()
+    private let updateNotifier = SystemUpdateNotifier()
     private var controller: AppController?
     private var cancellables = Set<AnyCancellable>()
     private var eventCallback: DmHostEventCallback?
@@ -63,6 +64,17 @@ private final class EmbeddedMacBackend {
         runOnMainSync {
             let ctrl = AppController(options: HostOptions())
             self.controller = ctrl
+            updateNotifier.onOpenUpdate = { [weak self] in
+                self?.emitEvent(kind: DmHostEventKind(DM_HOST_EVENT_OPEN_UPDATE), code: 0, message: "")
+            }
+            updateNotifier.configureIfAvailable()
+            ctrl.updateManager.onNewVersionToNotify = { [weak self] version, notes, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                self.updateNotifier.postNewVersionNotification(version: version, notes: notes, completion: completion)
+            }
             ctrl.startEmbedded()
 
             // Capture initial snapshot synchronously.
@@ -141,6 +153,7 @@ private final class EmbeddedMacBackend {
             self.cancellables.removeAll()
             if let ctrl = self.controller {
                 self.controller = nil
+                ctrl.updateManager.onNewVersionToNotify = nil
                 ctrl.stopEmbedded()
             }
         }
@@ -281,8 +294,12 @@ private final class EmbeddedMacBackend {
             return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
         }
 
-        // Validate known command IDs up front before dispatching asynchronously onto MainActor.
         switch id {
+        case "host.shutdown":
+            shutdown()
+            return DmHostStatus(DM_HOST_OK)
+
+        // Other controller commands schedule work on the main queue.
         case "service.set_running":
             guard let enabled = parsed["enabled"] as? Bool else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
             DispatchQueue.main.async { [weak self] in
@@ -580,6 +597,12 @@ private final class EmbeddedMacBackend {
             DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.checkForUpdates(manual: manual) }
             return DmHostStatus(DM_HOST_OK)
 
+        case "update.check_on_reopen":
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?.updateManager.checkForUpdatesIfThrottled(reason: "window_reopen")
+            }
+            return DmHostStatus(DM_HOST_OK)
+
         case "update.skip":
             DispatchQueue.main.async { [weak self] in self?.controller?.updateManager.skipAvailableVersion() }
             return DmHostStatus(DM_HOST_OK)
@@ -590,9 +613,7 @@ private final class EmbeddedMacBackend {
 
         case "update.install":
             DispatchQueue.main.async { [weak self] in
-                self?.controller?.updateManager.downloadAndInstall(prepareForExit: {
-                    // Embedded GPUI host handles exit cleanly after install trigger.
-                })
+                self?.controller?.updateManager.downloadAndInstall()
             }
             return DmHostStatus(DM_HOST_OK)
 

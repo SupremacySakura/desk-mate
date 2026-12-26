@@ -23,6 +23,7 @@
 // 新增事件枚举
 #define DM_HOST_EVENT_STATE_DIRTY   7u   // code = 低 32 位 revision，UI 可拉取快照
 #define DM_HOST_EVENT_CLIPBOARD_TOAST 8u // code = 0 normal / 1 warning, message = toast
+#define DM_HOST_EVENT_OPEN_UPDATE 9u     // 点击 macOS 更新通知，在 GPUI 打开「设置 → 系统」
 
 // UTF-8 JSON 状态快照查询（两段式或定长缓冲）
 // - 若 out_buf == NULL 或 out_cap == 0：写入所需字节数（含 '\0'）到 *out_len 并返回 DM_HOST_OK。
@@ -196,7 +197,9 @@ typedef struct DmDisplayPlacement {
       "linked_link_id": null
     }
   ],
-  "physical_displays": [],
+  "physical_displays": [
+    { "id": 1, "name": "Mac 主屏", "is_primary": true, "pixel_width": 3414, "pixel_height": 2134 }
+  ],
   "display_choices": [],
   "selected_display_id": null,
   "capture_and_input": {
@@ -209,8 +212,8 @@ typedef struct DmDisplayPlacement {
     "default_virtual_scale_percent": 0,
     "negotiated_refresh_label": "60 Hz",
     "idle_fps_policy": { "enabled": true, "idle_fps": 15, "active_fps": 60 },
-    "touch_input_mode": "compatibleGestures",
-    "multi_finger_gesture_mode": "threeOrFourFingers",
+    "touch_input_mode": "compatible_gestures",
+    "multi_finger_gesture_mode": "auto",
     "game_touch_multi_finger_gestures": false,
     "pointer_speed_gain": 1.0,
     "hardware_hdr10_supported": false,
@@ -286,7 +289,7 @@ typedef struct DmDisplayPlacement {
     "supported": true,
     "installed": false,
     "enabled": false,
-    "routing_mode": "auto",
+    "routing_mode": "direct_only",
     "status": "",
     "error": null
   },
@@ -318,6 +321,10 @@ typedef struct DmDisplayPlacement {
 
 > 平台可选字段统一使用默认值填充（例如 macOS 的 `usbdk_*`/`winusb_*` 为 `false`/`""`，Windows 的 `screen_permission`/`input_permission` 为 `true`），确保 Rust 侧无需 `#[cfg]` 分支即可反序列化与渲染。
 
+macOS 的 `physical_displays` 来自后端的物理显示器清单，会话的 `mirror_source_display_id` 同时用于镜像采集与数位板输入映射。用 `session.set_mirror_source` 传入物理显示器 ID 可固定目标，传入 `null` 则跟随主屏。
+
+同一设备的 `paired_devices[].manual_connect_only` 为保存的连接策略。工作台按设备 ID 将该值用于在线和待连接卡片。待连接设备缺少配对记录时使用 `pending_devices[].manual_only`。
+
 ### 1.3 高频性能遥测（零拷贝 POD）
 
 继续使用 `DmHostEvent { kind = DM_HOST_EVENT_PERF_SAMPLE, perf = DmPerfSample }`（40 字节 POD）；Phase 1 在 `DmPerfSample._reserved` 或 `event.code` 低位扩展 `link_id` 索引（多链路悬浮面板切换时按 `event.code` 过滤）。
@@ -328,9 +335,18 @@ typedef struct DmDisplayPlacement {
 
 全部命令通过 `dm_host_exec_command(handle, command_id, args_json)`（拓扑拖拽高频提交走 `dm_host_apply_display_layout`）分发：
 
+macOS 的以下设置在命令参数 `mode` 和对应快照字段使用相同的标识。
+
+| 命令 | 快照字段 | macOS 标识 |
+| --- | --- | --- |
+| `touch.set_mode` | `capture_and_input.touch_input_mode` | `native_touch`、`virtual_trackpad`、`compatible_gestures`、`single_touch_only` |
+| `touch.set_gesture_mode` | `capture_and_input.multi_finger_gesture_mode` | `auto`（跟随系统）、`three_or_four_fingers`、`three_fingers`、`four_fingers` |
+| `usb_net.set_routing_mode` | `usb_net.routing_mode` | `direct_only`、`share_internet` |
+
 | `command_id` | `args_json` | macOS `AppController` 方法 | Windows `HostController` 方法 |
 | --- | --- | --- | --- |
 | **服务与生命周期** | | | |
+| `host.shutdown` | `{}` | 同步停止嵌入式后端并解除事件回调，可重复调用。句柄随后仍须由 `dm_host_destroy` 释放。 | — |
 | `service.set_running` | `{"enabled":bool}` | `setServiceRunning(_:)` | `set_service_running(bool)` |
 | `service.retry` | `{}` | `retry()` | `retry()` |
 | `service.set_auto_start` | `{"enabled":bool}` | `setAutoStartService(_:)` | `set_auto_start_service(bool)` |
@@ -405,6 +421,7 @@ typedef struct DmDisplayPlacement {
 | `uipi.elevated_restart` | `{}` | （no-op） | `trigger_elevated_restart()` |
 | **更新** | | | |
 | `update.check` | `{"manual":bool}` | `UpdateManager.checkForUpdates` | `check_for_updates(bool)` |
+| `update.check_on_reopen` | `{}` | `UpdateManager.checkForUpdatesIfThrottled`（遵守自动检查开关与 30 分钟节流） | — |
 | `update.skip` | `{}` | `UpdateManager.skipAvailableUpdate` | `skip_available_update()` |
 | `update.install` | `{}` | `UpdateManager.installUpdate` | `install_available_update()` |
 | `update.set_auto_check` | `{"enabled":bool}` | `UpdateManager.setAutoCheck` | `set_auto_check_updates(bool)` |

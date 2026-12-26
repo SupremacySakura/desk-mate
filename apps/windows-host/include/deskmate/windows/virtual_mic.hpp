@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,34 +21,34 @@ bool is_vbcable_input_name(std::string_view friendly_name) noexcept;
 /// to VB-Audio Virtual Cable's recording output ("CABLE Output").
 bool is_vbcable_output_name(std::string_view friendly_name) noexcept;
 
-/// Pure, cross-platform state machine guaranteeing safe temporary switching of
-/// the system default recording device to the virtual microphone.
-///
-/// - Saves `previous_default_id_` when switching from a non-virtual device.
-/// - Never fights the user if they manually pick another mic mid-session.
-/// - Restores `previous_default_id_` on deactivation, toggle-off, or forced
-///   shutdown/sleep ONLY if the current default is still `virtual_mic_id`.
+/// Tracks temporary default recording device changes independently by role.
 class DefaultInputAutoSwitchGuard {
  public:
-  [[nodiscard]] std::optional<std::string> sync(
-      bool virtual_mic_active, bool auto_switch_enabled,
-      const std::string& current_default_id,
-      const std::string& virtual_mic_id);
+  enum class Role { Console, Communications };
+  using QueryDefault = std::function<std::string(Role)>;
+  using SetDefault = std::function<bool(Role, const std::string&)>;
 
-  [[nodiscard]] std::optional<std::string> force_restore(
-      const std::string& current_default_id,
-      const std::string& virtual_mic_id);
-
-  [[nodiscard]] const std::string& previous_default_id() const noexcept {
-    return previous_default_id_;
-  }
-
-  [[nodiscard]] bool has_saved_default() const noexcept {
-    return !previous_default_id_.empty();
-  }
+  /// Returns true if at least one role was switched or restored.
+  bool sync(bool should_switch, const std::string& virtual_mic_id,
+            const QueryDefault& query_default, const SetDefault& set_default);
+  [[nodiscard]] bool has_saved_default() const noexcept;
 
  private:
-  std::string previous_default_id_;
+  struct SavedDefault {
+    std::string original_id;
+    std::string virtual_id;
+  };
+  struct RoleState {
+    std::optional<SavedDefault> saved;
+    bool switch_attempted{false};
+  };
+  static bool sync_role(Role role, RoleState& state, bool should_switch,
+                        const std::string& current_id,
+                        const std::string& virtual_id,
+                        const SetDefault& set_default);
+
+  RoleState console_;
+  RoleState communications_;
 };
 
 /// Thread-safe bounded ring buffer storing 48 kHz mono float32 uplink mic
@@ -119,8 +120,8 @@ class VirtualMicOutput {
   void sync_default_input(bool active, bool auto_switch_enabled,
                           std::string* log_out = nullptr);
 
-  /// Guarantees restoration of the saved default recording device on stop,
-  /// shutdown, or sleep (if the user has not manually switched away).
+  /// Restores each saved default recording device if the role still uses the
+  /// endpoint DeskMate selected. Failed restorations remain eligible to retry.
   void force_restore_default_input(std::string* log_out = nullptr);
 
  private:

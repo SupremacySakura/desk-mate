@@ -911,6 +911,7 @@ dependencies = [
  "deskmate-ui-kit",
  "gpui",
  "qrcode",
+ "serde_json",
  "unicode-segmentation",
 ]
 

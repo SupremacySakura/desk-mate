@@ -1,4 +1,5 @@
 pub mod config;
+mod config_writer;
 pub mod migration;
 pub mod perf;
 pub mod settings;
@@ -11,6 +12,7 @@ pub use config::{
     default_config_v2_path, load_or_import_config_v2, ConfigV2, FloatingPanelConfig,
     HostPreferencesV2, LegacyImportMeta, PairedDeviceV2,
 };
+pub use config_writer::ConfigWriter;
 pub use migration::{import_legacy_configs, import_legacy_configs_with_oink, ImportReport};
 pub use perf::{PerfRingBuffer, PerfSample, PerfSummary, StabilityLevel};
 pub use settings::{

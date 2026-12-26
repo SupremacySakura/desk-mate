@@ -236,7 +236,7 @@ echo "  STATIC_LIB=$STATIC_LIB"
 echo "  FRAMEWORKS: Accelerate AppKit AudioToolbox CoreAudio CoreFoundation CoreGraphics CoreImage CoreMedia CoreVideo IOKit ScreenCaptureKit VideoToolbox ApplicationServices ServiceManagement UserNotifications"
 echo "  LIBS: -lc++ -lusb-1.0 -L$LIBUSB_PREFIX/lib -L$SWIFT_LIB_TOOLCHAIN -L/usr/lib/swift -Wl,-rpath,/usr/lib/swift -Wl,-rpath,$LIBUSB_PREFIX/lib"
 
-echo "==> [real] 8. Linking & running C verification harness ($C_BIN)"
+echo "==> [real] 8. Linking C verification harness and checking ABI version ($C_BIN)"
 xcrun --sdk macosx clang \
   -std=c11 \
   -arch "$ARCH" \
@@ -255,6 +255,7 @@ xcrun --sdk macosx clang \
   "$DESKTOP_CORE_LIB" \
   -o "$C_BIN"
 
-echo "--- Running $C_BIN ---"
-"$C_BIN"
+# The full harness creates a real host and applies a system display layout.
+# Packaging runs only the ABI check before any host is created.
+"$C_BIN" --abi-only
 echo "==> [real] Done."

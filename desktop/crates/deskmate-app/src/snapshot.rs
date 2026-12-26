@@ -17,6 +17,7 @@ pub struct HostStateSnapshot {
     pub pending_devices: Vec<SnapshotPendingDevice>,
     pub paired_devices: Vec<SnapshotPairedDevice>,
     pub topology_displays: Vec<SnapshotDisplay>,
+    pub physical_displays: Vec<SnapshotPhysicalDisplay>,
     pub capture_and_input: SnapshotCaptureAndInput,
     pub permissions_and_drivers: SnapshotPermissions,
     pub audio_mic: SnapshotAudioMic,
@@ -75,6 +76,7 @@ pub struct SnapshotActiveSession {
     pub live_fps: f32,
     pub live_bitrate_mbps: f32,
     pub display_id: Option<u32>,
+    pub mirror_source_display_id: Option<u32>,
     pub is_lan: bool,
     pub transport_label: String,
     pub transport_kind: String,
@@ -135,6 +137,13 @@ pub struct SnapshotDisplay {
     pub scale: f64,
     pub refresh_hz: u32,
     pub linked_link_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotPhysicalDisplay {
+    pub id: u32,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,11 +271,28 @@ pub struct SnapshotUsbNet {
 #[serde(default)]
 pub struct SnapshotUpdate {
     pub current_version: String,
-    pub phase: String,
+    pub phase: UpdatePhase,
     pub available_version: Option<String>,
     pub status_text: String,
     pub auto_check_updates: bool,
     pub is_skipped: bool,
+    pub skipped_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    Installing,
+    Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 impl HostStateSnapshot {
@@ -291,6 +317,41 @@ impl HostStateSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_actions_require_an_available_unskipped_package() {
+        let mut app = crate::AppState::new(Vec::new());
+        for (revision, (phase, skipped, available, expected)) in [
+            ("available", false, Some("2.4.0"), Some("2.4.0")),
+            ("available", true, Some("2.4.0"), None),
+            ("available", false, Some("2.4.0"), Some("2.4.0")),
+            ("upToDate", false, Some("2.4.1"), None),
+            ("checking", false, Some("2.4.1"), None),
+            ("downloading", false, Some("2.4.1"), None),
+            ("verifying", false, Some("2.4.1"), None),
+            ("installing", false, Some("2.4.1"), None),
+            ("failed", false, Some("2.4.1"), None),
+            ("futurePhase", false, Some("2.4.1"), None),
+            ("available", false, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let snapshot = serde_json::json!({
+                "revision": revision,
+                "update": {
+                    "phase": phase,
+                    "is_skipped": skipped,
+                    "available_version": available,
+                    "skipped_version": "2.4.0",
+                },
+            });
+            app.apply_host_snapshot(&HostStateSnapshot::from_json(&snapshot.to_string()).unwrap());
+            assert_eq!(app.update_skipped, skipped);
+            assert_eq!(app.update_skipped_version.as_deref(), Some("2.4.0"));
+            assert_eq!(app.actionable_update_version(), expected, "{phase}");
+        }
+    }
 
     #[test]
     fn parses_partial_and_full_v2_snapshot_json() {
@@ -331,6 +392,81 @@ mod tests {
         assert_eq!(snap.lan.trusted_count, 4);
         assert!(snap.audio_mic.virtual_mic_installed);
         assert!(snap.usb_net.installed);
+    }
+
+    #[test]
+    fn macos_mirror_and_tablet_targets_follow_the_session_and_physical_inventory() {
+        let mut snapshot = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "platform": "macos",
+                "active_sessions": [
+                    {"link_id": 7, "device_id": "mirror", "work_mode": 3,
+                     "display_id": 42, "mirror_source_display_id": 42},
+                    {"link_id": 8, "device_id": "tablet", "work_mode": 4,
+                     "mirror_source_display_id": null}
+                ],
+                "topology_displays": [
+                    {"id": 43, "name": "DeskMate", "is_deskmate_virtual": true}
+                ],
+                "physical_displays": [
+                    {"id": 41, "name": "Mac 主屏", "is_primary": true},
+                    {"id": 42, "name": "外接显示器", "is_primary": false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut app = crate::AppState::new(Vec::new());
+        app.apply_host_snapshot(&snapshot);
+        assert_eq!(app.physical_displays, snapshot.physical_displays);
+        assert_eq!(app.devices[0].mirror_source_display_id, Some(42));
+        assert_eq!(app.devices[1].mirror_source_display_id, None);
+
+        snapshot.revision += 1;
+        snapshot.active_sessions[0].mirror_source_display_id = None;
+        snapshot.active_sessions[1].mirror_source_display_id = Some(41);
+        snapshot.physical_displays.pop();
+        app.apply_host_snapshot(&snapshot);
+        assert_eq!(app.physical_displays.len(), 1);
+        assert_eq!(app.devices[0].mirror_source_display_id, None);
+        assert_eq!(app.devices[1].mirror_source_display_id, Some(41));
+    }
+
+    #[test]
+    fn paired_manual_policy_follows_devices_across_connection_states() {
+        let mut snapshot = HostStateSnapshot::from_json(
+            r#"{
+                "platform": "macos",
+                "active_sessions": [{"link_id": 7, "device_id": "online"}],
+                "pending_devices": [
+                    {"id": "pending", "manual_only": false},
+                    {"id": "unpaired", "manual_only": true}
+                ],
+                "paired_devices": [
+                    {"id": "online", "manual_connect_only": true},
+                    {"id": "pending", "manual_connect_only": true},
+                    {"id": "offline", "manual_connect_only": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut app = crate::AppState::new(Vec::new());
+        app.apply_host_snapshot(&snapshot);
+        assert_eq!(app.devices.len(), 4);
+        assert!(app.devices.iter().all(|device| device.manual_connect_only));
+
+        snapshot.revision += 1;
+        snapshot.active_sessions[0].device_id = "pending".to_owned();
+        snapshot.pending_devices[0].id = "online".to_owned();
+        snapshot.pending_devices[0].manual_only = true;
+        for paired in &mut snapshot.paired_devices {
+            paired.manual_connect_only = false;
+        }
+        app.apply_host_snapshot(&snapshot);
+        assert_eq!(app.devices.len(), 4);
+        for device in &app.devices {
+            assert_eq!(device.manual_connect_only, device.id == "unpaired");
+        }
     }
 
     #[test]

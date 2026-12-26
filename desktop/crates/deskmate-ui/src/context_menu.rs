@@ -1,4 +1,5 @@
 use crate::main_window::BackendCommandCallback;
+use deskmate_app::snapshot::SnapshotPhysicalDisplay;
 use deskmate_app::{AppState, DeviceCard, DisplayPosition, DisplayScalePreset};
 use deskmate_ui_kit::{glyph, mono_font_family, platform_glyph, Palette, Radii};
 use gpui::{div, prelude::*, px, App, Entity, FontWeight, MouseButton, SharedString, Window};
@@ -21,14 +22,32 @@ fn scale_key(preset: DisplayScalePreset) -> &'static str {
     }
 }
 
+fn display_source_title(device: &DeviceCard) -> Option<&'static str> {
+    device.link_id?;
+    match device.work_mode {
+        3 => Some("镜像源"),
+        4 => Some("映射屏"),
+        _ => None,
+    }
+}
+
 /// Estimates rendered popover height (px) for smart viewport collision avoidance.
-pub fn estimate_context_menu_height(device: &DeviceCard) -> f32 {
+pub fn estimate_context_menu_height(
+    device: &DeviceCard,
+    physical_displays: Option<&[SnapshotPhysicalDisplay]>,
+) -> f32 {
     let mut h = 14.0; // top/bottom container padding
     h += 32.0; // header row
     h += 6.0; // divider
     if device.is_online() {
         h += 54.0; // 显示模式 segmented
-        h += 54.0; // 方位 segmented
+        match (physical_displays, display_source_title(device)) {
+            (Some(displays), Some(_)) if !displays.is_empty() => {
+                h += 20.0 + 32.0 * (displays.len() + 1) as f32;
+            }
+            (Some(_), Some(_)) => {}
+            _ => h += 54.0, // 方位 segmented
+        }
         if device.available_transports.len() > 1 {
             h += 54.0; // 连接方式 segmented
         }
@@ -57,6 +76,7 @@ pub fn render_device_context_menu(
     p: &Palette,
     state_entity: Entity<AppState>,
     device: &DeviceCard,
+    physical_displays: Option<&[SnapshotPhysicalDisplay]>,
     on_open_perf: impl Fn(&mut Window, &mut App) + 'static,
     on_exec_command: BackendCommandCallback,
 ) -> impl IntoElement {
@@ -154,65 +174,37 @@ pub fn render_device_context_menu(
             let cur_pos = device.preferred_position.unwrap_or(DisplayPosition::Right);
             let cur_audio = device.audio_enabled;
             let cur_scale = device.scale_preset;
+            let source_title = physical_displays.and(display_source_title(device));
 
             menu.child(seg_section(
                 p,
                 "显示模式",
                 [(1, "扩展"), (3, "镜像"), (2, "键鼠"), (4, "数位板")]
                     .into_iter()
+                    .filter(|(mode, _)| {
+                        !matches!(*mode, 3 | 4)
+                            || physical_displays.is_none_or(|displays| !displays.is_empty())
+                    })
                     .map(|(m, label)| {
                         let st = st_mode.clone();
                         let id = id_mode.clone();
                         let c = Rc::clone(&cmd_mode);
-                        seg_pill(p, format!("ctx-mode-{m}"), label, cur_mode == m, move |_, cx| {
-                            if let Some(lid) = link_id {
-                                c(
-                                    "session.set_work_mode",
-                                    &format!(r#"{{"link_id":{lid},"mode":{m}}}"#),
-                                );
-                            }
-                            st.update(cx, |s, cx| {
-                                if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
-                                    d.work_mode = m;
-                                }
-                                s.context_menu_device_id = None;
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .collect(),
-            ))
-            .child(seg_section(
-                p,
-                "方位",
-                DisplayPosition::ALL
-                    .into_iter()
-                    .map(|pos| {
-                        let st = st_pos.clone();
-                        let id = id_pos.clone();
-                        let c = Rc::clone(&cmd_pos);
                         seg_pill(
                             p,
-                            format!("ctx-pos-{}", pos.short_label()),
-                            pos.short_label(),
-                            cur_pos == pos,
+                            format!("ctx-mode-{m}"),
+                            label,
+                            cur_mode == m,
                             move |_, cx| {
                                 if let Some(lid) = link_id {
                                     c(
-                                        "session.set_position",
-                                        &format!(r#"{{"link_id":{lid},"position":"{}"}}"#, pos_key(pos)),
-                                    );
-                                } else {
-                                    c(
-                                        "device.set_preferred_position",
-                                        &format!(r#"{{"device_id":"{id}","position":"{}"}}"#, pos_key(pos)),
+                                        "session.set_work_mode",
+                                        &format!(r#"{{"link_id":{lid},"mode":{m}}}"#),
                                     );
                                 }
                                 st.update(cx, |s, cx| {
                                     if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
-                                        d.preferred_position = Some(pos);
+                                        d.work_mode = m;
                                     }
-                                    s.default_position = pos;
                                     s.context_menu_device_id = None;
                                     cx.notify();
                                 });
@@ -221,6 +213,67 @@ pub fn render_device_context_menu(
                     })
                     .collect(),
             ))
+            .when(source_title.is_none(), |menu| {
+                menu.child(seg_section(
+                    p,
+                    "方位",
+                    DisplayPosition::ALL
+                        .into_iter()
+                        .map(|pos| {
+                            let st = st_pos.clone();
+                            let id = id_pos.clone();
+                            let c = Rc::clone(&cmd_pos);
+                            seg_pill(
+                                p,
+                                format!("ctx-pos-{}", pos.short_label()),
+                                pos.short_label(),
+                                cur_pos == pos,
+                                move |_, cx| {
+                                    if let Some(lid) = link_id {
+                                        c(
+                                            "session.set_position",
+                                            &format!(
+                                                r#"{{"link_id":{lid},"position":"{}"}}"#,
+                                                pos_key(pos)
+                                            ),
+                                        );
+                                    } else {
+                                        c(
+                                            "device.set_preferred_position",
+                                            &format!(
+                                                r#"{{"device_id":"{id}","position":"{}"}}"#,
+                                                pos_key(pos)
+                                            ),
+                                        );
+                                    }
+                                    st.update(cx, |s, cx| {
+                                        if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
+                                            d.preferred_position = Some(pos);
+                                        }
+                                        s.default_position = pos;
+                                        s.context_menu_device_id = None;
+                                        cx.notify();
+                                    });
+                                },
+                            )
+                        })
+                        .collect(),
+                ))
+            })
+            .when_some(source_title.zip(link_id), |menu, (title, link_id)| {
+                let displays = physical_displays.unwrap_or_default();
+                menu.when(!displays.is_empty(), |menu| {
+                    menu.child(display_source_section(
+                        p,
+                        title,
+                        displays,
+                        device.mirror_source_display_id,
+                        link_id,
+                        state_entity.clone(),
+                        Rc::clone(&on_exec_command),
+                    ))
+                })
+            })
             .when(device.available_transports.len() > 1, |m| {
                 let st_tr = state_entity.clone();
                 let id_tr = dev_id.clone();
@@ -446,12 +499,9 @@ pub fn render_device_context_menu(
                 move |_, cx| {
                     cmd_manual(
                         "device.set_manual_only",
-                        &format!(r#"{{"device_id":"{id}","manual_only":{next}}}"#),
+                        &serde_json::json!({"device_id": id, "manual_only": next}).to_string(),
                     );
                     st.update(cx, |s, cx| {
-                        if let Some(d) = s.devices.iter_mut().find(|d| d.id == id) {
-                            d.manual_connect_only = next;
-                        }
                         s.context_menu_device_id = None;
                         cx.notify();
                     });
@@ -595,9 +645,66 @@ fn seg_pill(
         .child(label.into())
 }
 
+fn display_source_section(
+    p: &Palette,
+    title: &'static str,
+    displays: &[SnapshotPhysicalDisplay],
+    selected: Option<u32>,
+    link_id: u64,
+    state: Entity<AppState>,
+    command: BackendCommandCallback,
+) -> impl IntoElement {
+    div()
+        .py(px(3.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .px(px(8.0))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text3)
+                .child(title),
+        )
+        .children(
+            std::iter::once((None, "跟随主屏"))
+                .chain(
+                    displays
+                        .iter()
+                        .map(|display| (Some(display.id), display.name.as_str())),
+                )
+                .map(|(display_id, label)| {
+                    let active = display_id == selected;
+                    let state = state.clone();
+                    let command = Rc::clone(&command);
+                    let args = serde_json::json!({"link_id": link_id, "display_id": display_id})
+                        .to_string();
+                    let row_id = display_id.map_or_else(
+                        || "ctx-display-source-default".to_owned(),
+                        |id| format!("ctx-display-source-{id}"),
+                    );
+                    menu_action_row(
+                        p,
+                        row_id,
+                        if active { "check" } else { "display" },
+                        label.to_owned(),
+                        if active { p.accent_deep } else { p.text2 },
+                        move |_, cx| {
+                            command("session.set_mirror_source", &args);
+                            state.update(cx, |s, cx| {
+                                s.context_menu_device_id = None;
+                                cx.notify();
+                            });
+                        },
+                    )
+                }),
+        )
+}
+
 fn menu_action_row(
     p: &Palette,
-    id: &'static str,
+    id: impl Into<SharedString>,
     icon: &'static str,
     label: impl Into<SharedString>,
     fg: gpui::Hsla,
@@ -605,7 +712,7 @@ fn menu_action_row(
 ) -> impl IntoElement {
     let hover_bg = p.hover;
     div()
-        .id(id)
+        .id(id.into())
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -622,5 +729,5 @@ fn menu_action_row(
             on_click(w, cx);
         })
         .child(glyph(icon, px(13.0), fg))
-        .child(label.into())
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()))
 }

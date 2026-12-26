@@ -551,7 +551,6 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::string cached_state{"idle"};
   std::string cached_negotiated{"none"};
   std::string cached_client_platform{"unknown"};
-  std::string cached_capability_signature;
   bool cached_input_enabled{false};
   bool cached_clipboard_sync_negotiated{false};
   deskmate::macos_bridge::UsbDeviceIdentity active_device{};
@@ -769,7 +768,6 @@ struct DMBridge {
     std::string canonical_name;
     std::string raw_id_token;
     std::string client_platform;
-    std::string capability_signature;
   };
   enum class ManualTransportPreference : std::uint8_t {
     Auto = 0,

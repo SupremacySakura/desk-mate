@@ -28,6 +28,7 @@ pub const DM_HOST_EVENT_POWER_STATE_CHANGED: DmHostEventKind = 5;
 pub const DM_HOST_EVENT_LOG_LINE: DmHostEventKind = 6;
 pub const DM_HOST_EVENT_STATE_DIRTY: DmHostEventKind = 7;
 pub const DM_HOST_EVENT_CLIPBOARD_TOAST: DmHostEventKind = 8;
+pub const DM_HOST_EVENT_OPEN_UPDATE: DmHostEventKind = 9;
 
 #[repr(C)]
 pub struct DmHostHandle {

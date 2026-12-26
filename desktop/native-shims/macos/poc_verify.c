@@ -44,12 +44,21 @@ static void on_host_event(const DmHostEvent* event, void* user_data) {
     }
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    const int abi_only = argc == 2 && strcmp(argv[1], "--abi-only") == 0;
+    if (argc != 1 && !abi_only) {
+        fprintf(stderr, "Usage: %s [--abi-only]\n", argv[0]);
+        return 64;
+    }
+
     uint32_t abi = dm_host_abi_version();
     printf("[c-verify] abi_version=%u\n", abi);
     if (abi != DM_HOST_FFI_ABI_VERSION) {
         fprintf(stderr, "ABI mismatch: got %u expected %u\n", abi, DM_HOST_FFI_ABI_VERSION);
         return 1;
+    }
+    if (abi_only) {
+        return 0;
     }
 
     DmHostHandle* handle = NULL;
@@ -163,7 +172,23 @@ int main(void) {
         return 12;
     }
 
-    dm_host_set_event_callback(handle, NULL, NULL);
+    const int seen_before_shutdown = g_events_seen;
+    for (int i = 0; i < 2; ++i) {
+        st = dm_host_exec_command(handle, "host.shutdown", "{}");
+        if (st != DM_HOST_OK) {
+            fprintf(stderr, "host.shutdown call %d failed: %d\n", i + 1, st);
+            dm_host_destroy(handle);
+            return 13;
+        }
+    }
+    dm_host_request_refresh(handle);
+    pump_main_loop(0.05);
+    if (g_events_seen != seen_before_shutdown) {
+        fprintf(stderr, "host.shutdown left event delivery active\n");
+        dm_host_destroy(handle);
+        return 14;
+    }
+
     dm_host_destroy(handle);
     pump_main_loop(0.05);
     printf("[c-verify] events_seen=%d state_dirty_seen=%d OK\n", g_events_seen, g_state_dirty_seen);

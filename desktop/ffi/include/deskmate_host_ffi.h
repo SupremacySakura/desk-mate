@@ -107,6 +107,7 @@ typedef uint32_t DmHostEventKind;
 #define DM_HOST_EVENT_LOG_LINE 6u
 #define DM_HOST_EVENT_STATE_DIRTY 7u
 #define DM_HOST_EVENT_CLIPBOARD_TOAST 8u
+#define DM_HOST_EVENT_OPEN_UPDATE 9u
 
 typedef struct DmHostEvent {
     DmHostEventKind kind;

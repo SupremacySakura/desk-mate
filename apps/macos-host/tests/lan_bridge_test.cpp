@@ -405,14 +405,14 @@ void test_delayed_client_hello_platform_merge() {
   std::cout << "PASS delayed ClientHello LAN+USB auto-merge and switch\n";
 }
 
-void test_generic_hdc_usb_alias_and_capability_merge() {
+void test_generic_hdc_usb_alias_merge() {
   DMBridge *b = dm_bridge_create(nullptr);
   CHECK(b != nullptr);
   if (b == nullptr) {
     return;
   }
 
-  // Case 1: Real-device HarmonyOS USB reports "\"HDC Device\"" while PairedDeviceStore
+  // Real-device HarmonyOS USB reports "\"HDC Device\"" while PairedDeviceStore
   // holds custom alias "HUAWEI MatePad Pro 12.2", and LAN reports "HUAWEI MatePad Pro".
   {
     auto usb = make_test_usb_link(b, 851, "usb:59GYD25716204513",
@@ -430,7 +430,7 @@ void test_generic_hdc_usb_alias_and_capability_merge() {
     bool lan_silenced = true;
     deskmate::macos_bridge::register_and_attach_lan_link(b, lan, peer,
                                                          &lan_silenced);
-    // Before alias sync or capability signature, generic "\"HDC Device\"" does not merge.
+    // Before alias sync, generic "\"HDC Device\"" does not merge.
     CHECK(!lan_silenced);
     CHECK(usb->arbiter_device_key != lan->arbiter_device_key);
 
@@ -462,64 +462,52 @@ void test_generic_hdc_usb_alias_and_capability_merge() {
     b->links.erase(852);
   }
 
-  // Case 2: No persisted alias at all (USB reports "\"HDC Device\"", LAN reports
-  // "HUAWEI MatePad Pro"): matching same-platform capability signature merges 1-to-1,
-  // while a different resolution/platform device stays separate.
-  {
-    auto usb = make_test_usb_link(b, 861, "usb:hdc-raw-1", "\"HDC Device\"",
-                                  "SER-HDC-RAW-1");
-    {
-      std::lock_guard snap_lock(usb->snapshot_mutex);
-      usb->cached_client_platform = "harmonyos";
-      usb->cached_capability_signature = "2800x1840@60,2800x1840@11988";
-    }
-    deskmate::macos_bridge::register_and_attach_usb_link(b, usb);
+  dm_bridge_destroy(b);
+  std::cout << "PASS generic HDC USB alias merge\n";
+}
 
-    deskmate::lan::LanPeerIdentity peer_phone{};
-    auto lan_phone = make_test_lan_link(b, 862, "HUAWEI Mate 80 Pro Max",
-                                        "fp_mate80", &peer_phone);
-    peer_phone.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
-    {
-      std::lock_guard snap_lock(lan_phone->snapshot_mutex);
-      lan_phone->cached_client_platform = "harmonyos";
-      lan_phone->cached_capability_signature = "2346x1320@60";
-    }
-    bool phone_silenced = true;
-    deskmate::macos_bridge::register_and_attach_lan_link(
-        b, lan_phone, peer_phone, &phone_silenced);
-    CHECK(!phone_silenced);
-    CHECK(lan_phone->arbiter_device_key != usb->arbiter_device_key);
-
-    deskmate::lan::LanPeerIdentity peer_tab{};
-    auto lan_tab = make_test_lan_link(b, 863, "HUAWEI MatePad Pro",
-                                      "fp_matepad_cap", &peer_tab);
-    peer_tab.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
-    bool tab_silenced = true;
-    deskmate::macos_bridge::register_and_attach_lan_link(b, lan_tab, peer_tab,
-                                                         &tab_silenced);
-    CHECK(!tab_silenced);
-    {
-      std::lock_guard snap_lock(lan_tab->snapshot_mutex);
-      lan_tab->cached_client_platform = "harmonyos";
-      lan_tab->cached_capability_signature = "2800x1840@60,2800x1840@11988";
-    }
-    deskmate::macos_bridge::notify_arbiter_lan_updated(b, lan_tab);
-    CHECK(lan_tab->arbiter_device_key == usb->arbiter_device_key);
-    CHECK(lan_tab->is_link_silenced());
-    CHECK(!usb->is_link_silenced());
-    CHECK(!lan_phone->is_link_silenced());
-
-    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_phone);
-    deskmate::macos_bridge::notify_arbiter_lan_disconnected(b, lan_tab);
-    deskmate::macos_bridge::notify_arbiter_usb_disconnected(b, usb);
-    std::lock_guard lock(b->links_mutex);
-    b->links.erase(861);
-    b->links.erase(862);
-    b->links.erase(863);
+void test_same_model_usb_and_lan_devices_stay_independent() {
+  DMBridge *bridge = dm_bridge_create(nullptr);
+  CHECK(bridge != nullptr);
+  if (bridge == nullptr) {
+    return;
   }
 
-  dm_bridge_destroy(b);
-  std::cout << "PASS generic HDC USB alias & capability signature merge\n";
+  // Two MatePad Pros with identical display specs, but distinct hardware IDs.
+  // One of them exposes only the generic HDC descriptor over USB.
+  auto usb = make_test_usb_link(bridge, 861, "usb:matepad-a", "HDC Device",
+                                "matepad-a");
+  usb->cached_client_platform = "harmonyos";
+  usb->cached_negotiated = "HEVC 2800x1840@120";
+  deskmate::macos_bridge::register_and_attach_usb_link(bridge, usb);
+
+  deskmate::lan::LanPeerIdentity peer{};
+  auto lan = make_test_lan_link(bridge, 862, "HUAWEI MatePad Pro", "matepad-b", &peer);
+  peer.platform = deskmate::protocol::ClientPlatform::HarmonyOS;
+  bool lan_silenced = true;
+  deskmate::macos_bridge::register_and_attach_lan_link(bridge, lan, peer, &lan_silenced);
+  CHECK(!lan_silenced);
+
+  // Reconcile again once both sessions have reported their platform and display.
+  lan->cached_client_platform = "harmonyos";
+  lan->cached_negotiated = usb->cached_negotiated;
+  deskmate::macos_bridge::notify_arbiter_lan_updated(bridge, lan);
+  deskmate::macos_bridge::notify_arbiter_usb_connected(bridge, usb);
+  CHECK(!usb->arbiter_device_key.empty());
+  CHECK(!lan->arbiter_device_key.empty());
+  CHECK(usb->arbiter_device_key != lan->arbiter_device_key);
+  CHECK(!usb->is_link_silenced());
+  CHECK(!lan->is_link_silenced());
+
+  deskmate::macos_bridge::notify_arbiter_lan_disconnected(bridge, lan);
+  deskmate::macos_bridge::notify_arbiter_usb_disconnected(bridge, usb);
+  {
+    std::lock_guard lock(bridge->links_mutex);
+    bridge->links.erase(861);
+    bridge->links.erase(862);
+  }
+  dm_bridge_destroy(bridge);
+  std::cout << "PASS same-model USB and LAN devices stay independent\n";
 }
 
 void test_same_platform_prefix_merge_and_ambiguity_guard() {
@@ -2815,7 +2803,8 @@ int main() {
   test_same_platform_prefix_merge_and_ambiguity_guard();
   test_delayed_client_hello_platform_merge();
   test_unready_usb_cannot_hold_lan_in_standby();
-  test_generic_hdc_usb_alias_and_capability_merge();
+  test_generic_hdc_usb_alias_merge();
+  test_same_model_usb_and_lan_devices_stay_independent();
   test_text_input_callback_and_silence_gating();
   test_ordered_text_and_key_fifo_delivery();
   test_media_recovery_and_diag_contracts();

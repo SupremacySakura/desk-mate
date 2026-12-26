@@ -4,6 +4,7 @@ use crate::settings::{
     DisplayPosition, DisplayScalePreset, IdleFrameRatePolicy, MultiFingerGestureMode, NavMode,
     SettingsSection, TouchInputMode, UsbNetRoutingMode,
 };
+use crate::snapshot::{SnapshotPhysicalDisplay, UpdatePhase};
 use crate::theme::{AccentPreset, AppearanceMode, HexColor};
 use crate::topology::{DisplayNode, TopologyState};
 
@@ -72,6 +73,7 @@ pub struct DeviceCard {
     pub id: String,
     pub link_id: Option<u64>,
     pub display_id: Option<u32>,
+    pub mirror_source_display_id: Option<u32>,
     pub name: String,
     pub platform: ClientPlatform,
     pub transport: DeviceTransport,
@@ -149,8 +151,10 @@ pub struct AppState {
     pub status_badge: String,
     pub service_running: bool,
     pub app_version: String,
+    pub update_phase: UpdatePhase,
     pub update_available_version: Option<String>,
     pub update_skipped: bool,
+    pub update_skipped_version: Option<String>,
     pub auto_check_updates: bool,
     pub update_status_text: String,
     pub diagnostic_text: String,
@@ -168,6 +172,7 @@ pub struct AppState {
 
     // Devices
     pub devices: Vec<DeviceCard>,
+    pub physical_displays: Vec<SnapshotPhysicalDisplay>,
 
     // Settings state (all 10 Oink sections)
     pub launch_at_login: bool,
@@ -233,6 +238,7 @@ impl AppState {
                 id: "dev-matepad".to_string(),
                 link_id: None,
                 display_id: None,
+                mirror_source_display_id: None,
                 name: "HUAWEI MatePad Pro 13.2".to_string(),
                 platform: ClientPlatform::HarmonyOS,
                 transport: DeviceTransport::UsbAoa,
@@ -260,6 +266,7 @@ impl AppState {
                 id: "dev-android-pending".to_string(),
                 link_id: None,
                 display_id: None,
+                mirror_source_display_id: None,
                 name: "Xiaomi Pad 6S Pro".to_string(),
                 platform: ClientPlatform::Android,
                 transport: DeviceTransport::UsbNet,
@@ -287,6 +294,7 @@ impl AppState {
                 id: "dev-win-offline".to_string(),
                 link_id: None,
                 display_id: None,
+                mirror_source_display_id: None,
                 name: "Surface Pro 11".to_string(),
                 platform: ClientPlatform::Windows,
                 transport: DeviceTransport::LanWifi,
@@ -347,8 +355,10 @@ impl AppState {
             status_badge: "未连接".to_string(),
             service_running: true,
             app_version: "2.1.0".to_string(),
-            update_available_version: Some("2.2.0".to_string()),
+            update_phase: UpdatePhase::Idle,
+            update_available_version: None,
             update_skipped: false,
+            update_skipped_version: None,
             auto_check_updates: true,
             update_status_text: "已是最新版本".to_string(),
             diagnostic_text: String::new(),
@@ -362,6 +372,7 @@ impl AppState {
             toast_message: None,
             dock_hidden: false,
             devices,
+            physical_displays: Vec::new(),
             launch_at_login: false,
             auto_start_service: true,
             auto_connect_on_plug: true,
@@ -387,7 +398,7 @@ impl AppState {
             hardware_hdr10_supported: true,
             input_enabled: true,
             touch_input_mode: TouchInputMode::CompatibleGestures,
-            multi_finger_gesture_mode: MultiFingerGestureMode::ThreeOrFourFingers,
+            multi_finger_gesture_mode: MultiFingerGestureMode::default(),
             pointer_speed_gain: 1.0,
             clipboard_sync_enabled: true,
             audio_mute_host: false,
@@ -489,6 +500,7 @@ impl AppState {
 
         // Sync real device lists when snapshot comes from a real backend engine.
         if is_real {
+            self.physical_displays.clone_from(&snap.physical_displays);
             let parse_platform = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
                 "harmonyos" => ClientPlatform::HarmonyOS,
                 "android" => ClientPlatform::Android,
@@ -512,6 +524,11 @@ impl AppState {
                 .audio_target_device_ids
                 .iter()
                 .map(String::as_str)
+                .collect();
+            let paired_manual_only: std::collections::HashMap<&str, bool> = snap
+                .paired_devices
+                .iter()
+                .map(|device| (device.id.as_str(), device.manual_connect_only))
                 .collect();
 
             let mut merged: Vec<DeviceCard> = Vec::new();
@@ -569,6 +586,7 @@ impl AppState {
                     id: id.clone(),
                     link_id: Some(sess.link_id),
                     display_id: sess.display_id,
+                    mirror_source_display_id: sess.mirror_source_display_id,
                     name: if sess.device_name.is_empty() {
                         id.clone()
                     } else {
@@ -592,7 +610,10 @@ impl AppState {
                     mic_enabled: sess.mic_enabled,
                     mic_muted: sess.mic_muted,
                     allowed: true,
-                    manual_connect_only: false,
+                    manual_connect_only: paired_manual_only
+                        .get(id.as_str())
+                        .copied()
+                        .unwrap_or(false),
                     preferred_position: Some(parse_pos(&sess.position)),
                     last_seen_label: if sess.badge.is_empty() {
                         "在线".to_string()
@@ -611,6 +632,7 @@ impl AppState {
                     id: pend.id.clone(),
                     link_id: None,
                     display_id: None,
+                    mirror_source_display_id: None,
                     name: if pend.name.is_empty() {
                         pend.id.clone()
                     } else {
@@ -634,7 +656,10 @@ impl AppState {
                     mic_enabled: false,
                     mic_muted: false,
                     allowed: true,
-                    manual_connect_only: pend.manual_only,
+                    manual_connect_only: paired_manual_only
+                        .get(pend.id.as_str())
+                        .copied()
+                        .unwrap_or(pend.manual_only),
                     preferred_position: None,
                     last_seen_label: "USB 已接入".to_string(),
                 });
@@ -655,6 +680,7 @@ impl AppState {
                     id: pd.id.clone(),
                     link_id: None,
                     display_id: None,
+                    mirror_source_display_id: None,
                     name: display_name,
                     platform: parse_platform(&pd.platform),
                     transport: DeviceTransport::UsbAoa,
@@ -712,27 +738,13 @@ impl AppState {
             self.idle_fps_policy =
                 IdleFrameRatePolicy::Fixed(snap.capture_and_input.idle_fps_policy.idle_fps as u32);
         }
-        if !snap.capture_and_input.touch_input_mode.is_empty() {
-            let m = snap.capture_and_input.touch_input_mode.as_str();
-            if m.contains("trackpad") || m.contains("relative") {
-                self.touch_input_mode = TouchInputMode::RelativeTrackpad;
-            } else if m.contains("game") {
-                self.touch_input_mode = TouchInputMode::GameTouch;
-            } else if m.contains("direct") {
-                self.touch_input_mode = TouchInputMode::DirectPointer;
-            } else {
-                self.touch_input_mode = TouchInputMode::CompatibleGestures;
-            }
+        if let Some(mode) = TouchInputMode::from_host_id(&snap.capture_and_input.touch_input_mode) {
+            self.touch_input_mode = mode;
         }
-        if !snap.capture_and_input.multi_finger_gesture_mode.is_empty() {
-            let g = snap.capture_and_input.multi_finger_gesture_mode.as_str();
-            if g.contains("three_only") || g.contains("threeOnly") {
-                self.multi_finger_gesture_mode = MultiFingerGestureMode::ThreeFingersOnly;
-            } else if g.contains("four_only") || g.contains("fourOnly") {
-                self.multi_finger_gesture_mode = MultiFingerGestureMode::FourFingersOnly;
-            } else {
-                self.multi_finger_gesture_mode = MultiFingerGestureMode::ThreeOrFourFingers;
-            }
+        if let Some(mode) =
+            MultiFingerGestureMode::from_host_id(&snap.capture_and_input.multi_finger_gesture_mode)
+        {
+            self.multi_finger_gesture_mode = mode;
         }
         if snap.capture_and_input.pointer_speed_gain > 0.0 {
             self.pointer_speed_gain = snap.capture_and_input.pointer_speed_gain;
@@ -750,13 +762,8 @@ impl AppState {
             self.auto_switch_mic = snap.audio_mic.auto_switch_default_input_for_virtual_mic;
             self.usb_net_installed = snap.usb_net.installed;
             self.usb_net_enabled = snap.usb_net.enabled;
-            if snap.usb_net.routing_mode.contains("direct") {
-                self.usb_net_routing_mode = UsbNetRoutingMode::CompanionOnly;
-            } else if snap.usb_net.routing_mode.contains("full")
-                || snap.usb_net.routing_mode.contains("internet")
-                || snap.usb_net.routing_mode.contains("share")
-            {
-                self.usb_net_routing_mode = UsbNetRoutingMode::ShareInternet;
+            if let Some(mode) = UsbNetRoutingMode::from_host_id(&snap.usb_net.routing_mode) {
+                self.usb_net_routing_mode = mode;
             }
         }
 
@@ -803,18 +810,28 @@ impl AppState {
             self.app_version = snap.update.current_version.clone();
         }
         self.auto_check_updates = snap.update.auto_check_updates;
+        self.update_phase = snap.update.phase;
+        self.update_available_version = snap.update.available_version.clone();
         self.update_skipped = snap.update.is_skipped;
+        self.update_skipped_version.clone_from(&snap.update.skipped_version);
         if !snap.update.status_text.is_empty() {
             self.update_status_text = snap.update.status_text.clone();
-        }
-        if is_real || snap.update.available_version.is_some() {
-            self.update_available_version = snap.update.available_version.clone();
         }
         if !snap.diagnostic_text.is_empty() {
             self.diagnostic_text = snap.diagnostic_text.clone();
         }
         if !snap.recent_logs.is_empty() {
             self.recent_logs = snap.recent_logs.clone();
+        }
+    }
+
+    pub fn actionable_update_version(&self) -> Option<&str> {
+        if self.update_phase == UpdatePhase::Available && !self.update_skipped {
+            self.update_available_version
+                .as_deref()
+                .filter(|version| !version.is_empty())
+        } else {
+            None
         }
     }
 

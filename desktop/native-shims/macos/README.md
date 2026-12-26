@@ -22,6 +22,10 @@ bash desktop/native-shims/macos/build_macos_shim.sh --mode=lite
 bash desktop/native-shims/macos/build_macos_shim.sh --mode=real
 ```
 
+正式构建与打包会编译并链接 `poc_verify_c`，包括 C 结构体布局的静态断言，并通过 `--abi-only` 校验 ABI 版本。若要手动运行真实后端冒烟测试，请在专用测试机执行 `desktop/native-shims/macos/build/real/poc_verify_c`。完整测试会启动主机服务并尝试修改系统显示器布局。
+
+GPUI 退出前会同步调用 `host.shutdown`。实后端在主线程恢复系统默认麦克风并销毁 Bridge，随后仍可用 `dm_host_destroy` 释放句柄。更新下载、验签和启动替换进程成功后，AppKit 走同一退出流程。
+
 ## 导出 ABI v2 符号（全部 9 个）
 
 - `dm_host_abi_version`

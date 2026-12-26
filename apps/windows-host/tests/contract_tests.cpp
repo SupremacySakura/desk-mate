@@ -88,6 +88,10 @@ struct HostControllerDisplayTestAccess {
     controller.channels_.emplace(ch->link_id, ch);
   }
 
+  static void sync_transports(HostController& controller) {
+    controller.sync_lan_silence_states();
+  }
+
   static void sync(HostController& controller, const std::shared_ptr<Channel>& ch) {
     ch->capture_force_restart.store(true);
     controller.ensure_capture_for_channel(ch);
@@ -5132,7 +5136,108 @@ void test_windows_virtual_mic_vbcable_match_and_ring_buffer() {
   CHECK(ring.available_frames() == 0U);
 }
 
-void test_windows_vibe_coding_f13_f20_and_default_input_guard() {
+void test_windows_default_input_auto_switch_guard() {
+  using deskmate::windows::DefaultInputAutoSwitchGuard;
+  using Role = DefaultInputAutoSwitchGuard::Role;
+  const std::string realtek = "realtek";
+  const std::string headset = "headset";
+  const std::string cable = "cable";
+  const std::string usb_mic = "usb-mic";
+  std::string console_id = realtek;
+  std::string communications_id = headset;
+  bool fail_console = false;
+  bool fail_communications = false;
+  bool query_communications_available = true;
+  unsigned int console_writes = 0;
+  unsigned int communications_writes = 0;
+
+  DefaultInputAutoSwitchGuard guard;
+  const auto query = [&](Role role) -> std::string {
+    if (role == Role::Console) {
+      return console_id;
+    }
+    return query_communications_available ? communications_id : "";
+  };
+  const auto set = [&](Role role, const std::string& endpoint) {
+    if (role == Role::Console) {
+      ++console_writes;
+      if (fail_console) {
+        return false;
+      }
+      console_id = endpoint;
+    } else {
+      ++communications_writes;
+      if (fail_communications) {
+        return false;
+      }
+      communications_id = endpoint;
+    }
+    return true;
+  };
+
+  CHECK(!guard.sync(false, cable, query, set));
+  CHECK(!guard.sync(true, "", query, set));
+  CHECK(!guard.has_saved_default());
+  CHECK(console_writes == 0 && communications_writes == 0);
+  CHECK(guard.sync(true, cable, query, set));
+  CHECK(console_id == cable && communications_id == cable);
+  CHECK(guard.has_saved_default());
+  CHECK(!guard.sync(true, cable, query, set));
+  CHECK(console_writes == 1 && communications_writes == 1);
+
+  // Distinct defaults are restored even when VB-Cable is no longer found.
+  CHECK(guard.sync(false, "", query, set));
+  CHECK(console_id == realtek && communications_id == headset);
+  CHECK(!guard.has_saved_default());
+
+  // A manual choice stays in place through repeated active syncs and stop.
+  CHECK(guard.sync(true, cable, query, set));
+  console_id = usb_mic;
+  CHECK(!guard.sync(true, cable, query, set));
+  CHECK(!guard.sync(true, cable, query, set));
+  CHECK(guard.sync(false, "", query, set));
+  CHECK(console_id == usb_mic && communications_id == headset);
+  CHECK(!guard.has_saved_default());
+
+  // Only the successfully switched role is restored after partial failure.
+  fail_communications = true;
+  CHECK(guard.sync(true, cable, query, set));
+  CHECK(console_id == cable && communications_id == headset);
+  const auto communications_writes_before_restore = communications_writes;
+  CHECK(guard.sync(false, "", query, set));
+  CHECK(console_id == usb_mic && communications_id == headset);
+  CHECK(communications_writes == communications_writes_before_restore);
+  CHECK(!guard.has_saved_default());
+
+  // A failed restoration retains only the affected role's recovery record.
+  fail_communications = false;
+  CHECK(guard.sync(true, cable, query, set));
+  fail_console = true;
+  CHECK(guard.sync(false, "", query, set));
+  CHECK(console_id == cable && communications_id == headset);
+  CHECK(guard.has_saved_default());
+  const auto communications_writes_before_retry = communications_writes;
+  fail_console = false;
+  CHECK(guard.sync(false, "", query, set));
+  CHECK(console_id == usb_mic && communications_id == headset);
+  CHECK(communications_writes == communications_writes_before_retry);
+  CHECK(!guard.has_saved_default());
+
+  // An unavailable query preserves the recovery record, but a later manual
+  // choice is respected when the query becomes available again.
+  console_id = cable;
+  CHECK(guard.sync(true, cable, query, set));
+  query_communications_available = false;
+  CHECK(!guard.sync(false, "", query, set));
+  CHECK(guard.has_saved_default());
+  query_communications_available = true;
+  communications_id = usb_mic;
+  CHECK(!guard.sync(false, "", query, set));
+  CHECK(console_id == cable && communications_id == usb_mic);
+  CHECK(!guard.has_saved_default());
+}
+
+void test_windows_vibe_coding_f13_f20_and_mic_settings() {
   using namespace deskmate::windows;
 
   // 1. F13-F20 (HID Page 0x07 0x68..0x6F) -> Windows Set-1 0x64..0x6B (non-extended).
@@ -5162,65 +5267,7 @@ void test_windows_vibe_coding_f13_f20_and_default_input_guard() {
   CHECK(!is_vbcable_output_name("Speakers (Realtek Audio)"));
   CHECK(!is_vbcable_output_name(""));
 
-  // 3. DefaultInputAutoSwitchGuard lifecycle.
-  {
-    DefaultInputAutoSwitchGuard guard;
-    const std::string kRealtek = "{0.0.1.00000000}.{realtek}";
-    const std::string kHeadset = "{0.0.1.00000000}.{headset}";
-    const std::string kCable = "{0.0.1.00000000}.{cable}";
-
-    // Empty device IDs are safe no-ops.
-    CHECK(!guard.sync(true, true, "", kCable).has_value());
-    CHECK(!guard.sync(true, true, kRealtek, "").has_value());
-    CHECK(!guard.has_saved_default());
-
-    // Auto-switch disabled does not switch.
-    CHECK(!guard.sync(true, false, kRealtek, kCable).has_value());
-    CHECK(!guard.has_saved_default());
-
-    // Activate: saves previous default and switches to CABLE Output.
-    const auto sw = guard.sync(true, true, kRealtek, kCable);
-    CHECK(sw.has_value() && *sw == kCable);
-    CHECK(guard.has_saved_default());
-    CHECK(guard.previous_default_id() == kRealtek);
-
-    // Steady active: no redundant switch.
-    CHECK(!guard.sync(true, true, kCable, kCable).has_value());
-    CHECK(guard.previous_default_id() == kRealtek);
-
-    // Deactivate: restores previous default when still on virtual mic.
-    const auto rest = guard.sync(false, true, kCable, kCable);
-    CHECK(rest.has_value() && *rest == kRealtek);
-    CHECK(!guard.has_saved_default());
-
-    // Toggle off while active restores previous default; toggle back on switches again.
-    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
-    CHECK(guard.sync(true, false, kCable, kCable) == kRealtek);
-    CHECK(!guard.has_saved_default());
-    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
-
-    // Shutdown/sleep force_restore restores previous default.
-    CHECK(guard.force_restore(kCable, kCable) == kRealtek);
-    CHECK(!guard.has_saved_default());
-
-    // Manual user override mid-session (detected during active sync): do not fight user.
-    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
-    CHECK(!guard.sync(true, true, kHeadset, kCable).has_value());
-    CHECK(!guard.has_saved_default());
-    CHECK(!guard.sync(false, true, kHeadset, kCable).has_value());
-
-    // Manual user override mid-session (detected on deactivate/force_restore): do not overwrite.
-    CHECK(guard.sync(true, true, kRealtek, kCable) == kCable);
-    CHECK(!guard.force_restore(kHeadset, kCable).has_value());
-    CHECK(!guard.has_saved_default());
-
-    // Starting when user already selected CABLE Output leaves it alone on stop.
-    CHECK(!guard.sync(true, true, kCable, kCable).has_value());
-    CHECK(!guard.has_saved_default());
-    CHECK(!guard.sync(false, true, kCable, kCable).has_value());
-  }
-
-  // 4. Settings persistence round-trip & legacy default `true`.
+  // 3. Settings persistence round-trip & legacy default `true`.
 #ifdef _WIN32
   const std::string tmp =
       (std::filesystem::temp_directory_path() / "deskmate_autoswitch_mic_test.json")
@@ -7538,6 +7585,86 @@ void test_windows_lan_preferences_and_usb_first_arbiter() {
         deskmate::lan::ArbiterAction::SwitchUsbToLan);
   CHECK(!arbiter.is_lan_silenced(lan_key));
 }
+
+#ifndef _WIN32
+void test_windows_same_model_usb_and_lan_devices_stay_independent() {
+  using namespace deskmate::windows;
+  using namespace deskmate::protocol;
+  using Access = HostControllerDisplayTestAccess;
+
+  class TabletSession final : public LinkSession {
+   public:
+    explicit TabletSession(std::uint64_t id) : id_(id) {}
+    std::uint64_t id() const override { return id_; }
+    const deskmate::platform::AoaIdentity& identity() const override {
+      return identity_;
+    }
+    SessionState state() const override { return SessionState::Streaming; }
+    std::string negotiated_summary() const override { return "HEVC 2560x1600@120"; }
+    LinkStats stats() const override { return {}; }
+    void submit_video(std::vector<std::uint8_t>, std::uint64_t, bool) override {}
+    std::vector<InputEvent> take_input() override { return {}; }
+    std::uint32_t take_keyframe_request() override { return 0; }
+    bool capture_requested() const override { return true; }
+    bool input_requested() const override { return true; }
+    std::optional<StreamProfile> negotiated_profile() const override {
+      StreamProfile profile{};
+      profile.resolution = {2560, 1600, 120};
+      profile.encoder = VideoEncoder::Hevc;
+      return profile;
+    }
+    ClientPlatform peer_platform() const override { return ClientPlatform::Android; }
+    void set_lan_silenced(bool silenced) override { silenced_ = silenced; }
+    bool is_lan_silenced() const override { return silenced_; }
+    void pump() override {}
+    void stop() override {}
+
+   private:
+    std::uint64_t id_;
+    deskmate::platform::AoaIdentity identity_;
+    bool silenced_{false};
+  };
+
+  HostController controller;
+  auto usb = std::make_shared<Access::Channel>();
+  usb->link_id = 1;
+  usb->device_id = "usb:tablet-a";
+  usb->identity.serial = "tablet-a";
+  usb->device_name = "USB Device";
+  usb->arbiter_key = resolve_usb_arbiter_key(usb->identity, usb->device_name);
+  usb->session = std::make_shared<TabletSession>(usb->link_id);
+  usb->arbiter_peer_platform = usb->session->peer_platform();
+  Access::add(controller, usb);
+
+  auto lan = std::make_shared<Access::Channel>();
+  lan->link_id = 2;
+  lan->is_lan = true;
+  lan->device_id = "lan:tablet-b";
+  lan->lan_fingerprint = "tablet-b";
+  lan->device_name = "Samsung Galaxy Tab S9";
+  deskmate::lan::LanPeerIdentity peer{};
+  peer.fingerprint = lan->lan_fingerprint;
+  peer.device_name = lan->device_name;
+  lan->arbiter_key = resolve_lan_arbiter_key(peer);
+  lan->session = std::make_shared<TabletSession>(lan->link_id);
+  lan->arbiter_peer_platform = lan->session->peer_platform();
+  Access::add(controller, lan);
+
+  // Distinct tablets on different transports must both stay active despite
+  // matching negotiated display profiles and the generic USB descriptor.
+  Access::sync_transports(controller);
+  CHECK(usb->arbiter_key != lan->arbiter_key);
+  CHECK(!usb->session->is_lan_silenced());
+  CHECK(!lan->session->is_lan_silenced());
+
+  // A specific matching alias still enables same-device arbitration.
+  usb->device_name = "Samsung Galaxy Tab";
+  Access::sync_transports(controller);
+  CHECK(usb->arbiter_key == lan->arbiter_key);
+  CHECK(!usb->session->is_lan_silenced());
+  CHECK(lan->session->is_lan_silenced());
+}
+#endif
 
 void test_windows_oink_palette_accents_and_ui_prefs_roundtrip() {
   using namespace deskmate::windows;
@@ -16404,7 +16531,8 @@ int main(int argc, char** argv) {
   test_windows_display_placement_persistence_and_resolution();
   test_windows_auto_connect_policy_and_settings_persistence();
   test_windows_virtual_mic_vbcable_match_and_ring_buffer();
-  test_windows_vibe_coding_f13_f20_and_default_input_guard();
+  test_windows_default_input_auto_switch_guard();
+  test_windows_vibe_coding_f13_f20_and_mic_settings();
   test_pq_oetf_eotf_roundtrip_and_clamping();
   test_scrgb_fp16_to_p010_bt2020_pq_accuracy();
   test_r10g10b10a2_and_sdr10_to_p010_accuracy();
@@ -16426,6 +16554,9 @@ int main(int argc, char** argv) {
   test_windows_peer_max_resolution_selects_real_entry_by_area();
   test_windows_multifinger_gestures_all_modes_and_stabilization();
   test_windows_lan_preferences_and_usb_first_arbiter();
+#ifndef _WIN32
+  test_windows_same_model_usb_and_lan_devices_stay_independent();
+#endif
   test_windows_oink_palette_accents_and_ui_prefs_roundtrip();
   test_windows_perf_ring_buffer_and_stability_grading();
   test_windows_settings_10_groups_and_live_search();

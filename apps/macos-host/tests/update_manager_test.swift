@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @main
@@ -9,7 +10,7 @@ struct UpdateManagerSecurityTests {
         }
     }
 
-    static func main() {
+    static func main() throws {
         testSecurityValidation()
         testSchedulerTimelinessAndBackoff()
         testSemVerPrereleaseOrdering()
@@ -17,6 +18,7 @@ struct UpdateManagerSecurityTests {
         testPeriodicCheckSchedulesTwoHoursAfterStartupCheck()
         testSkipVersionAndOneShotNotificationPolicy()
         testSnapshotVisibilityAndPersistence()
+        try testNotificationRecordedAfterAcceptance()
         print("all macOS UpdateManager security & scheduler tests passed")
     }
 
@@ -425,6 +427,102 @@ struct UpdateManagerSecurityTests {
         check(UpdateVersionPolicy.formatRetryDelay(30) == "30 秒后重试", "30s formatting")
         check(UpdateVersionPolicy.formatRetryDelay(120) == "2 分钟后重试", "120s formatting")
         check(UpdateVersionPolicy.formatRetryDelay(600) == "10 分钟后重试", "600s formatting")
+    }
+
+    static func testNotificationRecordedAfterAcceptance() throws {
+        let suiteName = "dev.deskmate.update_manager_notification.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let version = "2.4.0"
+        let key = Curve25519.Signing.PrivateKey()
+        let sha256 = String(repeating: "0", count: 64)
+        let payload = "deskmate-update-v1\n\(version)\n\(UpdateConfig.platformKey)\n\(sha256)\n1"
+        let hex: (Data) -> String = { $0.map { String(format: "%02x", $0) }.joined() }
+        let signature = hex(try key.signature(for: Data(payload.utf8)))
+        let manifest = try JSONSerialization.data(withJSONObject: [
+            "schema": 1,
+            "version": version,
+            "artifacts": [UpdateConfig.platformKey: [
+                "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.4.0/app.zip",
+                "sha256": sha256, "size": 1, "signature": signature,
+            ]],
+        ])
+        StubManifestURLProtocol.lock.lock()
+        StubManifestURLProtocol.handler = { _ in (200, manifest) }
+        StubManifestURLProtocol.lock.unlock()
+        defer {
+            StubManifestURLProtocol.lock.lock()
+            StubManifestURLProtocol.handler = nil
+            StubManifestURLProtocol.lock.unlock()
+        }
+
+        let manager = UpdateManager(
+            defaults: defaults,
+            urlSession: makeStubSession(),
+            manifestURLStringOverride: "https://example.invalid/update-manifest.json",
+            currentVersionOverride: "2.3.0",
+            manifestPublicKeyHex: hex(key.publicKey.rawRepresentation)
+        )
+        let drain = {
+            let deadline = Date().addingTimeInterval(5)
+            while manager.snapshot().phase == .checking && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            let state = manager.snapshot()
+            check(state.phase == .available, "signed test manifest yields an update (\(state.statusText))")
+        }
+        let pref = UpdateManager.lastNotifiedVersionPref
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(defaults.string(forKey: pref) == nil, "missing notification handler leaves marker unset")
+
+        var pending: ((Bool) -> Void)?
+        var deliveries = 0
+        manager.onNewVersionToNotify = { candidate, _, complete in
+            check(candidate == version, "notification refers to available version")
+            deliveries += 1
+            pending = complete
+        }
+        manager.checkForUpdates(manual: true)
+        drain()
+        check(deliveries == 0, "manual check uses the in-app result")
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(deliveries == 1 && defaults.string(forKey: pref) == nil, "submission remains unrecorded until accepted")
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(deliveries == 1, "an in-flight submission is not duplicated")
+        pending?(false)
+        check(defaults.string(forKey: pref) == nil, "failed submission does not mark version notified")
+        manager.skipAvailableVersion()
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(manager.snapshot().isUpdateSkipped && deliveries == 1, "background check keeps skipped update quiet")
+        manager.checkForUpdates(manual: true)
+        drain()
+        check(manager.snapshot().hasActionableAvailableUpdate && deliveries == 1, "manual check can inspect a skipped update without notifying")
+        manager.clearSkippedVersion()
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(deliveries == 2, "a later check retries the notification")
+        pending?(true)
+        check(defaults.string(forKey: pref) == version, "accepted submission persists version")
+        manager.checkForUpdates(manual: false)
+        drain()
+        check(deliveries == 2, "accepted update only notifies once")
+
+        let missingPackage = try JSONSerialization.data(withJSONObject: [
+            "schema": 1, "version": "2.4.1", "artifacts": [:],
+        ])
+        StubManifestURLProtocol.lock.lock()
+        StubManifestURLProtocol.handler = { _ in (200, missingPackage) }
+        StubManifestURLProtocol.lock.unlock()
+        manager.checkForUpdates(manual: false)
+        check(waitForCondition { manager.snapshot().phase == .upToDate }, "missing package check completes")
+        let unavailable = manager.snapshot()
+        check(unavailable.availableVersion == "2.4.1" && !unavailable.hasActionableAvailableUpdate,
+              "missing platform package is informational")
     }
 
     static func testSnapshotVisibilityAndPersistence() {

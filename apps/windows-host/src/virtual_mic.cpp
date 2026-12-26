@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -180,12 +181,12 @@ std::string find_vbcable_capture_id(IMMDeviceEnumerator* enumerator,
   return matched_id;
 }
 
-std::string query_default_capture_id(IMMDeviceEnumerator* enumerator) {
+std::string query_default_capture_id(IMMDeviceEnumerator* enumerator, ERole role) {
   if (enumerator == nullptr) {
     return {};
   }
   IMMDevice* dev = nullptr;
-  if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) ||
+  if (FAILED(enumerator->GetDefaultAudioEndpoint(eCapture, role, &dev)) ||
       dev == nullptr) {
     return {};
   }
@@ -195,7 +196,7 @@ std::string query_default_capture_id(IMMDeviceEnumerator* enumerator) {
 }
 
 bool set_default_capture_endpoint(const std::string& device_id_utf8,
-                                  std::string* log_out) {
+                                  ERole role, std::string* log_out) {
   if (device_id_utf8.empty()) {
     return false;
   }
@@ -216,13 +217,8 @@ bool set_default_capture_endpoint(const std::string& device_id_utf8,
     return false;
   }
   const std::wstring wide_id = utf8_to_wide(device_id_utf8);
-  bool ok = false;
-  if (!wide_id.empty()) {
-    const HRESULT hr_console = policy->SetDefaultEndpoint(wide_id.c_str(), eConsole);
-    const HRESULT hr_comms =
-        policy->SetDefaultEndpoint(wide_id.c_str(), eCommunications);
-    ok = SUCCEEDED(hr_console) && SUCCEEDED(hr_comms);
-  }
+  const bool ok = !wide_id.empty() &&
+                  SUCCEEDED(policy->SetDefaultEndpoint(wide_id.c_str(), role));
   policy->Release();
   return ok;
 }
@@ -341,44 +337,59 @@ bool is_vbcable_output_name(std::string_view friendly_name) noexcept {
   return false;
 }
 
-std::optional<std::string> DefaultInputAutoSwitchGuard::sync(
-    bool virtual_mic_active, bool auto_switch_enabled,
-    const std::string& current_default_id,
-    const std::string& virtual_mic_id) {
-  if (virtual_mic_active && auto_switch_enabled) {
-    if (virtual_mic_id.empty()) {
-      return std::nullopt;
-    }
-    if (!previous_default_id_.empty()) {
-      // We already switched during this session. If the user manually changed
-      // away from the virtual mic, drop the saved device and do not fight them.
-      if (current_default_id != virtual_mic_id) {
-        previous_default_id_.clear();
-      }
-      return std::nullopt;
-    }
-    if (current_default_id.empty() || current_default_id == virtual_mic_id) {
-      return std::nullopt;
-    }
-    previous_default_id_ = current_default_id;
-    return virtual_mic_id;
+bool DefaultInputAutoSwitchGuard::sync_role(
+    Role role, RoleState& state, bool should_switch,
+    const std::string& current_id, const std::string& virtual_id,
+    const SetDefault& set_default) {
+  if (!should_switch) {
+    state.switch_attempted = false;
   }
-
-  if (previous_default_id_.empty()) {
-    return std::nullopt;
+  if (current_id.empty()) {
+    return false;
   }
-  std::string restore_id = std::move(previous_default_id_);
-  previous_default_id_.clear();
-  if (!virtual_mic_id.empty() && current_default_id == virtual_mic_id) {
-    return restore_id;
+  if (state.saved.has_value()) {
+    state.switch_attempted = should_switch;
+    if (current_id != state.saved->virtual_id) {
+      // The role already moved away from the endpoint we selected.
+      state.saved.reset();
+    } else if (!should_switch &&
+               set_default(role, state.saved->original_id)) {
+      state.saved.reset();
+      return true;
+    }
+    return false;
   }
-  return std::nullopt;
+  if (!should_switch || state.switch_attempted || virtual_id.empty()) {
+    return false;
+  }
+  state.switch_attempted = true;
+  if (current_id == virtual_id) {
+    return false;
+  }
+  SavedDefault saved{current_id, virtual_id};
+  if (!set_default(role, virtual_id)) {
+    return false;
+  }
+  state.saved = std::move(saved);
+  return true;
 }
 
-std::optional<std::string> DefaultInputAutoSwitchGuard::force_restore(
-    const std::string& current_default_id,
-    const std::string& virtual_mic_id) {
-  return sync(false, false, current_default_id, virtual_mic_id);
+bool DefaultInputAutoSwitchGuard::sync(
+    bool should_switch, const std::string& virtual_mic_id,
+    const QueryDefault& query_default, const SetDefault& set_default) {
+  const auto console_id = query_default(Role::Console);
+  const auto communications_id = query_default(Role::Communications);
+  const bool console_changed =
+      sync_role(Role::Console, console_, should_switch, console_id,
+                virtual_mic_id, set_default);
+  const bool communications_changed =
+      sync_role(Role::Communications, communications_, should_switch,
+                communications_id, virtual_mic_id, set_default);
+  return console_changed || communications_changed;
+}
+
+bool DefaultInputAutoSwitchGuard::has_saved_default() const noexcept {
+  return console_.saved.has_value() || communications_.saved.has_value();
 }
 
 VirtualMicRingBuffer::VirtualMicRingBuffer() : buffer_(kCapacityFrames, 0.0F) {}
@@ -586,47 +597,49 @@ void VirtualMicOutput::stop() {
 void VirtualMicOutput::sync_default_input(bool active, bool auto_switch_enabled,
                                           std::string* log_out) {
   std::lock_guard guard_lock(default_input_mutex_);
-  if (!(active && auto_switch_enabled) &&
-      !default_input_guard_.has_saved_default()) {
+  const bool should_switch = active && auto_switch_enabled;
+  if (!should_switch && !default_input_guard_.has_saved_default()) {
+    default_input_guard_ = {};
     return;
   }
   const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool com_init = SUCCEEDED(co_hr);
   IMMDeviceEnumerator* enumerator = nullptr;
-  const HRESULT hr = CoCreateInstance(
+  (void)CoCreateInstance(
       __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
       __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
-  if (SUCCEEDED(hr) && enumerator != nullptr) {
-    std::string vm_name;
-    const std::string vm_id = find_vbcable_capture_id(enumerator, &vm_name);
-    const std::string current_id = query_default_capture_id(enumerator);
-    const std::optional<std::string> target_id =
-        default_input_guard_.sync(active, auto_switch_enabled, current_id,
-                                  vm_id);
-    if (target_id.has_value()) {
-      std::string err_log;
-      if (set_default_capture_endpoint(*target_id, &err_log)) {
-        if (log_out != nullptr) {
-          *log_out = (*target_id == vm_id)
-                         ? ("已自动将系统默认录音设备切换至 " +
-                            (vm_name.empty() ? "CABLE Output" : vm_name))
-                         : "已自动恢复原系统默认录音设备";
-        }
-      } else {
-        // Failed to switch — if we were trying to switch to virtual mic, clear
-        // saved default so shutdown does not attempt a spurious restore.
-        if (active && auto_switch_enabled && *target_id == vm_id) {
-          (void)default_input_guard_.force_restore("", "");
-        }
-        if (log_out != nullptr && !err_log.empty()) {
-          *log_out = err_log;
-        }
-      }
-    }
+  std::string vm_name;
+  const std::string vm_id =
+      should_switch ? find_vbcable_capture_id(enumerator, &vm_name) : "";
+  std::string err_log;
+  using Role = DefaultInputAutoSwitchGuard::Role;
+  const auto windows_role = [](Role role) {
+    return role == Role::Console ? eConsole : eCommunications;
+  };
+  const bool changed = default_input_guard_.sync(
+      should_switch, vm_id,
+      [&](Role role) {
+        return query_default_capture_id(enumerator, windows_role(role));
+      },
+      [&](Role role, const std::string& endpoint_id) {
+        return set_default_capture_endpoint(endpoint_id, windows_role(role),
+                                            &err_log);
+      });
+  if (enumerator != nullptr) {
     enumerator->Release();
   }
   if (com_init) {
     CoUninitialize();
+  }
+  if (log_out != nullptr) {
+    if (changed) {
+      *log_out = should_switch
+                     ? ("已自动将系统录音设备切换至 " +
+                        (vm_name.empty() ? "CABLE Output" : vm_name))
+                     : "已自动恢复原系统录音设备";
+    } else if (!err_log.empty()) {
+      *log_out = std::move(err_log);
+    }
   }
 }
 

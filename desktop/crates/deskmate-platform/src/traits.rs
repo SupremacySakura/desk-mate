@@ -80,6 +80,7 @@ pub enum HostBackendEvent {
     SystemAppearanceChanged { is_dark: bool },
     StateDirty { revision: u32 },
     ClipboardToast { message: String, is_warning: bool },
+    OpenUpdate,
     LogLine(String),
 }
 
@@ -96,6 +97,10 @@ pub trait SystemChromeBackend: Send {
 
 pub trait PlatformBackend: DisplayCaptureBackend + SystemChromeBackend {
     fn backend_name(&self) -> &'static str;
+    /// Stops host resources before the application exits, even if handles remain shared.
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn event_receiver(&self) -> &crossbeam_channel::Receiver<HostBackendEvent>;
     fn fetch_state_json(&self) -> Result<(u64, String), PlatformError>;
     fn exec_command(&self, command_id: &str, args_json: &str) -> Result<(), PlatformError>;

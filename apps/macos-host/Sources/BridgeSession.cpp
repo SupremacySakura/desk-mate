@@ -1760,29 +1760,6 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));
-            std::string snap_cap_sig;
-            if (const auto &peer_caps = link->session->peer_capabilities();
-                peer_caps.has_value() && !peer_caps->resolutions.empty()) {
-              std::vector<std::string> res_tokens;
-              res_tokens.reserve(peer_caps->resolutions.size());
-              for (const auto &res : peer_caps->resolutions) {
-                res_tokens.push_back(std::to_string(res.width) + "x" +
-                                     std::to_string(res.height) + "@" +
-                                     std::to_string(res.refresh_hz));
-              }
-              std::sort(res_tokens.begin(), res_tokens.end());
-              res_tokens.erase(
-                  std::unique(res_tokens.begin(), res_tokens.end()),
-                  res_tokens.end());
-              std::ostringstream cap_out;
-              for (std::size_t ri = 0; ri < res_tokens.size(); ++ri) {
-                if (ri > 0) {
-                  cap_out << ",";
-                }
-                cap_out << res_tokens[ri];
-              }
-              snap_cap_sig = cap_out.str();
-            }
             {
               std::lock_guard snap_lock(link->snapshot_mutex);
               const auto hello_now = std::chrono::steady_clock::now();
@@ -1806,13 +1783,6 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
                   (!prev_known ||
                    link->cached_client_platform != snap_platform)) {
                 platform_became_known = true;
-              }
-              if (!snap_cap_sig.empty() &&
-                  link->cached_capability_signature != snap_cap_sig) {
-                link->cached_capability_signature = std::move(snap_cap_sig);
-                if (next_known) {
-                  platform_became_known = true;
-                }
               }
               link->cached_client_platform = std::move(snap_platform);
               link->cached_input_enabled = snap_input;

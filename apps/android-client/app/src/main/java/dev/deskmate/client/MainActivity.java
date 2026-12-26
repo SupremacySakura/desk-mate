@@ -4955,21 +4955,21 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         NativeBridge.setMicCaptureGate(nativeHandle, true, sessionGen, hostRequestGen);
-        final boolean startedOk = micCapturer.start((pcm, len, sampleRate, channels) -> {
+        final boolean startedOk = micCapturer.start((generation, pcm, len, sampleRate, channels) -> {
             final long handle = nativeHandle;
             final boolean accepted = handle != 0L
                 && NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
             if (!accepted) {
                 handler.post(() -> {
-                    if (micCapturer.isRunning() || micActive) {
+                    if (micCapturer.isLatestSession(generation) && (micCapturer.isRunning() || micActive)) {
                         stopLocalMicCapture(false);
                         updateDisplayHudState();
                         lastStructureKey = "";
                     }
                 });
             }
-        }, (errorCode, reason) -> handler.post(() -> {
-            if (micActive) {
+        }, (generation, errorCode, reason) -> handler.post(() -> {
+            if (micCapturer.isLatestSession(generation) && micActive) {
                 stopLocalMicCapture(true);
                 updateDisplayHudState();
                 lastStructureKey = "";
@@ -5059,13 +5059,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             stopLocalMicCapture(false);
         }
         micCapturer.setMuted(true);
-        final boolean startedOk = micCapturer.start((pcm, len, sampleRate, channels) -> {
+        final boolean startedOk = micCapturer.start((generation, pcm, len, sampleRate, channels) -> {
             final long handle = nativeHandle;
             if (handle != 0L && vibeMicStandbyActive) {
                 NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
             }
-        }, (errorCode, reason) -> handler.post(() -> {
-            if (vibeMicStandbyActive) {
+        }, (generation, errorCode, reason) -> handler.post(() -> {
+            if (micCapturer.isLatestSession(generation) && vibeMicStandbyActive) {
                 vibeMicStandbyActive = false;
                 vibeMicStandbyStartedAtMs = 0L;
                 vibeMicStartFailed = true;

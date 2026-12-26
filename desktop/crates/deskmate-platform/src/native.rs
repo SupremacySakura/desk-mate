@@ -6,8 +6,8 @@ use crate::ffi::{
     dm_host_enumerate_displays, dm_host_exec_command, dm_host_get_state_json,
     dm_host_request_refresh, dm_host_set_event_callback, DmDisplayInfo, DmDisplayPlacement,
     DmHostEvent, DmHostHandle, DM_HOST_ERR_BUFFER_TOO_SMALL, DM_HOST_EVENT_CLIPBOARD_TOAST,
-    DM_HOST_EVENT_DISPLAYS_CHANGED, DM_HOST_EVENT_PERF_SAMPLE, DM_HOST_EVENT_STATE_DIRTY,
-    DM_HOST_FFI_ABI_VERSION, DM_HOST_OK,
+    DM_HOST_EVENT_DISPLAYS_CHANGED, DM_HOST_EVENT_OPEN_UPDATE, DM_HOST_EVENT_PERF_SAMPLE,
+    DM_HOST_EVENT_STATE_DIRTY, DM_HOST_FFI_ABI_VERSION, DM_HOST_OK,
 };
 use crate::traits::{
     DisplayCaptureBackend, DisplayPlacement, DockPolicy, HostBackendEvent, NativeDisplay,
@@ -68,6 +68,9 @@ unsafe extern "C" fn host_event_trampoline(event: *const DmHostEvent, user_data:
                     message: ev.message_str(),
                     is_warning: ev.code != 0,
                 });
+            }
+            DM_HOST_EVENT_OPEN_UPDATE => {
+                let _ = ctx.tx.try_send(HostBackendEvent::OpenUpdate);
             }
             DM_HOST_EVENT_DISPLAYS_CHANGED => {
                 let msg = ev.message_str();
@@ -222,6 +225,11 @@ impl SystemChromeBackend for NativeHostBackend {
 }
 
 impl PlatformBackend for NativeHostBackend {
+    #[cfg(target_os = "macos")]
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        self.exec_command("host.shutdown", "{}")
+    }
+
     fn backend_name(&self) -> &'static str {
         if cfg!(feature = "real-backend") {
             if cfg!(target_os = "macos") {

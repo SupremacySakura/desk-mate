@@ -77,6 +77,7 @@ bash apps/common/tests/run_android_logic_test.sh
 
 - `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）和 `Step3bUiAndKeyboardTest`（`shouldReturnHomeOnDisconnect`、`DisplayKeyboardHelper` 高度钳位与 OS 布局识别、全局主题色同步与悬浮键盘防卡键契约）。
 - `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
+- `run_android_io_test.sh` 的 `MicCapturerTest` 模拟阻塞式录音读取，验证主动停止可以及时回收采集线程，且快速重启时旧线程的清理和延迟错误不会影响新录音。
 
 ## 结构
 

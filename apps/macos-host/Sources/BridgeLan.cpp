@@ -172,8 +172,7 @@ std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
                                       const std::string &stable_key,
                                       const std::string &canonical_name,
                                       const std::string &raw_id_token,
-                                      const std::string &client_platform,
-                                      const std::string &capability_signature) {
+                                      const std::string &client_platform) {
   // 1. Exact stable_key already active on either transport.
   if (bridge->arbiter_usb_links_by_key.count(stable_key) > 0 ||
       bridge->arbiter_lan_links_by_key.count(stable_key) > 0) {
@@ -243,58 +242,6 @@ std::string select_arbiter_key_locked(DMBridge *bridge, bool is_lan,
         continue;
       }
       if (!names_match_or_word_prefix(canonical_name, rec.canonical_name)) {
-        continue;
-      }
-      if (matched_key.empty()) {
-        matched_key = rec.arbiter_key;
-        matched_peer_stable = rec.stable_key;
-      } else if (matched_key != rec.arbiter_key) {
-        ambiguous = true;
-        break;
-      }
-    }
-    if (!ambiguous && !matched_key.empty() &&
-        !arbiter_key_has_other_same_transport_stable_key_locked(
-            bridge, is_lan, matched_key, stable_key)) {
-      if (is_lan) {
-        bridge->arbiter_lan_to_usb_bindings[stable_key] = matched_peer_stable;
-        bridge->arbiter_usb_to_lan_bindings[matched_peer_stable] = stable_key;
-      } else {
-        bridge->arbiter_usb_to_lan_bindings[stable_key] = matched_peer_stable;
-        bridge->arbiter_lan_to_usb_bindings[matched_peer_stable] = stable_key;
-      }
-      return matched_key;
-    }
-  }
-
-  // 5. Fallback for devices whose USB descriptor reports a generic name
-  //    (e.g. HarmonyOS USB "HDC Device") without a persisted alias:
-  //    merge only when both sides report the same explicit client platform and
-  //    identical negotiated capability signature (exact native resolution list),
-  //    and the match is strictly 1-to-1 with no conflicting specific names.
-  if (!capability_signature.empty()) {
-    std::string matched_key;
-    std::string matched_peer_stable;
-    bool ambiguous = false;
-    for (const auto &kv : bridge->arbiter_records_by_link_id) {
-      const auto &rec = kv.second;
-      if (rec.is_lan == is_lan) {
-        continue;
-      }
-      if (!platforms_compatible(client_platform, rec.client_platform)) {
-        continue;
-      }
-      if (rec.capability_signature.empty() ||
-          rec.capability_signature != capability_signature) {
-        continue;
-      }
-      // Only use capability fallback when at least one side has a generic name,
-      // or both names already match; never merge two distinct specific models.
-      const bool both_specific =
-          !is_generic_device_name(canonical_name) &&
-          !is_generic_device_name(rec.canonical_name);
-      if (both_specific &&
-          !names_match_or_word_prefix(canonical_name, rec.canonical_name)) {
         continue;
       }
       if (matched_key.empty()) {
@@ -559,15 +506,12 @@ void register_usb_link_locked(
   const std::string canonical_name = resolve_effective_canonical_name_locked(
       bridge, identity.name, identity.id, stable_key, raw_id_token);
   std::string client_platform;
-  std::string capability_signature;
   {
     std::lock_guard snap_lock(usb_link->snapshot_mutex);
     client_platform = trim_and_collapse_lower(usb_link->cached_client_platform);
-    capability_signature = usb_link->cached_capability_signature;
   }
   const std::string key = select_arbiter_key_locked(
-      bridge, false, stable_key, canonical_name, raw_id_token, client_platform,
-      capability_signature);
+      bridge, false, stable_key, canonical_name, raw_id_token, client_platform);
 
   if (!prev_key.empty() && prev_key != key) {
     reconcile_arbiter_key_locked(bridge, prev_key, 0, silenced_targets_out,
@@ -584,7 +528,6 @@ void register_usb_link_locked(
   rec.canonical_name = canonical_name;
   rec.raw_id_token = raw_id_token;
   rec.client_platform = client_platform;
-  rec.capability_signature = capability_signature;
   bridge->arbiter_records_by_link_id[usb_link->link_id] = std::move(rec);
   bridge->arbiter_usb_links_by_key[key].insert(usb_link->link_id);
   usb_link->arbiter_stable_key = stable_key;
@@ -1049,14 +992,9 @@ void register_and_attach_lan_link(DMBridge *bridge,
         stable_key, raw_id_token);
     const std::string client_platform = trim_and_collapse_lower(
         deskmate::protocol::client_platform_name(peer.platform));
-    std::string capability_signature;
-    {
-      std::lock_guard snap_lock(lan_link->snapshot_mutex);
-      capability_signature = lan_link->cached_capability_signature;
-    }
     const std::string arbiter_key = select_arbiter_key_locked(
         bridge, true, stable_key, canonical_name, raw_id_token,
-        client_platform, capability_signature);
+        client_platform);
 
     if (!prev_key.empty() && prev_key != arbiter_key) {
       reconcile_arbiter_key_locked(bridge, prev_key, 0, &silenced_targets,
@@ -1073,7 +1011,6 @@ void register_and_attach_lan_link(DMBridge *bridge,
     rec.canonical_name = canonical_name;
     rec.raw_id_token = raw_id_token;
     rec.client_platform = client_platform;
-    rec.capability_signature = capability_signature;
     bridge->arbiter_records_by_link_id[lan_link->link_id] = std::move(rec);
     bridge->arbiter_lan_links_by_key[arbiter_key].insert(lan_link->link_id);
 
@@ -1213,7 +1150,6 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
   std::string dev_name;
   std::string dev_id;
   std::string client_platform;
-  std::string capability_signature;
   std::string fallback_fp;
   {
     std::lock_guard snap_lock(lan_link->snapshot_mutex);
@@ -1223,7 +1159,6 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
       fallback_fp = lan_link->active_device.serial;
     }
     client_platform = trim_and_collapse_lower(lan_link->cached_client_platform);
-    capability_signature = lan_link->cached_capability_signature;
   }
   std::string log_name;
   std::string log_key;
@@ -1241,7 +1176,6 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
     std::string raw_id_token;
     std::string existing_name;
     std::string existing_platform;
-    std::string existing_cap_sig;
     bool is_usb_ip = lan_link->is_usb_ip_link;
     if (const auto rec_it =
             bridge->arbiter_records_by_link_id.find(lan_link->link_id);
@@ -1251,7 +1185,6 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
       raw_id_token = rec_it->second.raw_id_token;
       existing_name = rec_it->second.canonical_name;
       existing_platform = rec_it->second.client_platform;
-      existing_cap_sig = rec_it->second.capability_signature;
       is_usb_ip = rec_it->second.is_usb_ip;
     } else {
       const std::string fp =
@@ -1276,12 +1209,9 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
         !existing_platform.empty() && existing_platform != "unknown") {
       client_platform = existing_platform;
     }
-    if (capability_signature.empty() && !existing_cap_sig.empty()) {
-      capability_signature = existing_cap_sig;
-    }
     const std::string arbiter_key = select_arbiter_key_locked(
         bridge, true, stable_key, canonical_name, raw_id_token,
-        client_platform, capability_signature);
+        client_platform);
 
     if (!prev_key.empty() && prev_key != arbiter_key) {
       reconcile_arbiter_key_locked(bridge, prev_key, 0, &silenced_targets,
@@ -1298,7 +1228,6 @@ void notify_arbiter_lan_updated(DMBridge *bridge,
     rec.canonical_name = canonical_name;
     rec.raw_id_token = raw_id_token;
     rec.client_platform = client_platform;
-    rec.capability_signature = capability_signature;
     bridge->arbiter_records_by_link_id[lan_link->link_id] = std::move(rec);
     bridge->arbiter_lan_links_by_key[arbiter_key].insert(lan_link->link_id);
 

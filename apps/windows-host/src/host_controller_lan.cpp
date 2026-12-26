@@ -1083,7 +1083,6 @@ void HostController::sync_lan_silence_states() {
       }
       const std::string lname = channel_norm_name(l);
       const auto lplat = channel_platform(l);
-      const std::string& lcap = l->arbiter_capability_signature;
       for (std::size_t ui = 0; ui < usb_links.size(); ++ui) {
         const auto& u = usb_links[ui];
         const std::string ukey =
@@ -1096,18 +1095,7 @@ void HostController::sync_lan_silence_states() {
           continue;
         }
         const std::string uname = channel_norm_name(u);
-        const bool name_match = names_match_exact_or_word_prefix(uname, lname);
-        const bool both_explicit_platform =
-            uplat != deskmate::protocol::ClientPlatform::Unknown &&
-            lplat != deskmate::protocol::ClientPlatform::Unknown &&
-            uplat == lplat;
-        const bool both_specific_names =
-            !is_generic_device_name(uname) && !is_generic_device_name(lname);
-        const bool cap_match =
-            both_explicit_platform && !both_specific_names && !lcap.empty() &&
-            !u->arbiter_capability_signature.empty() &&
-            u->arbiter_capability_signature == lcap;
-        if (!name_match && !cap_match) {
+        if (!names_match_exact_or_word_prefix(uname, lname)) {
           continue;
         }
         lan_to_usb[li].push_back(ui);

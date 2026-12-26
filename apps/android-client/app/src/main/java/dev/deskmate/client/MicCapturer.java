@@ -21,11 +21,11 @@ final class MicCapturer {
     static final int CHUNK_BYTES = (SAMPLE_RATE_HZ / 50) * CHANNELS * 2; // 20 ms = 1920 bytes
 
     interface Listener {
-        void onPcmChunk(byte[] data, int length, int sampleRateHz, int channels);
+        void onPcmChunk(long generation, byte[] data, int length, int sampleRateHz, int channels);
     }
 
     interface ErrorListener {
-        void onCaptureError(int errorCode, String reason);
+        void onCaptureError(long generation, int errorCode, String reason);
     }
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -105,30 +105,21 @@ final class MicCapturer {
         return true;
     }
 
-    synchronized void stop() {
-        sessionGen++;
-        activeGen = 0L;
-        running.set(false);
-        final AudioRecord rec = audioRecord;
-        audioRecord = null;
-        if (rec != null) {
-            try {
-                rec.stop();
-            } catch (Throwable ignored) {
-            }
+    void stop() {
+        final Thread thread;
+        synchronized (this) {
+            sessionGen++;
+            thread = captureThread;
+            clearActiveSession();
         }
-        final Thread t = captureThread;
-        captureThread = null;
-        if (t != null && t != Thread.currentThread()) {
+        // The capture thread takes this monitor again to finish its cleanup.
+        if (thread != null && thread != Thread.currentThread()) {
             try {
-                t.join(500L);
+                thread.join(500L);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
         }
-        releaseEffects();
-        aecNsEnabled = false;
-        rmsLevel = 0.0f;
     }
 
     float getRmsLevel() {
@@ -166,7 +157,7 @@ final class MicCapturer {
         }
     }
 
-    void setMuted(boolean value) {
+    synchronized void setMuted(boolean value) {
         muted.set(value);
         if (value) {
             rmsLevel = 0.0f;
@@ -232,6 +223,27 @@ final class MicCapturer {
         return running.get() && activeGen == gen;
     }
 
+    synchronized boolean isLatestSession(long gen) {
+        return sessionGen == gen;
+    }
+
+    // Caller holds this monitor. The capture thread owns AudioRecord.release().
+    private void clearActiveSession() {
+        activeGen = 0L;
+        running.set(false);
+        if (audioRecord != null) {
+            try {
+                audioRecord.stop();
+            } catch (Throwable ignored) {
+            }
+            audioRecord = null;
+        }
+        captureThread = null;
+        releaseEffects();
+        aecNsEnabled = false;
+        rmsLevel = 0.0f;
+    }
+
     private void captureLoop(long myGen,
                              AudioRecord record,
                              Listener listener,
@@ -245,12 +257,13 @@ final class MicCapturer {
                 () -> isSessionActive(myGen),
                 (buf, offset, length) -> record.read(buf, offset, length),
                 (buf, length) -> {
-                    if (!muted.get()) {
+                    synchronized (this) {
+                        if (activeGen != myGen || muted.get()) {
+                            return;
+                        }
                         rmsLevel = computeNormalizedRms(buf, length);
-                        listener.onPcmChunk(buf, length, SAMPLE_RATE_HZ, CHANNELS);
-                    } else {
-                        rmsLevel = 0.0f;
                     }
+                    listener.onPcmChunk(myGen, buf, length, SAMPLE_RATE_HZ, CHANNELS);
                 },
                 ms -> {
                     try {
@@ -262,37 +275,23 @@ final class MicCapturer {
                     }
                 });
         } finally {
-            try {
-                record.stop();
-            } catch (Throwable ignored) {
+            final boolean stillCurrent;
+            synchronized (this) {
+                stillCurrent = (activeGen == myGen);
+                if (stillCurrent) {
+                    clearActiveSession();
+                }
             }
             try {
                 record.release();
             } catch (Throwable ignored) {
             }
-            final boolean stillCurrent;
-            synchronized (this) {
-                stillCurrent = (activeGen == myGen);
-                if (stillCurrent) {
-                    activeGen = 0L;
-                    running.set(false);
-                    if (audioRecord == record) {
-                        audioRecord = null;
-                    }
-                    if (captureThread == Thread.currentThread()) {
-                        captureThread = null;
-                    }
-                    releaseEffects();
-                    aecNsEnabled = false;
-                    rmsLevel = 0.0f;
-                }
-            }
-            if (stillCurrent && errorListener != null
+            if (stillCurrent && errorListener != null && isLatestSession(myGen)
                     && result.reason != VibeCodingModel.MicReadLoopRunner.ExitReason.STOPPED) {
                 final String msg = result.reason == VibeCodingModel.MicReadLoopRunner.ExitReason.READ_ERROR
                     ? ("AudioRecord.read error " + result.errorCode)
                     : "AudioRecord.read repeated zero-byte reads";
-                errorListener.onCaptureError(result.errorCode, msg);
+                errorListener.onCaptureError(myGen, result.errorCode, msg);
             }
         }
     }

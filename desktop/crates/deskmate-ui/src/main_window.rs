@@ -385,8 +385,10 @@ impl Render for StudioMainWindow {
                 let (rx, ry) = raw_pos
                     .map(|pt| (f32::from(pt.x), f32::from(pt.y)))
                     .unwrap_or((sidebar_w + 10.0, 110.0));
-                let est_h = estimate_context_menu_height(&dev);
-                let max_menu_h = (win_h - 56.0).max(200.0);
+                let physical_displays = (s.host_platform == "macos" && s.has_real_snapshot)
+                    .then_some(s.physical_displays.as_slice());
+                let est_h = estimate_context_menu_height(&dev, physical_displays);
+                let max_menu_h = (win_h - 60.0).max(200.0);
                 let menu_h = est_h.min(max_menu_h);
                 let menu_x = if rx + 232.0 > win_w - 12.0 {
                     (rx - 224.0).max(8.0)
@@ -412,6 +414,7 @@ impl Render for StudioMainWindow {
                             &p,
                             state_entity.clone(),
                             &dev,
+                            physical_displays,
                             move |w, cx| on_perf_ctx(w, cx),
                             Rc::clone(&self.callbacks.on_exec_command),
                         )),
@@ -592,7 +595,7 @@ impl StudioMainWindow {
             })
             .child(div().flex_1())
             // Optional global update pill (`v2.2.0`)
-            .when_some(s.update_available_version.clone(), |bar, ver| {
+            .when_some(s.actionable_update_version(), |bar, ver| {
                 bar.child(
                     div()
                         .id("topbar-update-badge")
@@ -686,7 +689,6 @@ impl StudioMainWindow {
         let cmd_switch_tr = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_pos_up = Rc::clone(&self.callbacks.on_exec_command);
         let apply_layout_cb = Rc::clone(&self.callbacks.on_apply_layout);
-        let st_skip_upd = self.state.clone();
         let view_go_upd = cx.entity().clone();
 
         div()
@@ -712,7 +714,7 @@ impl StudioMainWindow {
                 ))
             })
             // Optional update callout strip matching `updateCalloutIfNeeded`
-            .when_some(s.update_available_version.clone(), |col, ver| {
+            .when_some(s.actionable_update_version(), |col, ver| {
                 col.child(
                     div()
                         .px(px(14.0))
@@ -735,12 +737,8 @@ impl StudioMainWindow {
                         )
                         .child(
                             flat_action_button("banner-skip-upd", p, "跳过此版本").on_click(
-                                move |_, _w, cx| {
+                                move |_, _, _| {
                                     cmd_skip_upd("update.skip", "{}");
-                                    st_skip_upd.update(cx, |st, cx| {
-                                        st.update_available_version = None;
-                                        cx.notify();
-                                    });
                                 },
                             ),
                         )

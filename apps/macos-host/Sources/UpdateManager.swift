@@ -58,14 +58,14 @@ struct UpdateStateSnapshot: Equatable {
     var nextRetryText: String = ""
 
     var hasVisibleUpdate: Bool {
-        (phase == .available && !isUpdateSkipped) ||
+        hasActionableAvailableUpdate ||
             phase == .downloading ||
             phase == .verifying ||
             phase == .installing
     }
 
     var hasActionableAvailableUpdate: Bool {
-        phase == .available && !isUpdateSkipped
+        phase == .available && !isUpdateSkipped && availableVersion?.isEmpty == false
     }
 }
 
@@ -319,11 +319,12 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     static let lastNotifiedVersionPref = "updateLastNotifiedVersion"
 
     var onChange: ((UpdateStateSnapshot) -> Void)?
-    var onNewVersionToNotify: ((String, String) -> Void)?
+    var onNewVersionToNotify: ((String, String, @escaping (Bool) -> Void) -> Void)?
 
     private let defaults: UserDefaults
     private let urlSession: URLSession
     private let manifestURLStringOverride: String?
+    private let manifestPublicKeyHex: String
     private let nowProvider: () -> TimeInterval
     private let delayedScheduler: (TimeInterval, DispatchWorkItem) -> Void
     private let lock = NSLock()
@@ -341,12 +342,14 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private var backgroundSchedulingActive = false
     private var retryWorkItem: DispatchWorkItem?
     private var lastNotifiedVersion: String?
+    private var pendingNotificationVersion: String?
 
     init(
         defaults: UserDefaults = .standard,
         urlSession: URLSession = .shared,
         manifestURLStringOverride: String? = nil,
         currentVersionOverride: String? = nil,
+        manifestPublicKeyHex: String = UpdateConfig.publicKeyHex,
         nowProvider: @escaping () -> TimeInterval = { Date().timeIntervalSinceReferenceDate },
         delayedScheduler: @escaping (TimeInterval, DispatchWorkItem) -> Void = { delay, work in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -355,6 +358,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         self.defaults = defaults
         self.urlSession = urlSession
         self.manifestURLStringOverride = manifestURLStringOverride
+        self.manifestPublicKeyHex = manifestPublicKeyHex
         self.nowProvider = nowProvider
         self.delayedScheduler = delayedScheduler
         super.init()
@@ -571,7 +575,7 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
     private func evaluateVersionPresentation(
         version: String,
         manual: Bool
-    ) -> (effectiveSkipped: String?, shouldClearSkipped: Bool, shouldSurface: Bool, shouldNotify: Bool) {
+    ) -> (effectiveSkipped: String?, shouldClearSkipped: Bool, shouldSurface: Bool) {
         lock.lock()
         defer { lock.unlock() }
         var effectiveSkipped = state.skippedVersion
@@ -587,15 +591,34 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
             skippedVersion: effectiveSkipped,
             manual: manual
         )
-        var shouldNotify = false
-        if shouldSurface && UpdateVersionPolicy.shouldSendOneShotNotification(
-            version: version,
-            lastNotifiedVersion: lastNotifiedVersion
-        ) {
-            lastNotifiedVersion = version
-            shouldNotify = true
+        return (effectiveSkipped, shouldClearSkipped, shouldSurface)
+    }
+
+    private func notifyAboutAvailableUpdate(version: String, notes: String) {
+        // Read the handler on the main queue, where the embedded backend owns it.
+        guard let post = onNewVersionToNotify else { return }
+        lock.lock()
+        guard state.hasActionableAvailableUpdate, state.availableVersion == version,
+              pendingNotificationVersion == nil,
+              UpdateVersionPolicy.shouldSendOneShotNotification(
+                  version: version, lastNotifiedVersion: lastNotifiedVersion
+              ) else {
+            lock.unlock()
+            return
         }
-        return (effectiveSkipped, shouldClearSkipped, shouldSurface, shouldNotify)
+        pendingNotificationVersion = version
+        lock.unlock()
+
+        post(version, notes) { [weak self] accepted in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.pendingNotificationVersion = nil
+            if accepted {
+                self.lastNotifiedVersion = version
+                self.defaults.set(version, forKey: Self.lastNotifiedVersionPref)
+            }
+        }
     }
 
     private func recordAutoCheckFailed(at timestamp: TimeInterval) -> (delay: TimeInterval?, attempt: Int) {
@@ -764,7 +787,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                           platform: UpdateConfig.platformKey,
                           sha256: artifact.sha256,
                           size: artifact.size,
-                          signature: artifact.signature
+                          signature: artifact.signature,
+                          publicKeyHex: self.manifestPublicKeyHex
                       ) else {
                     throw NSError(domain: "DeskMateUpdate", code: 4, userInfo: [
                         NSLocalizedDescriptionKey: "更新清单签名或下载地址校验失败，已拒绝安装来源不明的更新"
@@ -784,13 +808,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 let effectiveSkipped = decision.effectiveSkipped
                 let shouldClearSkipped = decision.shouldClearSkipped
                 let shouldSurface = decision.shouldSurface
-                let shouldNotify = decision.shouldNotify
 
                 if shouldClearSkipped {
                     self.defaults.removeObject(forKey: Self.skippedVersionPref)
-                }
-                if shouldNotify {
-                    self.defaults.set(decoded.version, forKey: Self.lastNotifiedVersionPref)
                 }
 
                 self.mutateState {
@@ -812,9 +832,9 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                     $0.errorMessage = nil
                 }
 
-                if shouldNotify {
+                if !manual && shouldSurface {
                     DispatchQueue.main.async { [weak self] in
-                        self?.onNewVersionToNotify?(decoded.version, notesText)
+                        self?.notifyAboutAvailableUpdate(version: decoded.version, notes: notesText)
                     }
                 }
             } catch {
@@ -860,16 +880,15 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    func downloadAndInstall(prepareForExit: @escaping () async -> Void) {
+    func downloadAndInstall() {
         lock.lock()
         let snap = state
         let artifact = latestArtifact
         lock.unlock()
 
-        guard let targetVersion = snap.availableVersion, let artifact else {
-            return
-        }
-        guard snap.phase != .downloading && snap.phase != .verifying && snap.phase != .installing else {
+        guard snap.hasActionableAvailableUpdate,
+              let targetVersion = snap.availableVersion,
+              let artifact else {
             return
         }
 
@@ -960,8 +979,6 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 let extractedApp = try Self.findAppBundle(in: extractDir)
                 try Self.runProcess("/usr/bin/codesign", ["--verify", "--deep", "--strict", extractedApp.path])
 
-                await prepareForExit()
-
                 let swapScript = workDir.appendingPathComponent("swap-and-relaunch.sh")
                 let pid = ProcessInfo.processInfo.processIdentifier
                 let backupAppPath = parentDir.appendingPathComponent(".DeskMate.app.bak-\(pid)").path
@@ -1002,6 +1019,8 @@ final class UpdateManager: NSObject, URLSessionDownloadDelegate {
                 try runner.run()
 
                 await MainActor.run {
+                    // The application delegate performs the same cleanup as a
+                    // regular quit, after all throwing preparation has finished.
                     NSApp.terminate(nil)
                 }
             } catch {

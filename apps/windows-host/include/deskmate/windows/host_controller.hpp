@@ -182,7 +182,6 @@ class HostController {
     std::string arbiter_key;
     deskmate::protocol::ClientPlatform arbiter_peer_platform{
         deskmate::protocol::ClientPlatform::Unknown};
-    std::string arbiter_capability_signature;
     DisplayPosition position{DisplayPosition::Right};
     std::optional<SavedDisplayPlacement> saved_placement;
     std::optional<std::pair<int, int>> last_applied_origin;

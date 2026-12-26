@@ -126,10 +126,13 @@ extension AppController {
 
     /// Graceful headless teardown without calling `NSApplication.terminate`.
     func stopEmbedded() {
+        guard !terminationPending else { return }
         terminationPending = true
+        serviceRunning = false
         updateManager.stopBackgroundScheduling()
         performanceMonitorController?.shutdown()
         powerKeepAlive.release()
+        stopAudioCapture()
         forceRestoreDefaultInputForVirtualMic()
         TouchBarCoordinator.shared.reset()
         ClipboardSyncCoordinator.shared.stop()
@@ -149,7 +152,6 @@ extension AppController {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
         }
-        serviceRunning = false
         windowSnapback.cancelAllPendingRestores()
 
         var seen = Set<ObjectIdentifier>()

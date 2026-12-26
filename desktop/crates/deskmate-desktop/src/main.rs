@@ -1,6 +1,6 @@
 use deskmate_app::{
     default_config_v2_path, load_or_import_config_v2, perf_panel_size, AppState, ConfigV2,
-    HostStateSnapshot, SettingsSection,
+    ConfigWriter, HostStateSnapshot, SettingsSection,
 };
 #[cfg(feature = "native-shim")]
 use deskmate_platform::NativeHostBackend;
@@ -20,6 +20,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use raw_window_handle::HasWindowHandle;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -157,9 +158,7 @@ fn main() {
         );
     }
 
-    application()
-        .with_assets(assets)
-        .with_quit_mode(QuitMode::Explicit)
+    desktop_application(assets, smoke_test)
         .run(move |cx: &mut App| {
             bind_text_input_keys(cx);
 
@@ -175,20 +174,21 @@ fn main() {
                 st
             });
 
-            // Persist ConfigV2 changes (debounced via dirty check) when not in --smoke-test.
-            if let Some(save_path) = config_path.clone() {
-                let state_watch = state.clone();
-                let last_saved = std::rc::Rc::new(std::cell::RefCell::new(
-                    state.read(cx).config.clone(),
-                ));
-                cx.observe(&state, move |_, cx| {
-                    let current = state_watch.read(cx).config.clone();
-                    if *last_saved.borrow() != current {
-                        *last_saved.borrow_mut() = current.clone();
-                        let path = save_path.clone();
-                        std::thread::spawn(move || {
-                            let _ = current.save_to_path(&path);
-                        });
+            let config_writer = config_path.as_ref().and_then(|path| {
+                match ConfigWriter::new(path.clone(), state.read(cx).config.clone()) {
+                    Ok(writer) => Some(writer),
+                    Err(err) => {
+                        eprintln!("无法启动桌面配置写入线程：{err}");
+                        None
+                    }
+                }
+            });
+            let config_writer = Rc::new(RefCell::new(config_writer));
+            if config_writer.borrow().is_some() {
+                let config_writer = config_writer.clone();
+                cx.observe(&state, move |state, cx| {
+                    if let Some(writer) = config_writer.borrow_mut().as_mut() {
+                        writer.submit(&state.read(cx).config);
                     }
                 })
                 .detach();
@@ -215,8 +215,26 @@ fn main() {
                 _tray: tray,
             });
 
-            register_app_actions(cx);
+            register_app_actions(cx, smoke_test);
             set_app_menus(cx);
+
+            let backend_on_quit = backend.clone();
+            let state_on_quit = state.clone();
+            cx.on_app_quit(move |cx| {
+                // AppKit is already on the main thread. Finish native cleanup
+                // before returning to GPUI or relying on shared handles to drop.
+                if let Err(err) = backend_on_quit.shutdown() {
+                    eprintln!("关闭主控后端失败：{err}");
+                }
+                if let Some(mut writer) = config_writer.borrow_mut().take() {
+                    writer.submit(&state_on_quit.read(cx).config);
+                    if let Err(err) = writer.flush() {
+                        eprintln!("退出时保存桌面配置失败：{err}");
+                    }
+                }
+                std::future::ready(())
+            })
+            .detach();
 
             cx.on_window_closed(|cx, closed_id| {
                 let should_hide_dock = {
@@ -275,7 +293,7 @@ fn main() {
                 cx.update(|cx| {
                     for cmd in tray_cmds {
                         match cmd {
-                            TrayCommand::ShowMainWindow => open_or_focus_main_window(cx),
+                            TrayCommand::ShowMainWindow => reveal_main_window(cx, smoke_test),
                             TrayCommand::ToggleFloatingPanel => toggle_perf_window(cx),
                             TrayCommand::Quit => cx.quit(),
                         }
@@ -289,6 +307,14 @@ fn main() {
                             HostBackendEvent::PerfSample(sample) => perf_samples.push(sample),
                             HostBackendEvent::ClipboardToast { message, .. } => {
                                 toast = Some(message);
+                            }
+                            HostBackendEvent::OpenUpdate => {
+                                open_or_focus_main_window(cx);
+                                if let Some(window) = cx.global::<SharedRuntime>().main_window {
+                                    let _ = window.update(cx, |view, _, cx| {
+                                        view.jump_to_settings_section(SettingsSection::System, cx);
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -440,8 +466,20 @@ fn main() {
         });
 }
 
-fn register_app_actions(cx: &mut App) {
-    cx.on_action(|_: &ShowMainWindow, cx| open_or_focus_main_window(cx));
+fn desktop_application(assets: QuietGlyphAssets, smoke_test: bool) -> gpui::Application {
+    let app = application()
+        .with_assets(assets)
+        .with_quit_mode(QuitMode::Explicit);
+    app.on_reopen(move |cx| {
+        if cx.has_global::<SharedRuntime>() {
+            reveal_main_window(cx, smoke_test);
+        }
+    });
+    app
+}
+
+fn register_app_actions(cx: &mut App, smoke_test: bool) {
+    cx.on_action(move |_: &ShowMainWindow, cx| reveal_main_window(cx, smoke_test));
     cx.on_action(|_: &TogglePerfPanel, cx| toggle_perf_window(cx));
     cx.on_action(|_: &HideToTray, cx| hide_main_to_tray(cx));
     cx.on_action(|_: &QuitApp, cx| cx.quit());
@@ -485,6 +523,14 @@ fn hide_main_to_tray(cx: &mut App) {
         let _ = handle.update(cx, |_, window: &mut Window, _| window.remove_window());
     }
     set_dock_hidden(cx, true);
+}
+
+fn reveal_main_window(cx: &mut App, smoke_test: bool) {
+    open_or_focus_main_window(cx);
+    if cfg!(all(target_os = "macos", feature = "real-backend")) && !smoke_test {
+        let backend = &cx.global::<SharedRuntime>().backend;
+        let _ = backend.exec_command("update.check_on_reopen", "{}");
+    }
 }
 
 fn open_or_focus_main_window(cx: &mut App) {
@@ -531,6 +577,8 @@ fn open_or_focus_main_window(cx: &mut App) {
     let task = cx.open_window(options, move |window, cx| {
         let b_cmd = backend_cmd.clone();
         let b_lay = backend_layout.clone();
+        let command_cx = cx.to_async();
+        let command_state = state.clone();
         cx.new(|cx| {
             StudioMainWindow::new(
                 state.clone(),
@@ -538,7 +586,28 @@ fn open_or_focus_main_window(cx: &mut App) {
                     on_toggle_perf_panel: Rc::new(|_, cx| toggle_perf_window(cx)),
                     on_hide_to_tray: Rc::new(|_, cx| hide_main_to_tray(cx)),
                     on_exec_command: Rc::new(move |cmd, args| {
-                        let _ = b_cmd.exec_command(cmd, args);
+                        if let Err(err) = b_cmd.exec_command(cmd, args) {
+                            eprintln!("{err}");
+                            let message = match cmd {
+                                "touch.set_mode" => "设置触控模式失败",
+                                "touch.set_gesture_mode" => "设置多指手势失败",
+                                "usb_net.set_routing_mode" => "设置 USB 网络路由失败",
+                                "session.set_mirror_source" => "设置目标显示器失败",
+                                "device.set_manual_only" => "设置设备连接策略失败",
+                                _ => "操作失败",
+                            };
+                            let state = command_state.clone();
+                            command_cx
+                                .spawn(async move |cx| {
+                                    cx.update(|cx| {
+                                        state.update(cx, |s, cx| {
+                                            s.toast_message = Some(message.to_string());
+                                            cx.notify();
+                                        });
+                                    });
+                                })
+                                .detach();
+                        }
                     }),
                     on_apply_layout: Rc::new(move |topo| {
                         let placements: Vec<DisplayPlacement> = topo

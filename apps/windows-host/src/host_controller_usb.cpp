@@ -971,55 +971,15 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
     // authoritative peer platform (e.g. TLS LAN connects with Unknown before
     // ClientHello arrives). Covers both USB and LAN arrival orders.
     const auto cur_peer_platform = ch->session->peer_platform();
-    std::string cur_cap_sig;
-    if (const auto& peer_caps = ch->session->peer_capabilities();
-        peer_caps.has_value() && !peer_caps->resolutions.empty()) {
-      std::vector<std::string> res_tokens;
-      res_tokens.reserve(peer_caps->resolutions.size());
-      for (const auto& res : peer_caps->resolutions) {
-        res_tokens.push_back(std::to_string(res.width) + "x" +
-                             std::to_string(res.height) + "@" +
-                             std::to_string(res.refresh_hz));
-      }
-      std::sort(res_tokens.begin(), res_tokens.end());
-      res_tokens.erase(std::unique(res_tokens.begin(), res_tokens.end()),
-                       res_tokens.end());
-      for (std::size_t ri = 0; ri < res_tokens.size(); ++ri) {
-        if (ri > 0) {
-          cur_cap_sig.push_back(',');
-        }
-        cur_cap_sig += res_tokens[ri];
-      }
-    }
-    bool arbiter_meta_changed = false;
     if (cur_peer_platform != last_observed_peer_platform) {
-      const bool became_known =
-          (cur_peer_platform != deskmate::protocol::ClientPlatform::Unknown);
       last_observed_peer_platform = cur_peer_platform;
-      if (became_known) {
+      if (cur_peer_platform != deskmate::protocol::ClientPlatform::Unknown) {
         {
           std::lock_guard lock(mutex_);
           ch->arbiter_peer_platform = cur_peer_platform;
         }
-        arbiter_meta_changed = true;
+        sync_lan_silence_states();
       }
-    }
-    if (!cur_cap_sig.empty()) {
-      bool sig_updated = false;
-      {
-        std::lock_guard lock(mutex_);
-        if (ch->arbiter_capability_signature != cur_cap_sig) {
-          ch->arbiter_capability_signature = std::move(cur_cap_sig);
-          sig_updated = true;
-        }
-      }
-      if (sig_updated &&
-          cur_peer_platform != deskmate::protocol::ClientPlatform::Unknown) {
-        arbiter_meta_changed = true;
-      }
-    }
-    if (arbiter_meta_changed) {
-      sync_lan_silence_states();
     }
 
     const auto cur_session_state = ch->session->state();
