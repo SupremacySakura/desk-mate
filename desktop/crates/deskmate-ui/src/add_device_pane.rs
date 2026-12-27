@@ -312,7 +312,7 @@ fn render_pairing_section(
                             state.reduced_motion,
                         )
                         .on_click(move |_, _w: &mut Window, cx: &mut App| {
-                            cmd_refresh("lan.refresh_pin", "{}");
+                            cmd_refresh("lan.refresh_pairing", "{}");
                             st_refresh.update(cx, |s, cx| {
                                 s.toast_message = Some("已请求刷新无线配对码".to_string());
                                 cx.notify();

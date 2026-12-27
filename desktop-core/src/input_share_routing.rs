@@ -89,10 +89,11 @@ pub fn is_os_reserved_security_combo(host_os: HostOs, combo: &HotkeyCombo) -> bo
         || sig == (HotkeyModifiers::META | HotkeyModifiers::ALT, HID_USAGE_ESC)
         || sig == (HotkeyModifiers::META, HID_USAGE_SPACE);
     let win_reserved = sig == (HotkeyModifiers::META, HID_USAGE_L)
-        || sig == (
-            HotkeyModifiers::CTRL | HotkeyModifiers::ALT,
-            HID_USAGE_DELETE_FORWARD,
-        );
+        || sig
+            == (
+                HotkeyModifiers::CTRL | HotkeyModifiers::ALT,
+                HID_USAGE_DELETE_FORWARD,
+            );
 
     match host_os {
         HostOs::MacOs => mac_reserved,
@@ -224,12 +225,9 @@ impl HotkeyRegistry {
     /// Re-validates the currently bound emergency reclaim hotkey against OS reserved combos,
     /// the toggle hotkey, and any updated external tool conflicts.
     pub fn is_reclaim_available(&self) -> bool {
-        self.emergency_reclaim_hotkey
-            .as_ref()
-            .is_some_and(|combo| {
-                self.detect_conflict(combo, HotkeySlot::EmergencyReclaim)
-                    == HotkeyConflictKind::None
-            })
+        self.emergency_reclaim_hotkey.as_ref().is_some_and(|combo| {
+            self.detect_conflict(combo, HotkeySlot::EmergencyReclaim) == HotkeyConflictKind::None
+        })
     }
 
     /// Classifies a local key event with strict always-local safety priority:
@@ -470,7 +468,10 @@ impl EdgeCrossingRouter {
     ///
     /// Invalidates and removes any logical remote zones attached to removed displays.
     pub fn update_host_displays(&mut self, displays: Vec<HostDisplayRect>) {
-        self.host_displays = displays.into_iter().filter(HostDisplayRect::is_valid).collect();
+        self.host_displays = displays
+            .into_iter()
+            .filter(HostDisplayRect::is_valid)
+            .collect();
         self.zones.retain(|_, zone| {
             self.host_displays
                 .iter()
@@ -631,7 +632,12 @@ impl EdgeCrossingRouter {
             })
     }
 
-    fn is_in_corner_deadzone(&self, host: &HostDisplayRect, edge: ScreenEdge, pos_along: f64) -> bool {
+    fn is_in_corner_deadzone(
+        &self,
+        host: &HostDisplayRect,
+        edge: ScreenEdge,
+        pos_along: f64,
+    ) -> bool {
         let (edge_start, edge_end) = host.edge_range(edge);
         let dz = self.config.corner_deadzone_px.max(0.0);
         pos_along < edge_start + dz || pos_along > edge_end - dz
@@ -1264,7 +1270,8 @@ mod tests {
             router.evaluate_host_pointer_edge(&ptr(-580.0, 1520.0, 0.0, 10.0, 0, false, 0)),
             EdgeCrossingEvent::BlockedReason(EdgeBlockReason::InsufficientDwellOrPush)
         );
-        let entry = router.evaluate_host_pointer_edge(&ptr(-580.0, 1520.0, 0.0, 10.0, 0, false, 65));
+        let entry =
+            router.evaluate_host_pointer_edge(&ptr(-580.0, 1520.0, 0.0, 10.0, 0, false, 65));
         assert_eq!(
             entry,
             EdgeCrossingEvent::EnterRemotePointerOnly {
@@ -1274,7 +1281,8 @@ mod tests {
             }
         );
 
-        let ret = router.evaluate_remote_return_edge("portrait-tab", 0.5, 0.0, 0.0, -10.0, 0, false);
+        let ret =
+            router.evaluate_remote_return_edge("portrait-tab", 0.5, 0.0, 0.0, -10.0, 0, false);
         assert_eq!(
             ret,
             EdgeCrossingEvent::ReturnToHost {

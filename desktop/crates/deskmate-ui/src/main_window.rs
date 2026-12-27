@@ -12,8 +12,9 @@ use deskmate_ui_kit::{
     secondary_button, sidebar_toggle_icon, Palette, Radii, Tone,
 };
 use gpui::{
-    div, ease_out_quint, point, prelude::*, px, Animation, AnimationExt, App, Bounds, Context,
-    Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, SharedString, Window,
+    div, ease_out_quint, point, prelude::*, px, rgb, svg, white, Animation, AnimationExt, App,
+    Bounds, Context, Entity, FontWeight, MouseButton, Pixels, Point, ScrollHandle, SharedString,
+    Window, WindowControlArea,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -408,7 +409,7 @@ impl Render for StudioMainWindow {
                 });
             })
             // 1. 44px Fused Top Bar (`oinkTopBar`)
-            .child(self.render_top_bar(&p, &s, cx))
+            .child(self.render_top_bar(&p, &s, window, cx))
             // 2. Body: Left Sidebar + Right Main Pane
             .child(
                 div()
@@ -604,32 +605,50 @@ impl Render for StudioMainWindow {
 }
 
 impl StudioMainWindow {
-    fn render_top_bar(&self, p: &Palette, s: &AppState, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_top_bar(
+        &self,
+        p: &Palette,
+        s: &AppState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let hover_bg = p.hover;
         let perf_active = s.floating_panel_open;
         let st_collapse = self.state.clone();
         let st_back = self.state.clone();
         let view_upd = cx.entity().clone();
         let on_toggle_perf = self.callbacks.on_toggle_perf_panel.clone();
+        let is_windows = cfg!(target_os = "windows");
+        let is_maximized = window.is_maximized();
 
-        div()
+        let top_bar = div()
             .id("oink-topbar")
             .w_full()
             .h(px(44.0))
-            .pr(px(14.0))
+            .pr(px(if is_windows { 0.0 } else { 14.0 }))
             .bg(p.surface)
             .flex()
             .items_center()
             .gap(px(8.0))
             .flex_none()
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
+            .when(!is_windows, |bar| {
+                bar.on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.start_window_move();
+                })
             })
-            // Native macOS traffic-light safe zone (72px); normal 14px margin on Windows/Linux.
-            .child(div().w(px(if cfg!(target_os = "macos") { 72.0 } else { 14.0 })).h(px(1.0)))
+            // Native macOS traffic-light safe zone (72px); normal 14px drag margin on Windows/Linux.
+            .child(
+                div()
+                    .w(px(if cfg!(target_os = "macos") { 72.0 } else { 14.0 }))
+                    .h_full()
+                    .when(is_windows, |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    }),
+            )
             // Left controls
             .child(if s.nav_mode == NavMode::Devices {
                 div()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -655,9 +674,13 @@ impl StudioMainWindow {
                     )
                     .child(
                         div()
+                            .h_full()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .when(is_windows, |d| {
+                                d.window_control_area(WindowControlArea::Drag)
+                            })
                             .child(oink_brand_logo(17.0, p.accent))
                             .child(
                                 div()
@@ -670,6 +693,7 @@ impl StudioMainWindow {
                     .into_any_element()
             } else {
                 div()
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -706,6 +730,12 @@ impl StudioMainWindow {
                     )
                     .child(
                         div()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .when(is_windows, |d| {
+                                d.window_control_area(WindowControlArea::Drag)
+                            })
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text)
@@ -717,7 +747,14 @@ impl StudioMainWindow {
                     )
                     .into_any_element()
             })
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .when(is_windows, |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    }),
+            )
             // Optional global update pill (`v2.2.0`)
             .when_some(s.actionable_update_version(), |bar, ver| {
                 bar.child(
@@ -791,7 +828,95 @@ impl StudioMainWindow {
                             .text_color(if perf_active { p.accent_deep } else { p.text2 })
                             .child("性能窗"),
                     ),
+            );
+
+        top_bar.when(is_windows, |bar| {
+            let icon_color = p.text2;
+            bar.child(
+                div()
+                    .ml(px(6.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("win-caption-min")
+                            .w(px(46.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |st| st.bg(hover_bg))
+                            .window_control_area(WindowControlArea::Min)
+                            .child(div().w(px(10.0)).h(px(1.0)).bg(icon_color)),
+                    )
+                    .child(
+                        div()
+                            .id("win-caption-max")
+                            .w(px(46.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |st| st.bg(hover_bg))
+                            .window_control_area(WindowControlArea::Max)
+                            .child(if is_maximized {
+                                div()
+                                    .size(px(10.0))
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(0.0))
+                                            .right(px(0.0))
+                                            .size(px(8.0))
+                                            .border_t_1()
+                                            .border_r_1()
+                                            .border_color(icon_color)
+                                            .rounded_tr(px(1.5)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(0.0))
+                                            .left(px(0.0))
+                                            .size(px(8.0))
+                                            .border_1()
+                                            .border_color(icon_color)
+                                            .rounded(px(1.0)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(10.0))
+                                    .border_1()
+                                    .border_color(icon_color)
+                                    .rounded(px(1.5))
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("win-caption-close")
+                            .group("win-caption-close")
+                            .w(px(46.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|st| st.bg(rgb(0xE81123)))
+                            .window_control_area(WindowControlArea::Close)
+                            .child(
+                                svg()
+                                    .path("icons/close.svg")
+                                    .size(px(18.0))
+                                    .flex_none()
+                                    .text_color(icon_color)
+                                    .group_hover("win-caption-close", |st| st.text_color(white())),
+                            ),
+                    ),
             )
+        })
     }
 
     fn render_home_canvas_pane(

@@ -756,6 +756,8 @@ struct DMBridge {
   std::atomic<bool> lan_enabled{true};
   std::atomic<bool> lan_stop_requested{false};
   std::thread lan_worker;
+  // Lock order invariant: lan_pump_mutex -> lan_mutex -> links_mutex -> input_mutex (never reverse).
+  std::mutex lan_pump_mutex;
   std::mutex lan_mutex;
   deskmate::protocol::SteadyClock lan_clock;
   deskmate::platform::LanIdentityStore lan_identity_store;

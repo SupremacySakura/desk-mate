@@ -191,7 +191,7 @@ struct ResolvedStreamColorConfig: Equatable {
     let diagnosticLabel: String
 
     /// Decodes a wire `dynamic_range_mode` value. Unknown future values fold to `.sdr8Bit`
-    /// with `unknownFallback8Bit = true` (aligned with `core/include/deskmate/session.hpp`).
+    /// with `unknownFallback8Bit = true` (aligned with `deskmate-protocol/src/session.rs`).
     static func decodeDynamicRangeMode(_ raw: Int32) -> (mode: DynamicRangeMode, unknownFallback8Bit: Bool) {
         if let parsed = DynamicRangeMode(rawValue: raw) {
             return (parsed, false)
@@ -333,7 +333,8 @@ enum PixelFormatTransitionPlanner {
         activeCapturePixelFormat: StreamPixelFormat,
         requestedDynamicRange: DynamicRangeMode,
         isReconfiguring: Bool,
-        runtimeMain10FallbackLatched: Bool
+        runtimeMain10FallbackLatched: Bool,
+        colorProfileReceived: Bool = true
     ) -> PixelFormatTickAction {
         if isReconfiguring {
             return .none
@@ -342,10 +343,13 @@ enum PixelFormatTransitionPlanner {
             return .none
         }
         if negotiated == .p010 && activeCapturePixelFormat == .nv12 &&
-           (requestedDynamicRange == .sdr8Bit || runtimeMain10FallbackLatched) {
+           ((colorProfileReceived && requestedDynamicRange == .sdr8Bit) || runtimeMain10FallbackLatched) {
             return .requestLinkDowngradeToNv12
         }
         if negotiated != activeCapturePixelFormat {
+            if !colorProfileReceived && negotiated == .p010 && activeCapturePixelFormat == .nv12 {
+                return .none
+            }
             return .restartCapture
         }
         return .none

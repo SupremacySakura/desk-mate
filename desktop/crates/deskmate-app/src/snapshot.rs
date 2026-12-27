@@ -639,4 +639,74 @@ mod tests {
         assert!(!b.input_enabled);
         assert!(b.available_transports.is_empty());
     }
+
+    #[test]
+    fn windows_lan_pairing_snapshot_drives_ready_v2_qr_model() {
+        let json = r#"{
+            "schema_version": 2,
+            "revision": 7,
+            "platform": "windows",
+            "host_name": "DESKTOP-WIN11",
+            "lan": {
+                "enabled": true,
+                "running": true,
+                "tcp_port": 19820,
+                "local_ip": "192.168.101.76",
+                "local_ips": ["192.168.101.76"],
+                "host_fingerprint": "0123456789abcdef",
+                "pin": "482910",
+                "pin_locked": false,
+                "qr_remaining_seconds": 115,
+                "qr_uri": "deskmate://pair?v=2&ip=192.168.101.76&port=19820&fp=0123456789abcdef&tok=00112233445566778899aabbccddeeff&name=DESKTOP-WIN11",
+                "trusted_count": 1,
+                "mdns_status": "mDNS (_deskmate._tcp.local) + UDP 19822"
+            }
+        }"#;
+        let snap = HostStateSnapshot::from_json(json).unwrap();
+        assert_eq!(snap.lan.qr_remaining_seconds, 115);
+        assert_eq!(snap.lan.tcp_port, 19820);
+        assert_eq!(snap.lan.local_ip, "192.168.101.76");
+
+        let mut state = crate::AppState::new(Vec::new());
+        state.apply_host_snapshot(&snap);
+        assert_eq!(state.lan_qr_remaining_s, 115);
+        let qr = crate::onboarding::pairing_qr_model(&state);
+        assert_eq!(
+            qr.availability,
+            crate::onboarding::QrAvailability::Ready {
+                payload: snap.lan.qr_uri.clone(),
+            }
+        );
+        assert_eq!(qr.remaining_seconds, Some(115));
+
+        // Refreshed pairing code with a new token and reset countdown must update cleanly.
+        let refreshed_json = r#"{
+            "schema_version": 2,
+            "revision": 8,
+            "platform": "windows",
+            "host_name": "DESKTOP-WIN11",
+            "lan": {
+                "enabled": true,
+                "running": true,
+                "tcp_port": 19820,
+                "local_ip": "192.168.101.76",
+                "local_ips": ["192.168.101.76"],
+                "host_fingerprint": "0123456789abcdef",
+                "pin": "903412",
+                "pin_locked": false,
+                "qr_remaining_seconds": 120,
+                "qr_uri": "deskmate://pair?v=2&ip=192.168.101.76&port=19820&fp=0123456789abcdef&tok=ffeeddccbbaa99887766554433221100&name=DESKTOP-WIN11"
+            }
+        }"#;
+        let refreshed = HostStateSnapshot::from_json(refreshed_json).unwrap();
+        state.apply_host_snapshot(&refreshed);
+        assert_eq!(state.lan_pin, "903412");
+        assert_eq!(state.lan_qr_remaining_s, 120);
+        assert_eq!(
+            crate::onboarding::pairing_qr_model(&state).availability,
+            crate::onboarding::QrAvailability::Ready {
+                payload: refreshed.lan.qr_uri.clone(),
+            }
+        );
+    }
 }

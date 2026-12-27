@@ -97,8 +97,8 @@ bash "$REPO/scripts/fetch-windows-drivers.sh" "$DIST/drivers"
 
 echo "==> Packaging sources"
 rm -f "$ARCHIVE"
-( cd "$REPO" && zip -q -r "$ARCHIVE" core desktop-core apps/common apps/windows-host desktop shared/icons CMakeLists.txt \
-    -x '*/build/*' -x '*.o' -x 'desktop-core/target/*' -x 'desktop/target/*' )
+( cd "$REPO" && zip -q -r "$ARCHIVE" desktop-core rust apps/windows-host desktop shared/icons \
+    -x '*/build/*' -x '*.o' -x 'desktop-core/target/*' -x 'desktop/target/*' -x 'rust/target/*' )
 
 echo "==> Uploading to $HOST"
 UPLOAD_SCP="${UPLOAD//\\//}"

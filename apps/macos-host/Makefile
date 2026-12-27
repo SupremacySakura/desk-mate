@@ -9,20 +9,9 @@ BIN := $(APP)/Contents/MacOS/DeskMate
 VERSION ?= 2.4.0
 ARCH ?= $(shell uname -m)
 OBJ_DIR := $(BUILD_DIR)/obj-$(ARCH)
-CORE_OBJ_DIR := $(OBJ_DIR)/core
 DMG := $(BUILD_DIR)/DeskMate-v$(VERSION)-macos-$(ARCH).dmg
 APP_ZIP := $(BUILD_DIR)/DeskMate-v$(VERSION)-macos-$(ARCH).zip
 
-CORE_SOURCES := $(wildcard $(REPO)/core/src/*.cpp)
-CORE_OBJECTS := $(patsubst $(REPO)/core/src/%.cpp,$(CORE_OBJ_DIR)/%.o,$(CORE_SOURCES))
-APP_COMMON_SOURCES := \
-	$(REPO)/apps/common/src/aoa.cpp \
-	$(REPO)/apps/common/src/clipboard_sync.cpp \
-	$(REPO)/apps/common/src/connection_diagnostics.cpp \
-	$(REPO)/apps/common/src/lan_socket.cpp \
-	$(REPO)/apps/common/src/lan_host_service.cpp \
-	$(REPO)/apps/common/src/performance_diagnostics.cpp
-APP_COMMON_OBJECTS := $(patsubst $(REPO)/apps/common/src/%.cpp,$(OBJ_DIR)/common-%.o,$(APP_COMMON_SOURCES))
 BRIDGE_SOURCES := $(wildcard $(ROOT)/Sources/Bridge*.cpp)
 BRIDGE_OBJECTS := $(patsubst $(ROOT)/Sources/%.cpp,$(OBJ_DIR)/%.o,$(BRIDGE_SOURCES))
 OBJC_OBJECT := $(OBJ_DIR)/DMVirtualDisplay.o
@@ -40,6 +29,15 @@ DESKTOP_CORE_INC := $(DESKTOP_CORE_DIR)/include
 DESKTOP_CORE_TARGET_DIR := $(OBJ_DIR)/desktop-core-target
 DESKTOP_CORE_LIB := $(DESKTOP_CORE_TARGET_DIR)/$(RUST_TARGET)/release/libdeskmate_desktop_core.a
 DESKTOP_CORE_SOURCES := $(wildcard $(DESKTOP_CORE_DIR)/src/*.rs) $(DESKTOP_CORE_DIR)/include/deskmate_desktop_core.h $(DESKTOP_CORE_DIR)/Cargo.toml
+
+RUST_DIR := $(REPO)/rust
+RUST_CABI_DIR := $(RUST_DIR)/crates/deskmate-cabi
+RUST_CABI_TARGET_DIR := $(OBJ_DIR)/cabi-target
+RUST_CABI_LIB := $(RUST_CABI_TARGET_DIR)/$(RUST_TARGET)/release/libdeskmate_cabi.a
+RUST_CABI_SOURCES := $(wildcard $(RUST_DIR)/crates/deskmate-cabi/src/*.rs $(RUST_DIR)/crates/deskmate-protocol/src/*.rs $(RUST_DIR)/crates/deskmate-transport/src/*.rs) \
+	$(foreach crate,cabi protocol transport,$(RUST_DIR)/crates/deskmate-$(crate)/Cargo.toml) \
+	$(RUST_DIR)/Cargo.toml $(RUST_DIR)/Cargo.lock $(DESKTOP_CORE_SOURCES)
+FACADE_HEADERS := $(shell find "$(RUST_CABI_DIR)/cpp/include" "$(RUST_CABI_DIR)/include" -name '*.hpp' -o -name '*.h')
 
 USB_NET_HELPER_DIR := $(ROOT)/UsbNetHelper-rs
 USB_NET_HELPER_TARGET_DIR := $(OBJ_DIR)/usbnet-helper-target
@@ -83,12 +81,12 @@ DIST_LIBUSB_PREFIX := $(BUILD_DIR)/libusb-$(ARCH)-macos$(MIN_MACOS_VERSION)
 DEFAULT_LIBUSB_PREFIX = $(shell if test -f "$(DIST_LIBUSB_PREFIX)/lib/libusb-1.0.0.dylib"; then echo "$(DIST_LIBUSB_PREFIX)"; else brew --prefix libusb 2>/dev/null || (test -d /opt/homebrew && echo /opt/homebrew || echo /usr/local); fi)
 LIBUSB_PREFIX ?= $(DEFAULT_LIBUSB_PREFIX)
 
-CORE_INCLUDES := -I$(REPO)/core/include -I$(REPO)/apps/common/include -I$(ROOT)/include -I$(ROOT)/Sources/include -I$(ROOT)/AudioDriver \
+BRIDGE_INCLUDES := -I$(RUST_CABI_DIR)/cpp/include -I$(RUST_CABI_DIR)/include -I$(ROOT)/include -I$(ROOT)/Sources/include -I$(ROOT)/AudioDriver \
 	-I$(LIBUSB_PREFIX)/include
-CORE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
-	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(CORE_INCLUDES)
+BRIDGE_FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion \
+	-O2 -arch $(ARCH) -mmacosx-version-min=$(MIN_MACOS_VERSION) -isysroot $(SDK) $(BRIDGE_INCLUDES)
 
-.PHONY: all build app app-test check-app helpers libusb dmg zip test clean list-displays help device-foreground
+.PHONY: all build app app-test check-app helpers native-contract-lib libusb dmg zip test clean list-displays help device-foreground
 
 all: app
 
@@ -111,23 +109,9 @@ $(MODULE_CACHE):
 $(OBJ_DIR):
 	@mkdir -p "$(OBJ_DIR)"
 
-$(CORE_OBJ_DIR):
-	@mkdir -p "$@"
-
-CORE_HEADERS := $(wildcard $(REPO)/core/include/deskmate/*.hpp)
-APP_COMMON_HEADERS := $(wildcard $(REPO)/apps/common/include/deskmate/platform/*.hpp)
-
-$(CORE_OBJ_DIR)/%.o: $(REPO)/core/src/%.cpp $(CORE_HEADERS) | $(CORE_OBJ_DIR)
+$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(FACADE_HEADERS) | $(OBJ_DIR)
 	@printf 'Building %s\n' "$@"
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
-
-$(OBJ_DIR)/common-%.o: $(REPO)/apps/common/src/%.cpp $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
-	@printf 'Building %s\n' "$@"
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
-
-$(OBJ_DIR)/%.o: $(ROOT)/Sources/%.cpp $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_HEADERS) $(APP_COMMON_HEADERS) | $(OBJ_DIR)
-	@printf 'Building %s\n' "$@"
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) -c "$<" -o "$@"
+	@xcrun --sdk macosx clang++ $(BRIDGE_FLAGS) -c "$<" -o "$@"
 
 $(OBJC_OBJECT): $(ROOT)/Sources/DMVirtualDisplay.m $(BRIDGE_HEADER) | $(OBJ_DIR) $(MODULE_CACHE)
 	@printf 'Building %s\n' "$@"
@@ -193,6 +177,12 @@ $(DESKTOP_CORE_LIB): $(DESKTOP_CORE_SOURCES) | $(OBJ_DIR)
 		CARGO_TARGET_DIR="$(DESKTOP_CORE_TARGET_DIR)" \
 		"$(CARGO)" build --release --manifest-path "$(DESKTOP_CORE_DIR)/Cargo.toml" --target "$(RUST_TARGET)"
 
+$(RUST_CABI_LIB): $(RUST_CABI_SOURCES) | $(OBJ_DIR)
+	@printf 'Building %s (%s)\n' "$@" "$(RUST_TARGET)"
+	@MACOSX_DEPLOYMENT_TARGET="$(MIN_MACOS_VERSION)" \
+		CARGO_TARGET_DIR="$(RUST_CABI_TARGET_DIR)" \
+		"$(CARGO)" build --locked --release --manifest-path "$(RUST_DIR)/Cargo.toml" -p deskmate-cabi --features standalone-desktop --target "$(RUST_TARGET)"
+
 $(USB_NET_HELPER_BIN): $(USB_NET_HELPER_SOURCES) | $(OBJ_DIR)
 	@printf 'Building %s (%s)\n' "$@" "$(RUST_TARGET)"
 	@MACOSX_DEPLOYMENT_TARGET="$(MIN_MACOS_VERSION)" \
@@ -216,6 +206,8 @@ $(USB_NET_HELPER_BIN): $(USB_NET_HELPER_SOURCES) | $(OBJ_DIR)
 build: app
 
 helpers: $(MR_ADAPTER_DYLIB) $(VIRTUAL_MIC_BIN) $(USB_NET_HELPER_BIN)
+
+native-contract-lib: $(RUST_CABI_LIB)
 
 app:
 	@ARCH="$(ARCH)" MIN_MACOS_VERSION="$(MIN_MACOS_VERSION)" LIBUSB_PREFIX="$(LIBUSB_PREFIX)" \
@@ -248,8 +240,8 @@ dmg:
 
 zip: dmg
 
-$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+$(USB_BYTE_IO_TEST): $(ROOT)/tests/usb_byte_io_test.cpp $(BRIDGE_OBJECTS) $(FACADE_HEADERS) $(RUST_CABI_LIB) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ $(BRIDGE_FLAGS) "$<" $(BRIDGE_OBJECTS) "$(RUST_CABI_LIB)" \
 		-framework IOKit -framework CoreFoundation \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 
@@ -378,8 +370,8 @@ $(WINDOW_SNAPBACK_TEST): $(ROOT)/tests/window_snapback_test.swift $(ROOT)/Source
 		"$(ROOT)/Sources/WindowSnapbackPlanner.swift" \
 		"$(DESKTOP_CORE_LIB)" "$<"
 
-$(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(ROOT)/Sources/BridgeInternal.hpp $(ROOT)/include/DMBridge.h $(CORE_OBJECTS) | $(OBJ_DIR)
-	@xcrun --sdk macosx clang++ $(CORE_FLAGS) "$<" $(BRIDGE_OBJECTS) $(APP_COMMON_OBJECTS) $(CORE_OBJECTS) \
+$(LAN_BRIDGE_TEST): $(ROOT)/tests/lan_bridge_test.cpp $(BRIDGE_OBJECTS) $(FACADE_HEADERS) $(RUST_CABI_LIB) | $(OBJ_DIR)
+	@xcrun --sdk macosx clang++ $(BRIDGE_FLAGS) "$<" $(BRIDGE_OBJECTS) "$(RUST_CABI_LIB)" \
 		-framework IOKit -framework CoreFoundation \
 		-L"$(LIBUSB_PREFIX)/lib" -lusb-1.0 -Wl,-rpath,"$(LIBUSB_PREFIX)/lib" -o "$@"
 

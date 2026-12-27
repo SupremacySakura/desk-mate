@@ -14,9 +14,9 @@ pub const MIN_FIXED_IDLE_FPS: u32 = 1;
 /// Maximum fixed idle-pacing FPS allowed by PRD 7.2.
 pub const MAX_FIXED_IDLE_FPS: u32 = 120;
 
-/// Default ABR floor matching `core/src/lan_video.cpp` (`LanAbrController`).
+/// Default ABR floor matching `deskmate-protocol/src/lan_video.rs` (`LanAbrController`).
 pub const DEFAULT_ABR_MIN_BITRATE_KBPS: u32 = 6_000;
-/// Absolute floor matching `core/src/lan_video.cpp` when a lower manual cap is set.
+/// Absolute floor matching `deskmate-protocol/src/lan_video.rs` when a lower manual cap is set.
 pub const ABSOLUTE_ABR_MIN_BITRATE_KBPS: u32 = 1_000;
 /// Default ABR ceiling (kbps) when no manual cap is set.
 pub const DEFAULT_AUTO_MAX_BITRATE_KBPS: u32 = 80_000;
@@ -542,8 +542,9 @@ impl IdlePacerState {
             IdlePacingMode::MatchTarget => (negotiated_target_hz, false),
             IdlePacingMode::Fixed(fps) => {
                 let cap = negotiated_target_hz.min(fps);
-                let paced =
-                    !activity.is_continuous_video() && self.idle_elapsed_ms >= 1_000 && cap < negotiated_target_hz;
+                let paced = !activity.is_continuous_video()
+                    && self.idle_elapsed_ms >= 1_000
+                    && cap < negotiated_target_hz;
                 (cap, paced)
             }
         };
@@ -562,7 +563,7 @@ impl IdlePacerState {
     }
 }
 
-/// Transport feedback window mirroring `core/src/lan_video.cpp` (`LanAbrController`).
+/// Transport feedback window mirroring `deskmate-protocol/src/lan_video.rs` (`LanAbrController`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetworkFeedback {
     pub loss_ppm: u32,
@@ -681,7 +682,11 @@ impl NetworkAbrState {
                 let reduced = ((self.target_bitrate_kbps as u64) * 17) / 20;
                 let floor = self.min_bitrate_kbps();
                 let next = (reduced as u32).max(floor);
-                let changed = if next < self.target_bitrate_kbps { -1 } else { 0 };
+                let changed = if next < self.target_bitrate_kbps {
+                    -1
+                } else {
+                    0
+                };
                 self.target_bitrate_kbps = next;
                 self.consecutive_bad = 0;
                 return (self.target_bitrate_kbps, changed);
@@ -696,7 +701,11 @@ impl NetworkAbrState {
                 let step = (self.target_bitrate_kbps / 10).max(1);
                 let increased = (self.target_bitrate_kbps as u64) + (step as u64);
                 let next = increased.min(self.max_bitrate_kbps as u64) as u32;
-                let changed = if next > self.target_bitrate_kbps { 1 } else { 0 };
+                let changed = if next > self.target_bitrate_kbps {
+                    1
+                } else {
+                    0
+                };
                 self.target_bitrate_kbps = next;
                 self.consecutive_good = 0;
                 return (self.target_bitrate_kbps, changed);
@@ -822,7 +831,8 @@ impl PowerThermalState {
 
                 if pct < CRITICAL_BATTERY_SAVER_THRESHOLD && user_consented_auto_power_saver {
                     self.temporary_battery_saver = true;
-                } else if pct >= CRITICAL_BATTERY_SAVER_THRESHOLD || !user_consented_auto_power_saver
+                } else if pct >= CRITICAL_BATTERY_SAVER_THRESHOLD
+                    || !user_consented_auto_power_saver
                 {
                     self.temporary_battery_saver = false;
                 }
@@ -1254,7 +1264,8 @@ impl DeviceBudgetController {
                 "画面静止 {} ms，重复帧上限已节流至 {} Hz（系统刷新率未改变）",
                 idle.idle_elapsed_ms, idle.repeat_frame_cap_hz
             ));
-            recovery_conditions.push("新画面、光标、滚动、笔/触控或关键帧请求时立即唤醒".to_string());
+            recovery_conditions
+                .push("新画面、光标、滚动、笔/触控或关键帧请求时立即唤醒".to_string());
         } else if idle.wake_immediately {
             adjustment_reasons.push("检测到交互或画面活动，已立即唤醒至活跃节奏".to_string());
         }
@@ -1278,7 +1289,8 @@ impl DeviceBudgetController {
                 LocalScene::StaticOffice => {
                     effective_settings.quality_preset_text_sharp = true;
                     scene_override_applied = true;
-                    adjustment_reasons.push("本地场景识别为静态文档，优先文字清晰与低重复帧".to_string());
+                    adjustment_reasons
+                        .push("本地场景识别为静态文档，优先文字清晰与低重复帧".to_string());
                 }
                 LocalScene::ContinuousVideo | LocalScene::StylusOrTouchInteractive => {
                     scene_override_applied = true;
@@ -1289,7 +1301,8 @@ impl DeviceBudgetController {
                 }
                 LocalScene::FastScrollOrDrag => {
                     scene_override_applied = true;
-                    adjustment_reasons.push("本地场景识别为快速滚动/拖动，恢复活跃节奏".to_string());
+                    adjustment_reasons
+                        .push("本地场景识别为快速滚动/拖动，恢复活跃节奏".to_string());
                 }
                 LocalScene::Unknown => {}
             }
@@ -1524,7 +1537,10 @@ mod tests {
         assert_eq!(sanitize_bitrate_cap_mbps(1), 5);
         assert_eq!(sanitize_bitrate_cap_mbps(50), 50);
         assert_eq!(sanitize_bitrate_cap_mbps(250), 120);
-        assert_eq!(IdlePacingMode::Fixed(0).sanitized(), IdlePacingMode::Fixed(1));
+        assert_eq!(
+            IdlePacingMode::Fixed(0).sanitized(),
+            IdlePacingMode::Fixed(1)
+        );
         assert_eq!(
             IdlePacingMode::Fixed(500).sanitized(),
             IdlePacingMode::Fixed(120)
@@ -1778,8 +1794,8 @@ mod tests {
         );
 
         // Controller respects user-locked Custom settings.
-        let mut ctrl = DeviceBudgetController::new(PerformancePreset::Custom)
-            .with_scene_timing(0, 0);
+        let mut ctrl =
+            DeviceBudgetController::new(PerformancePreset::Custom).with_scene_timing(0, 0);
         let d = ctrl.evaluate(&BudgetEvaluationInput {
             now_ms: 5_000,
             activity: ActivitySignals {

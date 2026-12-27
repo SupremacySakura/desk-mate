@@ -1,6 +1,5 @@
 #include "ace/xcomponent/native_interface_xcomponent.h"
-#include "deskmate/protocol.hpp"
-#include "device_engine.hpp"
+#include "deskmate_ohos_runtime.h"
 #include "napi/native_api.h"
 
 #include <algorithm>
@@ -9,9 +8,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#if defined(__OHOS__)
-#include <dlfcn.h>
-#endif
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,19 +24,75 @@
 
 #include <hilog/log.h>
 
+#include "deskmate_mobile_core_abi.h"
+extern "C" bool dm_ohos_rs_set_expected_frame_rate(
+    OH_NativeXComponent *component, std::int32_t hz, std::int32_t *result);
+
 namespace {
+
+// Wire protocol constants (mirror deskmate_protocol::protocol; no C++ core headers).
+constexpr std::uint8_t kInputKindTouchDown = 1;
+constexpr std::uint8_t kInputKindTouchMove = 2;
+constexpr std::uint8_t kInputKindTouchUp = 3;
+constexpr std::uint8_t kInputKindTouchCancel = 4;
+constexpr std::uint8_t kPenPhaseHoverEnter = 1;
+constexpr std::uint8_t kPenPhaseHoverMove = 2;
+constexpr std::uint8_t kPenPhaseDown = 4;
+constexpr std::uint8_t kPenPhaseMove = 5;
+constexpr std::uint16_t kInputFlagPrimaryButton = 0x0001;
+constexpr std::uint16_t kInputFlagMultiTouchFrame = 0x0002;
+constexpr std::uint16_t kInputFlagFrameCommit = 0x0004;
+constexpr std::uint16_t kInputFlagContactCountShift = 8;
+constexpr std::size_t kMaxTextInputBytes = 4000;
+
+std::mutex g_runtime_mutex;
+void *g_runtime = nullptr;
+
+void *EnsureRuntime()
+{
+    std::lock_guard lock(g_runtime_mutex);
+    if (g_runtime == nullptr) {
+        g_runtime = dm_ohos_runtime_create();
+    }
+    return g_runtime;
+}
+
+// Invokes a Rust write_utf8_to_buf-style function into an exact std::string buffer.
+template <typename FillFn>
+std::string ReadRustUtf8(FillFn &&fill)
+{
+    const std::size_t len = fill(nullptr, 0);
+    std::vector<char> buf(len + 1, '\0');
+    const std::size_t written = fill(buf.data(), buf.size());
+    return std::string(buf.data(), std::min(written, buf.size() - 1));
+}
+
+std::string SnapshotJsonString()
+{
+    return ReadRustUtf8([](char *buf, std::size_t cap) {
+        return dm_ohos_rt_snapshot_json(EnsureRuntime(), buf, cap);
+    });
+}
+
+std::string TouchBarStateJsonString()
+{
+    return ReadRustUtf8([](char *buf, std::size_t cap) {
+        return dm_ohos_rt_touchbar_state_json(EnsureRuntime(), buf, cap);
+    });
+}
+
+std::string TakeClipboardTextString()
+{
+    return ReadRustUtf8([](char *buf, std::size_t cap) {
+        return dm_ohos_rt_take_clipboard_text(EnsureRuntime(), buf, cap);
+    });
+}
 
 std::mutex g_surface_mutex;
 std::string g_surface_key;
 OH_NativeXComponent *g_xcomponent = nullptr;
 std::atomic<int> g_expected_refresh_hz{120};
 int g_last_applied_refresh_hz = 0;
-
-struct ExpectedRateRangeCompat {
-    std::int32_t min;
-    std::int32_t max;
-    std::int32_t expected;
-};
 
 void ApplyExpectedFrameRateLocked(OH_NativeXComponent *component, int hz,
                                   bool force)
@@ -53,18 +105,11 @@ void ApplyExpectedFrameRateLocked(OH_NativeXComponent *component, int hz,
     if (!force && clamped == g_last_applied_refresh_hz) {
         return;
     }
-    using SetExpectedFrameRateRangeFn =
-        std::int32_t (*)(OH_NativeXComponent *, ExpectedRateRangeCompat *);
-    static SetExpectedFrameRateRangeFn fn =
-        reinterpret_cast<SetExpectedFrameRateRangeFn>(
-            dlsym(RTLD_DEFAULT, "OH_NativeXComponent_SetExpectedFrameRateRange"));
-    if (fn == nullptr) {
-        g_last_applied_refresh_hz = clamped;
+    g_last_applied_refresh_hz = clamped;
+    std::int32_t rc = 0;
+    if (!dm_ohos_rs_set_expected_frame_rate(component, clamped, &rc)) {
         return;
     }
-    ExpectedRateRangeCompat range{clamped, clamped, clamped};
-    const std::int32_t rc = fn(component, &range);
-    g_last_applied_refresh_hz = clamped;
     OH_LOG_INFO(LOG_APP,
                 "expected frame rate range set to %{public}d Hz result=%{public}d",
                 clamped, rc);
@@ -97,11 +142,23 @@ bool UpdateSurface(OH_NativeXComponent *component, void *window)
         OH_LOG_ERROR(LOG_APP, "surface callback carried a null window");
         return false;
     }
+    void *runtime = EnsureRuntime();
+    if (runtime == nullptr) {
+        return false;
+    }
     std::lock_guard lock(g_surface_mutex);
-    auto &engine = deskmate::device::DeviceEngine::Instance();
+    uint64_t surf_w = 0;
+    uint64_t surf_h = 0;
+    if (component != nullptr) {
+        (void)OH_NativeXComponent_GetXComponentSize(component, window, &surf_w, &surf_h);
+    }
     if (key == g_surface_key) {
         if (component != nullptr) {
             g_xcomponent = component;
+        }
+        if (surf_w > 0 && surf_h > 0) {
+            dm_ohos_rt_set_viewport(runtime, static_cast<std::uint32_t>(surf_w),
+                                    static_cast<std::uint32_t>(surf_h));
         }
         ApplyExpectedFrameRateLocked(
             g_xcomponent,
@@ -109,18 +166,18 @@ bool UpdateSurface(OH_NativeXComponent *component, void *window)
             /*force=*/true);
         return true;
     }
-    OH_LOG_INFO(LOG_APP, "surface created key=%{public}s",
-                key.c_str());
+    OH_LOG_INFO(LOG_APP, "surface created key=%{public}s", key.c_str());
     if (!g_surface_key.empty()) {
-        (void)engine.SurfaceDestroyed(g_surface_key);
+        dm_ohos_rt_set_surface(runtime, nullptr);
         g_surface_key.clear();
         g_xcomponent = nullptr;
         g_last_applied_refresh_hz = 0;
     }
-    if (!engine.SurfaceCreated(key)) {
-        return false;
+    dm_ohos_rt_set_surface(runtime, window);
+    if (surf_w > 0 && surf_h > 0) {
+        dm_ohos_rt_set_viewport(runtime, static_cast<std::uint32_t>(surf_w),
+                                static_cast<std::uint32_t>(surf_h));
     }
-    engine.SetNativeWindow(window);
     g_surface_key = key;
     g_xcomponent = component;
     g_last_applied_refresh_hz = 0;
@@ -143,9 +200,10 @@ void RemoveSurface(void *window)
     g_surface_key.clear();
     g_xcomponent = nullptr;
     g_last_applied_refresh_hz = 0;
-    auto &engine = deskmate::device::DeviceEngine::Instance();
-    (void)engine.SurfaceDestroyed(key);
-    engine.SetNativeWindow(nullptr);
+    void *runtime = EnsureRuntime();
+    if (runtime != nullptr) {
+        dm_ohos_rt_set_surface(runtime, nullptr);
+    }
 }
 
 struct QueuedNativeTouch {
@@ -252,8 +310,7 @@ std::vector<QueuedNativeTouch> BuildReleaseAllTouchesLocked(bool cancel)
 {
     std::vector<QueuedNativeTouch> packets;
     const std::uint8_t kind = static_cast<std::uint8_t>(
-        cancel ? deskmate::protocol::InputKind::TouchCancel
-               : deskmate::protocol::InputKind::TouchUp);
+        cancel ? kInputKindTouchCancel : kInputKindTouchUp);
     for (const auto &entry : g_touch_tracker.slots) {
         const std::uint8_t slot = entry.second;
         float x = 0.5F;
@@ -269,10 +326,10 @@ std::vector<QueuedNativeTouch> BuildReleaseAllTouchesLocked(bool cancel)
     g_touch_tracker.positions.clear();
     g_touch_tracker.primary_slot = -1;
     for (std::size_t i = 0; i < packets.size(); ++i) {
-        std::uint16_t flags = deskmate::protocol::kInputFlagMultiTouchFrame;
+        std::uint16_t flags = kInputFlagMultiTouchFrame;
         if (i + 1 == packets.size()) {
             flags = static_cast<std::uint16_t>(
-                flags | deskmate::protocol::kInputFlagFrameCommit);
+                flags | kInputFlagFrameCommit);
         }
         packets[i].flags = flags;
     }
@@ -281,12 +338,15 @@ std::vector<QueuedNativeTouch> BuildReleaseAllTouchesLocked(bool cancel)
 
 void FlushNativeTouchPackets(const std::vector<QueuedNativeTouch> &packets)
 {
-    auto &engine = deskmate::device::DeviceEngine::Instance();
+    void *runtime = EnsureRuntime();
+    if (runtime == nullptr) {
+        return;
+    }
     const std::uint32_t tuning =
         g_display_trackpad_tuning.load(std::memory_order_relaxed);
     for (const auto &pkt : packets) {
-        (void)engine.SendInput(pkt.kind, pkt.slot, pkt.flags, pkt.x, pkt.y,
-                               pkt.dx, pkt.dy, tuning);
+        (void)dm_ohos_rt_send_input(runtime, pkt.kind, pkt.slot, pkt.flags,
+                                    pkt.x, pkt.y, pkt.dx, pkt.dy, tuning);
     }
 }
 
@@ -459,8 +519,8 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                 if (is_lifted_point) {
                     const std::uint8_t kind = static_cast<std::uint8_t>(
                         pt.type == OH_NATIVEXCOMPONENT_CANCEL
-                            ? deskmate::protocol::InputKind::TouchCancel
-                            : deskmate::protocol::InputKind::TouchUp);
+                            ? kInputKindTouchCancel
+                            : kInputKindTouchUp);
                     lifted[pt.id] = {kind, ClampUnit(pt.x * inv_w),
                                      ClampUnit(pt.y * inv_h)};
                 }
@@ -480,8 +540,7 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                             y = pos->second.second;
                         }
                         lifted[entry.first] = {
-                            static_cast<std::uint8_t>(
-                                deskmate::protocol::InputKind::TouchUp),
+                            kInputKindTouchUp,
                             x, y};
                     }
                 }
@@ -529,16 +588,14 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                             g_touch_tracker.primary_slot = slot;
                         }
                         packets.push_back(QueuedNativeTouch{
-                            static_cast<std::uint8_t>(
-                                deskmate::protocol::InputKind::TouchDown),
+                            kInputKindTouchDown,
                             slot, 0, nx, ny, 0.0F, 0.0F});
                     } else {
                         const float dx = nx - prev->second.first;
                         const float dy = ny - prev->second.second;
                         g_touch_tracker.positions[slot] = {nx, ny};
                         packets.push_back(QueuedNativeTouch{
-                            static_cast<std::uint8_t>(
-                                deskmate::protocol::InputKind::TouchMove),
+                            kInputKindTouchMove,
                             slot, 0, nx, ny, dx, dy});
                     }
                 }
@@ -571,10 +628,8 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                         g_touch_tracker.positions.size());
                     active_contacts_after = active_count;
                     for (std::size_t i = 0; i < packets.size(); ++i) {
-                        const auto up_kind = static_cast<std::uint8_t>(
-                            deskmate::protocol::InputKind::TouchUp);
-                        const auto cancel_kind = static_cast<std::uint8_t>(
-                            deskmate::protocol::InputKind::TouchCancel);
+                        const auto up_kind = kInputKindTouchUp;
+                        const auto cancel_kind = kInputKindTouchCancel;
                         const bool is_up =
                             packets[i].kind == up_kind ||
                             packets[i].kind == cancel_kind;
@@ -582,16 +637,16 @@ void DispatchTouchEvent(OH_NativeXComponent *component, void *window)
                             !is_up &&
                             packets[i].slot == g_touch_tracker.primary_slot;
                         std::uint16_t flags = static_cast<std::uint16_t>(
-                            deskmate::protocol::kInputFlagMultiTouchFrame |
+                            kInputFlagMultiTouchFrame |
                             ((active_count & 0x0FU)
-                             << deskmate::protocol::kInputFlagContactCountShift));
+                             << kInputFlagContactCountShift));
                         if (is_primary) {
                             flags = static_cast<std::uint16_t>(
-                                flags | deskmate::protocol::kInputFlagPrimaryButton);
+                                flags | kInputFlagPrimaryButton);
                         }
                         if (i + 1 == packets.size()) {
                             flags = static_cast<std::uint16_t>(
-                                flags | deskmate::protocol::kInputFlagFrameCommit);
+                                flags | kInputFlagFrameCommit);
                         }
                         packets[i].flags = flags;
                     }
@@ -648,6 +703,15 @@ napi_value Int32(napi_env env, std::int32_t value)
     return result;
 }
 
+napi_value Double(napi_env env, double value)
+{
+    napi_value result = nullptr;
+    if (napi_create_double(env, value, &result) != napi_ok) {
+        return nullptr;
+    }
+    return result;
+}
+
 napi_value String(napi_env env, const std::string &value)
 {
     napi_value result = nullptr;
@@ -687,28 +751,28 @@ napi_value StartSession(napi_env env, napi_callback_info info)
         argc < 1 || napi_get_value_int32(env, argv[0], &fd) != napi_ok) {
         return Boolean(env, false);
     }
-    return Boolean(env, deskmate::device::DeviceEngine::Instance().StartSession(fd));
+    return Boolean(env, dm_ohos_rt_start_usb(EnsureRuntime(), fd));
 }
 
 napi_value StopSession(napi_env env, napi_callback_info)
 {
-    return Boolean(env, deskmate::device::DeviceEngine::Instance().StopSession());
+    return Boolean(env, dm_ohos_rt_stop_session(EnsureRuntime()));
 }
 
 napi_value RequestStop(napi_env env, napi_callback_info)
 {
-    deskmate::device::DeviceEngine::Instance().RequestStop();
+    dm_ohos_rt_request_stop(EnsureRuntime());
     return Boolean(env, true);
 }
 
 napi_value ReconnectSession(napi_env env, napi_callback_info)
 {
-    return Boolean(env, deskmate::device::DeviceEngine::Instance().ReconnectSession());
+    return Boolean(env, dm_ohos_rt_reconnect_session(EnsureRuntime()));
 }
 
 napi_value IsRunning(napi_env env, napi_callback_info)
 {
-    return Boolean(env, deskmate::device::DeviceEngine::Instance().Running());
+    return Boolean(env, dm_ohos_rt_is_running(EnsureRuntime()));
 }
 
 napi_value SurfaceCreated(napi_env env, napi_callback_info info)
@@ -720,8 +784,8 @@ napi_value SurfaceCreated(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], surface_id)) {
         return Boolean(env, false);
     }
-    return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().SurfaceCreated(surface_id));
+    (void)surface_id;
+    return Boolean(env, EnsureRuntime() != nullptr);
 }
 
 napi_value SurfaceDestroyed(napi_env env, napi_callback_info info)
@@ -733,8 +797,14 @@ napi_value SurfaceDestroyed(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], surface_id)) {
         return Boolean(env, false);
     }
-    return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SurfaceDestroyed(surface_id));
+    if (!surface_id.empty() && surface_id == g_surface_key) {
+        void *runtime = EnsureRuntime();
+        if (runtime != nullptr) {
+            dm_ohos_rt_set_surface(runtime, nullptr);
+        }
+        g_surface_key.clear();
+    }
+    return Boolean(env, true);
 }
 
 napi_value SendInput(napi_env env, napi_callback_info info)
@@ -764,12 +834,12 @@ napi_value SendInput(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SendInput(
-                 static_cast<std::uint8_t>(kind),
-                 static_cast<std::uint8_t>(pointer_id),
-                 static_cast<std::uint16_t>(flags), static_cast<float>(x),
-                 static_cast<float>(y), static_cast<float>(dx),
-                 static_cast<float>(dy), static_cast<std::uint32_t>(keycode)));
+        env, dm_ohos_rt_send_input(EnsureRuntime(), static_cast<std::uint8_t>(kind),
+                                   static_cast<std::uint8_t>(pointer_id),
+                                   static_cast<std::uint16_t>(flags),
+                                   static_cast<float>(x), static_cast<float>(y),
+                                   static_cast<float>(dx), static_cast<float>(dy),
+                                   static_cast<std::uint32_t>(keycode)));
 }
 
 napi_value SendPenInput(napi_env env, napi_callback_info info)
@@ -800,11 +870,11 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
     }
     const auto phase_u8 = static_cast<std::uint8_t>(phase);
     const bool tip_down_phase =
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Down) ||
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::Move);
+        phase_u8 == kPenPhaseDown ||
+        phase_u8 == kPenPhaseMove;
     const bool active_phase =
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverEnter) ||
-        phase_u8 == static_cast<std::uint8_t>(deskmate::protocol::PenPhase::HoverMove) ||
+        phase_u8 == kPenPhaseHoverEnter ||
+        phase_u8 == kPenPhaseHoverMove ||
         tip_down_phase;
     g_pen_tip_down.store(tip_down_phase, std::memory_order_release);
     g_pen_active.store(active_phase, std::memory_order_release);
@@ -824,7 +894,7 @@ napi_value SendPenInput(napi_env env, napi_callback_info info)
         }
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SendPenInput(
+        env, dm_ohos_rt_send_pen_input(EnsureRuntime(),
                  phase_u8, static_cast<std::uint16_t>(flags),
                  static_cast<float>(x), static_cast<float>(y),
                  static_cast<float>(pressure), static_cast<float>(tilt_x),
@@ -840,8 +910,8 @@ napi_value NoteLifecycle(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], event)) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().NoteLifecycle(event);
-    return Boolean(env, true);
+    return Boolean(
+        env, dm_ohos_rt_note_lifecycle(EnsureRuntime(), event.c_str()));
 }
 
 napi_value SetWorkMode(napi_env env, napi_callback_info info)
@@ -854,7 +924,7 @@ napi_value SetWorkMode(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetWorkMode(mode));
+        env, dm_ohos_rt_set_work_mode(EnsureRuntime(), static_cast<std::uint8_t>(mode)));
 }
 
 napi_value SetStreamQuality(napi_env env, napi_callback_info info)
@@ -868,9 +938,14 @@ napi_value SetStreamQuality(napi_env env, napi_callback_info info)
         napi_get_value_int32(env, argv[1], &max_bitrate_mbps) != napi_ok) {
         return Boolean(env, false);
     }
-    return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetStreamQuality(
-                 preset, max_bitrate_mbps));
+    const bool ok = dm_ohos_rt_set_stream_quality(
+        EnsureRuntime(), static_cast<std::uint8_t>(preset),
+        static_cast<std::uint16_t>(max_bitrate_mbps));
+    if (ok) {
+        ApplyExpectedFrameRate(g_expected_refresh_hz.load(std::memory_order_acquire),
+                               /*force=*/false);
+    }
+    return Boolean(env, ok);
 }
 
 napi_value SetColorProfile(napi_env env, napi_callback_info info)
@@ -883,7 +958,7 @@ napi_value SetColorProfile(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetColorProfile(color_mode));
+        env, dm_ohos_rt_set_color_profile(EnsureRuntime(), static_cast<std::uint8_t>(color_mode)));
 }
 
 napi_value SetDynamicRangeMode(napi_env env, napi_callback_info info)
@@ -896,8 +971,8 @@ napi_value SetDynamicRangeMode(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetDynamicRangeMode(
-                 dynamic_range_mode));
+        env, dm_ohos_rt_set_dynamic_range_mode(
+                 EnsureRuntime(), static_cast<std::uint8_t>(dynamic_range_mode)));
 }
 
 napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
@@ -909,7 +984,7 @@ napi_value SetAudioPlaybackEnabled(napi_env env, napi_callback_info info)
         argc >= 1 && argv[0] != nullptr) {
         (void)napi_get_value_bool(env, argv[0], &enabled);
     }
-    deskmate::device::DeviceEngine::Instance().SetAudioPlaybackEnabled(enabled);
+    dm_ohos_rt_set_audio_playback_enabled(EnsureRuntime(), enabled);
     napi_value undef = nullptr;
     (void)napi_get_undefined(env, &undef);
     return undef;
@@ -925,7 +1000,7 @@ napi_value SetMicAecEnabled(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetMicAecEnabled(enabled));
+        env, dm_ohos_rt_set_mic_aec_enabled(EnsureRuntime(), enabled));
 }
 
 napi_value StartMicCapture(napi_env env, napi_callback_info info)
@@ -955,16 +1030,17 @@ napi_value StartMicCapture(napi_env env, napi_callback_info info)
             }
         }
     }
-    return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().StartMicCapture(
-                       expected_session_gen, expected_request_gen,
-                       aec_enabled_override));
+    const std::int32_t aec_override =
+        aec_enabled_override.has_value() ? (*aec_enabled_override ? 1 : 0) : -1;
+    return Boolean(env, dm_ohos_rt_start_mic_capture(
+                           EnsureRuntime(), expected_session_gen,
+                           expected_request_gen, aec_override));
 }
 
 napi_value StopMicCapture(napi_env env, napi_callback_info)
 {
     return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().StopMicCapture());
+                   dm_ohos_rt_stop_mic_capture(EnsureRuntime()));
 }
 
 napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
@@ -977,7 +1053,7 @@ napi_value SetMicLocalMuted(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetMicLocalMuted(muted));
+        env, dm_ohos_rt_set_mic_local_muted(EnsureRuntime(), muted));
 }
 
 napi_value SetMicMuted(napi_env env, napi_callback_info info)
@@ -990,7 +1066,7 @@ napi_value SetMicMuted(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SetMicMuted(muted));
+        env, dm_ohos_rt_set_mic_local_muted(EnsureRuntime(), muted));
 }
 
 napi_value RequestMicHotStandby(napi_env env, napi_callback_info info)
@@ -1003,14 +1079,14 @@ napi_value RequestMicHotStandby(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().RequestMicHotStandby(enabled));
+        env, dm_ohos_rt_request_mic_hot_standby(EnsureRuntime(), enabled));
 }
 
 napi_value MicRmsLevel(napi_env env, napi_callback_info)
 {
     napi_value result = nullptr;
     const double level = static_cast<double>(
-        deskmate::device::DeviceEngine::Instance().MicRmsLevel());
+        dm_ohos_rt_mic_rms_level(EnsureRuntime()));
     if (napi_create_double(env, level, &result) != napi_ok) {
         return nullptr;
     }
@@ -1021,7 +1097,7 @@ napi_value ReportMicPermissionDenied(napi_env env, napi_callback_info)
 {
     return Boolean(
         env,
-        deskmate::device::DeviceEngine::Instance().ReportMicPermissionDenied());
+        dm_ohos_rt_report_mic_permission_denied(EnsureRuntime()));
 }
 
 napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
@@ -1033,7 +1109,7 @@ napi_value SetPreferredCodec(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], codec)) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().SetPreferredCodec(codec);
+    dm_ohos_rt_set_preferred_codec(EnsureRuntime(), codec.c_str());
     return Boolean(env, true);
 }
 
@@ -1046,8 +1122,32 @@ napi_value SetPreferredRefreshHz(napi_env env, napi_callback_info info)
         argc < 1 || napi_get_value_int32(env, argv[0], &encoded_hz) != napi_ok) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().SetPreferredRefreshHz(encoded_hz);
-    return Boolean(env, true);
+    const bool ok = dm_ohos_rt_set_preferred_refresh_hz(
+        EnsureRuntime(), static_cast<std::uint32_t>(encoded_hz));
+    if (ok) {
+        int target_hz = 120;
+        switch (encoded_hz) {
+            case 60:
+            case 5994:
+                target_hz = 60;
+                break;
+            case 90:
+                target_hz = 90;
+                break;
+            case 120:
+            case 11988:
+                target_hz = 120;
+                break;
+            case 144:
+                target_hz = 144;
+                break;
+            default:
+                target_hz = g_expected_refresh_hz.load(std::memory_order_acquire);
+                break;
+        }
+        ApplyExpectedFrameRate(target_hz, /*force=*/false);
+    }
+    return Boolean(env, ok);
 }
 
 napi_value SetPreferredResolution(napi_env env, napi_callback_info info)
@@ -1061,8 +1161,8 @@ napi_value SetPreferredResolution(napi_env env, napi_callback_info info)
         napi_get_value_int32(env, argv[1], &height) != napi_ok) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().SetPreferredResolution(width,
-                                                                      height);
+    dm_ohos_rt_set_preferred_resolution(EnsureRuntime(), static_cast<std::uint32_t>(width),
+                                              static_cast<std::uint32_t>(height));
     return Boolean(env, true);
 }
 
@@ -1082,8 +1182,22 @@ napi_value SetDisplayMetrics(napi_env env, napi_callback_info info)
         napi_get_value_int32(env, argv[2], &refresh_hz) != napi_ok) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().SetDisplayMetrics(width, height,
-                                                                 refresh_hz);
+    int hz = 60;
+    if (refresh_hz >= 140) {
+        hz = 144;
+    } else if (refresh_hz >= 115) {
+        hz = 120;
+    } else if (refresh_hz >= 85) {
+        hz = 90;
+    }
+    void *runtime = EnsureRuntime();
+    if (runtime == nullptr) {
+        return Boolean(env, false);
+    }
+    dm_ohos_rt_set_display_metrics(
+        runtime, static_cast<std::uint32_t>(width),
+        static_cast<std::uint32_t>(height), static_cast<std::uint32_t>(hz));
+    ApplyExpectedFrameRate(hz, /*force=*/false);
     return Boolean(env, true);
 }
 
@@ -1107,13 +1221,14 @@ napi_value SetDisplayTrackpadTuning(napi_env env, napi_callback_info info)
     const auto scroll_u16 = static_cast<std::uint32_t>(std::lround(clamped_scroll * 1000.0));
     g_display_trackpad_tuning.store((ptr_u16 << 16) | (scroll_u16 & 0xFFFFU),
                                     std::memory_order_relaxed);
+    (void)dm_ohos_rt_set_display_trackpad_tuning(EnsureRuntime(), static_cast<float>(clamped_ptr),
+                                                static_cast<float>(clamped_scroll));
     return Boolean(env, true);
 }
 
 napi_value SnapshotJson(napi_env env, napi_callback_info)
 {
-    return String(env,
-                  deskmate::device::DeviceEngine::Instance().SnapshotJson());
+    return String(env, SnapshotJsonString());
 }
 
 napi_value TouchBarSubscribe(napi_env env, napi_callback_info info)
@@ -1134,12 +1249,11 @@ napi_value TouchBarSubscribe(napi_env env, napi_callback_info info)
         napi_get_value_int32(env, argv[3], &spectrum_bands) != napi_ok) {
         return Boolean(env, false);
     }
-    return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SendTouchBarSubscribe(
-                 static_cast<std::uint16_t>(feature_mask),
-                 static_cast<std::uint8_t>(flags),
-                 static_cast<std::uint8_t>(spectrum_hz),
-                 static_cast<std::uint8_t>(spectrum_bands)));
+    return Boolean(env, dm_ohos_rt_touchbar_subscribe(
+                            EnsureRuntime(), static_cast<std::uint16_t>(feature_mask),
+                            static_cast<std::uint8_t>(flags),
+                            static_cast<std::uint8_t>(spectrum_hz),
+                            static_cast<std::uint8_t>(spectrum_bands)));
 }
 
 napi_value TouchBarAction(napi_env env, napi_callback_info info)
@@ -1158,15 +1272,16 @@ napi_value TouchBarAction(napi_env env, napi_callback_info info)
         !ReadString(env, argv[2], payload)) {
         return Boolean(env, false);
     }
-    return Boolean(
-        env, deskmate::device::DeviceEngine::Instance().SendTouchBarAction(
-                 static_cast<std::uint8_t>(action_kind), param_i32, payload));
+    return Boolean(env, dm_ohos_rt_touchbar_action(
+                            EnsureRuntime(), static_cast<std::uint8_t>(action_kind),
+                            param_i32,
+                            reinterpret_cast<const std::uint8_t *>(payload.data()),
+                            payload.size()));
 }
 
 napi_value TouchBarStateJson(napi_env env, napi_callback_info)
 {
-    return String(
-        env, deskmate::device::DeviceEngine::Instance().TouchBarStateJson());
+    return String(env, TouchBarStateJsonString());
 }
 
 std::mutex g_clipboard_tsfn_mutex;
@@ -1182,12 +1297,43 @@ void ReleaseClipboardTsfnLocked(napi_threadsafe_function_release_mode mode)
     }
 }
 
+void OnRustClipboardText(void *, const std::uint8_t *utf8, std::size_t len)
+{
+    if (utf8 == nullptr || len == 0) {
+        return;
+    }
+    std::lock_guard lock(g_clipboard_tsfn_mutex);
+    if (g_clipboard_tsfn == nullptr) {
+        return;
+    }
+    auto *copy = new std::string(reinterpret_cast<const char *>(utf8), len);
+    if (napi_call_threadsafe_function(g_clipboard_tsfn, copy,
+                                      napi_tsfn_nonblocking) != napi_ok) {
+        delete copy;
+    }
+}
+
 void CleanupClipboardTsfn(void *)
 {
-    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+    {
+        std::lock_guard lock(g_runtime_mutex);
+        if (g_runtime != nullptr) {
+            dm_ohos_rt_set_clipboard_callback(g_runtime, nullptr, nullptr);
+        }
+    }
     std::lock_guard lock(g_clipboard_tsfn_mutex);
     ReleaseClipboardTsfnLocked(napi_tsfn_abort);
     g_clipboard_hook_env = nullptr;
+}
+
+void CleanupRuntime(void *)
+{
+    std::lock_guard lock(g_runtime_mutex);
+    if (g_runtime != nullptr) {
+        dm_ohos_rt_set_clipboard_callback(g_runtime, nullptr, nullptr);
+        dm_ohos_runtime_destroy(g_runtime);
+        g_runtime = nullptr;
+    }
 }
 
 void CallClipboardJsCallback(napi_env env, napi_value js_cb, void *, void *data)
@@ -1210,18 +1356,17 @@ void CallClipboardJsCallback(napi_env env, napi_value js_cb, void *, void *data)
 
 napi_value SendClipboardText(napi_env env, napi_callback_info info)
 {
-    using Status = deskmate::device::DeviceEngine::ClipboardSendStatus;
     std::size_t argc = 1;
     napi_value argv[1] = {nullptr};
     std::string text;
     if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
         argc < 1 || !ReadString(env, argv[0], text)) {
-        return Int32(env, static_cast<std::int32_t>(Status::EmptyPayload));
+        return Int32(env, 3);  // EmptyPayload
     }
-    return Int32(
-        env, static_cast<std::int32_t>(
-                 deskmate::device::DeviceEngine::Instance().SendClipboardText(
-                     text)));
+    return Int32(env, dm_ohos_rt_send_clipboard_text(
+                         EnsureRuntime(),
+                         reinterpret_cast<const std::uint8_t *>(text.data()),
+                         text.size()));
 }
 
 napi_value SendTextInput(napi_env env, napi_callback_info info)
@@ -1231,13 +1376,13 @@ napi_value SendTextInput(napi_env env, napi_callback_info info)
     std::string text;
     if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
         argc < 1 || !ReadString(env, argv[0], text) || text.empty() ||
-        text.size() > deskmate::protocol::kMaxTextInputBytes) {
+        text.size() > kMaxTextInputBytes) {
         return Int32(env, -1);
     }
-    return Int32(
-        env, deskmate::device::DeviceEngine::Instance().SendTextInput(text)
-                 ? 0
-                 : -2);
+    return Int32(env, dm_ohos_rt_send_text_input(
+                         EnsureRuntime(),
+                         reinterpret_cast<const std::uint8_t *>(text.data()),
+                         text.size()));
 }
 
 napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
@@ -1253,8 +1398,12 @@ napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
             return Boolean(env, false);
         }
     }
+    void *runtime = EnsureRuntime();
+    if (runtime == nullptr) {
+        return Boolean(env, false);
+    }
     if (argc < 1 || type == napi_null || type == napi_undefined) {
-        deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+        dm_ohos_rt_set_clipboard_callback(runtime, nullptr, nullptr);
         std::lock_guard lock(g_clipboard_tsfn_mutex);
         ReleaseClipboardTsfnLocked(napi_tsfn_abort);
         return Boolean(env, true);
@@ -1275,7 +1424,7 @@ napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
         tsfn == nullptr) {
         return Boolean(env, false);
     }
-    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(nullptr);
+    dm_ohos_rt_set_clipboard_callback(runtime, nullptr, nullptr);
     {
         std::lock_guard lock(g_clipboard_tsfn_mutex);
         ReleaseClipboardTsfnLocked(napi_tsfn_abort);
@@ -1289,25 +1438,13 @@ napi_value SetClipboardCallback(napi_env env, napi_callback_info info)
             g_clipboard_hook_env = env;
         }
     }
-    deskmate::device::DeviceEngine::Instance().SetClipboardCallback(
-        [](const std::string &utf8) {
-            std::lock_guard lock(g_clipboard_tsfn_mutex);
-            if (g_clipboard_tsfn == nullptr) {
-                return;
-            }
-            auto *copy = new std::string(utf8);
-            if (napi_call_threadsafe_function(
-                    g_clipboard_tsfn, copy, napi_tsfn_nonblocking) != napi_ok) {
-                delete copy;
-            }
-        });
+    dm_ohos_rt_set_clipboard_callback(runtime, OnRustClipboardText, nullptr);
     return Boolean(env, true);
 }
 
 napi_value TakeClipboardText(napi_env env, napi_callback_info)
 {
-    return String(
-        env, deskmate::device::DeviceEngine::Instance().TakeClipboardText());
+    return String(env, TakeClipboardTextString());
 }
 
 napi_value StartLan(napi_env env, napi_callback_info info)
@@ -1319,13 +1456,13 @@ napi_value StartLan(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], config_json)) {
         return Boolean(env, false);
     }
-    return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().StartLan(config_json));
+    return Boolean(
+        env, dm_ohos_rt_start_lan_json(EnsureRuntime(), config_json.c_str()));
 }
 
 napi_value StopLan(napi_env env, napi_callback_info)
 {
-    return Boolean(env, deskmate::device::DeviceEngine::Instance().StopLan());
+    return Boolean(env, dm_ohos_rt_stop_lan(EnsureRuntime()));
 }
 
 napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
@@ -1342,9 +1479,12 @@ napi_value DiscoverLanHosts(napi_env env, napi_callback_info info)
             (void)ReadString(env, argv[1], extra_ifaces_json);
         }
     }
-    return String(env,
-                  deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
-                      timeout_ms, extra_ifaces_json));
+    const auto clamped = static_cast<std::uint32_t>(std::clamp(timeout_ms, 0, 10000));
+    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
+        return dm_ohos_lan_discover_json(
+            clamped, extra_ifaces_json.empty() ? nullptr : extra_ifaces_json.c_str(),
+            buf, cap);
+    }));
 }
 
 struct DiscoverLanHostsAsyncCtx {
@@ -1361,9 +1501,15 @@ void DiscoverLanHostsExecute(napi_env, void *data)
     if (ctx == nullptr) {
         return;
     }
-    ctx->result_json =
-        deskmate::device::DeviceEngine::Instance().DiscoverLanHostsJson(
-            ctx->timeout_ms, ctx->extra_ifaces_json);
+    const auto clamped =
+        static_cast<std::uint32_t>(std::clamp(ctx->timeout_ms, 0, 10000));
+    ctx->result_json = ReadRustUtf8([&](char *buf, std::size_t cap) {
+        return dm_ohos_lan_discover_json(
+            clamped, ctx->extra_ifaces_json.empty()
+                         ? nullptr
+                         : ctx->extra_ifaces_json.c_str(),
+            buf, cap);
+    });
 }
 
 void DiscoverLanHostsComplete(napi_env env, napi_status status, void *data)
@@ -1437,9 +1583,12 @@ void ProbeLanHostExecute(napi_env, void *data)
     if (ctx == nullptr) {
         return;
     }
-    ctx->result_json =
-        deskmate::device::DeviceEngine::Instance().ProbeLanHostJson(
-            ctx->target_ip, ctx->timeout_ms);
+    ctx->result_json = ReadRustUtf8([&](char *buf, std::size_t cap) {
+        return dm_ohos_lan_probe_json(
+            ctx->target_ip.c_str(), static_cast<std::uint16_t>(19820),
+            static_cast<std::uint32_t>(std::clamp(ctx->timeout_ms, 150, 3000)), buf,
+            cap);
+    });
 }
 
 void ProbeLanHostComplete(napi_env env, napi_status status, void *data)
@@ -1508,9 +1657,9 @@ napi_value GetLanTrustedHosts(napi_env env, napi_callback_info info)
         argc < 1 || !ReadString(env, argv[0], store_path)) {
         return String(env, "[]");
     }
-    return String(
-        env, deskmate::device::DeviceEngine::Instance().GetLanTrustedHostsJson(
-                 store_path));
+    return String(env, ReadRustUtf8([&](char *buf, std::size_t cap) {
+        return dm_ohos_lan_trusted_hosts_json(store_path.c_str(), buf, cap);
+    }));
 }
 
 napi_value ForgetLanHost(napi_env env, napi_callback_info info)
@@ -1525,8 +1674,7 @@ napi_value ForgetLanHost(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(env,
-                   deskmate::device::DeviceEngine::Instance().ForgetLanHost(
-                       store_path, fingerprint));
+                   dm_ohos_lan_forget_host(store_path.c_str(), fingerprint.c_str()));
 }
 
 napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
@@ -1539,7 +1687,80 @@ napi_value ParseLanPairingUri(napi_env env, napi_callback_info info)
         return String(env, "{\"valid\":false,\"error\":\"invalid_arg\"}");
     }
     return String(
-        env, deskmate::device::DeviceEngine::Instance().ParseLanPairingUriJson(uri));
+        env, ReadRustUtf8([&](char *buf, std::size_t cap) { return dm_ohos_lan_parse_pairing_uri(uri.c_str(), buf, cap); }));
+}
+
+napi_value IsRustCoreAvailable(napi_env env, napi_callback_info)
+{
+    return Boolean(env, dm_mobile_core_v1() != nullptr);
+}
+
+napi_value EvalPressureCurveRust(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 7;
+    napi_value argv[7] = {nullptr};
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 7) {
+        return Double(env, 0.0);
+    }
+    std::int32_t mode = 1;
+    double gamma = 1.0;
+    double p0 = 0.0;
+    double p1 = 0.0;
+    double p2 = 0.0;
+    double p3 = 0.0;
+    double raw = 0.0;
+    if (napi_get_value_int32(env, argv[0], &mode) != napi_ok ||
+        napi_get_value_double(env, argv[1], &gamma) != napi_ok ||
+        napi_get_value_double(env, argv[2], &p0) != napi_ok ||
+        napi_get_value_double(env, argv[3], &p1) != napi_ok ||
+        napi_get_value_double(env, argv[4], &p2) != napi_ok ||
+        napi_get_value_double(env, argv[5], &p3) != napi_ok ||
+        napi_get_value_double(env, argv[6], &raw) != napi_ok) {
+        return Double(env, 0.0);
+    }
+    const MobileCoreApi *api = dm_mobile_core_v1();
+    if (api == nullptr || api->pressure_eval == nullptr) {
+        return Double(env, std::isfinite(raw) ? std::clamp(raw, 0.0, 1.0) : 0.0);
+    }
+    const float out = api->pressure_eval(
+        static_cast<std::uint8_t>(std::clamp(mode, 0, 255)),
+        static_cast<float>(gamma),
+        static_cast<float>(p0),
+        static_cast<float>(p1),
+        static_cast<float>(p2),
+        static_cast<float>(p3),
+        static_cast<float>(raw));
+    return Double(env, static_cast<double>(out));
+}
+
+napi_value InvokeMobileCoreJson(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    std::string op;
+    std::string req_json;
+    if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
+        argc < 2 || !ReadString(env, argv[0], op) ||
+        !ReadString(env, argv[1], req_json)) {
+        return String(env, "");
+    }
+    const MobileCoreApi *api = dm_mobile_core_v1();
+    if (api == nullptr || api->invoke_json == nullptr ||
+        api->free_string == nullptr) {
+        return String(env, "");
+    }
+    std::size_t out_len = 0;
+    std::uint8_t *out_ptr = api->invoke_json(
+        reinterpret_cast<const std::uint8_t *>(op.data()), op.size(),
+        reinterpret_cast<const std::uint8_t *>(req_json.data()), req_json.size(),
+        &out_len);
+    if (out_ptr == nullptr) {
+        return String(env, "");
+    }
+    const std::string response(reinterpret_cast<const char *>(out_ptr), out_len);
+    api->free_string(out_ptr, out_len);
+    return String(env, response);
 }
 
 napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
@@ -1563,6 +1784,7 @@ napi_value SetTouchEnabled(napi_env env, napi_callback_info info)
         }
     }
     FlushNativeTouchPackets(release);
+    (void)dm_ohos_rt_set_touch_enabled(EnsureRuntime(), enabled);
     OH_LOG_INFO(LOG_APP, "native touch capture enabled=%{public}d",
                 enabled ? 1 : 0);
     return Boolean(env, true);
@@ -1584,6 +1806,8 @@ napi_value SetDisplayMultiFingerConfig(napi_env env, napi_callback_info info)
                                          std::memory_order_release);
     g_four_finger_mission_control_enabled.store(four_enabled,
                                                 std::memory_order_release);
+    (void)dm_ohos_rt_set_display_multi_finger_config(EnsureRuntime(), three_enabled,
+                                                     four_enabled);
     std::vector<QueuedNativeTouch> release;
     {
         std::lock_guard lock(g_touch_mutex);
@@ -1611,6 +1835,7 @@ napi_value SetDisplayGestureGate(napi_env env, napi_callback_info info)
         argc < 1 || napi_get_value_bool(env, argv[0], &gated) != napi_ok) {
         return Boolean(env, false);
     }
+    (void)dm_ohos_rt_set_display_gesture_gate(EnsureRuntime(), gated);
     const bool prev = g_display_gesture_gate.exchange(gated, std::memory_order_acq_rel);
     if (gated && !prev) {
         std::vector<QueuedNativeTouch> release;
@@ -1750,16 +1975,24 @@ napi_value Init(napi_env env, napi_value exports)
          napi_default, nullptr},
         {"parseLanPairingUri", nullptr, ParseLanPairingUri, nullptr, nullptr,
          nullptr, napi_default, nullptr},
+        {"isRustCoreAvailable", nullptr, IsRustCoreAvailable, nullptr, nullptr,
+         nullptr, napi_default, nullptr},
+        {"evalPressureCurveRust", nullptr, EvalPressureCurveRust, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
+        {"invokeMobileCoreJson", nullptr, InvokeMobileCoreJson, nullptr,
+         nullptr, nullptr, napi_default, nullptr},
     };
     if (napi_define_properties(env, exports,
                                sizeof(properties) / sizeof(properties[0]),
                                properties) != napi_ok) {
         return exports;
     }
-    deskmate::device::DeviceEngine::Instance().SetExpectedFrameRateCallback(
-        [](int refresh_hz) {
-            ApplyExpectedFrameRate(refresh_hz, /*force=*/false);
-        });
+    void *runtime = EnsureRuntime();
+    if (runtime == nullptr) {
+        OH_LOG_ERROR(LOG_APP, "Failed to create Rust MobileSessionRuntime");
+        return exports;
+    }
+    (void)napi_add_env_cleanup_hook(env, CleanupRuntime, nullptr);
     RegisterXComponent(env, exports);
     return exports;
 }

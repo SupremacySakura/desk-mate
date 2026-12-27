@@ -1,3 +1,5 @@
+> **状态说明（已退役探针）**：本探针为历史验证探针，依赖已退役的 `apps/common` C++ 参考实现快照，不参与当前构建或 CI（`make` 会显式报错退出）。当前 AOA / AOA HID 逻辑已迁移至 `rust/crates/deskmate-transport/src/aoa.rs` 与 `aoa_hid.rs`。以下文档保留作历史记录。
+
 # AOA 2.0 HID Probe (`probes/aoa-hid`)
 
 独立的 AOA 2.0 HID 发现与受控验证工具（DeskMate v2.5.0 T06 / H0–H1）。复用共享公共层 `apps/common/include/deskmate/platform/aoa.hpp` 与 `aoa_hid.hpp`，通过 `libusb-1.0` 直接访问 USB 控制端点，不依赖桌面主程序或 GUI。

@@ -1,3 +1,8 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "deskmate/windows/host_controller.hpp"
 #include "deskmate/windows/host_session.hpp"
 #include "deskmate/windows/lan_link_transport.hpp"
@@ -8,18 +13,168 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <cstdio>
 #include <random>
 #include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <iphlpapi.h>
 #include <windns.h>
 #endif
 
 namespace deskmate::windows {
 
 namespace {
+
+#ifdef _WIN32
+[[nodiscard]] char ascii_lower(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] bool starts_with_ci(std::string_view text,
+                                  std::string_view prefix) noexcept {
+  if (text.size() < prefix.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (ascii_lower(text[i]) != ascii_lower(prefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool is_wifi_like_if_name(std::string_view if_name) noexcept {
+  return starts_with_ci(if_name, "wlan") ||
+         starts_with_ci(if_name, "wi-fi") || starts_with_ci(if_name, "wifi") ||
+         starts_with_ci(if_name, "p2p") || starts_with_ci(if_name, "wl");
+}
+
+std::string narrow_ascii_prefix(const wchar_t* wide) {
+  std::string out;
+  if (wide == nullptr) {
+    return out;
+  }
+  for (std::size_t i = 0; i < 128 && wide[i] != L'\0'; ++i) {
+    const wchar_t ch = wide[i];
+    out.push_back((ch >= 0 && ch <= 0x7F) ? static_cast<char>(ch) : '?');
+  }
+  return out;
+}
+
+bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    if (starts_with_ci(haystack.substr(i), needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
+platform::LocalLanInterfaces enumerate_host_lan_ipv4() {
+#ifdef _WIN32
+  // The native adapter names and descriptions distinguish USB NICs from Wi-Fi.
+  platform::LocalLanInterfaces result;
+  std::unordered_set<std::string> seen_ips;
+  ULONG buf_len = 16384;
+  std::vector<std::uint8_t> buffer(buf_len);
+  ULONG ret = ::GetAdaptersAddresses(
+      AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                   GAA_FLAG_SKIP_DNS_SERVER,
+      nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+      &buf_len);
+  if (ret == ERROR_BUFFER_OVERFLOW) {
+    buffer.resize(buf_len);
+    ret = ::GetAdaptersAddresses(
+        AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                     GAA_FLAG_SKIP_DNS_SERVER,
+        nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()),
+        &buf_len);
+  }
+  if (ret == NO_ERROR) {
+    for (auto* adapter =
+             reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+         adapter != nullptr; adapter = adapter->Next) {
+      if (adapter->OperStatus != IfOperStatusUp ||
+          adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        continue;
+      }
+      std::string iface_name =
+          adapter->AdapterName != nullptr ? adapter->AdapterName : "";
+      const std::string desc_ascii = narrow_ascii_prefix(adapter->Description);
+      const std::string friendly_ascii =
+          narrow_ascii_prefix(adapter->FriendlyName);
+      const bool is_wifi_adapter =
+          (adapter->IfType == IF_TYPE_IEEE80211) ||
+          is_wifi_like_if_name(friendly_ascii) ||
+          is_wifi_like_if_name(desc_ascii);
+      const bool win_usb_desc =
+          !is_wifi_adapter &&
+          (contains_ci(desc_ascii, "rndis") ||
+           contains_ci(desc_ascii, "remote ndis") ||
+           contains_ci(desc_ascii, "cdc ncm") ||
+           contains_ci(desc_ascii, "usb ethernet") ||
+           contains_ci(desc_ascii, "usb ncm") ||
+           contains_ci(desc_ascii, "usb network") ||
+           contains_ci(desc_ascii, "hisilicon") ||
+           contains_ci(desc_ascii, "huawei mobile") ||
+           contains_ci(desc_ascii, "android"));
+      for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr;
+           unicast = unicast->Next) {
+        if (unicast->Address.lpSockaddr == nullptr ||
+            unicast->Address.lpSockaddr->sa_family != AF_INET) {
+          continue;
+        }
+        const auto* sin =
+            reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+        char ip_buf[INET_ADDRSTRLEN]{};
+        const auto& addr = sin->sin_addr.S_un.S_un_b;
+        std::snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
+                      static_cast<unsigned>(addr.s_b1), static_cast<unsigned>(addr.s_b2),
+                      static_cast<unsigned>(addr.s_b3), static_cast<unsigned>(addr.s_b4));
+        std::string ip(ip_buf);
+        int prio = platform::lan_ipv4_priority(ip);
+        if (prio <= 0 || !seen_ips.insert(ip).second) {
+          continue;
+        }
+        std::string ipv4_mask;
+        const UINT8 prefix_len = unicast->OnLinkPrefixLength;
+        if (prefix_len >= 1 && prefix_len <= 32) {
+          const std::uint32_t mask =
+              (prefix_len == 32)
+                  ? 0xFFFFFFFFu
+                  : (0xFFFFFFFFu << (32u - static_cast<unsigned>(prefix_len)));
+          char mask_buf[INET_ADDRSTRLEN]{};
+          std::snprintf(mask_buf, sizeof(mask_buf), "%u.%u.%u.%u",
+                        (mask >> 24) & 0xFFu, (mask >> 16) & 0xFFu,
+                        (mask >> 8) & 0xFFu, mask & 0xFFu);
+          ipv4_mask.assign(mask_buf);
+        }
+        const bool is_usb =
+            !is_wifi_adapter &&
+            (platform::is_usb_network_interface(iface_name, ip) ||
+             platform::is_usb_network_interface(friendly_ascii, ip) ||
+             win_usb_desc);
+        if (is_usb) {
+          prio = 250;
+        }
+        result.candidates.push_back(platform::LocalLanInterface{
+            iface_name, std::move(ip), prio, is_usb, std::move(ipv4_mask)});
+      }
+    }
+  }
+  platform::rank_local_lan_interfaces(result);
+  return result;
+#else
+  return platform::enumerate_local_lan_ipv4();
+#endif
+}
 
 std::string normalize_display_name_words(std::string_view raw) {
   std::string out;
@@ -238,7 +393,7 @@ void HostController::set_lan_service_enabled(bool enabled) {
 }
 
 void HostController::refresh_lan_local_ips_locked() {
-  const auto ifaces = deskmate::platform::enumerate_local_lan_ipv4();
+  const auto ifaces = enumerate_host_lan_ipv4();
   lan_local_interfaces_ = ifaces;
   lan_local_ips_.clear();
   lan_local_ips_.reserve(ifaces.candidates.size());
@@ -350,8 +505,8 @@ void HostController::fix_lan_firewall_async() {
 }
 
 void HostController::set_lan_preferred_ip(const std::string& ip) {
-  std::lock_guard llock(lan_mutex_);
   if (ip.empty()) {
+    std::lock_guard llock(lan_mutex_);
     lan_selected_ip_.clear();
     lan_local_ip_ =
         resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
@@ -361,8 +516,40 @@ void HostController::set_lan_preferred_ip(const std::string& ip) {
       deskmate::lan::LanPolicyError::Ok) {
     return;
   }
-  if (lan_local_ips_.empty()) {
-    refresh_lan_local_ips_locked();
+  bool need_refresh = false;
+  {
+    std::lock_guard llock(lan_mutex_);
+    need_refresh = lan_local_ips_.empty();
+  }
+  std::optional<platform::LocalLanInterfaces> refreshed_ifaces;
+  if (need_refresh) {
+    // Enumerate adapters outside lan_mutex_ to avoid stalling concurrent callers.
+    refreshed_ifaces = enumerate_host_lan_ipv4();
+  }
+  std::lock_guard llock(lan_mutex_);
+  if (refreshed_ifaces.has_value()) {
+    lan_local_interfaces_ = *refreshed_ifaces;
+    lan_local_ips_.clear();
+    lan_local_ips_.reserve(refreshed_ifaces->candidates.size());
+    lan_usb_ips_.clear();
+    for (const auto& cand : refreshed_ifaces->candidates) {
+      if (!cand.ipv4.empty()) {
+        lan_local_ips_.push_back(cand.ipv4);
+        if (cand.is_usb_tether) {
+          lan_usb_ips_.push_back(cand.ipv4);
+        }
+      }
+    }
+    if (lan_discovery_ != nullptr) {
+      lan_discovery_->set_usb_ips(lan_usb_ips_);
+    }
+    if (!lan_selected_ip_.empty() &&
+        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
+                  lan_selected_ip_) == lan_local_ips_.end()) {
+      lan_selected_ip_.clear();
+    }
+    lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+    refresh_lan_firewall_status_locked(false);
   }
   if (std::find(lan_local_ips_.begin(), lan_local_ips_.end(), ip) ==
       lan_local_ips_.end()) {
@@ -776,11 +963,36 @@ void HostController::lan_worker_loop() {
         lan_server_->pump();
         accepted = lan_server_->take_accepted_peers();
       }
-      const auto now = std::chrono::steady_clock::now();
-      if (now - last_iface_refresh >= std::chrono::seconds(5)) {
-        last_iface_refresh = now;
-        refresh_lan_local_ips_locked();
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_iface_refresh >= std::chrono::seconds(5)) {
+      last_iface_refresh = now;
+      // Enumerate adapters outside lan_mutex_ to reduce lock hold time.
+      const auto ifaces = enumerate_host_lan_ipv4();
+      std::lock_guard llock(lan_mutex_);
+      lan_local_interfaces_ = ifaces;
+      lan_local_ips_.clear();
+      lan_local_ips_.reserve(ifaces.candidates.size());
+      lan_usb_ips_.clear();
+      for (const auto& cand : ifaces.candidates) {
+        if (!cand.ipv4.empty()) {
+          lan_local_ips_.push_back(cand.ipv4);
+          if (cand.is_usb_tether) {
+            lan_usb_ips_.push_back(cand.ipv4);
+          }
+        }
       }
+      if (lan_discovery_ != nullptr) {
+        lan_discovery_->set_usb_ips(lan_usb_ips_);
+      }
+      if (!lan_selected_ip_.empty() &&
+          std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
+                    lan_selected_ip_) == lan_local_ips_.end()) {
+        lan_selected_ip_.clear();
+      }
+      lan_local_ip_ =
+          resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+      refresh_lan_firewall_status_locked(false);
     }
     for (auto& peer : accepted) {
       attach_lan_peer(std::move(peer));
@@ -794,16 +1006,74 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
     return;
   }
 
+  const std::string stable_lan_id =
+      !peer.peer.fingerprint.empty() ? peer.peer.fingerprint : peer.peer_ip;
+  const std::string device_id = "lan:" + stable_lan_id;
+  bool disallowed = false;
+  {
+    std::lock_guard lock(mutex_);
+    disallowed = !store_.is_allowed(device_id);
+  }
+  if (disallowed) {
+    append_log("[lan] rejected blocked device " + peer.peer.device_name +
+               " (" + device_id + ")");
+    if (peer.udp_video != nullptr) {
+      peer.udp_video->stop();
+      peer.udp_video.reset();
+    }
+    if (peer.encrypted_io != nullptr) {
+      peer.encrypted_io->cancel();
+      peer.encrypted_io.reset();
+    }
+    if (peer.tcp_io != nullptr) {
+      peer.tcp_io->cancel();
+      peer.tcp_io.reset();
+    }
+    return;
+  }
+
   bool is_usb_ip = false;
+  bool need_iface_refresh = false;
   {
     std::lock_guard llock(lan_mutex_);
-    is_usb_ip = deskmate::platform::is_peer_on_usb_network(
-        peer.peer_ip, lan_local_interfaces_);
-    if (!is_usb_ip) {
-      refresh_lan_local_ips_locked();
+    if (lan_local_interfaces_.candidates.empty()) {
+      need_iface_refresh = true;
+    } else {
       is_usb_ip = deskmate::platform::is_peer_on_usb_network(
           peer.peer_ip, lan_local_interfaces_);
+      if (!is_usb_ip) {
+        need_iface_refresh = true;
+      }
     }
+  }
+  if (need_iface_refresh) {
+    // Enumerate adapters outside lan_mutex_ to reduce lock contention.
+    const auto ifaces = enumerate_host_lan_ipv4();
+    std::lock_guard llock(lan_mutex_);
+    lan_local_interfaces_ = ifaces;
+    lan_local_ips_.clear();
+    lan_local_ips_.reserve(ifaces.candidates.size());
+    lan_usb_ips_.clear();
+    for (const auto& cand : ifaces.candidates) {
+      if (!cand.ipv4.empty()) {
+        lan_local_ips_.push_back(cand.ipv4);
+        if (cand.is_usb_tether) {
+          lan_usb_ips_.push_back(cand.ipv4);
+        }
+      }
+    }
+    if (lan_discovery_ != nullptr) {
+      lan_discovery_->set_usb_ips(lan_usb_ips_);
+    }
+    if (!lan_selected_ip_.empty() &&
+        std::find(lan_local_ips_.begin(), lan_local_ips_.end(),
+                  lan_selected_ip_) == lan_local_ips_.end()) {
+      lan_selected_ip_.clear();
+    }
+    lan_local_ip_ = resolve_effective_lan_ip(lan_local_ips_, lan_selected_ip_);
+    refresh_lan_firewall_status_locked(false);
+    is_usb_ip = deskmate::platform::is_peer_on_usb_network(
+        peer.peer_ip, lan_local_interfaces_);
   }
 
   // Unlock full 120 Mbps USB-IP ceiling on USB-tethered links.
@@ -846,11 +1116,9 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
   ch->is_usb_ip = is_usb_ip;
   ch->lan_fingerprint = peer.peer.fingerprint;
   ch->lan_peer_ip = peer.peer_ip;
-  const std::string stable_lan_id =
-      !peer.peer.fingerprint.empty() ? peer.peer.fingerprint : peer.peer_ip;
   ch->arbiter_key = resolve_lan_arbiter_key(peer.peer, peer.peer_ip);
-  ch->key = "lan:" + stable_lan_id;
-  ch->device_id = "lan:" + stable_lan_id;
+  ch->key = device_id;
+  ch->device_id = device_id;
   ch->device_name = peer.peer.device_name.empty()
                         ? ((is_usb_ip ? "USB IP (" : "LAN (") + peer.peer_ip +
                            ")")
@@ -1345,14 +1613,18 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
   view.lan_firewall_fixing = lan_firewall_fixing_;
   view.lan_firewall_fix_message = lan_firewall_fix_message_;
   if (lan_trust_store_ != nullptr) {
+    view.lan_host_fingerprint = lan_trust_store_->host_fingerprint();
     view.lan_trusted_count = lan_trust_store_->trusted_count();
     view.lan_trusted_devices = lan_trust_store_->trusted_devices();
   } else {
+    view.lan_host_fingerprint.clear();
     view.lan_trusted_count = 0;
     view.lan_trusted_devices.clear();
   }
   if (lan_pairing_ != nullptr && lan_trust_store_ != nullptr && view.lan_running) {
     view.lan_pin = lan_pairing_->current_pin();
+    view.lan_pin_locked = lan_pairing_->is_pin_locked_out();
+    view.lan_qr_remaining_seconds = lan_pairing_->qr_remaining_seconds();
     if (!view.lan_local_ip.empty()) {
       view.lan_qr_uri = lan_pairing_->build_pairing_qr_uri(
           view.lan_local_ip, view.lan_tcp_port, local_windows_host_name(),
@@ -1362,6 +1634,8 @@ void HostController::populate_lan_ui_state(HostUiState& view) const {
     }
   } else {
     view.lan_pin.clear();
+    view.lan_pin_locked = false;
+    view.lan_qr_remaining_seconds = 0;
     view.lan_qr_uri.clear();
   }
 }

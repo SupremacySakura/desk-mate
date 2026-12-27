@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-// Capability bits mirroring `core/include/deskmate/protocol.hpp`.
+// Capability bits mirroring `deskmate-protocol/src/protocol.rs`.
 pub const INPUT_CAP_HID_KEYBOARD: u16 = 0x0001;
 pub const INPUT_CAP_CONSUMER_KEYS: u16 = 0x0002;
 pub const INPUT_CAP_TRACKPAD_SURFACE: u16 = 0x0004;
@@ -17,7 +17,7 @@ pub const INPUT_CAP_LAN_UDP_FEC: u16 = 0x1000;
 pub const INPUT_CAP_TEXT_INPUT: u16 = 0x2000;
 
 /// Provisional v2.5.0 capability bits (remaining bits in the `u16` mask).
-/// Must stay synchronized with `core/include/deskmate/protocol.hpp`.
+/// Must stay synchronized with `deskmate-protocol/src/protocol.rs`.
 pub const INPUT_CAP_READINESS_FEEDBACK: u16 = 0x4000;
 pub const INPUT_CAP_INPUT_SHARE: u16 = 0x8000;
 

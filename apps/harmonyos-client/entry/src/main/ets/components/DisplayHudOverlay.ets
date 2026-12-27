@@ -113,8 +113,8 @@ export struct DisplayHudOverlay {
   @State private customizeOpen: boolean = false;
   @State private primaryActions: Array<HudActionId> = DEFAULT_HUD_PRIMARY_ACTIONS.slice();
 
-  private containerW: number = 0;
-  private containerH: number = 0;
+  @State private containerW: number = 0;
+  @State private containerH: number = 0;
   private dragStartX: number = 14;
   private dragStartY: number = 10;
   private idleTimer: number = -1;
@@ -167,7 +167,7 @@ export struct DisplayHudOverlay {
   }
 
   private isLanTransport(): boolean {
-    return this.activeTransport.startsWith('lan');
+    return this.activeTransport.startsWith('lan') || this.activeTransport.startsWith('usb_ip');
   }
 
   private transportShortLabel(): string {
@@ -177,11 +177,17 @@ export struct DisplayHudOverlay {
     if (this.activeTransport === 'lan_usb_ip_tcp' || this.activeTransport === 'usb_ip_tcp') {
       return 'USB-IP TCP';
     }
+    if (this.activeTransport === 'lan_usb_ip' || this.activeTransport === 'usb_ip') {
+      return 'USB-IP';
+    }
     if (this.activeTransport === 'lan_udp_fec') {
       return 'Wi-Fi UDP';
     }
     if (this.activeTransport === 'lan_tcp') {
       return 'Wi-Fi TCP';
+    }
+    if (this.activeTransport === 'lan') {
+      return 'Wi-Fi';
     }
     if (this.activeTransport === 'lan_connecting') {
       return 'Wi-Fi 连接中';
@@ -199,6 +205,37 @@ export struct DisplayHudOverlay {
 
   private pillSize(): number {
     return this.isPhone ? 34 : 38;
+  }
+
+  private drawerMaxHeight(): number {
+    if (this.containerH <= 0) {
+      return this.isPhone ? 240 : 420;
+    }
+    const bottomSafe: number = Math.max(this.padBottom, 12);
+    const available: number = this.containerH - this.hudY - this.pillSize() - 8 - bottomSafe - 8;
+    return Math.max(120, Math.floor(available));
+  }
+
+  private ensureDrawerFitsVertically(minDesiredHeight: number): void {
+    if (this.containerH <= 0) {
+      return;
+    }
+    const topLimit: number = this.minYForSide(this.dockSide);
+    if (this.hudY <= topLimit) {
+      return;
+    }
+    const bottomSafe: number = Math.max(this.padBottom, 12);
+    const available: number = this.containerH - this.hudY - this.pillSize() - 8 - bottomSafe - 8;
+    if (available < minDesiredHeight) {
+      const targetY: number = Math.max(topLimit, Math.min(this.hudY, this.containerH - minDesiredHeight - this.pillSize() - 16 - bottomSafe));
+      if (this.reduceMotion) {
+        this.hudY = targetY;
+      } else {
+        this.getUIContext().animateTo(uiSpringAnimateParam(false, 0.28, 0.95), () => {
+          this.hudY = targetY;
+        });
+      }
+    }
   }
 
   private minYForSide(side: 'left' | 'right'): number {
@@ -444,6 +481,9 @@ export struct DisplayHudOverlay {
       this.moreDrawerOpen = false;
       this.customizeOpen = false;
       this.modeMenuOpen = !this.modeMenuOpen;
+      if (this.modeMenuOpen) {
+        this.ensureDrawerFitsVertically(this.isPhone ? 220 : 260);
+      }
       return;
     }
     if (id === HudActionId.ROTATE) {
@@ -461,7 +501,9 @@ export struct DisplayHudOverlay {
     if (id === HudActionId.MORE) {
       this.modeMenuOpen = false;
       this.moreDrawerOpen = !this.moreDrawerOpen;
-      if (!this.moreDrawerOpen) {
+      if (this.moreDrawerOpen) {
+        this.ensureDrawerFitsVertically(this.isPhone ? 280 : 380);
+      } else {
         this.customizeOpen = false;
       }
       return;
@@ -711,27 +753,55 @@ export struct DisplayHudOverlay {
 
   @Builder
   private workModeSwitcherPanel() {
-    Column({ space: 8 }) {
-      Text('切换工作模式')
-        .fontSize(12)
-        .fontWeight(FontWeight.Bold)
-        .fontColor('#F4F4F6')
-        .width('100%')
+    Scroll() {
+      Column({ space: 8 }) {
+        Text('切换工作模式')
+          .fontSize(12)
+          .fontWeight(FontWeight.Bold)
+          .fontColor('#F4F4F6')
+          .width('100%')
 
-      if (this.hostSupportsMirrorDisplay) {
+        if (this.hostSupportsMirrorDisplay) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 8 }) {
+              StudioGlyph({
+                name: this.isMirrorMode ? 'extend-mode' : 'mirror-mode',
+                glyphSize: 15,
+                color: '#F4F4F6'
+              })
+              Column({ space: 1 }) {
+                Text(this.isMirrorMode ? '切到扩展副屏' : '切到镜像主屏')
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#F4F4F6')
+                Text('保留实时视频画面')
+                  .fontSize(10.5)
+                  .fontColor('#9E9B95')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .width('100%')
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          }
+          .width('100%')
+          .backgroundColor('#24FFFFFF')
+          .borderRadius(11)
+          .onClick(() => {
+            this.modeMenuOpen = false;
+            this.onToggleMirrorMode();
+          })
+        }
+
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
-            StudioGlyph({
-              name: this.isMirrorMode ? 'extend-mode' : 'mirror-mode',
-              glyphSize: 15,
-              color: '#F4F4F6'
-            })
+            StudioGlyph({ name: 'keyboard', glyphSize: 15, color: '#F4F4F6' })
             Column({ space: 1 }) {
-              Text(this.isMirrorMode ? '切到扩展副屏' : '切到镜像主屏')
+              Text('打开悬浮键盘')
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#F4F4F6')
-              Text('保留实时视频画面')
+              Text('保留当前画面，随时输入')
                 .fontSize(10.5)
                 .fontColor('#9E9B95')
             }
@@ -746,64 +816,40 @@ export struct DisplayHudOverlay {
         .borderRadius(11)
         .onClick(() => {
           this.modeMenuOpen = false;
-          this.onToggleMirrorMode();
+          this.onToggleDisplayKeyboard();
+        })
+
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            StudioGlyph({ name: 'trackpad-mode', glyphSize: 15, color: '#F4F4F6' })
+            Column({ space: 1 }) {
+              Text('键盘与触控板（无视频）')
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F4F4F6')
+              Text('切换为纯外设操控，关闭画面流')
+                .fontSize(10.5)
+                .fontColor('#FDE68A')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        }
+        .width('100%')
+        .backgroundColor('#24FFFFFF')
+        .borderRadius(11)
+        .onClick(() => {
+          this.modeMenuOpen = false;
+          this.onSwitchToKeyboard();
         })
       }
-
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 8 }) {
-          StudioGlyph({ name: 'keyboard', glyphSize: 15, color: '#F4F4F6' })
-          Column({ space: 1 }) {
-            Text('打开悬浮键盘')
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F6')
-            Text('保留当前画面，随时输入')
-              .fontSize(10.5)
-              .fontColor('#9E9B95')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      }
       .width('100%')
-      .backgroundColor('#24FFFFFF')
-      .borderRadius(11)
-      .onClick(() => {
-        this.modeMenuOpen = false;
-        this.onToggleDisplayKeyboard();
-      })
-
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 8 }) {
-          StudioGlyph({ name: 'trackpad-mode', glyphSize: 15, color: '#F4F4F6' })
-          Column({ space: 1 }) {
-            Text('键盘与触控板（无视频）')
-              .fontSize(12.5)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F4F4F6')
-            Text('切换为纯外设操控，关闭画面流')
-              .fontSize(10.5)
-              .fontColor('#FDE68A')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      }
-      .width('100%')
-      .backgroundColor('#24FFFFFF')
-      .borderRadius(11)
-      .onClick(() => {
-        this.modeMenuOpen = false;
-        this.onSwitchToKeyboard();
-      })
     }
     .width(230)
-    .padding(12)
+    .constraintSize({ maxHeight: this.drawerMaxHeight() })
+    .padding(this.isPhone ? 10 : 12)
     .backgroundColor('#E01B1A18')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
       colorMode: ThemeColorMode.DARK,
@@ -812,6 +858,8 @@ export struct DisplayHudOverlay {
     })
     .border({ width: 0.8, color: '#33FFFFFF' })
     .borderRadius(16)
+    .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring)
   }
 
   @Builder
@@ -842,7 +890,12 @@ export struct DisplayHudOverlay {
         }
       }
       .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+      .padding({
+        left: 10,
+        right: 10,
+        top: this.isPhone ? 6.5 : 8,
+        bottom: this.isPhone ? 6.5 : 8
+      })
     }
     .width('100%')
     .backgroundColor(danger ? '#33DC2626' : '#18FFFFFF')
@@ -853,7 +906,7 @@ export struct DisplayHudOverlay {
   @Builder
   private moreControlsDrawer() {
     Scroll() {
-      Column({ space: 6 }) {
+      Column({ space: this.isPhone ? 5 : 6 }) {
         Row({ space: 6 }) {
           Text(this.customizeOpen ? '自定义常用栏（最多 5 项）' : '更多控制')
             .fontSize(12.5)
@@ -954,12 +1007,13 @@ export struct DisplayHudOverlay {
             })
               .iconSize(14)
               .fontSize(12)
-              .fontColor('#F4F4F6')
-              .iconColor('#F4F4F6')
-              .backgroundColor('#18FFFFFF')
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFFFF')
+              .iconColor('#FFFFFFFF')
+              .backgroundColor('#FF2E2D2A')
               .borderRadius(10)
               .width('100%')
-              .height(34)
+              .height(this.isPhone ? 32 : 34)
               .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                 this.wakeFromIdle();
                 this.onSendClipboard(result);
@@ -998,10 +1052,11 @@ export struct DisplayHudOverlay {
         }
       }
       .width('100%')
+      .padding({ bottom: 2 })
     }
     .width(this.isPhone ? 248 : 268)
-    .constraintSize({ maxHeight: Math.max(200, this.containerH - this.padTop - this.padBottom - this.pillSize() - 20) })
-    .padding(12)
+    .constraintSize({ maxHeight: this.drawerMaxHeight() })
+    .padding(this.isPhone ? 10 : 12)
     .backgroundColor('#E61B1A18')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
       colorMode: ThemeColorMode.DARK,
@@ -1010,7 +1065,8 @@ export struct DisplayHudOverlay {
     })
     .border({ width: 0.8, color: '#33FFFFFF' })
     .borderRadius(16)
-    .scrollBar(BarState.Off)
+    .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.Spring)
   }
 
   @Builder

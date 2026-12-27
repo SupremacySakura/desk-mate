@@ -115,28 +115,32 @@ macOS 工作台中，右键在线设备可在镜像模式设置「镜像源」�
 
 ## 系统架构
 
-DeskMate 将与操作系统无关的协议状态机、调度器和恢复逻辑沉淀在零第三方依赖的 C++20 共享核心 [`core/`](./core) 中，两端仅负责各自的 USB I/O、图形编解码和系统交互：
+DeskMate 采用 **Rust 单栈核心 + 薄原生平台桥**：线缆协议、会话状态机、发送调度器、恢复逻辑、LAN 传输/加密/FEC 与移动端会话运行时已统一收敛到零外部依赖的 Rust 工作区 [`rust/crates/`](./rust/crates)（`deskmate-protocol`、`deskmate-transport`、`deskmate-mobile-engine`）。四端不再保留双轨 C++ 核心（旧 `core/`、`apps/common/` 与旧移动引擎 C++ 已退役删除）：
+
+- **桌面双端 Host**：经 `deskmate-cabi` 导出的 C ABI（`deskmate_cabi.h`）与 `cpp/include/deskmate/` 下零逻辑 header-only C++20 facade 调用 Rust 静态库；macOS / Windows 原生 C++/ObjC/Swift 层只负责 ScreenCaptureKit / VideoToolbox / CGVirtualDisplay / libusb 与 DXGI / Media Foundation / Parsec VDD / WinUSB 等系统交互，UI 为 GPUI。
+- **HarmonyOS 客户端**：ArkTS UI 通过仅含 `napi_init.cpp` 的薄 N-API 桥 `libdeskmate_device.so` 调 `deskmate-ohos-ffi` 的 `MobileSessionRuntime`（`dm_ohos_runtime_v1`），解码与窗口生命周期由 Rust 驱动 OH_AVCodec / OHNativeWindow。
+- **Android 客户端**：Java UI 通过 `libdeskmate_android_ffi.so` 的纯 Rust JNI（63 个 native 方法）直接驱动 `MobileSessionRuntime` 与 `MediaCodec` Surface 解码。
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │    macOS Host (apps/macos-host)    │   Windows Host (apps/windows-host)    │
 │  GPUI · CGVirtualDisplay        │ GPUI · Parsec VDD / MttVDD     │
 │  ScreenCaptureKit + VideoToolbox   │ DXGI Duplication + Media Foundation   │
-│  CGEvent / Virtual HID             │ WinUSB AOA + SendInput / TouchInject  │
 └────────────────────────────────────┴───────────────────────────────────────┘
-                                        │  共享 C++20 核心 (core/)
-                                        │  32B 协议头 · HostSession · 发送调度器
-                                        │  IDR 恢复门控 · 跨端校时
-                                        ▼
-                            USB-C AOA (Bulk IN / OUT)
-                                        │
-                                        ▼
+                       │  C++20 facade (deskmate-cabi/cpp) + C ABI
+                       ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│    HarmonyOS (apps/harmonyos-client)  与  Android (apps/android-client)    │
-│  Quiet Squircle 自适应界面（浅/深双色 · 平板双栏 / 手机竖屏进横屏出）     │
-│  原生引擎 (N-API / JNI)  ·  POLLIN ByteIo  ·  AVCodec / MediaCodec 硬解直出 │
-│  多点触控原生采集 ──────────────────────────────────▶ 反向输入回传           │
+│      Rust 核心 (rust/crates) · deskmate-cabi / deskmate-mobile-engine       │
+│      32B 协议头 · Host/DeviceSession · 发送调度器 · IDR 恢复 · LAN FEC/加密  │
+│      MobileSessionRuntime（USB/LAN 会话 · 抢占 · 输入 · 剪贴板 · 麦克风）    │
 └────────────────────────────────────────────────────────────────────────────┘
+             ▲ 薄 N-API / 纯 Rust JNI            │ USB-C AOA / 私有 LAN (TCP/UDP)
+             │                                   ▼
+┌──────────────────────────────┐  ┌──────────────────────────────────────────┐
+│ HarmonyOS (薄 libdeskmate_   │  │ Android (libdeskmate_android_ffi.so 纯    │
+│  device.so → libdeskmate_    │  │ Rust JNI + MobileSessionRuntime +        │
+│  ohos_ffi.a + MobileRuntime) │  │ MediaCodec Surface)                      │
+└──────────────────────────────┘  └──────────────────────────────────────────┘
 ```
 
 ---
@@ -239,6 +243,8 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 #### 第二步：构建并安装移动客户端
 
+Android 客户端生产构建已切换为纯 Rust `libdeskmate_android_ffi.so`（JNI 由 `deskmate-android-ffi/src/jni_bridge.rs` 原生导出，运行时统一走 `MobileSessionRuntime`）；鸿蒙端详情与进度见 [ADR-0012](docs/adr/0012-unified-rust-core-and-mobile-migration.md#当前实施状态)、[Android 构建](apps/android-client/README.md#纯-rust-运行时) 与 [鸿蒙构建](apps/harmonyos-client/README.md#rust-实验包)。
+
 - **Android 客户端（`apps/android-client`）**：
   ```bash
   # 离线编译并签名生成 app/build/outputs/apk/debug/app-debug.apk
@@ -321,12 +327,11 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 ### 运行自动化测试
 
 ```bash
-# 1. 运行共享 C++20 核心测试（协议编解码、Session 状态机、调度器）
+# 1. 运行 Rust 工作区测试与链接 Rust 静态库的 C ABI / C++20 facade / 会话 / LAN 测试
 make test
 
-# 2. 运行跨平台通用层、Windows 契约测试、Android fd/数位板引擎测试与纯 Java 逻辑测试
-bash apps/common/tests/run_platform_tests.sh
-bash apps/common/tests/run_android_logic_test.sh
+# 2. 运行 Android 全部纯 Java 逻辑测试（JDK 17，20 个测试类）
+bash apps/android-client/tests/run_java_tests.sh
 
 # 3. 编译 macOS Host 并运行打包契约与多设备 USB 桥接单元测试
 make -C apps/macos-host test
@@ -338,14 +343,14 @@ make -C apps/macos-host test
 
 ```text
 desk-mate/
-├── core/                      # 跨平台 C++20 核心库：线缆协议、Session 状态机、发送调度器与单元测试
+├── rust/                      # 四端统一 Rust 工作区：deskmate-protocol / transport / mobile-core / mobile-engine / cabi / android-ffi / ohos-ffi
+├── tests/cpp/                 # 链接 deskmate_cabi 静态库的 C ABI、协议、会话与 LAN C++ 测试
 ├── desktop-core/              # 桌面双端共享 Rust C-ABI 静态库：窗口回弹、多屏拓扑、触控板与多指手势引擎
 ├── apps/
-│   ├── common/                # 跨端共用适配层（AOA ID、Session 配置、12 KiB 策略、Annex-B）
-│   ├── macos-host/            # macOS 原生后端（ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb）
-│   ├── windows-host/          # Windows 主控端（C++ 后端、Parsec VDD 虚拟屏、DXGI、Media Foundation、WinUSB、SendInput）
-│   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS 自适应界面 + C++ N-API AOA 通信与 AVCodec 硬解）
-│   └── android-client/        # Android 客户端（UsbManager 配件 fd、MediaCodec Surface、MotionEvent 触控）
+│   ├── macos-host/            # macOS 原生后端（ScreenCaptureKit、VideoToolbox、CGVirtualDisplay、libusb + C ABI facade）
+│   ├── windows-host/          # Windows 主控端（C++ 后端 + C ABI facade、Parsec VDD、DXGI、Media Foundation、WinUSB）
+│   ├── harmonyos-client/      # HarmonyOS NEXT 客户端（ArkTS UI + 薄 N-API 桥 napi_init.cpp 调 Rust MobileSessionRuntime）
+│   └── android-client/        # Android 客户端（Java UI + 纯 Rust JNI libdeskmate_android_ffi.so）
 ├── website/                   # 官方中文宣传站与在线文档门户（Astro + Starlight）
 ├── docs/
 │   ├── assets/                # README 展示图片等资源
@@ -356,8 +361,8 @@ desk-mate/
 │   └── adr/                   # 架构决策记录（ADR）
 ├── testdata/golden/           # 独立生成的二进制协议 Golden 测试向量
 ├── GLOSSARY.md                # 项目领域术语表
-├── CMakeLists.txt             # 跨平台 CMake 构建入口（Windows Host / Common Tests）
-└── Makefile                   # C++20 核心库编译与测试入口
+├── CMakeLists.txt             # CMake 构建入口（Windows Host 与 CTest 契约测试）
+└── Makefile                   # Rust 工作区与 C ABI / C++20 facade 测试入口
 ```
 
 ---

@@ -76,3 +76,14 @@ export const probeLanHostAsync: (targetIp: string, timeoutMs: number) => Promise
 export const getLanTrustedHosts: (trustStorePath: string) => string;
 export const forgetLanHost: (trustStorePath: string, fingerprint: string) => boolean;
 export const parseLanPairingUri: (uri: string) => string;
+export const isRustCoreAvailable: () => boolean;
+export const evalPressureCurveRust: (
+  mode: number,
+  gamma: number,
+  p0: number,
+  p1: number,
+  p2: number,
+  p3: number,
+  raw: number
+) => number;
+export const invokeMobileCoreJson: (op: string, reqJson: string) => string;

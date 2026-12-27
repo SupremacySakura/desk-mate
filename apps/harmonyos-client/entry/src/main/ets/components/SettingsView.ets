@@ -295,7 +295,10 @@ export struct SettingsView {
   }
 
   private selectTabletGroup(id: SettingsGroupId): void {
-    this.activeGroup = id;
+    if (this.activeGroup !== id) {
+      this.clearSearchHighlight();
+      this.activeGroup = id;
+    }
     this.tabletPaneScroller.scrollTo({ xOffset: 0, yOffset: 0 });
   }
 
@@ -2041,7 +2044,19 @@ export struct SettingsView {
               this.reconnectBanner()
 
               Column() {
-                this.groupContentFor(this.activeGroup)
+                if (this.activeGroup === SettingsGroupId.CONNECTION) {
+                  this.connectionGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.DISPLAY) {
+                  this.displayGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.INPUT) {
+                  this.inputGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.AUDIO_COLLAB) {
+                  this.audioCollabGroupBody()
+                } else if (this.activeGroup === SettingsGroupId.SYSTEM_DIAG) {
+                  this.systemDiagGroupBody()
+                } else {
+                  this.generalGroupBody()
+                }
               }
               .width('100%')
               .padding({ left: 24, right: 24, top: 6, bottom: 14 })

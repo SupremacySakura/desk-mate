@@ -1,5 +1,8 @@
 #include "BridgeInternal.hpp"
 
+#include <IOKit/IOBSD.h>
+#include <IOKit/IOKitLib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -595,15 +598,81 @@ std::string effective_lan_host_name(DMBridge *bridge) {
   return name;
 }
 
-std::string resolve_local_lan_ip(bool allow_loopback) {
-  const auto interfaces = deskmate::platform::enumerate_local_lan_ipv4();
-  if (!interfaces.preferred_ipv4.empty()) {
-    return interfaces.preferred_ipv4;
+[[nodiscard]] bool is_macos_usb_backed_interface(
+    const std::string& iface_name) noexcept {
+  if (iface_name.empty()) {
+    return false;
   }
-  if (allow_loopback) {
-    return "127.0.0.1";
+  CFMutableDictionaryRef matching = ::IOServiceMatching("IONetworkInterface");
+  if (matching == nullptr) {
+    return false;
   }
-  return "";
+  CFStringRef bsd_name = ::CFStringCreateWithCString(
+      kCFAllocatorDefault, iface_name.c_str(), kCFStringEncodingUTF8);
+  if (bsd_name == nullptr) {
+    ::CFRelease(matching);
+    return false;
+  }
+  const void* keys[] = {CFSTR(kIOBSDNameKey)};
+  const void* vals[] = {bsd_name};
+  CFDictionaryRef prop_match = ::CFDictionaryCreate(
+      kCFAllocatorDefault, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  ::CFRelease(bsd_name);
+  if (prop_match == nullptr) {
+    ::CFRelease(matching);
+    return false;
+  }
+  ::CFDictionarySetValue(matching, CFSTR(kIOPropertyMatchKey), prop_match);
+  ::CFRelease(prop_match);
+
+  // IOServiceGetMatchingService consumes one reference to `matching`.
+  io_service_t service =
+      ::IOServiceGetMatchingService(kIOMainPortDefault, matching);
+  if (service == IO_OBJECT_NULL) {
+    return false;
+  }
+
+  bool is_usb = false;
+  io_registry_entry_t current = service;
+  for (int depth = 0; depth < 16; ++depth) {
+    if (::IOObjectConformsTo(current, "IOUSBHostInterface") ||
+        ::IOObjectConformsTo(current, "IOUSBHostDevice") ||
+        ::IOObjectConformsTo(current, "IOUSBInterface") ||
+        ::IOObjectConformsTo(current, "IOUSBDevice") ||
+        ::IOObjectConformsTo(current, "AppleUSBHostInterface")) {
+      is_usb = true;
+      break;
+    }
+    io_registry_entry_t parent = IO_OBJECT_NULL;
+    const kern_return_t kr =
+        ::IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+    if (current != service) {
+      ::IOObjectRelease(current);
+    }
+    if (kr != KERN_SUCCESS || parent == IO_OBJECT_NULL) {
+      current = IO_OBJECT_NULL;
+      break;
+    }
+    current = parent;
+  }
+  if (current != IO_OBJECT_NULL && current != service) {
+    ::IOObjectRelease(current);
+  }
+  ::IOObjectRelease(service);
+  return is_usb;
+}
+
+platform::LocalLanInterfaces enumerate_host_lan_ipv4() {
+  auto result = platform::enumerate_local_lan_ipv4();
+  for (auto& iface : result.candidates) {
+    if (!iface.is_usb_tether && is_macos_usb_backed_interface(iface.name)) {
+      iface.is_usb_tether = true;
+      iface.priority = 250;
+    }
+  }
+  platform::rank_local_lan_interfaces(result);
+  return result;
 }
 
 std::string effective_local_lan_ip_locked(DMBridge *bridge) {
@@ -624,15 +693,15 @@ std::string effective_local_lan_ip_locked(DMBridge *bridge) {
     return bridge->lan_cached_local_ip;
   }
   bridge->lan_cached_local_ip =
-      resolve_local_lan_ip(bridge->lan_allow_loopback_override);
+      bridge->lan_allow_loopback_override ? "127.0.0.1" : "";
   return bridge->lan_cached_local_ip;
 }
 
-void refresh_local_lan_ips_locked(DMBridge *bridge) {
+void apply_local_lan_interfaces_locked(
+    DMBridge *bridge, const platform::LocalLanInterfaces &interfaces) {
   if (bridge == nullptr) {
     return;
   }
-  const auto interfaces = deskmate::platform::enumerate_local_lan_ipv4();
   bridge->lan_cached_local_interfaces = interfaces;
   bridge->lan_cached_local_ips.clear();
   bridge->lan_cached_local_ips.reserve(interfaces.candidates.size());
@@ -711,21 +780,25 @@ void attach_lan_peer(DMBridge *bridge,
   }
 
   bool is_usb_ip = false;
+  bool need_iface_refresh = false;
   {
     std::lock_guard lock(bridge->lan_mutex);
     if (bridge->lan_cached_local_interfaces.candidates.empty()) {
-      refresh_local_lan_ips_locked(bridge);
-      is_usb_ip = deskmate::platform::is_peer_on_usb_network(
-          accepted.peer_ip, bridge->lan_cached_local_interfaces);
+      need_iface_refresh = true;
     } else {
       is_usb_ip = deskmate::platform::is_peer_on_usb_network(
           accepted.peer_ip, bridge->lan_cached_local_interfaces);
       if (!is_usb_ip) {
-        refresh_local_lan_ips_locked(bridge);
-        is_usb_ip = deskmate::platform::is_peer_on_usb_network(
-            accepted.peer_ip, bridge->lan_cached_local_interfaces);
+        need_iface_refresh = true;
       }
     }
+  }
+  if (need_iface_refresh) {
+    const auto interfaces = enumerate_host_lan_ipv4();
+    std::lock_guard lock(bridge->lan_mutex);
+    apply_local_lan_interfaces_locked(bridge, interfaces);
+    is_usb_ip = deskmate::platform::is_peer_on_usb_network(
+        accepted.peer_ip, bridge->lan_cached_local_interfaces);
   }
 
   // Evict any existing same-tier LAN link from the exact same peer fingerprint
@@ -820,19 +893,25 @@ void lan_worker_main(DMBridge *bridge) {
          !bridge->stop_requested.load(std::memory_order_acquire)) {
     std::vector<deskmate::platform::AcceptedLanPeer> accepted;
     {
-      std::lock_guard lock(bridge->lan_mutex);
+      std::lock_guard pump_lock(bridge->lan_pump_mutex);
       if (bridge->lan_server != nullptr && bridge->lan_server->is_running()) {
         bridge->lan_server->pump();
         accepted = bridge->lan_server->take_accepted_peers();
       }
+    }
+    {
+      std::lock_guard lock(bridge->lan_mutex);
       if (bridge->lan_discovery.is_running()) {
         (void)bridge->lan_discovery.pump();
       }
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= next_ip_refresh) {
-        next_ip_refresh = now + std::chrono::seconds(3);
-        refresh_local_lan_ips_locked(bridge);
-      }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_ip_refresh) {
+      next_ip_refresh = now + std::chrono::seconds(3);
+      // Run IOKit interface enumeration outside lan_mutex to avoid stalling callers.
+      const auto interfaces = enumerate_host_lan_ipv4();
+      std::lock_guard lock(bridge->lan_mutex);
+      apply_local_lan_interfaces_locked(bridge, interfaces);
     }
     for (auto &peer : accepted) {
       attach_lan_peer(bridge, std::move(peer));
@@ -867,9 +946,10 @@ void start_lan_services(DMBridge *bridge) {
   }
 
   const std::string host_name = effective_lan_host_name(bridge);
+  const auto initial_interfaces = enumerate_host_lan_ipv4();
   bool started_ok = false;
   {
-    std::lock_guard lock(bridge->lan_mutex);
+    std::scoped_lock lock(bridge->lan_pump_mutex, bridge->lan_mutex);
     ensure_lan_identity_and_pairing_locked(bridge);
     bridge->lan_last_error.clear();
 
@@ -904,7 +984,7 @@ void start_lan_services(DMBridge *bridge) {
                   std::to_string(bridge->lan_discovery_udp_port_override));
     }
 
-    refresh_local_lan_ips_locked(bridge);
+    apply_local_lan_interfaces_locked(bridge, initial_interfaces);
     bridge->log("[lan] server started on tcp=" + std::to_string(bound_tcp_port) +
                 " discovery_udp=" +
                 std::to_string(bridge->lan_discovery.local_port()) + " ip=" +
@@ -927,7 +1007,7 @@ void stop_lan_services(DMBridge *bridge) {
     bridge->lan_worker.join();
   }
   {
-    std::lock_guard lock(bridge->lan_mutex);
+    std::scoped_lock lock(bridge->lan_pump_mutex, bridge->lan_mutex);
     if (bridge->lan_server != nullptr) {
       bridge->lan_server->stop();
     }
@@ -948,7 +1028,7 @@ void update_lan_host_name(DMBridge *bridge, const std::string &host_name) {
   if (bridge == nullptr) {
     return;
   }
-  std::lock_guard lock(bridge->lan_mutex);
+  std::scoped_lock lock(bridge->lan_pump_mutex, bridge->lan_mutex);
   if (bridge->lan_server != nullptr) {
     bridge->lan_server->set_host_name(host_name);
     if (bridge->lan_discovery.is_running()) {
@@ -1482,6 +1562,16 @@ char *dm_bridge_lan_status_json(DMBridge *bridge) {
     usb_tether_device_detected = bridge->usb_tether_device_present;
     usb_tether_rndis_detected = bridge->usb_tether_rndis_present;
   }
+  bool need_iface_refresh = false;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    need_iface_refresh = bridge->lan_cached_local_ips.empty();
+  }
+  if (need_iface_refresh) {
+    const auto interfaces = deskmate::macos_bridge::enumerate_host_lan_ipv4();
+    std::lock_guard lock(bridge->lan_mutex);
+    deskmate::macos_bridge::apply_local_lan_interfaces_locked(bridge, interfaces);
+  }
   std::ostringstream json;
   {
     std::lock_guard lock(bridge->lan_mutex);
@@ -1496,9 +1586,6 @@ char *dm_bridge_lan_status_json(DMBridge *bridge) {
         bridge->lan_discovery.is_running()
             ? bridge->lan_discovery.local_port()
             : bridge->lan_discovery_udp_port_override;
-    if (bridge->lan_cached_local_ips.empty()) {
-      deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
-    }
     const std::string local_ip =
         deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
     std::vector<std::string> local_ips = bridge->lan_cached_local_ips;
@@ -1611,21 +1698,29 @@ int32_t dm_bridge_select_lan_ip(DMBridge *bridge, const char *ip) {
   if (bridge == nullptr) {
     return -1;
   }
-  std::lock_guard lock(bridge->lan_mutex);
   if (ip == nullptr || ip[0] == '\0') {
+    std::lock_guard lock(bridge->lan_mutex);
     bridge->lan_selected_local_ip.clear();
     (void)deskmate::macos_bridge::effective_local_lan_ip_locked(bridge);
     return 0;
   }
   const std::string candidate(ip);
-  if (deskmate::lan::validate_lan_address(
-          candidate, bridge->lan_allow_loopback_override) !=
-      deskmate::lan::LanPolicyError::Ok) {
-    return -1;
+  bool need_refresh = false;
+  {
+    std::lock_guard lock(bridge->lan_mutex);
+    if (deskmate::lan::validate_lan_address(
+            candidate, bridge->lan_allow_loopback_override) !=
+        deskmate::lan::LanPolicyError::Ok) {
+      return -1;
+    }
+    need_refresh = bridge->lan_cached_local_ips.empty();
   }
-  if (bridge->lan_cached_local_ips.empty()) {
-    deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+  if (need_refresh) {
+    const auto interfaces = deskmate::macos_bridge::enumerate_host_lan_ipv4();
+    std::lock_guard lock(bridge->lan_mutex);
+    deskmate::macos_bridge::apply_local_lan_interfaces_locked(bridge, interfaces);
   }
+  std::lock_guard lock(bridge->lan_mutex);
   const auto &ips = bridge->lan_cached_local_ips;
   if (std::find(ips.begin(), ips.end(), candidate) == ips.end()) {
     return -1;
@@ -1639,8 +1734,9 @@ void dm_bridge_refresh_local_network(DMBridge *bridge) {
   if (bridge == nullptr) {
     return;
   }
+  const auto interfaces = deskmate::macos_bridge::enumerate_host_lan_ipv4();
   std::lock_guard lock(bridge->lan_mutex);
-  deskmate::macos_bridge::refresh_local_lan_ips_locked(bridge);
+  deskmate::macos_bridge::apply_local_lan_interfaces_locked(bridge, interfaces);
 }
 
 int32_t dm_bridge_lan_refresh_pairing(DMBridge *bridge) {

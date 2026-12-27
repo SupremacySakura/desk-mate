@@ -1,0 +1,10 @@
+[package]
+name = "deskmate-mobile-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskmate-protocol = { path = "../deskmate-protocol" }
+deskmate-transport = { path = "../deskmate-transport" }
+deskmate-mobile-core = { path = "../deskmate-mobile-core" }

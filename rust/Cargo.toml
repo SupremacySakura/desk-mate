@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deskmate-protocol",
+    "crates/deskmate-transport",
+    "crates/deskmate-mobile-core",
+    "crates/deskmate-mobile-engine",
+    "crates/deskmate-cabi",
+    "crates/deskmate-android-ffi",
+    "crates/deskmate-ohos-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

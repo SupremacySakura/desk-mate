@@ -12,33 +12,43 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - 领域术语表：[GLOSSARY.md](./GLOSSARY.md)
 - 架构决策记录：[docs/adr/](./docs/adr/)
 
-## Desktop C++ vs Rust 语言边界
+## Rust 单栈与原生平台边界
 
-完整决策记录见 [docs/adr/0010-desktop-rust-cpp-boundary.md](./docs/adr/0010-desktop-rust-cpp-boundary.md)：
+完整决策记录见 [docs/adr/0010-desktop-rust-cpp-boundary.md](./docs/adr/0010-desktop-rust-cpp-boundary.md) 与 [docs/adr/0012-unified-rust-core-and-mobile-migration.md](./docs/adr/0012-unified-rust-core-and-mobile-migration.md)：
 
-- **四端共享核心**（`core/`、`apps/common/`，含 Android 离线打包与 HarmonyOS NEXT NDK）→ **C++20**（零外部依赖）。
-- **桌面双端共享纯逻辑与高权限守护进程** → **Rust**（零外部 crate 依赖）：
-  - `desktop-core/`：C-ABI `staticlib`（窗口回弹规划 `WindowSnapbackPlanner`、多屏拓扑 `DisplayTopology`、触控板物理引擎 `TrackpadEngine`、多指手势路由 `MultiFingerGestureRouter`）。
-  - `apps/macos-host/UsbNetHelper-rs/`：macOS root 特权 RNDIS / DHCP / BPF 守护进程（已替代原 C++ `UsbNetHelper/`）。
-- **桌面 UI 与系统框架**：macOS 和 Windows 工作台共用 **Rust / GPUI**（`desktop/`）。macOS 系统后端使用 Swift / Objective-C / C++，Windows 系统后端使用 **C++20**。
+- **四端共享协议、会话、传输与移动运行时** → 全部收敛到 **Rust workspace**（`rust/crates/`，零外部 crate 依赖核心逻辑）：
+  - `deskmate-protocol`：线缆协议、Host/Device 会话状态机、调度器、恢复门禁、LAN 加密/FEC。
+  - `deskmate-transport`：AOA / AOA HID、输入帧、剪贴板同步、LAN Host/Client 服务与发现、性能诊断与更新清单。
+  - `deskmate-mobile-core` / `deskmate-mobile-engine`：移动端共享纯逻辑、`MobileSessionRuntime`、USB/LAN 抢占、麦克风/触摸/重连策略。
+  - `deskmate-android-ffi`：Android `libdeskmate_android_ffi.so` 纯 Rust JNI（`jni_bridge.rs`，加载名 `deskmate_android_ffi`）与媒体后端。
+  - `deskmate-ohos-ffi`：HarmonyOS `libdeskmate_ohos_ffi.a` 静态库（`dm_ohos_runtime_v1` / `dm_ohos_rt_*` C ABI 与媒体后端）。
+  - `deskmate-cabi`：桌面 C ABI（`deskmate_cabi.h`）与 `cpp/include/deskmate/` 下零逻辑 header-only C++20 facade；macOS `Bridge*.cpp`、Windows `HostController` 与 GPUI native shim 均经 facade 调 Rust 静态库。
+- **桌面共享纯逻辑与高权限守护进程** → **Rust**：
+  - `desktop-core/`：C-ABI `staticlib`（窗口回弹规划、多屏拓扑、触控板物理引擎、多指手势路由）。
+  - `apps/macos-host/UsbNetHelper-rs/`：macOS root 特权 RNDIS / DHCP / BPF 守护进程。
+- **平台原生桥与 UI**：macOS 系统后端使用 Swift / Objective-C / C++（`apps/macos-host/`），Windows 系统后端使用 C++20（`apps/windows-host/`、`desktop/native-shims/windows/`），HarmonyOS NAPI/XComponent 薄桥为 C++（仅编译 `napi_init.cpp`），UI 为 GPUI（桌面 `desktop/`）/ Swift / ArkTS / Java。旧四端共享 `core/`、`apps/common/` 与旧移动引擎 `client_engine.cpp`/`device_engine.cpp` 已物理删除，不再存在 C++/Rust 双轨开关。
 
 ## Build & Test Commands
 
-- 共享 C++20 核心单元测试：`make test`
-- 桌面共享 Rust 核心测试与检查：`cargo test --manifest-path desktop-core/Cargo.toml`、`cargo clippy --manifest-path desktop-core/Cargo.toml -- -D warnings`（`make -C apps/macos-host test`、`run_platform_tests.sh`、Windows CMake MSVC 与 `build-portable.ps1` 的 `x86_64-pc-windows-msvc` 构建均会自动编译并链接 `desktop-core/`）
-- 跨平台通用层、Windows 契约与 Android fd 测试：`bash apps/common/tests/run_platform_tests.sh`
-- macOS Host 编译与契约/多链路测试：`make -C apps/macos-host test`（同时构建 `desktop-core/` 与 `apps/macos-host/UsbNetHelper-rs/`）
-- Android 配件 fd 契约测试：`bash apps/common/tests/run_android_io_test.sh`
-- Windows Host 打包（局域网远程构建）：`bash scripts/build-windows-remote.sh [--verify]`
+- Rust 工作区测试、格式与 clippy：`make test`（跑 `cargo test --workspace` + `tests/cpp/` C ABI/会话/LAN 测试 + `cpp_facade_smoke` 链接 `libdeskmate_cabi.a`）、`make test-lint`（`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings`）。
+- 单独 C ABI / C++20 facade 测试：`make test-cabi`、`make test-facade`。
+- 桌面共享 Rust 核心测试与检查：`cargo test --manifest-path desktop-core/Cargo.toml`、`cargo clippy --manifest-path desktop-core/Cargo.toml --all-targets -- -D warnings`。
+- Android 纯 Java 逻辑测试（JDK 17，20 个 `*Test.java`）：`bash apps/android-client/tests/run_java_tests.sh`。
+- Android 离线打包：`bash apps/android-client/package_apk.sh`（输出 `dist/android/`）。
+- HarmonyOS ArkTS 契约测试：`apps/harmonyos-client/tests/` 下各 `run_*.py`（逐个 `python3` 执行）；unsigned HAP 用 DevEco `hvigorw assembleHap`（`buildMode=debug`）。
+- macOS Host 编译与契约/多链路测试：`make -C apps/macos-host test` 与 `make -C apps/macos-host app-test`（同时构建 `desktop-core/`、`deskmate-cabi` 与 `apps/macos-host/UsbNetHelper-rs/`）。
+- Windows Host 契约测试（本地 macOS 可配 `-DDESKMATE_BUILD_WINDOWS_HOST=ON` 用 CMake + CTest 跑非 Win32 分支；MSVC 正式构建与 CTest 走 Windows 机器）：`cmake -S . -B build/ci -G Ninja -DCMAKE_CXX_COMPILER=cl -DDESKMATE_BUILD_WINDOWS_HOST=ON -DDESKMATE_BUILD_PLATFORM_TESTS=ON && cmake --build build/ci && ctest --test-dir build/ci --output-on-failure --no-tests=error`。
+- Windows Host 打包（局域网远程构建）：`bash scripts/build-windows-remote.sh [--verify]`。
 
 ## PR 门禁 CI
 
 每个 PR 与 `main` 推送都会跑 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)：
 
-- `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`、`desktop-core` `cargo test`、`run_platform_tests.sh`、更新清单自测与两个图标生成器 `--check`
-- `macos-host`（`macos-15`）：`make -C apps/macos-host test` 与 `app-test`（含 `desktop-core` 与 `UsbNetHelper-rs` Rust 编译）
-- `android-apk`（`ubuntu-latest`）：`package_apk.sh` 离线打包 + `zipalign` / `apksigner` / `aapt2` 校验
-- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 编译 `desktop-core` 与 `apps/windows-host` 并运行 CTest，同时构建正式 GPUI 可执行文件和安装器（`core/src/lifecycle.cpp` 已改用可移植 C++20 的 128 位 limb 算术，不再依赖 `__int128` 编译器扩展）
+- `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`（Rust workspace 测试 + C++ C ABI/facade 测试）、`desktop-core` 测试与 clippy、纯 Java Android 测试（`run_java_tests.sh`）、更新清单/cask 自测与两个图标生成器 `--check`。
+- `rust-core-and-mobile`（`ubuntu-latest`）：Rust workspace fmt / clippy / test，C ABI/facade smoke，HarmonyOS `aarch64-unknown-linux-ohos` 与 Android `aarch64` / `x86_64` / `armv7` 交叉 `cargo check`。
+- `macos-host`（`macos-15`）：Rust 跨 `aarch64-apple-darwin` / `x86_64-apple-darwin` check、`make -C apps/macos-host test` 与 `app-test`、Windows libusb 分支语法检查（走 `deskmate-cabi` facade 头）。
+- `android-apk`（`ubuntu-latest`）：`apps/android-client/tests/run_java_tests.sh` 与 `SIGN_MODE=debug package_apk.sh` 离线打包 + `zipalign -P 16` / `apksigner` / `aapt2` 校验（产物 `dist/android/DeskMate-v2.4.0-android-debug.apk`）。
+- `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 配置根 `CMakeLists.txt`，编译 `deskmate-windows-contract-tests` 并运行 `ctest --no-tests=error`，同时构建正式 GPUI 可执行文件和安装器。
 
 ## Remote Windows Build（Windows 端必须远程编译）
 
@@ -60,7 +70,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 bash scripts/build-windows-remote.sh --verify
 ```
 
-完整流程、SSH 调用规范（单引号包裹、`cmd /c`、中文乱码判读）、故障恢复与硬约束见 [docs/windows-remote-build.md](./docs/windows-remote-build.md)。改动 `apps/windows-host` 或 `core/` 后若需要 Windows 产物，直接跑上述命令，不要尝试在 macOS 上交叉编译。
+完整流程、SSH 调用规范（单引号包裹、`cmd /c`、中文乱码判读）、故障恢复与硬约束见 [docs/windows-remote-build.md](./docs/windows-remote-build.md)。改动 `apps/windows-host` 或 `rust/` 后若需要 Windows 产物，直接跑上述命令，不要尝试在 macOS 上交叉编译。
 
 ## Local Build & Packaging Output Convention（本地打包产物目录规范）
 
@@ -89,5 +99,5 @@ bash scripts/build-windows-remote.sh --verify
 
 - **代码改动后及时更新文档**：每次完成功能新增、行为/设置项变更、平台边界调整或重要缺陷修复后，须在同一任务中及时同步更新受影响的文档——包括 [README.md](./README.md) / [README.en.md](./README.en.md) 与 `apps/<platform>/README.md`，若涉及协议或架构变更则一并更新 [docs/protocol.md](./docs/protocol.md) / [docs/architecture.md](./docs/architecture.md)，避免代码与文档长期脱节（[CHANGELOG.md](./CHANGELOG.md) 除外，按上方规范仅在发版前统一汇总）。
 - **UI 改动先参考 skills**：任何界面、动效、手势或 UI 组件选型改动，须先阅读 [docs/ui-design.md](./docs/ui-design.md)；至少查阅 [skills/emil-design-eng/SKILL.md](./skills/emil-design-eng/SKILL.md) 的相关章节，并按任务参考对应专项技能。与平台不兼容的库建议不得强行引入。
-- 修改 `core/` 线缆结构或控制 opcode 时，须同步检查 `core/tests/` 与 `testdata/golden/`。
+- 修改 `rust/crates/deskmate-protocol` 线缆结构或控制 opcode 时，须同步检查 Rust 协议测试、`tests/cpp/` 与 `testdata/golden/`。
 - 不要提交 `apps/harmonyos-client/build-profile.json5` 中的个人签名配置（`signingConfigs`）或构建产物（`build/`、`.hvigor/`、`dist/`）。

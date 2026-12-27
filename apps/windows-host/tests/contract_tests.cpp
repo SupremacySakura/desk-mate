@@ -62,7 +62,8 @@ struct VirtualDisplayManagerTestAccess {
   using DriverHooks = VirtualDisplayManager::DriverHooks;
 
   static void use_driver(VirtualDisplayManager& manager, const DriverHooks& hooks) {
-    manager.driver_hooks_ = &hooks;
+    manager.owned_driver_hooks_ = hooks;
+    manager.driver_hooks_ = &*manager.owned_driver_hooks_;
   }
 
   static int mtt_display_count(const VirtualDisplayManager& manager) {
@@ -10635,6 +10636,7 @@ void test_monitor_layout_apply_result_semantics() {
     CHECK(!out.global_apply_attempted);
   }
 
+#ifndef _WIN32
   // Non-empty placements on non-Windows host cannot resolve and must fail.
   {
     MonitorLayoutApplyResult out;
@@ -10649,6 +10651,7 @@ void test_monitor_layout_apply_result_semantics() {
     CHECK(out.summary.find(R"(\\.\DISPLAY2)") != std::string::npos);
     CHECK(out.summary.find("(-1600,0)") != std::string::npos);
   }
+#endif
 
   // 1a. All resolve failures must return false (never misreport success).
   {
@@ -12860,6 +12863,7 @@ void test_round4_p1_2_rollback_failure_blocks_capture() {
         }
         return outcome;
       };
+  VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
   for (const auto failure : {TopologyEnsureOutcome::VerifyFailed,
                              TopologyEnsureOutcome::QueryFailed}) {
     outcome = failure;
@@ -12892,6 +12896,7 @@ void test_round4_p1_2_rollback_failure_blocks_capture() {
                    ? TopologyEnsureOutcome::NoChange
                    : TopologyEnsureOutcome::VerifyFailed;
       };
+  VirtualDisplayManagerTestAccess::use_driver(mgr, hooks);
   cb.enumerate_monitors = [&] {
     return std::vector<MonitorInfo>{make_vmon(0x9900, "V9", 200),
                                     make_vmon(0x9910, "V10", 201)};

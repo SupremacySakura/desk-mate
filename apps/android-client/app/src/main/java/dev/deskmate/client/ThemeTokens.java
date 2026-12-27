@@ -7,7 +7,7 @@ import java.util.Locale;
  * category metadata, and consumer diagnostics stability grading.
  *
  * Keep zero Android SDK imports so this file compiles and runs directly under
- * host JDK 17 in apps/common/tests/run_android_logic_test.sh.
+ * host JDK 17 in apps/android-client/tests/run_java_tests.sh.
  */
 final class ThemeTokens {
     static final String APPEARANCE_SYSTEM = "system";

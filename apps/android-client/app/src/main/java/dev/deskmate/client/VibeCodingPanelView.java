@@ -4,10 +4,14 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -723,38 +727,76 @@ final class VibeCodingPanelView extends FrameLayout {
         strip.setPadding(dp(4f), dp(4f), dp(4f), dp(4f));
         strip.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, 14f, 0.8f));
 
-        final String[] labels = new String[] { "Esc", "⌃C", "↑", "↓", "↵" };
+        final String[] labels = new String[] { "Esc", "⌃C", "↑", "↓" };
         final int[] usages = new int[] {
             VibeCodingModel.HID_ESC, VibeCodingModel.HID_C,
-            VibeCodingModel.HID_UP, VibeCodingModel.HID_DOWN, VibeCodingModel.HID_ENTER
+            VibeCodingModel.HID_UP, VibeCodingModel.HID_DOWN
         };
         final int[] mods = new int[] {
-            0, VibeCodingModel.MOD_CTRL, 0, 0, 0
+            0, VibeCodingModel.MOD_CTRL, 0, 0
         };
+        final float[] weights = new float[] { 0.95f, 0.95f, 0.85f, 0.85f };
         for (int i = 0; i < labels.length; i++) {
             final int u = usages[i];
             final int m = mods[i];
-            final boolean isEnter = (u == VibeCodingModel.HID_ENTER);
             final TextView btn = new TextView(ctx);
             btn.setText(labels[i]);
-            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, isEnter ? 14f : 12.5f);
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             btn.setTypeface(Typeface.DEFAULT_BOLD);
-            btn.setTextColor(isEnter ? palette.accentFg : palette.ink);
+            btn.setTextColor(palette.ink);
             btn.setGravity(Gravity.CENTER);
             btn.setBackground(StudioDrawables.card(
-                ctx, isEnter ? palette.accent : palette.subtle,
-                Color.TRANSPARENT, 10f, 0f));
+                ctx, palette.subtle, Color.TRANSPARENT, 10f, 0f));
             UiModels.attachPressScale(btn);
             btn.setOnClickListener(v -> {
                 recordVibeKeyDown();
-                KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, isEnter);
+                KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, false);
                 sendKeyTap(u, m);
             });
             final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            if (i < labels.length - 1) lp.rightMargin = dp(5f);
+                0, ViewGroup.LayoutParams.MATCH_PARENT, weights[i]);
+            lp.rightMargin = dp(5f);
             strip.addView(btn, lp);
         }
+
+        // Send / Enter button: Canvas-drawn Quiet Glyph return icon + explicit "发送" text
+        // so it never renders blank when OEM system fonts omit Unicode U+21B5 (↵).
+        final LinearLayout sendBtn = new LinearLayout(ctx);
+        sendBtn.setOrientation(LinearLayout.HORIZONTAL);
+        sendBtn.setGravity(Gravity.CENTER);
+        sendBtn.setClickable(true);
+        sendBtn.setFocusable(true);
+        sendBtn.setPadding(dp(6f), 0, dp(6f), 0);
+        sendBtn.setContentDescription("发送回车");
+        sendBtn.setBackground(StudioDrawables.card(
+            ctx, palette.accent, Color.TRANSPARENT, 10f, 0f));
+
+        final ImageView returnIcon = new ImageView(ctx);
+        returnIcon.setImageDrawable(new ReturnGlyphDrawable(ctx, palette.accentFg, 1.85f));
+        returnIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        returnIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        final LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(14f), dp(14f));
+        iconLp.rightMargin = dp(4f);
+        sendBtn.addView(returnIcon, iconLp);
+
+        final TextView sendLabel = new TextView(ctx);
+        sendLabel.setText("发送");
+        sendLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sendLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        sendLabel.setTextColor(palette.accentFg);
+        sendLabel.setMaxLines(1);
+        sendLabel.setIncludeFontPadding(false);
+        sendBtn.addView(sendLabel, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        UiModels.attachPressScale(sendBtn);
+        sendBtn.setOnClickListener(v -> {
+            recordVibeKeyDown();
+            KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, true);
+            sendKeyTap(VibeCodingModel.HID_ENTER, 0);
+        });
+        strip.addView(sendBtn, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1.4f));
         return strip;
     }
 
@@ -798,7 +840,30 @@ final class VibeCodingPanelView extends FrameLayout {
         });
         actions.addView(commitBtn, lockedBtnLp(0, 1f, dp(6f)));
 
-        final TextView sendBtn = makeLockedActionBtn(ctx, "完成并发送 ↵", palette.accent, Color.TRANSPARENT, palette.accentFg);
+        final LinearLayout sendBtn = new LinearLayout(ctx);
+        sendBtn.setOrientation(LinearLayout.HORIZONTAL);
+        sendBtn.setGravity(Gravity.CENTER);
+        sendBtn.setClickable(true);
+        sendBtn.setFocusable(true);
+        sendBtn.setPadding(dp(8f), 0, dp(8f), 0);
+        sendBtn.setContentDescription("完成并发送回车");
+        sendBtn.setBackground(StudioDrawables.card(ctx, palette.accent, Color.TRANSPARENT, 12f, 0f));
+        final TextView sendText = new TextView(ctx);
+        sendText.setText("完成并发送");
+        sendText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sendText.setTypeface(Typeface.DEFAULT_BOLD);
+        sendText.setTextColor(palette.accentFg);
+        sendText.setMaxLines(1);
+        sendBtn.addView(sendText, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final ImageView sendIcon = new ImageView(ctx);
+        sendIcon.setImageDrawable(new ReturnGlyphDrawable(ctx, palette.accentFg, 1.75f));
+        sendIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        sendIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        final LinearLayout.LayoutParams sendIconLp = new LinearLayout.LayoutParams(dp(13.5f), dp(13.5f));
+        sendIconLp.leftMargin = dp(4f);
+        sendBtn.addView(sendIcon, sendIconLp);
+        UiModels.attachPressScale(sendBtn);
         sendBtn.setOnClickListener(v -> {
             KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, true);
             pttController.finishLocked(true);
@@ -1099,6 +1164,75 @@ final class VibeCodingPanelView extends FrameLayout {
 
     private int dp(float v) {
         return UiModels.dp(getContext(), v);
+    }
+
+    /**
+     * Outlined return/enter arrow glyph matching Quiet Glyph stroke weight,
+     * drawn via Canvas so it never disappears on OEM fonts missing U+21B5 (↵).
+     */
+    private static final class ReturnGlyphDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final int sizePx;
+
+        ReturnGlyphDrawable(Context context, int color, float strokeDp) {
+            this.sizePx = UiModels.dp(context, 14f);
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeWidth(UiModels.dp(context, strokeDp));
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            final Rect b = getBounds();
+            final float w = b.width();
+            final float h = b.height();
+            if (w <= 0f || h <= 0f) return;
+            final float sx = w / 24f;
+            final float sy = h / 24f;
+            final float ox = b.left;
+            final float oy = b.top;
+
+            path.reset();
+            path.moveTo(ox + 19f * sx, oy + 6f * sy);
+            path.lineTo(ox + 19f * sx, oy + 11.5f * sy);
+            path.quadTo(ox + 19f * sx, oy + 14.5f * sy, ox + 16f * sx, oy + 14.5f * sy);
+            path.lineTo(ox + 5.5f * sx, oy + 14.5f * sy);
+            path.moveTo(ox + 9.5f * sx, oy + 10.5f * sy);
+            path.lineTo(ox + 5.5f * sx, oy + 14.5f * sy);
+            path.lineTo(ox + 9.5f * sx, oy + 18.5f * sy);
+            canvas.drawPath(path, paint);
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return sizePx;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return sizePx;
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+            invalidateSelf();
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+            invalidateSelf();
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
     }
 
     /**
@@ -1403,7 +1537,7 @@ final class VibeCodingPanelView extends FrameLayout {
                 switch (swipeZone) {
                     case CANCEL: caption = "松开取消"; break;
                     case LOCK: caption = "松开锁定"; break;
-                    case AUTO_SEND: caption = "松开上屏并发送 ↵"; break;
+                    case AUTO_SEND: caption = "松开上屏并发送回车"; break;
                     default: caption = "松开上屏"; break;
                 }
             } else if (pttState == VibePttController.State.TAIL_HOLD) {

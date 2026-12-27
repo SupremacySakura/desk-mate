@@ -133,8 +133,8 @@ if [[ "$SKIP_SHIM" == "1" ]]; then
 else
   echo "==> Packaging full sources for Windows GPUI (mode=$MODE)"
   ( cd "$REPO" && zip -q -r "$ARCHIVE" \
-      core apps/common apps/windows-host desktop-core desktop shared/icons \
-      -x 'desktop/target/*' -x 'desktop-core/target/*' \
+      apps/windows-host desktop-core desktop rust shared/icons \
+      -x 'desktop/target/*' -x 'desktop-core/target/*' -x 'rust/target/*' \
       -x '*/build/*' -x '*.o' -x '*.obj' -x '*.a' -x '*.lib' )
 fi
 

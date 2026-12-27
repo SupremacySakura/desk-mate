@@ -81,10 +81,16 @@ Windows 与 macOS 的 GPUI 工作台在构建时嵌入 `shared/icons/svg/`。Win
 ## 契约测试（任意宿主机）
 
 ```sh
-bash apps/common/tests/run_platform_tests.sh
+# 本地（macOS / Linux）或 Windows MSVC 构建并运行 CTest 契约测试
+cmake -S . -B build/cmake -DDESKMATE_BUILD_WINDOWS_HOST=ON -DDESKMATE_BUILD_PLATFORM_TESTS=ON
+cmake --build build/cmake --parallel
+ctest --test-dir build/cmake --output-on-failure --no-tests=error
+
+# Rust 协议 / 传输 / C ABI 与 C++ facade 测试
+make -C ../.. test   # 或在仓库根目录执行 make test
 ```
 
-其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码及主机确定性 `serialNumber`/`description` 格式化，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消）、`TrackpadEngine` 物理触控/手势/120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`、虚拟屏匹配与物理屏模式修改保护、BT.709 Limited BGRA→NV12 转换、DisplayConfig 增量路径激活/复制拆分规划器（不主动激活未启用的物理显示器），`clipboardSyncEnabled` 配置持久化与 `ClipboardLoopGuard` / `SessionLink` 剪贴板防回环同步，以及 `WindowSnapback` 拔插窗口记忆归位规划与持久化，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
+其中 `deskmate-windows-contract-tests`（链接 `deskmate_standalone_cabi` 与 C++20 facade） 验证 `SendInput` 状态机（主键归属、拖拽、取消）、`TrackpadEngine` 物理触控/手势/120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`、虚拟屏匹配与物理屏模式修改保护、BT.709 Limited BGRA→NV12 转换、DisplayConfig 增量路径激活/复制拆分规划器（不主动激活未启用的物理显示器），`clipboardSyncEnabled` 配置持久化与 `ClipboardLoopGuard` / `SessionLink` 剪贴板防回环同步，以及 `WindowSnapback` 拔插窗口记忆归位规划与持久化，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
 
 ## v2.5.0 工作模式与能力边界
 

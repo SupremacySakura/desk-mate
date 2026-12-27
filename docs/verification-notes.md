@@ -339,3 +339,66 @@ host/device ROI）；`--luminance-csv` / `--luminance-json` 一律为
 | **代码已实现 / 自动化通过** | • **共享 C++20 核心**：`make test`（7 个测试程序 / 23 suites 通过，含 `0x1E` 就绪反馈、`0x1F` 键鼠共享控制与 `WorkMode::InputShare=5` 兼容协商）<br>• **桌面共享 Rust 核心**：`desktop-core` `115/115`（clippy 零警告、零外部 crate），覆盖就绪状态机、五态能力矩阵、三级恢复、资源生命周期保护、兼容链路选择、单一输入焦点、快捷键/穿屏路由、智能空闲/弱网/电量热压力策略与公平多设备调度<br>• **桌面 GPUI 业务与界面**：`desktop` `75/75`（`deskmate-app` 64/64、`deskmate-ui` 5/5，clippy 零警告），覆盖真实状态防伪、配置迁移/回滚、白名单脱敏报告、五模式统一命名、六组设置单项搜索、拓扑与快捷控制、分阶段监测与 7 类归因<br>• **跨平台公共层与移动端逻辑**：`run_platform_tests.sh` 通过（含 `aoa-hid-tests`、`input-share-tests`、`wire-compat-tests`）；Android Java 16 组逻辑测试全通过（`JDK 17 -Werror -Xlint:all` 零警告）；HarmonyOS ArkTS 同构测试与双图标生成器 `--check` 全通过<br>• **Gate 4A Phase 7 软件复测**：`make -C probes/gate4a clean && make -C probes/gate4a test` 通过（153 项 Python 单测 in 0.459s + C++ `--self-test` + 受跟踪基线校验 `PASS`）；`gate4a-bench --json /tmp/gate4a-v250-phase7.json` 显示 12/12 档载荷校验全通过、零丢帧、核心流水线无回归（`90hz-session-p-frame-40kib` 单次尾抖动 +2.4 μs，仍低于帧预算 1,234 倍） | 已通过（仅限本机自动化与内存软件基准） |
 | **待真机（严禁记为通过）** | • **四组合 AOA 2.0 HID 真机 H0–H4**：本机 USB 扫描仅见 2 个 Apple Hub（0 移动设备），Windows 构建机离线<br>• **P0 可靠性门禁（C03–C09、U01、H01–H05、R01–R05）**：8h 办公浸泡、100 次模式切换、20 次插拔 + 10 次休眠唤醒、双机 2h 并发、首次 60s / 有线 3s / 无线 5s 计时<br>• **P1 显示与光学门禁（T40 / P05）**：60/120Hz 有效输出帧率与丢帧率、1h 120Hz 浸泡（`NOT_EVALUATED`）、≥240 fps 光学相对光子延迟（`PENDING_HARDWARE_CAPTURE`）<br>• **P2 功耗对照（T40 / P06）**：`v2.4.0` vs `v2.5.0 智能均衡` vs `v2.5.0 节能` 双端分开计量（`PENDING_HARDWARE_POWER_METER`）<br>• **四端真机 UI / 截图 / 读屏与打包验收**：macOS/Windows 正式打包、Android APK、HarmonyOS `.hap` 与深浅色/窄屏/无障碍实机检查<br>• **既有 Schema 漂移**：`kMaxVideoFragments=255` vs `probes/gate4a/scripts/validate_records.py` 硬编码 `== 64` | **`待真机` / 暂不放行发版门禁** |
 | **可公开支持（当前对外口径）** | • **继续保留并支持 `v2.4.0` 既有四模式**（扩展副屏、镜像主屏、键盘与触控板、数位板，含既有 Vibe、双向音频、文本剪贴板、手写笔、升级与多设备能力）<br>• **暂不对外承诺/开放**：第五模式「键鼠共享」（`combination_verified` 保持 `false`，待四组合真机 H0–H4 通过后逐组合开放）、无线/蓝牙 HID（T37 预研表明公开 API 不满足原生全局控制）、任何光学延迟数值或功耗节省百分比（`-20%` / `-25%` 仅作待真机校准目标） | 仅限于已验证既有能力 |
+
+
+---
+
+## 5. Rust 单栈收口与旧 C++ 退役记录（2026-12-27）
+
+> 本节为 ADR-0012 Phase 5 完成后的最新状态；上文 v2.5.0 表格中的 `make test`（C++ 核心 7 程序）、`run_platform_tests.sh` 与 `gate4a` C++ 基准行描述的是**迁移期历史快照**，对应命令与 C++ 实现现已退役或替换（`probes/gate4a` 已标注历史探针，C++ bench 目标显式拒绝编译）。
+
+### 5.1 物理删除与构建收口
+- **删除目录**：`core/`、`apps/common/`、`apps/android-client/app/src/main/cpp/`（含 `client_engine.cpp/.hpp`、`jni_bridge.cpp`、`drawing_tablet_engine_test.cpp`、`video_decoder_rust.cpp` 及旧包装头）。
+- **删除 HarmonyOS 旧引擎与包装文件**：`device_engine.cpp/.hpp`、`harmony_performance_diagnostics.cpp/.hpp`、`video_decoder_rust.cpp`、`video_decoder.hpp`、`audio_player.hpp`、`fd_byte_io.hpp`、`mic_capturer.hpp`、`mic_capture_lifecycle.hpp`、`session_reconnect_policy.hpp`、`video_recovery_policy.hpp`，以及 `apps/harmonyos-client/tests/` 下 4 个依赖它们的 C++ 测试。`libdeskmate_device.so` 生产源码仅保留 `napi_init.cpp`。
+- **删除迁移期互操作进程**：`core/tests/rust_interop_peer.cpp` 与 `rust/crates/deskmate-protocol/tests/cpp_interop_tests.rs`。Rust 与旧 C++ 双向互操作已在迁移期实测通过，退役后转为 Rust 端对端互操作门禁（`session_interop_tests.rs`、`mobile_runtime_tests.rs`）。
+- **根构建**：根 `Makefile` 改为 `test-rust`（cargo workspace test）+ `test-cabi`（`tests/cpp/` 7 个测试链接 `libdeskmate_cabi.a`）+ `test-facade`（`cpp_facade_smoke`）；根 `CMakeLists.txt` 移除 `deskmate_protocol` / `apps/common` / `DESKMATE_BUILD_ANDROID_CLIENT`，保留 MSVC `/utf-8`、`DESKMATE_BUILD_WINDOWS_HOST` 与 `DESKMATE_BUILD_PLATFORM_TESTS`；Windows 契约测试在 `WIN32` 下注册 `add_test` 并链接 Win32 系统库。
+- **Windows MSVC 工具链与 C ABI 产物对齐**：新增 `rust/crates/deskmate-cabi/cpp/standalone.cmake`，在 MSVC 下强制 `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc` 并传入 `--target <msvc triple>`，产物固定输出到 `cabi-target/<triple>/release/deskmate_cabi.lib`；修复远程环境默认 `gnullvm` 工具链产出 `.a`、导致 MSVC 链接报 `LNK1181` 找不到 `.lib` 的问题。
+- **Windows 契约测试与虚拟屏实现修复**：
+  - 修复 `VirtualDisplayManagerTestAccess::use_driver` 裸指针借用栈上 `DriverHooks` 导致的析构悬空：改为 `VirtualDisplayManager` 通过 `std::optional<DriverHooks> owned_driver_hooks_` 持有副本，并在 2 处后置 `hooks.ensure_reuse_topology` 重赋值后再次同步。
+  - `test_monitor_layout_apply_result_semantics` 补充 `#ifndef _WIN32` 限定（原注释本就限定 non-Windows host）；`ensure_extended_topology_impl` 在 `target_id` 缺失时于查询显示配置前提前返回 `AmbiguousTarget`，拒绝误改任意虚拟屏。
+
+### 5.2 已实际执行的自动化与构建验证（全部实测通过）
+- **Rust 门禁**：`cargo fmt --all -- --check` 退出 0；`cargo clippy --locked --all-targets -- -D warnings` 退出 0；`cargo test --locked --workspace` 退出 0（32 个 test result ok 汇总，共 **221 passed / 0 failed**）；`armv7-linux-androideabi` clippy `-D warnings`（含 `lan_fec`/`lan_crypto` 精确 `cfg` 修复）退出 0。
+- **交叉 `cargo check --locked`**：`aarch64-unknown-linux-ohos`（protocol/transport/mobile-core/mobile-engine/ohos-ffi）、`aarch64-linux-android` 与 `x86_64-linux-android`（含 android-ffi）、`aarch64-apple-darwin` 与 `x86_64-apple-darwin`（`--workspace`）均退出 0。
+- **`desktop-core`**：clippy `-D warnings` 退出 0，`cargo test` **120 passed**。
+- **`make test`**：退出 0；`tests/cpp/` 7 个可执行测试（`update_tests`、`rust_cabi_test`、`protocol_extensions_tests`、`session_extensions_tests`、`session_handshake_tests`、`session_lifecycle_tests`、`lan_core_tests` 23 suites）与 `cpp_facade_smoke` 全部链接 Rust 静态库运行通过。Windows `contract_tests` 经根 CMake 在本机 macOS 构建并通过 `ctest --no-tests=error`（1/1 Passed）。
+- **macOS Host**：`make -C apps/macos-host test` 与 `app-test` 均退出 0（输出至 `dist/macos/桌伴副屏.app`）；CI 的 Windows libusb 源语法检查（改用 facade include）本机实测 0 退出。
+- **Android Java**：`apps/android-client/tests/run_java_tests.sh`（JDK 17 `-Werror -Xlint:all`）自动编译并运行全部 **20/20** `*Test.java` 通过（含 Step3a/Step3b、DrawingTablet、CanvasGesture、ClipboardSync）。
+- **HarmonyOS Python**：`apps/harmonyos-client/tests/` 下全部 **7 个** `run_*.py` 脚本逐个退出 0。
+- **Android 离线打包与验收**：默认 debug `package_apk.sh` 与 `SIGN_MODE=release package_apk.sh` 均退出 0；`dist/android/DeskMate-v2.4.0-android.apk`（含 `.sha256`）经协调者验收脚本验证：`arm64-v8a` 与 `x86_64` 各 1 个 `.so`、16 KiB ELF 对齐、**63 个 JNI 方法**、ZIP `zipalign -P 16` 与签名连续性全部通过。
+- **HarmonyOS unsigned HAP**：`scripts/build-mobile-rust.sh --target ohos --profile release --check` 通过（8 个导出符号 OK）；`hvigorw assembleHap ... buildMode=debug --no-daemon` 退出 0（本机 Node 24 下 release 模式 hvigor `fs.rmdir recursive` 兼容问题与代码无关）。产出 `entry/build/default/outputs/default/entry-default-unsigned.hap` 并归档至 `dist/harmonyos/DeskMate-v2.4.0-harmonyos-unsigned.hap`。HAP 内 `libs/arm64-v8a/libdeskmate_device.so` 的 `llvm-nm -D` 动态符号 6775 行中 `DeviceEngine` 计数为 **0**，导出 `dm_ohos_runtime_v1` / `dm_ohos_rt_*`，4 个 `LOAD` 段对齐均为 `0x4000`（16 KiB），`NEEDED` 仅为系统库与 `libc++_shared.so`。
+- **Windows 原生 MSVC 门禁闭环**：在 Windows 实机（`192.168.101.76`，VS 2022 Build Tools MSVC `cl.exe` + Ninja + `stable-x86_64-pc-windows-msvc`）从零干净目录按 CI 完全一致的参数（`-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_BUILD_TYPE=Release -DDESKMATE_BUILD_WINDOWS_HOST=ON -DDESKMATE_BUILD_PLATFORM_TESTS=ON`）构建，42 步全部通过；`ctest --output-on-failure --no-tests=error` 输出 **1/1 Passed（3.35s），100% tests passed**，退出码 0（修复迭代中另连续 10 轮增量 CTest 全绿）。
+- **Windows 删目录后正式远程重打包**：删除 `core/`、`apps/common/` 后最终重跑 `bash scripts/build-windows-remote.sh --verify` 退出码 0：MSVC 编译、GPUI release 链接、`wdi-bind.exe`、Inno Setup 安装器全部成功，`verify-gpui.ps1` 输出 `status=SMOKE_TEST_OK`。
+- **自检与卫生**：4 个 Python 自检（release-manifest Ed25519、cask 渲染、Android icons、HarmonyOS glyphs）全部退出 0；`git diff --check` 干净；`test ! -e core && test ! -e apps/common` 成立；根目录无任何 `.apk/.zip/.dmg/.hap/.exe/.app`。
+
+**四端最终产物与 SHA-256**（以下哈希均已核对本地 `.sha256` 文件一致）：
+
+| 平台 | 产物路径 | SHA-256 |
+| --- | --- | --- |
+| macOS Host | `dist/macos/桌伴副屏.app`（App Bundle 目录，已打包为下列 DMG / ZIP） | 不适用（目录产物） |
+| macOS Host | `dist/macos/DeskMate-v2.4.0-macos-arm64.dmg` | `615b725d880e893471b6e68225eb5e60067128bfbeb16bbba1f90b7e09446269` |
+| macOS Host | `dist/macos/DeskMate-v2.4.0-macos-arm64.zip` | `e7a845b66d7db7dff8c3794144648234b60912f3005a2b0534791ae578a29946` |
+| Windows Host | `dist/windows/DeskMate-v2.4.0-windows-x64-setup.exe` | `2273c0d22231668d8ab405508bf9c5a889ea837243cd212f23f59786745947dd` |
+| Windows Host | `dist/windows/DeskMate-v2.4.0-windows-x64.zip` | `e5213014257425b6505ea8adc77628b313e14d42114c20ecba055cace812db5d` |
+| Windows Host | `dist/windows/桌伴副屏.exe` | `799e379f798c4cc392352964c16cc3c6f9a01521e8401d14eb7843923273c19d` |
+| Android Client | `dist/android/DeskMate-v2.4.0-android.apk` | `b96a84b33089313eb82924de3f2073626b2c0e7bbe3356251cd66d2031fe341d` |
+| HarmonyOS Client | `dist/harmonyos/DeskMate-v2.4.0-harmonyos-signed.hap` | `25826561dbc2c4331b17a3cfb848b440a962259349f9f261c1753dc6590f8023` |
+| HarmonyOS Client | `dist/harmonyos/DeskMate-v2.4.0-harmonyos-unsigned.hap`（未签名归档） | `b82e0b4cd7752c85b5acd01e81e52551165987e5cd24adff8f8d916f8471df50` |
+
+HarmonyOS 签名使用 DevEco 自动调试签名材料（与设备安装包证书链指纹 `57f855f2187fff6f1098193a57e6aa06cfa0c41a74b6749586907daa6ef470fd` 一致）；仓库内 `apps/harmonyos-client/build-profile.json5` 保持 `"signingConfigs": []`，未提交个人签名配置。
+
+### 5.3 四端最终覆盖安装与在线实测（协调者已执行）
+
+- **macOS Host**：`make -C apps/macos-host dmg` 在删目录后重跑成功，`codesign --verify --deep --strict` 通过；覆盖安装到 `/Applications/桌伴副屏.app` 指向的真实路径（保留符号链接 `/Volumes/SupremacySSD/Applications/桌伴副屏.app`）。安装前二进制 `--smoke-test` 输出 `status=SMOKE_TEST_OK`；旧进程退出后新进程 PID `91268` 运行并监听 `TCP *:19820`；UDP `DM_DISCOVER_REQ_V2` 发往 `192.168.101.105:19822` 收到 `DM_DISCOVER_RESP_V2 {"v":2,"os":"mac","name":"shi-root的Mac Mini","fp":"d0923ee8d78e5f7f","port":19820}`（发往 `127.0.0.1` 因 `allow_loopback=false` 不响应属预期）。
+- **Windows Host**：新 Inno Setup 包以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 覆盖安装到 `E:\application\DeskMate\`（旧二进制已备份）；安装后 `E:\application\DeskMate\桌伴副屏.exe` SHA-256 与新编译产物完全一致（`799e379f…3c19d`）；新进程 PID `23196` 监听 `0.0.0.0:19820`；从 Mac 侧 `nc -z 192.168.101.76 19820` 成功，UDP `DM_DISCOVER_REQ_V2` 到 `192.168.101.76:19822` 收到 `DM_DISCOVER_RESP_V2 {"v":2,"os":"win","name":"PC-20261122RWRQ","fp":"23a00382d6bf27de","port":19820}`。
+- **Android Client**：`dist/android/DeskMate-v2.4.0-android.apk`（release 签名，versionCode `29` / `2.4.0`，仅 `arm64-v8a` + `x86_64`，16 KiB ELF 对齐、`zipalign -P 16`、63 个 JNI 符号与证书连续性均已验证）在 `emulator-5554` 上 `adb install -r` 覆盖安装成功，`am start -W` 冷启动 `Status: ok`，进程 PID `3028` 存活，`versionName=2.4.0`。模拟器处于 `10.0.2.x` NAT 隔离网段，界面显示“暂无可用电脑”符合网络隔离预期，未在模拟器上完成真实视频会话。
+- **HarmonyOS Client**：签名 HAP 在两台真机上 `hdc install -r` 覆盖安装成功，`bm dump` 确认版本 `2.4.0`（`1026000`）。
+  - **平板（`192.168.101.68:42425`）**：`aa start` 拉起成功（进程 `com.supremacy.deskmate` PID `64040` 存活）；局域网真实 WiFi 发现两台电脑（`shi-root的Mac Mini` `192.168.101.105:19820` 与 Windows `PC-20261122RWRQ` `192.168.101.76:19820`）；最终复查时平板正通过纯 Rust `MobileSessionRuntime` 与 Mac 保持 USB 直连会话运行中（界面显示“运行中”“断开连接”，`USB 直连 · 2800x1840@119.88`）。
+  - **手机（`192.168.101.83:33743`）**：本次最终签名包已覆盖安装成功，但远程 `aa start` 被系统拒绝（错误码 `10106102`：设备物理锁屏且开发者模式下无法自动解锁）。未绕过锁屏密码；手机端 Rust 会话需用户解锁屏幕后手动启动确认。本项仅代表本次最终包已安装未启动，不与此前迁移阶段旧包冷启动验证的历史记录混淆。
+
+### 5.4 仍未实测、不记为通过的体验与边界项
+
+- **硬件体验与长时浸泡门禁（保持 `PENDING_HARDWARE_CAPTURE` / `NOT_EVALUATED` 口径，不记为通过）**：HDR10 PQ 主观画质、120Hz LTPO 实机刷新率稳定性、M-Pencil/S-Pen 全压感曲线主观手感、≥240fps 光学相对延迟、1h/长时功耗与麦克风长时无欠载浸泡、四组合 AOA 2.0 HID 真机矩阵、8h 办公浸泡等 PRD P0/P1/P2 门禁均未执行。
+- **测试迁移口径**：原 C++ `protocol_tests` / `scheduling_tests` 内部类细粒度单测未逐条原样搬移，已由 Rust 协议/会话扩展测试、golden 测试与 `tests/cpp/` 会话级测试覆盖；原 4 个移动端 C++ 状态机测试对应覆盖已迁入 `deskmate-mobile-engine` 测试（见 5.1 与迁移报告），不声称“全部逐行等价迁移”。
+- **HarmonyOS 构建模式边界**：本机 Node 24 下 `hvigorw` `release` 模式会在 `BuildNativeWithNinja` 清理阶段报 `fs.rmdir recursive` 工具链兼容错误（非项目代码错误）；本次用 debug `assembleHap` 出包，且生产 CMake 链接的就是 `release/libdeskmate_ohos_ffi.a` 静态库，已核验产物 `.so` 与 16 KiB 对齐。
+- **Android 机型覆盖边界**：覆盖安装目前验证在 x86_64 模拟器（另有 armeabi-v7a 单架构 release APK 离线打包与签名验证记录），实体 Android 手机未在本次连接设备列表中做安装。

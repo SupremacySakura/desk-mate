@@ -87,7 +87,9 @@ pub enum TransportSelectionStatus {
         reason: String,
     },
     /// User enabled manual-only connect and has not chosen a transport explicitly.
-    AwaitingUserChoice { reason: String },
+    AwaitingUserChoice {
+        reason: String,
+    },
     /// Explicit user choice conflicts with availability, trust, switch, or mode constraints.
     /// User preference is NEVER silently reset.
     ExplicitChoiceConflict {
@@ -167,30 +169,24 @@ pub fn select_compatible_transport(req: &TransportSelectionRequest) -> Transport
             .then_with(|| a.link_id.cmp(&b.link_id))
     });
 
-    let active_healthy = compatible
-        .iter()
-        .find(|c| c.is_active_healthy)
-        .cloned();
+    let active_healthy = compatible.iter().find(|c| c.is_active_healthy).cloned();
 
     // Case 1: Explicit user choice overrides default priority when compatible.
     if let Some(requested) = req.explicit_user_choice {
-        let matching: Vec<&TransportCandidate> = compatible
-            .iter()
-            .filter(|c| c.kind == requested)
-            .collect();
+        let matching: Vec<&TransportCandidate> =
+            compatible.iter().filter(|c| c.kind == requested).collect();
 
         if matching.is_empty() {
-            let reason = if req.target_mode == WorkMode::InputShare
-                && requested != TransportKind::UsbAoa
-            {
-                TransportIncompatibilityReason::InputShareRequiresUsbAoa
-            } else {
-                rejected
-                    .iter()
-                    .find(|r| r.kind == requested)
-                    .map(|r| r.reason)
-                    .unwrap_or(TransportIncompatibilityReason::Unavailable)
-            };
+            let reason =
+                if req.target_mode == WorkMode::InputShare && requested != TransportKind::UsbAoa {
+                    TransportIncompatibilityReason::InputShareRequiresUsbAoa
+                } else {
+                    rejected
+                        .iter()
+                        .find(|r| r.kind == requested)
+                        .map(|r| r.reason)
+                        .unwrap_or(TransportIncompatibilityReason::Unavailable)
+                };
             let detail = format!(
                 "已保留你指定的{}偏好，但当前不可用于{}：{}",
                 transport_label(requested),
@@ -383,8 +379,7 @@ impl TransportSwitchImpact {
         from_mode: WorkMode,
         to_mode: WorkMode,
     ) -> Self {
-        let disables_usb_tethering =
-            from == TransportKind::UsbNet && to == TransportKind::UsbAoa;
+        let disables_usb_tethering = from == TransportKind::UsbNet && to == TransportKind::UsbAoa;
         let interrupts_video = (from != to && from_mode.is_video_mode())
             || (from_mode.is_video_mode() && !to_mode.is_video_mode());
         let requires_reauth = (from != to && to == TransportKind::UsbAoa)
@@ -401,11 +396,7 @@ impl TransportSwitchImpact {
             parts.push("切换后需要重新完成授权");
         }
         let summary = if parts.is_empty() {
-            format!(
-                "从{}切换至{}",
-                transport_label(from),
-                transport_label(to)
-            )
+            format!("从{}切换至{}", transport_label(from), transport_label(to))
         } else {
             parts.join("；")
         };
@@ -493,8 +484,12 @@ impl TransportSwitchTransaction {
         from_mode: WorkMode,
         to_mode: WorkMode,
     ) -> Self {
-        let impact =
-            TransportSwitchImpact::compute(previous_transport, target_transport, from_mode, to_mode);
+        let impact = TransportSwitchImpact::compute(
+            previous_transport,
+            target_transport,
+            from_mode,
+            to_mode,
+        );
         Self {
             previous_transport,
             previous_link_id: previous_link_id.into(),
@@ -765,7 +760,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(requested, TransportKind::UsbNet);
-                assert_eq!(reason, TransportIncompatibilityReason::InputShareRequiresUsbAoa);
+                assert_eq!(
+                    reason,
+                    TransportIncompatibilityReason::InputShareRequiresUsbAoa
+                );
                 assert!(preserves_user_preference);
             }
             other => panic!("expected ExplicitChoiceConflict, got {other:?}"),
@@ -808,7 +806,13 @@ mod tests {
             target_mode: WorkMode::ExtendedDisplay,
             explicit_user_choice: None,
             manual_connect_only: true,
-            candidates: vec![candidate(TransportKind::UsbNet, "rndis-1", false, false, false)],
+            candidates: vec![candidate(
+                TransportKind::UsbNet,
+                "rndis-1",
+                false,
+                false,
+                false,
+            )],
         };
         let res = select_compatible_transport(&req);
         assert!(matches!(

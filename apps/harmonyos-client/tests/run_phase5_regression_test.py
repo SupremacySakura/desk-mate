@@ -71,31 +71,79 @@ def main() -> int:
         "LAN bitrate must use parsed.lanBitrateKbps when available",
     )
 
-    # 5. OHAudio interrupt thread safety
-    mic_hpp = read("apps/harmonyos-client/entry/src/main/cpp/mic_capturer.hpp")
-    mic_cpp = read("apps/harmonyos-client/entry/src/main/cpp/mic_capturer.cpp")
-    check("std::atomic<bool> reset_accum_{false};" in mic_hpp, "MicCapturer must define atomic reset_accum_")
-    check("self->reset_accum_.store(true, std::memory_order_release);" in mic_cpp, "MicCapturer::OnInterruptEvent must signal reset_accum_")
-    check("self->reset_accum_.exchange(false, std::memory_order_acq_rel)" in mic_cpp, "MicCapturer::OnReadData must consume reset_accum_")
+    # 5. Legacy C++ media/io files retired; wrappers delegate unconditionally to Rust FFI
+    for retired in (
+        "apps/harmonyos-client/entry/src/main/cpp/fd_byte_io.cpp",
+        "apps/harmonyos-client/entry/src/main/cpp/audio_player.cpp",
+        "apps/harmonyos-client/entry/src/main/cpp/mic_capturer.cpp",
+        "apps/harmonyos-client/entry/src/main/cpp/video_decoder.cpp",
+        "apps/harmonyos-client/entry/src/main/cpp/fd_byte_io.hpp",
+        "apps/harmonyos-client/entry/src/main/cpp/audio_player.hpp",
+        "apps/harmonyos-client/entry/src/main/cpp/mic_capturer.hpp",
+        "apps/harmonyos-client/entry/src/main/cpp/device_engine.hpp",
+        "apps/harmonyos-client/entry/src/main/cpp/video_decoder.hpp",
+        "apps/harmonyos-client/entry/src/main/cpp/harmony_performance_diagnostics.cpp",
+    ):
+        check(not (ROOT / retired).exists(), f"Retired legacy file must be deleted: {retired}")
 
-    audio_cpp = read("apps/harmonyos-client/entry/src/main/cpp/audio_player.cpp")
-    check("self->ring_buffer_.request_reset();" in audio_cpp, "AudioPlayer::OnInterruptEvent must call request_reset()")
+    # 6. Production HarmonyOS session engine is pure Rust MobileSessionRuntime behind a thin NAPI bridge
+    cmake_txt = read("apps/harmonyos-client/entry/src/main/cpp/CMakeLists.txt")
+    for legacy_src in (
+        "device_engine.cpp",
+        "video_decoder_rust.cpp",
+        "harmony_performance_diagnostics.cpp",
+        "core/src/",
+        "apps/common/src/",
+        "${DESKMATE_CORE}",
+        "apps/common/include",
+    ):
+        check(legacy_src not in cmake_txt, f"Production OHOS CMake must not compile/link legacy C++ source or include: {legacy_src}")
+    check("napi_init.cpp" in cmake_txt and "DESKMATE_OHOS_RUST_ARCHIVE" in cmake_txt,
+          "Production OHOS CMake must link only the thin NAPI bridge with the Rust ohos-ffi static archive")
+    check("rust/crates/deskmate-ohos-ffi/include" in cmake_txt,
+          "Production OHOS CMake must include the Rust ohos-ffi runtime C header")
 
-    # 6. OHNativeWindow refcounted lease & decoder/wake_fd safety
-    vdec_hpp = read("apps/harmonyos-client/entry/src/main/cpp/video_decoder.hpp")
-    vdec_cpp = read("apps/harmonyos-client/entry/src/main/cpp/video_decoder.cpp")
-    check("window_mutex_" in vdec_hpp and "leased_window_" in vdec_hpp, "VideoDecoder must track leased_window_ under window_mutex_")
-    check("OH_NativeWindow_NativeObjectReference" in vdec_cpp and "OH_NativeWindow_NativeObjectUnreference" in vdec_cpp, "VideoDecoder must refcount OHNativeWindow")
-    check("input_ready_.emplace_front(index, buffer);" in vdec_cpp, "VideoDecoder::PushOne must return unused input buffer slot")
-    check("EnterWaitingForKeyframe" in vdec_cpp, "VideoDecoder::PushOne must re-enter waiting_for_keyframe on failed keyframe push")
+    napi_src = read("apps/harmonyos-client/entry/src/main/cpp/napi_init.cpp")
+    check("device_engine.hpp" not in napi_src and "deskmate/protocol.hpp" not in napi_src,
+          "Thin NAPI bridge must not include legacy C++ engine or core protocol headers")
+    for token in (
+        "dm_ohos_runtime_create",
+        "dm_ohos_runtime_destroy",
+        "dm_ohos_rt_start_usb",
+        "dm_ohos_rt_start_lan_json",
+        "dm_ohos_rt_set_surface",
+        "dm_ohos_rt_send_input",
+        "dm_ohos_rt_send_pen_input",
+        "dm_ohos_rt_set_clipboard_callback",
+        "dm_ohos_rt_snapshot_json",
+        "dm_ohos_rs_set_expected_frame_rate",
+    ):
+        check(token in napi_src, f"napi_init.cpp must wire thin bridge to Rust runtime C ABI: missing {token}")
 
-    eng_hpp = read("apps/harmonyos-client/entry/src/main/cpp/device_engine.hpp")
-    eng_cpp = read("apps/harmonyos-client/entry/src/main/cpp/device_engine.cpp")
-    check("window_ref_mutex_" in eng_hpp, "DeviceEngine must serialize OHNativeWindow refcount ops")
-    check("std::atomic<std::uint64_t> frames_received_{0};" in eng_hpp, "DeviceEngine::frames_received_ must be atomic")
-    check("OH_NativeWindow_NativeObjectReference" in eng_cpp and "OH_NativeWindow_NativeObjectUnreference" in eng_cpp, "DeviceEngine must refcount OHNativeWindow")
-    check("DeviceEngine::DeviceEngine()\n{\n    const int persistent_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);" in eng_cpp, "DeviceEngine must create persistent wake_fd_ in constructor")
-    check("decoder_stream_id_ = 0;" in eng_cpp, "DeviceEngine::EnsureDecoder must clear decoder_stream_id_ before reopening")
+    bridge_rs = read("rust/crates/deskmate-ohos-ffi/src/runtime_bridge.rs")
+    for token in (
+        "pub type OhosRuntime = MobileSessionRuntime<VideoDecoder, AudioPlayer, MicCapturer>",
+        "pub extern \"C\" fn dm_ohos_runtime_v1() -> *const MobileRuntimeApi",
+        "pub unsafe extern \"C\" fn dm_ohos_rt_start_usb",
+        "pub unsafe extern \"C\" fn dm_ohos_rt_start_lan_json",
+        "rt.build_session_config(base_device_config())",
+        "rt.start_lan_with_config(options, config)",
+    ):
+        check(token in bridge_rs, f"ohos-ffi runtime_bridge.rs missing production Rust runtime binding: {token}")
+
+    # Window lifetime safety now lives in the Rust VideoDecoder leased-window refs and runtime surface detach ack
+    vdec_rs = read("rust/crates/deskmate-ohos-ffi/src/video_decoder.rs")
+    check("OH_NativeWindow_NativeObjectReference" in vdec_rs and "OH_NativeWindow_NativeObjectUnreference" in vdec_rs,
+          "Rust VideoDecoder must retain and unreference OHNativeWindow")
+    runtime_rs = read("rust/crates/deskmate-mobile-engine/src/runtime.rs")
+    check("surface_ack_cv" in runtime_rs and "pub fn snapshot_json(&self) -> String" in runtime_rs,
+          "Rust MobileSessionRuntime must acknowledge surface detach and expose snapshot_json")
+    check("base.into_session_config()" in runtime_rs and "pub fn build_session_config(" in runtime_rs,
+          "Rust session config must derive limits from RuntimeDeviceConfigC::into_session_config")
+    runtime_abi_rs = read("rust/crates/deskmate-mobile-engine/src/runtime_abi.rs")
+    check("stage_timeout_ns: MOBILE_STAGE_TIMEOUT_NS" in runtime_abi_rs
+          and "initial_idr_timeout_ns: MOBILE_INITIAL_IDR_TIMEOUT_NS" in runtime_abi_rs,
+          "Rust session config must preserve 20s stage / 10s initial IDR timeouts")
 
     import subprocess
 

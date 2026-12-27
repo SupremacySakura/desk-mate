@@ -1,79 +1,77 @@
+SHELL := /bin/bash
+
 ifeq ($(origin CXX),default)
 CXX := clang++
 endif
-CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -Werror -Icore/include
-CPPFLAGS ?=
-LDFLAGS ?=
+CARGO ?= $(shell command -v cargo 2>/dev/null || echo "$(HOME)/.cargo/bin/cargo")
+PYTHON ?= python3
 
 BUILD_DIR := build
-LIB := $(BUILD_DIR)/libdeskmate-protocol.a
-PROTOCOL_TEST_BIN := $(BUILD_DIR)/deskmate-tests
-PROTOCOL_EXT_TEST_BIN := $(BUILD_DIR)/deskmate-protocol-ext-tests
-SESSION_HANDSHAKE_TEST_BIN := $(BUILD_DIR)/deskmate-session-handshake-tests
-SESSION_LIFECYCLE_TEST_BIN := $(BUILD_DIR)/deskmate-session-lifecycle-tests
-SESSION_EXT_TEST_BIN := $(BUILD_DIR)/deskmate-session-ext-tests
-SCHEDULING_TEST_BIN := $(BUILD_DIR)/deskmate-scheduling-tests
-LAN_TEST_BIN := $(BUILD_DIR)/deskmate-lan-core-tests
-TEST_BINS := $(PROTOCOL_TEST_BIN) $(PROTOCOL_EXT_TEST_BIN) $(SESSION_HANDSHAKE_TEST_BIN) $(SESSION_LIFECYCLE_TEST_BIN) $(SESSION_EXT_TEST_BIN) $(SCHEDULING_TEST_BIN) $(LAN_TEST_BIN)
+CPP_TEST_DIR := tests/cpp
+CABI_TARGET_DIR := rust/target
+CABI_ARCHIVE := $(CABI_TARGET_DIR)/release/libdeskmate_cabi.a
 
-LIB_SOURCES := $(wildcard core/src/*.cpp)
-TEST_SOURCES := $(wildcard core/tests/*.cpp)
-LIB_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(LIB_SOURCES))
-TEST_OBJECTS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(TEST_SOURCES))
-DEPS := $(LIB_OBJECTS:.o=.d) $(TEST_OBJECTS:.o=.d)
+CPPFLAGS_FACADE := -Irust/crates/deskmate-cabi/cpp/include -Irust/crates/deskmate-cabi/include -I$(CPP_TEST_DIR)
+CXXFLAGS_FACADE ?= -std=c++20 -Wall -Wextra -Wpedantic -Wno-deprecated-enum-enum-conversion
+ifeq ($(shell uname -s),Darwin)
+CABI_LDLIBS := -lpthread -ldl -lm
+else
+CABI_LDLIBS := -lpthread -ldl -lm
+endif
 
-.PHONY: all lib test clean
+CPP_TEST_NAMES := \
+	update_tests \
+	rust_cabi_test \
+	protocol_extensions_tests \
+	session_extensions_tests \
+	session_handshake_tests \
+	session_lifecycle_tests \
+	lan_core_tests
+CPP_TEST_BINS := $(addprefix $(BUILD_DIR)/cpp-tests/,$(CPP_TEST_NAMES))
+FACADE_SMOKE_BIN := $(BUILD_DIR)/cpp-tests/cpp_facade_smoke
+CABI_HEADERS := $(wildcard rust/crates/deskmate-cabi/include/*.h rust/crates/deskmate-cabi/cpp/include/deskmate/*.hpp rust/crates/deskmate-cabi/cpp/include/deskmate/*.h rust/crates/deskmate-cabi/cpp/include/deskmate/platform/*.hpp)
 
-all: $(LIB) $(TEST_BINS)
+.PHONY: all test test-rust test-cabi test-facade test-lint facade-lib clean help
 
-lib: $(LIB)
+all: test
 
-$(LIB): $(LIB_OBJECTS)
-	mkdir -p $(dir $@)
-	$(AR) rcs $@ $^
+help:
+	@printf '%s\n' \
+		'make test        Run Rust workspace tests and C++ C-ABI/facade tests' \
+		'make test-rust   Run cargo test on the Rust workspace' \
+		'make test-cabi   Build and run C ABI and session/protocol tests against libdeskmate_cabi.a' \
+		'make test-facade Build and run the zero-logic C++20 facade smoke test' \
+		'make test-lint   Run cargo fmt --check and clippy with -D warnings'
 
-$(PROTOCOL_TEST_BIN): $(BUILD_DIR)/core/tests/protocol_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+$(CABI_ARCHIVE):
+	$(CARGO) build --locked --manifest-path rust/Cargo.toml --release -p deskmate-cabi --features standalone-desktop --target-dir $(CABI_TARGET_DIR)
 
-$(PROTOCOL_EXT_TEST_BIN): $(BUILD_DIR)/core/tests/protocol_extensions_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+$(BUILD_DIR)/cpp-tests/%: $(CPP_TEST_DIR)/%.cpp $(CABI_HEADERS) $(CABI_ARCHIVE)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS_FACADE) $(CPPFLAGS_FACADE) $< $(CABI_ARCHIVE) $(CABI_LDLIBS) -o $@
 
-$(SESSION_HANDSHAKE_TEST_BIN): $(BUILD_DIR)/core/tests/session_handshake_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+$(FACADE_SMOKE_BIN): rust/crates/deskmate-cabi/tests/cpp_facade_smoke.cpp $(CABI_HEADERS) $(CABI_ARCHIVE)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS_FACADE) $(CPPFLAGS_FACADE) $< $(CABI_ARCHIVE) $(CABI_LDLIBS) -o $@
 
-$(SESSION_LIFECYCLE_TEST_BIN): $(BUILD_DIR)/core/tests/session_lifecycle_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+test-rust:
+	$(CARGO) test --locked --manifest-path rust/Cargo.toml --workspace
 
-$(SESSION_EXT_TEST_BIN): $(BUILD_DIR)/core/tests/session_extensions_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+test-cabi: $(CPP_TEST_BINS)
+	@set -euo pipefail; \
+	for bin in $(CPP_TEST_BINS); do \
+		printf '==> %s\n' "$$bin"; \
+		./"$$bin" testdata/golden; \
+	done
 
-$(SCHEDULING_TEST_BIN): $(BUILD_DIR)/core/tests/scheduling_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+test-facade: $(FACADE_SMOKE_BIN)
+	./$(FACADE_SMOKE_BIN)
 
-$(LAN_TEST_BIN): $(BUILD_DIR)/core/tests/lan_core_tests.o $(LIB)
-	mkdir -p $(dir $@)
-	$(CXX) $(LDFLAGS) $^ -o $@
+test-lint:
+	$(CARGO) fmt --manifest-path rust/Cargo.toml --all -- --check
+	$(CARGO) clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
-$(BUILD_DIR)/%.o: %.cpp
-	mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
-
-test: $(TEST_BINS)
-	./$(PROTOCOL_TEST_BIN) testdata/golden
-	./$(PROTOCOL_EXT_TEST_BIN)
-	./$(SESSION_HANDSHAKE_TEST_BIN)
-	./$(SESSION_LIFECYCLE_TEST_BIN)
-	./$(SESSION_EXT_TEST_BIN)
-	./$(SCHEDULING_TEST_BIN)
-	./$(LAN_TEST_BIN)
+test: test-rust test-cabi test-facade
 
 clean:
 	rm -rf $(BUILD_DIR)
-
--include $(DEPS)

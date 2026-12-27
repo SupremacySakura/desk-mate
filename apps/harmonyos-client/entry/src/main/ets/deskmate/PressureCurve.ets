@@ -1,3 +1,5 @@
+import { evalPressureCurveRust, isRustCoreAvailable } from './RustCoreBridge';
+
 export const PRESSURE_CURVE_STORAGE_KEY: string = 'deskMatePenPressureCurveConfig';
 export const PRESSURE_CURVE_SCHEMA_VERSION: number = 1;
 
@@ -260,6 +262,19 @@ export function solveCubicBezierTForX(x1: number, x2: number, targetX: number): 
   return 0.5 * (lo + hi);
 }
 
+function pressureCurveModeCode(mode: PressureCurveMode): number {
+  if (mode === 'soft') {
+    return 0;
+  }
+  if (mode === 'firm') {
+    return 2;
+  }
+  if (mode === 'custom') {
+    return 3;
+  }
+  return 1;
+}
+
 export class PressureCurve {
   private config: PressureCurveConfig;
   private lut: Float64Array;
@@ -316,6 +331,20 @@ export class PressureCurve {
     }
     if (this.config.mode === 'linear') {
       return x;
+    }
+    if (isRustCoreAvailable()) {
+      const rustVal: number | undefined = evalPressureCurveRust(
+        pressureCurveModeCode(this.config.mode),
+        1.0,
+        this.config.x1,
+        this.config.y1,
+        this.config.x2,
+        this.config.y2,
+        x
+      );
+      if (rustVal !== undefined) {
+        return rustVal;
+      }
     }
     const scaled: number = x * PRESSURE_CURVE_LUT_SEGMENTS;
     const idx: number = Math.min(PRESSURE_CURVE_LUT_SEGMENTS - 1, Math.max(0, Math.floor(scaled)));

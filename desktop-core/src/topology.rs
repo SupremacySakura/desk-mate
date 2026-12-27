@@ -295,7 +295,8 @@ fn snap_to_nearest_free_edge(
     let mut best_dist = f64::INFINITY;
     for (cx, cy) in candidates {
         if !overlaps_any(cx, cy, dw, dh, others) {
-            let d2 = (cx - candidate_x) * (cx - candidate_x) + (cy - candidate_y) * (cy - candidate_y);
+            let d2 =
+                (cx - candidate_x) * (cx - candidate_x) + (cy - candidate_y) * (cy - candidate_y);
             if d2 < best_dist {
                 best_dist = d2;
                 best = Some((cx, cy));
@@ -315,13 +316,26 @@ fn snap_to_nearest_free_edge(
             bb_max_y = bb_max_y.max(o.max_y());
         }
         let fallbacks = [
-            (bb_max_x, clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0)),
-            (bb_min_x - dw, clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0)),
-            (clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0), bb_max_y),
-            (clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0), bb_min_y - dh),
+            (
+                bb_max_x,
+                clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0),
+            ),
+            (
+                bb_min_x - dw,
+                clamp_val(candidate_y, bb_min_y - dh + 40.0, bb_max_y - 40.0),
+            ),
+            (
+                clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0),
+                bb_max_y,
+            ),
+            (
+                clamp_val(candidate_x, bb_min_x - dw + 40.0, bb_max_x - 40.0),
+                bb_min_y - dh,
+            ),
         ];
         for (cx, cy) in fallbacks {
-            let d2 = (cx - candidate_x) * (cx - candidate_x) + (cy - candidate_y) * (cy - candidate_y);
+            let d2 =
+                (cx - candidate_x) * (cx - candidate_x) + (cy - candidate_y) * (cy - candidate_y);
             if d2 < best_dist {
                 best_dist = d2;
                 best = Some((cx, cy));
@@ -335,7 +349,11 @@ fn snap_to_nearest_free_edge(
     }
 }
 
-fn resolve_any_overlaps(mut working: Vec<Item>, anchor_indices: &[usize], snap_tolerance: f64) -> Vec<Item> {
+fn resolve_any_overlaps(
+    mut working: Vec<Item>,
+    anchor_indices: &[usize],
+    snap_tolerance: f64,
+) -> Vec<Item> {
     for &anchor in anchor_indices {
         if anchor >= working.len() {
             continue;
@@ -343,8 +361,14 @@ fn resolve_any_overlaps(mut working: Vec<Item>, anchor_indices: &[usize], snap_t
         let fixed = others_except(&working, anchor);
         if let Some(cur) = working.get(anchor) {
             if overlaps_any(cur.x, cur.y, cur.width, cur.height, &fixed) {
-                let (nx, ny) =
-                    snap_to_nearest_free_edge(cur.x, cur.y, cur.width, cur.height, &fixed, snap_tolerance);
+                let (nx, ny) = snap_to_nearest_free_edge(
+                    cur.x,
+                    cur.y,
+                    cur.width,
+                    cur.height,
+                    &fixed,
+                    snap_tolerance,
+                );
                 if let Some(slot) = working.get_mut(anchor) {
                     slot.x = nx;
                     slot.y = ny;
@@ -359,8 +383,14 @@ fn resolve_any_overlaps(mut working: Vec<Item>, anchor_indices: &[usize], snap_t
         let fixed = others_except(&working, idx);
         if let Some(cur) = working.get(idx) {
             if overlaps_any(cur.x, cur.y, cur.width, cur.height, &fixed) {
-                let (nx, ny) =
-                    snap_to_nearest_free_edge(cur.x, cur.y, cur.width, cur.height, &fixed, snap_tolerance);
+                let (nx, ny) = snap_to_nearest_free_edge(
+                    cur.x,
+                    cur.y,
+                    cur.width,
+                    cur.height,
+                    &fixed,
+                    snap_tolerance,
+                );
                 if let Some(slot) = working.get_mut(idx) {
                     slot.x = nx;
                     slot.y = ny;
@@ -437,20 +467,40 @@ fn snap_dragged_internal(
             if dx < 0.0 {
                 let tx = dragged.x;
                 let ty = dragged.y + (dh - target.height) * 0.5;
-                (tx + target.width, target.y + (target.height - dh) * 0.5, tx, ty)
+                (
+                    tx + target.width,
+                    target.y + (target.height - dh) * 0.5,
+                    tx,
+                    ty,
+                )
             } else {
                 let dx_pos = target.x;
                 let dy_pos = target.y + (target.height - dh) * 0.5;
-                (dx_pos, dy_pos, dx_pos + dw, dragged.y + (dh - target.height) * 0.5)
+                (
+                    dx_pos,
+                    dy_pos,
+                    dx_pos + dw,
+                    dragged.y + (dh - target.height) * 0.5,
+                )
             }
         } else if dy < 0.0 {
             let tx = dragged.x + (dw - target.width) * 0.5;
             let ty = dragged.y;
-            (target.x + (target.width - dw) * 0.5, ty + target.height, tx, ty)
+            (
+                target.x + (target.width - dw) * 0.5,
+                ty + target.height,
+                tx,
+                ty,
+            )
         } else {
             let dx_pos = target.x + (target.width - dw) * 0.5;
             let dy_pos = target.y;
-            (dx_pos, dy_pos, dragged.x + (dw - target.width) * 0.5, dy_pos + dh)
+            (
+                dx_pos,
+                dy_pos,
+                dragged.x + (dw - target.width) * 0.5,
+                dy_pos + dh,
+            )
         };
 
         if let Some(d_slot) = result.get_mut(dragged_idx) {
@@ -695,10 +745,15 @@ fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
 
 fn find_anchor<'a>(fixed: &'a [Item], key: &[u8]) -> Option<&'a Item> {
     if key == b"primary" {
-        return fixed.iter().find(|d| d.is_primary).or_else(|| fixed.first());
+        return fixed
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| fixed.first());
     }
     if !key.is_empty() {
-        if let Some(exact) = fixed.iter().find(|d| !d.anchor_key.is_empty() && d.anchor_key == key)
+        if let Some(exact) = fixed
+            .iter()
+            .find(|d| !d.anchor_key.is_empty() && d.anchor_key == key)
         {
             return Some(exact);
         }
@@ -798,10 +853,7 @@ fn cardinal_fallback_origin(
             ((min_x + max_x - target_w) * 0.5).round(),
             (min_y - target_h).round(),
         ),
-        DM_TOPO_CARDINAL_BOTTOM => (
-            ((min_x + max_x - target_w) * 0.5).round(),
-            max_y.round(),
-        ),
+        DM_TOPO_CARDINAL_BOTTOM => (((min_x + max_x - target_w) * 0.5).round(), max_y.round()),
         _ => (
             max_x.round(),
             (primary.y + (primary.height - target_h) * 0.5).round(),
@@ -1017,8 +1069,7 @@ pub unsafe extern "C" fn dm_topology_snap_group(
     let raw = slice_from_raw(items, len);
     let ids = slice_from_raw(dragged_ids, dragged_len);
     let displays: Vec<Item> = raw.iter().map(|r| Item::from_ffi(r)).collect();
-    let (result, guides, is_swap) =
-        snap_group_internal(&displays, ids, delta_x, delta_y, snap_tol);
+    let (result, guides, is_swap) = snap_group_internal(&displays, ids, delta_x, delta_y, snap_tol);
     write_snap_outputs(
         &result,
         &guides,
@@ -1174,7 +1225,10 @@ pub unsafe extern "C" fn dm_topology_resolve_virtual_placements(
     let mut output = Vec::with_capacity(raw_reqs.len());
 
     for req in raw_reqs {
-        if !req.width.is_finite() || !req.height.is_finite() || req.width <= 0.0 || req.height <= 0.0
+        if !req.width.is_finite()
+            || !req.height.is_finite()
+            || req.width <= 0.0
+            || req.height <= 0.0
         {
             continue;
         }
@@ -1192,7 +1246,13 @@ pub unsafe extern "C" fn dm_topology_resolve_virtual_placements(
                 )
             }
         } else {
-            cardinal_fallback_origin(&placed, &primary, req.fallback_cardinal, req.width, req.height)
+            cardinal_fallback_origin(
+                &placed,
+                &primary,
+                req.fallback_cardinal,
+                req.width,
+                req.height,
+            )
         };
 
         let (final_x, final_y) = if !overlaps_any(cand_x, cand_y, req.width, req.height, &placed)
@@ -1297,7 +1357,8 @@ mod tests {
         let ext2 = mk_item(3, (4480.0, 100.0, 1400.0, 920.0), false, true, b"");
         let all = [p, ext1, ext2];
 
-        let vp = unsafe { dm_topology_compute_viewport(all.as_ptr(), all.len(), 368.0, 248.0, 20.0) };
+        let vp =
+            unsafe { dm_topology_compute_viewport(all.as_ptr(), all.len(), 368.0, 248.0, 20.0) };
         assert!(vp.scale > 0.0 && vp.scale < 1.0);
         assert!(vp.offset_x + (0.0 - vp.origin_x) * vp.scale >= 19.0);
         assert!(vp.offset_x + (5880.0 - vp.origin_x) * vp.scale <= 349.0);
@@ -1480,12 +1541,20 @@ mod tests {
         assert!((out[0].y - 477.0).abs() <= 1.0);
 
         // Secondary monitor anchor & fallback when unplugged.
-        let ext_mon = mk_item(2, (1728.0, 0.0, 2560.0, 1440.0), false, false, b"cg:100:200:300");
+        let ext_mon = mk_item(
+            2,
+            (1728.0, 0.0, 2560.0, 1440.0),
+            false,
+            false,
+            b"cg:100:200:300",
+        );
         let below_ext = mk_item(11, (2000.0, 1440.0, 1400.0, 900.0), false, true, b"");
         let triple = [primary, ext_mon, below_ext];
         let mut ext_cap = zero_placement();
         assert_eq!(
-            unsafe { dm_topology_capture_placement(triple.as_ptr(), triple.len(), 11, &mut ext_cap) },
+            unsafe {
+                dm_topology_capture_placement(triple.as_ptr(), triple.len(), 11, &mut ext_cap)
+            },
             1
         );
         assert_eq!(
@@ -1611,15 +1680,26 @@ mod tests {
         assert!((out[0].y - 320.0).abs() < 1e-6);
 
         // CCD key fallback when secondary monitor is unplugged.
-        let secondary = mk_item(3, (2560.0, 0.0, 1920.0, 1080.0), false, false, b"ccd:43690:0:202");
+        let secondary = mk_item(
+            3,
+            (2560.0, 0.0, 1920.0, 1080.0),
+            false,
+            false,
+            b"ccd:43690:0:202",
+        );
         let right_tablet = mk_item(2, (4480.0, 120.0, 1400.0, 920.0), false, true, b"");
         let triple = [primary, secondary, right_tablet];
         let mut sec_cap = zero_placement();
         assert_eq!(
-            unsafe { dm_topology_capture_placement(triple.as_ptr(), triple.len(), 2, &mut sec_cap) },
+            unsafe {
+                dm_topology_capture_placement(triple.as_ptr(), triple.len(), 2, &mut sec_cap)
+            },
             1
         );
-        assert_eq!(&sec_cap.anchor_key[..sec_cap.anchor_key_len], b"ccd:43690:0:202");
+        assert_eq!(
+            &sec_cap.anchor_key[..sec_cap.anchor_key_len],
+            b"ccd:43690:0:202"
+        );
         let sec_req = [DmPlacementRequest {
             id: 2,
             width: 1400.0,
@@ -1681,7 +1761,9 @@ mod tests {
         let vp = unsafe { dm_topology_compute_viewport(std::ptr::null(), 0, 0.0, 0.0, 20.0) };
         assert_eq!(vp.scale, 0.05);
         assert_eq!(
-            unsafe { dm_topology_normalize_primary_origin(std::ptr::null(), 0, std::ptr::null_mut(), 0) },
+            unsafe {
+                dm_topology_normalize_primary_origin(std::ptr::null(), 0, std::ptr::null_mut(), 0)
+            },
             0
         );
         assert_eq!(

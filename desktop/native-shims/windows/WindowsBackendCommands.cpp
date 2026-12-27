@@ -515,7 +515,8 @@ DmHostStatus dispatch_host_controller_command(
         mark_dirty();
         return DM_HOST_OK;
     }
-    if (std::strcmp(command_id, "lan.refresh_pairing") == 0) {
+    if (std::strcmp(command_id, "lan.refresh_pairing") == 0 ||
+        std::strcmp(command_id, "lan.refresh_pin") == 0) {
         controller.refresh_lan_pairing();
         mark_dirty();
         return DM_HOST_OK;

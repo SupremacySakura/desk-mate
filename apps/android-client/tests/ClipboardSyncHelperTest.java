@@ -13,7 +13,7 @@ public final class ClipboardSyncHelperTest {
     }
 
     public static void main(String[] args) {
-        // 1. FNV-1a 32-bit vectors aligned with core/tests/protocol_tests.cpp.
+        // 1. FNV-1a 32-bit vectors aligned with Rust deskmate-protocol golden/protocol tests (testdata/golden).
         check(ClipboardSyncHelper.fnv1a32Unsigned("") == 0x811C9DC5L,
             "FNV-1a empty string must equal 0x811C9DC5");
         check(ClipboardSyncHelper.fnv1a32Unsigned("Hi") == 0x67EB44BAL,

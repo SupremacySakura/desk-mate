@@ -881,6 +881,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deskmate-cabi"
+version = "0.1.0"
+dependencies = [
+ "deskmate-protocol",
+ "deskmate-transport",
+]
+
+[[package]]
 name = "deskmate-desktop"
 version = "0.1.0"
 dependencies = [
@@ -899,8 +907,20 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "deskmate-app",
+ "deskmate-cabi",
  "raw-window-handle",
  "tray-icon",
+]
+
+[[package]]
+name = "deskmate-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "deskmate-transport"
+version = "0.1.0"
+dependencies = [
+ "deskmate-protocol",
 ]
 
 [[package]]

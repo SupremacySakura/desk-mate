@@ -401,11 +401,18 @@ export struct HomeView {
     const activeOnline: boolean = this.linkState === 'connected' && !this.disconnected;
 
     if (activeOnline) {
-      const isLan: boolean = this.lanSessionActive || this.activeTransport.startsWith('lan');
+      const isLan: boolean =
+        this.lanSessionActive ||
+        this.activeTransport.startsWith('lan') ||
+        this.activeTransport.startsWith('usb_ip');
       const isUsbIp: boolean =
         this.lanIsUsbIp ||
         this.activeTransport === 'lan_usb_ip_udp_fec' ||
-        this.activeTransport === 'lan_usb_ip_tcp';
+        this.activeTransport === 'lan_usb_ip_tcp' ||
+        this.activeTransport === 'lan_usb_ip' ||
+        this.activeTransport === 'usb_ip' ||
+        this.activeTransport === 'usb_ip_udp_fec' ||
+        this.activeTransport === 'usb_ip_tcp';
       const rtt: number = isLan ? this.lanRttMs : this.linkRttMs;
       const rttLabel: string = rtt >= 0 ? ` · ${rtt.toFixed(1)}ms` : '';
       const fpsLabel: string = this.frameReady && this.fps > 0 ? ` · ${this.fps}Hz` : '';

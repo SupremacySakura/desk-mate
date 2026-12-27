@@ -443,6 +443,7 @@ class VirtualDisplayManager {
   std::unordered_map<std::uint64_t, DisplayPathAddress> borrowed_targets_;
   int mtt_managed_count_{0};
   VirtualDisplayCreateBackoff create_backoff_;
+  std::optional<DriverHooks> owned_driver_hooks_;
   const DriverHooks* driver_hooks_{nullptr};
 
   void ensure_keepalive_started_locked();

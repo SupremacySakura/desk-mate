@@ -27,3 +27,20 @@ target_link_libraries(deskmate-windows-contract-tests PRIVATE
     deskmate_windows_link
 )
 add_test(NAME deskmate-windows-contract-tests COMMAND deskmate-windows-contract-tests)
+
+target_compile_definitions(deskmate-windows-contract-tests PRIVATE
+    NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00
+)
+if(MSVC)
+    target_compile_options(deskmate-windows-contract-tests PRIVATE /utf-8 /EHsc)
+endif()
+if(WIN32)
+    target_link_libraries(deskmate-windows-contract-tests PRIVATE
+        dwmapi d3d10 d3d11 dxgi windowsapp d3dcompiler dxguid
+        mfplat mfreadwrite mfuuid wmcodecdspuuid
+        shcore shell32 advapi32 wtsapi32 winmm avrt winhttp
+        ws2_32 iphlpapi bcrypt ntdll userenv synchronization
+        imm32 windowscodecs ole32 oleaut32 user32 gdi32
+        setupapi cfgmgr32
+    )
+endif()

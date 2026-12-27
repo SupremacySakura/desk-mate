@@ -24,6 +24,8 @@ import java.util.Locale;
  * with Oink quiet-neutral + accent styling and zero bottom Tab bar.
  */
 final class HomeSection {
+    static final String TAG_HOME_SCROLL = "home_scroll";
+
     interface Callbacks {
         void onOpenDiagnostics();
         void onOpenLanManualConnect();
@@ -164,6 +166,7 @@ final class HomeSection {
 
         // 2. Scrollable Computer Grid / List (never fillViewport-stretched!)
         final ScrollView scroll = new ScrollView(activity);
+        scroll.setTag(TAG_HOME_SCROLL);
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
 

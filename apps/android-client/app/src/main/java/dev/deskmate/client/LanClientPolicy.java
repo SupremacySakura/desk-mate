@@ -993,12 +993,15 @@ final class LanClientPolicy {
     static boolean isUsbTransport(String transport) {
         return "lan_usb_ip_udp_fec".equals(transport)
             || "lan_usb_ip_tcp".equals(transport)
+            || "lan_usb_ip".equals(transport)
             || "usb_ip_udp_fec".equals(transport)
-            || "usb_ip_tcp".equals(transport);
+            || "usb_ip_tcp".equals(transport)
+            || "usb_ip".equals(transport);
     }
 
     static boolean isLanTransport(String transport) {
-        return "lan_udp".equals(transport)
+        return "lan".equals(transport)
+            || "lan_udp".equals(transport)
             || "lan_udp_fec".equals(transport)
             || "lan_tcp".equals(transport)
             || isUsbTransport(transport);
@@ -1041,11 +1044,17 @@ final class LanClientPolicy {
         if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
             return "USB 共享网络 (TCP)";
         }
+        if ("lan_usb_ip".equals(transport) || "usb_ip".equals(transport)) {
+            return "USB 共享网络";
+        }
         if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
             return "局域网 UDP+FEC";
         }
         if ("lan_tcp".equals(transport)) {
             return "局域网 TCP";
+        }
+        if ("lan".equals(transport)) {
+            return "局域网";
         }
         if ("lan_connecting".equals(transport)) {
             return "局域网连接中";
@@ -1063,11 +1072,17 @@ final class LanClientPolicy {
         if ("lan_usb_ip_tcp".equals(transport) || "usb_ip_tcp".equals(transport)) {
             return "USB-IP TCP";
         }
+        if ("lan_usb_ip".equals(transport) || "usb_ip".equals(transport)) {
+            return "USB-IP";
+        }
         if ("lan_udp".equals(transport) || "lan_udp_fec".equals(transport)) {
             return "Wi-Fi UDP";
         }
         if ("lan_tcp".equals(transport)) {
             return "Wi-Fi TCP";
+        }
+        if ("lan".equals(transport)) {
+            return "Wi-Fi";
         }
         if ("lan_connecting".equals(transport)) {
             return "Wi-Fi 连接中";

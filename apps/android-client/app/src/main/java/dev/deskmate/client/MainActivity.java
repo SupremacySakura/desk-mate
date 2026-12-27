@@ -179,8 +179,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private final List<LanClientPolicy.LanHostEntry> lanUdpHosts = new ArrayList<>();
     private final List<LanClientPolicy.LanHostEntry> lanTrustedHosts = new ArrayList<>();
     private List<LanClientPolicy.LanHostEntry> mergedLanHosts = new ArrayList<>();
+    private static final int MIC_SAMPLE_RATE_HZ = 48000;
+    private static final int MIC_CHANNELS = 1;
     private final BackgroundAudioKeeper backgroundAudioKeeper = new BackgroundAudioKeeper();
-    private final MicCapturer micCapturer = new MicCapturer();
     private final MicSessionGate micGate = new MicSessionGate();
     private MicSessionGate.PermissionToken pendingMicPermissionToken = null;
     private boolean micActive = false;
@@ -465,7 +466,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         updateMirrorPrefix = UpdatePolicy.normalizeMirrorPrefix(
             prefs.getString(UpdatePolicy.PREF_MIRROR_PREFIX, ""));
         UiModels.setReduceMotion(reduceMotion);
-        micCapturer.setNoiseSuppressionEnabled(micNoiseSuppression);
         vibeSettings = VibeCodingStore.load(this);
         applyUsbAutoLaunchComponentState(usbAutoLaunch);
         trackpadSpeed = UiModels.normalizeTrackpadSpeed(
@@ -694,8 +694,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         return;
                     }
                     micMuted = muted;
-                    micCapturer.setMuted(muted);
                     if (nativeHandle != 0L) {
+                        NativeBridge.setNativeMicLocalMuted(nativeHandle, muted);
                         NativeBridge.setMicMuted(nativeHandle, muted);
                     }
                 }
@@ -718,7 +718,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
                 @Override
                 public float getVibeLiveRmsLevel() {
-                    return vibeMicStandbyActive ? micCapturer.getRmsLevel() : 0f;
+                    if (!vibeMicStandbyActive || nativeHandle == 0L) {
+                        return 0f;
+                    }
+                    return NativeBridge.getNativeMicRmsLevel(nativeHandle);
                 }
             });
         keyboardTrackpadView.setVibeSettings(vibeSettings);
@@ -1276,7 +1279,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (calm || !autoReconnect) {
                 clearKeyboardReconnectState();
                 sendReleaseAllAndCancel();
-                navigate(UiModels.Page.HOME);
+                navigate(UiModels.Page.HOME, false);
                 if ("peer_disconnected".equals(nextSnapshot.message)) {
                     showToast("电脑端已主动断开连接");
                 }
@@ -2224,7 +2227,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (page == UiModels.Page.DRAWING_TABLET && drawingTabletView != null) {
                 drawingTabletView.onDeactivated();
             }
-            navigate(UiModels.Page.HOME);
+            navigate(UiModels.Page.HOME, false);
         }
     }
 
@@ -2320,7 +2323,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     if ("peer_disconnected".equals(engine.failure) || !autoReconnect) {
                         clearKeyboardReconnectState();
                         sendReleaseAllAndCancel();
-                        navigate(UiModels.Page.HOME);
+                        navigate(UiModels.Page.HOME, false);
                         if ("peer_disconnected".equals(engine.failure)) {
                             showToast("电脑端已主动断开连接");
                         }
@@ -2413,7 +2416,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         sendReleaseAllAndCancel();
                     }
                     syncTouchCapture();
-                    navigate(UiModels.Page.HOME);
+                    navigate(UiModels.Page.HOME, false);
                     return;
                 }
                 syncTouchCapture();
@@ -2489,7 +2492,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     frameReady = false;
                     applyWindowPreferredRefreshRate(0.0f);
                     syncTouchCapture();
-                    navigate(UiModels.Page.HOME);
+                    navigate(UiModels.Page.HOME, false);
                     return;
                 }
                 if (!activityResumed || !surfaceAttached || sessionPaused) {
@@ -2516,7 +2519,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         resetDisplayStallWatchdog();
                         frameReady = false;
                         applyWindowPreferredRefreshRate(0.0f);
-                        navigate(UiModels.Page.HOME);
+                        navigate(UiModels.Page.HOME, false);
                         return;
                     }
                 } else {
@@ -2559,7 +2562,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                                 frameReady = false;
                                 applyWindowPreferredRefreshRate(0.0f);
                                 syncTouchCapture();
-                                navigate(UiModels.Page.HOME);
+                                navigate(UiModels.Page.HOME, false);
                                 return;
                             }
                             displayAutoReconnectAttempted = true;
@@ -2580,7 +2583,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                             frameReady = false;
                             applyWindowPreferredRefreshRate(0.0f);
                             syncTouchCapture();
-                            navigate(UiModels.Page.HOME);
+                            navigate(UiModels.Page.HOME, false);
                             return;
                         }
                     }
@@ -2616,7 +2619,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     }
                     sendReleaseAllAndCancel();
                 }
-                navigate(UiModels.Page.HOME);
+                navigate(UiModels.Page.HOME, false);
                 return;
             }
         }
@@ -2852,6 +2855,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private void navigate(UiModels.Page target) {
+        navigate(target, true);
+    }
+
+    private void navigate(UiModels.Page target, boolean animate) {
+        final UiModels.Page previousPage = page;
         final boolean leavingDisplay = (page == UiModels.Page.DISPLAY && target != UiModels.Page.DISPLAY);
         final boolean leavingKeyboard = (page == UiModels.Page.KEYBOARD && target != UiModels.Page.KEYBOARD);
         final boolean enteringKeyboard = (page != UiModels.Page.KEYBOARD && target == UiModels.Page.KEYBOARD);
@@ -2930,8 +2938,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         renderAll();
         applyChromeInsets();
         applyDisplayViewport();
-        if (shellPageSwap && !reduceMotion && pageHost != null) {
+        if (animate && previousPage != target && shellPageSwap && !reduceMotion && pageHost != null) {
             UiModels.animateCardSwap(pageHost);
+        } else if (pageHost != null) {
+            pageHost.animate().cancel();
+            pageHost.setAlpha(1f);
+            pageHost.setScaleX(1f);
+            pageHost.setScaleY(1f);
         }
         if (leavingDisplay || leavingKeyboard || leavingTablet) {
             handler.removeCallbacks(refreshTick);
@@ -3483,6 +3496,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final String structureKey = palette.dark + "|" + palette.accent + "|" + wide + "|" + page.name()
             + "|" + effectiveLinkState().name() + "|" + activeTransportTag()
             + "|" + frameReady + "|" + isDisconnected()
+            + "|" + (engine != null && engine.failure != null ? engine.failure : "")
             + "|" + hostSupportsMirrorDisplay + "|" + hostSupportsStylusPen
             + "|" + currentWorkMode + "|" + modesGridLayout
             + "|" + modeOrderController.serialize()
@@ -3552,10 +3566,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (pageHost == null) {
             return;
         }
+        int savedHomeScrollY = 0;
         int savedNavScrollY = 0;
         int savedRightScrollY = 0;
         int savedPhoneScrollY = 0;
-        if (page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT) {
+        if (page == UiModels.Page.HOME) {
+            final View homeScrollView = pageHost.findViewWithTag(HomeSection.TAG_HOME_SCROLL);
+            if (homeScrollView instanceof ScrollView) {
+                savedHomeScrollY = homeScrollView.getScrollY();
+            }
+        } else if (page == UiModels.Page.SETTINGS || page == UiModels.Page.ABOUT) {
             final View navView = pageHost.findViewWithTag(SettingsSection.TAG_TABLET_NAV_SCROLL);
             if (navView instanceof ScrollView) {
                 savedNavScrollY = navView.getScrollY();
@@ -3580,6 +3600,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 this, palette, wide, buildPcListState(), homeCallbacks());
             pageHost.addView(homeView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            final int restoreHomeY = savedHomeScrollY;
+            if (restoreHomeY > 0) {
+                homeView.post(() -> {
+                    final View v = homeView.findViewWithTag(HomeSection.TAG_HOME_SCROLL);
+                    if (v instanceof ScrollView) v.scrollTo(0, restoreHomeY);
+                });
+            }
         } else if (page == UiModels.Page.PC_MODES) {
             final ScrollView scroll = new ScrollView(this);
             scroll.setFillViewport(true);
@@ -3703,17 +3730,24 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     : LanClientPolicy.formatTransportLabel(lanActiveTransport))
                 : "USB 直连通道";
             final boolean isLanConnecting = isLan && (lanConnecting || "lan_connecting".equals(lanActiveTransport));
+            final boolean usbSessionDisconnected = !isLan && isDisconnected();
+            final boolean usbSessionFailed = usbSessionDisconnected
+                && (link.state == AccessoryLink.State.ERROR
+                    || (engine != null && engine.failure != null && !engine.failure.isEmpty()));
             final String statusLine = frameReady
                 ? ("已就绪" + fpsStr + rttStr)
                 : (isLan
                     ? (isLanConnecting
                         ? "正在连接…"
                         : (activeIsUsbIp ? "USB 共享网络已连接 · 协商中" : "局域网已连接 · 协商中"))
-                    : "USB 已连接 · 准备中");
+                    : (usbSessionDisconnected
+                        ? (usbSessionFailed ? "连接异常 · 点击重连" : "会话已断开 · 点击重连")
+                        : "USB 已连接 · 准备中"));
             state.pcs.add(new HomeSection.PcCardItem(
                 host.id, host.name, host.os, isLan ? "lan" : "usb",
                 isLan ? lanTargetIp : "", isLan ? lanTargetPort : 0,
-                isLan ? lanTargetFingerprint : "", true, true, true,
+                isLan ? lanTargetFingerprint : "",
+                !usbSessionDisconnected, true, !usbSessionDisconnected,
                 addrLine, statusLine, false, activeIsUsbIp));
             seenKeys.add(host.id.toLowerCase(Locale.US));
             if (isLan && !lanTargetIp.isEmpty()) {
@@ -4200,6 +4234,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onOpenPcModes(HomeSection.PcCardItem pc) {
                 selectedPcNameForModes = pc.name;
                 if (pc.activeSession) {
+                    if (isDisconnected()) {
+                        triggerReconnect();
+                        return;
+                    }
                     navigate(UiModels.Page.PC_MODES);
                     return;
                 }
@@ -4302,6 +4340,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 final String targetMode =
                     DefaultConnectModePolicy.recommendedQuickAction(isPhone, effectiveLast);
                 if (pc.activeSession) {
+                    if (isDisconnected()) {
+                        triggerReconnect();
+                        return;
+                    }
                     if (isPhone || targetMode.isEmpty()) {
                         navigate(UiModels.Page.PC_MODES);
                         return;
@@ -4592,11 +4634,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onToggleMicNoiseSuppression(boolean enabled) {
                 micNoiseSuppression = enabled;
                 prefs.edit().putBoolean(KEY_MIC_NOISE_SUPPRESSION, enabled).apply();
-                micCapturer.setNoiseSuppressionEnabled(enabled);
-                if (micActive && nativeHandle != 0L) {
-                    final int flags = 0x01
-                        | ((micNoiseSuppression && micCapturer.isAecNsEnabled()) ? 0x02 : 0x00);
-                    NativeBridge.sendMicControl(nativeHandle, 5, flags, 48000, 1);
+                if (nativeHandle != 0L) {
+                    NativeBridge.setNativeMicAecEnabled(nativeHandle, enabled);
+                    if (micActive) {
+                        final int flags = 0x01
+                            | ((micNoiseSuppression
+                                && NativeBridge.isNativeMicAecNsEnabled(nativeHandle))
+                                    ? 0x02 : 0x00);
+                        NativeBridge.sendMicControl(nativeHandle, 5, flags, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
+                    }
                 }
             }
 
@@ -5358,11 +5404,34 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         getWindow().setAttributes(params);
     }
 
+    private boolean isLocalMicCapturerRunning() {
+        return nativeHandle != 0L && NativeBridge.isNativeMicRunning(nativeHandle);
+    }
+
     private void syncMicStateFromEngine(UiModels.EngineSnapshot snap) {
         if (snap == null) {
             return;
         }
         final boolean streaming = "streaming".equals(snap.session);
+        if (nativeHandle != 0L && NativeBridge.nativeMicNeedsReopen(nativeHandle)) {
+            if (vibeMicStandbyActive) {
+                vibeMicStandbyActive = false;
+                vibeMicStandbyStartedAtMs = 0L;
+                vibeMicStartFailed = true;
+                micMuted = true;
+                NativeBridge.stopNativeMicCapture(nativeHandle);
+                NativeBridge.requestMicHotStandby(nativeHandle, false);
+                showToast("手机麦克风采集异常，已切换为仅发听写热键");
+                updateKeyboardViewState();
+                return;
+            } else if (micActive) {
+                stopLocalMicCapture(true);
+                updateDisplayHudState();
+                lastStructureKey = "";
+                showToast("麦克风采集异常，已停止录音");
+                return;
+            }
+        }
         if (vibeMicStandbyActive) {
             if (snap.micDriverUnavailable) {
                 stopVibeMicStandby();
@@ -5400,7 +5469,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             snap.micRequested, snap.micRemoteMuted, snap.micControlSeq);
         if (res.action == MicSessionGate.HostAction.STOP_AND_CLEAR) {
             pendingMicPermissionToken = null;
-            if (micActive || micCapturer.isRunning()) {
+            if (micActive || isLocalMicCapturerRunning()) {
                 stopLocalMicCapture(false);
                 updateDisplayHudState();
                 lastStructureKey = "";
@@ -5409,7 +5478,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         } else if (res.action == MicSessionGate.HostAction.REJECT_BACKGROUND_START) {
             pendingMicPermissionToken = null;
-            if (micActive || micCapturer.isRunning()) {
+            if (micActive || isLocalMicCapturerRunning()) {
                 stopLocalMicCapture(true);
                 updateDisplayHudState();
                 lastStructureKey = "";
@@ -5419,7 +5488,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         } else if (res.action == MicSessionGate.HostAction.UPDATE_MUTE) {
             micMuted = res.remoteMuted;
-            micCapturer.setMuted(micMuted);
+            if (nativeHandle != 0L) {
+                NativeBridge.setNativeMicLocalMuted(nativeHandle, micMuted);
+            }
             micGate.setLocalMuted(micMuted);
             updateDisplayHudState();
         } else if (res.action == MicSessionGate.HostAction.START_OR_REQUEST_PERMISSION) {
@@ -5460,31 +5531,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         NativeBridge.setMicCaptureGate(nativeHandle, true, sessionGen, hostRequestGen);
-        final boolean startedOk = micCapturer.start((generation, pcm, len, sampleRate, channels) -> {
-            final long handle = nativeHandle;
-            final boolean accepted = handle != 0L
-                && NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
-            if (!accepted) {
-                handler.post(() -> {
-                    if (micCapturer.isLatestSession(generation) && (micCapturer.isRunning() || micActive)) {
-                        stopLocalMicCapture(false);
-                        updateDisplayHudState();
-                        lastStructureKey = "";
-                    }
-                });
-            }
-        }, (generation, errorCode, reason) -> handler.post(() -> {
-            if (micCapturer.isLatestSession(generation) && micActive) {
-                stopLocalMicCapture(true);
-                updateDisplayHudState();
-                lastStructureKey = "";
-                showToast("麦克风采集异常，已停止录音");
-            }
-        }));
+        final boolean startedOk = NativeBridge.startNativeMicCapture(
+            nativeHandle, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS,
+            micNoiseSuppression, initialMuted);
         if (!startedOk) {
             NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             micGate.onCaptureStopped();
-            NativeBridge.sendMicControl(nativeHandle, 5, 0x04, 48000, 1);
+            NativeBridge.sendMicControl(nativeHandle, 5, 0x04, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
             showToast("麦克风启动失败，请检查系统录音权限");
             return;
         }
@@ -5500,23 +5553,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         micActive = true;
         micMuted = initialMuted;
-        micCapturer.setMuted(micMuted);
+        NativeBridge.setNativeMicLocalMuted(nativeHandle, micMuted);
         micGate.onCaptureStarted(sessionGen, hostRequestGen, initialMuted);
-        final int flags = 0x01 | ((micNoiseSuppression && micCapturer.isAecNsEnabled()) ? 0x02 : 0x00);
-        NativeBridge.sendMicControl(nativeHandle, 5, flags, 48000, 1);
+        final boolean aecActive = NativeBridge.isNativeMicAecNsEnabled(nativeHandle);
+        final int flags = 0x01 | ((micNoiseSuppression && aecActive) ? 0x02 : 0x00);
+        NativeBridge.sendMicControl(nativeHandle, 5, flags, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
         updateDisplayHudState();
         lastStructureKey = "";
     }
 
     private void stopLocalMicCapture(boolean notifyHostStopped) {
-        micCapturer.stop();
+        if (nativeHandle != 0L) {
+            NativeBridge.stopNativeMicCapture(nativeHandle);
+        }
         micActive = false;
         micMuted = false;
         micGate.onCaptureStopped();
         if (nativeHandle != 0L) {
             NativeBridge.setMicCaptureGate(nativeHandle, false, 0L, 0L);
             if (notifyHostStopped) {
-                NativeBridge.sendMicControl(nativeHandle, 5, 0x00, 48000, 1);
+                NativeBridge.sendMicControl(nativeHandle, 5, 0x00, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
             }
         }
     }
@@ -5526,9 +5582,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         micMuted = !micMuted;
-        micCapturer.setMuted(micMuted);
+        NativeBridge.setNativeMicLocalMuted(nativeHandle, micMuted);
         micGate.setLocalMuted(micMuted);
-        NativeBridge.sendMicControl(nativeHandle, micMuted ? 3 : 4, 0x01, 48000, 1);
+        NativeBridge.sendMicControl(nativeHandle, micMuted ? 3 : 4, 0x01, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS);
         updateDisplayHudState();
     }
 
@@ -5560,28 +5616,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         // Stop any conflicting host-initiated capture before entering Vibe hot-standby.
-        if (micActive || micCapturer.isRunning()) {
+        if (micActive || isLocalMicCapturerRunning()) {
             stopLocalMicCapture(false);
         }
-        micCapturer.setMuted(true);
-        final boolean startedOk = micCapturer.start((generation, pcm, len, sampleRate, channels) -> {
-            final long handle = nativeHandle;
-            if (handle != 0L && vibeMicStandbyActive) {
-                NativeBridge.sendUplinkMicPcm(handle, pcm, len, sampleRate, channels, 0x0001);
-            }
-        }, (generation, errorCode, reason) -> handler.post(() -> {
-            if (micCapturer.isLatestSession(generation) && vibeMicStandbyActive) {
-                vibeMicStandbyActive = false;
-                vibeMicStandbyStartedAtMs = 0L;
-                vibeMicStartFailed = true;
-                micMuted = true;
-                if (nativeHandle != 0L) {
-                    NativeBridge.requestMicHotStandby(nativeHandle, false);
-                }
-                showToast("手机麦克风采集异常，已切换为仅发听写热键");
-                updateKeyboardViewState();
-            }
-        }));
+        final boolean startedOk = NativeBridge.startNativeMicCapture(
+            nativeHandle, MIC_SAMPLE_RATE_HZ, MIC_CHANNELS,
+            micNoiseSuppression, true);
         if (!startedOk) {
             vibeMicStartFailed = true;
             showToast("手机麦克风启动失败，已切换为仅发听写热键");
@@ -5590,7 +5630,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final boolean nativeOk = NativeBridge.requestMicHotStandby(nativeHandle, true);
         if (!nativeOk) {
             vibeMicStartFailed = true;
-            micCapturer.stop();
+            NativeBridge.stopNativeMicCapture(nativeHandle);
             return;
         }
         vibeMicStartFailed = false;
@@ -5605,12 +5645,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         vibeMicStandbyActive = false;
         vibeMicStandbyStartedAtMs = 0L;
         if (wasActive) {
-            micCapturer.setMuted(true);
-            micCapturer.stop();
-            micMuted = true;
             if (nativeHandle != 0L) {
+                NativeBridge.setNativeMicLocalMuted(nativeHandle, true);
+                NativeBridge.stopNativeMicCapture(nativeHandle);
                 NativeBridge.requestMicHotStandby(nativeHandle, false);
             }
+            micMuted = true;
         }
     }
 
@@ -5664,7 +5704,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 showToast("未授予麦克风权限，无法开启平板麦克风");
                 updateDisplayHudState();
             } else {
-                if (micActive || micCapturer.isRunning()) {
+                if (micActive || isLocalMicCapturerRunning()) {
                     stopLocalMicCapture(false);
                     updateDisplayHudState();
                 }

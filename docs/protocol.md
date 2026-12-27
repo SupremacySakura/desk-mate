@@ -1,6 +1,6 @@
 # DeskMate 协议与共享核心规范
 
-DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的有线 Extended Display、系统音频路由与反向输入项目。本文档描述共享 C++20 核心（`core/`）的 V1 线缆格式、Session 状态机与调度契约。
+DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的有线 Extended Display、系统音频路由与反向输入项目。本文档描述四端统一 Rust 核心 `deskmate-protocol` / `deskmate-transport`（`rust/crates/`，替代已退役删除的 C++ `core/` 与 `apps/common/`）实现的 V1 线缆格式、Session 状态机与调度契约；线值与历史 Golden Vectors 保持字节级兼容。
 
 ## 当前范围
 
@@ -78,16 +78,16 @@ make clean
 ## 目录
 
 ```text
-core/include/deskmate/
-  protocol.hpp          线上类型、头部/包/控制载荷编码与基础校验
-  message_stream.hpp    流式包解码、视频重组与协议事件
-  session.hpp           Host/Device 握手、能力协商、公开状态与边界结果
-  scheduler.hpp         控制/视频优先发送、GOP 边界丢弃与恢复请求
-  clock.hpp             单调时钟接缝、SteadyClock 与测试用 ManualClock
-  byte_io.hpp           Session/调度器可复用的字节 I/O 接缝
-core/src/               共享核心实现
-core/tests/             无框架协议、Host/Device Session 与调度契约测试
-testdata/golden/        独立于 C++ 编码器生成的合法/非法线上字节
+rust/crates/deskmate-protocol/src/
+  protocol.rs           线上类型、头部/包/控制载荷编码与基础校验
+  message_stream.rs     流式包解码、视频重组与协议事件
+  session.rs            会话公共类型、状态、结果与配置
+  host_session.rs       Host 握手、能力协商与对端状态机
+  device_session.rs     Device 握手与对端状态机、输入/文本/剪贴板接口
+  scheduler.rs          控制/视频优先发送、GOP 边界丢弃与恢复请求
+  io.rs / lifecycle.rs  ByteIo/MonotonicClock 接缝与恢复门禁/时钟工具
+tests/cpp/ 与 rust/crates/deskmate-protocol/tests/   协议、会话与恢复契约测试
+testdata/golden/        独立生成的合法/非法线上 Golden 字节向量
 ```
 
 `MessageStreamDecoder::feed` 接受任意切分的字节块并返回以下事件：
@@ -431,8 +431,8 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 
 #### AOA 2.0 HID USB 控制传输（与 DeskMate Bulk 帧分层）
 
-- AOA 2.0 HID 复用 USB **EP0 控制传输**（`apps/common/include/deskmate/platform/aoa.hpp` 定义：`kAoaRegisterHid = 54`、`kAoaUnregisterHid = 55`、`kAoaSetHidReportDesc = 56`、`kAoaSendHidEvent = 57`，要求 `protocol_version >= kAoaMinHidProtocolVersion (2)`），与 DeskMate 的 `DM` 32 字节 Bulk 线缆帧完全分层，不占用 Bulk opcode 或包头字段。
-- `apps/common/include/deskmate/platform/aoa_hid.hpp` 的 `AoaHidController` 统一封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（`id = 1`，8 字节报告）与 Relative Mouse + Wheel（`id = 2`，5 字节报告）注册、分片描述符上传、失败原子回滚与幂等注销。
+- AOA 2.0 HID 复用 USB **EP0 控制传输**（`rust/crates/deskmate-transport/src/aoa.rs` 定义：`kAoaRegisterHid = 54`、`kAoaUnregisterHid = 55`、`kAoaSetHidReportDesc = 56`、`kAoaSendHidEvent = 57`，要求 `protocol_version >= kAoaMinHidProtocolVersion (2)`），与 DeskMate 的 `DM` 32 字节 Bulk 线缆帧完全分层，不占用 Bulk opcode 或包头字段。
+- `rust/crates/deskmate-transport/src/aoa_hid.rs` 的 `AoaHidController` 统一封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（`id = 1`，8 字节报告）与 Relative Mouse + Wheel（`id = 2`，5 字节报告）注册、分片描述符上传、失败原子回滚与幂等注销。
 - **开放门禁**：`WorkMode::InputShare (5)` 与 AOA 2.0 HID 转发仍严格受逐组合真实硬件 **H0–H4 验证门禁**约束（`InputShareEntryConfig::combination_verified` 默认 `false`）；未通过实测的电脑 × 移动端组合不得开启。
 
 `SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步色彩空间（sRGB / Display P3）与 10-bit / HDR10 动态范围策略，同时保持与 `v1.20.0` 及未来版本的双向兼容：
@@ -446,7 +446,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 
 `STREAM_COMMIT` 与 `STREAM_COMMITTED` 的 body 是 4 字节非零
 `video_stream_id`；包头 `video_stream_id` 必须与 body 相同。`PROTOCOL_ERROR`
-body 是 1 字节 `SessionFailure` 数值，完整枚举见 `core/include/deskmate/session.hpp`，
+body 是 1 字节 `SessionFailure` 数值，完整枚举见 `rust/crates/deskmate-protocol/src/session.rs`，
 其中与软重连直接相关的线值如下：
 
 | 线值 | `SessionFailure` | 语义与同链路重连规则 |
@@ -548,7 +548,7 @@ name | expectation | expected-payload-hex | packet-hex
 
 ## 已知边界与约定
 
-- `core/` 仅验证与平台无关的协议编解码、状态机、调度与恢复契约；真实 USB AOA 异步传输、硬编硬解与虚拟屏行为由各平台适配层（`apps/*`）承担。
+- `deskmate-protocol` 仅依赖 `std` 并承载与平台无关的协议编解码、状态机、调度与恢复契约；真实 USB AOA 异步传输、硬编硬解与虚拟屏行为由各平台适配层（`apps/*`）承担。
 - 重配最终确认与初始确认共用 `STREAM_COMMITTED` opcode，靠 body 长度区分：4 字节为初始确认，5 字节且末尾 stage byte 为 `2` 为候选首个 keyframe 后的最终确认。两种确认都可重传；Host 在候选 IDR 前收到重复的初始 `STREAM_COMMIT` 只回初始确认，不回最终确认。
 - 音频流、扩展 `STREAM_PREPARE`（13 字节）与 `CLIENT_HELLO.config_id` 平台标识均在不改动 32 字节包头与 `proto_rev = 1` 的前提下保持向后兼容。
 

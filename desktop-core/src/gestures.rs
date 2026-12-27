@@ -376,8 +376,7 @@ impl DmMultiFingerRouter {
         let mut action = DmGestureAction::default();
 
         if ev.contact_count <= 0 {
-            let emit_tap =
-                ev.suppressed == 0 && self.should_emit_three_finger_tap(ev.timestamp_us);
+            let emit_tap = ev.suppressed == 0 && self.should_emit_three_finger_tap(ev.timestamp_us);
             if self.reset() {
                 action.kind = DM_GESTURE_ACTION_THREE_FINGER_DRAG_END;
                 action.finger_count = 3;
@@ -447,8 +446,8 @@ impl DmMultiFingerRouter {
         // If already in 3-finger drag:
         if self.dragging {
             if ev.contact_count == 3 {
-                let dt = (now_us.saturating_sub(self.prev_time_us) as f64 * 1.0e-6)
-                    .clamp(0.001, 0.1);
+                let dt =
+                    (now_us.saturating_sub(self.prev_time_us) as f64 * 1.0e-6).clamp(0.001, 0.1);
                 let dx_norm = cx - self.last_x;
                 let dy_norm = cy - self.last_y;
                 self.last_x = cx;
@@ -702,7 +701,12 @@ impl DmMultiFingerRouter {
         action
     }
 
-    fn fire_shortcut(&mut self, direction: i32, shortcut: i32, finger_count: i32) -> DmGestureAction {
+    fn fire_shortcut(
+        &mut self,
+        direction: i32,
+        shortcut: i32,
+        finger_count: i32,
+    ) -> DmGestureAction {
         self.triggered = true;
         self.cooldown = true;
         self.tracking = false;
@@ -1146,7 +1150,10 @@ mod tests {
             assert!(!r.is_null());
             let e = ev(3, 0.5, 0.5, 1_000_000);
             // Zero-cap buffer still returns logical count without writing.
-            assert_eq!(dm_gesture_router_process_event(r, &e, ptr::null_mut(), 0), 1);
+            assert_eq!(
+                dm_gesture_router_process_event(r, &e, ptr::null_mut(), 0),
+                1
+            );
             dm_gesture_router_destroy(r);
         }
     }

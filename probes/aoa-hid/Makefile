@@ -1,3 +1,5 @@
+# 历史验证探针：依赖已退役的 apps/common C++ 参考实现快照，不参与当前构建/CI。
+# 当前 AOA HID 实现与测试位于 rust/crates/deskmate-transport/src/aoa_hid.rs 及其集成测试。
 SHELL := /bin/bash
 
 PROBE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
@@ -29,11 +31,9 @@ else
 endif
 
 SRCS := \
-	$(PROBE_DIR)/aoa_hid_probe.cpp \
-	$(REPO_ROOT)/apps/common/src/aoa.cpp \
-	$(REPO_ROOT)/apps/common/src/aoa_hid.cpp
+	$(PROBE_DIR)/aoa_hid_probe.cpp
 
-INCLUDES := -I$(REPO_ROOT)/apps/common/include
+INCLUDES :=
 
 .PHONY: all probe-h0 clean
 
@@ -42,9 +42,10 @@ all: $(BIN)
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
 
-$(BIN): $(SRCS) $(REPO_ROOT)/apps/common/include/deskmate/platform/aoa.hpp $(REPO_ROOT)/apps/common/include/deskmate/platform/aoa_hid.hpp | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $(LIBUSB_CFLAGS) $(SRCS) $(LIBUSB_LIBS) -o "$(BIN)"
-
+$(BIN): $(SRCS) | $(BUILD_DIR)
+	@echo "error: 历史验证探针，依赖已退役的 C++ 参考实现快照（apps/common），不参与当前构建/CI。" >&2
+	@echo "当前 Rust 等价实现见 rust/crates/deskmate-transport/src/aoa.rs 与 aoa_hid.rs。" >&2
+	@exit 1
 probe-h0: $(BIN)
 	@"$(BIN)" --probe-h0
 

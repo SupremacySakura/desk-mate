@@ -6,7 +6,7 @@
 
 ## 1. 总体架构
 
-DeskMate 将**传输与平台无关的协议核心（`core/`，C++20）**、**桌面双端共享纯逻辑核心（`desktop-core/`，Rust C-ABI `staticlib`）**与**各端原生适配层**彻底分离（C++/Rust 语言边界详见 [adr/0010-desktop-rust-cpp-boundary.md](./adr/0010-desktop-rust-cpp-boundary.md)）：
+DeskMate 将**四端共享协议、会话、传输与移动运行时核心**统一收敛在 Rust 工作区（`rust/crates/`，零外部 crate 依赖），配合**桌面共享纯逻辑核心（`desktop-core/`，Rust C-ABI `staticlib`）**与各端薄原生适配层（语言边界演进详见 [adr/0010-desktop-rust-cpp-boundary.md](./adr/0010-desktop-rust-cpp-boundary.md) 与 [adr/0012-unified-rust-core-and-mobile-migration.md](./adr/0012-unified-rust-core-and-mobile-migration.md)）：
 
 ```text
 macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client)
@@ -24,14 +24,14 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
                  │           transport · input_share_routing · perf_policy
                  │           multi_device_scheduler
                  │                                              │
-                 └────────── 共享 C++20 核心 (core/) ───────────┘
+                 └── Rust 共享核心 (deskmate-protocol / transport) ┘
                      32B 显式小端头部 · HostSession / DeviceSession
                      优先级调度器 · GOP / IDR 恢复门控 · 四时间戳校时
 ```
 
 macOS 和 Windows 共用 `desktop/` 的 GPUI 主窗口和悬浮性能面板。Windows 通过 C ABI 连接 `apps/windows-host/` 的 C++ 主控后端，并在后台窗口处理剪贴板、USB 插拔、显示器变更、锁屏和电源通知。
 
-局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing），音频在双方协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余与 12 ms 乱序去重恢复）** 传输（未支持或 TCP 回退时自动走加密 TCP `MessageType::Audio`）。公共传输层（`apps/common`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，并内置零外部依赖 **Rust** 用户态 RNDIS 后台守护进程 **`DeskMateUsbNetHelper`**（`apps/macos-host/UsbNetHelper-rs/`，已替代原 C++ `apps/macos-host/UsbNetHelper/`，保持完全一致的 `control.sock` JSON IPC 与行为：以 `dev.deskmate.usbnet` LaunchDaemon 运行，经 `feth` 配对接口与 `/dev/bpf*` 桥接以太网帧，默认 `direct_only` 内置轻量 DHCPv4 客户端仅配置子网 IP 并发送 ARP 且不覆盖默认网关/DNS，可选 `share_internet` 交由系统 `ipconfig set fethN DHCP`，通过受 `getpeereid` 保护的 Unix Domain Socket `control.sock` 与 GUI 通信并在检测到 `tetherkit` 时自动避让），仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
+局域网与 IP-over-USB 视频由两端共用的 `LanClientSession` 与 `LanUdpVideoSender` 处理（支持 UDP v2 多块小矩阵 FEC、默认 `1260 B` Wi-Fi 友好分片 / Tailscale `1120 B` 分片载荷、Auto FEC 对 `k >= 2` P 帧保底 2 校验片、`kDefaultLanReorderGraceUs = 12 ms` 乱序重组宽限窗、`kMaxInFlightLanVideoFrames = 8` 并发槽位、25–35 ms 帧过期窗口与微突发平滑 Pacing），音频在双方协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余与 12 ms 乱序去重恢复）** 传输（未支持或 TCP 回退时自动走加密 TCP `MessageType::Audio`）。公共传输层（`deskmate-transport`）在 macOS 上结合 IOKit USB 网卡识别探测活跃的 **IP-over-USB**（`CDC-NCM` / `RNDIS` / `ECM` / USB Ethernet）接口并纳入广播发现，macOS 发现层自动跳过 USB 共享网络设备的 AOA 劫持，并内置零外部依赖 **Rust** 用户态 RNDIS 后台守护进程 **`DeskMateUsbNetHelper`**（`apps/macos-host/UsbNetHelper-rs/`，已替代原 C++ `apps/macos-host/UsbNetHelper/`，保持完全一致的 `control.sock` JSON IPC 与行为：以 `dev.deskmate.usbnet` LaunchDaemon 运行，经 `feth` 配对接口与 `/dev/bpf*` 桥接以太网帧，默认 `direct_only` 内置轻量 DHCPv4 客户端仅配置子网 IP 并发送 ARP 且不覆盖默认网关/DNS，可选 `share_internet` 交由系统 `ipconfig set fethN DHCP`，通过受 `getpeereid` 保护的 Unix Domain Socket `control.sock` 与 GUI 通信并在检测到 `tetherkit` 时自动避让），仲裁优先级为 **`IP-over-USB（最高 120 Mbps）> USB AOA > Wi-Fi LAN`**；UDP 视频套接字默认配置 QoS 标记（macOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` + 跨平台 `IP_TOS` DSCP `CS4 = 0x80`）。macOS `link_worker` 对 LAN TCP 链路采用自管道 + socket fd 事件驱动 `poll()` 唤醒，消除 2–5 ms 轮询延迟。桌面端将 [UDP 反馈](./lan-protocol-v2.md)（`jitter > 25 ms`、`×0.85` 温和降档、4 窗口约 1 秒恢复）与用户最高码率一起用于调整编码目标，保持协商分辨率不变。
 首帧与切流关键帧由 `HostSession` 通过加密 TCP 调度；运行期恢复 IDR 在 UDP 健康且绑定时优先经纯 UDP+FEC 发出并通过 `acknowledge_external_recovery_idr()` 确认（仅在 UDP 异常或发送失败时回退 TCP）。`HostSession` 在 `Reconfiguring`、`Paused` 或收到已退役 `video_stream_id` 的滞后 `RequestIdr` 时静默忽略，避免色彩/模式切换误断连。
 
 macOS 和 Windows 的 USB 与局域网连接分别建立会话。桌面端收到 ClientHello 后更新该链路的客户端平台，再重新仲裁设备归属。仲裁沿用已有的设备身份、配对关联与明确名称匹配规则。分辨率与刷新率列表仅用于会话能力协商，不能用来判定两条链路属于同一台设备。
@@ -41,17 +41,25 @@ GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合�
 ### 核心设计原则
 
 1. **有线直连优先**：基于 USB-C AOA（Android Open Accessory）全双工 Bulk 传输，不依赖 Wi-Fi 或云端中继。
-2. **零第三方依赖的跨端接缝**：`core/` 只依赖标准 C++20，通过 `ByteIo`、`MonotonicClock`、`HostBoundary` 与 `DeviceBoundary` 四组抽象接口接入两端平台代码，并以此作为唯一确定性契约测试接缝。
+2. **零第三方依赖的跨端接缝**：`deskmate-protocol` 只依赖 Rust `std`，通过 `ByteIo`、`MonotonicClock` 等抽象接口接入各平台 I/O 与时钟；桌面 C++ 桥通过 `deskmate-cabi` C ABI 与零逻辑 C++20 facade 调用，移动端经 `MobileSessionRuntime` 或纯 Rust JNI/N-API C ABI 接入。
 3. **按需超低延迟双向有线/局域网音频**：将 macOS（Core Audio Process Tap 低延迟 `BufferFrameSize`、单 tap 禁用漂移补偿并异步解耦 Touch Bar FFT）与 Windows（WASAPI `EVENTCALLBACK` + `IAudioClient3` 低引擎周期、20 ms 缓冲并异步解耦频谱线程）系统音频按 **5 ms（240 帧 / 960 B）** 切片（48 kHz 立体声 S16LE PCM）路由至 HarmonyOS（`OHAudio`，`USAGE_GAME`、`240f` 回调、`FAST` 路径检查）与 Android（`AAudio`，`EXCLUSIVE` 优先回退 `SHARED`、`USAGE_GAME`、`2× framesPerBurst`）播放；双桌面 Host 执行 **audio-before-video** 发送刷写，并修复 `EncryptedByteIo::has_pending_tx()` 消除额外 5 ms 停顿；局域网在协商 `kLanVideoConfigFlagUdpAudio (0x08)` 后经独立 **`'DA'` UDP 音频通道（含 1 帧前向冗余）** 传输；双移动端执行 **audio-before-video** 排空并经 **`AudioPcmRingBuffer` 自适应抖动缓冲**（USB 12 ms / LAN 18 ms 基线、`±1.0%` PI 微重采样、2.5 ms 交叉淡变积压裁剪、无爆音欠载淡出），且诊断页展示只读音频延迟遥测。该下行链路不申请麦克风权限且在断开/休眠/退出时自动恢复本机扬声器；同时支持全模式按需开启纯 USB 虚拟麦克风上行（`0x19 MicControl` + `kAudioFlagUplinkMic`，48 kHz 单声道 S16LE PCM），移动端仅在用户主动开启时动态申请普通麦克风权限且不做后台录音。
 4. **独立扩展桌面，不做静默主屏回退**：扩展副屏模式下 Host 端绝不将主屏静默冒充为扩展屏输出，也不销毁非自身创建的外部显示器。
 
 ---
 
-## 2. 共享核心（`core/`）
+## 2. Rust 共享核心（`rust/crates/`）
+
+协议、会话与传输核心已全部迁移至 `rust/crates/`（`deskmate-protocol`、`deskmate-transport`、`deskmate-cabi`、`deskmate-mobile-core`、`deskmate-mobile-engine`、`deskmate-android-ffi`、`deskmate-ohos-ffi`），旧 C++ `core/` 与 `apps/common/` 已物理删除，双轨开关（`DESKMATE_RUST_WIRE_PROTOCOL` / `DESKMATE_OHOS_RUST` 等）已退役：
+
+- **桌面 macOS / Windows**：通过 `deskmate-cabi` 静态库与 `rust/crates/deskmate-cabi/cpp/include/deskmate/` 下零逻辑 header-only C++20 facade 调用 Rust 实现；GPUI 主程序通过 Cargo 链接 `deskmate-cabi` 与 `desktop-core`。
+- **Android**：生产 APK 仅打包 `libdeskmate_android_ffi.so`，由 `jni_bridge.rs` 纯 Rust JNI 直接驱动 `MobileSessionRuntime`。
+- **HarmonyOS**：生产 `libdeskmate_device.so` 仅编译 `napi_init.cpp` 薄桥并链接 `libdeskmate_ohos_ffi.a`，通过 `dm_ohos_runtime_v1` / `dm_ohos_rt_*` 驱动 `MobileSessionRuntime`。
+
+下表模块文件现对应 `deskmate-protocol/src/*.rs` 与 `deskmate-transport/src/*.rs`：
 
 | 模块 | 职责与已实现行为 |
 | --- | --- |
-| **线缆编解码（`protocol.hpp/.cpp`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷为 28 字节触点/键鼠或 32 字节手写笔载荷，按 `kind` 区分（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
+| **线缆编解码（`protocol.rs`）** | 显式小端 32 字节协议头（魔数 `DM` / `0x44 0x4D`、`version=1`、`session_nonce`、`video_stream_id`、`seq`、`timestamp_us`）；单包上限 64 KiB；控制/输入/校时消息禁止分片且载荷上限 4096 B；输入载荷为 28 字节触点/键鼠或 32 字节手写笔载荷，按 `kind` 区分（支持多指触点帧标志、独立触控板标志 `kInputFlagTrackpadSurface`、USB HID 键盘/Consumer flags 与 `Header.timestamp_us` 客户端单调时间戳透传）。 |
 | **流式拆包与重组（`message_stream`）** | 支持任意切片与粘包；视频最多 `255` 分片（`kMaxVideoFragments = 255`，TCP 上限约 `16 MiB`/帧、USB 12 KiB 分片下有效上限约 `3,060 KiB`），检测乱序、重复与不连续；在任何大内存分配前完成头部合法性与长度校验。 |
 | **FEC 与密码学加速（`lan_fec` / `lan_crypto`）** | GF(256) RS-FEC 采用 ARM NEON（`vqtbl1q_u8`）/ x86 SSSE3（`_mm_shuffle_epi8`）SIMD 查表与零分配 scratch 池；ChaCha20 采用 NEON/SSE2 4 块向量化加密，降低高刷大帧 CPU 开销。 |
 | **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch = 0x0100`、`kInputCapColorProfile = 0x0200`、`kInputCapMicUplink = 0x0400`、`kInputCapHdr10 = 0x0800`）；支持 `SetWorkMode (0x0C)` 在不断连下热切换工作模式、`SetColorProfile (0x1A)` 切换 8-bit/Display P3 色彩配置及 `DynamicRangeMode`（`Sdr8Bit` / `Sdr10Bit` / `Hdr10Pq`，支持 `PixelFormat::P010` 协商与自动回退 `Nv12`）、`MicControl (0x19)` 协调双向音频静音/启停、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
@@ -76,13 +84,13 @@ GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合�
 | `perf_policy`（v2.5.0） | 单设备权威性能偏好、智能空闲补帧、弱网连续性、电量/热压力与本地场景调节 |
 | `multi_device_scheduler`（v2.5.0） | 多设备手动优先级（自动/优先/后台）与控制/音频保底公平资源分配 |
 
-### 2.2 `apps/common/` 零外部依赖 C++20 v2.5.0 新增组件
+### 2.2 `deskmate-transport/` 传输与平台通用纯逻辑组件
 
-| 头文件 / 模块 | 职责与能力边界 |
+| Rust 模块 | 职责与能力边界 |
 | --- | --- |
-| `aoa.hpp` / `aoa_hid.hpp`（`aoa_hid`） | `aoa.hpp` 新增 AOA 2.0 HID 控制请求常量（`54/55/56/57`）与 `is_aoa_hid_protocol_supported()`；`aoa_hid.hpp` 提供 `AoaHidController`、`UsbControlTransport`、`AoaHidProbeSummary`，封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（8B）/ Relative Mouse+Wheel（5B）报告、分片描述符上传、原子回滚与幂等注销。 |
-| `input_share.hpp`（`input_share`） | 键鼠共享（模式 5）宿主引擎 `InputShareEngine`：入口门禁（`InputShareEntryConfig::combination_verified` 默认 `false`）、独立授权决策、强身份校验、控制通道租约看门狗、本地优先急停（不等待对端 ACK）、切入前按住键抑制、系统保留快捷键屏蔽、macOS 6 项编辑键转换与零键入内容 `DiagnosticSnapshot`。 |
-| `performance_diagnostics.hpp`（`StagedPerformanceSnapshot`） | 新增 `StagedPerformanceSnapshot` 与有界单调 `FrameIntervalWindow`：用 `std::optional` 严格区分未采集与实测 `0`，独立记录采集新帧/空闲重复帧/编码/发送/接收/解码输出/渲染提交/系统呈现 FPS、活跃与静止分离的最近秩 P95/P99、码率分解与丢包分子分母；`staged_presentation_label()` 避免将渲染提交或 RTT 混同为光学呈现；切流/换设备时自动清零。 |
+| `aoa.rs` / `aoa_hid.rs` | `aoa.hpp` 新增 AOA 2.0 HID 控制请求常量（`54/55/56/57`）与 `is_aoa_hid_protocol_supported()`；`aoa_hid.hpp` 提供 `AoaHidController`、`UsbControlTransport`、`AoaHidProbeSummary`，封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（8B）/ Relative Mouse+Wheel（5B）报告、分片描述符上传、原子回滚与幂等注销。 |
+| `input_share.rs` | 键鼠共享（模式 5）宿主引擎 `InputShareEngine`：入口门禁（`InputShareEntryConfig::combination_verified` 默认 `false`）、独立授权决策、强身份校验、控制通道租约看门狗、本地优先急停（不等待对端 ACK）、切入前按住键抑制、系统保留快捷键屏蔽、macOS 6 项编辑键转换与零键入内容 `DiagnosticSnapshot`。 |
+| `performance_diagnostics.rs`（`StagedPerformanceSnapshot`） | 新增 `StagedPerformanceSnapshot` 与有界单调 `FrameIntervalWindow`：用 `std::optional` 严格区分未采集与实测 `0`，独立记录采集新帧/空闲重复帧/编码/发送/接收/解码输出/渲染提交/系统呈现 FPS、活跃与静止分离的最近秩 P95/P99、码率分解与丢包分子分母；`staged_presentation_label()` 避免将渲染提交或 RTT 混同为光学呈现；切流/换设备时自动清零。 |
 
 ### 2.3 `desktop/crates/deskmate-app/` 业务状态与配置模块（v2.5.0）
 
@@ -155,7 +163,9 @@ GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合�
 - **所有权边界**：ArkTS 层持有 `usbManager.USBAccessoryHandle` 并负责权限弹窗（`requestAccessoryRight`）、打开配件获取 `fd` 及最终 `closeAccessory()`；C++ N-API 层（`FdByteIo`）仅借用 `fd` 进行读写，不擅自关闭 `fd`。
 - **`POLLIN` 阻塞读修复**：实测 HarmonyOS 配件字符设备在无数据时 `read()` 会忽略 `O_NONBLOCK` 直接阻塞在内核，因此 `FdByteIo` 严格通过 `poll()` 检查 `POLLIN` 后才执行单次非阻塞读；停止阶段采用 `eventfd` 唤醒并等待线程退出（`STOPPING → 拒绝新工作 → 唤醒并取消 I/O → join → 归还 ArkTS 关闭`）。
 
-### 4.2 硬件解码与 Surface 租约（`video_decoder.cpp`、`device_engine.cpp`）
+### 4.2 硬件解码与 Surface 租约（生产：`deskmate-ohos-ffi` Rust `VideoDecoder` / `MobileSessionRuntime`；历史 C++ 参考：`video_decoder.cpp`、`device_engine.cpp`）
+
+> 当前生产接线：HarmonyOS 生产 CMake 仅编译薄 NAPI 桥 `napi_init.cpp`（XComponent 生命周期、多点触控预处理、N-API 转发与剪贴板 TSFN）并链接 `libdeskmate_ohos_ffi.a`，会话与媒体调度统一由 Rust `MobileSessionRuntime<VideoDecoder, AudioPlayer, MicCapturer>` 驱动（`dm_ohos_runtime_v1` / `dm_ohos_rt_*`）；`device_engine.cpp` 与旧 `core/`、`apps/common/` 文件已删除，不进入任何生产构建，ArkTS UI 与 `Index.d.ts` 接口保持不变。
 
 - **零拷贝直出与 120 Hz 事件驱动管线**：采用 `OH_VideoDecoder`（`AVCodec`）Surface 模式直接解码并渲染到 `XComponent` 绑定的 `OHNativeWindow`，不做 CPU 像素回读；局域网/IP-over-USB 通道支持多网卡子网发现、`USB 共享网络` 徽标与 USB-IP 防抢占保护，采用独立高优先级 UDP 收包线程（`start_udp_rx_thread`）与事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`）消除 1–4 ms 定时器轮询抖动，每次唤醒最多排空 `1024` 个 UDP 数据报，配合抖动感知 `LanFramePacer` 与瞬时断链自动重连；通过 `OH_NativeXComponent_SetExpectedFrameRateRange` 锁定 LTPO 120 Hz 刷新率，渲染防坍缩间隔收紧至 `30%` 帧周期（原 `65%`），并新增 `HEVC Main 4:4:4` 解码能力探测。Android 客户端同步对齐多 fd `poll()`、`1024` 包排空、`ANativeWindow_setFrameRate` LTPO 锁帧与 `4 MiB` `AMediaCodec` 输入缓冲上限。
 - **非回调线程控制**：`Flush`、`Reset`、`Stop`、`Destroy` 均从单一非回调控制线程串行调用，避免在编解码回调线程同步阻塞形成死锁；`Push()` 入队后立即触发 `PumpFrames()`，解决启动瞬间输入 buffer 池未调度导致的黑屏死锁。

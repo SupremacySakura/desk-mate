@@ -16,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 deskmate_desktop_core = { path = "../desktop-core" }
+deskmate-cabi = { path = "../rust/crates/deskmate-cabi" }
 deskmate-app = { path = "crates/deskmate-app" }
 deskmate-platform = { path = "crates/deskmate-platform" }
 deskmate-ui-kit = { path = "crates/deskmate-ui-kit" }

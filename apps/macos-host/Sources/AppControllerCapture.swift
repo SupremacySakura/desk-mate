@@ -611,7 +611,8 @@ extension AppController {
                             savedPlacement: placementSnapshot,
                             scalePreset: scalePresetSnapshot,
                             displayName: displayName,
-                            serialNum: serialNum
+                            serialNum: serialNum,
+                            arrange: false
                         )
                     }
                     guard channel.captureWanted, videoEnabled, channel.videoEnabled, autoVirtualDisplay, !channel.removedFromBridge else {
@@ -684,6 +685,16 @@ extension AppController {
         let startDynamicRangeRaw = channel.requestedDynamicRangeRaw
         let startDynamicRangeMode = channel.requestedDynamicRangeMode
         let startForceFallback8Bit = channel.unknownDynamicRangeFallback
+        // Before the client sends its first SetColorProfile (revision == 0), honor
+        // negotiated P010 with SDR 10-bit (matching Windows Host) so we avoid a
+        // spurious P010 -> NV12 -> P010 double-reconfigure race.
+        let initialCaptureDynamicRangeMode: DynamicRangeMode = (
+            startColorProfileRevision == 0 &&
+            capturePixelFormat == .p010 &&
+            captureCodec == "hevc" &&
+            !channel.runtimeMain10FallbackLatched &&
+            !startForceFallback8Bit
+        ) ? .sdr10Bit : startDynamicRangeMode
         let boundLinkID = channel.linkID
         let boundBridgeHandle = self.bridgeHandle
         weak var weakPipeline: CapturePipeline?
@@ -697,7 +708,7 @@ extension AppController {
             maxBitrateMbps: startMaxBitrateMbps,
             negotiatedPixelFormat: capturePixelFormat,
             colorProfileMode: startColorProfileMode,
-            dynamicRangeMode: startDynamicRangeMode,
+            dynamicRangeMode: initialCaptureDynamicRangeMode,
             forceFallback8Bit: startForceFallback8Bit,
             idleFrameRatePolicy: idleFrameRatePolicy,
             keyframeRequestIDProvider: isDryRun ? nil : { [weak self, weak boundBridgeHandle] in
@@ -720,14 +731,18 @@ extension AppController {
                     channel.effectiveColorSpace = appliedConfig.effectiveColorSpace
                     channel.activeCapturePixelFormat = appliedConfig.pixelFormat
                     if runtimeMain10Fallback && appliedConfig.pixelFormat == .nv12 &&
-                       channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
+                       (channel.requestedDynamicRangeMode != .sdr8Bit || initialCaptureDynamicRangeMode != .sdr8Bit) &&
+                       !channel.unknownDynamicRangeFallback {
                         channel.runtimeMain10FallbackLatched = true
                     }
                     if channel.linkID > 0 {
                         _ = self.withBridge { bridge in
                             let ackRevision = appliedRevision > 0 ? appliedRevision : channel.lastColorProfileRevision
                             self.sendColorProfileAck(appliedConfig, revision: ackRevision, for: channel, bridge: bridge)
+                            let canDowngradeToNv12 =
+                                channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched
                             if appliedConfig.pixelFormat == .nv12 &&
+                               canDowngradeToNv12 &&
                                dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                                dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
                                 _ = dm_bridge_request_pixel_format_for_link(
@@ -823,7 +838,8 @@ extension AppController {
             channel.activeCapturePixelFormat = appliedConfig.pixelFormat
             channel.captureError = nil
             if pipeline.didTriggerRuntimeMain10Fallback() && appliedConfig.pixelFormat == .nv12 &&
-               channel.requestedDynamicRangeMode != .sdr8Bit && !channel.unknownDynamicRangeFallback {
+               (channel.requestedDynamicRangeMode != .sdr8Bit || initialCaptureDynamicRangeMode != .sdr8Bit) &&
+               !channel.unknownDynamicRangeFallback {
                 channel.runtimeMain10FallbackLatched = true
             }
             if channel.linkID > 0 {
@@ -878,7 +894,10 @@ extension AppController {
                     if syncPlan.shouldSendInitialAck {
                         sendColorProfileAck(appliedConfig, revision: channel.lastColorProfileRevision, for: channel, bridge: bridge)
                     }
+                    let canDowngradeToNv12 =
+                        channel.lastColorProfileRevision > 0 || channel.runtimeMain10FallbackLatched
                     if appliedConfig.pixelFormat == .nv12 &&
+                       canDowngradeToNv12 &&
                        dm_bridge_negotiated_pixel_format_for_link(bridge, channel.linkID) == StreamPixelFormat.p010.rawValue &&
                        dm_bridge_is_reconfiguring_for_link(bridge, channel.linkID) == 0 {
                         _ = dm_bridge_request_pixel_format_for_link(

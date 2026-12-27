@@ -11,11 +11,10 @@ use std::f64::consts::PI;
 use std::ptr;
 
 use crate::gestures::{
-    DmGestureConfig, DmGestureTouchEvent, DmMultiFingerRouter,
-    DM_GESTURE_ACTION_COOLDOWN, DM_GESTURE_ACTION_SHORTCUT,
-    DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN, DM_GESTURE_ACTION_THREE_FINGER_DRAG_END,
-    DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE, DM_GESTURE_ACTION_THREE_FINGER_TAP,
-    DM_GESTURE_DIR_NONE, DM_GESTURE_SHORTCUT_NONE,
+    DmGestureConfig, DmGestureTouchEvent, DmMultiFingerRouter, DM_GESTURE_ACTION_COOLDOWN,
+    DM_GESTURE_ACTION_SHORTCUT, DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN,
+    DM_GESTURE_ACTION_THREE_FINGER_DRAG_END, DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE,
+    DM_GESTURE_ACTION_THREE_FINGER_TAP, DM_GESTURE_DIR_NONE, DM_GESTURE_SHORTCUT_NONE,
 };
 
 pub const DM_TP_TOUCH_DOWN: i32 = 0;
@@ -706,10 +705,8 @@ impl DmTrackpadEngine {
                 }
                 if self.physical_left_held != down {
                     self.physical_left_held = down;
-                    let should_hold = down
-                        || self.tap_dragging
-                        || self.hold_dragging
-                        || self.three_drag_active;
+                    let should_hold =
+                        down || self.tap_dragging || self.hold_dragging || self.three_drag_active;
                     self.set_left_button(should_hold, out);
                 }
             }
@@ -853,7 +850,8 @@ impl DmTrackpadEngine {
                 let replace = match victim {
                     None => true,
                     Some((_, v_touched, v_start)) => {
-                        (!touched && v_touched) || (touched == v_touched && c.start_time_s < v_start)
+                        (!touched && v_touched)
+                            || (touched == v_touched && c.start_time_s < v_start)
                     }
                 };
                 if replace {
@@ -1046,9 +1044,7 @@ impl DmTrackpadEngine {
                     ..DmTrackpadAction::default()
                 });
             }
-        } else if (self.two_finger_active && !self.two_pinch_locked)
-            || self.pending_two_momentum
-        {
+        } else if (self.two_finger_active && !self.two_pinch_locked) || self.pending_two_momentum {
             // Scroll phase ended above; launch momentum from recent scroll samples.
             if !self.scroll_samples.is_empty() {
                 self.launch_momentum(client_now_s, host_us);
@@ -1183,8 +1179,12 @@ impl DmTrackpadEngine {
         if ix != 0 || iy != 0 {
             self.rem_x -= ix as f64;
             self.rem_y -= iy as f64;
-            let dragging =
-                u8::from(self.tap_dragging || self.hold_dragging || self.physical_left_held || self.three_drag_active);
+            let dragging = u8::from(
+                self.tap_dragging
+                    || self.hold_dragging
+                    || self.physical_left_held
+                    || self.three_drag_active,
+            );
             out.push(DmTrackpadAction {
                 kind: DM_TP_ACTION_MOVE,
                 dx: ix,
@@ -1395,13 +1395,7 @@ impl DmTrackpadEngine {
                 }
             }
             DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE => {
-                self.emit_relative_move_mm(
-                    step.drag_dx_mm,
-                    step.drag_dy_mm,
-                    step.dt_s,
-                    false,
-                    out,
-                );
+                self.emit_relative_move_mm(step.drag_dx_mm, step.drag_dy_mm, step.dt_s, false, out);
             }
             DM_GESTURE_ACTION_THREE_FINGER_DRAG_END => {
                 self.three_drag_active = false;
@@ -1725,7 +1719,7 @@ pub unsafe extern "C" fn dm_trackpad_has_active_state(engine: *const DmTrackpadE
 mod tests {
     use super::*;
     use crate::gestures::{
-        DM_GESTURE_MODE_THREE_ONLY, DM_GESTURE_SHORTCUT_OVERVIEW, DM_GESTURE_DIR_UP,
+        DM_GESTURE_DIR_UP, DM_GESTURE_MODE_THREE_ONLY, DM_GESTURE_SHORTCUT_OVERVIEW,
     };
 
     fn tp(kind: i32, id: i32, x: f32, y: f32, t_us: u64, commit: bool) -> DmTrackpadTouchInput {
@@ -1759,7 +1753,10 @@ mod tests {
         let mut engine = DmTrackpadEngine::new(DmTrackpadConfig::default());
         let mut out = Vec::new();
 
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true),
+            &mut out,
+        );
         engine.process_touch(
             &tp(DM_TP_TOUCH_UP, 1, 0.501, 0.501, 1_070_000, true),
             &mut out,
@@ -1769,13 +1766,18 @@ mod tests {
         assert_eq!(out[1].kind, DM_TP_ACTION_LEFT_UP);
 
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_150_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_150_000, true),
+            &mut out,
+        );
         engine.process_touch(
             &tp(DM_TP_TOUCH_MOVE, 1, 0.56, 0.52, 1_170_000, true),
             &mut out,
         );
         assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_LEFT_DOWN));
-        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_MOVE && a.dragging == 1));
+        assert!(out
+            .iter()
+            .any(|a| a.kind == DM_TP_ACTION_MOVE && a.dragging == 1));
 
         out.clear();
         engine.process_touch(
@@ -1792,10 +1794,19 @@ mod tests {
     fn sequential_two_finger_right_tap() {
         let mut engine = DmTrackpadEngine::new(DmTrackpadConfig::default());
         let mut out = Vec::new();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.4, 0.4, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.45, 0.4, 2_010_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.4, 0.4, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.45, 0.4, 2_010_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.4, 0.4, 2_060_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.45, 0.4, 2_060_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.45, 0.4, 2_060_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.45, 0.4, 2_080_000, true), &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].kind, DM_TP_ACTION_RIGHT_DOWN);
@@ -1814,12 +1825,62 @@ mod tests {
         };
 
         // Client clock +490s ahead of host clock.
-        engine.process_touch(&frame(DM_TP_TOUCH_DOWN, 1, 0.5, 0.8, 500_000_000, 10_000_000, false), &mut out);
-        engine.process_touch(&frame(DM_TP_TOUCH_DOWN, 2, 0.55, 0.8, 500_000_000, 10_000_000, true), &mut out);
-        engine.process_touch(&frame(DM_TP_TOUCH_MOVE, 1, 0.5, 0.65, 500_016_000, 10_016_000, false), &mut out);
-        engine.process_touch(&frame(DM_TP_TOUCH_MOVE, 2, 0.55, 0.65, 500_016_000, 10_016_000, true), &mut out);
-        engine.process_touch(&frame(DM_TP_TOUCH_UP, 1, 0.5, 0.65, 500_025_000, 10_025_000, false), &mut out);
-        engine.process_touch(&frame(DM_TP_TOUCH_UP, 2, 0.55, 0.65, 500_025_000, 10_025_000, true), &mut out);
+        engine.process_touch(
+            &frame(
+                DM_TP_TOUCH_DOWN,
+                1,
+                0.5,
+                0.8,
+                500_000_000,
+                10_000_000,
+                false,
+            ),
+            &mut out,
+        );
+        engine.process_touch(
+            &frame(
+                DM_TP_TOUCH_DOWN,
+                2,
+                0.55,
+                0.8,
+                500_000_000,
+                10_000_000,
+                true,
+            ),
+            &mut out,
+        );
+        engine.process_touch(
+            &frame(
+                DM_TP_TOUCH_MOVE,
+                1,
+                0.5,
+                0.65,
+                500_016_000,
+                10_016_000,
+                false,
+            ),
+            &mut out,
+        );
+        engine.process_touch(
+            &frame(
+                DM_TP_TOUCH_MOVE,
+                2,
+                0.55,
+                0.65,
+                500_016_000,
+                10_016_000,
+                true,
+            ),
+            &mut out,
+        );
+        engine.process_touch(
+            &frame(DM_TP_TOUCH_UP, 1, 0.5, 0.65, 500_025_000, 10_025_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &frame(DM_TP_TOUCH_UP, 2, 0.55, 0.65, 500_025_000, 10_025_000, true),
+            &mut out,
+        );
         assert!(engine.is_momentum_active());
 
         engine.tick_momentum(10_045_000, &mut out);
@@ -1828,7 +1889,10 @@ mod tests {
             .any(|a| a.kind == DM_TP_ACTION_SCROLL && a.momentum_phase == DM_MOMENTUM_PHASE_BEGAN));
 
         // TouchDown brakes immediately and emits momentum ENDED.
-        engine.process_touch(&frame(DM_TP_TOUCH_DOWN, 3, 0.5, 0.5, 500_050_000, 10_050_000, true), &mut out);
+        engine.process_touch(
+            &frame(DM_TP_TOUCH_DOWN, 3, 0.5, 0.5, 500_050_000, 10_050_000, true),
+            &mut out,
+        );
         assert!(!engine.is_momentum_active());
         assert_eq!(out.last().unwrap().kind, DM_TP_ACTION_SCROLL);
         assert_eq!(out.last().unwrap().momentum_phase, DM_MOMENTUM_PHASE_ENDED);
@@ -1838,7 +1902,10 @@ mod tests {
     fn one_euro_120hz_steady_motion_is_unattenuated() {
         let mut engine = DmTrackpadEngine::new(DmTrackpadConfig::default());
         let mut out = Vec::new();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 5_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 5_000_000, true),
+            &mut out,
+        );
         let mut last_dx = 0;
         for step in 1..=5_u64 {
             let nx = 0.2 + step as f32 * 0.01;
@@ -1865,12 +1932,30 @@ mod tests {
         let mut engine = DmTrackpadEngine::new(cfg);
         let mut out = Vec::new();
 
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 4_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 4_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 4_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.3, 4_020_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.3, 4_020_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.3, 4_020_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 4_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 4_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 4_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.3, 4_020_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.3, 4_020_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.3, 4_020_000, true),
+            &mut out,
+        );
 
         assert!(out.iter().any(|a| {
             a.kind == DM_TP_ACTION_THREE_FINGER_SWIPE
@@ -1897,10 +1982,22 @@ mod tests {
         // Discrete (macOS)
         let mut mac = DmTrackpadEngine::new(DmTrackpadConfig::default());
         let mut out = Vec::new();
-        mac.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.45, 0.5, 1_000_000, false), &mut out);
-        mac.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.55, 0.5, 1_000_000, true), &mut out);
-        mac.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.35, 0.5, 1_020_000, false), &mut out);
-        mac.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.65, 0.5, 1_020_000, true), &mut out);
+        mac.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.45, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        mac.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.55, 0.5, 1_000_000, true),
+            &mut out,
+        );
+        mac.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.35, 0.5, 1_020_000, false),
+            &mut out,
+        );
+        mac.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.65, 0.5, 1_020_000, true),
+            &mut out,
+        );
         assert!(out
             .iter()
             .any(|a| a.kind == DM_TP_ACTION_PINCH_ZOOM && a.pinch_delta_f > 0.0));
@@ -1913,12 +2010,26 @@ mod tests {
         };
         let mut win = DmTrackpadEngine::new(win_cfg);
         out.clear();
-        win.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.45, 0.5, 1_000_000, false), &mut out);
-        win.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.55, 0.5, 1_000_000, true), &mut out);
-        win.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.35, 0.5, 1_020_000, false), &mut out);
-        win.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.65, 0.5, 1_020_000, true), &mut out);
+        win.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.45, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        win.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.55, 0.5, 1_000_000, true),
+            &mut out,
+        );
+        win.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.35, 0.5, 1_020_000, false),
+            &mut out,
+        );
+        win.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.65, 0.5, 1_020_000, true),
+            &mut out,
+        );
         assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_PINCH_BEGIN));
-        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_PINCH_ZOOM && a.dx > 0));
+        assert!(out
+            .iter()
+            .any(|a| a.kind == DM_TP_ACTION_PINCH_ZOOM && a.dx > 0));
         out.clear();
         win.reset(&mut out);
         assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_PINCH_END));
@@ -1964,8 +2075,14 @@ mod tests {
         assert!(!engine.has_active_state());
 
         unsafe {
-            assert_eq!(dm_trackpad_process_touch(ptr::null_mut(), ptr::null(), ptr::null_mut(), 0), 0);
-            assert_eq!(dm_trackpad_tick_momentum(ptr::null_mut(), 100, ptr::null_mut(), 0), 0);
+            assert_eq!(
+                dm_trackpad_process_touch(ptr::null_mut(), ptr::null(), ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(
+                dm_trackpad_tick_momentum(ptr::null_mut(), 100, ptr::null_mut(), 0),
+                0
+            );
             assert_eq!(dm_trackpad_reset(ptr::null_mut(), ptr::null_mut(), 0), 0);
             assert_eq!(dm_trackpad_is_momentum_active(ptr::null()), 0);
             dm_trackpad_destroy(ptr::null_mut());
@@ -1994,7 +2111,10 @@ mod tests {
         let mut out = Vec::new();
 
         // Stationary 300ms hold triggers LEFT_DOWN and releases on lift.
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true),
+            &mut out,
+        );
         engine.tick_momentum(1_200_000, &mut out);
         assert!(out.is_empty());
         engine.tick_momentum(1_310_000, &mut out);
@@ -2005,10 +2125,22 @@ mod tests {
 
         // invert_scroll_x negates horizontal scroll delta.
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.4, 0.5, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.45, 0.5, 2_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.55, 0.5, 2_020_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.60, 0.5, 2_020_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.4, 0.5, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.45, 0.5, 2_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.55, 0.5, 2_020_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.60, 0.5, 2_020_000, true),
+            &mut out,
+        );
         let scroll = out.iter().find(|a| a.kind == DM_TP_ACTION_SCROLL).unwrap();
         assert!(scroll.dx < 0);
 
@@ -2019,9 +2151,18 @@ mod tests {
                 ..DmTrackpadConfig::default()
             });
             let mut actions = Vec::new();
-            e.process_touch(&tp(DM_TP_TOUCH_DOWN, 0, 0.2, 0.2, 10_000, true), &mut actions);
-            e.process_touch(&tp(DM_TP_TOUCH_MOVE, 0, 0.24, 0.2, 20_000, true), &mut actions);
-            e.process_touch(&tp(DM_TP_TOUCH_MOVE, 0, 0.28, 0.2, 30_000, true), &mut actions);
+            e.process_touch(
+                &tp(DM_TP_TOUCH_DOWN, 0, 0.2, 0.2, 10_000, true),
+                &mut actions,
+            );
+            e.process_touch(
+                &tp(DM_TP_TOUCH_MOVE, 0, 0.24, 0.2, 20_000, true),
+                &mut actions,
+            );
+            e.process_touch(
+                &tp(DM_TP_TOUCH_MOVE, 0, 0.28, 0.2, 30_000, true),
+                &mut actions,
+            );
             actions
                 .iter()
                 .filter(|a| a.kind == DM_TP_ACTION_MOVE)
@@ -2041,16 +2182,37 @@ mod tests {
             ..DmTrackpadConfig::default()
         });
         let mut out = Vec::new();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.5, 0.5, 1_000_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.5, 0.5, 1_050_000, true), &mut out);
         assert!(out.is_empty());
 
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 2_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.3, 2_050_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.3, 2_050_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.3, 2_050_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 2_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.3, 2_050_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.3, 2_050_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.3, 2_050_000, true),
+            &mut out,
+        );
         assert!(out.is_empty());
     }
 
@@ -2061,9 +2223,18 @@ mod tests {
         let mut out = Vec::new();
 
         // Simultaneous 3 -> 0 within 120ms.
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 1_120_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 1_120_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 1_120_000, true), &mut out);
@@ -2072,9 +2243,18 @@ mod tests {
 
         // Staggered 1 -> 2 -> 3 -> 2 -> 1 -> 0 within 180ms (NO spurious left/right clicks).
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 2_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 2_020_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 2_040_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 2_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 2_020_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 2_040_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 2_100_000, true), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 2_140_000, true), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 2_180_000, true), &mut out);
@@ -2090,9 +2270,18 @@ mod tests {
         let mut out = Vec::new();
 
         // Slow hold (> 320ms) -> NO middle click.
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 1_400_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 1_400_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 1_400_000, true), &mut out);
@@ -2100,24 +2289,56 @@ mod tests {
 
         // 3-finger swipe -> shortcut action, NO middle click.
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 2_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 2_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.4, 2_060_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.4, 2_060_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.4, 2_060_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 2_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 2_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.4, 2_060_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.4, 2_060_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.4, 2_060_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.4, 2_100_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.4, 2_100_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.4, 2_100_000, true), &mut out);
-        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_THREE_FINGER_SWIPE));
+        assert!(out
+            .iter()
+            .any(|a| a.kind == DM_TP_ACTION_THREE_FINGER_SWIPE));
         assert!(!out.iter().any(|a| a.kind == DM_TP_ACTION_MIDDLE_CLICK));
 
         // 4-finger lift (3 -> 4 -> 3 -> 2 -> 1 -> 0) -> NO middle click.
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_000_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_020_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_000_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_020_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 4, 0.8, 0.5, 3_050_000, true), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_070_000, true), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.4, 0.5, 3_090_000, true), &mut out);
@@ -2126,12 +2347,27 @@ mod tests {
 
         // 3 -> 2 -> 4 -> 0 (4th finger during cooldown) -> NO middle click.
         out.clear();
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_500_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_500_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_500_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_500_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_500_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_500_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_530_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_550_000, true), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_550_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_550_000, true),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_550_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.2, 0.5, 3_600_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.4, 0.5, 3_600_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_600_000, false), &mut out);
@@ -2149,9 +2385,18 @@ mod tests {
             ..DmTrackpadConfig::default()
         });
         out.clear();
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 4_000_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 4_000_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 4_000_000, true), &mut out);
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 4_000_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 4_000_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 4_000_000, true),
+            &mut out,
+        );
         drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 4_100_000, false), &mut out);
         drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 4_100_000, false), &mut out);
         drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 4_100_000, true), &mut out);
@@ -2159,14 +2404,38 @@ mod tests {
         assert_eq!(out[0].kind, DM_TP_ACTION_MIDDLE_CLICK);
 
         out.clear();
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 5_000_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 5_000_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 5_000_000, true), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.32, 0.5, 5_060_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.52, 0.5, 5_060_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.72, 0.5, 5_060_000, true), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.32, 0.5, 5_100_000, false), &mut out);
-        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.52, 0.5, 5_100_000, false), &mut out);
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 5_000_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 5_000_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 5_000_000, true),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 1, 0.32, 0.5, 5_060_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 2, 0.52, 0.5, 5_060_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_MOVE, 3, 0.72, 0.5, 5_060_000, true),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_UP, 1, 0.32, 0.5, 5_100_000, false),
+            &mut out,
+        );
+        drag_engine.process_touch(
+            &tp(DM_TP_TOUCH_UP, 2, 0.52, 0.5, 5_100_000, false),
+            &mut out,
+        );
         drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.72, 0.5, 5_100_000, true), &mut out);
         assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_LEFT_DOWN));
         assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_LEFT_UP));
@@ -2174,14 +2443,25 @@ mod tests {
 
         // enable_three_finger_tap == 0 via dm_trackpad_set_gesture_config -> NO middle click.
         out.clear();
-        let mut gcfg = DmGestureConfig::default();
-        gcfg.enable_three_finger_tap = 0;
+        let gcfg = DmGestureConfig {
+            enable_three_finger_tap: 0,
+            ..DmGestureConfig::default()
+        };
         unsafe {
             dm_trackpad_set_gesture_config(&mut engine, &gcfg);
         }
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 6_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 6_000_000, false), &mut out);
-        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 6_000_000, true), &mut out);
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 6_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 6_000_000, false),
+            &mut out,
+        );
+        engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 6_000_000, true),
+            &mut out,
+        );
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 6_080_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 6_080_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 6_080_000, true), &mut out);
@@ -2193,9 +2473,18 @@ mod tests {
             ..DmTrackpadConfig::default()
         });
         out.clear();
-        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 7_000_000, false), &mut out);
-        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 7_000_000, false), &mut out);
-        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 7_000_000, true), &mut out);
+        sup_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 7_000_000, false),
+            &mut out,
+        );
+        sup_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 7_000_000, false),
+            &mut out,
+        );
+        sup_engine.process_touch(
+            &tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 7_000_000, true),
+            &mut out,
+        );
         sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 7_080_000, false), &mut out);
         sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 7_080_000, false), &mut out);
         sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 7_080_000, true), &mut out);

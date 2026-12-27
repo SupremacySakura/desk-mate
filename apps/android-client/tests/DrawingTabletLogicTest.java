@@ -8,7 +8,7 @@ import java.util.Set;
 /**
  * Pure Java 17 host-side unit tests for DeskMate Android Drawing Tablet math,
  * 150 ms palm-rejection state machine, and ExpressKeys multi-profile JSON engine.
- * Executed via apps/common/tests/run_android_logic_test.sh with zero Android stubs.
+ * Executed via apps/android-client/tests/run_java_tests.sh with zero Android stubs.
  */
 public final class DrawingTabletLogicTest {
     private static int failures = 0;

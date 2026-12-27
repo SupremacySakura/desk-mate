@@ -27,6 +27,30 @@ final class PressureCurve {
     private static final int MAX_CONFIG_JSON_LEN = 4096;
     private static final int SOLVER_ITERATIONS = 30;
 
+    @FunctionalInterface
+    interface RustEvaluator {
+        float eval(int mode, float gamma, float p0, float p1, float p2, float p3, float raw);
+    }
+
+    private static volatile RustEvaluator rustEvaluator;
+
+    static void setRustEvaluator(RustEvaluator evaluator) {
+        rustEvaluator = evaluator;
+    }
+
+    private static int modeToNativeCode(String mode) {
+        if (MODE_SOFT.equals(mode)) {
+            return 0;
+        }
+        if (MODE_FIRM.equals(mode)) {
+            return 2;
+        }
+        if (MODE_CUSTOM.equals(mode)) {
+            return 3;
+        }
+        return 1;
+    }
+
     static final class Config {
         final int schemaVersion;
         final String mode;
@@ -612,6 +636,18 @@ final class PressureCurve {
     }
 
     float evaluate(float rawPressure) {
+        final RustEvaluator evaluator = rustEvaluator;
+        if (evaluator != null) {
+            final Config current = this.config;
+            return evaluator.eval(
+                modeToNativeCode(current.mode),
+                1.0f,
+                (float) current.x1,
+                (float) current.y1,
+                (float) current.x2,
+                (float) current.y2,
+                rawPressure);
+        }
         final double x = clamp01((double) rawPressure);
         if (x <= 0.0) {
             return 0f;

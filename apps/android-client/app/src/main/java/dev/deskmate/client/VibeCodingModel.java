@@ -22,13 +22,24 @@ final class VibeCodingModel {
     static final int MAX_AUTO_SEND_DELAY_MS = 1000;
     public static final int MAX_PROMPT_UTF8_BYTES = 4000;
 
+    @FunctionalInterface
+    interface RustJsonInvoker {
+        String invoke(String op, String reqJson);
+    }
+
+    private static volatile RustJsonInvoker rustJsonInvoker;
+
+    static void setRustJsonInvoker(RustJsonInvoker invoker) {
+        rustJsonInvoker = invoker;
+    }
+
     enum PromptValidationResult {
         VALID,
         EMPTY,
         TOO_LONG
     }
 
-    // DeskMate wire key flags & modifier bitmask (core/include/deskmate/protocol_input_audio.hpp).
+    // DeskMate wire key flags & modifier bitmask (rust/crates/deskmate-protocol/src/protocol.rs).
     static final int HID_FLAG_KEY_DOWN = 0x0001;
     static final int HID_FLAG_RELEASE_ALL = 0x0008;
     static final int MOD_SHIFT = 0x0010;
@@ -792,6 +803,18 @@ final class VibeCodingModel {
     }
 
     static PromptValidationResult validatePromptText(String text) {
+        final RustJsonInvoker invoker = rustJsonInvoker;
+        if (invoker != null) {
+            final StringBuilder req = new StringBuilder(64);
+            req.append("{\"text\":");
+            appendJsonString(req, text != null ? text : "");
+            req.append('}');
+            final String resp = invoker.invoke("vibe_coding.validate_prompt", req.toString());
+            final PromptValidationResult rustResult = parseValidatePromptResponse(resp);
+            if (rustResult != null) {
+                return rustResult;
+            }
+        }
         if (text == null || text.trim().isEmpty()) {
             return PromptValidationResult.EMPTY;
         }
@@ -799,6 +822,41 @@ final class VibeCodingModel {
             return PromptValidationResult.TOO_LONG;
         }
         return PromptValidationResult.VALID;
+    }
+
+    private static PromptValidationResult parseValidatePromptResponse(String resp) {
+        if (resp == null || resp.isEmpty()) {
+            return null;
+        }
+        try {
+            final Object rootObj = new JsonParser(resp).parse();
+            if (!(rootObj instanceof Map<?, ?> root)) {
+                return null;
+            }
+            if (!Boolean.TRUE.equals(root.get("ok"))) {
+                return null;
+            }
+            final Object dataObj = root.get("data");
+            if (!(dataObj instanceof Map<?, ?> data)) {
+                return null;
+            }
+            final Object resultObj = data.get("result");
+            if (!(resultObj instanceof String result)) {
+                return null;
+            }
+            if ("valid".equals(result)) {
+                return PromptValidationResult.VALID;
+            }
+            if ("empty".equals(result)) {
+                return PromptValidationResult.EMPTY;
+            }
+            if ("too_long".equals(result)) {
+                return PromptValidationResult.TOO_LONG;
+            }
+            return null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     static String promptValidationError(String text) {

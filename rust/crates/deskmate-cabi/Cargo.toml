@@ -1,0 +1,18 @@
+[package]
+name = "deskmate-cabi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "deskmate_cabi"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Standalone native contract programs need one archive containing both Rust APIs.
+standalone-desktop = ["dep:deskmate_desktop_core"]
+
+[dependencies]
+deskmate-protocol = { path = "../deskmate-protocol" }
+deskmate-transport = { path = "../deskmate-transport" }
+deskmate_desktop_core = { path = "../../../desktop-core", optional = true }

@@ -1,0 +1,15 @@
+[package]
+name = "deskmate-ohos-ffi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "deskmate_ohos_ffi"
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[dependencies]
+deskmate-mobile-engine = { path = "../deskmate-mobile-engine" }
+deskmate-mobile-core = { path = "../deskmate-mobile-core" }
+deskmate-transport = { path = "../deskmate-transport" }
+deskmate-protocol = { path = "../deskmate-protocol" }

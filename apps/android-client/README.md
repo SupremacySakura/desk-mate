@@ -1,7 +1,8 @@
 # DeskMate Android Client
 
-Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用
-`core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`、`AAudio` 播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
+Android 副屏客户端（零第三方依赖，Java UI + 纯 Rust JNI 运行时）：通过 `UsbManager.openAccessory()` 接入 AOA，经纯 Rust JNI 库
+`libdeskmate_android_ffi.so`（`deskmate-mobile-engine` 的 `MobileSessionRuntime` 与 `deskmate-protocol` `DeviceSession`）驱动会话，
+`AMediaCodec` 直接解码到 `SurfaceView`、Rust 音频后端播放主机系统音频，支持多点触控反控与「键盘与触控板 + 跨平台 Touch Bar」热切换。
 
 局域网与 IP-over-USB（USB 共享网络）UDP 模式下，采用独立高优先级 UDP 收包线程 + 抖动感知帧调度（`LanFramePacer`）+ 事件驱动多 fd `poll()`（同时监听 `wake_fd`、`tcp_fd` 与 `udp_fd`，消除 1–4 ms 定时器轮询抖动）且每次唤醒最多排空 `1024` 个 UDP 数据报；支持 UDP v2 多块小矩阵 FEC（`kLanVideoConfigFlagMultiBlockUdp = 0x04`，单帧纯 UDP 最高约 `2.7 MiB`），分片足够重组时立即送入 MediaCodec；瞬时无线断链支持最多 3 次基于已配对指纹的自动重连。交帧后 25 ms 内到达的有效分片仍可计入[丢包统计](../../docs/lan-protocol-v2.md)，没有结算样本的窗口跳过反馈。
 多网卡发现通过 Java `NetworkInterface` 枚举本机私网/USB 网卡（含 `rndis*`/`usb*`/`ncm*`）传给原生发现层做定向广播与单播探测，并在首页提供 12 秒 TTL 防抖缓存、失效 IP 即时剔除、`USB 共享网络` 频道/HUD 徽章与 `IP-over-USB > USB AOA > Wi-Fi LAN` 三级仲裁；诊断层同步上报 `HEVC Main 4:4:4` 硬件解码探测结果。
@@ -22,7 +23,13 @@ Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：
 
 - Android Studio（AGP 8.7 / Gradle 8.9）
 - Android SDK 35
-- NDK 27+、CMake 3.22.1（SDK Manager 安装）
+- NDK 27+（SDK Manager 安装）与 Rust `rustup` 工具链（含 Android 交叉编译 target：
+  `aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`）
+
+生产构建已切换为纯 Rust 运行时：`NativeBridge` 只 `System.loadLibrary("deskmate_android_ffi")`，
+APK 只打包 `libdeskmate_android_ffi.so`。Gradle 的 `preBuild` 会调用
+`scripts/build-mobile-rust.sh` 交叉编译三个 ABI 的 Rust `.so` 到 `jniLibs`；
+脚本自动选用 SDK `ndk/` 下最新安装的 NDK（也可用环境变量 `NDK` 指定），无需 CMake。
 
 ```sh
 cd apps/android-client
@@ -41,17 +48,37 @@ cd apps/android-client
 ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
   bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/debug/app-debug.apk
-# -> dist/android/DeskMate-v2.2.0-android-debug.apk
+# -> dist/android/DeskMate-v2.4.0-android-debug.apk
 
 # 正式 Release 签名（默认从 ~/deskmate-signing/android/deskmate-android-release.jks
 # 与 macOS 钥匙串 dev.deskmate.android.release-keystore 静默读取密码）：
 SIGN_MODE=release bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/release/app-release.apk
-# -> dist/android/DeskMate-v2.2.0-android.apk (+ .sha256)
+# -> dist/android/DeskMate-v2.4.0-android.apk (+ .sha256)
 ```
 
-脚本依次执行 `aapt2 compile/link` → `javac` → `d8` → NDK clang++ → `zip`
-→ `zipalign -P 16` → `apksigner`。可用 `ABIS="arm64-v8a"` 只打单一 ABI。
+脚本依次执行 Rust release 交叉编译（`scripts/build-mobile-rust.sh`，NDK clang 作为 linker，
+校验 16 KB ELF `LOAD` 对齐与 63 个 JNI 导出符号）→ `aapt2 compile/link` → `javac` → `d8` →
+只打包 `libdeskmate_android_ffi.so` → `zipalign -P 16` → `apksigner`。默认 ABI 为
+`arm64-v8a x86_64`，可用 `ABIS="armeabi-v7a"` 或 `ABIS="arm64-v8a"` 只打单一 ABI。
+
+#### 纯 Rust 运行时
+
+生产包固定使用 `deskmate-android-ffi` 的 `libdeskmate_android_ffi.so`（无需任何开关环境变量）：
+`jni_bridge.rs` 直接以 Rust JNI 实现 `NativeBridge.java` 声明的全部 63 个 native 方法，会话、
+编解码协商、LAN 连接、剪贴板、音频与麦克风生命周期统一交给 `deskmate-mobile-engine` 的
+`MobileSessionRuntime`，底层复用纯 Rust 线缆协议、USB 配件 I/O 与 LAN 传输。
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo fetch --locked --manifest-path rust/Cargo.toml --target aarch64-linux-android --target x86_64-linux-android
+```
+
+会话握手/首帧超时保持旧 Android 20 s / 10 s 语义，并依据 `preferredCodec`、`dynamicRangeMode`、
+Main10 硬件支持、自定义目标分辨率与屏幕原生分辨率回退生成 `capabilities`（详见
+[ADR-0012](../../docs/adr/0012-unified-rust-core-and-mobile-migration.md)）。
+旧 C++ 引擎（`client_engine.cpp`、`jni_bridge.cpp` 等）与 `app/src/main/cpp/` 目录已物理删除，仓库不存在 C++/Rust 双轨开关；
+现有 Java 17 UI 与平台权限、Surface 壳保留不变。
 
 脚本同时支持 macOS 与 Linux 宿主（PR 门禁 `.github/workflows/ci.yml` 的
 `android-apk` 任务在 `ubuntu-latest` 上运行）：NDK 预编译工具链目录按 `uname -s`
@@ -59,9 +86,7 @@ SIGN_MODE=release bash apps/android-client/package_apk.sh
 `ANDROID_SDK_ROOT`，其次 `ANDROID_HOME`；JDK 优先取 `JAVA_HOME`，其次 macOS 上
 Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 
-注意：`core/lifecycle.cpp` 的 128 位中间值已改用可移植 C++20 limb 算术
-（不再依赖 `__int128` 扩展），但默认仍只打 `arm64-v8a` 与 `x86_64`
-（真机用前者，模拟器用后者）。
+默认 `ABIS="arm64-v8a x86_64"` 打双 ABI 包（真机用前者，模拟器用后者），也可用 `ABIS="armeabi-v7a"` 单独构建 32 位包。
 
 `app/build.gradle.kts` 同样支持可选的 `signingConfigs.create("release")`（读取环境变量 `ANDROID_KEYSTORE_PATH` / `RELEASE_KEYSTORE`、`ANDROID_KEYSTORE_PASSWORD` / `RELEASE_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS` / `RELEASE_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` / `RELEASE_KEY_PASS`），未配置时不改变 debug 构建行为。
 
@@ -72,27 +97,26 @@ Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 ### 应用内 Ed25519 签名自动更新
 
 - 在「设置 → 关于 → 应用更新」中支持检查更新、下载进度展示、取消下载、可选 GitHub HTTPS 加速前缀（直连 / `ghfast.top` / `gh-proxy.com` / 自定义 HTTPS 前缀）以及「启动时自动检查更新」（**默认关闭**，开启后仅在首页空闲态静默检查）。
-- 通过 JNI 复用 `apps/common` 的 `parse_update_manifest`、`is_newer_version`、`sha256_file`、`verify_artifact_signature`（SHA-256 + Ed25519 双重校验，兼容 Android 8.0–12）；手动处理最多 5 跳重定向并逐跳校验 HTTPS 白名单，严禁 HTTPS → HTTP 降级。
+- 通过 JNI 调用 `deskmate-transport` 的纯 Rust 更新清单与签名校验（`parse_and_verify_update_manifest_json` / `verify_update_artifact_file`，SHA-256 + Ed25519 双重校验，兼容 Android 8.0–12）；手动处理最多 5 跳重定向并逐跳校验 HTTPS 白名单，严禁 HTTPS → HTTP 降级。
 - 安装前通过 `PackageManager.getPackageArchiveInfo` 校验包名、`versionCode` 递增与签名证书 SHA-256 一致性，再经 `PackageInstaller.Session`（显式 `UpdateInstallReceiver` + `FLAG_MUTABLE`）拉起系统安装器；若尚未授予「安装未知应用」权限（`REQUEST_INSTALL_PACKAGES`），返回应用后自动续装。
 - 核心画面、触控、音频与剪贴板仍 100% 在 USB / 私有局域网内直连处理，不上传公网或个人信息。
 
 ## 宿主侧契约与逻辑单元测试
 
 ```sh
-bash apps/common/tests/run_android_io_test.sh
-bash apps/common/tests/run_android_logic_test.sh
+bash apps/android-client/tests/run_java_tests.sh
 ```
 
-- `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）和 `Step3bUiAndKeyboardTest`（`shouldReturnHomeOnDisconnect`、`DisplayKeyboardHelper` 高度钳位与 OS 布局识别、全局主题色同步与悬浮键盘防卡键契约）。
-- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
-- `run_android_io_test.sh` 的 `MicCapturerTest` 模拟阻塞式录音读取，验证主动停止可以及时回收采集线程，且快速重启时旧线程的清理和延迟错误不会影响新录音。
+- `run_java_tests.sh` 使用 JDK 17（自动探测 `JAVA_HOME` 或 Android Studio JBR）以 `javac --release 17 -Werror -Xlint:all` 编译并运行 `apps/android-client/tests/` 下全部 20 个 `*Test.java`（含 `DrawingTabletLogicTest`、`PressureCurveTest`、`CanvasGestureRecognizerTest`、`ClipboardSyncHelperTest`、`MultiFingerTouchPassthroughTest`、`MobileThemeAndSettingsModelTest`、`AppUpdatePolicyTest`，以及 `Step3aParityTest`、`Step3bUiAndKeyboardTest`、`DisplayTransitionStateTest`、`VibeCodingLogicTest` 等），零 Android SDK/Gradle 依赖（Android 注解/音频类最小 stub 位于 `tests/stubs/`）。
+- 原 C++ `ClientEngine` / fd / 重连 / 解码恢复测试已随旧 C++ 引擎退役，其契约由 Rust 测试承接：数位板模式切换与 `TabletTargetInfo`/手写笔/0x1D FIFO 见 `deskmate-mobile-engine/tests/mobile_engine_session_tests.rs`（`drawing_tablet_target_pen_flow_and_text_fifo`）及 `tests/cpp/session_extensions_tests.cpp`，配件 fd `POLLIN` 契约见 `deskmate-mobile-engine/tests/mobile_engine_phase4a_tests.rs`（`fd_io_tests`），媒体 C ABI 见 `deskmate-android-ffi/tests/android_media_tests.rs`。
 
 ## 结构
 
 ```text
-app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 单次许可门控 + staging 缓冲 + 无锁原子计数
-app/src/main/cpp/client_engine.cpp              单线程顺序 DeviceSession 驱动、工作模式热切换（含 DrawingTablet）、原始 HID/触控板/手写笔直通、Touch Bar 协议与音频空闲回收
-app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
+（C++ 目录 app/src/main/cpp 已删除；原生层全部位于 Rust）
+rust/crates/deskmate-android-ffi/src/jni_bridge.rs   纯 Rust JNI 实现 NativeBridge 63 个 native 方法、Surface/Window 生命周期与回调
+rust/crates/deskmate-android-ffi/src/video_decoder.rs AMediaCodec 低延迟解码 → Surface
+rust/crates/deskmate-mobile-engine/src/runtime.rs     MobileSessionRuntime：会话、USB/LAN 抢占、输入/笔/Touch Bar/剪贴板/音频统一驱动
 app/src/main/java/.../AccessoryLink.java        USB 授权、授权后读取主机序列号、主动断开与 handle 所有权
 app/src/main/java/.../BackgroundAudioKeeper.java 后台保活状态协调器（工作模式运行期间维持 connectedDevice，音频活跃且开关开启时叠加 mediaPlayback + MediaSession，对齐鸿蒙端）
 app/src/main/java/.../BackgroundAudioService.java connectedDevice|mediaPlayback 前台服务、按需 MediaSession 媒体通知与 PARTIAL_WAKE_LOCK（零后台录音）
@@ -180,7 +204,7 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - 后台保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `connectedDevice|mediaPlayback` 类型 `BackgroundAudioService`（零新增权限、零 `microphone` 后台类型、零后台录音）。已连接且处于工作模式（扩展副屏、镜像主屏、键盘与触控板、数位板等）期间自动维持 `connectedDevice` 前台服务保活；仅在 `audioActive && audioOutputEnabled` 时动态叠加 `mediaPlayback` 与 `MediaSession`，停播或关闭音频开关立即回落并释放 `MediaSession`；通知按当前传输通道（USB / Wi-Fi）如实展示；断连、返回首页、`onDestroy` 或 `onTaskRemoved` 立即停服撤通知；Android 12+ 后台启动受限时于返回前台自动补启。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。
 - 纯 USB 零权限跨端文本剪贴板同步（对齐鸿蒙版，不新增 `AndroidManifest.xml` 权限）：
-  - **电脑 → 平板/手机（自动）**：`ClientEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `jni_bridge.cpp` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 音频与协同 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。
+  - **电脑 → 平板/手机（自动）**：纯 Rust 会话引擎收到 `ClipboardSync (0x18)` 重组文本后经 `deskmate-android-ffi/src/jni_bridge.rs` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 音频与协同 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。
   - **平板/手机 → 电脑（显式点击）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条分别提供「发送剪贴板到电脑」与「剪贴板」按钮；前台点击时读取 `ClipboardManager` 纯文本，经 `ClipboardSyncHelper` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后以原始 UTF-8 `byte[]` 经 JNI 发送（旧版电脑端自动隐藏不报错）。
 
 ## 已知边界

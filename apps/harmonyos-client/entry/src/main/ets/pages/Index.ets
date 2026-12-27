@@ -1448,7 +1448,7 @@ struct Index {
         return;
       }
     }
-    if (this.lanSessionActive || this.activeTransport.startsWith('lan')) {
+    if (this.lanSessionActive || this.activeTransport.startsWith('lan') || this.activeTransport.startsWith('usb_ip')) {
       if (this.lanHostIp.length > 0) {
         this.handleConnectLanHost(this.lanHostIp, 19820, '', this.lanFingerprint);
         return;
@@ -1730,7 +1730,8 @@ struct Index {
         parsed.lifecycle !== 'background' && parsed.surface === 'attached';
       const isLanTransport: boolean =
         this.lanSessionActive ||
-        (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+        (parsed.transport !== undefined &&
+          (parsed.transport.startsWith('lan') || parsed.transport.startsWith('usb_ip')));
       const watchdogRenderDead: boolean = this.displayRecoveryWatchdog.evaluateRenderDead({
         nowMs: now,
         isLanTransport: isLanTransport,
@@ -2309,7 +2310,9 @@ struct Index {
     const denom: number = rxDelta + dropDelta;
     this.dropRatePct = denom > 0 ? (dropDelta * 100 / denom) : 0;
     const isLanTransport: boolean =
-      this.lanSessionActive || this.activeTransport === 'lan' || this.activeTransport.startsWith('lan');
+      this.lanSessionActive ||
+      this.activeTransport.startsWith('lan') ||
+      this.activeTransport.startsWith('usb_ip');
     const measuredRxKbps: number | undefined = parsed.performance?.measuredRxBitrateKbps;
     if (isLanTransport && parsed.lanBitrateKbps !== undefined && parsed.lanBitrateKbps > 0) {
       this.bitrateMbps = parsed.lanBitrateKbps / 1000.0;
@@ -4210,7 +4213,9 @@ struct Index {
     const isLanRow: boolean =
       this.lanSessionActive ||
       this.activeTransport.startsWith('lan') ||
-      (parsed.transport !== undefined && parsed.transport.startsWith('lan'));
+      this.activeTransport.startsWith('usb_ip') ||
+      (parsed.transport !== undefined &&
+        (parsed.transport.startsWith('lan') || parsed.transport.startsWith('usb_ip')));
     const rowRttMs: number = isLanRow
       ? (this.lanRttMs >= 0 ? this.lanRttMs : this.linkRttMs)
       : this.linkRttMs;
@@ -4220,7 +4225,11 @@ struct Index {
       { label: '传输通道', value: lanTransportDisplayName(this.activeTransport) },
       { label: '链路状态', value: this.link.message }
     ];
-    if (this.lanSessionActive || (parsed.transport !== undefined && parsed.transport.startsWith('lan'))) {
+    if (
+      this.lanSessionActive ||
+      (parsed.transport !== undefined &&
+        (parsed.transport.startsWith('lan') || parsed.transport.startsWith('usb_ip')))
+    ) {
       rows.push(
         { label: '局域网主机', value: `${parsed.lanHostName || this.lanHostName || '--'} (${parsed.lanIp || this.lanHostIp || '--'})` },
         { label: '局域网链路质量', value: `RTT ${this.lanRttMs >= 0 ? this.lanRttMs.toFixed(1) + ' ms' : '--'} · 丢包 ${this.lanLossPct.toFixed(2)}% · FEC恢复 ${this.lanFecRecovered} 帧` }

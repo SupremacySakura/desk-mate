@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure Android Framework Camera2 + TextureView + ImageReader QR scanner overlay
- * backed by the zero-dependency C++20 QR decoder (NativeBridge.decodeQrLuma).
+ * backed by the Rust QR decoder (NativeBridge.decodeQrLuma).
  */
 @SuppressLint("ViewConstructor")
 final class QrScannerView extends FrameLayout {

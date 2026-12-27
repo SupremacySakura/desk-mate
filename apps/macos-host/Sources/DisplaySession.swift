@@ -399,7 +399,8 @@ final class DisplaySession {
         position: DisplayPosition = .right,
         savedPlacement: SavedDisplayPlacement? = nil,
         displayName: String = "DeskMate Extended Display",
-        serialNum: UInt32 = 0x0001
+        serialNum: UInt32 = 0x0001,
+        arrange: Bool = true
     ) throws -> DisplaySession {
         let result = DMVirtualDisplaySession.create(
             withLogicalWidth: UInt32(logicalWidth),
@@ -444,7 +445,9 @@ final class DisplaySession {
             targetPixelHeight: logicalHeight * scale,
             isHiDPICapable: scale == 2
         )
-        _ = Self.arrangeDisplays([(session: created, position: position, savedPlacement: savedPlacement)])
+        if arrange {
+            _ = Self.arrangeDisplays([(session: created, position: position, savedPlacement: savedPlacement)])
+        }
         return created
     }
 
@@ -487,7 +490,8 @@ final class DisplaySession {
         savedPlacement: SavedDisplayPlacement? = nil,
         scalePreset: DisplayScalePreset = .standard,
         displayName: String = "DeskMate Extended Display",
-        serialNum: UInt32 = 0x0001
+        serialNum: UInt32 = 0x0001,
+        arrange: Bool = true
     ) throws -> DisplaySession {
         let base = logicalDimensions(pixelWidth: pixelWidth, pixelHeight: pixelHeight, preset: .standard)
         let scale = base.isHiDPI ? 2 : 1
@@ -500,7 +504,8 @@ final class DisplaySession {
                 position: position,
                 savedPlacement: savedPlacement,
                 displayName: displayName,
-                serialNum: serialNum
+                serialNum: serialNum,
+                arrange: arrange
             )
             if scale == 2 && scalePreset != .standard {
                 _ = created.applyScalePreset(scalePreset)
@@ -517,7 +522,8 @@ final class DisplaySession {
                     position: position,
                     savedPlacement: savedPlacement,
                     displayName: displayName,
-                    serialNum: serialNum
+                    serialNum: serialNum,
+                    arrange: arrange
                 )
             }
             throw error

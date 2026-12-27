@@ -529,10 +529,10 @@ std::string serialize_host_ui_state_json(
     out += "],";
     out += "\"usb_tether_device_detected\":" + json_bool(!s.lan_usb_ips.empty()) + ",";
     out += "\"usb_tether_rndis_detected\":" + json_bool(!s.lan_usb_ips.empty()) + ",";
-    out += "\"host_fingerprint\":\"\",";
+    out += "\"host_fingerprint\":" + json_string(s.lan_host_fingerprint) + ",";
     out += "\"pin\":" + json_string(s.lan_pin) + ",";
-    out += "\"pin_locked\":false,";
-    out += "\"qr_remaining_seconds\":0,";
+    out += "\"pin_locked\":" + json_bool(s.lan_pin_locked) + ",";
+    out += "\"qr_remaining_seconds\":" + std::to_string(s.lan_qr_remaining_seconds) + ",";
     out += "\"qr_uri\":" + json_string(s.lan_qr_uri) + ",";
     out += "\"trusted_count\":" + std::to_string(s.lan_trusted_count) + ",";
     out += "\"trusted_devices\":[";

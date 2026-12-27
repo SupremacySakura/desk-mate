@@ -1,3 +1,5 @@
+> **状态说明（历史基准探针）**：本基准 Makefile 依赖已退役的根目录 `core/` C++ 参考实现快照，已退出当前构建与 CI（`make` 会显式报错退出）。其中软件基线数据为迁移期采集的历史测量值；当前性能打点与窗口统计逻辑见 `rust/crates/deskmate-transport/src/performance_diagnostics.rs` 与 `deskmate-mobile-engine/src/runtime_diag.rs`。
+
 # Gate 4A：性能与延迟基准（量化基线 + 240fps 光学测量流程）
 
 状态：**软件基线已在本机实测；光学延迟与 1h 浸泡仍为 `PENDING_HARDWARE_CAPTURE` /

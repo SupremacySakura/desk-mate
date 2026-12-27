@@ -47,7 +47,7 @@ impl ConnectionPhase {
     }
 }
 
-/// Work modes matching `core/include/deskmate/protocol.hpp` plus v2.5.0 mode 5 (`InputShare`).
+/// Work modes matching `deskmate-protocol/src/protocol.rs` plus v2.5.0 mode 5 (`InputShare`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WorkMode {
@@ -669,10 +669,7 @@ mod tests {
             "等待设备确认"
         );
         assert_eq!(ConnectionPhase::Ready.label(), "可用");
-        assert_eq!(
-            ConnectionPhase::PausedOrRecovering.label(),
-            "暂停／恢复中"
-        );
+        assert_eq!(ConnectionPhase::PausedOrRecovering.label(), "暂停／恢复中");
         assert_eq!(ConnectionPhase::BlockedOrFailed.label(), "受阻／失败");
         assert_eq!(
             ConnectionPhase::CancelledOrDisconnected.label(),

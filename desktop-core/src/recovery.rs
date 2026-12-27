@@ -643,7 +643,8 @@ impl RecoverySessionCoordinator {
             let should_show_popup = !entry.auth_prompt_shown;
             entry.auth_prompt_shown = true;
             entry.last_tier = RecoveryTier::Tier2GuidedUserFix;
-            let plan = build_guided_fix_plan(blocker, RecoveryTier::Tier2GuidedUserFix, target_mode);
+            let plan =
+                build_guided_fix_plan(blocker, RecoveryTier::Tier2GuidedUserFix, target_mode);
             let retries_remaining = entry
                 .auto_retry_budget
                 .saturating_sub(entry.auto_retries_used);
@@ -666,8 +667,7 @@ impl RecoverySessionCoordinator {
         {
             entry.auto_retries_used += 1;
             entry.last_tier = RecoveryTier::Tier1AutoSelfHeal;
-            let plan =
-                build_guided_fix_plan(blocker, RecoveryTier::Tier1AutoSelfHeal, target_mode);
+            let plan = build_guided_fix_plan(blocker, RecoveryTier::Tier1AutoSelfHeal, target_mode);
             let retries_remaining = entry
                 .auto_retry_budget
                 .saturating_sub(entry.auto_retries_used);
@@ -1044,8 +1044,11 @@ mod tests {
     fn all_20_blockers_have_plans_and_forbid_silent_mirror_fallback() {
         assert_eq!(BlockerKind::ALL.len(), 20);
         for blocker in BlockerKind::ALL {
-            let plan =
-                build_guided_fix_plan(blocker, RecoveryTier::Tier2GuidedUserFix, WorkMode::ExtendedDisplay);
+            let plan = build_guided_fix_plan(
+                blocker,
+                RecoveryTier::Tier2GuidedUserFix,
+                WorkMode::ExtendedDisplay,
+            );
             assert!(plan.forbids_silent_mirror_fallback);
             assert!(plan.recheck_required);
             assert!(!plan.headline.is_empty());
@@ -1066,7 +1069,11 @@ mod tests {
         let key = RecoveryKey::new("tablet-a", 10, "video_first_frame");
 
         // Retry 1
-        let d1 = coord.record_fault(key.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
+        let d1 = coord.record_fault(
+            key.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
         assert_eq!(d1.tier, RecoveryTier::Tier1AutoSelfHeal);
         assert_eq!(d1.retry_attempt, 1);
         assert_eq!(d1.retries_remaining, 1);
@@ -1074,14 +1081,22 @@ mod tests {
         assert!(d1.plan.forbids_silent_mirror_fallback);
 
         // Retry 2
-        let d2 = coord.record_fault(key.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
+        let d2 = coord.record_fault(
+            key.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
         assert_eq!(d2.tier, RecoveryTier::Tier1AutoSelfHeal);
         assert_eq!(d2.retry_attempt, 2);
         assert_eq!(d2.retries_remaining, 0);
         assert!(!d2.should_show_popup);
 
         // Exhausted -> Tier 2 guided fix with Tier 3 report entry
-        let d3 = coord.record_fault(key.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
+        let d3 = coord.record_fault(
+            key.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
         assert_eq!(d3.tier, RecoveryTier::Tier2GuidedUserFix);
         assert_eq!(d3.retry_attempt, 0);
         assert_eq!(d3.retries_remaining, 0);
@@ -1099,13 +1114,25 @@ mod tests {
         let k_a1_stage2 = RecoveryKey::new("tablet-a", 1, "decode");
         let k_b1 = RecoveryKey::new("tablet-b", 1, "capture");
 
-        let _ = coord.record_fault(k_a1.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
-        let _ = coord.record_fault(k_a1.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
+        let _ = coord.record_fault(
+            k_a1.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
+        let _ = coord.record_fault(
+            k_a1.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
         assert_eq!(coord.retries_used(&k_a1), 2);
 
         // Different attempt, stage, or device each have fresh budget = 2.
         for fresh in [k_a2, k_a1_stage2, k_b1] {
-            let d = coord.record_fault(fresh, BlockerKind::ClientNoRenderProgress, WorkMode::ExtendedDisplay);
+            let d = coord.record_fault(
+                fresh,
+                BlockerKind::ClientNoRenderProgress,
+                WorkMode::ExtendedDisplay,
+            );
             assert_eq!(d.tier, RecoveryTier::Tier1AutoSelfHeal);
             assert_eq!(d.retries_remaining, 1);
         }
@@ -1172,14 +1199,21 @@ mod tests {
         let mut coord = RecoverySessionCoordinator::default();
         let key = RecoveryKey::new("win-host", 3, "vdd");
 
-        coord.record_fault(key.clone(), BlockerKind::WindowsVddMissing, WorkMode::ExtendedDisplay);
+        coord.record_fault(
+            key.clone(),
+            BlockerKind::WindowsVddMissing,
+            WorkMode::ExtendedDisplay,
+        );
         // Recheck before fix completed is rejected.
         assert_eq!(
             coord.apply_recheck_result(&key, true),
             Err(RecoveryTransitionError::RecheckRequiresCompletedFix)
         );
 
-        assert_eq!(coord.begin_fix_action(&key).unwrap(), FixActionState::InProgress);
+        assert_eq!(
+            coord.begin_fix_action(&key).unwrap(),
+            FixActionState::InProgress
+        );
         assert_eq!(
             coord.begin_fix_action(&key),
             Err(RecoveryTransitionError::ActionAlreadyInProgress)
@@ -1350,9 +1384,21 @@ mod tests {
         let a1 = RecoveryKey::new("tablet-a", 1, "capture");
         let a2 = RecoveryKey::new("tablet-a", 2, "capture");
         let b1 = RecoveryKey::new("tablet-b", 1, "capture");
-        coord.record_fault(a1.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
-        coord.record_fault(a2.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
-        coord.record_fault(b1.clone(), BlockerKind::HostNoFrames, WorkMode::ExtendedDisplay);
+        coord.record_fault(
+            a1.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
+        coord.record_fault(
+            a2.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
+        coord.record_fault(
+            b1.clone(),
+            BlockerKind::HostNoFrames,
+            WorkMode::ExtendedDisplay,
+        );
 
         assert_eq!(coord.clear_attempt("tablet-a", 1), 1);
         assert!(coord.fix_state(&a1).is_none());
@@ -1363,9 +1409,9 @@ mod tests {
     fn responsible_side_hint(decision: &RecoveryDecision) -> &'static str {
         match decision.plan.responsible_side {
             ResponsibilitySide::Client => decision.plan.client_side_hint,
-            ResponsibilitySide::Host
-            | ResponsibilitySide::Both
-            | ResponsibilitySide::None => decision.plan.host_side_hint,
+            ResponsibilitySide::Host | ResponsibilitySide::Both | ResponsibilitySide::None => {
+                decision.plan.host_side_hint
+            }
         }
     }
 }

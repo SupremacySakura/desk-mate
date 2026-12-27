@@ -156,11 +156,7 @@ impl MultiDeviceResourceAllocator {
         };
 
         // Pick peak of decayed history vs new event, with debounce deadband on downward wobble.
-        let candidate = if clamped >= decayed {
-            clamped
-        } else {
-            decayed
-        };
+        let candidate = if clamped >= decayed { clamped } else { decayed };
 
         if (candidate - track.smoothed).abs() >= INTERACTION_DEBOUNCE_EPSILON
             || candidate == 0.0
@@ -201,8 +197,8 @@ impl MultiDeviceResourceAllocator {
         };
 
         // Step 1: Reserve control channel, key-up releases, heartbeats, and essential audio first.
-        let reserved_control = (CONTROL_AND_AUDIO_RESERVE_MBPS * sessions.len() as f32)
-            .min(total_bitrate * 0.25);
+        let reserved_control =
+            (CONTROL_AND_AUDIO_RESERVE_MBPS * sessions.len() as f32).min(total_bitrate * 0.25);
         let available_video_bitrate = (total_bitrate - reserved_control).max(0.0);
 
         // Pre-compute smoothed interaction scores and per-session eligibility.
@@ -222,7 +218,8 @@ impl MultiDeviceResourceAllocator {
         let mut video_slots: Vec<VideoSlot> = Vec::new();
 
         for s in sessions {
-            let smoothed = self.update_interaction(&s.device_id, s.recent_interaction_score, now_ms);
+            let smoothed =
+                self.update_interaction(&s.device_id, s.recent_interaction_score, now_ms);
             let out_idx = results.len();
 
             if !s.work_mode.is_video_mode() {
@@ -412,7 +409,9 @@ impl MultiDeviceResourceAllocator {
                 let total_weight: f32 = video_slots
                     .iter()
                     .enumerate()
-                    .filter(|(i, v)| !v.is_static_idle && alloc_fps[*i] + 0.1 < v.effective_fps_cap as f32)
+                    .filter(|(i, v)| {
+                        !v.is_static_idle && alloc_fps[*i] + 0.1 < v.effective_fps_cap as f32
+                    })
                     .map(|(_, v)| v.weight)
                     .sum();
                 if total_weight <= 0.0 {
@@ -444,7 +443,10 @@ impl MultiDeviceResourceAllocator {
             let fps_out = alloc_fps[i].round().clamp(0.0, v.requested_fps as f32) as u32;
             let mut parts = vec![format!("优先级：{}", s.priority.label())];
             if v.is_static_idle {
-                parts.push(format!("画面静止优先裁剪重复帧至 {} FPS", STATIC_IDLE_TRIM_FPS));
+                parts.push(format!(
+                    "画面静止优先裁剪重复帧至 {} FPS",
+                    STATIC_IDLE_TRIM_FPS
+                ));
             }
             if v.isolated_by_own_link {
                 parts.push("仅受自身链路波动限制，不影响其他独立链路设备".to_string());
@@ -587,14 +589,21 @@ mod tests {
         let usb_plus_wifi = sched.allocate(&env, &[healthy_usb, weak_wifi], 100);
 
         // USB device retains its exact solo throughput & FPS despite peer Wi-Fi degradation.
-        assert!((usb_plus_wifi[0].allocated_bitrate_mbps - usb_solo[0].allocated_bitrate_mbps).abs() < 1e-3);
+        assert!(
+            (usb_plus_wifi[0].allocated_bitrate_mbps - usb_solo[0].allocated_bitrate_mbps).abs()
+                < 1e-3
+        );
         assert_eq!(usb_plus_wifi[0].allocated_fps, 60);
         assert!(!usb_plus_wifi[0].isolated_by_own_link);
 
         // Only the weak Wi-Fi device is clamped to its own link ceiling * backoff factor.
         assert!(usb_plus_wifi[1].isolated_by_own_link);
-        assert!(usb_plus_wifi[1].allocated_bitrate_mbps <= 8.0 * UNHEALTHY_LINK_BACKOFF_FACTOR + 0.01);
-        assert!(usb_plus_wifi[1].allocation_reason.contains("不影响其他独立链路"));
+        assert!(
+            usb_plus_wifi[1].allocated_bitrate_mbps <= 8.0 * UNHEALTHY_LINK_BACKOFF_FACTOR + 0.01
+        );
+        assert!(usb_plus_wifi[1]
+            .allocation_reason
+            .contains("不影响其他独立链路"));
     }
 
     #[test]
@@ -655,7 +664,11 @@ mod tests {
     #[test]
     fn p04_host_thermal_pressure_scales_envelope_and_explains_reason() {
         let mut sched = MultiDeviceResourceAllocator::new();
-        let sessions = vec![video_session("a", TransportKind::UsbNet, DevicePriority::Auto)];
+        let sessions = vec![video_session(
+            "a",
+            TransportKind::UsbNet,
+            DevicePriority::Auto,
+        )];
         let nominal = sched.allocate(&default_envelope(50.0, 60.0), &sessions, 0);
         let critical = sched.allocate(
             &HostResourceEnvelope {

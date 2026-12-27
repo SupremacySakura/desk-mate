@@ -37,6 +37,19 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`。
 
+#### 纯 Rust 会话引擎（生产）
+
+HarmonyOS 客户端生产会话引擎已切换为纯 Rust `MobileSessionRuntime`（`deskmate-mobile-engine`），C++ 层 `napi_init.cpp` 仅保留 XComponent 生命周期、触摸采集预处理和 N-API 薄桥，链接 `libdeskmate_ohos_ffi.a`（导出 `dm_ohos_runtime_v1` 与 `dm_ohos_rt_*` C 接口），不再编译 `device_engine.cpp`、`core/src/` 或 `apps/common/src/`。
+
+打包前先从仓库根目录交叉编译 ARM64 release 静态库（默认路径 `rust/target/aarch64-unknown-linux-ohos/release/libdeskmate_ohos_ffi.a`）：
+
+```sh
+rustup target add aarch64-unknown-linux-ohos
+bash scripts/build-mobile-rust.sh --target ohos --profile release --check
+```
+
+随后按本节上方的 `hvigorw assembleHap` 命令构建即可；如需自定义静态库路径，可设置 `DESKMATE_OHOS_RUST_ARCHIVE`。刷新率策略（`ApplyExpectedFrameRate` / `dm_ohos_rs_set_expected_frame_rate`）、剪贴板 threadsafe 回调、麦克风电容/权限拒绝处理、LAN 私网校验与 USB/LAN 抢占优先级均在 Rust 运行时与薄桥中保持对齐，ArkTS UI 接口（`Index.d.ts`）保持不变（见 [ADR-0012](../../docs/adr/0012-unified-rust-core-and-mobile-migration.md#当前实施状态)）。
+
 仓库内的 `build-profile.json5` 保持 `"signingConfigs": []`，**签名材料与口令不入库**。
 装真机时请在 DevEco Studio 里用自己的签名配置构建，或用本地临时配置签名后再安装。
 
@@ -96,9 +109,9 @@ entry/src/main/ets/deskmate/TabletExpressKeys.ets 数位板 ExpressKeys 多方�
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、横屏模式方向切换与常驻 XComponent Surface
 entry/src/main/ets/components/                  方案 A 首页、键盘与触控板、Vibe 控制台与编辑弹窗（VibeCodingPanel / VibeCodingEditorModal）、数位板画布、压感曲线试笔弹窗、电脑端下载提示卡、分类设置页、诊断页与全屏浮窗组件
 entry/src/main/ets/components/StudioGlyph.ets    共享 Quiet Glyph 图标组件（Stack + Path，vp2px 坐标缩放与 ResourceColor 着色）
-entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
-entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
-entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/O
+entry/src/main/cpp/napi_init.cpp                 薄 N-API / XComponent 桥（转发 dm_ohos_rt_* C ABI，零旧 C++ 引擎逻辑）
+entry/src/main/cpp/CMakeLists.txt                仅编译 napi_init.cpp 并链接 libdeskmate_ohos_ffi.a
+rust/crates/deskmate-ohos-ffi/src/                Rust 媒体后端（OH_VideoDecoder → OHNativeWindow、音频、麦克风）与 dm_ohos_runtime_v1 表
 ```
 
 界面图标使用 [`shared/icons/svg`](../../shared/icons/svg) 中的 Quiet Glyph 单色描边源，不在 HarmonyOS 端维护第二套几何。
@@ -107,9 +120,9 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 
 ## 显示、分辨率与性能浮窗
 
-- **输出分辨率**：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 N-API `setPreferredResolution()` 下发给 `DeviceEngine` 并在重连后生效。
+- **输出分辨率**：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 N-API `setPreferredResolution()` 下发给 Rust `MobileSessionRuntime` 并在重连后生效。
 - **画面安全区**：提供 **自动避让 / 对称居中 / 全屏铺满** 三档切换；在「全屏铺满」下仅清零安全区边距，仍按实际协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
-- **全屏性能浮窗与诊断遥测**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**；诊断页另行列出**工作模式**（扩展副屏 / 镜像主屏 / 键盘与触控板）、**画质与码率**（当前画质档位与最高码率上限）、**主机能力**（输入能力位十六进制值 + 镜像 / 画质是否支持）以及来自快照 `performance` 对象的**分阶段性能**、**性能计数**与**恢复与重连**明细。其中 `video_decoder.cpp` 按帧 PTS 统计 `OH_VideoDecoder` 输入至输出的 EMA 平均解码耗时，`device_engine.cpp` 每秒调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并在快照 JSON 中导出 `decodeAvgMs` / `linkRttMs`，ArkTS 侧通过 `@kit.BasicServicesKit` 的 `batteryInfo` 每 15 秒轮询设备电量。
+- **全屏性能浮窗与诊断遥测**：全屏右上角双行悬浮胶囊与诊断页实时展示 **Rx / Rd FPS**（接收/渲染帧率）、**实时丢帧率（%）**、**码率**、**USB 链路往返延迟（RTT，ms）**、**硬件解码耗时（ms）**、**协商分辨率**与**本机电量（%）**；诊断页另行列出**工作模式**（扩展副屏 / 镜像主屏 / 键盘与触控板）、**画质与码率**（当前画质档位与最高码率上限）、**主机能力**（输入能力位十六进制值 + 镜像 / 画质是否支持）以及来自快照 `performance` 对象的**分阶段性能**、**性能计数**与**恢复与重连**明细。其中 Rust `deskmate-ohos-ffi` 解码器按帧统计解码耗时，`MobileSessionRuntime` 周期调用 `DeviceSession::request_clock_sync()` 探测链路 RTT 并在快照 JSON 中导出 `decodeAvgMs` / `linkRttMs`，ArkTS 侧通过 `@kit.BasicServicesKit` 的 `batteryInfo` 每 15 秒轮询设备电量。
 - **画质模式与最高码率上限**：在「系统设置」提供 **画质模式**（标准 / 文字清晰）与 **最高码率**（自动，或 15 / 25 / 45 / 60 / 80 Mbps 档位）两项，选择后通过 `SetStreamQuality`（`0x0D`）热更新到主机，**实时生效、无需重连**；其中 `normalizeMaxBitrateMbps()` 会把取值钳制到 `5–120 Mbps`（`0` 表示自动）。主机未回报 `kInputCapStreamQuality` 时仍会写入设置，但会提示「当前电脑端版本暂不支持实时画质切换 / 最高码率调节」。
 - **人性化故障归因与零权限诊断摘要**：首页状态卡与连接诊断页自动将链路/会话阶段映射为待授权（≥ 8 s 提示）、端口占用、Windows 缺 WinUSB、桌面端休眠恢复或仅充电线/桌面端未就绪（≥ 6 s 提示）等人话指引，诊断页支持免权限 `pasteboard.setData()` 一键 **「复制诊断摘要」**。
 - **纯 USB 零权限跨端文本剪贴板同步**：

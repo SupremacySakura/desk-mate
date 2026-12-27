@@ -49,8 +49,9 @@ LEGACY_DISPLAY_IME_HELPER_ETS = ETS_ROOT / "deskmate" / "DisplayImeHelper.ets"
 STUDIO_GLYPH_ETS = ETS_ROOT / "components" / "StudioGlyph.ets"
 STUDIO_GLYPH_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphData.ets"
 STUDIO_GLYPH_LOCAL_DATA_ETS = ETS_ROOT / "components" / "StudioGlyphLocalData.ets"
-DEVICE_ENGINE_HPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.hpp"
-DEVICE_ENGINE_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "device_engine.cpp"
+RUNTIME_BRIDGE_RS = ROOT / "rust" / "crates" / "deskmate-ohos-ffi" / "src" / "runtime_bridge.rs"
+RUNTIME_RS = ROOT / "rust" / "crates" / "deskmate-mobile-engine" / "src" / "runtime.rs"
+RUNTIME_DIAG_RS = ROOT / "rust" / "crates" / "deskmate-mobile-engine" / "src" / "runtime_diag.rs"
 NAPI_INIT_CPP = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "napi_init.cpp"
 DEVICE_INDEX_DTS = ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "types" / "libdeskmate_device" / "Index.d.ts"
 BG_KEEPER_ETS = ETS_ROOT / "deskmate" / "BackgroundAudioKeeper.ets"
@@ -1113,28 +1114,27 @@ def verify_display_keyboard_static_wiring() -> None:
     ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
     assert "hostSupportsTextInput?: boolean;" in ui_models_src
 
-    eng_hpp = DEVICE_ENGINE_HPP.read_text(encoding="utf-8")
-    for token in ("SendTextInput(", "DrainOrderedInputAndText(", "text_input_outbound_queue_", "has_pending_text_input_"):
-        assert token in eng_hpp, f"device_engine.hpp missing '{token}'"
+    bridge_rs = RUNTIME_BRIDGE_RS.read_text(encoding="utf-8")
+    for token in ("dm_ohos_rt_send_text_input", "K_MAX_TEXT_INPUT_BYTES", "rt.send_text_input(text)"):
+        assert token in bridge_rs, f"ohos-ffi runtime_bridge.rs missing '{token}'"
 
-    eng_cpp = DEVICE_ENGINE_CPP.read_text(encoding="utf-8")
-    for token in (
-        "DeviceEngine::SendTextInput",
-        "kMaxTextInputBytes",
-        "kInputCapTextInput",
-        "send_text_input(",
-        '\\"hostSupportsTextInput\\":',
-    ):
-        assert token in eng_cpp, f"device_engine.cpp missing '{token}'"
-    assert eng_cpp.count("send_text_input(") >= 2, (
-        "device_engine.cpp must drain text_input_outbound_queue_ in both USB and LAN loops"
+    runtime_rs = RUNTIME_RS.read_text(encoding="utf-8")
+    for token in ("RuntimeCommand::SendTextInput", "engine.send_text_input(&text)"):
+        assert token in runtime_rs, f"mobile-engine runtime.rs missing '{token}'"
+
+    runtime_diag_rs = RUNTIME_DIAG_RS.read_text(encoding="utf-8")
+    assert '"hostSupportsTextInput"' in runtime_diag_rs, (
+        "Unified Rust snapshot must expose hostSupportsTextInput for text input capability negotiation"
     )
-    assert eng_cpp.count("text_input_outbound_queue_.clear()") >= 4, (
-        "device_engine.cpp must clear text_input_outbound_queue_ in all session teardown/rebuild blocks"
+    assert "host_supports_text_input: (input_caps & K_INPUT_CAP_TEXT_INPUT)" in (
+        ROOT / "rust/crates/deskmate-mobile-engine/src/engine.rs"
+    ).read_text(encoding="utf-8"), (
+        "Rust MobileEngine must negotiate text input capability from K_INPUT_CAP_TEXT_INPUT"
     )
 
     napi_src = NAPI_INIT_CPP.read_text(encoding="utf-8")
-    assert '"sendTextInput"' in napi_src and "SendTextInput" in napi_src
+    assert '"sendTextInput"' in napi_src and "dm_ohos_rt_send_text_input" in napi_src and "kMaxTextInputBytes" in napi_src
+    assert "device_engine.hpp" not in napi_src
 
     dts_src = DEVICE_INDEX_DTS.read_text(encoding="utf-8")
     assert "export const sendTextInput: (text: string) => number;" in dts_src
@@ -1555,10 +1555,10 @@ print("PASS: all real ArkTS DisplayTransitionState, ConnectionHealth, and RTT la
         raise AssertionError("HomeView.ets missing aboutToDisappear lifecycle guard")
     if "if (this.isDisappeared) {\n      return [];\n    }" not in index_src:
         raise AssertionError("Index.ets handleProbeLanHost missing isDisappeared early return")
-    if "ProbeLanHostJson" not in DEVICE_ENGINE_HPP.read_text(encoding="utf-8"):
-        raise AssertionError("device_engine.hpp missing ProbeLanHostJson")
-    if "ProbeLanHostJson" not in DEVICE_ENGINE_CPP.read_text(encoding="utf-8"):
-        raise AssertionError("device_engine.cpp missing ProbeLanHostJson")
+    if "dm_ohos_lan_probe_json" not in NAPI_INIT_CPP.read_text(encoding="utf-8"):
+        raise AssertionError("napi_init.cpp missing dm_ohos_lan_probe_json wiring for probeLanHostAsync")
+    if "dm_ohos_lan_probe_json" not in RUNTIME_BRIDGE_RS.read_text(encoding="utf-8"):
+        raise AssertionError("runtime_bridge.rs missing dm_ohos_lan_probe_json Rust binding")
     if "probeLanHostAsync" not in NAPI_INIT_CPP.read_text(encoding="utf-8"):
         raise AssertionError("napi_init.cpp missing probeLanHostAsync")
     if "probeLanHostAsync" not in DEVICE_INDEX_DTS.read_text(encoding="utf-8"):

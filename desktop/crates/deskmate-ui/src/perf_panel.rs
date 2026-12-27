@@ -6,7 +6,7 @@ use deskmate_ui_kit::{expand_collapse_icon, glyph, mono_font_family, pin_icon, P
 use gpui::{
     canvas, div, ease_out_quint, fill, point, prelude::*, px, quad, size, Animation,
     AnimationExt, App, BorderStyle, Bounds, Context, Entity, Font, FontWeight, MouseButton,
-    MouseDownEvent, PathBuilder, SharedString, TextAlign, TextRun, Window,
+    MouseDownEvent, PathBuilder, SharedString, TextAlign, TextRun, Window, WindowControlArea,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -243,20 +243,34 @@ impl Render for FloatingPerfPanel {
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, window, _| {
-                    window.start_window_move();
+                .when(!cfg!(target_os = "windows"), |d| {
+                    d.on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, window, _| {
+                        window.start_window_move();
+                    })
                 })
-                .child(div().size(px(7.0)).rounded(Radii::PILL).bg(stability_color))
                 .child(
                     div()
                         .flex_1()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(label),
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .min_w_0()
+                        .when(cfg!(target_os = "windows"), |d| {
+                            d.window_control_area(WindowControlArea::Drag)
+                        })
+                        .child(div().size(px(7.0)).rounded(Radii::PILL).bg(stability_color))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(mono_font_family())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(label),
+                        ),
                 )
                 .child(
                     div()
@@ -382,8 +396,10 @@ impl Render for FloatingPerfPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, window, _| {
-                window.start_window_move();
+            .when(!cfg!(target_os = "windows"), |d| {
+                d.on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, window, _| {
+                    window.start_window_move();
+                })
             })
             // Header (`35px`)
             .child(
@@ -398,11 +414,15 @@ impl Render for FloatingPerfPanel {
                         div()
                             .id("perf-header-device")
                             .flex_1()
+                            .h_full()
                             .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .overflow_hidden()
+                            .when(cfg!(target_os = "windows") && multi_label.is_none(), |d| {
+                                d.window_control_area(WindowControlArea::Drag)
+                            })
                             .when(multi_label.is_some(), |d| {
                                 d.cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, move |_, _w, cx| {

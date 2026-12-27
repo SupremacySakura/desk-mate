@@ -1,11 +1,29 @@
 package dev.deskmate.client;
 
+import android.util.Log;
 import android.view.Surface;
 import java.nio.charset.StandardCharsets;
 
 final class NativeBridge {
+    private static final boolean RUST_MOBILE_CORE_AVAILABLE;
+
     static {
-        System.loadLibrary("deskmate_client");
+        System.loadLibrary("deskmate_android_ffi");
+        boolean rustMobileCoreAvailable = false;
+        try {
+            final float probe = evalPressureCurveRust(
+                1, 1.0f, 0.33f, 0.33f, 0.67f, 0.67f, 0.5f);
+            rustMobileCoreAvailable = Float.isFinite(probe);
+        } catch (UnsatisfiedLinkError error) {
+            Log.d("DeskMateNative", "Rust mobile core symbols unavailable; using Java fallback");
+        }
+        RUST_MOBILE_CORE_AVAILABLE = rustMobileCoreAvailable;
+        if (RUST_MOBILE_CORE_AVAILABLE) {
+            PressureCurve.setRustEvaluator(NativeBridge::evalPressureCurveRust);
+            VibeCodingModel.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
+            MobileWorkspaceModel.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
+            ConnectionDiagnostics.setRustJsonInvoker(NativeBridge::invokeMobileCoreJson);
+        }
     }
 
     static final int ACTION_DOWN = 0;
@@ -62,7 +80,41 @@ final class NativeBridge {
 
     static native String applyUpdateMirrorPrefix(String url, String mirrorPrefix);
 
-    static native String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride);
+    static String decodeQrLuma(byte[] yPlane, int width, int height, int rowStride) {
+        return decodeQrLumaRust(yPlane, width, height, rowStride);
+    }
+
+    private static native String decodeQrLumaRust(byte[] yPlane, int width, int height, int rowStride);
+
+    static boolean isRustMobileCoreAvailable() {
+        return RUST_MOBILE_CORE_AVAILABLE;
+    }
+
+    static float evalPressureCurve(int mode, float gamma, float p0, float p1,
+                                   float p2, float p3, float raw) {
+        if (!RUST_MOBILE_CORE_AVAILABLE) {
+            return PressureCurve.clamp01Float(raw);
+        }
+        return evalPressureCurveRust(mode, gamma, p0, p1, p2, p3, raw);
+    }
+
+    static String invokeMobileCoreJson(String op, String reqJson) {
+        if (!RUST_MOBILE_CORE_AVAILABLE || op == null || op.isEmpty()) {
+            return null;
+        }
+        try {
+            return invokeMobileCoreJsonRust(op, reqJson != null ? reqJson : "{}");
+        } catch (UnsatisfiedLinkError error) {
+            return null;
+        }
+    }
+
+    private static native float evalPressureCurveRust(int mode, float gamma,
+                                                      float p0, float p1,
+                                                      float p2, float p3,
+                                                      float raw);
+
+    private static native String invokeMobileCoreJsonRust(String op, String reqJson);
 
     static native boolean isRunning(long handle);
 
@@ -158,6 +210,26 @@ final class NativeBridge {
 
     static native boolean sendMicControl(long handle, int command, int flags,
                                          int sampleRateHz, int channels);
+
+    static native boolean isRustMicAvailable();
+
+    static native boolean startNativeMicCapture(long handle, int sampleRateHz,
+                                                int channels, boolean aecNsEnabled,
+                                                boolean startMuted);
+
+    static native void stopNativeMicCapture(long handle);
+
+    static native void setNativeMicLocalMuted(long handle, boolean muted);
+
+    static native float getNativeMicRmsLevel(long handle);
+
+    static native boolean setNativeMicAecEnabled(long handle, boolean enabled);
+
+    static native boolean isNativeMicRunning(long handle);
+
+    static native boolean isNativeMicAecNsEnabled(long handle);
+
+    static native boolean nativeMicNeedsReopen(long handle);
 
     static native void touch(long handle, int action, int pointerId, float x,
                              float y);

@@ -2,8 +2,13 @@ plugins {
     id("com.android.application")
 }
 
-val coreDir = rootProject.file(
-    providers.gradleProperty("deskmate.coreDir").getOrElse("../../core")
+val repoRoot = rootProject.projectDir.resolve("../..").canonicalFile
+val rustRoot = repoRoot.resolve("rust")
+val rustJniLibs = layout.buildDirectory.dir("generated/deskmateJniLibs")
+val rustTargets = mapOf(
+    "arm64-v8a" to "aarch64-linux-android",
+    "armeabi-v7a" to "armv7-linux-androideabi",
+    "x86_64" to "x86_64-linux-android"
 )
 
 android {
@@ -17,16 +22,7 @@ android {
         versionCode = 29
         versionName = "2.4.0"
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
-        externalNativeBuild {
-            cmake {
-                arguments += listOf(
-                    "-DDESKMATE_CORE_DIR=${coreDir.absolutePath}",
-                    "-DDESKMATE_COMMON_DIR=${rootProject.projectDir.parentFile}/common"
-                )
-                cppFlags += listOf("-std=c++20", "-Wall", "-Wextra")
-            }
+            abiFilters += rustTargets.keys
         }
     }
 
@@ -62,12 +58,7 @@ android {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
+    sourceSets.getByName("main").jniLibs.srcDir(rustJniLibs)
 
     buildFeatures {
         prefab = false
@@ -81,9 +72,37 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Matches android:extractNativeLibs="true" in AndroidManifest.xml.
+            useLegacyPackaging = true
         }
     }
+}
+
+val buildDeskMateRust by tasks.registering(Exec::class) {
+    commandLine("bash", repoRoot.resolve("scripts/build-mobile-rust.sh"), "--target", "android", "--check")
+    // Let scripts/build-mobile-rust.sh pick the latest installed NDK under the
+    // SDK (or an explicit NDK env override) instead of requiring AGP's default
+    // ndkVersion during task configuration.
+    System.getenv("NDK")?.let { environment("NDK", it) }
+    environment("ANDROID_HOME", android.sdkDirectory.absolutePath)
+    environment("DESKMATE_ANDROID_RUST_TARGETS", rustTargets.values.joinToString(" "))
+    inputs.files(fileTree(rustRoot) {
+        include("Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/src/**/*.rs")
+    }, repoRoot.resolve("scripts/build-mobile-rust.sh"),
+       file("src/main/java/dev/deskmate/client/NativeBridge.java"))
+    outputs.dir(rustJniLibs)
+    doLast {
+        rustTargets.forEach { (abi, target) ->
+            copy {
+                from(rustRoot.resolve("target/$target/release/libdeskmate_android_ffi.so"))
+                into(rustJniLibs.get().dir(abi))
+            }
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildDeskMateRust)
 }
 
 dependencies {

@@ -116,28 +116,32 @@ In the macOS Studio, right-click a connected device to choose its mirror source 
 
 ## Architecture
 
-DeskMate splits transport-agnostic protocol state from platform-native I/O, encoding, and UI via a zero-dependency C++20 core (`core/`):
+DeskMate uses a **single Rust core stack with thin native platform bridges**. The wire protocol, session state machines, send scheduler, recovery gates, LAN transport/crypto/FEC and mobile session runtime all live in the zero-external-dependency Rust workspace [`rust/crates/`](./rust/crates) (`deskmate-protocol`, `deskmate-transport`, `deskmate-mobile-engine`). The legacy C++20 core (`core/`, `apps/common/`) and legacy mobile C++ engines (`client_engine.cpp`, `device_engine.cpp`) have been retired and deleted:
+
+- **Desktop Hosts (macOS / Windows)**: call Rust via `deskmate-cabi` (`deskmate_cabi.h`) and the header-only zero-logic C++20 facade under `rust/crates/deskmate-cabi/cpp/include/`. Native C++/ObjC/Swift layers handle ScreenCaptureKit / VideoToolbox / CGVirtualDisplay / libusb and DXGI / Media Foundation / Parsec VDD / WinUSB, with GPUI UI.
+- **HarmonyOS Client**: ArkTS calls `MobileSessionRuntime` in `deskmate-ohos-ffi` (`dm_ohos_runtime_v1`) through a thin N-API bridge (`napi_init.cpp` → `libdeskmate_device.so`).
+- **Android Client**: Java calls `MobileSessionRuntime` directly through pure Rust JNI in `libdeskmate_android_ffi.so` (`jni_bridge.rs`, 63 native methods).
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │   macOS Host (apps/macos-host)     │   Windows Host (apps/windows-host)    │
 │  GPUI · CGVirtualDisplay        │ GPUI · Parsec VDD / MttVDD     │
 │  ScreenCaptureKit + VideoToolbox   │ DXGI Duplication + Media Foundation   │
-│  CGEvent / Virtual HID             │ WinUSB AOA + SendInput / TouchInject  │
 └────────────────────────────────────┴───────────────────────────────────────┘
-                                        │  Shared C++20 Core (core/)
-                                        │  32B Header · HostSession · Scheduler
-                                        │  Recovery Gate · Clock Sync
-                                        ▼
-                            USB-C AOA (Bulk IN / OUT)
-                                        │
-                                        ▼
+                       │  C++20 facade (deskmate-cabi/cpp) + C ABI
+                       ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│    HarmonyOS (apps/harmonyos-client)  &  Android (apps/android-client)     │
-│  Adaptive Studio UI (Tablet 2-Col / Phone Portrait-to-Landscape)           │
-│  Native Engine (N-API / JNI)  ·  POLLIN ByteIo  ·  AVCodec / MediaCodec HW │
-│  Multi-Touch Capture ──────────────────────────────▶ Reverse Input Inject  │
+│      Rust Core (rust/crates) · deskmate-cabi / deskmate-mobile-engine       │
+│      32B Header · Host/DeviceSession · Scheduler · IDR Gate · LAN FEC/AEAD  │
+│      MobileSessionRuntime (USB/LAN · Preemption · Input · Clipboard · Mic)  │
 └────────────────────────────────────────────────────────────────────────────┘
+             ▲ Thin N-API / pure Rust JNI        │ USB-C AOA / Private LAN (TCP/UDP)
+             │                                   ▼
+┌──────────────────────────────┐  ┌──────────────────────────────────────────┐
+│ HarmonyOS (thin libdeskmate_ │  │ Android (libdeskmate_android_ffi.so pure  │
+│  device.so → libdeskmate_    │  │ Rust JNI + MobileSessionRuntime +        │
+│  ohos_ffi.a + MobileRuntime) │  │ MediaCodec Surface)                      │
+└──────────────────────────────┘  └──────────────────────────────────────────┘
 ```
 
 ---
@@ -239,6 +243,8 @@ In automatic extended mode, each connection keeps its assigned virtual display; 
 
 #### 2. Build & Install the Mobile Client
 
+The Android client production build now packages pure-Rust `libdeskmate_android_ffi.so` (JNI natively exported by `deskmate-android-ffi/src/jni_bridge.rs` on `MobileSessionRuntime`). See [ADR-0012](docs/adr/0012-unified-rust-core-and-mobile-migration.md#当前实施状态), the [Android build guide](apps/android-client/README.md#纯-rust-运行时), and the [HarmonyOS build guide](apps/harmonyos-client/README.md#rust-实验包) for details and validation progress.
+
 - **Android (`apps/android-client`)**:
   ```bash
   ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
@@ -320,12 +326,11 @@ Configure under **Settings → 触控输入 (Touch Input)** or the Windows tray:
 ### Automated Tests
 
 ```bash
-# 1. Shared C++20 core protocol, session state machine, and scheduler tests
+# 1. Rust workspace tests plus C ABI / C++20 facade / session / LAN C++ tests linked against Rust
 make test
 
-# 2. Cross-platform common layer, Windows contract tests, Android fd/engine tests, and pure Java logic tests
-bash apps/common/tests/run_platform_tests.sh
-bash apps/common/tests/run_android_logic_test.sh
+# 2. All pure-Java Android logic tests (JDK 17, 20 test classes)
+bash apps/android-client/tests/run_java_tests.sh
 
 # 3. macOS Host build, bundle contract checks, and multi-link USB bridge tests
 make -C apps/macos-host test
@@ -337,14 +342,14 @@ make -C apps/macos-host test
 
 ```text
 desk-mate/
-├── core/                      # Transport-agnostic C++20 protocol, session state machine, scheduler & tests
+├── rust/                      # Unified Rust workspace: deskmate-protocol / transport / mobile-core / mobile-engine / cabi / android-ffi / ohos-ffi
+├── tests/cpp/                 # C++ C ABI, protocol, session & LAN tests linked against libdeskmate_cabi.a
 ├── desktop-core/              # Desktop-shared Rust C-ABI staticlib: window snapback, display topology, trackpad & gestures
 ├── apps/
-│   ├── common/                # Shared cross-platform adapters (AOA IDs, session profiles, 12 KiB policy, Annex-B)
-│   ├── macos-host/            # macOS native backend (ScreenCaptureKit, VideoToolbox, CGVirtualDisplay, libusb)
-│   ├── windows-host/          # Windows native backend ( Parsec VDD, DXGI, Media Foundation, WinUSB, SendInput)
-│   ├── harmonyos-client/      # HarmonyOS NEXT client (ArkTS UI + C++ N-API native AOA & AVCodec decoder)
-│   └── android-client/        # Android client (UsbManager accessory fd, MediaCodec Surface, MotionEvent touch)
+│   ├── macos-host/            # macOS native backend (ScreenCaptureKit, VideoToolbox, CGVirtualDisplay, libusb + C ABI facade)
+│   ├── windows-host/          # Windows native backend (C++ + C ABI facade, Parsec VDD, DXGI, Media Foundation, WinUSB)
+│   ├── harmonyos-client/      # HarmonyOS NEXT client (ArkTS UI + thin N-API bridge napi_init.cpp to Rust MobileSessionRuntime)
+│   └── android-client/        # Android client (Java UI + pure Rust JNI libdeskmate_android_ffi.so)
 ├── website/                   # Official Chinese website & online docs portal (Astro + Starlight)
 ├── docs/
 │   ├── assets/                # Documentation screenshots & media
@@ -355,8 +360,8 @@ desk-mate/
 │   └── adr/                   # Architecture Decision Records
 ├── testdata/golden/           # Independent binary protocol golden test vectors
 ├── GLOSSARY.md                # Domain terminology
-├── CMakeLists.txt             # Cross-platform CMake build entrypoint (Windows Host / common tests)
-└── Makefile                   # Shared C++20 core build & test entrypoints
+├── CMakeLists.txt             # CMake entrypoint (Windows Host and CTest contract tests)
+└── Makefile                   # Rust workspace and C ABI / C++20 facade test entrypoints
 ```
 
 ---

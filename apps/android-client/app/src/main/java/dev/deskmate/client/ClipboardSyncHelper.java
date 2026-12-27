@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets;
 /**
  * Pure-Java helper for DeskMate USB clipboard synchronization:
  * - UTF-8 byte encoding and 64 KiB (65,536 B) payload limit checks
- * - FNV-1a 32-bit hashing aligned with core/src/protocol.cpp
+ * - FNV-1a 32-bit hashing aligned with rust/crates/deskmate-protocol/src/protocol.rs
  * - 1,500 ms echo suppression guard to prevent host<->device feedback loops
  */
 final class ClipboardSyncHelper {

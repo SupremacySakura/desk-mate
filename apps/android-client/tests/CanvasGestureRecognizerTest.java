@@ -8,7 +8,7 @@ import java.util.List;
 /**
  * Pure Java 17 host-side unit tests for CanvasGestureRecognizer and PenRoutingLogic
  * palm-rejection / stylus-window activation gating (zero Android SDK dependency).
- * Executed via apps/common/tests/run_android_logic_test.sh.
+ * Executed via apps/android-client/tests/run_java_tests.sh.
  */
 public final class CanvasGestureRecognizerTest {
     private static int failures = 0;

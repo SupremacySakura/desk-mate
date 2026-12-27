@@ -81,13 +81,11 @@ if [[ "$MODE" == "lite" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 1B --mode=real: full macOS non-UI backend + core/ + apps/common/
-# Excludes libdeskmate_desktop_core.a from the archive so Rust `deskmate-app`
-# links the single authoritative copy with zero duplicate symbols.
+# Compile native adapters against the Rust C ABI. Cargo links the Rust crates
+# into the GPUI executable, while the C harness uses a standalone archive.
 # ---------------------------------------------------------------------------
 BUILD_DIR="${BUILD_DIR:-$ROOT/build/real}"
 OBJ_DIR="$BUILD_DIR/obj-$ARCH"
-CORE_OBJ_DIR="$OBJ_DIR/core"
 MODULE_CACHE="$BUILD_DIR/module-cache"
 SWIFT_STATIC_LIB="$BUILD_DIR/libdeskmate_swift_backend.a"
 STATIC_LIB="$BUILD_DIR/libdeskmate_macos_shim.a"
@@ -107,58 +105,36 @@ RUST_TARGET="aarch64-apple-darwin"
 if [[ "$ARCH" == "x86_64" ]]; then
   RUST_TARGET="x86_64-apple-darwin"
 fi
-DESKTOP_CORE_LIB="$MACOS_HOST/build/obj-$ARCH/desktop-core-target/$RUST_TARGET/release/libdeskmate_desktop_core.a"
+CABI_DIR="$REPO/rust/crates/deskmate-cabi"
+CABI_LIB="$MACOS_HOST/build/obj-$ARCH/cabi-target/$RUST_TARGET/release/libdeskmate_cabi.a"
 
-mkdir -p "$BUILD_DIR" "$OBJ_DIR" "$CORE_OBJ_DIR" "$MODULE_CACHE"
+mkdir -p "$BUILD_DIR" "$OBJ_DIR" "$MODULE_CACHE"
 
-if [[ ! -f "$DESKTOP_CORE_LIB" ]]; then
-  echo "==> [real] Building desktop-core for poc_verify_c link check ($RUST_TARGET)"
-  export PATH="$HOME/.cargo/bin:$PATH"
-  MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION" \
-    CARGO_TARGET_DIR="$MACOS_HOST/build/obj-$ARCH/desktop-core-target" \
-    cargo build --release --manifest-path "$REPO/desktop-core/Cargo.toml" --target "$RUST_TARGET"
-fi
+make -C "$MACOS_HOST" native-contract-lib ARCH="$ARCH" MIN_MACOS_VERSION="$MIN_MACOS_VERSION"
 
-CORE_INCLUDES=(
-  -I"$REPO/core/include"
-  -I"$REPO/apps/common/include"
+BRIDGE_INCLUDES=(
+  -I"$CABI_DIR/cpp/include"
+  -I"$CABI_DIR/include"
   -I"$MACOS_HOST/include"
   -I"$MACOS_HOST/Sources/include"
   -I"$MACOS_HOST/AudioDriver"
   -I"$LIBUSB_PREFIX/include"
 )
-CORE_FLAGS=(
+BRIDGE_FLAGS=(
   -std=c++20 -Wall -Wextra -Wno-deprecated-enum-enum-conversion
   -O2 -arch "$ARCH" -mmacosx-version-min="$MIN_MACOS_VERSION" -isysroot "$SDK"
-  "${CORE_INCLUDES[@]}"
+  "${BRIDGE_INCLUDES[@]}"
 )
 
-echo "==> [real] 1. Compiling core/src/*.cpp"
-CORE_OBJS=()
-for src in "$REPO"/core/src/*.cpp; do
-  obj="$CORE_OBJ_DIR/$(basename "${src%.cpp}").o"
-  xcrun --sdk macosx clang++ "${CORE_FLAGS[@]}" -c "$src" -o "$obj"
-  CORE_OBJS+=("$obj")
-done
-
-echo "==> [real] 2. Compiling apps/common/src/*.cpp"
-COMMON_OBJS=()
-for name in aoa clipboard_sync connection_diagnostics lan_socket lan_host_service performance_diagnostics; do
-  src="$REPO/apps/common/src/${name}.cpp"
-  obj="$OBJ_DIR/common-${name}.o"
-  xcrun --sdk macosx clang++ "${CORE_FLAGS[@]}" -c "$src" -o "$obj"
-  COMMON_OBJS+=("$obj")
-done
-
-echo "==> [real] 3. Compiling Bridge*.cpp"
+echo "==> [real] Compiling Bridge*.cpp"
 BRIDGE_OBJS=()
 for src in "$MACOS_HOST"/Sources/Bridge*.cpp; do
   obj="$OBJ_DIR/$(basename "${src%.cpp}").o"
-  xcrun --sdk macosx clang++ "${CORE_FLAGS[@]}" -c "$src" -o "$obj"
+  xcrun --sdk macosx clang++ "${BRIDGE_FLAGS[@]}" -c "$src" -o "$obj"
   BRIDGE_OBJS+=("$obj")
 done
 
-echo "==> [real] 4. Compiling DMVirtualDisplay.m & DMVirtualHID.m"
+echo "==> [real] Compiling DMVirtualDisplay.m & DMVirtualHID.m"
 OBJC_OBJS=()
 for name in DMVirtualDisplay DMVirtualHID; do
   src="$MACOS_HOST/Sources/${name}.m"
@@ -179,7 +155,7 @@ SWIFT_BACKEND_FILES+=(
   "$ROOT/SwiftBackendShimReal.swift"
 )
 
-echo "==> [real] 5. Compiling ${#SWIFT_BACKEND_FILES[@]} Swift backend files (-DDESKMATE_EMBEDDED_BACKEND)"
+echo "==> [real] Compiling ${#SWIFT_BACKEND_FILES[@]} Swift backend files (-DDESKMATE_EMBEDDED_BACKEND)"
 CLANG_MODULE_CACHE_PATH="$MODULE_CACHE/clang" \
 SWIFT_MODULE_CACHE_PATH="$MODULE_CACHE/swift" \
 xcrun --sdk macosx swiftc \
@@ -200,18 +176,15 @@ xcrun --sdk macosx swiftc \
   -o "$SWIFT_STATIC_LIB" \
   "${SWIFT_BACKEND_FILES[@]}"
 
-echo "==> [real] 6. Archiving into $STATIC_LIB (excluding libdeskmate_desktop_core.a)"
+echo "==> [real] Archiving into $STATIC_LIB (excluding libdeskmate_desktop_core.a and libdeskmate_cabi.a)"
 libtool -static -o "$STATIC_LIB" \
   "$SWIFT_STATIC_LIB" \
-  "${CORE_OBJS[@]}" \
-  "${COMMON_OBJS[@]}" \
   "${BRIDGE_OBJS[@]}" \
   "${OBJC_OBJS[@]}"
 
 ls -lh "$STATIC_LIB"
 echo "==> Exported @_cdecl symbols:"
 nm -gU "$STATIC_LIB" | grep -E ' _?dm_host_' || true
-
 FRAMEWORKS=(
   -framework Accelerate
   -framework AppKit
@@ -230,13 +203,13 @@ FRAMEWORKS=(
   -framework UserNotifications
 )
 
-echo "==> [real] 7. Rust link flags reference:"
+echo "==> [real] Rust link flags reference:"
 echo "  LIBUSB_PREFIX=$LIBUSB_PREFIX"
 echo "  STATIC_LIB=$STATIC_LIB"
 echo "  FRAMEWORKS: Accelerate AppKit AudioToolbox CoreAudio CoreFoundation CoreGraphics CoreImage CoreMedia CoreVideo IOKit ScreenCaptureKit VideoToolbox ApplicationServices ServiceManagement UserNotifications"
 echo "  LIBS: -lc++ -lusb-1.0 -L$LIBUSB_PREFIX/lib -L$SWIFT_LIB_TOOLCHAIN -L/usr/lib/swift -Wl,-rpath,/usr/lib/swift -Wl,-rpath,$LIBUSB_PREFIX/lib"
 
-echo "==> [real] 8. Linking C verification harness and checking ABI version ($C_BIN)"
+echo "==> [real] Linking C verification harness and checking ABI version ($C_BIN)"
 xcrun --sdk macosx clang \
   -std=c11 \
   -arch "$ARCH" \
@@ -244,6 +217,7 @@ xcrun --sdk macosx clang \
   -isysroot "$SDK" \
   -I"$FFI_INCLUDE" \
   "$ROOT/poc_verify.c" \
+  "${POC_EXTRA_INPUTS[@]+"${POC_EXTRA_INPUTS[@]}"}" \
   "${FRAMEWORKS[@]}" \
   -lc++ \
   -L"$LIBUSB_PREFIX/lib" -lusb-1.0 \
@@ -252,7 +226,7 @@ xcrun --sdk macosx clang \
   -Wl,-rpath,/usr/lib/swift \
   -Wl,-rpath,"$LIBUSB_PREFIX/lib" \
   -Wl,-force_load,"$STATIC_LIB" \
-  "$DESKTOP_CORE_LIB" \
+  "$CABI_LIB" \
   -o "$C_BIN"
 
 # The full harness creates a real host and applies a system display layout.

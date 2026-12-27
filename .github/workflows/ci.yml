@@ -43,11 +43,14 @@ jobs:
       - name: Run desktop-core clippy
         run: cargo clippy --manifest-path desktop-core/Cargo.toml --all-targets -- -D warnings
 
-      - name: Run shared C++20 core tests
+      - name: Run Rust workspace tests and C ABI/facade C++ tests
         run: make test
 
-      - name: Run platform, Windows contract and Android fd tests
-        run: bash apps/common/tests/run_platform_tests.sh
+      - name: Run desktop-core tests
+        run: cargo test --manifest-path desktop-core/Cargo.toml
+
+      - name: Run pure-Java Android logic tests
+        run: bash apps/android-client/tests/run_java_tests.sh
 
       - name: Run update manifest crypto self-test
         run: python3 scripts/release-manifest.py self-test
@@ -59,6 +62,49 @@ jobs:
         run: |
           python3 scripts/generate-android-icons.py --check
           python3 scripts/generate-harmonyos-glyphs.py --check
+
+  rust-core-and-mobile:
+    name: Rust core & mobile cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,aarch64-unknown-linux-ohos
+          components: clippy,rustfmt
+
+      - name: Check Rust workspace formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
+
+      - name: Run Rust workspace clippy
+        run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run C ABI and C++20 facade smoke tests against Rust staticlib
+        run: make test-cabi test-facade
+
+      - name: Run HarmonyOS Rust host unit tests
+        run: cargo test --locked --manifest-path rust/Cargo.toml -p deskmate-ohos-ffi
+
+      - name: Cross-check HarmonyOS Rust crates (aarch64-unknown-linux-ohos)
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target aarch64-unknown-linux-ohos -p deskmate-protocol -p deskmate-transport -p deskmate-mobile-core -p deskmate-mobile-engine -p deskmate-ohos-ffi
+
+      - name: Cross-check Android Rust crates (aarch64-linux-android)
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target aarch64-linux-android -p deskmate-protocol -p deskmate-transport -p deskmate-mobile-core -p deskmate-mobile-engine -p deskmate-android-ffi
+
+      - name: Cross-check Android Rust crates (x86_64-linux-android)
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target x86_64-linux-android -p deskmate-protocol -p deskmate-transport -p deskmate-mobile-core -p deskmate-mobile-engine -p deskmate-android-ffi
+
+      - name: Cross-check Android Rust crates (armv7-linux-androideabi)
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target armv7-linux-androideabi -p deskmate-protocol -p deskmate-transport -p deskmate-mobile-core -p deskmate-mobile-engine -p deskmate-android-ffi
+
+      - name: Syntax-check mobile Rust build script
+        run: bash -n scripts/build-mobile-rust.sh
 
   macos-host:
     name: macOS Host
@@ -73,6 +119,11 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
           components: clippy
 
+      - name: Cross-check the Rust migration workspace on macOS
+        run: |
+          cargo check --locked --manifest-path rust/Cargo.toml --workspace --target aarch64-apple-darwin
+          cargo check --locked --manifest-path rust/Cargo.toml --workspace --target x86_64-apple-darwin
+
       - name: Install libusb
         run: |
           brew install libusb
@@ -86,7 +137,7 @@ jobs:
           for src in apps/windows-host/src/libusb_aoa.cpp apps/windows-host/src/libusb_transport.cpp; do
             clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsyntax-only \
               -DDESKMATE_HAVE_LIBUSB=1 -isystem "$LIBUSB_PREFIX/include" \
-              -Iapps/windows-host/include -Iapps/common/include -Icore/include "$src"
+              -Iapps/windows-host/include -Irust/crates/deskmate-cabi/cpp/include -Irust/crates/deskmate-cabi/include "$src"
           done
 
       - name: Build and check the macOS GPUI bundle
@@ -105,8 +156,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Run pure-Java Android drawing tablet logic tests
-        run: bash apps/common/tests/run_android_logic_test.sh
+      - name: Run pure-Java Android logic tests
+        run: bash apps/android-client/tests/run_java_tests.sh
 
       - name: Locate Android SDK and NDK
         run: |
@@ -158,7 +209,17 @@ jobs:
             echo "NDK 27, platform 35 and build-tools 35 are already installed"
           fi
 
+      - name: Set up Rust for the Android APK
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+
+      - name: Cache the locked JNI dependencies for offline packaging
+        run: cargo fetch --locked --manifest-path rust/Cargo.toml --target aarch64-linux-android --target x86_64-linux-android
+
       - name: Build the offline debug APK
+        env:
+          SIGN_MODE: debug
         run: bash apps/android-client/package_apk.sh
 
       - name: Verify the packaged APK
@@ -166,7 +227,7 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT}"
           BUILD_TOOLS="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
-          APK="apps/android-client/app/build/outputs/apk/debug/app-debug.apk"
+          APK="dist/android/DeskMate-v2.4.0-android-debug.apk"
           test -f "$APK"
           echo "==> zipalign -c -P 16"
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
@@ -179,7 +240,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deskmate-android-apk
-          path: apps/android-client/app/build/outputs/apk/debug/app-debug.apk
+          path: dist/android/DeskMate-v2.4.0-android-debug.apk
           retention-days: 7
 
   windows-host:
@@ -231,6 +292,9 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Check Rust protocol, transport and C ABI on MSVC
+        run: cargo check --locked --manifest-path rust/Cargo.toml --target x86_64-pc-windows-msvc -p deskmate-cabi -p deskmate-mobile-engine
+
       - name: Verify cl and ninja
         shell: pwsh
         run: |
@@ -242,10 +306,9 @@ jobs:
           }
           cl 2>&1 | Select-Object -First 2
 
-      # `core/src/lifecycle.cpp` no longer uses the `__int128` compiler
-      # extension, so the host is compiled with the native MSVC `cl.exe`. That
-      # keeps the real `#ifdef _WIN32` Win32/DXGI/Media Foundation/TouchBar
-      # code compile-checked against the exact toolchain that ships releases.
+      # Compile the host with native MSVC `cl.exe` so the real `#ifdef _WIN32`
+      # Win32/DXGI/Media Foundation/TouchBar code and CTest contract suite are
+      # verified against the exact toolchain that ships releases.
       - name: Configure with MSVC cl
         shell: pwsh
         run: |

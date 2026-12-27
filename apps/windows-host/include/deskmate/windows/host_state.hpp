@@ -581,7 +581,10 @@ struct HostUiState {
   std::vector<std::string> lan_local_ips;
   std::vector<std::string> lan_usb_ips;
   std::uint16_t lan_tcp_port{deskmate::lan::kDefaultLanControlPort};
+  std::string lan_host_fingerprint;
   std::string lan_pin;
+  bool lan_pin_locked{false};
+  std::uint64_t lan_qr_remaining_seconds{0};
   std::string lan_qr_uri;
   std::size_t lan_trusted_count{0};
   std::vector<deskmate::platform::TrustedLanDevice> lan_trusted_devices;

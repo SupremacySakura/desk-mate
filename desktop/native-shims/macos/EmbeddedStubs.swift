@@ -165,6 +165,74 @@ extension AppController {
             channel.captureRecoveryTask = nil
             channel.destroyDisplayTask?.cancel()
             channel.destroyDisplayTask = nil
+        }
+
+        let activeChannels = allChannels.filter {
+            $0.capture != nil || $0.captureStarting || $0.captureStopTask != nil
+        }
+        if !activeChannels.isEmpty {
+            _ = withBridge { dm_bridge_stop($0) }
+            final class CompletionState: @unchecked Sendable {
+                private let lock = NSLock()
+                private var finished = false
+                let semaphore: DispatchSemaphore?
+
+                init(useSemaphore: Bool) {
+                    self.semaphore = useSemaphore ? DispatchSemaphore(value: 0) : nil
+                }
+
+                func markDone() {
+                    lock.lock()
+                    finished = true
+                    lock.unlock()
+                    semaphore?.signal()
+                }
+
+                func isDone() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return finished
+                }
+            }
+            let completion = CompletionState(useSemaphore: !Thread.isMainThread)
+            Task { @MainActor in
+                await withTaskGroup(of: Void.self) { group in
+                    for channel in activeChannels {
+                        group.addTask { @MainActor in
+                            await channel.waitForCaptureStartToFinish()
+                            await channel.captureStopTask?.value
+                            channel.captureStopTask = nil
+                            if let capture = channel.capture {
+                                channel.capture = nil
+                                await capture.stop()
+                            }
+                        }
+                    }
+                }
+                completion.markDone()
+            }
+            let deadline = Date(timeIntervalSinceNow: 1.5)
+            if let semaphore = completion.semaphore {
+                _ = semaphore.wait(timeout: .now() + 1.5)
+            } else {
+                // Pump the main run loop so @MainActor capture teardown continuations
+                // complete without deadlocking when stopEmbedded() runs on MainActor.
+                while Date() < deadline && !completion.isDone() {
+                    RunLoop.current.run(
+                        mode: .default,
+                        before: min(deadline, Date(timeIntervalSinceNow: 0.01))
+                    )
+                }
+            }
+            for channel in activeChannels {
+                if let capture = channel.capture {
+                    channel.capture = nil
+                    Task.detached { await capture.stop() }
+                }
+            }
+        }
+
+        for channel in allChannels {
             channel.displaySession?.destroy()
             channel.displaySession = nil
         }

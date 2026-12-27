@@ -435,7 +435,7 @@ macOS 的以下设置在命令参数 `mode` 和对应快照字段使用相同的
 ### 3.1 macOS → `libdeskmate_macos_backend.a`
 
 - **保留（进入后端静态库）**：
-  - **C++ / Obj-C**：`core/src/*.cpp`（13 文件）、`apps/common/src/{aoa,clipboard_sync,connection_diagnostics,lan_socket,lan_host_service,performance_diagnostics}.cpp`、`apps/macos-host/Sources/Bridge*.cpp`（5 文件）、`DMVirtualDisplay.m`、`DMVirtualHID.m`、`desktop-core`（Rust staticlib，或仅在最终二进制链接一次避免重复符号）。
+  - **C++ / Obj-C**：`deskmate-cabi` Rust 静态库（替代已退役的 `core/` 与 `apps/common/`）、`apps/macos-host/Sources/Bridge*.cpp`（5 文件）、`DMVirtualDisplay.m`、`DMVirtualHID.m`、`desktop-core`（Rust staticlib，或仅在最终二进制链接一次避免重复符号）。
   - **Swift 业务与控制层**（37 文件）：
     `AnnexB.swift`、`AppControllerBridge.swift`、`AppControllerCapture.swift`、`AppControllerControls.swift`、`AudioCapturePipeline.swift`、`BridgeHandle.swift`、`CapturePipeline.swift`、`ClipboardSyncCoordinator.swift`、`DeviceChannel.swift`、`DisplaySession.swift`、`DisplayTopology.swift`、`DockVisibilityPolicy.swift`、`IdleFramePacer.swift`、`InputEventValues.swift`、`InputInjector.swift`、`LanDiscoveryPublisher.swift`、`LiveTouchInputSink.swift`、`MacSystemPowerPolicy.swift`、`MultiFingerGestureRouter.swift`、`PairedDeviceStore.swift`、`PowerKeepAliveController.swift`、`StartupServiceManager.swift`、`TouchBarActionRouter.swift`、`TouchBarCoordinator.swift`、`TouchBarLyricsService.swift`、`TouchBarMediaRemoteClient.swift`、`TouchBarSpectrumAnalyzer.swift`、`TouchBarSystemAdapters.swift`、`TouchInputMode.swift`、`TouchInputSink.swift`、`TrackpadKeyboardInjector.swift`、`UpdateManager.swift`、`UsbNetHelperManager.swift`、`VideoEncoder.swift`、`VirtualMicManager.swift`、`WindowSnapbackManager.swift`、`WindowSnapbackPlanner.swift`
   - **共享纯模型（解耦 `HostWindow.NavMode` 后保留）**：`HostWindowState.swift`（剔除 `HostWindowModel` 视图草稿字段或保留纯 `HostWindowState` struct）。
@@ -449,8 +449,7 @@ macOS 的以下设置在命令参数 `mode` 和对应快照字段使用相同的
 ### 3.2 Windows → `deskmate_windows_backend.lib`
 
 - **保留（进入后端静态库）**：
-  - `core/src/*.cpp`（13 文件）
-  - `apps/common/src/*.cpp`（不含测试与纯客户端；按现有 `CMakeLists.txt` `deskmate_platform_common`）
+  - `deskmate-cabi` 静态库（Rust 实现，迁移期曾对应 `core/src/*.cpp` 与 `apps/common/src/*.cpp`，现已收敛为 Rust 单栈）
   - `apps/windows-host/src/`（35 个业务后端文件 + 1 个 `studio_ui_model.cpp`，合计 36 文件）：
     `aoa_links.cpp`、`audio_capture.cpp`、`capture_encoder.cpp`、`capture_encoder_common.cpp`、`capture_encoder_mft.cpp`、`color_convert.cpp`、`display_path_planner.cpp`、`display_topology.cpp`、`host_controller.cpp`、`host_controller_actions.cpp`、`host_controller_lan.cpp`、`host_controller_media.cpp`、`host_controller_usb.cpp`、`host_settings_persistence.cpp`、`host_state.cpp`、`input_injector.cpp`、`input_synthetic_planner.cpp`、`input_touch_sink.cpp`、`lan_link_transport.cpp`、`libusb_aoa.cpp`、`libusb_transport.cpp`、`monitor_layout.cpp`、`multi_finger_gesture.cpp`、`qr_encoder.cpp`、`touchbar_coordinator.cpp`、`touchbar_lyrics.cpp`、`touchbar_spectrum.cpp`、`trackpad_engine.cpp`、`updater.cpp`、`usb_onboarding.cpp`、`virtual_display.cpp`、`virtual_display_planner.cpp`、`virtual_mic.cpp`、`window_snapback.cpp`、`window_snapback_planner.cpp`
   - **关键保留项**：**`studio_ui_model.cpp` / `studio_ui_model.hpp`**（`host_controller.cpp`、`host_controller_actions.cpp`、`host_state.cpp`、`host_settings_persistence.cpp` 均依赖其中的主题/性能环形缓冲/DPI 工具函数）。

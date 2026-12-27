@@ -1,3 +1,5 @@
+import { validatePromptTextViaRust } from './RustCoreBridge';
+
 export const VIBE_CODING_CONFIG_STORAGE_KEY: string = 'deskMateVibeCodingConfigJson';
 
 export const VIBE_MOD_SHIFT: number = 0x0010;
@@ -49,6 +51,7 @@ export const VIBE_PROFILE_IDE: string = 'ide_agent';
 export const VIBE_PROFILE_SHELL: string = 'general_shell';
 
 export const VIBE_MAX_ACTIONS_PER_PROFILE: number = 8;
+export const VIBE_MAX_PROMPT_UTF8_BYTES: number = 4000;
 
 export type VibeTriggerMode = 'hold' | 'tap_toggle' | 'double_tap_toggle';
 export type VibeActionKind = 'key_combo' | 'prompt_macro';
@@ -733,4 +736,49 @@ export function resetBuiltInVibeProfile(config: VibeCodingConfig, profileId: str
     next.profiles.push(cloneVibeProfile(template));
   }
   return next;
+}
+
+export function utf8ByteLength(text: string): number {
+  let bytes: number = 0;
+  for (let i: number = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+      const next: number = text.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function validatePromptTextLocal(text: string): string {
+  if (text.trim().length === 0) {
+    return 'empty';
+  }
+  if (utf8ByteLength(text) > VIBE_MAX_PROMPT_UTF8_BYTES) {
+    return 'too_long';
+  }
+  return 'valid';
+}
+
+export function validatePromptText(text: string): string {
+  try {
+    const delegated: string = validatePromptTextViaRust(text);
+    if (delegated === 'valid' || delegated === 'empty' || delegated === 'too_long') {
+      return delegated;
+    }
+  } catch (_err) {
+    // Non-device / offline test fallback.
+  }
+  return validatePromptTextLocal(text);
 }

@@ -220,11 +220,17 @@ export function lanTransportDisplayName(transport: string): string {
   if (transport === 'lan_usb_ip_tcp' || transport === 'usb_ip_tcp') {
     return 'USB 共享网络 (TCP)';
   }
+  if (transport === 'lan_usb_ip' || transport === 'usb_ip') {
+    return 'USB 共享网络';
+  }
   if (transport === 'lan_udp_fec') {
     return '局域网 UDP+FEC';
   }
   if (transport === 'lan_tcp') {
     return '局域网 TCP';
+  }
+  if (transport === 'lan') {
+    return '局域网';
   }
   if (transport === 'lan_connecting') {
     return '局域网连接中';

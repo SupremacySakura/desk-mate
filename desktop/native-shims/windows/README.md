@@ -18,7 +18,7 @@ Windows GPUI 的 C-ABI v2 适配层，直接实现正式契约头文件 [`../../
 | 选项 | 说明 | 产出静态库 |
 | --- | --- | --- |
 | `DESKMATE_WIN_SHIM_REAL_BACKEND=OFF`（默认） | 轻量 Win32 `DisplayConfig` / `Monitor` / `DPI` 垫片（快速单测与 UI 迭代） | `deskmate_windows_shim.lib` |
-| `DESKMATE_WIN_SHIM_REAL_BACKEND=ON` | **正式模式**：直连真实 `deskmate::windows::HostController`（`core/src` 13 `.cpp` + `apps/common/src` 14 `.cpp` + `apps/windows-host/src` 36 非 UI `.cpp` 含 `virtual_mic.cpp` 与 `studio_ui_model.cpp` + MSVC `libusb-1.0.lib`，零 `d2d1`/`dwrite`） | `deskmate_windows_shim.lib`、`deskmate_windows_backend.lib`、`deskmate_platform_common.lib`、`deskmate_protocol.lib` |
+| `DESKMATE_WIN_SHIM_REAL_BACKEND=ON` | **正式模式**：直连真实 `deskmate::windows::HostController`（`apps/windows-host/src` 非 UI `.cpp` + `deskmate-cabi` 静态库（Rust `deskmate-protocol`/`deskmate-transport`） 含 `virtual_mic.cpp` 与 `studio_ui_model.cpp` + MSVC `libusb-1.0.lib`，零 `d2d1`/`dwrite`） | `deskmate_windows_shim.lib`、`deskmate_windows_backend.lib` + `libdeskmate_cabi.a`/`deskmate_cabi.lib` |
 
 > **关键约束**：`DESKMATE_WIN_SHIM_REAL_BACKEND=ON` **不会**将 `deskmate_desktop_core.lib` 打包进任何 C++ 静态库，以便 Rust workspace 的 `deskmate-app` 作为唯一符号源链接（避免重复符号）；独立运行 `poc_verify_win.exe` 时由 CMake 自动引用 `DESKMATE_DESKTOP_CORE_LIB` 或调用 Cargo 构建。
 

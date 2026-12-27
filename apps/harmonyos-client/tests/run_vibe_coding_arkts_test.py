@@ -687,7 +687,7 @@ def main() -> int:
     print("PASS [no_emoji] Zero emoji/Unicode icon glyphs in all Vibe Coding & Trackpad ArkTS files")
 
     # 2. Structural wiring checks across KeyboardTrackpadView, Index.ets,
-    #    VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp
+    #    VibeCodingPanel.ets, EntryAbility.ets, and the thin NAPI bridge napi_init.cpp
     index_src = INDEX_ETS.read_text(encoding="utf-8")
     kbd_src = KBD_VIEW_ETS.read_text(encoding="utf-8")
     panel_src = VIBE_PANEL_ETS.read_text(encoding="utf-8")
@@ -703,17 +703,16 @@ def main() -> int:
         / "EntryAbility.ets"
     )
     entry_src = entry_ability_ets.read_text(encoding="utf-8")
-    device_engine_cpp = (
-        ROOT
-        / "apps"
-        / "harmonyos-client"
-        / "entry"
-        / "src"
-        / "main"
-        / "cpp"
-        / "device_engine.cpp"
+    mic_lifecycle_rs = (
+        ROOT / "rust" / "crates" / "deskmate-mobile-engine" / "src" / "mic_lifecycle.rs"
     )
-    engine_src = device_engine_cpp.read_text(encoding="utf-8")
+    engine_src = mic_lifecycle_rs.read_text(encoding="utf-8")
+    napi_src = (
+        ROOT / "apps" / "harmonyos-client" / "entry" / "src" / "main" / "cpp" / "napi_init.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_rs = (
+        ROOT / "rust" / "crates" / "deskmate-ohos-ffi" / "src" / "runtime_bridge.rs"
+    ).read_text(encoding="utf-8")
     required_index = [
         "VIBE_CODING_CONFIG_STORAGE_KEY",
         "parseVibeCodingConfigJson",
@@ -747,11 +746,15 @@ def main() -> int:
     if fg_note_idx < 0 or fg_prop_idx < 0 or fg_note_idx > fg_prop_idx:
         print("FAIL [entry_ability_wiring] onForeground() must call native.noteLifecycle('foreground') before setting deskMateAppInForeground=true")
         return 1
-    for token in ("ReuseActiveMicCaptureLocked(", "HandleMicDriverUnavailableLocked(", "DetachInvalidActiveCapturerLocked("):
+    for token in ("reuse_active_mic_capture_locked(", "handle_mic_driver_unavailable_locked(", "detach_invalid_active_capturer_locked(", "driver_unavailable"):
         if token not in engine_src:
-            print(f"FAIL [engine_wiring] Missing '{token}' in device_engine.cpp")
+            print(f"FAIL [engine_wiring] Missing '{token}' in Rust mic_lifecycle.rs")
             return 1
-    print("PASS [wiring] Index.ets, KeyboardTrackpadView.ets, VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp wire Vibe mode, foreground recovery, reuse, and DriverUnavailable")
+    for token in ('"requestMicHotStandby"', "dm_ohos_rt_request_mic_hot_standby", "dm_ohos_rt_report_mic_permission_denied"):
+        if token not in napi_src and token not in bridge_rs:
+            print(f"FAIL [engine_wiring] Missing '{token}' in NAPI/Rust runtime bridge")
+            return 1
+    print("PASS [wiring] Index.ets, KeyboardTrackpadView.ets, VibeCodingPanel.ets, EntryAbility.ets, NAPI thin bridge and Rust runtime wire Vibe mode, foreground recovery, mic reuse, and DriverUnavailable")
 
     # 2.5 Strict ArkTS check: zero `any`, `unknown`, or `Record<string, unknown>` across touched files
     for strict_path in (MODEL_ETS, VIBE_PANEL_ETS, TRACKPAD_PANEL_ETS, KBD_VIEW_ETS, KBD_FEEDBACK_ETS):

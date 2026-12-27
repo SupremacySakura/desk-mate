@@ -1081,7 +1081,8 @@ extension AppController {
         let trackpadBackend: UInt8 = hidTrackpadAvailable ? 1 : 2
         // 0x00FF (Keyboard..ClipboardSync) | 0x0100 (CanvasNativeTouch) | 0x0200 (ColorProfile) | 0x0400 (MicUplink)
         // | 0x0800 (Hdr10, gated on prefer_hevc && hardware Main10 support) | 0x1000 (LanUdpFec) | 0x2000 (TextInput)
-        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000 | 0x2000
+        // | 0x4000 (ReadinessFeedback)
+        let hostInputCapabilities: UInt16 = 0x07FF | (config.supports_hdr10_p010 != 0 ? 0x0800 : 0) | 0x1000 | 0x2000 | 0x4000
         dm_bridge_set_host_capabilities(bridge, 1, trackpadBackend, hostInputCapabilities)
         _ = dm_bridge_set_lan_enabled(bridge, lanEnabled ? 1 : 0)
         dm_bridge_set_mirror_available(bridge, DisplayInventory.physicalDisplays().isEmpty ? 0 : 1)
@@ -1389,7 +1390,8 @@ extension AppController {
                         activeCapturePixelFormat: channel.activeCapturePixelFormat,
                         requestedDynamicRange: channel.requestedDynamicRangeMode,
                         isReconfiguring: isReconfiguring,
-                        runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched
+                        runtimeMain10FallbackLatched: channel.runtimeMain10FallbackLatched,
+                        colorProfileReceived: channel.lastColorProfileRevision > 0
                     )
                     if tickPixelAction == .requestLinkDowngradeToNv12 {
                         _ = withBridge { bridge in

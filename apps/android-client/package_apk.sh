@@ -2,9 +2,8 @@
 # Builds an installable debug or release-signed APK without Gradle.
 #
 # Gradle would normally drive AGP, which needs network access to Maven for AGP
-# and the AndroidX plugins. This script instead uses the SDK build-tools
-# (aapt2/d8/zipalign/apksigner) and the NDK's clang directly, so a machine with
-# only an installed SDK + NDK can produce a signed APK offline.
+# and the AndroidX plugins. This script builds the Rust JNI library and uses
+# SDK build-tools (aapt2/d8/zipalign/apksigner) to produce a signed APK offline.
 #
 # Usage:
 #   # Default debug APK (CI compatible):
@@ -36,20 +35,6 @@ fi
 BUILD_TOOLS="${BUILD_TOOLS:-$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)}"
 PLATFORM_JAR="${PLATFORM_JAR:-$(ls -d "$ANDROID_HOME"/platforms/*/android.jar 2>/dev/null | sort -V | tail -1)}"
 NDK="${NDK:-$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1)}"
-
-# The NDK ships one prebuilt host toolchain per directory name; pick the one
-# matching this machine instead of hardcoding the macOS layout.
-case "$(uname -s)" in
-  Darwin) NDK_HOST_TAG="darwin-x86_64" ;;
-  Linux)  NDK_HOST_TAG="linux-x86_64" ;;
-  *)
-    echo "unsupported host OS for the NDK prebuilt toolchain: $(uname -s)" >&2
-    echo "supported hosts: macOS (darwin-x86_64), Linux (linux-x86_64)" >&2
-    exit 1
-    ;;
-esac
-TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
-CXX="$TOOLCHAIN/bin/clang++"
 
 # d8/apksigner are JVM launchers, so a JDK is required. Prefer an explicit
 # JAVA_HOME, then Android Studio's bundled JBR on macOS, then whatever javac
@@ -107,9 +92,6 @@ export JAVA_HOME
 # d8/apksigner are JVM launchers that need java on PATH.
 export PATH="$JAVA_HOME/bin:$PATH"
 
-# core/src/lifecycle.cpp needs 128-bit intermediate values; they are computed
-# with portable 64-bit limbs, so 32-bit ARM would still work, but only 64-bit
-# ABIs are packaged.
 ABIS="${ABIS:-arm64-v8a x86_64}"
 API="${API:-26}"
 VERSION_NAME="${VERSION_NAME:-2.4.0}"
@@ -133,7 +115,7 @@ OUT="$ROOT/app/build/outputs/apk/$SIGN_MODE"
 WORK="$ROOT/app/build/manual"
 
 for required in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" \
-                "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR" "$CXX"; do
+                "$BUILD_TOOLS/apksigner" "$PLATFORM_JAR"; do
   if [[ ! -e "$required" ]]; then
     echo "missing build dependency: $required" >&2
     echo "set ANDROID_SDK_ROOT / ANDROID_HOME / NDK / PLATFORM_JAR / BUILD_TOOLS or install the SDK NDK" >&2
@@ -144,11 +126,18 @@ done
 abi_target() {
   case "$1" in
     arm64-v8a)   echo aarch64-linux-android ;;
-    armeabi-v7a) echo armv7a-linux-androideabi ;;
+    armeabi-v7a) echo armv7-linux-androideabi ;;
     x86_64)      echo x86_64-linux-android ;;
     *) echo "unsupported ABI: $1" >&2; return 1 ;;
   esac
 }
+
+RUST_TARGETS=()
+for ABI in $ABIS; do
+  RUST_TARGETS+=("$(abi_target "$ABI")")
+done
+NDK="$NDK" CARGO_NET_OFFLINE=true DESKMATE_ANDROID_RUST_TARGETS="${RUST_TARGETS[*]}" \
+  bash "$REPO/scripts/build-mobile-rust.sh" --target android --check
 
 rm -rf "$WORK"
 mkdir -p "$WORK/res" "$WORK/classes" "$WORK/dex" "$WORK/apk" "$OUT"
@@ -189,40 +178,22 @@ while IFS= read -r -d '' file; do
 done < <(find "$WORK/classes" -name '*.class' -print0)
 "$BUILD_TOOLS/d8" --min-api "$API" --output "$WORK/dex" "${CLASS_FILES[@]}"
 
-CORE="$REPO/core/src"
-COMMON="$REPO/apps/common/src"
-CPP="$ROOT/app/src/main/cpp"
-SOURCES=()
-for source in "$CORE"/*.cpp "$COMMON"/*.cpp "$CPP"/*.cpp; do
-  case "$source" in
-    *_test.cpp) continue ;;
-  esac
-  SOURCES+=("$source")
-done
 for ABI in $ABIS; do
   TARGET="$(abi_target "$ABI")"
   echo "==> native ($ABI)"
   mkdir -p "$WORK/lib/$ABI"
-  "$CXX" --target="$TARGET$API" -std=c++20 -O3 -fPIC -shared -fexceptions \
-    -DANDROID \
-    -I"$REPO/core/include" -I"$REPO/apps/common/include" -I"$CPP" \
-    "${SOURCES[@]}" \
-    -laaudio -landroid -llog -lmediandk -lEGL -lGLESv2 \
-    -Wl,--no-undefined \
-    -Wl,-z,max-page-size=16384 \
-    -static-libstdc++ \
-    -o "$WORK/lib/$ABI/libdeskmate_client.so"
-  "$TOOLCHAIN/bin/llvm-strip" --strip-unneeded "$WORK/lib/$ABI/libdeskmate_client.so"
+  cp "$REPO/rust/target/$TARGET/release/libdeskmate_android_ffi.so" "$WORK/lib/$ABI/"
 done
 
 echo "==> package"
 cp "$WORK/base.apk" "$WORK/unsigned.apk"
 cd "$WORK"
 zip -q -j unsigned.apk dex/classes.dex
-zip -q -r unsigned.apk lib
+zip -q -0 -r unsigned.apk lib -i '*/libdeskmate_android_ffi.so'
 cd - >/dev/null
 
 "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$WORK/aligned.apk"
 
 DIST_ANDROID="$REPO/dist/android"
 mkdir -p "$DIST_ANDROID"

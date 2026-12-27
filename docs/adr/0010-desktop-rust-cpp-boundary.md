@@ -2,7 +2,9 @@
 
 桌面工作台与 Windows 正式构建已迁移至 GPUI / MSVC。当前实现见 [ADR-0011](./0011-desktop-gpui-rust-architecture.md) 和 [Windows 远程构建](../windows-remote-build.md)。
 
-Status: accepted (2026-12-25)
+Status: accepted (2026-12-25) — **部分边界已被 [ADR-0012](./0012-unified-rust-core-and-mobile-migration.md) 取代（2026-12-27 起 Phase 5 代码单栈收口完成）**
+
+> **状态更新（2026-12-27）**：本 ADR 第 1 层「`core/`、`apps/common/` 保持 C++20 四端共享核心」的决策已在 ADR-0012 中演进为 Rust `deskmate-protocol` / `deskmate-transport` 单栈，且随着 Phase 5 物理删除 `core/`、`apps/common/`、Android `client_engine.cpp` / `jni_bridge.cpp` 与 HarmonyOS `device_engine.cpp` 正式落地。当前桌面 C++ 桥通过 `deskmate-cabi` C ABI 与 `cpp/include/deskmate/` 零逻辑 facade 调 Rust，Android 为纯 Rust JNI，HarmonyOS 为薄 `napi_init.cpp` + `libdeskmate_ohos_ffi.a`。下文背景与分层表保留 2026-12-25 决策时的历史事实，不再代表当前目录结构。
 
 ## 背景
 

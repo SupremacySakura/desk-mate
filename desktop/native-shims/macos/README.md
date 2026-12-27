@@ -12,7 +12,7 @@ bash desktop/native-shims/macos/build_macos_shim.sh --mode=lite
 ```
 
 ### 2. `--mode=real`（Phase 1B 正式真实后端模式）
-将 `apps/macos-host` 非 UI 业务后端（40 个 Swift 业务文件 + `core/src/*.cpp` 13 文件 + `apps/common/src/*.cpp` 6 文件 + `Bridge*.cpp` 5 文件 + `DMVirtualDisplay.m` + `DMVirtualHID.m` + `EmbeddedStubs.swift` + `RealBackendJson.swift` + `SwiftBackendShimReal.swift`）打包为 `build/real/libdeskmate_macos_shim.a`（**`7.9 MB`**）：
+将 `apps/macos-host` 非 UI 业务后端（40 个 Swift 业务文件 + `deskmate-cabi` Rust 静态库（C ABI + C++20 facade，替代原 `core/` 与 `apps/common/`） + `Bridge*.cpp` 5 文件 + `DMVirtualDisplay.m` + `DMVirtualHID.m` + `EmbeddedStubs.swift` + `RealBackendJson.swift` + `SwiftBackendShimReal.swift`）打包为 `build/real/libdeskmate_macos_shim.a`（**`7.9 MB`**）：
 
 - macOS 原生后端由 `apps/macos-host/Sources/` 构建成静态库。GPUI 应用负责窗口、托盘和应用事件循环。
 - **不包含 `libdeskmate_desktop_core.a`**：由 Rust workspace `deskmate-app` 统一提供唯一一份 `desktop-core` 符号，防止重复符号链接冲突。

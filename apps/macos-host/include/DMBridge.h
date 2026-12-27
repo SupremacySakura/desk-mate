@@ -204,7 +204,7 @@ int32_t dm_bridge_send_clipboard_for_link(DMBridge *bridge, uint64_t link_id,
 int32_t dm_bridge_broadcast_clipboard(DMBridge *bridge, const char *utf8_text,
                                       size_t utf8_len);
 
-/* Shared anti-loop guard and UTF-8 size validator backed by apps/common. */
+/* Shared anti-loop guard and UTF-8 size validator backed by Rust deskmate-cabi. */
 DMClipboardGuard *dm_clipboard_guard_create(uint64_t suppression_window_ms);
 void dm_clipboard_guard_destroy(DMClipboardGuard *guard);
 void dm_clipboard_guard_reset(DMClipboardGuard *guard);

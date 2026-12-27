@@ -374,13 +374,19 @@ fn plan_moves_internal(
     let mut rem_saved: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
     for (s_idx, s) in saved.iter().enumerate() {
         if !used_saved.get(s_idx).copied().unwrap_or(true) && !s.app_id.is_empty() {
-            rem_saved.entry(s.app_id.as_slice()).or_default().push(s_idx);
+            rem_saved
+                .entry(s.app_id.as_slice())
+                .or_default()
+                .push(s_idx);
         }
     }
     let mut rem_cands: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
     for (c_idx, c) in cands.iter().enumerate() {
         if !used_cand.get(c_idx).copied().unwrap_or(true) && !c.app_id.is_empty() {
-            rem_cands.entry(c.app_id.as_slice()).or_default().push(c_idx);
+            rem_cands
+                .entry(c.app_id.as_slice())
+                .or_default()
+                .push(c_idx);
         }
     }
     for (app, s_list) in rem_saved {
@@ -842,7 +848,9 @@ mod tests {
             height: 775.0,
         };
         let restored = dm_snapback_restore_rect(0.1, 0.1, 0.5, 0.5, 0, 1, new_work);
-        assert!(restored.x >= new_work.x && restored.x + restored.width <= new_work.x + new_work.width);
+        assert!(
+            restored.x >= new_work.x && restored.x + restored.width <= new_work.x + new_work.width
+        );
         assert!((restored.width - 600.0).abs() <= 1.0);
 
         // Out-of-bounds and tiny clamping.
@@ -850,7 +858,10 @@ mod tests {
         assert_eq!(clamped_tiny.width, 200.0);
         assert_eq!(clamped_tiny.height, 150.0);
         assert_eq!(clamped_tiny.x, new_work.x);
-        assert_eq!(clamped_tiny.y + clamped_tiny.height, new_work.y + new_work.height);
+        assert_eq!(
+            clamped_tiny.y + clamped_tiny.height,
+            new_work.y + new_work.height
+        );
 
         // Small work area < 200x150.
         let small_work = DmSnapbackRect {
@@ -869,12 +880,20 @@ mod tests {
         assert_eq!(zoomed_normal.width, 600.0);
 
         // Non-finite fallback defaults (0.05, 0.05, 0.6, 0.6).
-        let nan_rect = dm_snapback_restore_rect(f64::NAN, f64::INFINITY, f64::NAN, f64::NEG_INFINITY, 0, 0, DmSnapbackRect {
-            x: 0.0,
-            y: 0.0,
-            width: 1000.0,
-            height: 1000.0,
-        });
+        let nan_rect = dm_snapback_restore_rect(
+            f64::NAN,
+            f64::INFINITY,
+            f64::NAN,
+            f64::NEG_INFINITY,
+            0,
+            0,
+            DmSnapbackRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+        );
         assert_eq!(nan_rect.x, 50.0);
         assert_eq!(nan_rect.y, 50.0);
         assert_eq!(nan_rect.width, 600.0);
@@ -882,12 +901,20 @@ mod tests {
 
         // Invalid work area returns zero rect.
         assert_eq!(
-            dm_snapback_restore_rect(0.1, 0.1, 0.5, 0.5, 0, 1, DmSnapbackRect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 500.0,
-            }),
+            dm_snapback_restore_rect(
+                0.1,
+                0.1,
+                0.5,
+                0.5,
+                0,
+                1,
+                DmSnapbackRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 500.0,
+                }
+            ),
             DmSnapbackRect {
                 x: 0.0,
                 y: 0.0,
@@ -906,11 +933,41 @@ mod tests {
             height: 900.0,
         };
         let saved = [
-            mk_saved(b"com.google.chrome", b"Old Tab Name", 101, (0.0, 0.0, 0.5, 1.0), 1),
-            mk_saved(b"com.google.chrome", b"DeskMate Architecture", 999, (0.5, 0.0, 0.5, 1.0), 0),
-            mk_saved(b"com.apple.preview", b"Design Spec v1.pdf", 888, (0.1, 0.1, 0.4, 0.8), 0),
-            mk_saved(b"com.apple.terminal", b"old-shell", 777, (0.2, 0.2, 0.5, 0.5), 0),
-            mk_saved(b"com.tencent.xinwechat", "微信".as_bytes(), 555, (0.0, 0.0, 0.4, 0.6), 0),
+            mk_saved(
+                b"com.google.chrome",
+                b"Old Tab Name",
+                101,
+                (0.0, 0.0, 0.5, 1.0),
+                1,
+            ),
+            mk_saved(
+                b"com.google.chrome",
+                b"DeskMate Architecture",
+                999,
+                (0.5, 0.0, 0.5, 1.0),
+                0,
+            ),
+            mk_saved(
+                b"com.apple.preview",
+                b"Design Spec v1.pdf",
+                888,
+                (0.1, 0.1, 0.4, 0.8),
+                0,
+            ),
+            mk_saved(
+                b"com.apple.terminal",
+                b"old-shell",
+                777,
+                (0.2, 0.2, 0.5, 0.5),
+                0,
+            ),
+            mk_saved(
+                b"com.tencent.xinwechat",
+                "微信".as_bytes(),
+                555,
+                (0.0, 0.0, 0.4, 0.6),
+                0,
+            ),
             mk_saved(b"com.closed.app", b"Gone", 444, (0.0, 0.0, 0.5, 0.5), 0),
             mk_saved(b"com.multi.editor", b"A", 301, (0.0, 0.0, 0.5, 0.5), 0),
             mk_saved(b"com.multi.editor", b"B", 302, (0.5, 0.0, 0.5, 0.5), 0),
@@ -918,8 +975,20 @@ mod tests {
         let cands = [
             mk_live(1, 101, b"com.google.chrome", b"New Tab - Google", 0),
             mk_live(2, 202, b"com.google.chrome", b"deskmate architecture", 0),
-            mk_live(3, 203, b"com.apple.preview", "Design Spec v1.pdf — Page 4".as_bytes(), 0),
-            mk_live(4, 204, b"com.apple.terminal", "zsh — desk-mate".as_bytes(), 0),
+            mk_live(
+                3,
+                203,
+                b"com.apple.preview",
+                "Design Spec v1.pdf — Page 4".as_bytes(),
+                0,
+            ),
+            mk_live(
+                4,
+                204,
+                b"com.apple.terminal",
+                "zsh — desk-mate".as_bytes(),
+                0,
+            ),
             mk_live(5, 555, b"com.tencent.xinwechat", "微信".as_bytes(), 1),
             mk_live(6, 401, b"com.multi.editor", b"X", 0),
             mk_live(7, 402, b"com.multi.editor", b"Y", 0),
@@ -976,7 +1045,13 @@ mod tests {
         };
         // Common prefix >= 6 bytes matches Tier 3; 1-byte titles do not match Tier 3.
         let saved = [
-            mk_saved(b"chrome.exe", b"Report (v1) - Chrome", 10, (0.0, 0.0, 0.5, 0.5), 0),
+            mk_saved(
+                b"chrome.exe",
+                b"Report (v1) - Chrome",
+                10,
+                (0.0, 0.0, 0.5, 0.5),
+                0,
+            ),
             mk_saved(b"chrome.exe", b"A", 11, (0.0, 0.0, 0.5, 0.5), 0),
             mk_saved(b"chrome.exe", b"Z", 12, (0.0, 0.0, 0.5, 0.5), 0),
         ];

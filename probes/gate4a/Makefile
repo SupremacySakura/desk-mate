@@ -1,3 +1,4 @@
+# 历史验证探针：依赖已退役的 core/ C++ 参考实现快照，不参与当前构建/CI。
 ifeq ($(origin CXX),default)
 CXX := clang++
 endif
@@ -9,8 +10,7 @@ RECORDS_DIR := $(ROOT)/records
 PYTHON ?= python3
 
 CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -pthread
-INCLUDES := -I$(REPO)/core/include -I$(ROOT)/bench
-CORE_SOURCES := $(wildcard $(REPO)/core/src/*.cpp)
+INCLUDES := -I$(ROOT)/bench
 
 BENCH_BIN := $(BUILD_DIR)/gate4a-bench
 BASELINE_JSON := $(RECORDS_DIR)/local-software-baseline.json
@@ -25,11 +25,9 @@ $(BUILD_DIR):
 $(RECORDS_DIR):
 	@mkdir -p "$(RECORDS_DIR)"
 
-$(BENCH_BIN): $(ROOT)/bench/gate4a_bench.cpp $(ROOT)/bench/bench_common.hpp \
-		$(CORE_SOURCES) $(wildcard $(REPO)/core/include/deskmate/*.hpp) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $(ROOT)/bench/gate4a_bench.cpp \
-		$(CORE_SOURCES) -o "$@"
-
+$(BENCH_BIN):
+	@echo "error: 历史验证探针，依赖已退役的 C++ 参考实现快照（core/），不参与当前构建/CI。" >&2
+	@exit 1
 build: $(BENCH_BIN)
 
 # `make test` runs the C++20 benchmark self-tests plus every Python unit test

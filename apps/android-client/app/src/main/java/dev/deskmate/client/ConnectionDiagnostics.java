@@ -1,6 +1,8 @@
 package dev.deskmate.client;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Pure Java connection fault attribution and structured diagnostic summary
@@ -8,6 +10,16 @@ import java.util.Locale;
  * imports so it compiles and tests on host JDK 17.
  */
 final class ConnectionDiagnostics {
+    @FunctionalInterface
+    interface RustJsonInvoker {
+        String invoke(String op, String reqJson);
+    }
+
+    private static volatile RustJsonInvoker rustJsonInvoker;
+
+    static void setRustJsonInvoker(RustJsonInvoker invoker) {
+        rustJsonInvoker = invoker;
+    }
     enum FaultKind {
         NONE("none"),
         DEVICE_AUTH_PENDING("device_auth_pending"),
@@ -140,6 +152,16 @@ final class ConnectionDiagnostics {
     }
 
     static HealthResult evaluateConnectionHealth(HealthInput input) {
+        final RustJsonInvoker invoker = rustJsonInvoker;
+        if (invoker != null && input != null) {
+            final String resp = invoker.invoke(
+                "connection_diagnostics.evaluate_health",
+                buildHealthInputJson(input));
+            final HealthResult rustResult = parseHealthResultJson(resp);
+            if (rustResult != null) {
+                return rustResult;
+            }
+        }
         if (input == null || !input.connected) {
             return new HealthResult(
                 -1,
@@ -487,5 +509,211 @@ final class ConnectionDiagnostics {
           .append(" push=").append(s.decoderPushJitter3x)
           .append("(win=").append(s.decoderWinPushJitter3x).append(")");
         return sb.toString();
+    }
+
+    private static String buildHealthInputJson(HealthInput input) {
+        final StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"connected\":").append(input.connected ? "true" : "false")
+          .append(",\"frameReady\":").append(input.frameReady ? "true" : "false")
+          .append(",\"channelLabel\":");
+        appendJsonString(sb, input.channelLabel != null ? input.channelLabel : "USB");
+        sb.append(",\"rttMs\":").append(finiteOrZero(input.rttMs))
+          .append(",\"lossPct\":").append(finiteOrZero(input.lossPct))
+          .append(",\"fps\":").append(input.fps)
+          .append(",\"targetRefreshHz\":").append(finiteOrZero(input.targetRefreshHz))
+          .append(",\"decoderOutMaxGapMs\":").append(finiteOrZero(input.decoderOutMaxGapMs))
+          .append(",\"decoderPushMaxGapMs\":").append(finiteOrZero(input.decoderPushMaxGapMs))
+          .append(",\"decoderOutJitter3x\":").append(input.decoderOutJitter3x)
+          .append(",\"decoderPushJitter3x\":").append(input.decoderPushJitter3x)
+          .append(",\"waitingForKeyframe\":").append(input.waitingForKeyframe ? "true" : "false")
+          .append(",\"recovering\":").append(input.recovering ? "true" : "false")
+          .append('}');
+        return sb.toString();
+    }
+
+    private static double finiteOrZero(double value) {
+        return Double.isFinite(value) ? value : 0.0;
+    }
+
+    private static void appendJsonString(StringBuilder sb, String value) {
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        sb.append('"');
+    }
+
+    private static HealthResult parseHealthResultJson(String resp) {
+        if (resp == null || resp.isEmpty()) {
+            return null;
+        }
+        try {
+            final Object rootObj = new FlatJsonParser(resp).parse();
+            if (!(rootObj instanceof Map<?, ?> root) || !Boolean.TRUE.equals(root.get("ok"))) {
+                return null;
+            }
+            final Object dataObj = root.get("data");
+            if (!(dataObj instanceof Map<?, ?> data)) {
+                return null;
+            }
+            final Object stabilityObj = data.get("stabilityPct");
+            final Object titleObj = data.get("title");
+            final Object subtitleObj = data.get("subtitle");
+            if (!(stabilityObj instanceof Number stabilityNum)
+                    || !(titleObj instanceof String title)
+                    || !(subtitleObj instanceof String subtitle)) {
+                return null;
+            }
+            final boolean isUnstable = Boolean.TRUE.equals(data.get("isUnstable"));
+            final boolean hasSevere = Boolean.TRUE.equals(data.get("hasSevereJitter"));
+            final boolean hasModerate = Boolean.TRUE.equals(data.get("hasModerateJitter"));
+            final Object worstObj = data.get("worstGapMs");
+            final double worstGapMs = worstObj instanceof Number n ? n.doubleValue() : 0.0;
+            return new HealthResult(
+                stabilityNum.intValue(), title, subtitle,
+                isUnstable, hasSevere, hasModerate, worstGapMs);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static final class FlatJsonParser {
+        private final String s;
+        private int pos;
+
+        FlatJsonParser(String s) {
+            this.s = s;
+        }
+
+        Object parse() {
+            skipWs();
+            final Object v = parseValue();
+            skipWs();
+            if (pos != s.length()) {
+                throw new IllegalArgumentException("trailing data at " + pos);
+            }
+            return v;
+        }
+
+        private Object parseValue() {
+            skipWs();
+            if (pos >= s.length()) {
+                throw new IllegalArgumentException("unexpected EOF");
+            }
+            final char c = s.charAt(pos);
+            if (c == '{') return parseObject();
+            if (c == '"') return parseString();
+            if (c == 't' && s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (c == 'f' && s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (c == 'n' && s.startsWith("null", pos)) { pos += 4; return null; }
+            if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
+            throw new IllegalArgumentException("unexpected char at " + pos);
+        }
+
+        private Map<String, Object> parseObject() {
+            expect('{');
+            final Map<String, Object> map = new LinkedHashMap<>();
+            skipWs();
+            if (peek('}')) { pos++; return map; }
+            while (true) {
+                skipWs();
+                final String key = parseString();
+                skipWs();
+                expect(':');
+                final Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (peek('}')) { pos++; return map; }
+                expect(',');
+            }
+        }
+
+        private String parseString() {
+            expect('"');
+            final StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                final char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (pos >= s.length()) throw new IllegalArgumentException("unterminated escape");
+                    final char e = s.charAt(pos++);
+                    switch (e) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > s.length()) throw new IllegalArgumentException("bad unicode escape");
+                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            pos += 4;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("unknown escape");
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private Number parseNumber() {
+            final int start = pos;
+            if (peek('-')) pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            boolean isFloat = false;
+            if (peek('.')) {
+                isFloat = true;
+                pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            if (peek('e') || peek('E')) {
+                isFloat = true;
+                pos++;
+                if (peek('+') || peek('-')) pos++;
+                while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+            }
+            final String raw = s.substring(start, pos);
+            return isFloat ? (Number) Double.parseDouble(raw) : (Number) Long.parseLong(raw);
+        }
+
+        private void skipWs() {
+            while (pos < s.length()) {
+                final char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
+                else break;
+            }
+        }
+
+        private boolean peek(char c) {
+            return pos < s.length() && s.charAt(pos) == c;
+        }
+
+        private void expect(char c) {
+            if (!peek(c)) {
+                throw new IllegalArgumentException("expected '" + c + "' at " + pos);
+            }
+            pos++;
+        }
     }
 }

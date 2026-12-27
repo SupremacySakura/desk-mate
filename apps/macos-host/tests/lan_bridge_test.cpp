@@ -2289,7 +2289,7 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
           }
           deskmate::platform::UdpSocket udp_peer;
-          CHECK(udp_peer.bind(0, false, "127.0.0.1"));
+          CHECK(udp_peer.bind(0, false, "127.0.0.1", true, true));
           const auto udp_port = lan_link->lan_udp_video != nullptr
                                     ? lan_link->lan_udp_video->local_port()
                                     : static_cast<std::uint16_t>(0);

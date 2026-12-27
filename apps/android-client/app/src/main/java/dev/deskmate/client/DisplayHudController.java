@@ -326,9 +326,13 @@ final class DisplayHudController {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.START));
 
-        // 4. Inline "更多" popover/drawer
+        // 4. Inline "更多" popover/drawer (dynamically clamped maxHeight with visible scrollbar)
         hudMoreDrawer = new ScrollView(context);
-        hudMoreDrawer.setVerticalScrollBarEnabled(false);
+        hudMoreDrawer.setVerticalScrollBarEnabled(true);
+        hudMoreDrawer.setScrollbarFadingEnabled(false);
+        hudMoreDrawer.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        hudMoreDrawer.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        hudMoreDrawer.setFillViewport(false);
         hudMoreDrawer.setVisibility(View.GONE);
         hudMoreDrawer.setBackground(StudioDrawables.card(
             context, 0xEC1B1A18, StudioDrawables.COLOR_HUD_BORDER, 16f, 0.9f));
@@ -336,7 +340,8 @@ final class DisplayHudController {
 
         hudMoreDrawerContent = new LinearLayout(context);
         hudMoreDrawerContent.setOrientation(LinearLayout.VERTICAL);
-        hudMoreDrawerContent.setPadding(dp(10f), dp(10f), dp(10f), dp(10f));
+        final int drawerPad = dp(isPhone ? 8f : 10f);
+        hudMoreDrawerContent.setPadding(drawerPad, drawerPad, drawerPad, drawerPad);
         hudMoreDrawer.addView(hudMoreDrawerContent, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         final int drawerW = dp(isPhone ? 236f : 264f);
@@ -895,13 +900,15 @@ final class DisplayHudController {
         }
         if (open) {
             rebuildMoreDrawerContent();
-            positionMoreDrawer();
+            hudMoreDrawer.scrollTo(0, 0);
+            positionMoreDrawer(true);
             hudMoreDrawer.setVisibility(View.VISIBLE);
             if (UiModels.areAnimationsEnabled(context)) {
+                final int drawerW = dp(isPhone ? 236f : 264f);
                 hudMoreDrawer.setAlpha(0f);
                 hudMoreDrawer.setScaleX(0.95f);
                 hudMoreDrawer.setScaleY(0.95f);
-                hudMoreDrawer.setPivotX(dockRight ? hudMoreDrawer.getWidth() : 0f);
+                hudMoreDrawer.setPivotX(dockRight ? drawerW : 0f);
                 hudMoreDrawer.setPivotY(0f);
                 hudMoreDrawer.animate().alpha(1f).scaleX(1f).scaleY(1f)
                     .setDuration(180L)
@@ -1059,10 +1066,10 @@ final class DisplayHudController {
 
         final TextView hdr = new TextView(context);
         hdr.setText("更多工具");
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 11f : 11.5f);
         hdr.setTypeface(Typeface.DEFAULT_BOLD);
         hdr.setTextColor(StudioDrawables.COLOR_HUD_MUTED);
-        hdr.setPadding(dp(6f), dp(2f), dp(6f), dp(6f));
+        hdr.setPadding(dp(6f), dp(isPhone ? 1f : 2f), dp(6f), dp(isPhone ? 4f : 6f));
         hudMoreDrawerContent.addView(hdr);
 
         final MobileWorkspaceModel.HudCapabilities caps = new MobileWorkspaceModel.HudCapabilities(
@@ -1166,8 +1173,8 @@ final class DisplayHudController {
         div1.setBackgroundColor(StudioDrawables.COLOR_HUD_DIVIDER);
         final LinearLayout.LayoutParams d1Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.8f)));
-        d1Lp.topMargin = dp(6f);
-        d1Lp.bottomMargin = dp(6f);
+        d1Lp.topMargin = dp(isPhone ? 4f : 6f);
+        d1Lp.bottomMargin = dp(isPhone ? 4f : 6f);
         hudMoreDrawerContent.addView(div1, d1Lp);
 
         hudMoreDrawerContent.addView(makeDrawerRow(
@@ -1178,6 +1185,14 @@ final class DisplayHudController {
             true, () -> {
                 customizeBarExpanded = !customizeBarExpanded;
                 rebuildMoreDrawerContent();
+                if (customizeBarExpanded && hudMoreDrawer != null) {
+                    positionMoreDrawer(true);
+                    hudMoreDrawer.post(() -> {
+                        if (moreDrawerOpen && customizeBarExpanded && hudMoreDrawer != null) {
+                            hudMoreDrawer.smoothScrollTo(0, hudMoreDrawerContent.getHeight());
+                        }
+                    });
+                }
             }));
 
         if (customizeBarExpanded) {
@@ -1223,8 +1238,8 @@ final class DisplayHudController {
         div2.setBackgroundColor(StudioDrawables.COLOR_HUD_DIVIDER);
         final LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.8f)));
-        d2Lp.topMargin = dp(6f);
-        d2Lp.bottomMargin = dp(6f);
+        d2Lp.topMargin = dp(isPhone ? 4f : 6f);
+        d2Lp.bottomMargin = dp(isPhone ? 4f : 6f);
         hudMoreDrawerContent.addView(div2, d2Lp);
 
         hudMoreDrawerContent.addView(makeDrawerRow(
@@ -1236,6 +1251,9 @@ final class DisplayHudController {
                 setMoreDrawerOpen(false);
                 if (onDisconnectCb != null) onDisconnectCb.run();
             }));
+        if (moreDrawerOpen) {
+            positionMoreDrawer(false);
+        }
     }
 
     private View makeDrawerRow(String title,
@@ -1247,7 +1265,8 @@ final class DisplayHudController {
         final LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(8f), dp(8f), dp(8f), dp(8f));
+        final int vPad = dp(isPhone ? 5.5f : 8f);
+        row.setPadding(dp(8f), vPad, dp(8f), vPad);
         row.setBackground(StudioDrawables.card(context, Color.TRANSPARENT, Color.TRANSPARENT, 10f, 0f));
 
         final ImageView iv = UiIcons.decorativeImage(context, iconRes, fgColor, 15f);
@@ -1259,7 +1278,7 @@ final class DisplayHudController {
         col.setOrientation(LinearLayout.VERTICAL);
         final TextView tv = new TextView(context);
         tv.setText(title);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 12f : 12.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setTextColor(fgColor);
         tv.setSingleLine(true);
@@ -1268,7 +1287,7 @@ final class DisplayHudController {
         if (!TextUtils.isEmpty(subtitle)) {
             final TextView sub = new TextView(context);
             sub.setText(subtitle);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, isPhone ? 10f : 10.5f);
             sub.setTextColor(StudioDrawables.COLOR_HUD_MUTED);
             sub.setMaxLines(2);
             col.addView(sub);
@@ -1293,7 +1312,7 @@ final class DisplayHudController {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setClickable(true);
         row.setFocusable(true);
-        row.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
+        row.setPadding(dp(10f), dp(isPhone ? 4.5f : 6f), dp(10f), dp(isPhone ? 4.5f : 6f));
 
         final TextView tv = new TextView(context);
         tv.setText(action.title);
@@ -1398,18 +1417,89 @@ final class DisplayHudController {
     }
 
     private void positionMoreDrawer() {
-        if (hudMoreDrawer == null) {
+        positionMoreDrawer(false);
+    }
+
+    private int visibleSafetyStripOffsetPx() {
+        if (hudSafetyStrip == null) {
+            return 0;
+        }
+        boolean anyVisible = false;
+        for (int i = 0; i < hudSafetyStrip.getChildCount(); i++) {
+            if (hudSafetyStrip.getChildAt(i).getVisibility() == View.VISIBLE) {
+                anyVisible = true;
+                break;
+            }
+        }
+        if (!anyVisible) {
+            return 0;
+        }
+        final int spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        hudSafetyStrip.measure(spec, spec);
+        final int measuredH = Math.max(hudSafetyStrip.getMeasuredHeight(), hudSafetyStrip.getHeight());
+        return (measuredH > 0 ? measuredH : dp(22f)) + dp(6f);
+    }
+
+    private void positionMoreDrawer(boolean allowShiftHudUp) {
+        if (hudMoreDrawer == null || hudMoreDrawerContent == null) {
             return;
         }
         final int containerW = container.getWidth();
         final int containerH = container.getHeight();
         final int drawerW = dp(isPhone ? 236f : 264f);
-        final float dy = Math.min(
-            Math.max(padTopPx, containerH - padBottomPx - dp(120f)),
-            hudY + pillSizePx() + dp(8f));
-        final float dx = dockRight && containerW > 0
-            ? Math.max(padLeftPx, containerW - padRightPx - drawerW)
+        if (containerH <= 0 || containerW <= 0) {
+            final float dx = padLeftPx;
+            final float dy = hudY + pillSizePx() + dp(isPhone ? 6f : 8f);
+            hudMoreDrawer.setTranslationX(dx);
+            hudMoreDrawer.setTranslationY(dy);
+            return;
+        }
+
+        final int wSpec = View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.EXACTLY);
+        final int hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        hudMoreDrawerContent.measure(wSpec, hSpec);
+        final int desiredH = Math.max(dp(80f), hudMoreDrawerContent.getMeasuredHeight());
+
+        final int gapPx = dp(isPhone ? 6f : 8f);
+        final int safetyOffset = visibleSafetyStripOffsetPx();
+        final float bottomLimit = containerH - padBottomPx;
+        final float minHudY = minYForSide(dockRight);
+
+        if (allowShiftHudUp && hudY > minHudY) {
+            final float availBelow = bottomLimit - (hudY + pillSizePx() + safetyOffset + gapPx);
+            if (availBelow < desiredH) {
+                final float idealHudY = bottomLimit - desiredH - pillSizePx() - safetyOffset - gapPx;
+                final float nextHudY = Math.max(minHudY, Math.min(hudY, idealHudY));
+                if (nextHudY < hudY) {
+                    hudY = nextHudY;
+                    if (controlCluster != null) {
+                        controlCluster.setTranslationY(hudY);
+                    }
+                    positionSafetyStrip();
+                }
+            }
+        }
+
+        final float desiredY = hudY + pillSizePx() + safetyOffset + gapPx;
+        final int minDrawerH = Math.min(desiredH, dp(96f));
+        final float maxDrawerY = Math.max(padTopPx, bottomLimit - minDrawerH);
+        final float dy = Math.min(maxDrawerY, Math.max(padTopPx, desiredY));
+        final int maxDrawerH = Math.max(dp(72f), (int) Math.floor(bottomLimit - dy));
+        final int finalH = Math.min(desiredH, maxDrawerH);
+
+        final FrameLayout.LayoutParams lp =
+            (FrameLayout.LayoutParams) hudMoreDrawer.getLayoutParams();
+        if (lp != null && (lp.width != drawerW || lp.height != finalH)) {
+            lp.width = drawerW;
+            lp.height = finalH;
+            hudMoreDrawer.setLayoutParams(lp);
+        }
+
+        final float rawDx = dockRight
+            ? (containerW - padRightPx - drawerW)
             : padLeftPx;
+        final float maxDx = Math.max(padLeftPx, containerW - padRightPx - drawerW);
+        final float dx = Math.max(padLeftPx, Math.min(maxDx, rawDx));
         hudMoreDrawer.setTranslationX(dx);
         hudMoreDrawer.setTranslationY(dy);
     }

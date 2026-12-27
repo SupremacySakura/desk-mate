@@ -585,6 +585,13 @@ TopologyEnsureOutcome ensure_extended_topology_impl(
     log_out = "ADD 前显示拓扑快照无效，已中止自动修改拓扑";
     return TopologyEnsureOutcome::SnapshotInvalid;
   }
+  if (before_snapshot == nullptr &&
+      (!resolved_target_inout.has_value() ||
+       resolved_target_inout->target_id == 0)) {
+    stage_out = "resolve_target";
+    log_out = "复用虚拟屏目标身份缺失，已拒绝修改任意虚拟屏";
+    return TopologyEnsureOutcome::AmbiguousTarget;
+  }
 
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
