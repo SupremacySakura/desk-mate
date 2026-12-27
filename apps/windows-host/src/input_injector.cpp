@@ -34,6 +34,8 @@ InputInjector::InputInjector(InjectorTarget target, TouchInputSink* custom_sink,
   }
   MultiFingerGestureConfig router_cfg{};
   router_cfg.mode = multi_finger_gesture_mode_;
+  router_cfg.enable_three_finger_tap =
+      (mode_ == TouchInputMode::VirtualTrackpad);
   router_cfg.use_physical_mm = false;
   router_cfg.invert_horizontal_desktop_swipe = true;
   multi_finger_router_.set_config(router_cfg);
@@ -83,6 +85,8 @@ void InputInjector::set_mode(TouchInputMode mode) {
   }
   reset();
   mode_ = mode;
+  multi_finger_router_.set_three_finger_tap(
+      mode_ == TouchInputMode::VirtualTrackpad);
 }
 
 void InputInjector::set_multi_finger_gesture_mode(
@@ -1000,6 +1004,21 @@ bool InputInjector::dispatch_native_touch() {
 bool InputInjector::evaluate_relative_trackpad(double now) {
   const int count = static_cast<int>(contacts_.size());
   if (count == 0) {
+    if (multi_swipe_active_ || multi_finger_router_.active() ||
+        multi_finger_router_.in_cooldown()) {
+      const MultiFingerFrameResult res = multi_finger_router_.update(
+          0, 0.0F, 0.0F, static_cast<double>(target_.width),
+          static_cast<double>(target_.height), now, drawing_tablet_mode_);
+      if (res.action == MultiFingerActionKind::ThreeFingerDragEnd) {
+        end_multi_finger_drag_if_active();
+      } else if (res.action == MultiFingerActionKind::ThreeFingerTap) {
+        int cx = 0;
+        int cy = 0;
+        current_trackpad_cursor(cx, cy);
+        perform_middle_click(cx, cy);
+      }
+      multi_swipe_active_ = false;
+    }
     end_multi_finger_drag_if_active();
     if (trackpad_latch_dragging_ || single_dragging_) {
       int cx = 0;
@@ -1460,6 +1479,13 @@ bool InputInjector::handle_multi_finger_swipe(int count, double now) {
     case MultiFingerActionKind::ThreeFingerDragEnd:
       end_multi_finger_drag_if_active();
       break;
+    case MultiFingerActionKind::ThreeFingerTap: {
+      int cx = 0;
+      int cy = 0;
+      current_trackpad_cursor(cx, cy);
+      perform_middle_click(cx, cy);
+      break;
+    }
   }
   if (res.entered_cooldown) {
     gesture_cooldown_until_zero_ = true;
@@ -1831,6 +1857,16 @@ void InputInjector::perform_right_click(int x, int y) {
   sink_->post_mouse(MouseActionKind::Move, x, y);
   sink_->post_mouse(MouseActionKind::RightDown, x, y);
   sink_->post_mouse(MouseActionKind::RightUp, x, y);
+}
+
+void InputInjector::perform_middle_click(int x, int y) {
+  last_cursor_x_ = x;
+  last_cursor_y_ = y;
+  has_last_cursor_ = true;
+  sink_->warp_cursor(x, y);
+  sink_->post_mouse(MouseActionKind::Move, x, y);
+  sink_->post_mouse(MouseActionKind::MiddleDown, x, y);
+  sink_->post_mouse(MouseActionKind::MiddleUp, x, y);
 }
 
 void InputInjector::reset_gesture_tracking_only() {

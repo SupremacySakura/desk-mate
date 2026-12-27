@@ -235,6 +235,9 @@ final class KeyboardTrackpadView extends FrameLayout {
     void setMultiFingerGestureConfig(boolean threeFingerEnabled, boolean macFourFingerEnabled) {
         this.threeFingerGestureEnabled = threeFingerEnabled;
         this.macFourFingerGestureEnabled = macFourFingerEnabled;
+        if (vibePanel != null) {
+            vibePanel.setMultiFingerGestureConfig(threeFingerEnabled, macFourFingerEnabled);
+        }
     }
 
     void loadTouchBarPreferences(String configJson, String recentAppsJson) {
@@ -1002,6 +1005,7 @@ final class KeyboardTrackpadView extends FrameLayout {
                     }
                 });
             vibePanel.setSettings(vibeSettings);
+            vibePanel.setMultiFingerGestureConfig(threeFingerGestureEnabled, macFourFingerGestureEnabled);
             final boolean isWin = VibeCodingModel.isWindowsHost(handshakeHostOs)
                 || VibeCodingModel.isWindowsHost(hostOs);
             vibePanel.updateSessionState(

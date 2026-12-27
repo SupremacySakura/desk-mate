@@ -69,6 +69,7 @@ final class MockMacSink: TouchInputSink {
     struct MouseCall {
         let type: CGEventType
         let point: CGPoint
+        let button: CGMouseButton
         let dx: Int64
         let dy: Int64
     }
@@ -85,7 +86,7 @@ final class MockMacSink: TouchInputSink {
     func currentCursorLocation() -> CGPoint? { cursor }
     func postMouse(type: CGEventType, at point: CGPoint, button: CGMouseButton, deltaX: Int64, deltaY: Int64, clickState: Int64) {
         cursor = point
-        mouseCalls.append(MouseCall(type: type, point: point, dx: deltaX, dy: deltaY))
+        mouseCalls.append(MouseCall(type: type, point: point, button: button, dx: deltaX, dy: deltaY))
     }
     func postScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32, phase: TouchScrollPhase, momentumPhase: TouchMomentumPhase) {
         scrollCalls.append(ScrollCall(dx: deltaX, dy: deltaY, phase: phase, momentumPhase: momentumPhase))
@@ -265,6 +266,31 @@ struct TrackpadKeyboardTestMain {
         tp.tick(displayBounds: bounds, sink: sink, now: 10.045)
         assertTrue(sink.scrollCalls.contains { $0.momentumPhase == .begin }, "Momentum advances on host tick clock even when client clock is +490s ahead")
         _ = tp.process(makeTp(.touchCancel, id: 1, x: 0.5, y: 0.65, tUs: 500_050_000, commit: true), displayBounds: bounds, sink: sink, clientNow: 500.05, hostNow: 10.05)
+
+        // 9. Three-finger tap -> middle click (simultaneous + staggered + drawing tablet suppression)
+        sink.mouseCalls.removeAll()
+        _ = tp.process(makeTp(.touchDown, id: 1, x: 0.4, y: 0.5, tUs: 600_000_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 600.0, hostNow: 20.0)
+        _ = tp.process(makeTp(.touchDown, id: 2, x: 0.5, y: 0.5, tUs: 600_000_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 600.0, hostNow: 20.0)
+        _ = tp.process(makeTp(.touchDown, id: 3, x: 0.6, y: 0.5, tUs: 600_000_000, commit: true), displayBounds: bounds, sink: sink, clientNow: 600.0, hostNow: 20.0)
+        _ = tp.process(makeTp(.touchUp, id: 1, x: 0.4, y: 0.5, tUs: 600_080_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 600.08, hostNow: 20.08)
+        _ = tp.process(makeTp(.touchUp, id: 2, x: 0.5, y: 0.5, tUs: 600_080_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 600.08, hostNow: 20.08)
+        _ = tp.process(makeTp(.touchUp, id: 3, x: 0.6, y: 0.5, tUs: 600_080_000, commit: true), displayBounds: bounds, sink: sink, clientNow: 600.08, hostNow: 20.08)
+        assertTrue(
+            sink.mouseCalls.count == 2
+                && sink.mouseCalls[0].type == .otherMouseDown && sink.mouseCalls[0].button == .center
+                && sink.mouseCalls[1].type == .otherMouseUp && sink.mouseCalls[1].button == .center,
+            "Trackpad surface simultaneous 3-finger tap emits center middle click"
+        )
+
+        sink.mouseCalls.removeAll()
+        tp.suppressTapAndSystemGestures = true
+        _ = tp.process(makeTp(.touchDown, id: 1, x: 0.4, y: 0.5, tUs: 601_000_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 601.0, hostNow: 21.0)
+        _ = tp.process(makeTp(.touchDown, id: 2, x: 0.5, y: 0.5, tUs: 601_000_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 601.0, hostNow: 21.0)
+        _ = tp.process(makeTp(.touchDown, id: 3, x: 0.6, y: 0.5, tUs: 601_000_000, commit: true), displayBounds: bounds, sink: sink, clientNow: 601.0, hostNow: 21.0)
+        _ = tp.process(makeTp(.touchUp, id: 1, x: 0.4, y: 0.5, tUs: 601_080_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 601.08, hostNow: 21.08)
+        _ = tp.process(makeTp(.touchUp, id: 2, x: 0.5, y: 0.5, tUs: 601_080_000, commit: false), displayBounds: bounds, sink: sink, clientNow: 601.08, hostNow: 21.08)
+        _ = tp.process(makeTp(.touchUp, id: 3, x: 0.6, y: 0.5, tUs: 601_080_000, commit: true), displayBounds: bounds, sink: sink, clientNow: 601.08, hostNow: 21.08)
+        assertTrue(sink.mouseCalls.isEmpty, "Drawing tablet suppression blocks trackpad 3-finger tap middle click")
 
         print("PASS macOS trackpad & HID keyboard unit tests")
     }

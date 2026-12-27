@@ -14,7 +14,8 @@ use crate::gestures::{
     DmGestureConfig, DmGestureTouchEvent, DmMultiFingerRouter,
     DM_GESTURE_ACTION_COOLDOWN, DM_GESTURE_ACTION_SHORTCUT,
     DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN, DM_GESTURE_ACTION_THREE_FINGER_DRAG_END,
-    DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE, DM_GESTURE_DIR_NONE, DM_GESTURE_SHORTCUT_NONE,
+    DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE, DM_GESTURE_ACTION_THREE_FINGER_TAP,
+    DM_GESTURE_DIR_NONE, DM_GESTURE_SHORTCUT_NONE,
 };
 
 pub const DM_TP_TOUCH_DOWN: i32 = 0;
@@ -55,6 +56,7 @@ pub const DM_TP_ACTION_THREE_FINGER_SWIPE: i32 = 11;
 pub const DM_TP_ACTION_FOUR_FINGER_SWIPE: i32 = 12;
 pub const DM_TP_ACTION_CANCEL_DRAG: i32 = 13;
 pub const DM_TP_ACTION_RELEASE_ALL: i32 = 14;
+pub const DM_TP_ACTION_MIDDLE_CLICK: i32 = 15;
 
 const TAP_MAX_DURATION_S: f64 = 0.180;
 const TAP_MAX_TRAVEL_MM: f64 = 3.0;
@@ -132,7 +134,10 @@ impl Default for DmTrackpadConfig {
             enable_hold_drag: 0,
             suppress_tap_and_system_gestures: 0,
             _reserved: [0; 5],
-            gesture_config: DmGestureConfig::default(),
+            gesture_config: DmGestureConfig {
+                enable_three_finger_tap: 1,
+                ..DmGestureConfig::default()
+            },
         }
     }
 }
@@ -867,6 +872,33 @@ impl DmTrackpadEngine {
         }
     }
 
+    fn drop_multi_finger_to_cooldown(
+        &mut self,
+        remaining: i32,
+        client_us: u64,
+        out: &mut Vec<DmTrackpadAction>,
+    ) {
+        let ev = DmGestureTouchEvent {
+            contact_count: remaining,
+            allow_three_finger_drag: 1,
+            suppressed: self.config.suppress_tap_and_system_gestures,
+            _reserved: [0; 2],
+            centroid_x: 0.0,
+            centroid_y: 0.0,
+            width_mm: self.active_width_mm,
+            height_mm: self.active_height_mm,
+            timestamp_us: client_us,
+        };
+        let step = self.multi_finger_router.process_event(&ev);
+        if self.three_drag_active || step.kind == DM_GESTURE_ACTION_THREE_FINGER_DRAG_END {
+            self.three_drag_active = false;
+            let hold = self.physical_left_held;
+            self.set_left_button(hold, out);
+        }
+        self.three_active = false;
+        self.cooldown_until_zero = true;
+    }
+
     fn evaluate(
         &mut self,
         client_us: u64,
@@ -876,10 +908,24 @@ impl DmTrackpadEngine {
     ) {
         let count = self.contacts.len();
         if count == 0 {
-            self.handle_zero_contacts(client_now_s, host_us, out);
+            self.handle_zero_contacts(client_us, client_now_s, host_us, out);
             return;
         }
         if self.cooldown_until_zero {
+            if count >= 4 && self.multi_finger_router.is_in_cooldown() {
+                let ev = DmGestureTouchEvent {
+                    contact_count: count as i32,
+                    allow_three_finger_drag: 1,
+                    suppressed: self.config.suppress_tap_and_system_gestures,
+                    _reserved: [0; 2],
+                    centroid_x: 0.0,
+                    centroid_y: 0.0,
+                    width_mm: self.active_width_mm,
+                    height_mm: self.active_height_mm,
+                    timestamp_us: client_us,
+                };
+                let _ = self.multi_finger_router.process_event(&ev);
+            }
             return;
         }
         if count == 1 {
@@ -892,14 +938,7 @@ impl DmTrackpadEngine {
                 return;
             }
             if self.three_active || self.three_drag_active || self.multi_finger_router.is_active() {
-                let was_dragging = self.multi_finger_router.reset();
-                if self.three_drag_active || was_dragging {
-                    self.three_drag_active = false;
-                    let hold = self.physical_left_held;
-                    self.set_left_button(hold, out);
-                }
-                self.three_active = false;
-                self.cooldown_until_zero = true;
+                self.drop_multi_finger_to_cooldown(count as i32, client_us, out);
                 return;
             }
             self.handle_one_finger(client_now_s, host_us, out);
@@ -911,14 +950,7 @@ impl DmTrackpadEngine {
                 || self.multi_finger_router.is_active()
                 || self.max_fingers >= 3
             {
-                let was_dragging = self.multi_finger_router.reset();
-                if self.three_drag_active || was_dragging {
-                    self.three_drag_active = false;
-                    let hold = self.physical_left_held;
-                    self.set_left_button(hold, out);
-                }
-                self.three_active = false;
-                self.cooldown_until_zero = true;
+                self.drop_multi_finger_to_cooldown(count as i32, client_us, out);
                 return;
             }
             if self.tap_dragging || self.hold_dragging {
@@ -956,12 +988,25 @@ impl DmTrackpadEngine {
 
     fn handle_zero_contacts(
         &mut self,
+        client_us: u64,
         client_now_s: f64,
         host_us: u64,
         out: &mut Vec<DmTrackpadAction>,
     ) {
         self.end_pinch(out);
-        let was_router_dragging = self.multi_finger_router.reset();
+        let zero_ev = DmGestureTouchEvent {
+            contact_count: 0,
+            allow_three_finger_drag: 1,
+            suppressed: self.config.suppress_tap_and_system_gestures,
+            _reserved: [0; 2],
+            centroid_x: 0.0,
+            centroid_y: 0.0,
+            width_mm: self.active_width_mm,
+            height_mm: self.active_height_mm,
+            timestamp_us: client_us,
+        };
+        let zero_step = self.multi_finger_router.process_event(&zero_ev);
+        let was_router_dragging = zero_step.kind == DM_GESTURE_ACTION_THREE_FINGER_DRAG_END;
         if self.three_drag_active || was_router_dragging {
             self.three_drag_active = false;
             let hold = self.physical_left_held;
@@ -979,6 +1024,13 @@ impl DmTrackpadEngine {
             self.drag_release_deadline_us = host_us.saturating_add(TAP_DRAG_RELEASE_GRACE_US);
         } else if self.physical_left_held {
             // Keep physical left button held while user repositions finger.
+        } else if self.config.suppress_tap_and_system_gestures == 0
+            && zero_step.kind == DM_GESTURE_ACTION_THREE_FINGER_TAP
+        {
+            out.push(DmTrackpadAction {
+                kind: DM_TP_ACTION_MIDDLE_CLICK,
+                ..DmTrackpadAction::default()
+            });
         } else if self.config.suppress_tap_and_system_gestures == 0
             && ((self.two_finger_active && self.two_tap_eligible) || self.pending_two_tap)
         {
@@ -1999,6 +2051,154 @@ mod tests {
         engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.3, 2_050_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.3, 2_050_000, false), &mut out);
         engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.3, 2_050_000, true), &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn three_finger_tap_simultaneous_and_staggered_emit_only_middle_click() {
+        let mut engine = DmTrackpadEngine::new(DmTrackpadConfig::default());
+        assert_eq!(engine.config.gesture_config.enable_three_finger_tap, 1);
+        let mut out = Vec::new();
+
+        // Simultaneous 3 -> 0 within 120ms.
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 1_120_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 1_120_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 1_120_000, true), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, DM_TP_ACTION_MIDDLE_CLICK);
+
+        // Staggered 1 -> 2 -> 3 -> 2 -> 1 -> 0 within 180ms (NO spurious left/right clicks).
+        out.clear();
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 2_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 2_020_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 2_040_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 2_100_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 2_140_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 2_180_000, true), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, DM_TP_ACTION_MIDDLE_CLICK);
+    }
+
+    #[test]
+    fn three_finger_tap_blocked_by_hold_drag_swipe_four_finger_disabled_and_suppressed() {
+        use crate::gestures::DM_GESTURE_MODE_FOUR_ONLY;
+
+        let mut engine = DmTrackpadEngine::new(DmTrackpadConfig::default());
+        let mut out = Vec::new();
+
+        // Slow hold (> 320ms) -> NO middle click.
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 1_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 1_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 1_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 1_400_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 1_400_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 1_400_000, true), &mut out);
+        assert!(out.is_empty());
+
+        // 3-finger swipe -> shortcut action, NO middle click.
+        out.clear();
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.7, 2_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.7, 2_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.7, 2_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.3, 0.4, 2_060_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.5, 0.4, 2_060_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.7, 0.4, 2_060_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.4, 2_100_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.4, 2_100_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.4, 2_100_000, true), &mut out);
+        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_THREE_FINGER_SWIPE));
+        assert!(!out.iter().any(|a| a.kind == DM_TP_ACTION_MIDDLE_CLICK));
+
+        // 4-finger lift (3 -> 4 -> 3 -> 2 -> 1 -> 0) -> NO middle click.
+        out.clear();
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_020_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 4, 0.8, 0.5, 3_050_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_070_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.4, 0.5, 3_090_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.2, 0.5, 3_110_000, true), &mut out);
+        assert!(!out.iter().any(|a| a.kind == DM_TP_ACTION_MIDDLE_CLICK));
+
+        // 3 -> 2 -> 4 -> 0 (4th finger during cooldown) -> NO middle click.
+        out.clear();
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.2, 0.5, 3_500_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.4, 0.5, 3_500_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_500_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_530_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.6, 0.5, 3_550_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 4, 0.8, 0.5, 3_550_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.2, 0.5, 3_600_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.4, 0.5, 3_600_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.6, 0.5, 3_600_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 4, 0.8, 0.5, 3_600_000, true), &mut out);
+        assert!(!out.iter().any(|a| a.kind == DM_TP_ACTION_MIDDLE_CLICK));
+
+        // 3-finger drag enabled: quick tap -> MIDDLE_CLICK; move past drag threshold -> drag, NO middle click.
+        let mut drag_engine = DmTrackpadEngine::new(DmTrackpadConfig {
+            gesture_config: DmGestureConfig {
+                mode: DM_GESTURE_MODE_FOUR_ONLY,
+                enable_three_finger_drag: 1,
+                enable_three_finger_tap: 1,
+                ..DmGestureConfig::default()
+            },
+            ..DmTrackpadConfig::default()
+        });
+        out.clear();
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 4_000_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 4_000_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 4_000_000, true), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 4_100_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 4_100_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 4_100_000, true), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, DM_TP_ACTION_MIDDLE_CLICK);
+
+        out.clear();
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 5_000_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 5_000_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 5_000_000, true), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 1, 0.32, 0.5, 5_060_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 2, 0.52, 0.5, 5_060_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_MOVE, 3, 0.72, 0.5, 5_060_000, true), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.32, 0.5, 5_100_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.52, 0.5, 5_100_000, false), &mut out);
+        drag_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.72, 0.5, 5_100_000, true), &mut out);
+        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_LEFT_DOWN));
+        assert!(out.iter().any(|a| a.kind == DM_TP_ACTION_LEFT_UP));
+        assert!(!out.iter().any(|a| a.kind == DM_TP_ACTION_MIDDLE_CLICK));
+
+        // enable_three_finger_tap == 0 via dm_trackpad_set_gesture_config -> NO middle click.
+        out.clear();
+        let mut gcfg = DmGestureConfig::default();
+        gcfg.enable_three_finger_tap = 0;
+        unsafe {
+            dm_trackpad_set_gesture_config(&mut engine, &gcfg);
+        }
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 6_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 6_000_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 6_000_000, true), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 6_080_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 6_080_000, false), &mut out);
+        engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 6_080_000, true), &mut out);
+        assert!(out.is_empty());
+
+        // suppress_tap_and_system_gestures == 1 -> NO middle click.
+        let mut sup_engine = DmTrackpadEngine::new(DmTrackpadConfig {
+            suppress_tap_and_system_gestures: 1,
+            ..DmTrackpadConfig::default()
+        });
+        out.clear();
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 1, 0.3, 0.5, 7_000_000, false), &mut out);
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 2, 0.5, 0.5, 7_000_000, false), &mut out);
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_DOWN, 3, 0.7, 0.5, 7_000_000, true), &mut out);
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 1, 0.3, 0.5, 7_080_000, false), &mut out);
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 2, 0.5, 0.5, 7_080_000, false), &mut out);
+        sup_engine.process_touch(&tp(DM_TP_TOUCH_UP, 3, 0.7, 0.5, 7_080_000, true), &mut out);
         assert!(out.is_empty());
     }
 }

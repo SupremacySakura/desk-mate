@@ -811,15 +811,22 @@ def main() -> int:
         if token not in tp_src:
             print(f"FAIL [trackpad_props] Missing '{token}' in TrackpadPanel.ets")
             return 1
+    for prop_decl in (
+        "@Prop threeFingerGestureEnabled: boolean = true;",
+        "@Prop fourFingerMissionControlEnabled: boolean = true;",
+    ):
+        if prop_decl not in panel_src:
+            print(f"FAIL [vibe_trackpad_embed] Missing '{prop_decl}' in VibeCodingPanel.ets")
+            return 1
     tp_instances = re.findall(r"TrackpadPanel\(\s*\{([^}]*)\}\s*\)", panel_src, re.DOTALL)
     if len(tp_instances) != 2:
         print(f"FAIL [vibe_trackpad_embed] Expected 2 TrackpadPanel instances (phone & tablet), got {len(tp_instances)}")
         return 1
     for idx, body in enumerate(tp_instances):
         for req in (
-            "showPhysicalButtons: false",
-            "threeFingerGestureEnabled: false",
-            "fourFingerMissionControlEnabled: false",
+            "showPhysicalButtons: true",
+            "threeFingerGestureEnabled: this.threeFingerGestureEnabled",
+            "fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled",
             "interactionLocked: this.pttState === 'holding'",
             "cancelToken: this.trackpadCancelToken",
             "trackpadSpeed: this.trackpadSpeed",
@@ -852,6 +859,8 @@ def main() -> int:
     for req in (
         "trackpadSpeed: this.trackpadSpeed",
         "trackpadScrollSpeed: this.trackpadScrollSpeed",
+        "threeFingerGestureEnabled: this.threeFingerGestureEnabled",
+        "fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled",
         "palmClock: this.palmClock",
     ):
         if req not in vibe_call_body:

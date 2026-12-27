@@ -1318,7 +1318,7 @@ final class SettingsSection {
             cb::onChangeScrollSpeed);
 
         SettingsRows.addDivider(activity, p, card);
-        SettingsRows.addSwitchRow(activity, p, card, "全模式三指手势", "上滑多任务 · 左右切换桌面",
+        SettingsRows.addSwitchRow(activity, p, card, "全模式三指手势", "轻点中键 · 拖移 · 上滑多任务/切桌面",
             s.threeFingerGesture, cb::onToggleThreeFingerGesture);
 
         SettingsRows.addDivider(activity, p, card);

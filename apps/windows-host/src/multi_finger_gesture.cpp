@@ -38,6 +38,7 @@ DmGestureConfig to_dm_gesture_config(
   out.invert_horizontal_swipe = cfg.invert_horizontal_desktop_swipe ? 1 : 0;
   out.stabilize_three_finger_swipes = 0;
   out.reject_four_finger_into_cooldown = 0;
+  out.enable_three_finger_tap = cfg.enable_three_finger_tap ? 1 : 0;
   out.stabilization_window_us = seconds_to_us(cfg.stabilization_window_s);
   out.norm_swipe_threshold = static_cast<double>(cfg.norm_swipe_threshold);
   out.norm_drag_start_threshold =
@@ -70,6 +71,9 @@ MultiFingerFrameResult map_action(const DmGestureAction& act) noexcept {
       break;
     case DM_GESTURE_ACTION_THREE_FINGER_DRAG_END:
       res.action = MultiFingerActionKind::ThreeFingerDragEnd;
+      break;
+    case DM_GESTURE_ACTION_THREE_FINGER_TAP:
+      res.action = MultiFingerActionKind::ThreeFingerTap;
       break;
     case DM_GESTURE_ACTION_SHORTCUT:
       switch (act.shortcut) {
@@ -189,6 +193,11 @@ void MultiFingerGestureRouter::set_three_finger_drag(bool enabled) noexcept {
   set_config(config_);
 }
 
+void MultiFingerGestureRouter::set_three_finger_tap(bool enabled) noexcept {
+  config_.enable_three_finger_tap = enabled;
+  set_config(config_);
+}
+
 void MultiFingerGestureRouter::set_three_finger_alt_tab(bool enabled) noexcept {
   config_.three_finger_alt_tab = enabled;
   set_config(config_);
@@ -208,12 +217,12 @@ MultiFingerFrameResult MultiFingerGestureRouter::update(
   if (handle_ == nullptr) {
     return {};
   }
-  if (finger_count < 3) {
+  if (finger_count > 0 && finger_count < 3) {
     return end_or_drop(finger_count);
   }
 
   DmGestureTouchEvent ev{};
-  ev.contact_count = finger_count;
+  ev.contact_count = std::max(0, finger_count);
   ev.allow_three_finger_drag = 1;
   ev.suppressed = suppressed ? 1 : 0;
   ev.centroid_x = static_cast<double>(centroid_x);
@@ -225,21 +234,27 @@ MultiFingerFrameResult MultiFingerGestureRouter::update(
   DmGestureAction act{};
   const std::size_t n =
       dm_gesture_router_process_event(handle_.get(), &ev, &act, 1);
+  if (finger_count <= 0) {
+    triggered_ = false;
+    active_finger_count_ = 0;
+  }
   if (n == 0) {
     return {};
   }
 
   const MultiFingerFrameResult res = map_action(act);
-  if (suppressed) {
-    triggered_ = true;
-  } else if (res.action == MultiFingerActionKind::TriggerShortcut ||
-             res.action == MultiFingerActionKind::TriggerAltTab) {
-    triggered_ = true;
-  }
-  if (act.finger_count > 0) {
-    active_finger_count_ = act.finger_count;
-  } else if (dm_gesture_router_is_active(handle_.get()) != 0) {
-    active_finger_count_ = std::max(active_finger_count_, finger_count);
+  if (finger_count > 0) {
+    if (suppressed) {
+      triggered_ = true;
+    } else if (res.action == MultiFingerActionKind::TriggerShortcut ||
+               res.action == MultiFingerActionKind::TriggerAltTab) {
+      triggered_ = true;
+    }
+    if (act.finger_count > 0) {
+      active_finger_count_ = act.finger_count;
+    } else if (dm_gesture_router_is_active(handle_.get()) != 0) {
+      active_finger_count_ = std::max(active_finger_count_, finger_count);
+    }
   }
   return res;
 }
@@ -277,6 +292,11 @@ bool MultiFingerGestureRouter::active() const noexcept {
 bool MultiFingerGestureRouter::dragging() const noexcept {
   return handle_ != nullptr &&
          dm_gesture_router_is_dragging(handle_.get()) != 0;
+}
+
+bool MultiFingerGestureRouter::in_cooldown() const noexcept {
+  return handle_ != nullptr &&
+         dm_gesture_router_is_cooldown(handle_.get()) != 0;
 }
 
 }  // namespace deskmate::windows

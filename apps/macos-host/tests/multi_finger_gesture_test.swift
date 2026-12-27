@@ -451,6 +451,93 @@ struct MultiFingerGestureTestMain {
                        "hostPointerSpeedGain must scale pointer delta (0.5x=\(dHalf), 1.0x=\(dOne), 2.0x=\(dTwo))")
         }
 
+        // 11. Three-finger tap -> middle click (router + display trackpad HID + direct touch guard)
+        do {
+            let prefs = StubPrefsProvider(MacTrackpadPreferences(threeFingerDrag: true))
+            let exec = RecordingGestureExecutor()
+            let router = MultiFingerGestureRouter(mode: .auto, preferencesProvider: prefs, executor: exec)
+
+            // Simultaneous 3 -> 0 tap with enableThreeFingerTap: true
+            let s1 = router.processFrame(contactCount: 3, centroidX: 0.5, centroidY: 0.5, timestamp: 1.000, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            assertTrue(s1 == .pendingStabilization, "3-finger tap down enters stabilization")
+            let s2 = router.processFrame(contactCount: 0, centroidX: 0.0, centroidY: 0.0, timestamp: 1.080, allowThreeFingerDrag: false, enableThreeFingerTap: true)
+            assertTrue(s2 == .threeFingerTap, "Simultaneous 3->0 tap emits .threeFingerTap when enabled")
+            assertTrue(exec.actions.isEmpty, "3-finger tap does not fire system gesture")
+
+            // Staggered 3 -> 2 -> 1 -> 0 tap with enableThreeFingerTap: true
+            _ = router.processFrame(contactCount: 3, centroidX: 0.5, centroidY: 0.5, timestamp: 2.000, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            let d2 = router.processFrame(contactCount: 2, centroidX: 0.5, centroidY: 0.5, timestamp: 2.040, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            assertTrue(d2 == .cooldown && router.isInCooldown, "Staggered 3->2 enters cooldown")
+            let d1 = router.processFrame(contactCount: 1, centroidX: 0.5, centroidY: 0.5, timestamp: 2.060, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            assertTrue(d1 == .cooldown && router.isInCooldown, "Staggered 2->1 stays in cooldown")
+            let d0 = router.processFrame(contactCount: 0, centroidX: 0.0, centroidY: 0.0, timestamp: 2.080, allowThreeFingerDrag: false, enableThreeFingerTap: true)
+            assertTrue(d0 == .threeFingerTap, "Staggered 3->2->1->0 tap emits .threeFingerTap when enabled")
+
+            // Disabled by default (enableThreeFingerTap: false)
+            _ = router.processFrame(contactCount: 3, centroidX: 0.5, centroidY: 0.5, timestamp: 3.000, allowThreeFingerDrag: true)
+            let disabledEnd = router.processFrame(contactCount: 0, centroidX: 0.0, centroidY: 0.0, timestamp: 3.080, allowThreeFingerDrag: false)
+            assertTrue(disabledEnd == .ignored, "3-finger tap does NOT emit when enableThreeFingerTap is false")
+
+            // 4-finger lift does NOT emit .threeFingerTap
+            _ = router.processFrame(contactCount: 3, centroidX: 0.5, centroidY: 0.5, timestamp: 4.000, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            _ = router.processFrame(contactCount: 4, centroidX: 0.5, centroidY: 0.5, timestamp: 4.020, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            _ = router.processFrame(contactCount: 3, centroidX: 0.5, centroidY: 0.5, timestamp: 4.040, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            _ = router.processFrame(contactCount: 2, centroidX: 0.5, centroidY: 0.5, timestamp: 4.060, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            _ = router.processFrame(contactCount: 1, centroidX: 0.5, centroidY: 0.5, timestamp: 4.080, allowThreeFingerDrag: true, enableThreeFingerTap: true)
+            let fourEnd = router.processFrame(contactCount: 0, centroidX: 0.0, centroidY: 0.0, timestamp: 4.100, allowThreeFingerDrag: false, enableThreeFingerTap: true)
+            assertTrue(fourEnd == .ignored, "4-finger lift does NOT emit .threeFingerTap")
+
+            // Display trackpad HID mode: simultaneous 3->0 and staggered 3->2->1->0 emit middle click
+            let sinkHID = RecordingTouchSink()
+            sinkHID.hidAvailableModes.insert(.virtualTrackpad)
+            let tpEngine = TouchInputEngine(
+                sink: sinkHID,
+                mode: .virtualTrackpad,
+                multiFingerGestureMode: .auto,
+                preferencesProvider: prefs,
+                gestureExecutor: exec
+            )
+            sendFrame(tpEngine, bounds: bounds, kind: .touchDown, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 5_000_000)
+            sendFrame(tpEngine, bounds: bounds, kind: .touchUp, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 5_070_000)
+            assertTrue(
+                sinkHID.mouseEvents.count == 2
+                    && sinkHID.mouseEvents[0].type == .otherMouseDown && sinkHID.mouseEvents[0].button == .center
+                    && sinkHID.mouseEvents[1].type == .otherMouseUp && sinkHID.mouseEvents[1].button == .center,
+                "Display virtualTrackpad HID simultaneous 3->0 tap emits center middle click"
+            )
+
+            sinkHID.mouseEvents.removeAll()
+            sendFrame(tpEngine, bounds: bounds, kind: .touchDown, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 6_000_000)
+            _ = tpEngine.process(makeDisplayTouch(.touchUp, id: 3, x: 0.6, y: 0.5, tUs: 6_030_000, commit: true, count: 2), displayBounds: bounds, now: 6.030)
+            _ = tpEngine.process(makeDisplayTouch(.touchUp, id: 2, x: 0.5, y: 0.5, tUs: 6_055_000, commit: true, count: 1), displayBounds: bounds, now: 6.055)
+            _ = tpEngine.process(makeDisplayTouch(.touchUp, id: 1, x: 0.4, y: 0.5, tUs: 6_080_000, commit: true, count: 0), displayBounds: bounds, now: 6.080)
+            assertTrue(
+                sinkHID.mouseEvents.count == 2
+                    && sinkHID.mouseEvents[0].type == .otherMouseDown && sinkHID.mouseEvents[0].button == .center
+                    && sinkHID.mouseEvents[1].type == .otherMouseUp && sinkHID.mouseEvents[1].button == .center,
+                "Display virtualTrackpad HID staggered 3->2->1->0 tap emits center middle click"
+            )
+
+            // Display trackpad HID mode: touchCancel must NOT emit middle click
+            sinkHID.mouseEvents.removeAll()
+            sendFrame(tpEngine, bounds: bounds, kind: .touchDown, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 7_000_000)
+            _ = tpEngine.process(makeDisplayTouch(.touchCancel, id: 1, x: 0.4, y: 0.5, tUs: 7_040_000, commit: true, count: 0), displayBounds: bounds, now: 7.040)
+            assertTrue(sinkHID.mouseEvents.isEmpty, "Display virtualTrackpad HID touchCancel does NOT emit middle click")
+
+            // Direct touch mode (.compatibleGestures) must NOT emit middle click on 3-finger tap
+            let sinkDirect = RecordingTouchSink()
+            let directEngine = TouchInputEngine(
+                sink: sinkDirect,
+                mode: .compatibleGestures,
+                multiFingerGestureMode: .auto,
+                preferencesProvider: prefs,
+                gestureExecutor: exec
+            )
+            sendFrame(directEngine, bounds: bounds, kind: .touchDown, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 8_000_000)
+            sendFrame(directEngine, bounds: bounds, kind: .touchUp, points: [(1, 0.4, 0.5), (2, 0.5, 0.5), (3, 0.6, 0.5)], tUs: 8_070_000)
+            assertTrue(!sinkDirect.mouseEvents.contains { $0.button == .center }, "Direct touch mode does NOT emit middle click on 3-finger tap")
+        }
+
         print("PASS macOS multi-finger gesture router & 4-finger Mission Control tests")
     }
 }

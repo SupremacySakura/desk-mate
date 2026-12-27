@@ -1032,7 +1032,7 @@ export struct SettingsView {
 
       SettingsToggleRow({
         title: '全模式三指手势',
-        subtitle: '上滑多任务 · 左右切换桌面',
+        subtitle: '三指滑动/拖移与轻点中键',
         isOn: this.threeFingerGestureEnabled,
         onChange: (enabled: boolean) => this.onToggleThreeFingerGesture(enabled)
       })

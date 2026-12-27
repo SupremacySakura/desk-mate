@@ -87,6 +87,7 @@ struct PenContactSample {
 enum class MouseButtonKind {
   Left,
   Right,
+  Middle,
 };
 
 enum class MouseActionKind {
@@ -96,6 +97,8 @@ enum class MouseActionKind {
   LeftUp,
   RightDown,
   RightUp,
+  MiddleDown,
+  MiddleUp,
 };
 
 struct DesktopRect {
@@ -364,6 +367,7 @@ class InputInjector {
   void flush_pending_game_right_release();
   void perform_left_click(int x, int y, double now);
   void perform_right_click(int x, int y);
+  void perform_middle_click(int x, int y);
   void reset_touch_state_only(bool release_keys = true);
   void release_residual_single_finger_press();
   void release_canvas_pinch_ctrl();

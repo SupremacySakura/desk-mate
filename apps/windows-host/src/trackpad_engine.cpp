@@ -110,6 +110,7 @@ DmTrackpadConfig build_dm_trackpad_config(const TrackpadEngineConfig& cfg,
   g.invert_horizontal_swipe = 0;
   g.stabilize_three_finger_swipes = 0;
   g.reject_four_finger_into_cooldown = 0;
+  g.enable_three_finger_tap = 1;
   g.stabilization_window_us = 45000;
   g.norm_swipe_threshold = 0.055;
   g.norm_drag_start_threshold = 0.008;
@@ -397,6 +398,12 @@ void dispatch_actions(const DmTrackpadAction* actions, std::size_t count,
         if (sink != nullptr) {
           sink->post_mouse_button(MouseButtonKind::Right, true);
           sink->post_mouse_button(MouseButtonKind::Right, false);
+        }
+        break;
+      case DM_TP_ACTION_MIDDLE_CLICK:
+        if (sink != nullptr) {
+          sink->post_mouse_button(MouseButtonKind::Middle, true);
+          sink->post_mouse_button(MouseButtonKind::Middle, false);
         }
         break;
       case DM_TP_ACTION_SCROLL:

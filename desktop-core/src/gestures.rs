@@ -21,6 +21,11 @@ pub const DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN: i32 = 3;
 pub const DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE: i32 = 4;
 pub const DM_GESTURE_ACTION_THREE_FINGER_DRAG_END: i32 = 5;
 pub const DM_GESTURE_ACTION_SHORTCUT: i32 = 6;
+pub const DM_GESTURE_ACTION_THREE_FINGER_TAP: i32 = 7;
+
+const THREE_FINGER_TAP_MAX_DURATION_US: u64 = 320_000;
+const THREE_FINGER_TAP_MAX_TRAVEL_MM: f64 = 4.5;
+const THREE_FINGER_TAP_MAX_TRAVEL_NORM: f64 = 0.025;
 
 pub const DM_GESTURE_SHORTCUT_NONE: i32 = 0;
 /// macOS Mission Control / Windows Task View (swipe up).
@@ -57,8 +62,8 @@ pub struct DmGestureConfig {
     pub stabilize_three_finger_swipes: u8,
     /// Non-zero to immediately reject disallowed 4-finger landings into cooldown (macOS behavior).
     pub reject_four_finger_into_cooldown: u8,
-    /// Reserved padding for alignment.
-    pub _reserved: u8,
+    /// Non-zero to recognize quick stationary 3-finger taps as `DM_GESTURE_ACTION_THREE_FINGER_TAP`.
+    pub enable_three_finger_tap: u8,
     /// Stabilization window in microseconds (default: 45_000 us = 45 ms).
     pub stabilization_window_us: u64,
     /// Swipe threshold in normalized coordinates (default: 0.06 macOS / 0.055 Windows).
@@ -86,7 +91,7 @@ impl Default for DmGestureConfig {
             invert_horizontal_swipe: 1,
             stabilize_three_finger_swipes: 1,
             reject_four_finger_into_cooldown: 1,
-            _reserved: 0,
+            enable_three_finger_tap: 0,
             stabilization_window_us: 45_000,
             norm_swipe_threshold: 0.06,
             norm_drag_start_threshold: 0.004,
@@ -211,6 +216,9 @@ pub struct DmMultiFingerRouter {
     cooldown: bool,
     dragging: bool,
     triggered: bool,
+    three_tap_eligible: bool,
+    pending_three_tap: bool,
+    three_tap_start_us: u64,
     stabilization_start_us: u64,
     prev_time_us: u64,
     peak_finger_count: i32,
@@ -228,6 +236,9 @@ impl DmMultiFingerRouter {
             cooldown: false,
             dragging: false,
             triggered: false,
+            three_tap_eligible: false,
+            pending_three_tap: false,
+            three_tap_start_us: 0,
             stabilization_start_us: 0,
             prev_time_us: 0,
             peak_finger_count: 0,
@@ -293,6 +304,9 @@ impl DmMultiFingerRouter {
         self.cooldown = false;
         self.dragging = false;
         self.triggered = false;
+        self.three_tap_eligible = false;
+        self.pending_three_tap = false;
+        self.three_tap_start_us = 0;
         self.stabilization_start_us = 0;
         self.prev_time_us = 0;
         self.peak_finger_count = 0;
@@ -303,21 +317,52 @@ impl DmMultiFingerRouter {
         was_dragging
     }
 
+    fn should_emit_three_finger_tap(&self, end_time_us: u64) -> bool {
+        if self.config.enable_three_finger_tap == 0 || self.dragging {
+            return false;
+        }
+        let eligible_now = self.tracking
+            && !self.triggered
+            && self.three_tap_eligible
+            && self.peak_finger_count == 3;
+        if !(eligible_now || self.pending_three_tap) {
+            return false;
+        }
+        let effective_end = if end_time_us >= self.three_tap_start_us {
+            end_time_us
+        } else {
+            self.prev_time_us
+        };
+        effective_end.saturating_sub(self.three_tap_start_us) <= THREE_FINGER_TAP_MAX_DURATION_US
+    }
+
     /// Handles contact count dropping below 3 (or 0).
     pub fn end_or_drop(&mut self, remaining_fingers: i32) -> DmGestureAction {
         let mut action = DmGestureAction::default();
         let was_dragging = self.dragging;
         let was_active = self.tracking || self.dragging;
+        let keep_pending_tap = was_active
+            && !was_dragging
+            && !self.triggered
+            && self.three_tap_eligible
+            && self.peak_finger_count == 3
+            && self.config.enable_three_finger_tap != 0;
         if was_dragging {
             self.dragging = false;
             action.kind = DM_GESTURE_ACTION_THREE_FINGER_DRAG_END;
             action.finger_count = 3;
         }
         if remaining_fingers <= 0 {
+            if !was_dragging && self.should_emit_three_finger_tap(self.prev_time_us) {
+                action.kind = DM_GESTURE_ACTION_THREE_FINGER_TAP;
+                action.finger_count = 3;
+            }
             self.reset();
         } else if was_active {
             self.tracking = false;
             self.cooldown = true;
+            self.three_tap_eligible = false;
+            self.pending_three_tap = keep_pending_tap;
             action.entered_cooldown = 1;
             if action.kind == DM_GESTURE_ACTION_NONE {
                 action.kind = DM_GESTURE_ACTION_COOLDOWN;
@@ -331,14 +376,21 @@ impl DmMultiFingerRouter {
         let mut action = DmGestureAction::default();
 
         if ev.contact_count <= 0 {
+            let emit_tap =
+                ev.suppressed == 0 && self.should_emit_three_finger_tap(ev.timestamp_us);
             if self.reset() {
                 action.kind = DM_GESTURE_ACTION_THREE_FINGER_DRAG_END;
+                action.finger_count = 3;
+            } else if emit_tap {
+                action.kind = DM_GESTURE_ACTION_THREE_FINGER_TAP;
                 action.finger_count = 3;
             }
             return action;
         }
 
         if ev.suppressed != 0 {
+            self.three_tap_eligible = false;
+            self.pending_three_tap = false;
             if self.dragging {
                 self.dragging = false;
                 self.tracking = true;
@@ -360,6 +412,10 @@ impl DmMultiFingerRouter {
         }
 
         if self.cooldown || self.triggered {
+            if ev.contact_count >= 4 {
+                self.three_tap_eligible = false;
+                self.pending_three_tap = false;
+            }
             action.kind = DM_GESTURE_ACTION_COOLDOWN;
             action.entered_cooldown = 1;
             return action;
@@ -424,6 +480,8 @@ impl DmMultiFingerRouter {
             {
                 self.cooldown = true;
                 self.tracking = false;
+                self.three_tap_eligible = false;
+                self.pending_three_tap = false;
                 action.kind = DM_GESTURE_ACTION_COOLDOWN;
                 action.entered_cooldown = 1;
                 return action;
@@ -432,6 +490,10 @@ impl DmMultiFingerRouter {
             self.stabilization_start_us = now_us;
             self.prev_time_us = now_us;
             self.peak_finger_count = ev.contact_count;
+            self.three_tap_eligible =
+                ev.contact_count == 3 && self.config.enable_three_finger_tap != 0;
+            self.pending_three_tap = false;
+            self.three_tap_start_us = now_us;
             self.start_x = cx;
             self.start_y = cy;
             self.last_x = cx;
@@ -446,6 +508,10 @@ impl DmMultiFingerRouter {
         // Handle finger count changes while tracking (not yet dragging).
         if ev.contact_count > self.peak_finger_count {
             self.peak_finger_count = ev.contact_count;
+            if self.peak_finger_count >= 4 {
+                self.three_tap_eligible = false;
+                self.pending_three_tap = false;
+            }
             self.start_x = cx;
             self.start_y = cy;
             self.last_x = cx;
@@ -469,6 +535,8 @@ impl DmMultiFingerRouter {
         if ev.contact_count < self.peak_finger_count {
             // Finger count dropped (e.g. 4 -> 3 while lifting): enter cooldown so no
             // secondary 3-finger gesture fires on the way up.
+            self.three_tap_eligible = false;
+            self.pending_three_tap = false;
             self.tracking = false;
             self.cooldown = true;
             action.kind = DM_GESTURE_ACTION_COOLDOWN;
@@ -489,6 +557,17 @@ impl DmMultiFingerRouter {
         let total_dy_norm = cy - self.start_y;
         let total_dx_mm = total_dx_norm * width_mm;
         let total_dy_mm = total_dy_norm * height_mm;
+        if self.three_tap_eligible {
+            let exceeded_tap_tol = if self.config.use_physical_mm != 0 {
+                total_dx_mm.hypot(total_dy_mm) > THREE_FINGER_TAP_MAX_TRAVEL_MM
+            } else {
+                total_dx_norm.hypot(total_dy_norm) > THREE_FINGER_TAP_MAX_TRAVEL_NORM
+            };
+            if exceeded_tap_tol {
+                self.three_tap_eligible = false;
+                self.pending_three_tap = false;
+            }
+        }
         let elapsed_us = now_us.saturating_sub(self.stabilization_start_us);
         let in_stabilization = self.peak_finger_count == 3
             && self.config.allows_four_finger_gesture()
@@ -513,6 +592,8 @@ impl DmMultiFingerRouter {
             };
             if exceeded {
                 self.dragging = true;
+                self.three_tap_eligible = false;
+                self.pending_three_tap = false;
                 action.kind = DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN;
                 action.finger_count = 3;
                 action.drag_dx_norm = step_dx_norm;
@@ -625,6 +706,8 @@ impl DmMultiFingerRouter {
         self.triggered = true;
         self.cooldown = true;
         self.tracking = false;
+        self.three_tap_eligible = false;
+        self.pending_three_tap = false;
         DmGestureAction {
             kind: DM_GESTURE_ACTION_SHORTCUT,
             direction,
@@ -1092,5 +1175,147 @@ mod tests {
         assert_eq!(fired.kind, DM_GESTURE_ACTION_SHORTCUT);
         assert_eq!(fired.direction, DM_GESTURE_DIR_RIGHT);
         assert_eq!(fired.shortcut, DM_GESTURE_SHORTCUT_PREV_WORKSPACE);
+    }
+
+    #[test]
+    fn three_finger_tap_simultaneous_and_staggered_lift() {
+        let cfg = DmGestureConfig {
+            mode: DM_GESTURE_MODE_FOUR_ONLY,
+            enable_three_finger_drag: 1,
+            enable_three_finger_tap: 1,
+            ..DmGestureConfig::default()
+        };
+        let mut router = DmMultiFingerRouter::new(cfg);
+
+        // Simultaneous 3 -> 0 within 120ms.
+        router.process_event(&ev(3, 0.5, 0.5, 1_000_000));
+        let tap = router.process_event(&ev(0, 0.0, 0.0, 1_120_000));
+        assert_eq!(tap.kind, DM_GESTURE_ACTION_THREE_FINGER_TAP);
+        assert_eq!(tap.finger_count, 3);
+        assert!(!router.is_in_cooldown());
+
+        // Staggered lift 3 -> 2 -> 1 -> 0 via process_event.
+        router.process_event(&ev(3, 0.5, 0.5, 2_000_000));
+        let drop2 = router.process_event(&ev(2, 0.5, 0.5, 2_060_000));
+        assert_eq!(drop2.kind, DM_GESTURE_ACTION_COOLDOWN);
+        let drop1 = router.process_event(&ev(1, 0.5, 0.5, 2_110_000));
+        assert_eq!(drop1.kind, DM_GESTURE_ACTION_COOLDOWN);
+        let lift = router.process_event(&ev(0, 0.0, 0.0, 2_150_000));
+        assert_eq!(lift.kind, DM_GESTURE_ACTION_THREE_FINGER_TAP);
+        assert_eq!(lift.finger_count, 3);
+
+        // Staggered lift via end_or_drop(2) -> end_or_drop(0).
+        router.process_event(&ev(3, 0.5, 0.5, 3_000_000));
+        assert_eq!(router.end_or_drop(2).kind, DM_GESTURE_ACTION_COOLDOWN);
+        let lift2 = router.end_or_drop(0);
+        assert_eq!(lift2.kind, DM_GESTURE_ACTION_THREE_FINGER_TAP);
+        assert_eq!(lift2.finger_count, 3);
+    }
+
+    #[test]
+    fn three_finger_tap_disqualified_by_hold_move_drag_swipe_four_finger_or_disabled() {
+        // Default config has enable_three_finger_tap == 0 -> NO tap.
+        let mut disabled = DmMultiFingerRouter::new(DmGestureConfig::default());
+        assert_eq!(disabled.config().enable_three_finger_tap, 0);
+        disabled.process_event(&ev(3, 0.5, 0.5, 1_000_000));
+        assert_eq!(
+            disabled.process_event(&ev(0, 0.0, 0.0, 1_100_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        let cfg = DmGestureConfig {
+            mode: DM_GESTURE_MODE_THREE_OR_FOUR,
+            enable_three_finger_drag: 0,
+            enable_three_finger_tap: 1,
+            ..DmGestureConfig::default()
+        };
+        let mut router = DmMultiFingerRouter::new(cfg);
+
+        // Slow hold (> 320ms) -> NO tap.
+        router.process_event(&ev(3, 0.5, 0.5, 1_000_000));
+        assert_eq!(
+            router.process_event(&ev(0, 0.0, 0.0, 1_350_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // Exceeding normalized tap tolerance (> 0.025) -> NO tap.
+        router.process_event(&ev(3, 0.5, 0.5, 2_000_000));
+        router.process_event(&ev(3, 0.53, 0.5, 2_020_000));
+        assert_eq!(
+            router.process_event(&ev(0, 0.0, 0.0, 2_080_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // Physical mm tolerance (> 4.5mm on 120mm pad = > 0.0375 norm) -> NO tap.
+        let mm_cfg = DmGestureConfig {
+            use_physical_mm: 1,
+            enable_three_finger_tap: 1,
+            ..DmGestureConfig::default()
+        };
+        let mut mm_router = DmMultiFingerRouter::new(mm_cfg);
+        mm_router.process_event(&ev(3, 0.5, 0.5, 2_000_000));
+        mm_router.process_event(&ev(3, 0.545, 0.5, 2_020_000)); // 5.4mm
+        assert_eq!(
+            mm_router.process_event(&ev(0, 0.0, 0.0, 2_080_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // 3 -> 4 -> 3 -> 2 -> 1 -> 0 -> NO tap.
+        router.process_event(&ev(3, 0.5, 0.5, 3_000_000));
+        router.process_event(&ev(4, 0.5, 0.5, 3_020_000));
+        router.process_event(&ev(3, 0.5, 0.5, 3_050_000));
+        router.process_event(&ev(2, 0.5, 0.5, 3_070_000));
+        router.process_event(&ev(1, 0.5, 0.5, 3_090_000));
+        assert_eq!(
+            router.process_event(&ev(0, 0.0, 0.0, 3_110_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // 3 -> 2 -> 4 -> 0 (4th finger during cooldown) -> NO tap.
+        router.process_event(&ev(3, 0.5, 0.5, 4_000_000));
+        router.process_event(&ev(2, 0.5, 0.5, 4_040_000));
+        router.process_event(&ev(4, 0.5, 0.5, 4_060_000));
+        assert_eq!(
+            router.process_event(&ev(0, 0.0, 0.0, 4_100_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // Swipe shortcut -> NO tap.
+        router.process_event(&ev(3, 0.5, 0.6, 5_000_000));
+        let swipe = router.process_event(&ev(3, 0.5, 0.45, 5_060_000));
+        assert_eq!(swipe.kind, DM_GESTURE_ACTION_SHORTCUT);
+        assert_eq!(
+            router.process_event(&ev(0, 0.0, 0.0, 5_100_000)).kind,
+            DM_GESTURE_ACTION_NONE
+        );
+
+        // 3-finger drag begin/end -> NO tap.
+        let drag_cfg = DmGestureConfig {
+            mode: DM_GESTURE_MODE_FOUR_ONLY,
+            enable_three_finger_drag: 1,
+            enable_three_finger_tap: 1,
+            ..DmGestureConfig::default()
+        };
+        let mut drag_router = DmMultiFingerRouter::new(drag_cfg);
+        drag_router.process_event(&ev(3, 0.5, 0.5, 6_000_000));
+        let begin = drag_router.process_event(&ev(3, 0.51, 0.5, 6_060_000));
+        assert_eq!(begin.kind, DM_GESTURE_ACTION_THREE_FINGER_DRAG_BEGIN);
+        let end = drag_router.process_event(&ev(0, 0.0, 0.0, 6_100_000));
+        assert_eq!(end.kind, DM_GESTURE_ACTION_THREE_FINGER_DRAG_END);
+    }
+
+    #[test]
+    fn three_finger_tap_in_four_only_mode_without_drag() {
+        let cfg = DmGestureConfig {
+            mode: DM_GESTURE_MODE_FOUR_ONLY,
+            enable_three_finger_drag: 0,
+            enable_three_finger_tap: 1,
+            ..DmGestureConfig::default()
+        };
+        let mut router = DmMultiFingerRouter::new(cfg);
+        router.process_event(&ev(3, 0.5, 0.5, 1_000_000));
+        let tap = router.process_event(&ev(0, 0.0, 0.0, 1_090_000));
+        assert_eq!(tap.kind, DM_GESTURE_ACTION_THREE_FINGER_TAP);
+        assert_eq!(tap.finger_count, 3);
     }
 }

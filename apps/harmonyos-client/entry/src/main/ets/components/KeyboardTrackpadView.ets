@@ -971,6 +971,8 @@ export struct KeyboardTrackpadView {
               keyboardHaptics: this.keyboardHaptics,
               trackpadSpeed: this.trackpadSpeed,
               trackpadScrollSpeed: this.trackpadScrollSpeed,
+              threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+              fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
               palmClock: this.palmClock,
               foregroundAppId: this.foregroundAppId,
               foregroundAppName: this.foregroundAppName,

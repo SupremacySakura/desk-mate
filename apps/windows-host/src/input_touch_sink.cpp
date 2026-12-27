@@ -468,12 +468,19 @@ class Win32TouchInputSink final : public TouchInputSink {
       case MouseActionKind::RightUp:
         input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
         break;
+      case MouseActionKind::MiddleDown:
+        input.mi.dwFlags |= MOUSEEVENTF_MIDDLEDOWN;
+        break;
+      case MouseActionKind::MiddleUp:
+        input.mi.dwFlags |= MOUSEEVENTF_MIDDLEUP;
+        break;
     }
     const bool ok = SendInput(1, &input, sizeof(input)) == 1;
     if (!ok) {
       handle_signal_a_failure(GetLastError(), true, x, y);
     } else if (action == MouseActionKind::LeftDown ||
-               action == MouseActionKind::RightDown) {
+               action == MouseActionKind::RightDown ||
+               action == MouseActionKind::MiddleDown) {
       maybe_probe_signal_b(true, x, y, true);
     }
     return ok;
@@ -604,10 +611,16 @@ class Win32TouchInputSink final : public TouchInputSink {
   bool post_mouse_button(MouseButtonKind button, bool down) override {
     INPUT input{};
     input.type = INPUT_MOUSE;
-    if (button == MouseButtonKind::Left) {
-      input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-    } else {
-      input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    switch (button) {
+      case MouseButtonKind::Left:
+        input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        break;
+      case MouseButtonKind::Right:
+        input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+        break;
+      case MouseButtonKind::Middle:
+        input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+        break;
     }
     const bool ok = SendInput(1, &input, sizeof(input)) == 1;
     if (!ok) {

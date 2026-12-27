@@ -417,6 +417,7 @@ public enum MultiFingerGestureStepResult: Equatable {
     case threeFingerDragBegin
     case threeFingerDragMove(dx: Double, dy: Double)
     case threeFingerDragEnd
+    case threeFingerTap
     case triggered(MacSystemGestureAction)
     case cooldown
 }
@@ -564,10 +565,12 @@ public final class MultiFingerGestureRouter {
         centroidY: Double,
         timestamp: TimeInterval,
         allowThreeFingerDrag: Bool,
+        enableThreeFingerTap: Bool = false,
         onBeforeSystemGesture: (() -> Void)? = nil
     ) -> MultiFingerGestureStepResult {
         guard let routerHandle else { return .ignored }
         var cfg = currentGestureConfig()
+        cfg.enable_three_finger_tap = enableThreeFingerTap ? 1 : 0
         dm_gesture_router_set_config(routerHandle, &cfg)
 
         let tsUs = UInt64(max(0.0, timestamp * 1_000_000.0).rounded())
@@ -597,6 +600,8 @@ public final class MultiFingerGestureRouter {
             return .threeFingerDragMove(dx: action.drag_dx_norm, dy: action.drag_dy_norm)
         case DM_GESTURE_ACTION_THREE_FINGER_DRAG_END:
             return .threeFingerDragEnd
+        case DM_GESTURE_ACTION_THREE_FINGER_TAP:
+            return .threeFingerTap
         case DM_GESTURE_ACTION_SHORTCUT:
             guard let macAction = Self.macAction(forShortcut: action.shortcut) else {
                 return .cooldown

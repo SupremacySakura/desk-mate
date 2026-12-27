@@ -339,7 +339,7 @@ final class TouchInputEngine {
             return true
         }
 
-        return evaluateFrame(displayBounds: displayBounds, now: effectiveTime)
+        return evaluateFrame(displayBounds: displayBounds, now: effectiveTime, isCancel: event.kind == .touchCancel)
     }
 
     func tick(displayBounds: CGRect, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -697,7 +697,7 @@ final class TouchInputEngine {
 
     // MARK: - Frame Evaluation Dispatch
 
-    private func evaluateFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
+    private func evaluateFrame(displayBounds: CGRect, now: TimeInterval, isCancel: Bool = false) -> Bool {
         if canvasTouchActive {
             return evaluateCanvasTouchFrame(displayBounds: displayBounds, now: now)
         }
@@ -708,9 +708,9 @@ final class TouchInputEngine {
             return evaluateCompatibleGesturesFrame(displayBounds: displayBounds, now: now)
         case .virtualTrackpad:
             if sink.virtualHIDAvailable(for: .virtualTrackpad) {
-                return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
+                return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now, isCancel: isCancel)
             }
-            return evaluateRelativeTrackpadFrame(displayBounds: displayBounds, now: now)
+            return evaluateRelativeTrackpadFrame(displayBounds: displayBounds, now: now, isCancel: isCancel)
         case .nativeTouch:
             if sink.virtualHIDAvailable(for: .nativeTouch) {
                 return dispatchNativeTouchHID(displayBounds: displayBounds, now: now)
@@ -898,14 +898,30 @@ final class TouchInputEngine {
 
     // MARK: - Mode 2: Virtual Trackpad (IOHIDUserDevice + Relative Fallback)
 
-    private func dispatchVirtualTrackpadHID(displayBounds: CGRect, now: TimeInterval) -> Bool {
+    private func dispatchVirtualTrackpadHID(displayBounds: CGRect, now: TimeInterval, isCancel: Bool = false) -> Bool {
         let count = contacts.count
         if count == 0 {
-            let wasMultiDragging = multiFingerRouter.reset()
+            let zeroStep: MultiFingerGestureStepResult
+            if !isCancel && (multiFingerDragActive || multiFingerRouter.isActive || multiFingerRouter.isInCooldown) {
+                zeroStep = multiFingerRouter.processFrame(
+                    contactCount: 0,
+                    centroidX: 0,
+                    centroidY: 0,
+                    timestamp: now,
+                    allowThreeFingerDrag: false,
+                    enableThreeFingerTap: true
+                )
+            } else {
+                zeroStep = .ignored
+            }
+            let wasMultiDragging = (zeroStep == .threeFingerDragEnd) || multiFingerRouter.reset()
             if multiFingerDragActive || wasMultiDragging {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 multiFingerDragActive = false
+            } else if zeroStep == .threeFingerTap {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                performMiddleClick(at: cursor)
             }
             let hadState = virtualHIDActive || trackpadLatchDragging
             pendingSingle = nil
@@ -921,6 +937,16 @@ final class TouchInputEngine {
         }
 
         if gestureCooldownUntilZero {
+            if count >= 4 && multiFingerRouter.isInCooldown {
+                _ = multiFingerRouter.processFrame(
+                    contactCount: count,
+                    centroidX: 0,
+                    centroidY: 0,
+                    timestamp: now,
+                    allowThreeFingerDrag: false,
+                    enableThreeFingerTap: true
+                )
+            }
             return true
         }
 
@@ -941,9 +967,16 @@ final class TouchInputEngine {
                 isTrackpadCoords: true,
                 beforeAction: flushHID
             )
-        } else if multiFingerDragActive || multiFingerRouter.isActive {
-            let wasDragging = multiFingerRouter.reset()
-            if multiFingerDragActive || wasDragging {
+        } else if multiFingerDragActive || multiFingerRouter.isActive || multiFingerRouter.isInCooldown {
+            let step = multiFingerRouter.processFrame(
+                contactCount: count,
+                centroidX: 0,
+                centroidY: 0,
+                timestamp: now,
+                allowThreeFingerDrag: true,
+                enableThreeFingerTap: true
+            )
+            if multiFingerDragActive || step == .threeFingerDragEnd {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 multiFingerDragActive = false
@@ -990,11 +1023,24 @@ final class TouchInputEngine {
         )
     }
 
-    private func evaluateRelativeTrackpadFrame(displayBounds: CGRect, now: TimeInterval) -> Bool {
+    private func evaluateRelativeTrackpadFrame(displayBounds: CGRect, now: TimeInterval, isCancel: Bool = false) -> Bool {
         let count = contacts.count
 
         if count == 0 {
-            let wasMultiDragging = multiFingerRouter.reset()
+            let zeroStep: MultiFingerGestureStepResult
+            if !isCancel && (multiFingerDragActive || multiFingerRouter.isActive || multiFingerRouter.isInCooldown) {
+                zeroStep = multiFingerRouter.processFrame(
+                    contactCount: 0,
+                    centroidX: 0,
+                    centroidY: 0,
+                    timestamp: now,
+                    allowThreeFingerDrag: false,
+                    enableThreeFingerTap: true
+                )
+            } else {
+                zeroStep = .ignored
+            }
+            let wasMultiDragging = (zeroStep == .threeFingerDragEnd) || multiFingerRouter.reset()
             if multiFingerDragActive || wasMultiDragging {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
@@ -1010,6 +1056,9 @@ final class TouchInputEngine {
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 trackpadLatchDragging = false
                 singleDragging = false
+            } else if zeroStep == .threeFingerTap && !wasMultiDragging {
+                let cursor = currentTrackpadCursor(in: displayBounds)
+                performMiddleClick(at: cursor)
             } else if let pending = pendingSingle, !pending.movedExceedsTap,
                       !gestureCooldownUntilZero, maxFingersInGesture <= 1,
                       (now - pending.startTime) < 0.26 {
@@ -1026,6 +1075,16 @@ final class TouchInputEngine {
         }
 
         if gestureCooldownUntilZero {
+            if count >= 4 && multiFingerRouter.isInCooldown {
+                _ = multiFingerRouter.processFrame(
+                    contactCount: count,
+                    centroidX: 0,
+                    centroidY: 0,
+                    timestamp: now,
+                    allowThreeFingerDrag: false,
+                    enableThreeFingerTap: true
+                )
+            }
             return true
         }
 
@@ -1046,12 +1105,23 @@ final class TouchInputEngine {
                 allowThreeFingerDrag: true,
                 isTrackpadCoords: true
             )
-        } else if multiFingerDragActive || multiFingerRouter.isActive {
-            let wasDragging = multiFingerRouter.reset()
-            if multiFingerDragActive || wasDragging {
+        } else if multiFingerDragActive || multiFingerRouter.isActive || multiFingerRouter.isInCooldown {
+            let step = multiFingerRouter.processFrame(
+                contactCount: count,
+                centroidX: 0,
+                centroidY: 0,
+                timestamp: now,
+                allowThreeFingerDrag: true,
+                enableThreeFingerTap: true
+            )
+            if multiFingerDragActive || step == .threeFingerDragEnd {
                 let cursor = currentTrackpadCursor(in: displayBounds)
                 sink.postMouse(type: .leftMouseUp, at: cursor, button: .left, deltaX: 0, deltaY: 0, clickState: clickCount)
                 multiFingerDragActive = false
+                gestureCooldownUntilZero = true
+                return true
+            }
+            if step == .cooldown {
                 gestureCooldownUntilZero = true
                 return true
             }
@@ -1371,6 +1441,7 @@ final class TouchInputEngine {
             centroidY: cy,
             timestamp: now,
             allowThreeFingerDrag: allowThreeFingerDrag,
+            enableThreeFingerTap: isTrackpadCoords,
             onBeforeSystemGesture: { [self] in
                 beforeAction?()
                 if self.multiFingerDragActive {
@@ -1429,6 +1500,11 @@ final class TouchInputEngine {
                 multiFingerDragActive = false
             }
             gestureCooldownUntilZero = true
+        case .threeFingerTap:
+            beforeAction?()
+            if isTrackpadCoords {
+                performMiddleClick(at: currentTrackpadCursor(in: displayBounds))
+            }
         case .triggered, .cooldown:
             beforeAction?()
             multiFingerDragActive = false
@@ -1616,6 +1692,11 @@ final class TouchInputEngine {
         sink.postMouse(type: .rightMouseUp, at: point, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
     }
 
+    private func performMiddleClick(at point: CGPoint) {
+        sink.postMouse(type: .otherMouseDown, at: point, button: .center, deltaX: 0, deltaY: 0, clickState: 1)
+        sink.postMouse(type: .otherMouseUp, at: point, button: .center, deltaX: 0, deltaY: 0, clickState: 1)
+    }
+
     private func nextClickCount(at point: CGPoint, now: TimeInterval) -> Int64 {
         let interval = NSEvent.doubleClickInterval > 0 ? NSEvent.doubleClickInterval : 0.5
         if let prevDown = lastClickPoint,
@@ -1666,7 +1747,7 @@ final class TouchInputEngine {
     private func processTrackpadVirtualHID(_ event: DMInputEventValue, displayBounds: CGRect, now: TimeInterval) -> Bool {
         if event.kind == .touchCancel {
             contacts.removeAll()
-            return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now)
+            return dispatchVirtualTrackpadHID(displayBounds: displayBounds, now: now, isCancel: true)
         }
         let x = clamp(event.x)
         let y = clamp(event.y)

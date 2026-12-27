@@ -458,8 +458,8 @@ final class TrackpadPanelView extends LinearLayout {
             centerHint.setText(compactHint != null
                 ? compactHint
                 : (isPhone
-                    ? "单指移动 · 双指滚轮 · 底部按压拖拽"
-                    : "单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽"));
+                    ? "单指移动 · 多指手势 · 底部左右键"
+                    : "单指移动 · 双指滚轮 · 三/四指手势与轻点中键"));
             centerHint.setTextColor(palette.inkMuted);
             centerHint.setPadding(0, 0, 0, 0);
             centerHint.setBackground(null);

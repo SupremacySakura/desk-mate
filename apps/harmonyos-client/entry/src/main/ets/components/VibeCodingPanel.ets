@@ -95,6 +95,8 @@ export struct VibeCodingPanel {
   @Prop keyboardHaptics: boolean = true;
   @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  @Prop threeFingerGestureEnabled: boolean = true;
+  @Prop fourFingerMissionControlEnabled: boolean = true;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   @Prop @Watch('onForegroundAppChanged') foregroundAppId: string = '';
   @Prop @Watch('onForegroundAppChanged') foregroundAppName: string = '';
@@ -1438,12 +1440,12 @@ export struct VibeCodingPanel {
               TrackpadPanel({
                 isPhone: true,
                 keyboardHaptics: this.keyboardHaptics,
-                showPhysicalButtons: false,
-                compactHint: '单指移光标 · 轻点左键 · 双指滚/右键',
+                showPhysicalButtons: true,
+                compactHint: '单指移光标 · 多指手势 · 底部左右键',
                 trackpadSpeed: this.trackpadSpeed,
                 trackpadScrollSpeed: this.trackpadScrollSpeed,
-                threeFingerGestureEnabled: false,
-                fourFingerMissionControlEnabled: false,
+                threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+                fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
                 interactionLocked: this.pttState === 'holding',
                 cancelToken: this.trackpadCancelToken,
                 palmClock: this.palmClock
@@ -1491,12 +1493,12 @@ export struct VibeCodingPanel {
               TrackpadPanel({
                 isPhone: false,
                 keyboardHaptics: this.keyboardHaptics,
-                showPhysicalButtons: false,
-                compactHint: '单指移动 · 轻点左键 · 双指滚/右键',
+                showPhysicalButtons: true,
+                compactHint: '单指移动 · 多指手势/轻点中键 · 底部左右键',
                 trackpadSpeed: this.trackpadSpeed,
                 trackpadScrollSpeed: this.trackpadScrollSpeed,
-                threeFingerGestureEnabled: false,
-                fourFingerMissionControlEnabled: false,
+                threeFingerGestureEnabled: this.threeFingerGestureEnabled,
+                fourFingerMissionControlEnabled: this.fourFingerMissionControlEnabled,
                 interactionLocked: this.pttState === 'holding',
                 cancelToken: this.trackpadCancelToken,
                 palmClock: this.palmClock

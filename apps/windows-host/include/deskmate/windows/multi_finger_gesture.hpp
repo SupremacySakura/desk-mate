@@ -32,6 +32,7 @@ enum class MultiFingerGestureMode {
 struct MultiFingerGestureConfig {
   MultiFingerGestureMode mode{MultiFingerGestureMode::ThreeOrFourFingers};
   bool enable_three_finger_drag{false};
+  bool enable_three_finger_tap{false};
   bool three_finger_alt_tab{false};
   bool use_physical_mm{false};
   bool invert_horizontal_desktop_swipe{true};
@@ -51,6 +52,7 @@ enum class MultiFingerActionKind {
   ThreeFingerDragBegin,
   ThreeFingerDragMove,
   ThreeFingerDragEnd,
+  ThreeFingerTap,
 };
 
 struct MultiFingerFrameResult {
@@ -87,6 +89,7 @@ class MultiFingerGestureRouter {
     return config_.mode;
   }
   void set_three_finger_drag(bool enabled) noexcept;
+  void set_three_finger_tap(bool enabled) noexcept;
   void set_three_finger_alt_tab(bool enabled) noexcept;
 
   // Returns true when NativeTouch should relinquish kernel PT_TOUCH contacts
@@ -110,6 +113,7 @@ class MultiFingerGestureRouter {
 
   [[nodiscard]] bool active() const noexcept;
   [[nodiscard]] bool dragging() const noexcept;
+  [[nodiscard]] bool in_cooldown() const noexcept;
   [[nodiscard]] bool triggered() const noexcept { return triggered_; }
   [[nodiscard]] int active_finger_count() const noexcept {
     return active_finger_count_;

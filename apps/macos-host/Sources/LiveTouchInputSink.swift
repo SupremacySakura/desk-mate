@@ -44,7 +44,7 @@ final class LiveTouchInputSink: TouchInputSink {
         ) else {
             return
         }
-        if type == .leftMouseDown || type == .rightMouseDown {
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
             mouseEventNumber &+= 1
         }
         if type != .mouseMoved {

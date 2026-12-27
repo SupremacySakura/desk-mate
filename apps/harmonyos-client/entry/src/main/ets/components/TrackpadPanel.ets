@@ -153,8 +153,8 @@ export struct TrackpadPanel {
       return this.compactHint;
     }
     return this.isPhone
-      ? '单指移动 · 双指滚轮 · 底部按压拖拽'
-      : '单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽';
+      ? '单指移动 · 多指手势 · 底部左右键'
+      : '单指移动 · 双指滚轮 · 三/四指手势与轻点中键';
   }
 
   private emitPhysicalButton(isRight: boolean, down: boolean): void {
@@ -534,7 +534,9 @@ export struct TrackpadPanel {
             Text(this.leftBtnPressed ? '左键已按下' : '左键按压 / 拖拽')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(this.leftBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.leftBtnPressed ? this.theme().primaryDeep : this.theme().text2)
+              .fontColor(this.leftBtnPressed
+                ? this.theme().primaryDeep
+                : (this.interactionLocked ? this.theme().text3 : this.theme().text2))
           }
           .layoutWeight(68)
           .height('100%')
@@ -550,7 +552,9 @@ export struct TrackpadPanel {
             Text('右键')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(this.rightBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.rightBtnPressed ? this.theme().primaryDeep : this.theme().text2)
+              .fontColor(this.rightBtnPressed
+                ? this.theme().primaryDeep
+                : (this.interactionLocked ? this.theme().text3 : this.theme().text2))
           }
           .layoutWeight(32)
           .height('100%')

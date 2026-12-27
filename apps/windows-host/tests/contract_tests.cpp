@@ -7524,6 +7524,144 @@ void test_windows_multifinger_gestures_all_modes_and_stabilization() {
     CHECK(inj.inject(make_tp(InputKind::TouchCancel, 1, 0.0F, 0.0F, 3'060'000, true, 0), 3.06));
   }
 
+  // 6b. Three-finger tap (= middle click):
+  //     - MultiFingerGestureRouter disabled by default, fires on simultaneous
+  //       and staggered 3->2->1->0 lifts when enabled, respects in_cooldown()
+  //       and 320ms duration limit.
+  //     - TrackpadEngine emits Middle down+up on simultaneous and staggered
+  //       3->2->1->0 lifts, and suppresses when suppress_taps is enabled.
+  //     - InputInjector enables 3-finger tap in VirtualTrackpad mode only
+  //       (NOT in CompatibleGestures / NativeTouch direct touch modes).
+  {
+    // Router disabled by default.
+    MultiFingerGestureRouter disabled_router;
+    CHECK(!disabled_router.config().enable_three_finger_tap);
+    CHECK(disabled_router.update(3, 0.5F, 0.5F, 200.0, 120.0, 1.000).action ==
+          MultiFingerActionKind::None);
+    CHECK(disabled_router.update(0, 0.0F, 0.0F, 200.0, 120.0, 1.080).action ==
+          MultiFingerActionKind::None);
+
+    // Router enabled: simultaneous 3->0.
+    MultiFingerGestureConfig tap_cfg{};
+    tap_cfg.enable_three_finger_tap = true;
+    MultiFingerGestureRouter router(tap_cfg);
+    CHECK(router.update(3, 0.5F, 0.5F, 200.0, 120.0, 1.000).action ==
+          MultiFingerActionKind::None);
+    CHECK(router.active());
+    CHECK(router.update(0, 0.0F, 0.0F, 200.0, 120.0, 1.080).action ==
+          MultiFingerActionKind::ThreeFingerTap);
+    CHECK(!router.active());
+    CHECK(!router.in_cooldown());
+
+    // Router enabled: staggered 3->2->1->0 within 320ms.
+    CHECK(router.update(3, 0.5F, 0.5F, 200.0, 120.0, 2.000).action ==
+          MultiFingerActionKind::None);
+    const auto drop2 = router.end_or_drop(2);
+    CHECK(drop2.action == MultiFingerActionKind::CooldownOnly);
+    CHECK(drop2.entered_cooldown);
+    CHECK(router.in_cooldown());
+    CHECK(router.end_or_drop(1).action == MultiFingerActionKind::None);
+    CHECK(router.in_cooldown());
+    CHECK(router.update(0, 0.0F, 0.0F, 200.0, 120.0, 2.120).action ==
+          MultiFingerActionKind::ThreeFingerTap);
+    CHECK(!router.in_cooldown());
+
+    // Router enabled: staggered lift exceeding 320ms must NOT fire tap.
+    CHECK(router.update(3, 0.5F, 0.5F, 200.0, 120.0, 3.000).action ==
+          MultiFingerActionKind::None);
+    CHECK(router.end_or_drop(2).entered_cooldown);
+    CHECK(router.in_cooldown());
+    CHECK(router.update(0, 0.0F, 0.0F, 200.0, 120.0, 3.450).action ==
+          MultiFingerActionKind::None);
+    CHECK(!router.in_cooldown());
+  }
+  {
+    MockTouchSink sink;
+    TrackpadEngine engine(&sink);
+    // Simultaneous 3->0 tap on TrackpadEngine -> Middle click.
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 1, 0.3F, 0.5F, 1'000'000, false, 3), 1.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, 1'000'000, false, 3), 1.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 3, 0.7F, 0.5F, 1'000'000, true, 3), 1.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 1, 0.3F, 0.5F, 1'080'000, false, 0), 1.080));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 2, 0.5F, 0.5F, 1'080'000, false, 0), 1.080));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 3, 0.7F, 0.5F, 1'080'000, true, 0), 1.080));
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Middle &&
+          sink.button_events[0].second == true);
+    CHECK(sink.button_events[1].first == MouseButtonKind::Middle &&
+          sink.button_events[1].second == false);
+    CHECK(sink.shortcuts.empty());
+
+    // Staggered 3->2->1->0 tap on TrackpadEngine -> Middle click.
+    sink.button_events.clear();
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 1, 0.3F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, 2'000'000, false, 3), 2.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 3, 0.7F, 0.5F, 2'000'000, true, 3), 2.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 1, 0.3F, 0.5F, 2'040'000, true, 2), 2.040));
+    CHECK(sink.button_events.empty());
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 2, 0.5F, 0.5F, 2'070'000, true, 1), 2.070));
+    CHECK(sink.button_events.empty());
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 3, 0.7F, 0.5F, 2'100'000, true, 0), 2.100));
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Middle &&
+          sink.button_events[0].second == true);
+    CHECK(sink.button_events[1].first == MouseButtonKind::Middle &&
+          sink.button_events[1].second == false);
+    CHECK(sink.shortcuts.empty());
+
+    // Suppressed in drawing tablet mode -> NO middle click.
+    sink.button_events.clear();
+    engine.set_suppress_taps(true);
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 1, 0.3F, 0.5F, 3'000'000, false, 3), 3.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 2, 0.5F, 0.5F, 3'000'000, false, 3), 3.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchDown, 3, 0.7F, 0.5F, 3'000'000, true, 3), 3.000));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 1, 0.3F, 0.5F, 3'060'000, false, 0), 3.060));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 2, 0.5F, 0.5F, 3'060'000, false, 0), 3.060));
+    CHECK(engine.process_event(make_tp(InputKind::TouchUp, 3, 0.7F, 0.5F, 3'060'000, true, 0), 3.060));
+    CHECK(sink.button_events.empty());
+  }
+  {
+    // VirtualTrackpad mode (display trackpad) emits Middle click on 3->2->1->0.
+    MockTouchSink sink;
+    InputInjector inj({0, 0, 1920, 1080}, &sink, TouchInputMode::VirtualTrackpad);
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.3F, 0.5F, false, 3), 1.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.5F, 0.5F, false, 3), 1.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.7F, 0.5F, true, 3), 1.000));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.3F, 0.5F, true, 2), 1.040));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 2, 0.5F, 0.5F, true, 1), 1.070));
+    CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 3, 0.7F, 0.5F, true, 0), 1.100));
+    CHECK(sink.button_events.size() == 2U);
+    CHECK(sink.button_events[0].first == MouseButtonKind::Middle &&
+          sink.button_events[0].second == true);
+    CHECK(sink.button_events[1].first == MouseButtonKind::Middle &&
+          sink.button_events[1].second == false);
+  }
+  {
+    // Direct touchscreen modes (CompatibleGestures & NativeTouch) must NOT
+    // emit middle click on 3-finger tap.
+    for (const TouchInputMode mode :
+         {TouchInputMode::CompatibleGestures, TouchInputMode::NativeTouch}) {
+      MockTouchSink sink;
+      sink.native_available = (mode == TouchInputMode::NativeTouch);
+      InputInjector inj({0, 0, 1920, 1080}, &sink, mode);
+      CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 1, 0.3F, 0.5F, false, 3), 1.000));
+      CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 2, 0.5F, 0.5F, false, 3), 1.000));
+      CHECK(inj.inject(make_mt_n(InputKind::TouchDown, 3, 0.7F, 0.5F, true, 3), 1.000));
+      CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 1, 0.3F, 0.5F, true, 2), 1.040));
+      CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 2, 0.5F, 0.5F, true, 1), 1.070));
+      CHECK(inj.inject(make_mt_n(InputKind::TouchUp, 3, 0.7F, 0.5F, true, 0), 1.100));
+      for (const auto& [btn, down] : sink.button_events) {
+        (void)down;
+        CHECK(btn != MouseButtonKind::Middle);
+      }
+      for (const auto& [act, pt] : sink.mouse_events) {
+        (void)pt;
+        CHECK(act != MouseActionKind::MiddleDown &&
+              act != MouseActionKind::MiddleUp);
+      }
+    }
+  }
+
   // 7. SettingsStore JSON round-trip for multi_finger_gesture_mode &
   //    game_touch_multi_finger_gestures.
   {

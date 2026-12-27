@@ -421,7 +421,9 @@ final class QuartzTrackpadSurfaceState {
         cfg.invert_scroll_x = 0
         cfg.enable_hold_drag = 0
         cfg.suppress_tap_and_system_gestures = suppressTapAndSystemGestures ? 1 : 0
-        cfg.gesture_config = multiFingerRouter.currentGestureConfig()
+        var gCfg = multiFingerRouter.currentGestureConfig()
+        gCfg.enable_three_finger_tap = 1
+        cfg.gesture_config = gCfg
         return cfg
     }
 
@@ -434,6 +436,7 @@ final class QuartzTrackpadSurfaceState {
     private func syncGestureConfig() {
         guard let engine else { return }
         var gCfg = multiFingerRouter.currentGestureConfig()
+        gCfg.enable_three_finger_tap = 1
         dm_trackpad_set_gesture_config(engine, &gCfg)
     }
 
@@ -483,6 +486,12 @@ final class QuartzTrackpadSurfaceState {
                 cursorPoint = pt
                 sink.postMouse(type: .rightMouseDown, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
                 sink.postMouse(type: .rightMouseUp, at: pt, button: .right, deltaX: 0, deltaY: 0, clickState: 1)
+
+            case DM_TP_ACTION_MIDDLE_CLICK:
+                let pt = currentCursor(in: displayBounds, sink: sink)
+                cursorPoint = pt
+                sink.postMouse(type: .otherMouseDown, at: pt, button: .center, deltaX: 0, deltaY: 0, clickState: 1)
+                sink.postMouse(type: .otherMouseUp, at: pt, button: .center, deltaX: 0, deltaY: 0, clickState: 1)
 
             case DM_TP_ACTION_RIGHT_DOWN:
                 let pt = currentCursor(in: displayBounds, sink: sink)

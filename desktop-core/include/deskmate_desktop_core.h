@@ -346,6 +346,7 @@ size_t dm_topology_resolve_virtual_placements(
 #define DM_GESTURE_ACTION_THREE_FINGER_DRAG_MOVE 4
 #define DM_GESTURE_ACTION_THREE_FINGER_DRAG_END 5
 #define DM_GESTURE_ACTION_SHORTCUT 6
+#define DM_GESTURE_ACTION_THREE_FINGER_TAP 7
 
 #define DM_GESTURE_SHORTCUT_NONE 0
 #define DM_GESTURE_SHORTCUT_OVERVIEW 1
@@ -366,7 +367,7 @@ typedef struct DmGestureConfig {
     uint8_t invert_horizontal_swipe;
     uint8_t stabilize_three_finger_swipes;
     uint8_t reject_four_finger_into_cooldown;
-    uint8_t _reserved;
+    uint8_t enable_three_finger_tap;
     uint64_t stabilization_window_us;
     double norm_swipe_threshold;
     double norm_drag_start_threshold;
@@ -479,6 +480,7 @@ size_t dm_gesture_router_end_or_drop(
 #define DM_TP_ACTION_FOUR_FINGER_SWIPE 12
 #define DM_TP_ACTION_CANCEL_DRAG 13
 #define DM_TP_ACTION_RELEASE_ALL 14
+#define DM_TP_ACTION_MIDDLE_CLICK 15
 
 typedef struct DmTrackpadEngine DmTrackpadEngine;
 

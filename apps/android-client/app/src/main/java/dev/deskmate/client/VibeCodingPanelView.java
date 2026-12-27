@@ -77,6 +77,8 @@ final class VibeCodingPanelView extends FrameLayout {
     private boolean micPermissionGranted;
     private boolean micStandbyActive;
     private boolean hapticsEnabled = true;
+    private boolean threeFingerGestureEnabled = true;
+    private boolean fourFingerGestureEnabled = true;
     private float trackpadSpeed = UiModels.DEFAULT_TRACKPAD_SPEED;
     private float trackpadScrollSpeed = UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED;
     private long lastVibeKeyDownAtMs;
@@ -187,6 +189,11 @@ final class VibeCodingPanelView extends FrameLayout {
 
         buildLayout();
         refreshAll();
+    }
+
+    void setMultiFingerGestureConfig(boolean threeFingerEnabled, boolean fourFingerEnabled) {
+        this.threeFingerGestureEnabled = threeFingerEnabled;
+        this.fourFingerGestureEnabled = fourFingerEnabled;
     }
 
     void setSettings(VibeCodingModel.Settings next) {
@@ -405,18 +412,18 @@ final class VibeCodingPanelView extends FrameLayout {
         final TrackpadPanelView tp = new TrackpadPanelView(ctx, nativeHandle, phoneMode, palette,
             new TrackpadPanelView.Input() {
                 @Override public boolean hapticsEnabled() { return hapticsEnabled; }
-                @Override public boolean threeFingerEnabled() { return false; }
-                @Override public boolean fourFingerEnabled() { return false; }
+                @Override public boolean threeFingerEnabled() { return threeFingerGestureEnabled; }
+                @Override public boolean fourFingerEnabled() { return fourFingerGestureEnabled; }
                 @Override public float pointerSpeed() { return trackpadSpeed; }
                 @Override public float scrollSpeed() { return trackpadScrollSpeed; }
                 @Override public long lastKeyDownAtMs() {
                     return Math.max(lastVibeKeyDownAtMs, callbacks.getHostLastKeyDownAtMs());
                 }
             });
-        tp.setShowPhysicalButtons(false);
+        tp.setShowPhysicalButtons(true);
         tp.setCompactHint(phoneMode
-            ? "单指移光标 · 轻点左键 · 双指滚/右键"
-            : "单指移动 · 轻点左键 · 双指滚/右键");
+            ? "单指移光标 · 多指手势 · 底部左右键"
+            : "单指移动 · 多指手势/轻点中键 · 底部左右键");
         tp.setInteractionLocked(VibeCodingModel.shouldLockVibeTrackpad(pttState));
         return tp;
     }
