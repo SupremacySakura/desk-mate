@@ -288,6 +288,14 @@ final class KeyboardTrackpadView extends FrameLayout {
             }
         }
         refreshChrome();
+        if (vibePanel != null) {
+            final boolean isWin = VibeCodingModel.isWindowsHost(this.handshakeHostOs)
+                || VibeCodingModel.isWindowsHost(this.hostOs);
+            vibePanel.updateSessionState(
+                vibeConnected, isWin, vibeMicDriverUnavailable, vibeMicHostAck,
+                vibeMicPermissionGranted, vibeMicStandbyActive, this.keyboardHaptics,
+                this.trackpadSpeed, this.trackpadScrollSpeed, vibeLastForegroundAppId);
+        }
         if (touchBarPanel != null) {
             touchBarPanel.updateProps(isMacLayout, keyboardHaptics, fnActive,
                 layoutMode == LayoutMode.KEYBOARD && touchBarExpanded);
@@ -957,6 +965,18 @@ final class KeyboardTrackpadView extends FrameLayout {
                     @Override
                     public float getLiveRmsLevel() {
                         return callbacks.getVibeLiveRmsLevel();
+                    }
+
+                    @Override
+                    public long getHostLastKeyDownAtMs() {
+                        return lastKeyDownAtMs;
+                    }
+
+                    @Override
+                    public void onVibeKeyDown(long nowMs) {
+                        if (nowMs > lastKeyDownAtMs) {
+                            lastKeyDownAtMs = nowMs;
+                        }
                     }
                 });
             vibePanel.setSettings(vibeSettings);

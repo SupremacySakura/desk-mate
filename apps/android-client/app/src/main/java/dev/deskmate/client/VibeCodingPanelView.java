@@ -18,22 +18,27 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.List;
 
 /**
- * Vibe Coding Mode remote view:
- * - Phone Portrait 1-handed remote layout: top status + RMS waveform bar,
- *   profile chips, 8-slot AI action grid, core remote strip + vertical scroll
- *   rail, and dominant thumb-friendly PTT pad with directional swipe zones.
- * - Tablet Landscape 2-column studio workbench layout: left column with status
- *   + waveform, compact trackpad deck, core strip, and large PTT pad; right
- *   column with profile switcher and editable 8-slot AI action grid.
+ * Vibe Coding Mode remote view (1:1 parity with HarmonyOS VibeCodingPanel):
+ * - Tablet Landscape 2-column studio workbench: left column (56%) with profile
+ *   header, scrollable 8-slot AI action matrix, and core remote strip; right
+ *   column (44%) with status + RMS waveform, compact pure-gesture trackpad +
+ *   42dp vertical scroll rail, and ergonomic PTT pad.
+ * - Phone Portrait persistent split layout: status + waveform, profile header,
+ *   horizontal scrollable 8-slot capsule strip with expand/collapse toggle,
+ *   middle area switching between persistent compact trackpad + 34dp scroll rail
+ *   (default) and in-place scrollable 4x2 action matrix (auto-collapses after
+ *   tapping an action), plus always-visible core remote strip and PTT pad.
  *
  * Uses Quiet Squircle cards, Oink neutral light/dark palette, and outlined
  * vector/Canvas icons (zero emoji as UI icons).
@@ -45,6 +50,8 @@ final class VibeCodingPanelView extends FrameLayout {
         void onRequestOpenSettings(int slotIndex);
         void onTogglePhoneMic();
         float getLiveRmsLevel();
+        long getHostLastKeyDownAtMs();
+        void onVibeKeyDown(long nowMs);
     }
 
     private static final long WAVEFORM_INTERVAL_MS = 48L;
@@ -72,8 +79,11 @@ final class VibeCodingPanelView extends FrameLayout {
     private boolean hapticsEnabled = true;
     private float trackpadSpeed = UiModels.DEFAULT_TRACKPAD_SPEED;
     private float trackpadScrollSpeed = UiModels.DEFAULT_TRACKPAD_SCROLL_SPEED;
+    private long lastVibeKeyDownAtMs;
     private boolean active;
     private Runnable pendingMacroEnter;
+    private final VibeCodingModel.PhoneActionDrawerState phoneDrawerState =
+        new VibeCodingModel.PhoneActionDrawerState();
 
     private VibePttController.State pttState = VibePttController.State.IDLE;
     private VibePttController.SwipeZone swipeZone = VibePttController.SwipeZone.NORMAL;
@@ -90,6 +100,12 @@ final class VibeCodingPanelView extends FrameLayout {
     private TextView profileBadge;
     private LinearLayout profileChipRow;
     private LinearLayout actionGridHost;
+    private HorizontalScrollView phoneActionStripScroll;
+    private LinearLayout phoneActionStripRow;
+    private ImageButton phoneActionExpandBtn;
+    private LinearLayout phoneTrackpadContainer;
+    private ScrollView phoneExpandedGridScroll;
+    private VerticalScrollRailView scrollRailView;
     private FrameLayout pttDeckHost;
     private PttPadView pttPad;
     private LinearLayout lockedBar;
@@ -215,6 +231,13 @@ final class VibeCodingPanelView extends FrameLayout {
         this.trackpadSpeed = trackpadSpeed;
         this.trackpadScrollSpeed = trackpadScrollSpeed;
 
+        if (prevConn && !connected) {
+            clearEmbeddedTrackpadAndScroll();
+            if (isPhone && phoneDrawerState.reset()) {
+                syncPhoneActionDrawer(false);
+            }
+        }
+
         final String switched = autoSwitcher.update(
             foregroundAppId, settings, System.currentTimeMillis());
         if (switched != null && !switched.equals(settings.activeProfileId)) {
@@ -246,8 +269,9 @@ final class VibeCodingPanelView extends FrameLayout {
         active = false;
         handler.removeCallbacks(waveformTick);
         abortSafety();
-        if (compactTrackpad != null) {
-            compactTrackpad.clearAllState();
+        clearEmbeddedTrackpadAndScroll();
+        if (isPhone && phoneDrawerState.reset()) {
+            syncPhoneActionDrawer(false);
         }
     }
 
@@ -256,6 +280,8 @@ final class VibeCodingPanelView extends FrameLayout {
         active = false;
         handler.removeCallbacks(waveformTick);
         abortSafety();
+        clearEmbeddedTrackpadAndScroll();
+        phoneDrawerState.reset();
         super.onDetachedFromWindow();
     }
 
@@ -265,11 +291,33 @@ final class VibeCodingPanelView extends FrameLayout {
 
     void abortSafety(boolean emitToggleStop) {
         cancelPendingMacroEnter();
+        clearEmbeddedTrackpadAndScroll();
         pttController.abortSafety(emitToggleStop);
         if (waveformView != null) {
             waveformView.reset();
         }
         refreshPttChrome();
+    }
+
+    private void clearEmbeddedTrackpadAndScroll() {
+        if (scrollRailView != null) {
+            scrollRailView.cancelActiveScroll();
+        }
+        if (compactTrackpad != null) {
+            compactTrackpad.clearAllState();
+        }
+    }
+
+    private void openSettings(int slotIndex) {
+        clearEmbeddedTrackpadAndScroll();
+        callbacks.onRequestOpenSettings(slotIndex);
+    }
+
+    private void recordVibeKeyDown() {
+        // Matches TrackpadPanelView / KeyboardPanelView / TouchBarPanelView clock base.
+        final long nowMs = System.currentTimeMillis();
+        lastVibeKeyDownAtMs = nowMs;
+        callbacks.onVibeKeyDown(nowMs);
     }
 
     private void cancelPendingMacroEnter() {
@@ -290,6 +338,7 @@ final class VibeCodingPanelView extends FrameLayout {
 
     private void executeSlot(VibeCodingModel.ActionSlot slot) {
         if (slot == null || nativeHandle == 0L) return;
+        recordVibeKeyDown();
         KeyboardLayout.triggerHaptic(getContext(), hapticsEnabled, false);
         if (slot.type == VibeCodingModel.ActionType.PROMPT_MACRO) {
             final VibeCodingModel.PromptValidationResult validation =
@@ -333,6 +382,12 @@ final class VibeCodingPanelView extends FrameLayout {
         removeAllViews();
         final Context ctx = getContext();
         compactTrackpad = null;
+        scrollRailView = null;
+        phoneActionStripScroll = null;
+        phoneActionStripRow = null;
+        phoneActionExpandBtn = null;
+        phoneTrackpadContainer = null;
+        phoneExpandedGridScroll = null;
 
         rootLayout = new LinearLayout(ctx);
         rootLayout.setOrientation(isPhone ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
@@ -346,94 +401,37 @@ final class VibeCodingPanelView extends FrameLayout {
         }
     }
 
-    private void buildPhonePortrait(Context ctx) {
-        // 1. Status + live RMS waveform bar
-        rootLayout.addView(buildStatusBar(ctx), UiModels.bottomMarginLp(ctx, 8f));
-
-        // 2. Profile switcher chips
-        profileChipRow = new LinearLayout(ctx);
-        profileChipRow.setOrientation(LinearLayout.HORIZONTAL);
-        rootLayout.addView(profileChipRow, UiModels.bottomMarginLp(ctx, 8f));
-
-        // 3. 8-slot AI Action Grid (4 rows x 2 cols) + generous vertical thumb scroll rail
-        final LinearLayout gridAndRail = new LinearLayout(ctx);
-        gridAndRail.setOrientation(LinearLayout.HORIZONTAL);
-        actionGridHost = new LinearLayout(ctx);
-        actionGridHost.setOrientation(LinearLayout.VERTICAL);
-        final LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
-        gridLp.rightMargin = dp(8f);
-        gridAndRail.addView(actionGridHost, gridLp);
-        gridAndRail.addView(new VerticalScrollRailView(ctx), new LinearLayout.LayoutParams(
-            dp(42f), ViewGroup.LayoutParams.MATCH_PARENT));
-        final LinearLayout.LayoutParams garLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
-        garLp.bottomMargin = dp(8f);
-        rootLayout.addView(gridAndRail, garLp);
-
-        // 4. Core fixed remote strip
-        final LinearLayout strip = buildCoreRemoteStrip(ctx);
-        final LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(44f));
-        stripLp.bottomMargin = dp(8f);
-        rootLayout.addView(strip, stripLp);
-
-        // 5. Dominant thumb-friendly PTT pad
-        pttDeckHost = buildPttDeck(ctx);
-        rootLayout.addView(pttDeckHost, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(164f)));
-    }
-
-    private void buildTabletLandscape(Context ctx) {
-        // Left column: status + waveform, compact trackpad, core strip, large PTT pad
-        final LinearLayout leftCol = new LinearLayout(ctx);
-        leftCol.setOrientation(LinearLayout.VERTICAL);
-        final LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT, 46f);
-        leftLp.rightMargin = dp(10f);
-
-        leftCol.addView(buildStatusBar(ctx), UiModels.bottomMarginLp(ctx, 8f));
-
-        compactTrackpad = new TrackpadPanelView(ctx, nativeHandle, false, palette,
+    private TrackpadPanelView createCompactTrackpad(Context ctx, boolean phoneMode) {
+        final TrackpadPanelView tp = new TrackpadPanelView(ctx, nativeHandle, phoneMode, palette,
             new TrackpadPanelView.Input() {
                 @Override public boolean hapticsEnabled() { return hapticsEnabled; }
-                @Override public boolean threeFingerEnabled() { return true; }
-                @Override public boolean fourFingerEnabled() { return true; }
+                @Override public boolean threeFingerEnabled() { return false; }
+                @Override public boolean fourFingerEnabled() { return false; }
                 @Override public float pointerSpeed() { return trackpadSpeed; }
                 @Override public float scrollSpeed() { return trackpadScrollSpeed; }
-                @Override public long lastKeyDownAtMs() { return 0L; }
+                @Override public long lastKeyDownAtMs() {
+                    return Math.max(lastVibeKeyDownAtMs, callbacks.getHostLastKeyDownAtMs());
+                }
             });
-        compactTrackpad.setBackground(StudioDrawables.card(
-            ctx, palette.surface, palette.hairline, 16f, 0.8f));
-        final LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        tpLp.bottomMargin = dp(8f);
-        leftCol.addView(compactTrackpad, tpLp);
+        tp.setShowPhysicalButtons(false);
+        tp.setCompactHint(phoneMode
+            ? "单指移光标 · 轻点左键 · 双指滚/右键"
+            : "单指移动 · 轻点左键 · 双指滚/右键");
+        tp.setInteractionLocked(VibeCodingModel.shouldLockVibeTrackpad(pttState));
+        return tp;
+    }
 
-        final LinearLayout strip = buildCoreRemoteStrip(ctx);
-        final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(44f));
-        sLp.bottomMargin = dp(8f);
-        leftCol.addView(strip, sLp);
+    private LinearLayout buildProfileHeaderRow(Context ctx) {
+        final LinearLayout head = new LinearLayout(ctx);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
 
-        pttDeckHost = buildPttDeck(ctx);
-        leftCol.addView(pttDeckHost, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(148f)));
-
-        rootLayout.addView(leftCol, leftLp);
-
-        // Right column: profile switcher + lock/edit header + 8-slot grid
-        final LinearLayout rightCol = new LinearLayout(ctx);
-        rightCol.setOrientation(LinearLayout.VERTICAL);
-
-        final LinearLayout rightHead = new LinearLayout(ctx);
-        rightHead.setOrientation(LinearLayout.HORIZONTAL);
-        rightHead.setGravity(Gravity.CENTER_VERTICAL);
         profileChipRow = new LinearLayout(ctx);
         profileChipRow.setOrientation(LinearLayout.HORIZONTAL);
-        final LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        final LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         pcLp.rightMargin = dp(8f);
-        rightHead.addView(profileChipRow, pcLp);
+        head.addView(profileChipRow, pcLp);
 
         final ImageButton editBtn = new ImageButton(ctx);
         editBtn.setImageResource(R.drawable.ic_quiet_edit);
@@ -443,17 +441,191 @@ final class VibeCodingPanelView extends FrameLayout {
         UiIcons.tint(editBtn, palette.inkSecondary);
         editBtn.setBackground(StudioDrawables.card(ctx, palette.surface, palette.hairline, 10f, 0.8f));
         UiModels.attachPressScale(editBtn);
-        editBtn.setOnClickListener(v -> callbacks.onRequestOpenSettings(-1));
-        rightHead.addView(editBtn, new LinearLayout.LayoutParams(dp(34f), dp(34f)));
-        rightCol.addView(rightHead, UiModels.bottomMarginLp(ctx, 8f));
+        editBtn.setOnClickListener(v -> openSettings(-1));
+        head.addView(editBtn, new LinearLayout.LayoutParams(
+            dp(isPhone ? 32f : 34f), dp(isPhone ? 32f : 34f)));
+        return head;
+    }
 
+    private void buildPhonePortrait(Context ctx) {
+        // 1. Status + live RMS waveform bar
+        rootLayout.addView(buildStatusBar(ctx), UiModels.bottomMarginLp(ctx, 7f));
+
+        // 2. Profile switcher chips + edit button
+        rootLayout.addView(buildProfileHeaderRow(ctx), UiModels.bottomMarginLp(ctx, 7f));
+
+        // 3. Horizontal scrollable 8-slot capsule strip + expand/collapse toggle
+        final LinearLayout stripRow = new LinearLayout(ctx);
+        stripRow.setOrientation(LinearLayout.HORIZONTAL);
+        stripRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        phoneActionStripScroll = new HorizontalScrollView(ctx);
+        phoneActionStripScroll.setHorizontalScrollBarEnabled(false);
+        phoneActionStripScroll.setFillViewport(false);
+        phoneActionStripRow = new LinearLayout(ctx);
+        phoneActionStripRow.setOrientation(LinearLayout.HORIZONTAL);
+        phoneActionStripRow.setGravity(Gravity.CENTER_VERTICAL);
+        phoneActionStripScroll.addView(phoneActionStripRow, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        final LinearLayout.LayoutParams hScrollLp = new LinearLayout.LayoutParams(
+            0, dp(40f), 1f);
+        hScrollLp.rightMargin = dp(6f);
+        stripRow.addView(phoneActionStripScroll, hScrollLp);
+
+        phoneActionExpandBtn = new ImageButton(ctx);
+        phoneActionExpandBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        phoneActionExpandBtn.setPadding(dp(9f), dp(9f), dp(9f), dp(9f));
+        UiModels.attachPressScale(phoneActionExpandBtn);
+        phoneActionExpandBtn.setOnClickListener(v -> {
+            KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, false);
+            final boolean expanded = phoneDrawerState.toggle();
+            if (expanded) {
+                clearEmbeddedTrackpadAndScroll();
+            }
+            syncPhoneActionDrawer(true);
+        });
+        stripRow.addView(phoneActionExpandBtn, new LinearLayout.LayoutParams(dp(40f), dp(40f)));
+        rootLayout.addView(stripRow, UiModels.bottomMarginLp(ctx, 7f));
+
+        // 4. Middle main area: persistent compact trackpad + 34dp rail OR expanded 4x2 matrix
+        final FrameLayout mainArea = new FrameLayout(ctx);
+
+        phoneTrackpadContainer = new LinearLayout(ctx);
+        phoneTrackpadContainer.setOrientation(LinearLayout.HORIZONTAL);
+        compactTrackpad = createCompactTrackpad(ctx, true);
+        final LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        tpLp.rightMargin = dp(7f);
+        phoneTrackpadContainer.addView(compactTrackpad, tpLp);
+
+        scrollRailView = new VerticalScrollRailView(ctx);
+        phoneTrackpadContainer.addView(scrollRailView, new LinearLayout.LayoutParams(
+            dp(34f), ViewGroup.LayoutParams.MATCH_PARENT));
+        mainArea.addView(phoneTrackpadContainer, new LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        phoneExpandedGridScroll = new ScrollView(ctx);
+        phoneExpandedGridScroll.setFillViewport(true);
+        phoneExpandedGridScroll.setVerticalScrollBarEnabled(false);
         actionGridHost = new LinearLayout(ctx);
         actionGridHost.setOrientation(LinearLayout.VERTICAL);
-        rightCol.addView(actionGridHost, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        phoneExpandedGridScroll.addView(actionGridHost, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mainArea.addView(phoneExpandedGridScroll, new LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final LinearLayout.LayoutParams mainLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        mainLp.bottomMargin = dp(8f);
+        rootLayout.addView(mainArea, mainLp);
+
+        syncPhoneActionDrawer(false);
+
+        // 5. Core fixed remote strip (always visible)
+        final LinearLayout strip = buildCoreRemoteStrip(ctx);
+        final LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(44f));
+        stripLp.bottomMargin = dp(8f);
+        rootLayout.addView(strip, stripLp);
+
+        // 6. Dominant thumb-friendly PTT pad (always visible)
+        pttDeckHost = buildPttDeck(ctx);
+        rootLayout.addView(pttDeckHost, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(148f)));
+    }
+
+    private void syncPhoneActionDrawer(boolean animate) {
+        if (!isPhone || phoneTrackpadContainer == null || phoneExpandedGridScroll == null
+                || phoneActionExpandBtn == null) {
+            return;
+        }
+        final boolean expanded = phoneDrawerState.isExpanded();
+        phoneTrackpadContainer.setVisibility(expanded ? GONE : VISIBLE);
+        phoneExpandedGridScroll.setVisibility(expanded ? VISIBLE : GONE);
+        phoneActionExpandBtn.setImageResource(
+            expanded ? R.drawable.ic_quiet_chevron_up : R.drawable.ic_quiet_chevron_down);
+        phoneActionExpandBtn.setContentDescription(expanded ? "收起动作面板" : "展开全部动作");
+        UiIcons.tint(phoneActionExpandBtn, expanded ? palette.accent : palette.inkSecondary);
+        phoneActionExpandBtn.setBackground(StudioDrawables.card(
+            getContext(),
+            expanded ? palette.accentSoft : palette.surface,
+            expanded ? palette.accentBorder : palette.hairline,
+            10f, 0.8f));
+        if (animate && !UiModels.isReduceMotion()) {
+            final View incoming = expanded ? phoneExpandedGridScroll : phoneTrackpadContainer;
+            incoming.animate().cancel();
+            incoming.setAlpha(0f);
+            incoming.setScaleX(0.985f);
+            incoming.setScaleY(0.985f);
+            incoming.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(150L).setInterpolator(easeOut).start();
+        } else {
+            phoneTrackpadContainer.setAlpha(1f);
+            phoneTrackpadContainer.setScaleX(1f);
+            phoneTrackpadContainer.setScaleY(1f);
+            phoneExpandedGridScroll.setAlpha(1f);
+            phoneExpandedGridScroll.setScaleX(1f);
+            phoneExpandedGridScroll.setScaleY(1f);
+        }
+    }
+
+    private void buildTabletLandscape(Context ctx) {
+        // Left column (weight 56): profile header + scrollable 8-slot matrix + core remote strip
+        final LinearLayout leftCol = new LinearLayout(ctx);
+        leftCol.setOrientation(LinearLayout.VERTICAL);
+        final LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 56f);
+        leftLp.rightMargin = dp(12f);
+
+        leftCol.addView(buildProfileHeaderRow(ctx), UiModels.bottomMarginLp(ctx, 8f));
+
+        final ScrollView gridScroll = new ScrollView(ctx);
+        gridScroll.setFillViewport(true);
+        gridScroll.setVerticalScrollBarEnabled(false);
+        actionGridHost = new LinearLayout(ctx);
+        actionGridHost.setOrientation(LinearLayout.VERTICAL);
+        gridScroll.addView(actionGridHost, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final LinearLayout.LayoutParams gsLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        gsLp.bottomMargin = dp(8f);
+        leftCol.addView(gridScroll, gsLp);
+
+        final LinearLayout strip = buildCoreRemoteStrip(ctx);
+        leftCol.addView(strip, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(44f)));
+
+        rootLayout.addView(leftCol, leftLp);
+
+        // Right column (weight 44): statusStrip + compactTrackpad & 42dp scrollRail + pttDeck
+        final LinearLayout rightCol = new LinearLayout(ctx);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+
+        rightCol.addView(buildStatusBar(ctx), UiModels.bottomMarginLp(ctx, 8f));
+
+        final LinearLayout trackpadRow = new LinearLayout(ctx);
+        trackpadRow.setOrientation(LinearLayout.HORIZONTAL);
+        compactTrackpad = createCompactTrackpad(ctx, false);
+        final LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        tpLp.rightMargin = dp(8f);
+        trackpadRow.addView(compactTrackpad, tpLp);
+
+        scrollRailView = new VerticalScrollRailView(ctx);
+        trackpadRow.addView(scrollRailView, new LinearLayout.LayoutParams(
+            dp(42f), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        trLp.bottomMargin = dp(8f);
+        rightCol.addView(trackpadRow, trLp);
+
+        pttDeckHost = buildPttDeck(ctx);
+        rightCol.addView(pttDeckHost, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(148f)));
 
         rootLayout.addView(rightCol, new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.MATCH_PARENT, 54f));
+            0, ViewGroup.LayoutParams.MATCH_PARENT, 44f));
     }
 
     private View buildStatusBar(Context ctx) {
@@ -498,7 +670,7 @@ final class VibeCodingPanelView extends FrameLayout {
         UiIcons.tint(gearBtn, palette.inkSecondary);
         gearBtn.setBackground(StudioDrawables.card(ctx, palette.subtle, Color.TRANSPARENT, 9f, 0f));
         UiModels.attachPressScale(gearBtn);
-        gearBtn.setOnClickListener(v -> callbacks.onRequestOpenSettings(-1));
+        gearBtn.setOnClickListener(v -> openSettings(-1));
         topRow.addView(gearBtn, new LinearLayout.LayoutParams(dp(28f), dp(28f)));
         bar.addView(topRow);
 
@@ -514,7 +686,7 @@ final class VibeCodingPanelView extends FrameLayout {
         presetBadge.setEllipsize(TextUtils.TruncateAt.END);
         presetBadge.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
         presetBadge.setBackground(StudioDrawables.pill(ctx, palette.subtle, Color.TRANSPARENT, 0f));
-        presetBadge.setOnClickListener(v -> callbacks.onRequestOpenSettings(-1));
+        presetBadge.setOnClickListener(v -> openSettings(-1));
         badgeRow.addView(presetBadge, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -567,6 +739,7 @@ final class VibeCodingPanelView extends FrameLayout {
                 Color.TRANSPARENT, 10f, 0f));
             UiModels.attachPressScale(btn);
             btn.setOnClickListener(v -> {
+                recordVibeKeyDown();
                 KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, isEnter);
                 sendKeyTap(u, m);
             });
@@ -768,6 +941,53 @@ final class VibeCodingPanelView extends FrameLayout {
             }
         }
         refreshActionGrid();
+        refreshPhoneActionStrip();
+    }
+
+    private void refreshPhoneActionStrip() {
+        if (phoneActionStripRow == null) return;
+        phoneActionStripRow.removeAllViews();
+        final VibeCodingModel.ActionProfile profile = settings.activeProfile();
+        if (profile == null) return;
+        final Context ctx = getContext();
+        final List<VibeCodingModel.ActionSlot> slots = profile.slots;
+        for (int i = 0; i < slots.size(); i++) {
+            final int idx = i;
+            final VibeCodingModel.ActionSlot slot = slots.get(i);
+            final boolean isPrompt = slot.type == VibeCodingModel.ActionType.PROMPT_MACRO;
+            final TextView pill = new TextView(ctx);
+            pill.setText(slot.label.isEmpty() ? ("动作 " + (idx + 1)) : slot.label);
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            pill.setTypeface(Typeface.DEFAULT_BOLD);
+            pill.setTextColor(isPrompt ? palette.accent : palette.ink);
+            pill.setGravity(Gravity.CENTER);
+            pill.setMaxLines(1);
+            pill.setEllipsize(TextUtils.TruncateAt.END);
+            pill.setMinimumWidth(dp(74f));
+            pill.setMaxWidth(dp(116f));
+            pill.setPadding(dp(11f), 0, dp(11f), 0);
+            pill.setBackground(StudioDrawables.card(
+                ctx,
+                isPrompt ? palette.cardSolid : palette.surface,
+                isPrompt ? palette.accentBorder : palette.hairline,
+                10f, 0.8f));
+            UiModels.attachPressScale(pill);
+            pill.setOnClickListener(v -> {
+                executeSlot(slot);
+                if (phoneDrawerState.onActionTriggered()) {
+                    syncPhoneActionDrawer(true);
+                }
+            });
+            pill.setOnLongClickListener(v -> {
+                KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, true);
+                openSettings(idx);
+                return true;
+            });
+            final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f));
+            if (i < slots.size() - 1) lp.rightMargin = dp(6f);
+            phoneActionStripRow.addView(pill, lp);
+        }
     }
 
     private void refreshActionGrid() {
@@ -779,9 +999,11 @@ final class VibeCodingPanelView extends FrameLayout {
         final List<VibeCodingModel.ActionSlot> slots = profile.slots;
         final int cols = 2;
         final int rows = (slots.size() + cols - 1) / cols;
+        final int rowHeight = dp(isPhone ? 56f : 60f);
         for (int r = 0; r < rows; r++) {
             final LinearLayout row = new LinearLayout(ctx);
             row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setMinimumHeight(rowHeight);
             for (int c = 0; c < cols; c++) {
                 final int idx = r * cols + c;
                 if (idx < slots.size()) {
@@ -814,10 +1036,15 @@ final class VibeCodingPanelView extends FrameLayout {
             palette.hairline,
             14f, 0.8f));
         UiModels.attachPressScale(tile);
-        tile.setOnClickListener(v -> executeSlot(slot));
+        tile.setOnClickListener(v -> {
+            executeSlot(slot);
+            if (isPhone && phoneDrawerState.onActionTriggered()) {
+                syncPhoneActionDrawer(true);
+            }
+        });
         tile.setOnLongClickListener(v -> {
             KeyboardLayout.triggerHaptic(ctx, hapticsEnabled, true);
-            callbacks.onRequestOpenSettings(idx);
+            openSettings(idx);
             return true;
         });
 
@@ -843,8 +1070,19 @@ final class VibeCodingPanelView extends FrameLayout {
         return tile;
     }
 
+    private void syncTrackpadLockState() {
+        final boolean shouldLock = VibeCodingModel.shouldLockVibeTrackpad(pttState);
+        if (shouldLock && scrollRailView != null) {
+            scrollRailView.cancelActiveScroll();
+        }
+        if (compactTrackpad != null) {
+            compactTrackpad.setInteractionLocked(shouldLock);
+        }
+    }
+
     private void refreshPttChrome() {
         refreshStatusBar();
+        syncTrackpadLockState();
         if (pttPad == null || lockedBar == null) return;
         final boolean isLocked = (pttState == VibePttController.State.LOCKED);
         pttPad.setVisibility(isLocked ? GONE : VISIBLE);
@@ -966,6 +1204,15 @@ final class VibeCodingPanelView extends FrameLayout {
                 });
         }
 
+        void cancelActiveScroll() {
+            final boolean wasEngaged = railTracker.isEngaged();
+            final int scrollWire = UiModels.encodeTrackpadScrollSpeedForWire(trackpadScrollSpeed);
+            railTracker.onCancel(scrollWire);
+            if (wasEngaged) {
+                invalidate();
+            }
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             final float w = getWidth();
@@ -988,7 +1235,7 @@ final class VibeCodingPanelView extends FrameLayout {
 
         @Override
         public boolean onTouchEvent(MotionEvent e) {
-            if (nativeHandle == 0L) return true;
+            if (nativeHandle == 0L || VibeCodingModel.shouldLockVibeTrackpad(pttState)) return true;
             final int scrollWire = UiModels.encodeTrackpadScrollSpeedForWire(trackpadScrollSpeed);
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:

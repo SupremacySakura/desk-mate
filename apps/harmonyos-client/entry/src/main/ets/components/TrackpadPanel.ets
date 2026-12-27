@@ -60,6 +60,10 @@ export struct TrackpadPanel {
   @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
   @Prop threeFingerGestureEnabled: boolean = true;
   @Prop fourFingerMissionControlEnabled: boolean = true;
+  @Prop showPhysicalButtons: boolean = true;
+  @Prop compactHint: string = '';
+  @Prop @Watch('onInteractionLockedChanged') interactionLocked: boolean = false;
+  @Prop @Watch('onCancelTokenChanged') cancelToken: number = 0;
   palmClock: KeyboardPalmClock = new KeyboardPalmClock();
 
   @State private activeCount: number = 0;
@@ -97,10 +101,60 @@ export struct TrackpadPanel {
   private readonly scratchFrameY: Array<number> = [];
 
   aboutToDisappear(): void {
-    if (this.leftBtnPressed) { this.emitPhysicalButton(false, false); }
-    if (this.rightBtnPressed) { this.emitPhysicalButton(true, false); }
+    this.cancelAllActiveInteractions();
+  }
+
+  private onInteractionLockedChanged(): void {
+    if (this.interactionLocked) {
+      this.cancelAllActiveInteractions();
+    }
+  }
+
+  private onCancelTokenChanged(): void {
+    this.cancelAllActiveInteractions();
+  }
+
+  private cancelAllActiveInteractions(): void {
+    if (this.leftBtnPressed) {
+      this.leftBtnTouchId = -1;
+      this.emitPhysicalButton(false, false);
+    }
+    if (this.rightBtnPressed) {
+      this.rightBtnTouchId = -1;
+      this.emitPhysicalButton(true, false);
+    }
+    if (this.activeTouches.size > 0 || this.multiFingerSuppressed) {
+      const aspect: number = this.heightVp > 0 ? (this.widthVp / this.heightVp) : 1;
+      native.sendInput(
+        TP_KIND_CANCEL,
+        0,
+        TP_FLAG_SURFACE | TP_FLAG_MULTI_TOUCH | TP_FLAG_FRAME_COMMIT,
+        0,
+        0,
+        aspect,
+        normalizeTrackpadSpeed(this.trackpadSpeed),
+        encodeTrackpadScrollSpeedForWire(this.trackpadScrollSpeed)
+      );
+    }
     this.activeTouches.clear();
     this.pendingPalmTouches.clear();
+    this.multiFingerSuppressed = false;
+    if (this.activeCount !== 0) {
+      this.activeCount = 0;
+    }
+  }
+
+  private isActivelyTouched(): boolean {
+    return !this.interactionLocked && (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed);
+  }
+
+  private idleHintText(): string {
+    if (this.compactHint.length > 0) {
+      return this.compactHint;
+    }
+    return this.isPhone
+      ? '单指移动 · 双指滚轮 · 底部按压拖拽'
+      : '单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽';
   }
 
   private emitPhysicalButton(isRight: boolean, down: boolean): void {
@@ -118,6 +172,9 @@ export struct TrackpadPanel {
   }
 
   private handlePhysicalButtonTouch(isRight: boolean, event: TouchEvent): void {
+    if (this.interactionLocked) {
+      return;
+    }
     const changed: Array<TouchObject> = event.changedTouches;
     for (let i: number = 0; i < changed.length; i++) {
       const t: TouchObject = changed[i];
@@ -240,6 +297,9 @@ export struct TrackpadPanel {
   }
 
   private handleTouch(event: TouchEvent): void {
+    if (this.interactionLocked) {
+      return;
+    }
     const w: number = this.widthVp;
     const h: number = this.heightVp;
     if (w <= 0 || h <= 0) {
@@ -408,11 +468,20 @@ export struct TrackpadPanel {
           StudioGlyph({
             name: 'touch',
             glyphSize: 18,
-            color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
+            color: this.isActivelyTouched()
               ? this.theme().primaryDeep
               : this.theme().text3
           })
-          if (this.leftBtnPressed) {
+          if (this.interactionLocked) {
+            Text(this.compactHint.length > 0 ? '语音按住中 · 触控板暂锁' : '语音按住中 · 触控板已暂锁')
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().text2)
+              .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+              .backgroundColor(this.theme().card)
+              .border({ width: 0.7, color: this.theme().divider })
+              .borderRadius(99)
+          } else if (this.leftBtnPressed) {
             Text('左键按压中 · 滑动可拖拽')
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
@@ -432,13 +501,14 @@ export struct TrackpadPanel {
               .border({ width: 0.7, color: hexWithAlpha(this.theme().primary, 0x66) })
               .borderRadius(99)
           } else {
-            Text(this.isPhone ? '单指移动 · 双指滚轮 · 底部按压拖拽' : '单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽')
+            Text(this.idleHintText())
               .fontSize(this.isPhone ? 10.5 : 11.5)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.theme().text3)
           }
         }
         .alignItems(HorizontalAlign.Center)
+        .opacity(this.interactionLocked ? 0.72 : 1)
         .hitTestBehavior(HitTestMode.None)
       }
       .width('100%')
@@ -456,56 +526,60 @@ export struct TrackpadPanel {
       })
       .onTouch((event: TouchEvent) => this.handleTouch(event))
 
-      Divider().color(this.theme().divider).strokeWidth(0.8)
-
-      Row() {
-        Row() {
-          Text(this.leftBtnPressed ? '左键已按下' : '左键按压 / 拖拽')
-            .fontSize(this.isPhone ? 10.5 : 11.5)
-            .fontWeight(this.leftBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.leftBtnPressed ? this.theme().primaryDeep : this.theme().text2)
-        }
-        .layoutWeight(68)
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .alignItems(VerticalAlign.Center)
-        .backgroundColor(this.leftBtnPressed ? this.theme().primarySoft : this.theme().well)
-        .hitTestBehavior(HitTestMode.Block)
-        .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(false, event))
-
-        Divider().vertical(true).height('60%').color(this.theme().border)
+      if (this.showPhysicalButtons) {
+        Divider().color(this.theme().divider).strokeWidth(0.8)
 
         Row() {
-          Text('右键')
-            .fontSize(this.isPhone ? 10.5 : 11.5)
-            .fontWeight(this.rightBtnPressed ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.rightBtnPressed ? this.theme().primaryDeep : this.theme().text2)
+          Row() {
+            Text(this.leftBtnPressed ? '左键已按下' : '左键按压 / 拖拽')
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(this.leftBtnPressed ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.leftBtnPressed ? this.theme().primaryDeep : this.theme().text2)
+          }
+          .layoutWeight(68)
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(this.leftBtnPressed ? this.theme().primarySoft : this.theme().well)
+          .hitTestBehavior(HitTestMode.Block)
+          .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(false, event))
+
+          Divider().vertical(true).height('60%').color(this.theme().border)
+
+          Row() {
+            Text('右键')
+              .fontSize(this.isPhone ? 10.5 : 11.5)
+              .fontWeight(this.rightBtnPressed ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.rightBtnPressed ? this.theme().primaryDeep : this.theme().text2)
+          }
+          .layoutWeight(32)
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(VerticalAlign.Center)
+          .backgroundColor(this.rightBtnPressed ? this.theme().primarySoft : this.theme().well)
+          .hitTestBehavior(HitTestMode.Block)
+          .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(true, event))
         }
-        .layoutWeight(32)
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
+        .width('100%')
+        .height(this.isPhone ? 32 : 38)
         .alignItems(VerticalAlign.Center)
-        .backgroundColor(this.rightBtnPressed ? this.theme().primarySoft : this.theme().well)
-        .hitTestBehavior(HitTestMode.Block)
-        .onTouch((event: TouchEvent) => this.handlePhysicalButtonTouch(true, event))
       }
-      .width('100%')
-      .height(this.isPhone ? 32 : 38)
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.theme().card)
+    .backgroundColor(this.interactionLocked ? this.theme().well : this.theme().card)
     .border({
-      width: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed) ? 1.4 : 0.9,
-      color: (this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
+      width: this.isActivelyTouched() ? 1.4 : 0.9,
+      color: this.isActivelyTouched()
         ? hexWithAlpha(this.theme().primary, 0x99)
-        : this.theme().border
+        : (this.interactionLocked ? this.theme().divider : this.theme().border)
     })
     .borderRadius(14)
-    .shadow((this.activeCount > 0 || this.leftBtnPressed || this.rightBtnPressed)
+    .shadow(this.isActivelyTouched()
       ? { radius: 14, color: hexWithAlpha(this.theme().primary, 0x26), offsetX: 0, offsetY: 2 }
-      : { radius: 8, color: '#0D000000', offsetX: 0, offsetY: 2 })
+      : (this.interactionLocked
+        ? { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 }
+        : { radius: 8, color: '#0D000000', offsetX: 0, offsetY: 2 }))
     .clip(true)
   }
 }

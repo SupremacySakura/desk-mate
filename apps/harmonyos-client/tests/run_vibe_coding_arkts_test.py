@@ -97,6 +97,50 @@ VIBE_MODAL_ETS = (
     / "components"
     / "VibeCodingEditorModal.ets"
 )
+TRACKPAD_PANEL_ETS = (
+    ROOT
+    / "apps"
+    / "harmonyos-client"
+    / "entry"
+    / "src"
+    / "main"
+    / "ets"
+    / "components"
+    / "TrackpadPanel.ets"
+)
+KBD_FEEDBACK_ETS = (
+    ROOT
+    / "apps"
+    / "harmonyos-client"
+    / "entry"
+    / "src"
+    / "main"
+    / "ets"
+    / "deskmate"
+    / "KeyboardFeedback.ets"
+)
+STUDIO_GLYPH_DATA_ETS = (
+    ROOT
+    / "apps"
+    / "harmonyos-client"
+    / "entry"
+    / "src"
+    / "main"
+    / "ets"
+    / "components"
+    / "StudioGlyphData.ets"
+)
+STUDIO_GLYPH_LOCAL_DATA_ETS = (
+    ROOT
+    / "apps"
+    / "harmonyos-client"
+    / "entry"
+    / "src"
+    / "main"
+    / "ets"
+    / "components"
+    / "StudioGlyphLocalData.ets"
+)
 
 
 def find_js_engine() -> list[str]:
@@ -631,16 +675,16 @@ def check_no_emoji(path: Path) -> list[str]:
 
 
 def main() -> int:
-    # 1. Zero-emoji check across all new UI/model files
+    # 1. Zero-emoji check across all Vibe Coding & embedded Trackpad UI/model files
     emoji_hits: list[str] = []
-    for p in (MODEL_ETS, PTT_ETS, VIBE_PANEL_ETS, VIBE_MODAL_ETS):
+    for p in (MODEL_ETS, PTT_ETS, VIBE_PANEL_ETS, VIBE_MODAL_ETS, TRACKPAD_PANEL_ETS):
         emoji_hits.extend(check_no_emoji(p))
     if emoji_hits:
         print("FAIL [no_emoji] Found forbidden emoji/Unicode icon glyphs:")
         for hit in emoji_hits:
             print("  ", hit)
         return 1
-    print("PASS [no_emoji] Zero emoji/Unicode icon glyphs in all Vibe Coding ArkTS files")
+    print("PASS [no_emoji] Zero emoji/Unicode icon glyphs in all Vibe Coding & Trackpad ArkTS files")
 
     # 2. Structural wiring checks across KeyboardTrackpadView, Index.ets,
     #    VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp
@@ -709,13 +753,26 @@ def main() -> int:
             return 1
     print("PASS [wiring] Index.ets, KeyboardTrackpadView.ets, VibeCodingPanel.ets, EntryAbility.ets, and device_engine.cpp wire Vibe mode, foreground recovery, reuse, and DriverUnavailable")
 
-    # 2.5 Strict ArkTS check: zero `any`, `unknown`, or `Record<string, unknown>` in VibeCodingModel.ets
-    model_src = MODEL_ETS.read_text(encoding="utf-8")
-    forbidden_arkts = re.findall(r":\s*(?:any|unknown)\b|Record<string,\s*(?:any|unknown)>", model_src)
-    if forbidden_arkts:
-        print(f"FAIL [arkts_strict] Found forbidden any/unknown types in VibeCodingModel.ets: {forbidden_arkts}")
-        return 1
-    print("PASS [arkts_strict] Zero any/unknown/Record<string, unknown> in VibeCodingModel.ets")
+    # 2.5 Strict ArkTS check: zero `any`, `unknown`, or `Record<string, unknown>` across touched files
+    for strict_path in (MODEL_ETS, VIBE_PANEL_ETS, TRACKPAD_PANEL_ETS, KBD_VIEW_ETS, KBD_FEEDBACK_ETS):
+        strict_src = strict_path.read_text(encoding="utf-8")
+        forbidden_arkts = re.findall(r":\s*(?:any|unknown)\b|Record<string,\s*(?:any|unknown)>", strict_src)
+        if forbidden_arkts:
+            print(f"FAIL [arkts_strict] Found forbidden any/unknown types in {strict_path.name}: {forbidden_arkts}")
+            return 1
+    print("PASS [arkts_strict] Zero any/unknown/Record<string, unknown> in Vibe Coding & Trackpad ArkTS files")
+
+    # 2.55 Valid StudioGlyph check across VibeCodingPanel, TrackpadPanel, KeyboardTrackpadView
+    valid_glyphs = set(re.findall(r"name:\s*'([^']+)'", STUDIO_GLYPH_DATA_ETS.read_text(encoding="utf-8")))
+    if STUDIO_GLYPH_LOCAL_DATA_ETS.exists():
+        valid_glyphs |= set(re.findall(r"name:\s*'([^']+)'", STUDIO_GLYPH_LOCAL_DATA_ETS.read_text(encoding="utf-8")))
+    for gpath in (VIBE_PANEL_ETS, TRACKPAD_PANEL_ETS, KBD_VIEW_ETS):
+        gsrc = gpath.read_text(encoding="utf-8")
+        for gname in re.findall(r"StudioGlyph\(\s*\{[^}]*name:\s*'([^']+)'", gsrc, re.DOTALL):
+            if gname not in valid_glyphs:
+                print(f"FAIL [glyph_valid] Unknown StudioGlyph name '{gname}' in {gpath.name}")
+                return 1
+    print("PASS [glyph_valid] All StudioGlyph names valid in VibeCodingPanel, TrackpadPanel, KeyboardTrackpadView")
 
     # 2.6 Structural checks for P1-1, P1-3, P1-4, P1-5, P1-12
     for token in (
@@ -739,6 +796,77 @@ def main() -> int:
     if "connected: this.reconnectState === 'connected'" not in kbd_src:
         print("FAIL [kbd_regression] KeyboardTrackpadView must pass connected prop to VibeCodingPanel")
         return 1
+
+    # 2.7 Embedded Trackpad (Q1–Q10) structural & safety checks
+    tp_src = TRACKPAD_PANEL_ETS.read_text(encoding="utf-8")
+    for token in (
+        "@Prop showPhysicalButtons: boolean = true;",
+        "@Prop compactHint: string = '';",
+        "@Prop @Watch('onInteractionLockedChanged') interactionLocked: boolean = false;",
+        "@Prop @Watch('onCancelTokenChanged') cancelToken: number = 0;",
+        "cancelAllActiveInteractions()",
+        "if (this.showPhysicalButtons)",
+        "语音按住中 · 触控板暂锁",
+    ):
+        if token not in tp_src:
+            print(f"FAIL [trackpad_props] Missing '{token}' in TrackpadPanel.ets")
+            return 1
+    tp_instances = re.findall(r"TrackpadPanel\(\s*\{([^}]*)\}\s*\)", panel_src, re.DOTALL)
+    if len(tp_instances) != 2:
+        print(f"FAIL [vibe_trackpad_embed] Expected 2 TrackpadPanel instances (phone & tablet), got {len(tp_instances)}")
+        return 1
+    for idx, body in enumerate(tp_instances):
+        for req in (
+            "showPhysicalButtons: false",
+            "threeFingerGestureEnabled: false",
+            "fourFingerMissionControlEnabled: false",
+            "interactionLocked: this.pttState === 'holding'",
+            "cancelToken: this.trackpadCancelToken",
+            "trackpadSpeed: this.trackpadSpeed",
+            "trackpadScrollSpeed: this.trackpadScrollSpeed",
+            "palmClock: this.palmClock",
+        ):
+            if req not in body:
+                print(f"FAIL [vibe_trackpad_embed] TrackpadPanel #{idx + 1} missing '{req}'")
+                return 1
+    for token in (
+        "this.scrollRail(34)",
+        "this.scrollRail(42)",
+        "@State private phoneActionsExpanded: boolean = false;",
+        "@State private trackpadCancelToken: number = 0;",
+        "phoneActionCapsuleStrip()",
+        "ScrollDirection.Horizontal",
+        "this.phoneActionsExpanded = false;",
+        "this.trackpadCancelToken += 1;",
+        "this.palmClock.recordKeyDown();",
+        "if (this.pttState === 'holding') {",
+    ):
+        if token not in panel_src:
+            print(f"FAIL [vibe_trackpad_layout] Missing '{token}' in VibeCodingPanel.ets")
+            return 1
+    vibe_call = re.search(r"VibeCodingPanel\(\s*\{(.*?)\}\s*\)", kbd_src, re.DOTALL)
+    if not vibe_call:
+        print("FAIL [kbd_vibe_wiring] Could not locate VibeCodingPanel instantiation in KeyboardTrackpadView.ets")
+        return 1
+    vibe_call_body = vibe_call.group(1)
+    for req in (
+        "trackpadSpeed: this.trackpadSpeed",
+        "trackpadScrollSpeed: this.trackpadScrollSpeed",
+        "palmClock: this.palmClock",
+    ):
+        if req not in vibe_call_body:
+            print(f"FAIL [kbd_vibe_wiring] VibeCodingPanel call missing '{req}' in KeyboardTrackpadView.ets")
+            return 1
+    if "recordKeyDown(): void" not in KBD_FEEDBACK_ETS.read_text(encoding="utf-8"):
+        print("FAIL [palm_clock] KeyboardPalmClock missing recordKeyDown() method")
+        return 1
+    # Verify phoneActionCapsuleStrip uses valid chevron-up / chevron-down glyphs
+    cap_match = re.search(r"private phoneActionCapsuleStrip\(\)\s*\{.*?\n  \}", panel_src, re.DOTALL)
+    if not cap_match or "'chevron-up'" not in cap_match.group(0) or "'chevron-down'" not in cap_match.group(0):
+        print("FAIL [vibe_capsule_toggle] phoneActionCapsuleStrip must toggle chevron-up/chevron-down StudioGlyph")
+        return 1
+    print("PASS [vibe_trackpad_q1_q10] Embedded Trackpad, PTT interlock, scroll rails, capsule strip, and sensitivity wiring verified")
+
     # Verify TouchType.Up never falls back to event.touches in VibeCodingPanel
     up_blocks = re.findall(r"if\s*\(event\.type\s*===\s*TouchType\.Up\)\s*\{[^}]*\}", panel_src)
     if len(up_blocks) != 2:

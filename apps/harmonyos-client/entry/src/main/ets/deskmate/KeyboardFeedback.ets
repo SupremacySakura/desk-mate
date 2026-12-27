@@ -2,6 +2,10 @@ import { vibrator } from '@kit.SensorServiceKit';
 
 export class KeyboardPalmClock {
   lastKeyDownAtMs: number = 0;
+
+  recordKeyDown(): void {
+    this.lastKeyDownAtMs = Date.now();
+  }
 }
 
 let presetHapticUnsupported: boolean = false;

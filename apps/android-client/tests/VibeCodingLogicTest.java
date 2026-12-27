@@ -841,6 +841,43 @@ public final class VibeCodingLogicTest {
             "previous-run callback discarded in new epoch");
     }
 
+    private static void testTrackpadInterlockAndPhoneDrawerState() {
+        // Trackpad interlock locks ONLY during HOLDING; LOCKED (hands-free) and IDLE stay usable.
+        expect(VibeCodingModel.shouldLockVibeTrackpad(VibePttController.State.HOLDING),
+            "trackpad MUST lock during HOLDING");
+        expect(!VibeCodingModel.shouldLockVibeTrackpad(VibePttController.State.LOCKED),
+            "trackpad MUST stay unlocked during LOCKED hands-free dictation");
+        expect(!VibeCodingModel.shouldLockVibeTrackpad(VibePttController.State.IDLE),
+            "trackpad MUST stay unlocked during IDLE");
+        expect(!VibeCodingModel.shouldLockVibeTrackpad(VibePttController.State.TAIL_HOLD),
+            "trackpad MUST stay unlocked during TAIL_HOLD");
+        expect(!VibeCodingModel.shouldLockVibeTrackpad(VibePttController.State.AUTO_SENDING),
+            "trackpad MUST stay unlocked during AUTO_SENDING");
+        expect(!VibeCodingModel.shouldLockVibeTrackpad(null),
+            "null state must not lock trackpad");
+
+        // Phone portrait action drawer state: default collapsed, toggle, auto-collapse, reset.
+        final VibeCodingModel.PhoneActionDrawerState drawer =
+            new VibeCodingModel.PhoneActionDrawerState();
+        expect(!drawer.isExpanded(), "drawer defaults to collapsed on entry");
+        expect(!drawer.onActionTriggered(), "action click when collapsed returns false (no-op)");
+        expect(!drawer.isExpanded(), "drawer remains collapsed after strip action");
+        expect(!drawer.reset(), "reset when already collapsed returns false");
+
+        expect(drawer.toggle(), "toggle expands drawer");
+        expect(drawer.isExpanded(), "drawer is expanded after toggle");
+        expect(!drawer.toggle(), "second toggle collapses drawer");
+        expect(!drawer.isExpanded(), "drawer is collapsed after second toggle");
+
+        expect(drawer.setExpanded(true), "setExpanded(true) expands drawer");
+        expect(drawer.onActionTriggered(), "action click auto-collapses expanded drawer");
+        expect(!drawer.isExpanded(), "drawer is collapsed after action click");
+
+        drawer.setExpanded(true);
+        expect(drawer.reset(), "reset collapses expanded drawer on disconnect");
+        expect(!drawer.isExpanded(), "drawer is collapsed after reset");
+    }
+
     public static void main(String[] args) {
         testDictationPresets();
         testProfilesEditingResetAndJsonRoundTrip();
@@ -856,6 +893,7 @@ public final class VibeCodingLogicTest {
         testScrollRailThresholdAndCancel();
         testMicReadLoopPolicy();
         testNsdDiscoveryEpochAndLossFiltering();
+        testTrackpadInterlockAndPhoneDrawerState();
         System.out.println("VibeCodingLogicTest passed");
     }
 }

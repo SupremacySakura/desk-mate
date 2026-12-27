@@ -62,11 +62,16 @@ final class TrackpadPanelView extends LinearLayout {
     private final FrameLayout surfaceArea;
     private final ImageView centerIcon;
     private final TextView centerHint;
+    private final View buttonDivider;
+    private final LinearLayout btnRow;
     private final TextView leftBtn;
     private final TextView rightBtn;
 
     private final SparseArray<TouchSample> activeTouches = new SparseArray<>();
     private final SparseArray<PendingPalm> pendingPalms = new SparseArray<>();
+    private boolean showPhysicalButtons = true;
+    private String compactHint;
+    private boolean interactionLocked;
     private boolean multiFingerBlocked;
     private boolean leftPressed;
     private boolean rightPressed;
@@ -106,9 +111,10 @@ final class TrackpadPanelView extends LinearLayout {
         surfaceArea.setOnTouchListener((v, e) -> handleSurfaceTouch(e));
         addView(surfaceArea, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        addView(UiModels.makeHairlineDivider(context, palette.softHairline, 0.8f));
+        buttonDivider = UiModels.makeHairlineDivider(context, palette.softHairline, 0.8f);
+        addView(buttonDivider);
 
-        final LinearLayout btnRow = new LinearLayout(context);
+        btnRow = new LinearLayout(context);
         btnRow.setOrientation(HORIZONTAL);
         btnRow.setGravity(Gravity.CENTER_VERTICAL);
 
@@ -138,12 +144,52 @@ final class TrackpadPanelView extends LinearLayout {
         refreshVisualState();
     }
 
+    void setShowPhysicalButtons(boolean show) {
+        if (showPhysicalButtons == show) return;
+        showPhysicalButtons = show;
+        buttonDivider.setVisibility(show ? VISIBLE : GONE);
+        btnRow.setVisibility(show ? VISIBLE : GONE);
+        if (!show) {
+            if (leftPressed) {
+                leftBtnPointerId = -1;
+                emitPhysicalButton(false, false);
+            }
+            if (rightPressed) {
+                rightBtnPointerId = -1;
+                emitPhysicalButton(true, false);
+            }
+        }
+        refreshVisualState();
+    }
+
+    void setCompactHint(String hint) {
+        compactHint = (hint != null && !hint.trim().isEmpty()) ? hint.trim() : null;
+        refreshVisualState();
+    }
+
+    void setInteractionLocked(boolean locked) {
+        if (interactionLocked == locked) return;
+        interactionLocked = locked;
+        if (locked) {
+            clearAllState();
+        } else {
+            refreshVisualState();
+        }
+    }
+
     void clearAllState() {
+        final boolean hadActiveTouches = activeTouches.size() > 0 || multiFingerBlocked;
+        leftBtnPointerId = -1;
+        rightBtnPointerId = -1;
         if (leftPressed) emitPhysicalButton(false, false);
         if (rightPressed) emitPhysicalButton(true, false);
         activeTouches.clear();
         pendingPalms.clear();
         multiFingerBlocked = false;
+        if (hadActiveTouches && nativeHandle != 0L) {
+            NativeBridge.sendInput(nativeHandle, KeyboardLayout.TP_KIND_CANCEL, 0,
+                KeyboardLayout.TP_FLAG_SURFACE, 0f, 0f, 0f, 0f, 0);
+        }
         refreshVisualState();
     }
 
@@ -163,6 +209,9 @@ final class TrackpadPanelView extends LinearLayout {
     }
 
     private boolean handlePhysicalButtonTouch(boolean isRight, MotionEvent event) {
+        if (interactionLocked) {
+            return true;
+        }
         final int action = event.getActionMasked();
         final int pid = event.getPointerId(event.getActionIndex());
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -241,10 +290,16 @@ final class TrackpadPanelView extends LinearLayout {
     }
 
     private boolean handleSurfaceTouch(MotionEvent event) {
+        if (interactionLocked) {
+            return true;
+        }
         final float w = surfaceArea.getWidth();
         final float h = surfaceArea.getHeight();
         if (w <= 0f || h <= 0f) return true;
         final int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && getParent() != null) {
+            getParent().requestDisallowInterceptTouchEvent(true);
+        }
 
         // Zero-allocation fast path for 1-finger active movement
         if (!multiFingerBlocked && action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1 && activeTouches.size() == 1) {
@@ -370,15 +425,24 @@ final class TrackpadPanelView extends LinearLayout {
     }
 
     private void refreshVisualState() {
-        final boolean active = activeTouches.size() > 0 || leftPressed || rightPressed;
+        final boolean active = !interactionLocked
+            && (activeTouches.size() > 0 || leftPressed || rightPressed);
         setBackground(StudioDrawables.card(
             getContext(),
-            palette.surface,
-            active ? palette.accentBorder : palette.hairline,
+            interactionLocked ? palette.subtle : palette.surface,
+            interactionLocked
+                ? palette.softHairline
+                : (active ? palette.accentBorder : palette.hairline),
             14f, active ? 1.3f : 0.85f));
         UiIcons.tint(centerIcon, active ? palette.accent : palette.inkMuted);
 
-        if (leftPressed) {
+        if (interactionLocked) {
+            centerHint.setText(compactHint != null ? "语音按住中 · 触控板暂锁" : "触控板已暂锁");
+            centerHint.setTextColor(palette.inkSecondary);
+            centerHint.setPadding(dp(10f), dp(3f), dp(10f), dp(3f));
+            centerHint.setBackground(StudioDrawables.pill(
+                getContext(), palette.surface, palette.hairline, 0.7f));
+        } else if (leftPressed) {
             centerHint.setText("左键按压中 · 滑动可拖拽");
             centerHint.setTextColor(palette.accent);
             centerHint.setPadding(dp(10f), dp(3f), dp(10f), dp(3f));
@@ -391,9 +455,11 @@ final class TrackpadPanelView extends LinearLayout {
             centerHint.setBackground(StudioDrawables.pill(
                 getContext(), palette.accentSoft, palette.accentBorder, 0.7f));
         } else {
-            centerHint.setText(isPhone
-                ? "单指移动 · 双指滚轮 · 底部按压拖拽"
-                : "单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽");
+            centerHint.setText(compactHint != null
+                ? compactHint
+                : (isPhone
+                    ? "单指移动 · 双指滚轮 · 底部按压拖拽"
+                    : "单指移动/轻点 · 双指滚轮/右键 · 底部支持物理按压拖拽"));
             centerHint.setTextColor(palette.inkMuted);
             centerHint.setPadding(0, 0, 0, 0);
             centerHint.setBackground(null);
@@ -401,11 +467,15 @@ final class TrackpadPanelView extends LinearLayout {
 
         leftBtn.setText(leftPressed ? "左键已按下" : "左键按压 / 拖拽");
         leftBtn.setTypeface(leftPressed ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        leftBtn.setTextColor(leftPressed ? palette.accent : palette.inkSecondary);
+        leftBtn.setTextColor(interactionLocked
+            ? palette.inkMuted
+            : (leftPressed ? palette.accent : palette.inkSecondary));
         leftBtn.setBackgroundColor(leftPressed ? palette.accentSoft : palette.subtle);
 
         rightBtn.setTypeface(rightPressed ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        rightBtn.setTextColor(rightPressed ? palette.accent : palette.inkSecondary);
+        rightBtn.setTextColor(interactionLocked
+            ? palette.inkMuted
+            : (rightPressed ? palette.accent : palette.inkSecondary));
         rightBtn.setBackgroundColor(rightPressed ? palette.accentSoft : palette.subtle);
     }
 }

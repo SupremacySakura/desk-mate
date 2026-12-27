@@ -72,6 +72,8 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/ThemeTokens.java" \
   "$JAVA_SRC/MobileWorkspaceModel.java" \
   "$JAVA_SRC/UpdatePolicy.java" \
+  "$JAVA_SRC/VibeCodingModel.java" \
+  "$JAVA_SRC/VibePttController.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
   "$TEST_SRC/PressureCurveTest.java" \
   "$TEST_SRC/CanvasGestureRecognizerTest.java" \
@@ -87,7 +89,8 @@ echo "==> javac pure-Java Android logic tests"
   "$TEST_SRC/LanClientPolicyTest.java" \
   "$TEST_SRC/MobileThemeAndSettingsModelTest.java" \
   "$TEST_SRC/MobileWorkspaceModelTest.java" \
-  "$TEST_SRC/AppUpdatePolicyTest.java"
+  "$TEST_SRC/AppUpdatePolicyTest.java" \
+  "$TEST_SRC/VibeCodingLogicTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DrawingTabletLogicTest
@@ -136,3 +139,6 @@ echo "==> java dev.deskmate.client.MobileWorkspaceModelTest"
 
 echo "==> java dev.deskmate.client.AppUpdatePolicyTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.AppUpdatePolicyTest
+
+echo "==> java dev.deskmate.client.VibeCodingLogicTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.VibeCodingLogicTest

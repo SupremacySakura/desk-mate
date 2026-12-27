@@ -732,6 +732,50 @@ final class VibeCodingModel {
         }
     }
 
+    static boolean shouldLockVibeTrackpad(VibePttController.State state) {
+        return state == VibePttController.State.HOLDING;
+    }
+
+    /**
+     * Pure-Java drawer state for the phone portrait Vibe action matrix:
+     * defaults collapsed (showing the horizontal strip + persistent trackpad),
+     * toggles manually via the expand button, auto-collapses after any action
+     * click in the expanded matrix, and resets on disconnect or exit.
+     */
+    static final class PhoneActionDrawerState {
+        private boolean expanded;
+
+        boolean isExpanded() {
+            return expanded;
+        }
+
+        boolean toggle() {
+            expanded = !expanded;
+            return expanded;
+        }
+
+        boolean setExpanded(boolean next) {
+            expanded = next;
+            return expanded;
+        }
+
+        boolean onActionTriggered() {
+            if (!expanded) {
+                return false;
+            }
+            expanded = false;
+            return true;
+        }
+
+        boolean reset() {
+            if (!expanded) {
+                return false;
+            }
+            expanded = false;
+            return true;
+        }
+    }
+
     private VibeCodingModel() {}
 
     static boolean isWindowsHost(String hostOs) {

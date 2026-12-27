@@ -12,7 +12,11 @@ import {
   TP_KIND_MOVE,
   TP_KIND_UP
 } from '../deskmate/KeyboardLayout';
-import { triggerSoftKeyHaptic } from '../deskmate/KeyboardFeedback';
+import { KeyboardPalmClock, triggerSoftKeyHaptic } from '../deskmate/KeyboardFeedback';
+import {
+  DEFAULT_TRACKPAD_SCROLL_SPEED,
+  DEFAULT_TRACKPAD_SPEED
+} from '../deskmate/UiModels';
 import {
   REDUCE_MOTION_STORAGE_KEY,
   responsiveSpringAnimateParam,
@@ -55,6 +59,7 @@ import {
   VibePttZone
 } from '../deskmate/VibePttController';
 import { StudioGlyph } from './StudioGlyph';
+import { TrackpadPanel } from './TrackpadPanel';
 
 const HID_USAGE_LCTRL: number = 0xE0;
 const HID_USAGE_LSHIFT: number = 0xE1;
@@ -88,6 +93,9 @@ export struct VibeCodingPanel {
   @Prop isPhone: boolean = false;
   @Prop osLayout: VibeOsLayout = 'macos';
   @Prop keyboardHaptics: boolean = true;
+  @Prop trackpadSpeed: number = DEFAULT_TRACKPAD_SPEED;
+  @Prop trackpadScrollSpeed: number = DEFAULT_TRACKPAD_SCROLL_SPEED;
+  palmClock: KeyboardPalmClock = new KeyboardPalmClock();
   @Prop @Watch('onForegroundAppChanged') foregroundAppId: string = '';
   @Prop @Watch('onForegroundAppChanged') foregroundAppName: string = '';
   @Prop micDriverUnavailable: boolean = false;
@@ -125,6 +133,8 @@ export struct VibeCodingPanel {
   @State private resolvedProfileId: string = 'cli_agent';
   @State private profileLockedManual: boolean = false;
   @State private statusToastText: string = '';
+  @State private phoneActionsExpanded: boolean = false;
+  @State private trackpadCancelToken: number = 0;
 
   private pttController: VibePttController | undefined = undefined;
   private activePttTouchId: number = -1;
@@ -178,14 +188,20 @@ export struct VibeCodingPanel {
       schedule: (delayMs: number, fn: () => void): number => this.scheduleTimer(delayMs, fn),
       cancelTimer: (timerId: number) => this.cancelScheduledTimer(timerId),
       onStateChange: (state: VibePttState, zone: VibePttZone) => {
+        const enteringHolding: boolean = state === 'holding' && this.pttState !== 'holding';
         this.pttState = state;
         this.pttZone = zone;
+        if (enteringHolding) {
+          this.trackpadCancelToken += 1;
+          this.endScrollRail(true);
+        }
       }
     });
     this.startWaveformLoop();
   }
 
   aboutToDisappear(): void {
+    this.phoneActionsExpanded = false;
     this.stopWaveformLoop();
     this.clearAuxTimers();
     this.abortAllPending(false);
@@ -219,6 +235,7 @@ export struct VibeCodingPanel {
   private abortAllPending(emitToggleStop: boolean): void {
     this.cancelAllActionTimers();
     this.endScrollRail(true);
+    this.trackpadCancelToken += 1;
     this.activePttTouchId = -1;
     this.dragDxVp = 0;
     this.dragDyVp = 0;
@@ -270,6 +287,7 @@ export struct VibeCodingPanel {
 
   private onConnectedChanged(): void {
     if (!this.connected) {
+      this.phoneActionsExpanded = false;
       this.abortAllPending(false);
     }
   }
@@ -410,6 +428,7 @@ export struct VibeCodingPanel {
   }
 
   private executeAction(action: VibeActionItem): void {
+    this.palmClock.recordKeyDown();
     triggerSoftKeyHaptic(this.keyboardHaptics);
     if (action.kind === 'prompt_macro') {
       const text: string = action.promptText;
@@ -671,6 +690,9 @@ export struct VibeCodingPanel {
   }
 
   private handleScrollRailTouch(event: TouchEvent): void {
+    if (this.pttState === 'holding') {
+      return;
+    }
     if (event.type === TouchType.Down) {
       if (this.scrollTouchId >= 0) {
         return;
@@ -1002,6 +1024,9 @@ export struct VibeCodingPanel {
       const action: VibeActionItem | undefined = profile.actions.find((item: VibeActionItem) => item.id === act.id);
       if (action !== undefined) {
         this.executeAction(action);
+        if (this.isPhone && this.phoneActionsExpanded) {
+          this.phoneActionsExpanded = false;
+        }
       }
     })
   }
@@ -1021,6 +1046,95 @@ export struct VibeCodingPanel {
     .columnsGap(8)
     .rowsGap(8)
     .width('100%')
+  }
+
+  @Builder
+  private phoneActionCapsule(act: VibeActionItem, profileId: string) {
+    Row({ space: 4 }) {
+      Text(act.label)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.theme().text)
+        .maxLines(1)
+
+      if (act.kind === 'prompt_macro') {
+        Text('宏')
+          .fontSize(9)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().primaryDeep)
+          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+          .backgroundColor(this.theme().primarySoft)
+          .borderRadius(4)
+      }
+    }
+    .height(36)
+    .padding({ left: 10, right: 10 })
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(this.theme().cardSolid)
+    .border({ width: 0.8, color: this.theme().divider })
+    .borderRadius(10)
+    .shadow({ radius: 3, color: '#06000000', offsetX: 0, offsetY: 1 })
+    .flexShrink(0)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+    .onClick(() => {
+      const profile: VibeAgentProfile = this.currentProfile();
+      if (profile.id !== profileId) {
+        return;
+      }
+      const action: VibeActionItem | undefined = profile.actions.find((item: VibeActionItem) => item.id === act.id);
+      if (action !== undefined) {
+        this.executeAction(action);
+      }
+    })
+  }
+
+  @Builder
+  private phoneActionCapsuleStrip() {
+    Row({ space: 6 }) {
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(this.currentProfile().actions, (act: VibeActionItem) => {
+            this.phoneActionCapsule(act, this.currentProfile().id)
+          }, (act: VibeActionItem) => JSON.stringify([
+            'cap', this.currentProfile().id, act.id, act.label, act.kind
+          ]))
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      .layoutWeight(1)
+      .height(36)
+
+      Button({ type: ButtonType.Normal }) {
+        StudioGlyph({
+          name: this.phoneActionsExpanded ? 'chevron-up' : 'chevron-down',
+          glyphSize: 15,
+          color: this.phoneActionsExpanded ? this.theme().primaryDeep : this.theme().text2
+        })
+      }
+      .width(36)
+      .height(36)
+      .backgroundColor(this.phoneActionsExpanded ? this.theme().primarySoft : this.theme().cardSolid)
+      .border({
+        width: 0.8,
+        color: this.phoneActionsExpanded
+          ? hexWithAlpha(this.theme().primary, 0x66)
+          : this.theme().divider
+      })
+      .borderRadius(10)
+      .flexShrink(0)
+      .accessibilityText(this.phoneActionsExpanded ? '收起全部快捷动作' : '展开全部快捷动作')
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(() => {
+        triggerSoftKeyHaptic(this.keyboardHaptics);
+        this.phoneActionsExpanded = !this.phoneActionsExpanded;
+      })
+    }
+    .width('100%')
+    .height(36)
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -1050,6 +1164,7 @@ export struct VibeCodingPanel {
     .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.SpaceBetween)
     .backgroundColor(this.scrollActive ? this.theme().primarySoft : this.theme().well)
+    .opacity(this.pttState === 'holding' ? 0.55 : 1)
     .border({
       width: 0.8,
       color: this.scrollActive ? hexWithAlpha(this.theme().primary, 0x66) : this.theme().divider
@@ -1073,6 +1188,7 @@ export struct VibeCodingPanel {
         .borderRadius(10)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
+          this.palmClock.recordKeyDown();
           triggerSoftKeyHaptic(this.keyboardHaptics);
           this.sendKeyTap(0, VIBE_KEY_ESC, 1);
         })
@@ -1088,6 +1204,7 @@ export struct VibeCodingPanel {
         .borderRadius(10)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
+          this.palmClock.recordKeyDown();
           triggerSoftKeyHaptic(this.keyboardHaptics);
           this.sendKeyTap(VIBE_MOD_CTRL, VIBE_KEY_C, 1);
         })
@@ -1103,6 +1220,7 @@ export struct VibeCodingPanel {
       .accessibilityText('上方向键')
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
+        this.palmClock.recordKeyDown();
         triggerSoftKeyHaptic(this.keyboardHaptics);
         this.sendKeyTap(0, VIBE_KEY_UP, 1);
       })
@@ -1118,6 +1236,7 @@ export struct VibeCodingPanel {
       .accessibilityText('下方向键')
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
+        this.palmClock.recordKeyDown();
         triggerSoftKeyHaptic(this.keyboardHaptics);
         this.sendKeyTap(0, VIBE_KEY_DOWN, 1);
       })
@@ -1132,6 +1251,7 @@ export struct VibeCodingPanel {
         .borderRadius(10)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
         .onClick(() => {
+          this.palmClock.recordKeyDown();
           triggerSoftKeyHaptic(this.keyboardHaptics);
           this.sendKeyTap(0, VIBE_KEY_ENTER, 1);
         })
@@ -1298,24 +1418,45 @@ export struct VibeCodingPanel {
 
   build() {
     if (this.isPhone) {
-      // Phone portrait one-handed remote layout
+      // Phone portrait persistent split: action capsule strip + embedded trackpad/scroll rail + PTT deck
       Column({ space: 8 }) {
         this.statusStrip()
         this.profileHeaderRow()
+        this.phoneActionCapsuleStrip()
 
-        Row({ space: 8 }) {
+        if (this.phoneActionsExpanded) {
           Scroll() {
             this.actionMatrix()
           }
+          .width('100%')
           .layoutWeight(1)
-          .height('100%')
           .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.Spring)
+        } else {
+          Row({ space: 8 }) {
+            Column() {
+              TrackpadPanel({
+                isPhone: true,
+                keyboardHaptics: this.keyboardHaptics,
+                showPhysicalButtons: false,
+                compactHint: '单指移光标 · 轻点左键 · 双指滚/右键',
+                trackpadSpeed: this.trackpadSpeed,
+                trackpadScrollSpeed: this.trackpadScrollSpeed,
+                threeFingerGestureEnabled: false,
+                fourFingerMissionControlEnabled: false,
+                interactionLocked: this.pttState === 'holding',
+                cancelToken: this.trackpadCancelToken,
+                palmClock: this.palmClock
+              })
+            }
+            .layoutWeight(1)
+            .height('100%')
 
-          this.scrollRail(34)
+            this.scrollRail(34)
+          }
+          .width('100%')
+          .layoutWeight(1)
         }
-        .width('100%')
-        .layoutWeight(1)
 
         this.coreRemoteStrip()
         this.pttDeck(86)
@@ -1325,7 +1466,7 @@ export struct VibeCodingPanel {
     } else {
       // Tablet landscape 2-column studio workbench
       Row({ space: 14 }) {
-        // Left column (~56%): profile header + 8-slot matrix + core remote strip
+        // Left column (56%): profile header + 8-slot matrix + core remote strip
         Column({ space: 10 }) {
           this.profileHeaderRow()
           Scroll() {
@@ -1341,31 +1482,28 @@ export struct VibeCodingPanel {
         .height('100%')
         .layoutWeight(56)
 
-        // Right column (~44%): waveform/status + mini scroll deck + ergonomic PTT pad
+        // Right column (44%): waveform/status + embedded trackpad + scroll rail + ergonomic PTT pad
         Column({ space: 10 }) {
           this.statusStrip()
 
           Row({ space: 10 }) {
-            Column({ space: 6 }) {
-              Text('单指纵向滚动区')
-                .fontSize(11.5)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.theme().text2)
-              Text('上下拖动浏览代码 Diff 或对话记录')
-                .fontSize(10.5)
-                .fontColor(this.theme().text3)
-                .textAlign(TextAlign.Center)
+            Column() {
+              TrackpadPanel({
+                isPhone: false,
+                keyboardHaptics: this.keyboardHaptics,
+                showPhysicalButtons: false,
+                compactHint: '单指移动 · 轻点左键 · 双指滚/右键',
+                trackpadSpeed: this.trackpadSpeed,
+                trackpadScrollSpeed: this.trackpadScrollSpeed,
+                threeFingerGestureEnabled: false,
+                fourFingerMissionControlEnabled: false,
+                interactionLocked: this.pttState === 'holding',
+                cancelToken: this.trackpadCancelToken,
+                palmClock: this.palmClock
+              })
             }
             .layoutWeight(1)
             .height('100%')
-            .justifyContent(FlexAlign.Center)
-            .alignItems(HorizontalAlign.Center)
-            .padding(10)
-            .backgroundColor(this.theme().well)
-            .border({ width: 0.7, color: this.theme().divider })
-            .borderRadius(14)
-            .hitTestBehavior(HitTestMode.Block)
-            .onTouch((event: TouchEvent) => this.handleScrollRailTouch(event))
 
             this.scrollRail(42)
           }
