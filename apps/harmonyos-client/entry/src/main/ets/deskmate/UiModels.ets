@@ -688,7 +688,7 @@ export function resolutionDisplayName(
   return found !== undefined ? found.title : '自适应';
 }
 
-export type WorkModeId = 'extend_display' | 'mirror_display' | 'input_share' | 'keyboard_trackpad' | 'drawing_tablet';
+export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad' | 'drawing_tablet';
 
 export interface WorkModeItem {
   id: WorkModeId;
@@ -753,16 +753,6 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
     requiresLandscape: true
   },
   {
-    id: 'input_share',
-    title: '键鼠共享',
-    description: '用电脑键鼠操控平板 · 需独立授权与验证',
-    tag: '需验证',
-    iconName: 'link',
-    primary: false,
-    available: false,
-    requiresLandscape: false
-  },
-  {
     id: 'drawing_tablet',
     title: '数位板',
     description: '在平板上用笔，在电脑上看画面',
@@ -799,8 +789,7 @@ export function buildWorkModesForState(
   disconnected: boolean,
   isPhone: boolean,
   hostSupportsMirrorDisplay: boolean = true,
-  hostSupportsStylusPen: boolean = true,
-  hostSupportsInputShare: boolean = false
+  hostSupportsStylusPen: boolean = true
 ): Array<WorkModeItem> {
   const result: Array<WorkModeItem> = [];
   for (let i: number = 0; i < WORK_MODE_CATALOG.length; i++) {
@@ -840,24 +829,6 @@ export function buildWorkModesForState(
         tag = '准备中';
       } else {
         tag = '待连接';
-      }
-    } else if (item.id === 'input_share') {
-      if (linkState === 'error') {
-        tag = '需重试';
-        available = false;
-      } else if (disconnected) {
-        tag = '待验证';
-        available = false;
-      } else if (linkState === 'connected' && !hostSupportsInputShare) {
-        tag = '需验证';
-        description = '当前组合尚未验证支持键鼠共享 · 需独立授权';
-        available = false;
-      } else if (linkState === 'connected') {
-        tag = '需授权';
-        available = true;
-      } else {
-        tag = '需验证';
-        available = false;
       }
     } else if (item.id === 'keyboard_trackpad') {
       if (linkState === 'error') {

@@ -39,14 +39,6 @@ const MODE_COVERS: Array<ModeCoverSpec> = [
     colorEnd: '#2DD4BF'
   },
   {
-    id: 'input_share',
-    title: '键鼠共享',
-    subtitle: '用电脑键鼠操控平板',
-    glyph: 'link',
-    colorStart: '#334155',
-    colorEnd: '#64748B'
-  },
-  {
     id: 'drawing_tablet',
     title: '数位板',
     subtitle: '在平板上用笔，在电脑上看画面',
@@ -179,9 +171,6 @@ export struct ModeGridView {
     }
     if (id === 'drawing_tablet') {
       return this.currentWorkMode === 4;
-    }
-    if (id === 'input_share') {
-      return this.currentWorkMode === 5;
     }
     return false;
   }

@@ -478,7 +478,7 @@ def verify_static_hygiene() -> None:
     if emoji_hits:
         raise AssertionError(f"Forbidden emoji/Unicode icon glyphs found: {emoji_hits}")
 
-    # Unified 5 mode names in ModeGridView.ets & UiModels.ets
+    # HarmonyOS-supported 4 mode names in ModeGridView.ets & UiModels.ets (input_share removed after H1 EP0 STALL)
     mode_grid_src = MODE_GRID_ETS.read_text(encoding="utf-8")
     ui_models_src = UI_MODELS_ETS.read_text(encoding="utf-8")
     hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
@@ -487,7 +487,7 @@ def verify_static_hygiene() -> None:
         if old_name in mode_grid_src:
             raise AssertionError(f"ModeGridView.ets still contains old user-facing mode name '{old_name}'")
 
-    # Ensure UiModels.ets WORK_MODE_CATALOG uses unified names and keeps legacy aliases separately
+    # Ensure UiModels.ets WORK_MODE_CATALOG uses unified names and excludes input_share on HarmonyOS
     catalog_match = re.search(
         r"export const WORK_MODE_CATALOG:\s*Array<WorkModeItem>\s*=\s*\[(.*?)\];",
         ui_models_src,
@@ -499,11 +499,18 @@ def verify_static_hygiene() -> None:
     for old_name in ("无线触控板", "数位屏画板"):
         if old_name in catalog_body:
             raise AssertionError(f"UiModels.ets WORK_MODE_CATALOG still contains old name '{old_name}'")
-    for title in ("扩展副屏", "镜像主屏", "键鼠共享", "数位板", "键盘与触控板"):
+    for title in ("扩展副屏", "镜像主屏", "数位板", "键盘与触控板"):
         if f"title: '{title}'" not in catalog_body:
             raise AssertionError(f"UiModels.ets WORK_MODE_CATALOG missing unified mode title '{title}'")
         if f"title: '{title}'" not in mode_grid_src:
             raise AssertionError(f"ModeGridView.ets MODE_COVERS missing unified mode title '{title}'")
+    for removed in ("键鼠共享", "input_share"):
+        if removed in catalog_body:
+            raise AssertionError(f"UiModels.ets WORK_MODE_CATALOG must not expose '{removed}' on HarmonyOS")
+        if removed in mode_grid_src:
+            raise AssertionError(f"ModeGridView.ets must not expose '{removed}' on HarmonyOS")
+    if "currentWorkMode === 5" in mode_grid_src:
+        raise AssertionError("ModeGridView.ets must not contain currentWorkMode === 5 branch")
 
     # Legacy aliases preserved in UiModels.ets
     if "LEGACY_WORK_MODE_SEARCH_ALIASES" not in ui_models_src:
@@ -516,7 +523,7 @@ def verify_static_hygiene() -> None:
     if "Text('键鼠')" in hud_src:
         raise AssertionError("DisplayHudOverlay.ets must not use shortened label Text('键鼠')")
 
-    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis, unified 5 mode names verified")
+    print("PASS [hygiene] Zero platform imports, zero any/unknown, zero emojis, 4 HarmonyOS modes (no input_share) verified")
 
 
 def main() -> int:
