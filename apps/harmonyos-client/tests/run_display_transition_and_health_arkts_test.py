@@ -199,12 +199,13 @@ def verify_step1_ui_and_wiring() -> None:
             raise AssertionError(f"DisplayHudOverlay.ets still contains hardcoded color {forbidden}")
     for required in (
         "onToggleShowFps",
-        "telemetryPillButton",
+        "HudActionId.PERF_OVERLAY",
+        "this.orderedPrimaryActions()",
+        "this.mandatoryBadges()",
         "activeTransport",
         "lanRttMs",
         "lanLossPct",
         "this.theme().primary",
-        "this.theme().primarySoft",
         "this.theme().onPrimary",
         "this.wakeFromIdle();",
         "this.onToggleShowFps();",
@@ -214,8 +215,10 @@ def verify_step1_ui_and_wiring() -> None:
     telemetry_fn = re.search(r"private telemetryCapsule\(\)\s*\{.*?\n  \}", hud_src, re.DOTALL)
     if not telemetry_fn or ".hitTestBehavior(HitTestMode.None)" not in telemetry_fn.group(0):
         raise AssertionError("DisplayHudOverlay.ets telemetryCapsule() missing HitTestMode.None")
-    if hud_src.count("this.telemetryPillButton()") < 2:
-        raise AssertionError("DisplayHudOverlay.ets telemetryPillButton() must appear on both left and right docks")
+    if hud_src.count("this.orderedPrimaryActions()") < 2:
+        raise AssertionError("DisplayHudOverlay.ets orderedPrimaryActions() must appear on both left and right docks")
+    if hud_src.count("this.mandatoryBadges()") < 2:
+        raise AssertionError("DisplayHudOverlay.ets mandatoryBadges() must appear on both left and right docks")
 
     valid_glyphs = load_valid_glyph_names()
     for gname in re.findall(r"StudioGlyph\(\s*\{[^}]*name:\s*'([^']+)'", hud_src, re.DOTALL):
@@ -324,7 +327,7 @@ def verify_step2_ui_and_wiring() -> None:
     for old_glass in ("#9914161A", "#D914161A"):
         if old_glass in hud_src:
             raise AssertionError(f"DisplayHudOverlay.ets still contains cool glass {old_glass}")
-    if "#B81B1A18" not in hud_src or "#D91B1A18" not in hud_src:
+    if "#B81B1A18" not in hud_src or ("#D91B1A18" not in hud_src and "#E01B1A18" not in hud_src and "#E61B1A18" not in hud_src):
         raise AssertionError("DisplayHudOverlay.ets missing Oink warm charcoal glass tones")
     build_tail = hud_src[hud_src.rfind("build()"):]
     if ".hitTestBehavior(HitTestMode.None)" not in build_tail:
@@ -916,30 +919,29 @@ def verify_display_keyboard_static_wiring() -> None:
     )
     valid_glyphs = shared_glyphs | local_glyphs
 
-    # 4. DisplayHudOverlay.ets replaces '输入法' with '键盘' while keeping '键鼠' symmetric
+    # 4. DisplayHudOverlay.ets uses HudActionId.FLOATING_KEYBOARD ('悬浮键盘') & '键盘与触控板（无视频）'
     hud_src = DISPLAY_HUD_ETS.read_text(encoding="utf-8")
     for forbidden in ("imeActive", "onToggleIme", "imePillButton", "Text('输入法')"):
         assert forbidden not in hud_src, f"DisplayHudOverlay.ets still contains legacy '{forbidden}'"
     for required in (
         "displayKeyboardActive",
         "onToggleDisplayKeyboard",
-        "displayKeyboardPillButton",
-        "Text('键盘')",
-        "name: 'keyboard'",
-        "收起悬浮键盘",
-        "展开悬浮键盘",
-        "this.keyboardPillButton()",
+        "HudActionId.FLOATING_KEYBOARD",
+        "return '悬浮键盘';",
+        "return 'keyboard';",
+        "打开悬浮键盘",
+        "键盘与触控板（无视频）",
+        "this.orderedPrimaryActions()",
     ):
         assert required in hud_src, f"DisplayHudOverlay.ets missing '{required}'"
-    assert hud_src.count("this.displayKeyboardPillButton()") == 2, (
-        "DisplayHudOverlay.ets must dock displayKeyboardPillButton() on both left and right sides"
+    assert hud_src.count("this.orderedPrimaryActions()") == 2, (
+        "DisplayHudOverlay.ets must dock orderedPrimaryActions() on both left and right sides"
     )
-    assert hud_src.count("this.keyboardPillButton()") == 2, (
-        "DisplayHudOverlay.ets must keep keyboardPillButton() on both left and right sides"
+    assert hud_src.count("this.mandatoryBadges()") == 2, (
+        "DisplayHudOverlay.ets must dock mandatoryBadges() on both left and right sides"
     )
-    dk_builder = hud_src.split("private displayKeyboardPillButton()", 1)[1].split("@Builder", 1)[0]
-    for gname in re.findall(r"name:\s*'([^']+)'", dk_builder):
-        assert gname in valid_glyphs, f"displayKeyboardPillButton uses unknown glyph '{gname}'"
+    for gname in re.findall(r"name:\s*'([^']+)'", hud_src):
+        assert gname in valid_glyphs, f"DisplayHudOverlay.ets uses unknown glyph '{gname}'"
 
     # 5. KeyboardPanel.ets supports translucentSurface and reactive resetToken
     kp_src = KEYBOARD_PANEL_ETS.read_text(encoding="utf-8")

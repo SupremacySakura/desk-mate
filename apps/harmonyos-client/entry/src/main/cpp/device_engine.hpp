@@ -162,6 +162,9 @@ private:
     void StopMicCaptureInternal();
     void PumpTimer();
     void DrainOrderedInputAndText();
+    void ResetReadinessStateLocked();
+    void NoteReadinessPacketReceived(std::uint32_t stream_id);
+    void UpdateSessionReadiness(const VideoDecoder::Stats &decoder_stats);
 
     mutable std::mutex mutex_;
     mutable std::mutex window_ref_mutex_;
@@ -193,6 +196,14 @@ private:
     std::string surface_id_;
     void *native_window_ = nullptr;
     bool surface_dirty_ = false;
+    std::atomic<std::uint32_t> surface_generation_{0};
+    std::uint32_t decoder_surface_generation_ = 0;
+    int readiness_work_mode_ = 0;
+    std::uint32_t readiness_stream_id_ = 0;
+    std::uint32_t readiness_surface_generation_ = 0;
+    bool readiness_packets_received_ = false;
+    std::uint8_t readiness_highest_stage_ = 0;
+    bool readiness_has_emitted_ = false;
     std::string lifecycle_ = "unknown";
     std::string last_error_;
     std::unique_ptr<protocol::DeviceSession> session_;

@@ -474,8 +474,16 @@ void VideoDecoder::output_loop() {
             queued_depth_.load(std::memory_order_relaxed);
         const std::int64_t target_ns = frame_pacer_.NextRenderTargetNs(
             now_ns, config_.frame_rate, config_.lan_mode, q_depth);
-        AMediaCodec_releaseOutputBufferAtTime(
-            codec_, static_cast<std::size_t>(output), target_ns);
+        counters_->decoded.fetch_add(1, std::memory_order_relaxed);
+        const media_status_t release_status =
+            AMediaCodec_releaseOutputBufferAtTime(
+                codec_, static_cast<std::size_t>(output), target_ns);
+        if (release_status != AMEDIA_OK) {
+          counters_->errors.fetch_add(1, std::memory_order_relaxed);
+          set_error("AMediaCodec_releaseOutputBufferAtTime failed: " +
+                    std::to_string(release_status));
+          continue;
+        }
         const std::uint64_t rendered =
             counters_->rendered.fetch_add(1, std::memory_order_relaxed) + 1;
         {
@@ -618,6 +626,7 @@ void VideoDecoder::output_loop() {
 VideoDecoder::Stats VideoDecoder::stats() const {
   Stats copy;
   copy.submitted = counters_->submitted.load(std::memory_order_relaxed);
+  copy.decoded = counters_->decoded.load(std::memory_order_relaxed);
   copy.rendered = counters_->rendered.load(std::memory_order_relaxed);
   copy.keyframes_rendered =
       counters_->keyframes_rendered.load(std::memory_order_relaxed);

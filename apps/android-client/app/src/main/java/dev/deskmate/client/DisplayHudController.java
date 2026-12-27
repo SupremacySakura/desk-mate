@@ -2,9 +2,11 @@ package dev.deskmate.client;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -16,18 +18,29 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * Full-screen display HUD mirroring HarmonyOS DisplayHudOverlay.ets:
+ * Full-screen display HUD mirroring HarmonyOS DisplayHudOverlay.ets (T30):
  * - Draggable toggle pill with 1:1 tracking, rubberband overscroll, momentum
  *   edge snap (left/right), and 3.5s idle dimming
- * - Expandable pills: 返回主页 / 横竖屏翻转 / 触控板
+ * - Streamlined 5-item default primary pills via MobileWorkspaceModel.HudBarModel:
+ *   返回 / 模式 / 旋转 / 悬浮键盘 / 更多
+ * - Inline "更多" popover/drawer with capability-filtered secondary actions,
+ *   visually separated 断开连接, and "自定义常用栏" / "恢复默认"
+ * - Mandatory unhideable safety badges (mic/mute, pen-only, fault retry)
  * - Top-right two-row telemetry capsule with incremental diff updates
  */
 final class DisplayHudController {
+    interface PrimaryBarListener {
+        void onPrimaryActionsChanged(List<MobileWorkspaceModel.HudActionId> actions);
+    }
+
     private static final long IDLE_DIM_DELAY_MS = 3500L;
     private static final float IDLE_DIM_OPACITY = 0.36f;
 
@@ -35,6 +48,7 @@ final class DisplayHudController {
     private final boolean isPhone;
     private final FrameLayout container;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final MobileWorkspaceModel.HudBarModel hudBarModel = new MobileWorkspaceModel.HudBarModel();
 
     private LinearLayout controlCluster;
     private FrameLayout hudToggleSlot;
@@ -42,14 +56,37 @@ final class DisplayHudController {
     private ImageView hudPenBadgeView;
     private View hudMicDotView;
     private TextView hudReturnBtn;
-    private TextView hudMirrorBtn;
+    private TextView hudModeBtn;
     private TextView hudRotateBtn;
-    private TextView hudKeyboardBtn;
     private TextView hudDisplayKeyboardBtn;
-    private TextView hudTelemetryBtn;
-    private TextView hudPenOnlyBtn;
-    private TextView hudMicBtn;
-    private TextView hudClipboardBtn;
+    private TextView hudMoreBtn;
+
+    private LinearLayout hudSafetyStrip;
+    private LinearLayout hudSafetyMicBadge;
+    private View hudSafetyMicDot;
+    private TextView hudSafetyMicText;
+    private LinearLayout hudSafetyPenBadge;
+    private LinearLayout hudSafetyRetryBadge;
+
+    private ScrollView hudMoreDrawer;
+    private LinearLayout hudMoreDrawerContent;
+    private boolean moreDrawerOpen;
+    private boolean customizeBarExpanded;
+
+    private Runnable onOpenModePickerCb;
+    private Runnable onSwitchToKeyboardCb;
+    private Runnable onToggleShowFpsCb;
+    private Runnable onToggleMirrorModeCb;
+    private Runnable onTogglePenOnlyModeCb;
+    private Runnable onToggleMicMuteCb;
+    private Runnable onSendClipboardCb;
+    private Runnable onOpenDiagnosticsCb;
+    private Runnable onReconnectCb;
+    private Runnable onDisconnectCb;
+    private PrimaryBarListener primaryBarListener;
+
+    private boolean faultPresent;
+    private String faultMessage = "";
 
     private LinearLayout hudMetricsPill;
     private View hudPillDot;
@@ -126,6 +163,39 @@ final class DisplayHudController {
         this.padBottomPx = dp(10f);
     }
 
+    void setSecondaryCallbacks(Runnable onOpenModePicker,
+                               Runnable onOpenDiagnostics,
+                               Runnable onReconnect,
+                               Runnable onDisconnect,
+                               PrimaryBarListener listener) {
+        this.onOpenModePickerCb = onOpenModePicker;
+        this.onOpenDiagnosticsCb = onOpenDiagnostics;
+        this.onReconnectCb = onReconnect;
+        this.onDisconnectCb = onDisconnect;
+        this.primaryBarListener = listener;
+        rebuildMoreDrawerContent();
+    }
+
+    void setSavedPrimaryActions(List<MobileWorkspaceModel.HudActionId> actions) {
+        if (actions == null || actions.isEmpty()) {
+            hudBarModel.resetDefaults();
+        } else {
+            hudBarModel.customizePrimaryBar(actions);
+        }
+        rebuildClusterOrder();
+        applyPrimaryActionVisibility();
+    }
+
+    void setFaultState(boolean faultPresent, String faultMessage) {
+        final String msg = faultMessage != null ? faultMessage : "";
+        if (this.faultPresent == faultPresent && this.faultMessage.equals(msg)) {
+            return;
+        }
+        this.faultPresent = faultPresent;
+        this.faultMessage = msg;
+        updateSafetyBadges();
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     void init(Runnable onReturnHome,
               Runnable onSwitchToKeyboard,
@@ -138,11 +208,19 @@ final class DisplayHudController {
               Runnable onSendClipboard,
               Runnable onToggleControls) {
         this.onToggleControlsCallback = onToggleControls;
+        this.onSwitchToKeyboardCb = onSwitchToKeyboard;
+        this.onToggleShowFpsCb = onToggleShowFps;
+        this.onToggleMirrorModeCb = onToggleMirrorMode;
+        this.onTogglePenOnlyModeCb = onTogglePenOnlyMode;
+        this.onToggleMicMuteCb = onToggleMicMute;
+        this.onSendClipboardCb = onSendClipboard;
         hudStateInitialized = false;
         positionInitialized = false;
         dockRight = false;
         isDragging = false;
         isIdleDimmed = false;
+        moreDrawerOpen = false;
+        customizeBarExpanded = false;
         handler.removeCallbacks(idleDimTask);
         container.removeAllViews();
 
@@ -155,7 +233,7 @@ final class DisplayHudController {
         metricsLp.rightMargin = padRightPx;
         container.addView(hudMetricsPill, metricsLp);
 
-        // 2. Draggable control cluster
+        // 2. Draggable control cluster (5 streamlined primary actions via HudBarModel)
         controlCluster = new LinearLayout(context);
         controlCluster.setOrientation(LinearLayout.HORIZONTAL);
         controlCluster.setGravity(Gravity.CENTER_VERTICAL);
@@ -197,59 +275,75 @@ final class DisplayHudController {
         hudMicDotView.setVisibility(View.GONE);
         hudToggleSlot.addView(hudMicDotView, micDotLp);
 
-        hudReturnBtn = makeActionPill("返回主页", R.drawable.ic_quiet_back, 18f, () -> {
+        hudReturnBtn = makeActionPill("返回", R.drawable.ic_quiet_back, 16f, () -> {
             wakeFromIdle();
+            setMoreDrawerOpen(false);
             onReturnHome.run();
         });
-        hudMirrorBtn = makeActionPill("镜像", R.drawable.ic_quiet_display, 15f, () -> {
+        hudReturnBtn.setContentDescription("返回首页（保持当前连接）");
+
+        hudModeBtn = makeActionPill("模式", R.drawable.ic_quiet_display, 15f, () -> {
             wakeFromIdle();
-            onToggleMirrorMode.run();
+            setMoreDrawerOpen(false);
+            if (onOpenModePickerCb != null) {
+                onOpenModePickerCb.run();
+            } else if (onToggleMirrorModeCb != null) {
+                onToggleMirrorModeCb.run();
+            }
         });
-        hudRotateBtn = makeActionPill("竖屏", R.drawable.ic_quiet_refresh, 15f, () -> {
+        hudModeBtn.setContentDescription("切换工作模式");
+
+        hudRotateBtn = makeActionPill("旋转", R.drawable.ic_quiet_refresh, 15f, () -> {
             wakeFromIdle();
             onToggleOrientation.run();
         });
-        hudKeyboardBtn = makeActionPill("触控板", R.drawable.ic_quiet_touch, 16f, () -> {
+
+        hudDisplayKeyboardBtn = makeActionPill("悬浮键盘", R.drawable.ic_quiet_keyboard, 15f, () -> {
             wakeFromIdle();
-            onSwitchToKeyboard.run();
-        });
-        hudDisplayKeyboardBtn = makeActionPill("键盘", R.drawable.ic_quiet_keyboard, 15f, () -> {
-            wakeFromIdle();
+            setMoreDrawerOpen(false);
             if (onToggleDisplayKeyboard != null) {
                 onToggleDisplayKeyboard.run();
             }
         });
-        hudTelemetryBtn = makeActionPill("性能显示", R.drawable.ic_quiet_performance, 15f, () -> {
-            wakeFromIdle();
-            if (onToggleShowFps != null) {
-                onToggleShowFps.run();
-            }
-        });
-        hudPenOnlyBtn = makeActionPill("仅笔防误触", R.drawable.ic_quiet_edit, 15f, () -> {
-            wakeFromIdle();
-            if (onTogglePenOnlyMode != null) {
-                onTogglePenOnlyMode.run();
-            }
-        });
-        hudMicBtn = makeActionPill("收音中", R.drawable.ic_quiet_display, 14f, () -> {
-            wakeFromIdle();
-            if (onToggleMicMute != null) {
-                onToggleMicMute.run();
-            }
-        });
-        hudMicBtn.setCompoundDrawablesWithIntrinsicBounds(null, null, null, null);
-        hudClipboardBtn = makeActionPill("剪贴板", R.drawable.ic_quiet_copy, 15f, () -> {
-            wakeFromIdle();
-            onSendClipboard.run();
-        });
+        hudDisplayKeyboardBtn.setContentDescription("展开悬浮键盘（保留当前画面）");
 
-        // Reserve unused parameter reference cleanly if null wasn't passed
+        hudMoreBtn = makeActionPill("更多", R.drawable.ic_quiet_more, 15f, () -> {
+            wakeFromIdle();
+            setMoreDrawerOpen(!moreDrawerOpen);
+        });
+        hudMoreBtn.setContentDescription("更多工具与自定义常用栏");
+
         hudToggleSlot.setLayoutParams(new LinearLayout.LayoutParams(pillPx, pillPx));
 
         rebuildClusterOrder();
         container.addView(controlCluster, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.START));
+
+        // 3. Mandatory unhideable safety badge strip (always visible regardless of collapse/customization)
+        hudSafetyStrip = buildSafetyStrip();
+        container.addView(hudSafetyStrip, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.START));
+
+        // 4. Inline "更多" popover/drawer
+        hudMoreDrawer = new ScrollView(context);
+        hudMoreDrawer.setVerticalScrollBarEnabled(false);
+        hudMoreDrawer.setVisibility(View.GONE);
+        hudMoreDrawer.setBackground(StudioDrawables.card(
+            context, 0xEC1B1A18, StudioDrawables.COLOR_HUD_BORDER, 16f, 0.9f));
+        hudMoreDrawer.setElevation(dp(8f));
+
+        hudMoreDrawerContent = new LinearLayout(context);
+        hudMoreDrawerContent.setOrientation(LinearLayout.VERTICAL);
+        hudMoreDrawerContent.setPadding(dp(10f), dp(10f), dp(10f), dp(10f));
+        hudMoreDrawer.addView(hudMoreDrawerContent, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final int drawerW = dp(isPhone ? 236f : 264f);
+        container.addView(hudMoreDrawer, new FrameLayout.LayoutParams(
+            drawerW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+
+        rebuildMoreDrawerContent();
 
         container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
             if ((r - l) != (or_ - ol) || (b - t) != (ob - ot)) {
@@ -299,9 +393,9 @@ final class DisplayHudController {
             UiIcons.tint(hudPenBadgeView, StudioDrawables.withAlpha(palette.accent, 0xD9));
         }
         styleDisplayKeyboardPill(lastHudDisplayKeyboardActive);
-        styleTelemetryPill(lastHudShowFps);
-        stylePenOnlyPill(lastHudPenOnlyMode);
-        styleMirrorPill(lastHudMirrorMode);
+        styleMorePill(moreDrawerOpen);
+        updateSafetyBadges();
+        rebuildMoreDrawerContent();
     }
 
     private static String transportShortLabel(String transport) {
@@ -401,31 +495,17 @@ final class DisplayHudController {
             }
         }
         if (!hudStateInitialized || isPortrait != lastHudPortrait) {
-            hudRotateBtn.setText(isPortrait ? "横屏" : "竖屏");
+            hudRotateBtn.setText(isPortrait ? "转横屏" : "转竖屏");
             hudRotateBtn.setContentDescription(isPortrait ? "切换为横屏副屏" : "切换为竖屏副屏");
         }
         if (!hudStateInitialized || isMirrorMode != lastHudMirrorMode || tp.accent != lastHudAccent) {
-            hudMirrorBtn.setText(isMirrorMode ? "扩展" : "镜像");
-            hudMirrorBtn.setContentDescription(isMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏");
-            styleMirrorPill(isMirrorMode);
+            if (hudModeBtn != null) {
+                hudModeBtn.setText(isMirrorMode ? "模式·镜像" : "模式");
+            }
         }
         if (!hudStateInitialized || displayKeyboardActive != lastHudDisplayKeyboardActive
             || tp.accent != lastHudAccent) {
             styleDisplayKeyboardPill(displayKeyboardActive);
-        }
-        if (!hudStateInitialized || showFps != lastHudShowFps || tp.accent != lastHudAccent) {
-            styleTelemetryPill(showFps);
-        }
-        if (!hudStateInitialized || penOnlyMode != lastHudPenOnlyMode || tp.accent != lastHudAccent) {
-            stylePenOnlyPill(penOnlyMode);
-        }
-        if (!hudStateInitialized || micActive != lastHudMicActive ||
-            micMuted != lastHudMicMuted) {
-            styleMicPill(micMuted);
-            if (hudMicDotView != null) {
-                hudMicDotView.setBackground(StudioDrawables.circleDot(
-                    micMuted ? 0xFF94A3B8 : 0xFF22C55E));
-            }
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
             penOnlyMode != lastHudPenOnlyMode) {
@@ -435,8 +515,10 @@ final class DisplayHudController {
             }
         }
         if (!hudStateInitialized || controlsExpanded != lastHudExpanded ||
-            micActive != lastHudMicActive) {
+            micActive != lastHudMicActive || micMuted != lastHudMicMuted) {
             if (hudMicDotView != null) {
+                hudMicDotView.setBackground(StudioDrawables.circleDot(
+                    micMuted ? 0xFF94A3B8 : 0xFF22C55E));
                 hudMicDotView.setVisibility(
                     (micActive && !controlsExpanded) ? View.VISIBLE : View.GONE);
             }
@@ -450,18 +532,22 @@ final class DisplayHudController {
             if (controlsExpanded) {
                 wakeFromIdle();
             } else {
+                setMoreDrawerOpen(false);
                 scheduleIdleDim();
             }
             final boolean animate = hudStateInitialized && UiModels.areAnimationsEnabled(context);
             final float targetRotation = chevronRotationAngle();
             hudToggleBtn.setContentDescription(controlsExpanded ? "收起显示工具栏" : "展开显示工具栏");
-            final View[] expandableBtns = new View[] {
-                hudReturnBtn, hudMirrorBtn, hudRotateBtn, hudKeyboardBtn,
-                hudDisplayKeyboardBtn, hudTelemetryBtn, hudPenOnlyBtn, hudMicBtn, hudClipboardBtn
+            final List<MobileWorkspaceModel.HudActionId> activePrimary = hudBarModel.primaryActions();
+            final MobileWorkspaceModel.HudActionId[] actionIds = new MobileWorkspaceModel.HudActionId[] {
+                MobileWorkspaceModel.HudActionId.RETURN_HOME,
+                MobileWorkspaceModel.HudActionId.WORK_MODE,
+                MobileWorkspaceModel.HudActionId.ROTATE,
+                MobileWorkspaceModel.HudActionId.FLOATING_KEYBOARD,
+                MobileWorkspaceModel.HudActionId.MORE
             };
-            final boolean[] btnAllowed = new boolean[] {
-                true, hostSupportsMirrorDisplay, !isMirrorMode, true,
-                true, true, true, micActive, hostSupportsClipboardSync
+            final View[] expandableBtns = new View[] {
+                hudReturnBtn, hudModeBtn, hudRotateBtn, hudDisplayKeyboardBtn, hudMoreBtn
             };
             if (animate) {
                 hudToggleBtn.animate().rotation(targetRotation)
@@ -470,7 +556,9 @@ final class DisplayHudController {
                     .start();
                 for (int idx = 0; idx < expandableBtns.length; idx++) {
                     final View btn = expandableBtns[idx];
-                    final boolean showBtn = controlsExpanded && btnAllowed[idx];
+                    final boolean allowed = activePrimary.contains(actionIds[idx])
+                        && (actionIds[idx] != MobileWorkspaceModel.HudActionId.ROTATE || !isMirrorMode);
+                    final boolean showBtn = controlsExpanded && allowed;
                     if (showBtn) {
                         btn.setVisibility(View.VISIBLE);
                         btn.setAlpha(0f);
@@ -499,10 +587,12 @@ final class DisplayHudController {
                 hudToggleBtn.setRotation(targetRotation);
                 for (int idx = 0; idx < expandableBtns.length; idx++) {
                     final View btn = expandableBtns[idx];
+                    final boolean allowed = activePrimary.contains(actionIds[idx])
+                        && (actionIds[idx] != MobileWorkspaceModel.HudActionId.ROTATE || !isMirrorMode);
                     btn.setAlpha(1f);
                     btn.setScaleX(1f);
                     btn.setScaleY(1f);
-                    btn.setVisibility((controlsExpanded && btnAllowed[idx]) ? View.VISIBLE : View.GONE);
+                    btn.setVisibility((controlsExpanded && allowed) ? View.VISIBLE : View.GONE);
                 }
             }
             controlCluster.post(this::applyClusterPosition);
@@ -589,6 +679,10 @@ final class DisplayHudController {
         lastHudRttText = rttText;
         lastHudDecodeText = decodeText;
         lastHudBatteryText = batteryText;
+        updateSafetyBadges();
+        if (moreDrawerOpen) {
+            rebuildMoreDrawerContent();
+        }
     }
 
     private boolean handleToggleTouch(MotionEvent event) {
@@ -721,55 +815,529 @@ final class DisplayHudController {
         }
         controlCluster.removeAllViews();
         final int gap = dp(8f);
+        final List<MobileWorkspaceModel.HudActionId> primary = hudBarModel.primaryActions();
+        final List<View> orderedViews = new ArrayList<>(primary.size());
+        for (int i = 0; i < primary.size(); i++) {
+            final View v = viewForAction(primary.get(i));
+            if (v != null) {
+                orderedViews.add(v);
+            }
+        }
         if (!dockRight) {
             controlCluster.addView(hudToggleSlot, withRightMargin(pillSizePx(), pillSizePx(), gap));
-            controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudDisplayKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudTelemetryBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), 0));
+            for (int i = 0; i < orderedViews.size(); i++) {
+                controlCluster.addView(orderedViews.get(i),
+                    withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(),
+                        i + 1 < orderedViews.size() ? gap : 0));
+            }
         } else {
-            controlCluster.addView(hudClipboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudMicBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudPenOnlyBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudTelemetryBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudDisplayKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudKeyboardBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudRotateBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudMirrorBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
-            controlCluster.addView(hudReturnBtn, withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            for (int i = orderedViews.size() - 1; i >= 0; i--) {
+                controlCluster.addView(orderedViews.get(i),
+                    withRightMargin(ViewGroup.LayoutParams.WRAP_CONTENT, pillSizePx(), gap));
+            }
             controlCluster.addView(hudToggleSlot, withRightMargin(pillSizePx(), pillSizePx(), 0));
         }
     }
 
-    private void styleMicPill(boolean muted) {
-        if (hudMicBtn == null) {
-            return;
+    private View viewForAction(MobileWorkspaceModel.HudActionId id) {
+        if (id == null) {
+            return null;
         }
-        final int bg = muted ? StudioDrawables.COLOR_HUD_BG : 0xBF123023;
-        final int border = muted ? StudioDrawables.COLOR_HUD_BORDER : 0x7022C55E;
-        final int textColor = muted ? StudioDrawables.COLOR_HUD_SECONDARY : 0xFF86EFAC;
-        hudMicBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
-        hudMicBtn.setTextColor(textColor);
-        hudMicBtn.setText(muted ? "● 麦已静音" : "● 收音中");
-        hudMicBtn.setContentDescription(muted ? "取消麦克风静音" : "静音麦克风");
+        switch (id) {
+            case RETURN_HOME:
+                return hudReturnBtn;
+            case WORK_MODE:
+                return hudModeBtn;
+            case ROTATE:
+                return hudRotateBtn;
+            case FLOATING_KEYBOARD:
+                return hudDisplayKeyboardBtn;
+            case MORE:
+                return hudMoreBtn;
+            default:
+                return null;
+        }
     }
 
-    private void styleMirrorPill(boolean active) {
-        if (hudMirrorBtn == null) {
+    private void applyPrimaryActionVisibility() {
+        final List<MobileWorkspaceModel.HudActionId> activePrimary = hudBarModel.primaryActions();
+        final MobileWorkspaceModel.HudActionId[] actionIds = new MobileWorkspaceModel.HudActionId[] {
+            MobileWorkspaceModel.HudActionId.RETURN_HOME,
+            MobileWorkspaceModel.HudActionId.WORK_MODE,
+            MobileWorkspaceModel.HudActionId.ROTATE,
+            MobileWorkspaceModel.HudActionId.FLOATING_KEYBOARD,
+            MobileWorkspaceModel.HudActionId.MORE
+        };
+        final View[] views = new View[] {
+            hudReturnBtn, hudModeBtn, hudRotateBtn, hudDisplayKeyboardBtn, hudMoreBtn
+        };
+        for (int i = 0; i < views.length; i++) {
+            if (views[i] == null) {
+                continue;
+            }
+            final boolean allowed = activePrimary.contains(actionIds[i])
+                && (actionIds[i] != MobileWorkspaceModel.HudActionId.ROTATE || !lastHudMirrorMode);
+            views[i].setVisibility((lastHudExpanded && allowed) ? View.VISIBLE : View.GONE);
+        }
+        if (controlCluster != null) {
+            controlCluster.post(this::applyClusterPosition);
+        }
+    }
+
+    private void setMoreDrawerOpen(boolean open) {
+        if (moreDrawerOpen == open && hudMoreDrawer != null) {
+            return;
+        }
+        moreDrawerOpen = open;
+        styleMorePill(open);
+        if (hudMoreDrawer == null) {
+            return;
+        }
+        if (open) {
+            rebuildMoreDrawerContent();
+            positionMoreDrawer();
+            hudMoreDrawer.setVisibility(View.VISIBLE);
+            if (UiModels.areAnimationsEnabled(context)) {
+                hudMoreDrawer.setAlpha(0f);
+                hudMoreDrawer.setScaleX(0.95f);
+                hudMoreDrawer.setScaleY(0.95f);
+                hudMoreDrawer.setPivotX(dockRight ? hudMoreDrawer.getWidth() : 0f);
+                hudMoreDrawer.setPivotY(0f);
+                hudMoreDrawer.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(180L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+            } else {
+                hudMoreDrawer.setAlpha(1f);
+                hudMoreDrawer.setScaleX(1f);
+                hudMoreDrawer.setScaleY(1f);
+            }
+        } else {
+            customizeBarExpanded = false;
+            if (UiModels.areAnimationsEnabled(context)) {
+                hudMoreDrawer.animate().alpha(0f).scaleX(0.95f).scaleY(0.95f)
+                    .setDuration(130L)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .withEndAction(() -> {
+                        if (!moreDrawerOpen) {
+                            hudMoreDrawer.setVisibility(View.GONE);
+                        }
+                    })
+                    .start();
+            } else {
+                hudMoreDrawer.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private LinearLayout buildSafetyStrip() {
+        final LinearLayout strip = new LinearLayout(context);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+
+        hudSafetyMicBadge = new LinearLayout(context);
+        hudSafetyMicBadge.setOrientation(LinearLayout.HORIZONTAL);
+        hudSafetyMicBadge.setGravity(Gravity.CENTER_VERTICAL);
+        hudSafetyMicBadge.setClickable(true);
+        hudSafetyMicBadge.setFocusable(true);
+        hudSafetyMicBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        hudSafetyMicBadge.setBackground(StudioDrawables.pill(
+            context, 0xCC123023, 0x8022C55E, 0.8f));
+        hudSafetyMicDot = new View(context);
+        hudSafetyMicDot.setBackground(StudioDrawables.circleDot(0xFF22C55E));
+        final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6.5f), dp(6.5f));
+        dLp.rightMargin = dp(5f);
+        hudSafetyMicBadge.addView(hudSafetyMicDot, dLp);
+        hudSafetyMicText = new TextView(context);
+        hudSafetyMicText.setText("收音中");
+        hudSafetyMicText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        hudSafetyMicText.setTypeface(Typeface.DEFAULT_BOLD);
+        hudSafetyMicText.setTextColor(0xFF86EFAC);
+        hudSafetyMicBadge.addView(hudSafetyMicText);
+        hudSafetyMicBadge.setOnClickListener(v -> {
+            if (onToggleMicMuteCb != null) onToggleMicMuteCb.run();
+        });
+        hudSafetyMicBadge.setVisibility(View.GONE);
+        strip.addView(hudSafetyMicBadge, withRightMargin(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(6f)));
+
+        hudSafetyPenBadge = new LinearLayout(context);
+        hudSafetyPenBadge.setOrientation(LinearLayout.HORIZONTAL);
+        hudSafetyPenBadge.setGravity(Gravity.CENTER_VERTICAL);
+        hudSafetyPenBadge.setClickable(true);
+        hudSafetyPenBadge.setFocusable(true);
+        hudSafetyPenBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        hudSafetyPenBadge.setBackground(StudioDrawables.pill(
+            context, StudioDrawables.COLOR_HUD_BG, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+        final ImageView penIv = UiIcons.decorativeImage(
+            context, R.drawable.ic_quiet_edit, StudioDrawables.COLOR_HUD_INK, 12f);
+        final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(12f), dp(12f));
+        pLp.rightMargin = dp(4f);
+        hudSafetyPenBadge.addView(penIv, pLp);
+        final TextView penTv = new TextView(context);
+        penTv.setText("仅笔");
+        penTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        penTv.setTypeface(Typeface.DEFAULT_BOLD);
+        penTv.setTextColor(StudioDrawables.COLOR_HUD_INK);
+        hudSafetyPenBadge.addView(penTv);
+        hudSafetyPenBadge.setOnClickListener(v -> {
+            if (onTogglePenOnlyModeCb != null) onTogglePenOnlyModeCb.run();
+        });
+        hudSafetyPenBadge.setVisibility(View.GONE);
+        strip.addView(hudSafetyPenBadge, withRightMargin(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(6f)));
+
+        hudSafetyRetryBadge = new LinearLayout(context);
+        hudSafetyRetryBadge.setOrientation(LinearLayout.HORIZONTAL);
+        hudSafetyRetryBadge.setGravity(Gravity.CENTER_VERTICAL);
+        hudSafetyRetryBadge.setClickable(true);
+        hudSafetyRetryBadge.setFocusable(true);
+        hudSafetyRetryBadge.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        hudSafetyRetryBadge.setBackground(StudioDrawables.pill(
+            context, 0xD9451A03, 0x99F59E0B, 0.8f));
+        final ImageView warnIv = UiIcons.decorativeImage(
+            context, R.drawable.ic_quiet_warning, 0xFFFCD34D, 12f);
+        final LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(dp(12f), dp(12f));
+        wLp.rightMargin = dp(4f);
+        hudSafetyRetryBadge.addView(warnIv, wLp);
+        final TextView retryTv = new TextView(context);
+        retryTv.setText("立即重试");
+        retryTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        retryTv.setTypeface(Typeface.DEFAULT_BOLD);
+        retryTv.setTextColor(0xFFFCD34D);
+        hudSafetyRetryBadge.addView(retryTv);
+        hudSafetyRetryBadge.setOnClickListener(v -> {
+            if (onReconnectCb != null) onReconnectCb.run();
+        });
+        hudSafetyRetryBadge.setVisibility(View.GONE);
+        strip.addView(hudSafetyRetryBadge, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return strip;
+    }
+
+    private void updateSafetyBadges() {
+        if (hudSafetyStrip == null) {
+            return;
+        }
+        final MobileWorkspaceModel.HudSafetyState safety =
+            new MobileWorkspaceModel.HudSafetyState(
+                lastHudMicActive, lastHudMicMuted, false, lastHudPenOnlyMode,
+                faultPresent, faultMessage);
+        final List<MobileWorkspaceModel.HudSafetyBadge> badges =
+            hudBarModel.visibleSafetyBadges(safety);
+
+        final boolean showMic = badges.contains(MobileWorkspaceModel.HudSafetyBadge.MIC_STATUS_AND_MUTE);
+        hudSafetyMicBadge.setVisibility(showMic ? View.VISIBLE : View.GONE);
+        if (showMic) {
+            hudSafetyMicBadge.setBackground(StudioDrawables.pill(
+                context,
+                lastHudMicMuted ? StudioDrawables.COLOR_HUD_BG : 0xCC123023,
+                lastHudMicMuted ? StudioDrawables.COLOR_HUD_BORDER : 0x8022C55E,
+                0.8f));
+            hudSafetyMicDot.setBackground(StudioDrawables.circleDot(
+                lastHudMicMuted ? 0xFF94A3B8 : 0xFF22C55E));
+            hudSafetyMicText.setText(lastHudMicMuted ? "麦已静音" : "收音中");
+            hudSafetyMicText.setTextColor(
+                lastHudMicMuted ? StudioDrawables.COLOR_HUD_SECONDARY : 0xFF86EFAC);
+        }
+
+        hudSafetyPenBadge.setVisibility(
+            badges.contains(MobileWorkspaceModel.HudSafetyBadge.PEN_PALM_REJECTION)
+                ? View.VISIBLE : View.GONE);
+        hudSafetyRetryBadge.setVisibility(
+            badges.contains(MobileWorkspaceModel.HudSafetyBadge.DIRECT_RETRY)
+                ? View.VISIBLE : View.GONE);
+        positionSafetyStrip();
+    }
+
+    private void rebuildMoreDrawerContent() {
+        if (hudMoreDrawerContent == null) {
+            return;
+        }
+        hudMoreDrawerContent.removeAllViews();
+        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
+
+        final TextView hdr = new TextView(context);
+        hdr.setText("更多工具");
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        hdr.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.setTextColor(StudioDrawables.COLOR_HUD_MUTED);
+        hdr.setPadding(dp(6f), dp(2f), dp(6f), dp(6f));
+        hudMoreDrawerContent.addView(hdr);
+
+        final MobileWorkspaceModel.HudCapabilities caps = new MobileWorkspaceModel.HudCapabilities(
+            false, false, false, false,
+            true, false,
+            lastHudMicActive, lastHudMicActive ? "" : "可在「音频与协同」或 Vibe 面板开启",
+            lastHudSupportsClipboard, lastHudSupportsClipboard ? "" : "",
+            true, true, true, true);
+        final List<MobileWorkspaceModel.HudMoreItem> items = hudBarModel.buildMoreDrawer(caps);
+
+        // Mirror / Extend toggle (when supported)
+        if (lastHudSupportsMirror) {
+            hudMoreDrawerContent.addView(makeDrawerRow(
+                lastHudMirrorMode ? "切换为扩展副屏" : "切换为镜像主屏",
+                R.drawable.ic_quiet_display,
+                StudioDrawables.COLOR_HUD_INK,
+                lastHudMirrorMode ? "当前：镜像主屏" : "当前：扩展副屏",
+                true, () -> {
+                    setMoreDrawerOpen(false);
+                    if (onToggleMirrorModeCb != null) onToggleMirrorModeCb.run();
+                }));
+        }
+
+        // Trackpad mode (explicitly distinct non-video mode from 悬浮键盘)
+        hudMoreDrawerContent.addView(makeDrawerRow(
+            "触控板模式",
+            R.drawable.ic_quiet_touch,
+            StudioDrawables.COLOR_HUD_INK,
+            "切至无视频键鼠操控（与悬浮键盘不同）",
+            true, () -> {
+                setMoreDrawerOpen(false);
+                if (onSwitchToKeyboardCb != null) onSwitchToKeyboardCb.run();
+            }));
+
+        for (int i = 0; i < items.size(); i++) {
+            final MobileWorkspaceModel.HudMoreItem item = items.get(i);
+            if ("pen_only_palm_rejection".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    lastHudPenOnlyMode ? "关闭仅笔防误触" : "开启仅笔防误触",
+                    R.drawable.ic_quiet_edit,
+                    lastHudPenOnlyMode ? tp.accent : StudioDrawables.COLOR_HUD_INK,
+                    lastHudPenOnlyMode ? "已启用手掌屏蔽" : "手写笔绘画时屏蔽手掌误触",
+                    true, () -> {
+                        if (onTogglePenOnlyModeCb != null) onTogglePenOnlyModeCb.run();
+                    }));
+            } else if ("mic".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    item.executable ? (lastHudMicMuted ? "取消麦克风静音" : "静音麦克风") : "麦克风",
+                    lastHudMicMuted ? R.drawable.ic_quiet_audio_off : R.drawable.ic_quiet_audio,
+                    item.executable ? StudioDrawables.COLOR_HUD_INK : StudioDrawables.COLOR_HUD_MUTED,
+                    item.executable ? (lastHudMicMuted ? "当前已静音" : "当前正在前台收音") : item.unlockHint,
+                    item.executable, () -> {
+                        if (item.executable && onToggleMicMuteCb != null) {
+                            onToggleMicMuteCb.run();
+                        }
+                    }));
+            } else if ("clipboard".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    "发送剪贴板至电脑",
+                    R.drawable.ic_quiet_copy,
+                    StudioDrawables.COLOR_HUD_INK,
+                    "",
+                    true, () -> {
+                        setMoreDrawerOpen(false);
+                        if (onSendClipboardCb != null) onSendClipboardCb.run();
+                    }));
+            } else if ("perf_overlay".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    lastHudShowFps ? "隐藏性能胶囊" : "显示性能胶囊",
+                    R.drawable.ic_quiet_performance,
+                    lastHudShowFps ? tp.accent : StudioDrawables.COLOR_HUD_INK,
+                    "帧率、码率、丢帧与解码耗时",
+                    true, () -> {
+                        if (onToggleShowFpsCb != null) onToggleShowFpsCb.run();
+                    }));
+            } else if ("connection_diagnostics".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    "连接诊断",
+                    R.drawable.ic_quiet_diagnostics,
+                    StudioDrawables.COLOR_HUD_INK,
+                    "",
+                    true, () -> {
+                        setMoreDrawerOpen(false);
+                        if (onOpenDiagnosticsCb != null) onOpenDiagnosticsCb.run();
+                    }));
+            } else if ("reconnect".equals(item.id)) {
+                hudMoreDrawerContent.addView(makeDrawerRow(
+                    "重新连接",
+                    R.drawable.ic_quiet_reconnect,
+                    StudioDrawables.COLOR_HUD_INK,
+                    "",
+                    true, () -> {
+                        setMoreDrawerOpen(false);
+                        if (onReconnectCb != null) onReconnectCb.run();
+                    }));
+            }
+        }
+
+        // Customize primary bar section
+        final View div1 = new View(context);
+        div1.setBackgroundColor(StudioDrawables.COLOR_HUD_DIVIDER);
+        final LinearLayout.LayoutParams d1Lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.8f)));
+        d1Lp.topMargin = dp(6f);
+        d1Lp.bottomMargin = dp(6f);
+        hudMoreDrawerContent.addView(div1, d1Lp);
+
+        hudMoreDrawerContent.addView(makeDrawerRow(
+            customizeBarExpanded ? "收起常用栏自定义" : "自定义常用栏",
+            R.drawable.ic_quiet_settings,
+            StudioDrawables.COLOR_HUD_INK,
+            "「更多」与安全状态徽章不可隐藏",
+            true, () -> {
+                customizeBarExpanded = !customizeBarExpanded;
+                rebuildMoreDrawerContent();
+            }));
+
+        if (customizeBarExpanded) {
+            final MobileWorkspaceModel.HudActionId[] customizable = new MobileWorkspaceModel.HudActionId[] {
+                MobileWorkspaceModel.HudActionId.RETURN_HOME,
+                MobileWorkspaceModel.HudActionId.WORK_MODE,
+                MobileWorkspaceModel.HudActionId.ROTATE,
+                MobileWorkspaceModel.HudActionId.FLOATING_KEYBOARD
+            };
+            final List<MobileWorkspaceModel.HudActionId> current = hudBarModel.primaryActions();
+            for (int i = 0; i < customizable.length; i++) {
+                final MobileWorkspaceModel.HudActionId action = customizable[i];
+                final boolean enabled = current.contains(action);
+                hudMoreDrawerContent.addView(makeCustomizeChipRow(action, enabled, tp));
+            }
+            final TextView resetBtn = new TextView(context);
+            resetBtn.setText("恢复默认");
+            resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            resetBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            resetBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
+            resetBtn.setGravity(Gravity.CENTER);
+            resetBtn.setPadding(0, dp(7f), 0, dp(7f));
+            resetBtn.setBackground(StudioDrawables.pill(
+                context, 0x26FFFFFF, StudioDrawables.COLOR_HUD_BORDER, 0.8f));
+            UiModels.attachPressScale(resetBtn);
+            resetBtn.setOnClickListener(v -> {
+                hudBarModel.resetDefaults();
+                rebuildClusterOrder();
+                applyPrimaryActionVisibility();
+                if (primaryBarListener != null) {
+                    primaryBarListener.onPrimaryActionsChanged(hudBarModel.primaryActions());
+                }
+                rebuildMoreDrawerContent();
+            });
+            final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.topMargin = dp(4f);
+            hudMoreDrawerContent.addView(resetBtn, rLp);
+        }
+
+        // Visually separated dangerous Disconnect action (distinct from 返回!)
+        final View div2 = new View(context);
+        div2.setBackgroundColor(StudioDrawables.COLOR_HUD_DIVIDER);
+        final LinearLayout.LayoutParams d2Lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.8f)));
+        d2Lp.topMargin = dp(6f);
+        d2Lp.bottomMargin = dp(6f);
+        hudMoreDrawerContent.addView(div2, d2Lp);
+
+        hudMoreDrawerContent.addView(makeDrawerRow(
+            "断开连接",
+            R.drawable.ic_quiet_power,
+            0xFFF87171,
+            "结束当前主机连接并返回首页",
+            true, () -> {
+                setMoreDrawerOpen(false);
+                if (onDisconnectCb != null) onDisconnectCb.run();
+            }));
+    }
+
+    private View makeDrawerRow(String title,
+                               int iconRes,
+                               int fgColor,
+                               String subtitle,
+                               boolean clickable,
+                               Runnable onClick) {
+        final LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8f), dp(8f), dp(8f), dp(8f));
+        row.setBackground(StudioDrawables.card(context, Color.TRANSPARENT, Color.TRANSPARENT, 10f, 0f));
+
+        final ImageView iv = UiIcons.decorativeImage(context, iconRes, fgColor, 15f);
+        final LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(15f), dp(15f));
+        iLp.rightMargin = dp(9f);
+        row.addView(iv, iLp);
+
+        final LinearLayout col = new LinearLayout(context);
+        col.setOrientation(LinearLayout.VERTICAL);
+        final TextView tv = new TextView(context);
+        tv.setText(title);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(fgColor);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(tv);
+        if (!TextUtils.isEmpty(subtitle)) {
+            final TextView sub = new TextView(context);
+            sub.setText(subtitle);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            sub.setTextColor(StudioDrawables.COLOR_HUD_MUTED);
+            sub.setMaxLines(2);
+            col.addView(sub);
+        }
+        row.addView(col, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (clickable) {
+            row.setClickable(true);
+            row.setFocusable(true);
+            UiModels.attachPressScale(row);
+            row.setOnClickListener(v -> onClick.run());
+        }
+        return row;
+    }
+
+    private View makeCustomizeChipRow(MobileWorkspaceModel.HudActionId action,
+                                      boolean checked,
+                                      StudioDrawables.Palette tp) {
+        final LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
+
+        final TextView tv = new TextView(context);
+        tv.setText(action.title);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTextColor(checked ? StudioDrawables.COLOR_HUD_INK : StudioDrawables.COLOR_HUD_MUTED);
+        row.addView(tv, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final ImageView check = UiIcons.decorativeImage(
+            context, R.drawable.ic_quiet_check,
+            checked ? tp.accent : StudioDrawables.COLOR_HUD_MUTED, 14f);
+        check.setAlpha(checked ? 1f : 0.25f);
+        row.addView(check, new LinearLayout.LayoutParams(dp(14f), dp(14f)));
+
+        row.setOnClickListener(v -> {
+            final List<MobileWorkspaceModel.HudActionId> next =
+                new ArrayList<>(hudBarModel.primaryActions());
+            if (checked) {
+                next.remove(action);
+            } else if (!next.contains(action)) {
+                next.add(action);
+            }
+            hudBarModel.customizePrimaryBar(next);
+            rebuildClusterOrder();
+            applyPrimaryActionVisibility();
+            if (primaryBarListener != null) {
+                primaryBarListener.onPrimaryActionsChanged(hudBarModel.primaryActions());
+            }
+            rebuildMoreDrawerContent();
+        });
+        return row;
+    }
+
+    private void styleMorePill(boolean active) {
+        if (hudMoreBtn == null) {
             return;
         }
         final StudioDrawables.Palette tp = StudioDrawables.palette(context);
-        final int bg = active ? StudioDrawables.withAlpha(tp.accent, 0x33) : StudioDrawables.COLOR_HUD_BG;
+        final int bg = active ? tp.accent : StudioDrawables.COLOR_HUD_BG;
         final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
-        final int iconColor = active ? tp.accent : StudioDrawables.COLOR_HUD_INK;
-        hudMirrorBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
-        hudMirrorBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
-        UiIcons.setLeadingCompoundIcon(hudMirrorBtn, R.drawable.ic_quiet_display, iconColor, 15f, 5f);
+        final int fg = active ? tp.accentFg : StudioDrawables.COLOR_HUD_INK;
+        hudMoreBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
+        hudMoreBtn.setTextColor(fg);
+        UiIcons.setLeadingCompoundIcon(hudMoreBtn, R.drawable.ic_quiet_more, fg, 15f, 5f);
     }
 
     private void styleDisplayKeyboardPill(boolean active) {
@@ -782,37 +1350,8 @@ final class DisplayHudController {
         final int fg = active ? tp.accentFg : StudioDrawables.COLOR_HUD_INK;
         hudDisplayKeyboardBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
         hudDisplayKeyboardBtn.setTextColor(fg);
-        hudDisplayKeyboardBtn.setContentDescription(active ? "收起悬浮键盘" : "展开悬浮键盘");
+        hudDisplayKeyboardBtn.setContentDescription(active ? "收起悬浮键盘" : "展开悬浮键盘（保留当前画面）");
         UiIcons.setLeadingCompoundIcon(hudDisplayKeyboardBtn, R.drawable.ic_quiet_keyboard, fg, 15f, 5f);
-    }
-
-    private void styleTelemetryPill(boolean active) {
-        if (hudTelemetryBtn == null) {
-            return;
-        }
-        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
-        final int bg = active ? StudioDrawables.withAlpha(tp.accent, 0x33) : StudioDrawables.COLOR_HUD_BG;
-        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
-        final int iconColor = active ? tp.accent : StudioDrawables.COLOR_HUD_INK;
-        hudTelemetryBtn.setText(active ? "隐藏性能" : "性能显示");
-        hudTelemetryBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
-        hudTelemetryBtn.setTextColor(StudioDrawables.COLOR_HUD_INK);
-        hudTelemetryBtn.setContentDescription(active ? "隐藏性能显示" : "开启性能显示");
-        UiIcons.setLeadingCompoundIcon(hudTelemetryBtn, R.drawable.ic_quiet_performance, iconColor, 15f, 5f);
-    }
-
-    private void stylePenOnlyPill(boolean active) {
-        if (hudPenOnlyBtn == null) {
-            return;
-        }
-        final StudioDrawables.Palette tp = StudioDrawables.palette(context);
-        final int bg = active ? tp.accent : StudioDrawables.COLOR_HUD_BG;
-        final int border = active ? tp.accent : StudioDrawables.COLOR_HUD_BORDER;
-        final int fg = active ? tp.accentFg : StudioDrawables.COLOR_HUD_INK;
-        hudPenOnlyBtn.setBackground(StudioDrawables.pill(context, bg, border, 0.8f));
-        hudPenOnlyBtn.setTextColor(fg);
-        hudPenOnlyBtn.setContentDescription(active ? "关闭仅笔防误触" : "开启仅笔防误触");
-        UiIcons.setLeadingCompoundIcon(hudPenOnlyBtn, R.drawable.ic_quiet_edit, fg, 15f, 5f);
     }
 
     private LinearLayout.LayoutParams withRightMargin(int w, int h, int marginPx) {
@@ -835,6 +1374,44 @@ final class DisplayHudController {
         }
         controlCluster.setTranslationX(targetTranslationX());
         controlCluster.setTranslationY(hudY);
+        positionSafetyStrip();
+        if (moreDrawerOpen) {
+            positionMoreDrawer();
+        }
+    }
+
+    private void positionSafetyStrip() {
+        if (hudSafetyStrip == null) {
+            return;
+        }
+        final int containerW = container.getWidth();
+        final float sy = hudY + pillSizePx() + dp(6f);
+        final float sx;
+        if (dockRight && containerW > 0) {
+            final int sw = hudSafetyStrip.getWidth();
+            sx = Math.max(padLeftPx, containerW - padRightPx - sw);
+        } else {
+            sx = padLeftPx;
+        }
+        hudSafetyStrip.setTranslationX(sx);
+        hudSafetyStrip.setTranslationY(sy);
+    }
+
+    private void positionMoreDrawer() {
+        if (hudMoreDrawer == null) {
+            return;
+        }
+        final int containerW = container.getWidth();
+        final int containerH = container.getHeight();
+        final int drawerW = dp(isPhone ? 236f : 264f);
+        final float dy = Math.min(
+            Math.max(padTopPx, containerH - padBottomPx - dp(120f)),
+            hudY + pillSizePx() + dp(8f));
+        final float dx = dockRight && containerW > 0
+            ? Math.max(padLeftPx, containerW - padRightPx - drawerW)
+            : padLeftPx;
+        hudMoreDrawer.setTranslationX(dx);
+        hudMoreDrawer.setTranslationY(dy);
     }
 
     private void reclampDockedPosition() {

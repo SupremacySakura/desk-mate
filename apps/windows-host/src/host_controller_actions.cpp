@@ -684,8 +684,7 @@ void HostController::set_window_snapback_enabled(bool enabled) {
 }
 
 void HostController::set_idle_fps_policy(bool enabled, int idle_fps) {
-  const int normalized =
-      !enabled ? 0 : (idle_fps < 0 ? -1 : std::clamp(idle_fps, 1, 120));
+  const int normalized = normalize_idle_fps_value(enabled, idle_fps);
   std::lock_guard lock(mutex_);
   idle_fps_policy_enabled_.store(enabled, std::memory_order_release);
   idle_fps_.store(normalized, std::memory_order_release);
@@ -1809,6 +1808,271 @@ void HostController::set_link_quality_preset(
     }
     wake_channel(ch);
   }
+}
+
+void HostController::apply_effective_performance_preset_locked(
+    const std::shared_ptr<LinkChannel>& ch, bool trigger_sync) {
+  if (ch == nullptr) {
+    return;
+  }
+  const std::string effective =
+      ch->performance_preset_override.value_or(global_performance_preset_);
+  const auto spec = performance_preset_spec(effective);
+  if (!spec.has_value()) {
+    return;
+  }
+  const bool quality_changed = !ch->quality_override.has_value() ||
+                               *ch->quality_override != spec->quality_preset;
+  ch->quality_override = spec->quality_preset;
+  if (ch->capture != nullptr && spec->updates_idle_policy) {
+    ch->capture->set_idle_fps_policy(spec->idle_fps_enabled, spec->idle_fps);
+  }
+  if (trigger_sync && quality_changed) {
+    ch->capture_dirty.store(true, std::memory_order_release);
+  }
+}
+
+void HostController::rebalance_priority_bitrate_budgets() {
+  struct TargetUpdate {
+    std::shared_ptr<LinkChannel> ch;
+    std::uint32_t kbps;
+    double weight;
+  };
+  std::vector<TargetUpdate> updates;
+  {
+    std::lock_guard lock(mutex_);
+    // Compute relative weights strictly across active video sessions.
+    // Non-video sessions (KeyboardTrackpad, DrawingTablet, InputShare,
+    // video-disabled, LAN-silenced) consume 0 video quota.
+    struct ActiveVideoEntry {
+      std::shared_ptr<LinkChannel> ch;
+      double weight;
+      std::uint32_t base_kbps;
+    };
+    std::vector<ActiveVideoEntry> video_entries;
+    double weight_sum = 0.0;
+    for (const auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch == nullptr || ch->session == nullptr || ch->capture == nullptr) {
+        continue;
+      }
+      if (!video_enabled_.load(std::memory_order_acquire) ||
+          !ch->video_enabled.load(std::memory_order_acquire) ||
+          ch->session->is_lan_silenced()) {
+        continue;
+      }
+      const auto mode = ch->session->work_mode();
+      const bool is_video =
+          (mode == deskmate::protocol::WorkMode::ExtendedDisplay ||
+           mode == deskmate::protocol::WorkMode::MirrorDisplay);
+      if (!is_video) {
+        continue;
+      }
+      const double w = priority_tier_weight(ch->priority_tier);
+      const auto prof = ch->session->negotiated_profile();
+      const int width = prof.has_value() ? prof->resolution.width : options_.width;
+      const int height = prof.has_value() ? prof->resolution.height : options_.height;
+      const int fps =
+          prof.has_value()
+              ? std::max(1, static_cast<int>(std::lround(
+                                deskmate::protocol::decode_refresh_hz(
+                                    prof->resolution.refresh_hz))))
+              : std::max(1, static_cast<int>(options_.refresh_hz));
+      const bool hevc =
+          prof.has_value()
+              ? (prof->encoder == deskmate::protocol::VideoEncoder::Hevc)
+              : options_.hevc;
+      const auto sq = ch->session->stream_quality();
+      const std::string effective_preset =
+          ch->performance_preset_override.value_or(global_performance_preset_);
+      const auto spec = performance_preset_spec(effective_preset);
+      const auto qpreset =
+          spec.has_value() ? spec->quality_preset
+                           : ch->quality_override.value_or(sq.preset);
+      const double preset_scale = spec.has_value() ? spec->bitrate_scale : 1.0;
+      std::uint32_t base_bps = compute_target_bitrate_bps(
+          width, height, fps, hevc, qpreset, sq.max_bitrate_mbps,
+          ch->session->is_usb_high_speed_or_slower());
+      if (ch->is_lan) {
+        const std::uint32_t lan_kbps =
+            ch->session->lan_metrics().target_bitrate_kbps;
+        if (lan_kbps > 0) {
+          base_bps = lan_kbps * 1000U;
+        }
+      }
+      const std::uint32_t scaled_kbps = static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(
+              std::llround(static_cast<double>(base_bps) * preset_scale / 1000.0),
+              4000LL, 120000LL));
+      weight_sum += w;
+      video_entries.push_back(ActiveVideoEntry{ch, w, scaled_kbps});
+    }
+    if (video_entries.empty() || weight_sum <= 0.0) {
+      return;
+    }
+    const double count = static_cast<double>(video_entries.size());
+    for (const auto& entry : video_entries) {
+      // Normalized relative share keeps single-session links at 1.0x and
+      // gives prioritized > auto > non-starving background under multi-device.
+      const double rel_share =
+          (video_entries.size() == 1U)
+              ? 1.0
+              : std::clamp((entry.weight * count) / weight_sum, 0.45, 1.8);
+      const std::uint32_t final_kbps = static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(
+              std::llround(static_cast<double>(entry.base_kbps) * rel_share),
+              4000LL, 120000LL));
+      entry.ch->last_applied_priority_weight = rel_share;
+      entry.ch->last_applied_abr_bitrate_kbps = final_kbps;
+      updates.push_back(TargetUpdate{entry.ch, final_kbps, rel_share});
+    }
+  }
+  for (const auto& u : updates) {
+    std::lock_guard lock(mutex_);
+    if (u.ch->capture != nullptr) {
+      u.ch->capture->set_dynamic_bitrate_kbps(u.kbps);
+    }
+  }
+}
+
+bool HostController::set_global_performance_preset(
+    const std::string& preset_id) {
+  const auto normalized = normalize_performance_preset_id(preset_id);
+  if (!normalized.has_value()) {
+    return false;
+  }
+  std::vector<std::shared_ptr<LinkChannel>> to_sync;
+  {
+    std::lock_guard lock(mutex_);
+    global_performance_preset_ = *normalized;
+    store_.prefs().performance_preset = *normalized;
+    if (const auto spec = performance_preset_spec(*normalized);
+        spec.has_value() && spec->updates_idle_policy) {
+      const int norm_idle =
+          normalize_idle_fps_value(spec->idle_fps_enabled, spec->idle_fps);
+      idle_fps_policy_enabled_.store(spec->idle_fps_enabled,
+                                     std::memory_order_release);
+      idle_fps_.store(norm_idle, std::memory_order_release);
+      store_.prefs().idle_fps_policy_enabled = spec->idle_fps_enabled;
+      store_.prefs().idle_fps = norm_idle;
+      if (dry_run_capture_ != nullptr) {
+        dry_run_capture_->set_idle_fps_policy(spec->idle_fps_enabled, norm_idle);
+      }
+    }
+    store_.save();
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch == nullptr || ch->performance_preset_override.has_value()) {
+        // Never override an explicit per-device preset override.
+        continue;
+      }
+      apply_effective_performance_preset_locked(ch, true);
+      if (ch->capture_dirty.load(std::memory_order_acquire)) {
+        to_sync.push_back(ch);
+      }
+    }
+  }
+  for (const auto& ch : to_sync) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+  rebalance_priority_bitrate_budgets();
+  return true;
+}
+
+bool HostController::set_device_performance_preset(
+    const std::string& device_id, std::uint64_t link_id,
+    const std::optional<std::string>& preset_id) {
+  std::optional<std::string> normalized;
+  if (preset_id.has_value() && !preset_id->empty()) {
+    normalized = normalize_performance_preset_id(*preset_id);
+    if (!normalized.has_value()) {
+      return false;
+    }
+  }
+  std::vector<std::shared_ptr<LinkChannel>> to_sync;
+  {
+    std::lock_guard lock(mutex_);
+    std::string persist_id = device_id;
+    std::string persist_serial;
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch == nullptr) {
+        continue;
+      }
+      const bool match = (link_id != 0 && ch->link_id == link_id) ||
+                         (!device_id.empty() && ch->device_id == device_id);
+      if (!match) {
+        continue;
+      }
+      if (persist_id.empty()) {
+        persist_id = ch->device_id;
+      }
+      if (persist_serial.empty()) {
+        persist_serial = ch->identity.serial;
+      }
+      ch->performance_preset_override = normalized;
+      // Applies the override, or reverts to the global preset when cleared.
+      apply_effective_performance_preset_locked(ch, true);
+      if (ch->capture_dirty.load(std::memory_order_acquire)) {
+        to_sync.push_back(ch);
+      }
+    }
+    if (!persist_id.empty()) {
+      store_.set_performance_preset(persist_id, normalized, persist_serial);
+    }
+  }
+  for (const auto& ch : to_sync) {
+    request_capture_sync(ch, true);
+    {
+      std::lock_guard wlock(ch->wake_mutex);
+      ch->wakeup = true;
+    }
+    wake_channel(ch);
+  }
+  rebalance_priority_bitrate_budgets();
+  return true;
+}
+
+bool HostController::set_device_priority_tier(const std::string& device_id,
+                                              std::uint64_t link_id,
+                                              const std::string& priority_id) {
+  const auto normalized = normalize_priority_tier_id(priority_id);
+  if (!normalized.has_value()) {
+    return false;
+  }
+  {
+    std::lock_guard lock(mutex_);
+    std::string persist_id = device_id;
+    std::string persist_serial;
+    for (auto& [id, ch] : channels_) {
+      (void)id;
+      if (ch == nullptr) {
+        continue;
+      }
+      const bool match = (link_id != 0 && ch->link_id == link_id) ||
+                         (!device_id.empty() && ch->device_id == device_id);
+      if (!match) {
+        continue;
+      }
+      if (persist_id.empty()) {
+        persist_id = ch->device_id;
+      }
+      if (persist_serial.empty()) {
+        persist_serial = ch->identity.serial;
+      }
+      ch->priority_tier = *normalized;
+    }
+    if (!persist_id.empty()) {
+      store_.set_priority_tier(persist_id, *normalized, persist_serial);
+    }
+  }
+  rebalance_priority_bitrate_budgets();
+  return true;
 }
 
 void HostController::set_ui_theme_mode(const std::string& mode) {

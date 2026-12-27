@@ -1,6 +1,13 @@
 use crate::config::ConfigV2;
-use crate::perf::PerfRingBuffer;
-use crate::preferences::{classify_device_identity, InputShareAuthorizationStore};
+use crate::perf::{PerfRingBuffer, PerfSample};
+use crate::preferences::{
+    classify_device_identity, DevicePriorityTier, InputShareAuthorizationStore,
+    PerformancePreferencePreset, PreferenceResolver, ResolvedPreference,
+};
+use crate::report::{
+    build_redacted_report, build_report_input_from_app_state, export_report_atomic, ExportFormat,
+    RedactedReportBundle, RedactedReportInput,
+};
 use crate::settings::{
     DisplayPosition, DisplayScalePreset, IdleFrameRatePolicy, MultiFingerGestureMode, NavMode,
     SettingsSection, TouchInputMode, UsbNetRoutingMode,
@@ -14,9 +21,16 @@ use deskmate_desktop_core::capability::{
     TransportKind as CoreTransportKind,
 };
 use deskmate_desktop_core::input_focus::{FocusTransitionEffect, InputFocusCoordinator};
-use deskmate_desktop_core::readiness::{
-    ConnectionPhase, DeviceReadinessTracker, ReadinessReceipt, ReceiptOutcome,
+use deskmate_desktop_core::multi_device_scheduler::{
+    DeviceAllocation, DevicePriority, HostResourceEnvelope, MultiDeviceResourceAllocator,
+    ScheduledSessionInput,
 };
+use deskmate_desktop_core::perf_policy::ThermalPressure;
+use deskmate_desktop_core::readiness::{
+    ConnectionPhase, DeviceReadinessTracker, ReadinessReceipt, ReceiptOutcome, WorkMode,
+};
+use deskmate_desktop_core::recovery::{build_guided_fix_plan, BlockerKind, GuidedFixPlan, RecoveryTier};
+use deskmate_desktop_core::transport::{transport_label, TransportSwitchTransaction};
 
 /// Backwards-compatible alias for earlier Phase 0 imports.
 pub type ThemeMode = AppearanceMode;
@@ -287,6 +301,17 @@ pub struct AppState {
     pub add_device_tab: crate::onboarding::AddDeviceTab,
     pub download_platform: crate::onboarding::MobileDownloadPlatform,
     pub first_extension_hint_dismissed: bool,
+
+    // v2.5.0: Performance preset, power/thermal, multi-device scheduling, redacted report
+    pub performance_preset: PerformancePreferencePreset,
+    pub low_battery_auto_saver_consent: bool,
+    pub host_battery_percent: Option<u8>,
+    pub host_is_charging: Option<bool>,
+    pub host_thermal_pressure: String,
+    pub redacted_report_preview: Option<String>,
+    pub redacted_report_bundle: Option<RedactedReportBundle>,
+    pub device_priorities: std::collections::HashMap<String, DevicePriorityTier>,
+    pub device_preset_overrides: std::collections::HashMap<String, PerformancePreferencePreset>,
 }
 
 impl AppState {
@@ -311,6 +336,8 @@ impl AppState {
             perf_mini_mode: cfg.floating_panel.mini_mode,
             perf_pinned: cfg.floating_panel.pinned,
             perf_details_expanded: cfg.floating_panel.details_expanded,
+            performance_preset: cfg.preferences.performance_preset,
+            low_battery_auto_saver_consent: cfg.preferences.low_battery_auto_saver_consent,
             config: cfg,
             topology,
             nav_mode: NavMode::Devices,
@@ -409,6 +436,13 @@ impl AppState {
             add_device_tab: crate::onboarding::AddDeviceTab::Pairing,
             download_platform: crate::onboarding::MobileDownloadPlatform::Android,
             first_extension_hint_dismissed: false,
+            host_battery_percent: None,
+            host_is_charging: None,
+            host_thermal_pressure: "unknown".to_string(),
+            redacted_report_preview: None,
+            redacted_report_bundle: None,
+            device_priorities: std::collections::HashMap::new(),
+            device_preset_overrides: std::collections::HashMap::new(),
         }
     }
 
@@ -574,6 +608,20 @@ impl AppState {
         st.perf_mini_mode = cfg.floating_panel.mini_mode;
         st.perf_pinned = cfg.floating_panel.pinned;
         st.perf_details_expanded = cfg.floating_panel.details_expanded;
+        st.performance_preset = cfg.preferences.performance_preset;
+        st.low_battery_auto_saver_consent = cfg.preferences.low_battery_auto_saver_consent;
+        if let Some(policy) = IdleFrameRatePolicy::from_config_mode(&cfg.preferences.idle_fps_mode)
+        {
+            st.idle_fps_policy = policy;
+        }
+        for pd in &cfg.paired_devices {
+            if let Some(tier) = pd.preferred_priority_tier {
+                st.device_priorities.insert(pd.id.clone(), tier);
+            }
+            if let Some(preset) = pd.preferred_performance_preset {
+                st.device_preset_overrides.insert(pd.id.clone(), preset);
+            }
+        }
         st.config = cfg;
         st
     }
@@ -704,6 +752,12 @@ impl AppState {
                 } else {
                     format!("link-{}", sess.link_id)
                 };
+                if let Some(tier) = parse_priority_tier_str(&sess.priority_tier) {
+                    self.device_priorities.insert(id.clone(), tier);
+                }
+                if let Some(preset) = parse_performance_preset_str(&sess.performance_preset) {
+                    self.device_preset_overrides.insert(id.clone(), preset);
+                }
                 active_ids.insert(id.clone());
                 let transport = if sess.is_lan {
                     DeviceTransport::LanWifi
@@ -1080,6 +1134,15 @@ impl AppState {
         }
         if !snap.capture_and_input.idle_fps_policy.enabled {
             self.idle_fps_policy = IdleFrameRatePolicy::Off;
+        } else if snap
+            .capture_and_input
+            .idle_fps_policy
+            .mode
+            .trim()
+            .eq_ignore_ascii_case("auto")
+            || snap.capture_and_input.idle_fps_policy.idle_fps == -2
+        {
+            self.idle_fps_policy = IdleFrameRatePolicy::Auto;
         } else if snap.capture_and_input.idle_fps_policy.idle_fps < 0 {
             self.idle_fps_policy = IdleFrameRatePolicy::MatchTarget;
         } else if snap.capture_and_input.idle_fps_policy.idle_fps > 0 {
@@ -1183,12 +1246,19 @@ impl AppState {
             self.recent_logs = snap.recent_logs.clone();
         }
 
-        // Re-evaluate capability matrices after permissions, drivers, and hardware flags settle.
+        self.host_battery_percent = snap.power_thermal.battery_percent;
+        self.host_is_charging = snap.power_thermal.is_charging;
+        if !snap.power_thermal.thermal_pressure.trim().is_empty() {
+            self.host_thermal_pressure = snap.power_thermal.thermal_pressure.trim().to_ascii_lowercase();
+        }
+
+        // Re-evaluate capability matrices and ingest real staged perf counters.
         if is_real {
             let device_ids: Vec<String> = self.devices.iter().map(|d| d.id.clone()).collect();
             for dev_id in device_ids {
                 self.evaluate_capabilities_for_device(&dev_id);
             }
+            self.push_real_staged_perf_from_snapshot(snap);
         }
     }
 
@@ -1277,6 +1347,13 @@ impl AppState {
         self.config.floating_panel.mini_mode = self.perf_mini_mode;
         self.config.floating_panel.pinned = self.perf_pinned;
         self.config.floating_panel.details_expanded = self.perf_details_expanded;
+        self.config.preferences.performance_preset = self.performance_preset;
+        self.config.preferences.low_battery_auto_saver_consent = self.low_battery_auto_saver_consent;
+        self.config.preferences.idle_fps_mode = self.idle_fps_policy.config_mode();
+        for pd in &mut self.config.paired_devices {
+            pd.preferred_priority_tier = self.device_priorities.get(&pd.id).copied();
+            pd.preferred_performance_preset = self.device_preset_overrides.get(&pd.id).copied();
+        }
     }
 
     pub fn perf_panel_size(&self) -> (f32, f32) {
@@ -1861,6 +1938,446 @@ impl AppState {
             self.perf_buffer.clear();
         }
         focus_effects
+    }
+
+    // -----------------------------------------------------------------------
+    // v2.5.0 Wired Engines (perf_policy, multi_device_scheduler, recovery,
+    // transport, preferences, report)
+    // -----------------------------------------------------------------------
+
+    pub fn thermal_pressure(&self) -> ThermalPressure {
+        match self.host_thermal_pressure.trim().to_ascii_lowercase().as_str() {
+            "nominal" => ThermalPressure::Nominal,
+            "fair" => ThermalPressure::Fair,
+            "serious" => ThermalPressure::Serious,
+            "critical" => ThermalPressure::Critical,
+            _ => ThermalPressure::Unknown,
+        }
+    }
+
+    pub fn set_global_performance_preset(&mut self, preset: PerformancePreferencePreset) {
+        self.performance_preset = preset;
+        self.sync_config_fields();
+    }
+
+    pub fn set_low_battery_auto_saver_consent(&mut self, consent: bool) {
+        self.low_battery_auto_saver_consent = consent;
+        self.sync_config_fields();
+    }
+
+    pub fn set_device_priority_tier(&mut self, device_id: &str, tier: DevicePriorityTier) {
+        self.device_priorities.insert(device_id.to_string(), tier);
+        self.ensure_paired_device_entry(device_id);
+        self.sync_config_fields();
+    }
+
+    pub fn device_priority_tier(&self, device_id: &str) -> DevicePriorityTier {
+        self.device_priorities
+            .get(device_id)
+            .copied()
+            .or_else(|| {
+                self.config
+                    .paired_devices
+                    .iter()
+                    .find(|p| p.id == device_id)
+                    .and_then(|p| p.preferred_priority_tier)
+            })
+            .unwrap_or(DevicePriorityTier::Auto)
+    }
+
+    pub fn set_device_performance_preset(
+        &mut self,
+        device_id: &str,
+        preset: Option<PerformancePreferencePreset>,
+    ) {
+        match preset {
+            Some(p) => {
+                self.device_preset_overrides.insert(device_id.to_string(), p);
+                self.ensure_paired_device_entry(device_id);
+            }
+            None => {
+                self.device_preset_overrides.remove(device_id);
+            }
+        }
+        self.sync_config_fields();
+    }
+
+    /// Resolves effective performance preset for `device_id` via `PreferenceResolver`.
+    pub fn resolve_device_performance_preset(
+        &self,
+        device_id: &str,
+    ) -> ResolvedPreference<PerformancePreferencePreset> {
+        let paired = self.config.paired_devices.iter().find(|p| p.id == device_id);
+        let runtime_override = self.device_preset_overrides.get(device_id).copied();
+        let device_val = runtime_override.or_else(|| paired.and_then(|p| p.preferred_performance_preset));
+        PreferenceResolver::resolve(
+            None,
+            device_val,
+            Some(self.performance_preset),
+            PerformancePreferencePreset::SmartBalanced,
+            crate::preferences::DevicePreferenceField::PreferredPerformancePreset.apply_timing(),
+            None,
+        )
+    }
+
+    fn ensure_paired_device_entry(&mut self, device_id: &str) {
+        if self.config.paired_devices.iter().any(|p| p.id == device_id) {
+            return;
+        }
+        let Some(dev) = self.devices.iter().find(|d| d.id == device_id) else {
+            return;
+        };
+        self.config
+            .paired_devices
+            .push(crate::config::PairedDeviceV2 {
+                id: dev.id.clone(),
+                default_name: dev.name.clone(),
+                custom_name: None,
+                serial: String::new(),
+                manufacturer: String::new(),
+                allowed: dev.allowed,
+                platform: Some(dev.platform.label().to_string()),
+                last_resolution: (!dev.resolution.is_empty()).then(|| dev.resolution.clone()),
+                preferred_position: dev.preferred_position.map(|p| format!("{p:?}").to_ascii_lowercase()),
+                preferred_scale_preset: None,
+                manual_connect_only: dev.manual_connect_only,
+                source: "desktop_gpui".to_string(),
+                trusted_fingerprint: None,
+                preferred_transport: Some(dev.transport_kind.clone()),
+                preferred_audio_enabled: Some(dev.audio_enabled),
+                preferred_performance_preset: self.device_preset_overrides.get(device_id).copied(),
+                preferred_priority_tier: self.device_priorities.get(device_id).copied(),
+                preferred_mirror_source: None,
+                preferred_work_mode: Some(dev.work_mode),
+                last_successful_work_mode: Some(dev.last_confirmed_work_mode),
+                custom_bitrate_mbps: None,
+            });
+    }
+
+    /// Computes fair multi-device resource allocations using `MultiDeviceResourceAllocator`.
+    pub fn compute_multi_device_allocations(&self) -> Vec<DeviceAllocation> {
+        let online = self.online_devices();
+        if online.is_empty() {
+            return Vec::new();
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let envelope = HostResourceEnvelope {
+            total_encoder_bitrate_mbps: match self.performance_preset {
+                PerformancePreferencePreset::PowerSaver => 30.0,
+                PerformancePreferencePreset::LowLatency => 60.0,
+                PerformancePreferencePreset::TextOffice => 65.0,
+                PerformancePreferencePreset::HighQuality => 120.0,
+                PerformancePreferencePreset::SmartBalanced
+                | PerformancePreferencePreset::Custom => 80.0,
+            },
+            total_encoder_fps_units: (online.len().max(1) as f32) * 60.0,
+            host_thermal_pressure: self.thermal_pressure(),
+        };
+        let sessions: Vec<ScheduledSessionInput> = online
+            .iter()
+            .map(|d| {
+                let work_mode = WorkMode::from_wire(d.work_mode.max(0) as u8)
+                    .unwrap_or(WorkMode::ExtendedDisplay);
+                let transport_kind = match d.transport {
+                    DeviceTransport::UsbNet => CoreTransportKind::UsbNet,
+                    DeviceTransport::UsbAoa => CoreTransportKind::UsbAoa,
+                    DeviceTransport::LanWifi => CoreTransportKind::LanWifi,
+                };
+                let priority = match self.device_priority_tier(&d.id) {
+                    DevicePriorityTier::Auto => DevicePriority::Auto,
+                    DevicePriorityTier::Prioritized => DevicePriority::Prioritized,
+                    DevicePriorityTier::Background => DevicePriority::Background,
+                };
+                let link_max_bitrate_mbps = match d.transport {
+                    DeviceTransport::UsbNet => 80.0,
+                    DeviceTransport::UsbAoa => 45.0,
+                    DeviceTransport::LanWifi => 35.0,
+                };
+                let link_healthy = d.signal_bars >= 2 || !d.transport.is_lan();
+                let is_static_idle = self
+                    .perf_device_id
+                    .as_deref()
+                    .is_some_and(|pid| pid == d.id)
+                    && self
+                        .perf_buffer
+                        .latest()
+                        .is_some_and(|s| s.is_idle_paced);
+                ScheduledSessionInput {
+                    device_id: d.id.clone(),
+                    work_mode,
+                    transport_kind,
+                    priority,
+                    recent_interaction_score: if self.selected_device_id.as_deref()
+                        == Some(d.id.as_str())
+                    {
+                        0.8
+                    } else {
+                        0.2
+                    },
+                    screen_activity_score: if is_static_idle { 0.0 } else { 0.7 },
+                    link_healthy,
+                    link_max_bitrate_mbps,
+                    user_bitrate_cap_mbps: None,
+                    requested_fps: 60,
+                    is_static_idle,
+                }
+            })
+            .collect();
+        let mut allocator = MultiDeviceResourceAllocator::new();
+        allocator.allocate(&envelope, &sessions, now_ms)
+    }
+
+    /// Generates and caches a strictly redacted diagnostic preview bundle (never uploads).
+    pub fn generate_redacted_report_preview(&mut self) {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let time_label = format!("UTC epoch {now_s}");
+        let target_id = self
+            .selected_device()
+            .or_else(|| self.active_perf_device())
+            .or_else(|| self.devices.first())
+            .map(|d| d.id.clone());
+
+        let input = target_id
+            .as_deref()
+            .and_then(|id| {
+                build_report_input_from_app_state(
+                    self,
+                    id,
+                    true,
+                    "recent-session",
+                    "UTC",
+                )
+            })
+            .unwrap_or_else(|| RedactedReportInput {
+                time_range_local: "recent-session".to_string(),
+                timezone_offset: "UTC".to_string(),
+                app_version: self.app_version.clone(),
+                os_major: self.host_platform.clone(),
+                ..Default::default()
+            });
+        let _ = time_label;
+        let bundle = build_redacted_report(&input);
+        self.redacted_report_preview = Some(bundle.readable_text.clone());
+        self.redacted_report_bundle = Some(bundle);
+    }
+
+    /// Atomically exports the currently previewed redacted report as both `.txt` and `.json`.
+    pub fn export_current_redacted_report(&self) -> Result<std::path::PathBuf, String> {
+        let Some(bundle) = self.redacted_report_bundle.as_ref() else {
+            return Err("请先生成并预览脱敏报告".to_string());
+        };
+        let dir = default_reports_dir()
+            .ok_or_else(|| "无法确定本地报告保存目录".to_string())?;
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let txt_path = dir.join(format!("deskmate-report-{epoch}.txt"));
+        let json_path = dir.join(format!("deskmate-report-{epoch}.json"));
+        export_report_atomic(bundle, &txt_path, ExportFormat::ReadableText)
+            .map_err(|e| format!("导出文本报告失败：{e}"))?;
+        export_report_atomic(bundle, &json_path, ExportFormat::StructuredJson)
+            .map_err(|e| format!("导出 JSON 报告失败：{e}"))?;
+        Ok(txt_path)
+    }
+
+    /// Builds a 3-tier guided fix plan from real snapshot blockers via `desktop-core::recovery`.
+    pub fn active_recovery_plan(&self) -> Option<GuidedFixPlan> {
+        if !self.has_real_snapshot {
+            return None;
+        }
+        let target_mode = self
+            .selected_device()
+            .and_then(|d| WorkMode::from_wire(d.work_mode.max(0) as u8))
+            .unwrap_or(WorkMode::ExtendedDisplay);
+        let blocker = if !self.service_running {
+            BlockerKind::ServiceStopped
+        } else if self.host_platform == "macos" && !self.screen_permission {
+            BlockerKind::MacOsScreenPermissionMissing
+        } else if self.host_platform == "macos" && !self.input_permission {
+            BlockerKind::MacOsInputPermissionMissing
+        } else if self.host_platform == "windows" && !self.windows_drivers.vdd_installed {
+            BlockerKind::WindowsVddMissing
+        } else if self.host_platform == "windows" && self.lan_firewall_public_missing {
+            BlockerKind::WindowsFirewallBlocked
+        } else if self.host_platform == "windows"
+            && !self.windows_drivers.driver_hint.is_empty()
+        {
+            BlockerKind::WindowsWinUsbMissing
+        } else if self.host_platform == "windows" && !self.windows_drivers.usb_conflicts.is_empty() {
+            BlockerKind::UsbPortOccupied
+        } else if self.lan_enabled && !self.lan_running && self.lan_local_ip.is_empty() {
+            BlockerKind::NoPrivateIp
+        } else {
+            return None;
+        };
+        Some(build_guided_fix_plan(
+            blocker,
+            RecoveryTier::Tier2GuidedUserFix,
+            target_mode,
+        ))
+    }
+
+    /// When a real snapshot supplies staged counters for `active_perf_device()`, constructs an
+    /// honest `PerfSample` (leaving missing fields `None`) and pushes via `push_for_stream`.
+    pub fn push_real_staged_perf_from_snapshot(
+        &mut self,
+        snap: &crate::snapshot::HostStateSnapshot,
+    ) {
+        let Some(active_id) = self.active_perf_device().map(|d| d.id.clone()) else {
+            return;
+        };
+        let Some(sess) = snap
+            .active_sessions
+            .iter()
+            .find(|s| s.device_id == active_id || format!("link-{}", s.link_id) == active_id)
+        else {
+            return;
+        };
+        let has_staged = sess.capture_new_fps.is_some()
+            || sess.capture_idle_repeat_fps.is_some()
+            || sess.encode_fps.is_some()
+            || sess.send_fps.is_some()
+            || sess.receive_fps.is_some()
+            || sess.decode_fps.is_some()
+            || sess.commit_fps.is_some()
+            || sess.encode_ms.is_some()
+            || sess.send_queue_depth.is_some()
+            || sess.is_idle_paced;
+        if !has_staged {
+            return;
+        }
+        let dev_meta = self
+            .devices
+            .iter()
+            .find(|d| d.id == active_id)
+            .map(|d| (d.session_gen, d.video_stream_id, d.work_mode));
+        let (session_gen, video_stream_id, work_mode) = dev_meta.unwrap_or((1, 0, sess.work_mode));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let capture_fps = match (sess.capture_new_fps, sess.capture_idle_repeat_fps) {
+            (Some(n), Some(r)) => Some(n + r),
+            (Some(n), None) => Some(n),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        };
+        let rtt_opt = (sess.is_lan && sess.lan_rtt_ms > 0.0).then_some(sess.lan_rtt_ms);
+        let sample = PerfSample {
+            timestamp_ms: now_ms,
+            fps: sess.live_fps.max(0.0),
+            bitrate_mbps: sess.live_bitrate_mbps.max(0.0),
+            encode_ms: sess.encode_ms.unwrap_or(0.0).max(0.0),
+            rtt_ms: rtt_opt.unwrap_or(0.0),
+            loss_pct: if sess.is_lan {
+                sess.lan_loss_pct.max(0.0)
+            } else {
+                0.0
+            },
+            capture_new_fps: sess.capture_new_fps,
+            capture_idle_repeat_fps: sess.capture_idle_repeat_fps,
+            capture_fps,
+            encode_fps: sess.encode_fps,
+            send_fps: sess.send_fps,
+            receive_fps: sess.receive_fps,
+            decode_fps: sess.decode_fps,
+            commit_fps: sess.commit_fps,
+            present_fps: None,
+            source_bitrate_mbps: (sess.live_bitrate_mbps > 0.0).then_some(sess.live_bitrate_mbps),
+            send_queue_depth: sess.send_queue_depth,
+            is_lan: sess.is_lan,
+            is_idle_paced: sess.is_idle_paced,
+            video_active: crate::work_modes::is_video_work_mode(work_mode),
+            rtt_ms_opt: rtt_opt,
+            ..PerfSample::default()
+        };
+        self.perf_buffer
+            .push_for_stream(&active_id, session_gen, video_stream_id as u32, sample);
+    }
+
+    /// Computes canonical transport label & switch impact summary via `TransportSwitchTransaction`.
+    pub fn plan_transport_switch_hint(
+        from_kind: &str,
+        to_kind: &str,
+        work_mode: i32,
+    ) -> (&'static str, String) {
+        let parse = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
+            "usb_ip" | "usb_net" | "rndis" => CoreTransportKind::UsbNet,
+            "usb_aoa" | "aoa" => CoreTransportKind::UsbAoa,
+            "lan" | "wifi" | "lan_wifi" => CoreTransportKind::LanWifi,
+            _ => CoreTransportKind::None,
+        };
+        let from = parse(from_kind);
+        let to = parse(to_kind);
+        let wm = WorkMode::from_wire(work_mode.max(0) as u8).unwrap_or(WorkMode::ExtendedDisplay);
+        let tx = TransportSwitchTransaction::plan(from, "", to, "", wm, wm);
+        (transport_label(to), tx.impact().summary.clone())
+    }
+
+    pub fn performance_preset_wire_id(preset: PerformancePreferencePreset) -> &'static str {
+        match preset {
+            PerformancePreferencePreset::SmartBalanced => "smart_balanced",
+            PerformancePreferencePreset::TextOffice => "text_office",
+            PerformancePreferencePreset::LowLatency => "low_latency",
+            PerformancePreferencePreset::HighQuality => "high_quality",
+            PerformancePreferencePreset::PowerSaver => "power_saver",
+            PerformancePreferencePreset::Custom => "custom",
+        }
+    }
+
+    pub fn priority_tier_wire_id(tier: DevicePriorityTier) -> &'static str {
+        match tier {
+            DevicePriorityTier::Auto => "auto",
+            DevicePriorityTier::Prioritized => "prioritized",
+            DevicePriorityTier::Background => "background",
+        }
+    }
+}
+
+fn parse_priority_tier_str(raw: &str) -> Option<DevicePriorityTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(DevicePriorityTier::Auto),
+        "prioritized" => Some(DevicePriorityTier::Prioritized),
+        "background" => Some(DevicePriorityTier::Background),
+        _ => None,
+    }
+}
+
+fn parse_performance_preset_str(raw: &str) -> Option<PerformancePreferencePreset> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart_balanced" => Some(PerformancePreferencePreset::SmartBalanced),
+        "text_office" => Some(PerformancePreferencePreset::TextOffice),
+        "low_latency" => Some(PerformancePreferencePreset::LowLatency),
+        "high_quality" => Some(PerformancePreferencePreset::HighQuality),
+        "power_saver" => Some(PerformancePreferencePreset::PowerSaver),
+        "custom" => Some(PerformancePreferencePreset::Custom),
+        _ => None,
+    }
+}
+
+fn default_reports_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let base = std::path::PathBuf::from(home).join("Library/Application Support/DeskMate/reports");
+        Some(base)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA")?;
+        Some(std::path::PathBuf::from(appdata).join("DeskMate").join("reports"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(std::path::PathBuf::from(home).join(".local/share/deskmate/reports"))
     }
 }
 
@@ -2505,5 +3022,134 @@ mod tests {
         // Fallback when returning without recorded origin goes to Devices.
         state.nav_mode = NavMode::Settings;
         assert_eq!(state.return_from_settings(), NavMode::Devices);
+    }
+
+    #[test]
+    fn v250_wired_engines_and_snapshot_fields_work_end_to_end() {
+        let mut state = AppState::new(Vec::new());
+        let json = r#"{
+            "schema_version": 2,
+            "revision": 10,
+            "platform": "macos",
+            "status": { "service_running": true },
+            "permissions_and_drivers": { "screen_permission": false, "input_permission": true },
+            "power_thermal": {
+                "battery_percent": 18,
+                "is_charging": false,
+                "thermal_pressure": "serious"
+            },
+            "capture_and_input": {
+                "idle_fps_policy": { "enabled": true, "idle_fps": -2, "active_fps": 60, "mode": "auto" }
+            },
+            "active_sessions": [
+                {
+                    "link_id": 1,
+                    "device_id": "tab-a",
+                    "device_name": "Tab A",
+                    "platform": "harmonyos",
+                    "linked": true,
+                    "streaming": true,
+                    "work_mode": 1,
+                    "live_fps": 58.0,
+                    "live_bitrate_mbps": 24.0,
+                    "performance_preset": "low_latency",
+                    "priority_tier": "prioritized",
+                    "capture_new_fps": 55.0,
+                    "capture_idle_repeat_fps": 3.0,
+                    "encode_fps": 58.0,
+                    "send_fps": 58.0,
+                    "receive_fps": null,
+                    "decode_fps": null,
+                    "commit_fps": 57.0,
+                    "encode_ms": 4.2,
+                    "send_queue_depth": 1,
+                    "is_idle_paced": false
+                },
+                {
+                    "link_id": 2,
+                    "device_id": "tab-b",
+                    "device_name": "Tab B",
+                    "platform": "android",
+                    "linked": true,
+                    "streaming": true,
+                    "work_mode": 1,
+                    "live_fps": 60.0,
+                    "priority_tier": "background"
+                }
+            ]
+        }"#;
+        let snap = HostStateSnapshot::from_json(json).unwrap();
+        state.apply_host_snapshot(&snap);
+
+        // Idle auto + power/thermal
+        assert_eq!(state.idle_fps_policy, IdleFrameRatePolicy::Auto);
+        assert_eq!(state.host_battery_percent, Some(18));
+        assert_eq!(state.host_is_charging, Some(false));
+        assert_eq!(state.thermal_pressure(), ThermalPressure::Serious);
+        assert!(!state.low_battery_auto_saver_consent);
+
+        // Per-device priority & preset resolution
+        assert_eq!(state.device_priority_tier("tab-a"), DevicePriorityTier::Prioritized);
+        assert_eq!(state.device_priority_tier("tab-b"), DevicePriorityTier::Background);
+        let res_a = state.resolve_device_performance_preset("tab-a");
+        assert_eq!(res_a.source, crate::preferences::PreferenceSource::DeviceOverride);
+        assert_eq!(res_a.preferred_value, PerformancePreferencePreset::LowLatency);
+        state.set_device_performance_preset("tab-a", None);
+        let res_a_global = state.resolve_device_performance_preset("tab-a");
+        assert_eq!(res_a_global.source, crate::preferences::PreferenceSource::GlobalDefault);
+
+        // Real staged perf pushed honestly (missing receive/decode stay None)
+        let summary = state.perf_buffer.summary();
+        assert!(summary.has_samples);
+        assert_eq!(summary.latest_capture_new_fps, Some(55.0));
+        assert_eq!(summary.latest_capture_idle_repeat_fps, Some(3.0));
+        assert_eq!(summary.latest_encode_fps, Some(58.0));
+        assert_eq!(summary.latest_send_fps, Some(58.0));
+        assert_eq!(summary.latest_receive_fps, None);
+        assert_eq!(summary.latest_decode_fps, None);
+        assert_eq!(summary.latest_commit_fps, Some(57.0));
+        assert_eq!(summary.latest_send_queue_depth, Some(1));
+
+        // Multi-device scheduler computes real allocations
+        let allocs = state.compute_multi_device_allocations();
+        assert_eq!(allocs.len(), 2);
+        let alloc_a = allocs.iter().find(|a| a.device_id == "tab-a").unwrap();
+        let alloc_b = allocs.iter().find(|a| a.device_id == "tab-b").unwrap();
+        assert!(alloc_a.allocated_bitrate_mbps > alloc_b.allocated_bitrate_mbps);
+
+        // Active recovery plan detects missing macOS screen permission
+        let plan = state.active_recovery_plan().expect("missing screen perm plan");
+        assert_eq!(plan.blocker, BlockerKind::MacOsScreenPermissionMissing);
+
+        // Redacted report preview contains zero device name leaks
+        state.generate_redacted_report_preview();
+        let preview = state.redacted_report_preview.as_deref().unwrap();
+        assert!(!preview.contains("Tab A"));
+        assert!(!preview.contains("tab-a"));
+        assert!(preview.contains("Device-1"));
+
+        // Transport switch hint uses canonical labels
+        let (lbl, summary_txt) = AppState::plan_transport_switch_hint("usb_ip", "usb_aoa", 1);
+        assert_eq!(lbl, "USB 直连");
+        assert!(!summary_txt.is_empty());
+
+        // New settings search keywords jump to exact controls
+        for (kw, expected_id) in [
+            ("性能预设", "display.perf_preference"),
+            ("节能", "display.perf_preference"),
+            ("低延迟", "display.perf_preference"),
+            ("智能空闲", "display.idle_fps"),
+            ("优先级", "display.multi_device_scheduler"),
+            ("多设备调度", "display.multi_device_scheduler"),
+            ("脱敏报告", "diag.report"),
+            ("电量", "display.power_thermal"),
+            ("热压力", "display.power_thermal"),
+        ] {
+            let hits = crate::settings::search_settings_items(kw);
+            assert!(
+                hits.iter().any(|i| i.id == expected_id),
+                "keyword {kw} did not hit {expected_id}"
+            );
+        }
     }
 }

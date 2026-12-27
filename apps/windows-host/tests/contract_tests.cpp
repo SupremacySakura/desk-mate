@@ -16430,6 +16430,149 @@ void test_concurrent_mic_start_preemption_single_owner() {
 }
 #endif
 
+void test_windows_v250_smart_idle_presets_priority_and_readiness() {
+  using namespace deskmate::windows;
+  using deskmate::protocol::kInputCapReadinessFeedback;
+  using deskmate::protocol::ReadinessStage;
+  using deskmate::protocol::SessionReadinessMessage;
+
+  // 1) T23: Smart idle frame pacing schedule (PRD 7.2) + mode ids
+  CHECK(std::string_view(idle_fps_policy_mode_id(false, 0)) == "off");
+  CHECK(std::string_view(idle_fps_policy_mode_id(true, -2)) == "auto");
+  CHECK(std::string_view(idle_fps_policy_mode_id(true, -1)) == "match_target");
+  CHECK(std::string_view(idle_fps_policy_mode_id(true, 15)) == "fixed");
+  CHECK(normalize_idle_fps_value(true, -2) == -2);
+  CHECK(normalize_idle_fps_value(false, -2) == 0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 0) == 60.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 999'999) == 60.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 1'000'000) == 30.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 4'999'999) == 30.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 5'000'000) == 10.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 29'999'999) == 10.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, -2, 30'000'000) == 2.0);
+  CHECK(resolve_smart_idle_keepalive_hz(120.0, true, -2, 35'000'000) == 2.0);
+  CHECK(resolve_smart_idle_keepalive_hz(120.0, true, -1, 60'000'000) == 120.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, true, 15, 60'000'000) == 15.0);
+  CHECK(resolve_smart_idle_keepalive_hz(60.0, false, -2, 60'000'000) == 0.0);
+
+  // 2) T25/T35: Preset & priority helpers + SettingsStore round-trip
+  CHECK(normalize_performance_preset_id("SMART_BALANCED") == "smart_balanced");
+  CHECK(normalize_performance_preset_id("power_saver") == "power_saver");
+  CHECK(!normalize_performance_preset_id("bogus_preset").has_value());
+  CHECK(normalize_priority_tier_id("prioritized") == "prioritized");
+  CHECK(normalize_priority_tier_id("background") == "background");
+  CHECK(!normalize_priority_tier_id("invalid").has_value());
+  CHECK(priority_tier_weight("prioritized") > priority_tier_weight("auto"));
+  CHECK(priority_tier_weight("auto") > priority_tier_weight("background"));
+  CHECK(priority_tier_weight("background") > 0.0);
+
+  const std::string tmp =
+      (std::filesystem::temp_directory_path() / "deskmate_v250_prefs.json")
+          .string();
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  {
+    SettingsStore store(tmp);
+    store.prefs().idle_fps_policy_enabled = true;
+    store.prefs().idle_fps = -2;
+    store.prefs().performance_preset = "text_office";
+    store.record_seen_device("dev-a", "MatePad", "HUAWEI", "SN-A", {}, true);
+    store.set_performance_preset("dev-a", std::string("low_latency"), "SN-A");
+    store.set_priority_tier("dev-a", "prioritized", "SN-A");
+    CHECK(store.save());
+  }
+  {
+    SettingsStore reloaded(tmp);
+    CHECK(reloaded.prefs().idle_fps_policy_enabled);
+    CHECK(reloaded.prefs().idle_fps == -2);
+    CHECK(reloaded.prefs().performance_preset == "text_office");
+    CHECK(reloaded.performance_preset_for("dev-a", "SN-A") == "low_latency");
+    CHECK(reloaded.priority_tier_for("dev-a", "SN-A") == "prioritized");
+    reloaded.set_performance_preset("dev-a", std::nullopt, "SN-A");
+    CHECK(!reloaded.performance_preset_for("dev-a", "SN-A").has_value());
+  }
+  std::filesystem::remove(tmp, ec);
+
+  // 3) T02: SessionLink advertises kInputCapReadinessFeedback & exposes queue depth
+  struct PairPipe {
+    std::mutex mutex;
+    std::deque<std::uint8_t> bytes;
+  };
+  class PipeTransport final : public LinkTransport {
+   public:
+    PipeTransport(std::shared_ptr<PairPipe> rx, std::shared_ptr<PairPipe> tx)
+        : rx_(std::move(rx)), tx_(std::move(tx)) {}
+    deskmate::protocol::IoResult read(std::span<std::uint8_t> dst) override {
+      std::lock_guard lock(rx_->mutex);
+      if (rx_->bytes.empty()) {
+        return {deskmate::protocol::IoStatus::WouldBlock, 0};
+      }
+      const std::size_t n = std::min(dst.size(), rx_->bytes.size());
+      for (std::size_t i = 0; i < n; ++i) {
+        dst[i] = rx_->bytes.front();
+        rx_->bytes.pop_front();
+      }
+      return {deskmate::protocol::IoStatus::Ok, n};
+    }
+    deskmate::protocol::IoResult write(
+        std::span<const std::uint8_t> src) override {
+      std::lock_guard lock(tx_->mutex);
+      tx_->bytes.insert(tx_->bytes.end(), src.begin(), src.end());
+      return {deskmate::protocol::IoStatus::Ok, src.size()};
+    }
+    [[nodiscard]] bool alive() const override { return true; }
+
+   private:
+    std::shared_ptr<PairPipe> rx_;
+    std::shared_ptr<PairPipe> tx_;
+  };
+
+  auto h2d = std::make_shared<PairPipe>();
+  auto d2h = std::make_shared<PairPipe>();
+  deskmate::platform::AoaIdentity id;
+  id.manufacturer = "Test";
+  id.product = "Tablet";
+  id.serial = "SN-R";
+  id.port_path = "usb:test-readiness";
+  SessionLink link(std::make_unique<PipeTransport>(d2h, h2d), id, 1, 100, 1,
+                   1920, 1200, 60, true);
+  PipeTransport dev_io(h2d, d2h);
+  deskmate::protocol::SteadyClock clock;
+  auto dev_cfg = deskmate::platform::make_device_session_config(
+      77U, 1920, 1200, 60, true);
+  dev_cfg.supports_readiness_feedback = true;
+  deskmate::protocol::DeviceSession device(dev_io, clock, dev_cfg, nullptr);
+  device.start();
+  for (int i = 0; i < 16; ++i) {
+    device.pump();
+    link.pump();
+    if (link.state() == deskmate::protocol::SessionState::Streaming) {
+      break;
+    }
+  }
+  CHECK(link.state() == deskmate::protocol::SessionState::Streaming);
+  CHECK(device.peer_supports_readiness_feedback());
+  CHECK(link.peer_supports_readiness_feedback());
+  CHECK((link.peer_protocol_caps() & kInputCapReadinessFeedback) != 0);
+  CHECK(link.pending_video_frames() == 0);
+  SessionReadinessMessage rmsg{};
+  rmsg.work_mode = deskmate::protocol::WorkMode::ExtendedDisplay;
+  rmsg.stage = ReadinessStage::SystemPresented;
+  rmsg.surface_generation = 42;
+  CHECK(device.send_session_readiness(rmsg) ==
+        deskmate::protocol::SessionCommandStatus::Ok);
+  device.pump();
+  link.pump();
+  const auto drained = link.take_session_readiness_messages();
+  CHECK(drained.size() == 1U);
+  if (!drained.empty()) {
+    CHECK(drained[0].stage == ReadinessStage::SystemPresented);
+    CHECK(drained[0].surface_generation == 42U);
+  }
+  link.stop();
+  link.close_transport();
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
   if (argc == 2 && std::string_view(argv[1]) == "--strict-dxgi-probe") {
@@ -16573,6 +16716,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
   test_concurrent_mic_start_preemption_single_owner();
 #endif
+  test_windows_v250_smart_idle_presets_priority_and_readiness();
 
   if (failures != 0) {
     return 1;

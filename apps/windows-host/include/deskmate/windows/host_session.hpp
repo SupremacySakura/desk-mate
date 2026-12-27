@@ -114,6 +114,11 @@ class SessionLink final : public LinkSession {
   take_mic_control_messages() override;
   [[nodiscard]] std::vector<deskmate::protocol::ReceivedAudioFrame>
   take_uplink_audio_frames() override;
+  [[nodiscard]] std::vector<deskmate::protocol::SessionReadinessMessage>
+  take_session_readiness_messages() override;
+  [[nodiscard]] bool peer_has_capabilities() const override;
+  [[nodiscard]] bool peer_supports_readiness_feedback() const override;
+  [[nodiscard]] std::uint16_t peer_protocol_caps() const override;
   [[nodiscard]] bool request_resolution_reconfigure(
       std::uint16_t width, std::uint16_t height,
       std::uint16_t refresh_hz) override;
@@ -123,6 +128,7 @@ class SessionLink final : public LinkSession {
   [[nodiscard]] bool has_pending_output() const override;
   [[nodiscard]] bool video_congested() const override;
   [[nodiscard]] std::size_t pending_video_bytes() const override;
+  [[nodiscard]] std::size_t pending_video_frames() const override;
   [[nodiscard]] bool is_terminal() const override;
   [[nodiscard]] std::optional<deskmate::protocol::SessionFailure> failure()
       const override;

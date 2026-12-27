@@ -52,14 +52,14 @@ impl SettingsSection {
         }
     }
 
-    pub fn search_keywords(self) -> &'static str {
+    fn search_keywords(self) -> &'static str {
         match self {
             Self::General => "通用 开机 启动 外观 主题 主题色 浅色 深色 跟随系统 减弱动态 动效 默认工作模式 恢复上次 更新 版本 关于 下载指引",
             Self::Connection => "连接 USB 有线 插线 无线 局域网 扫码 配对 二维码 6位码 自动重连 链路偏好 仅手动连接 端口 19820 Bonjour RNDIS AOA feth 防火墙",
-            Self::Display => "显示 布局 虚拟屏 方位 左侧 右侧 顶部 底部 窗口归位 Snapback 排列 画面 缩放 字太小 清晰 刷新率 性能偏好 补帧 不活跃 码率 10-bit HDR",
+            Self::Display => "显示 布局 虚拟屏 方位 左侧 右侧 顶部 底部 窗口归位 Snapback 排列 画面 缩放 字太小 清晰 刷新率 性能偏好 性能预设 补帧 智能空闲 不活跃 码率 10-bit HDR 节能 低延迟 电量 热压力 优先级 多设备调度",
             Self::Input => "输入 触控 鼠标 手写笔 压感 三指 四指 手势 调度中心 指针 速度 增益 键盘与触控板 无线触控板 数位板 数位屏画板 键鼠共享 授权 Vibe Coding",
             Self::AudioCollab => "音频与协同 音频 扬声器 输出 静音 没声音 麦克风 虚拟麦克风 默认输入 收音 自动切换 剪贴板 复制 粘贴 纯文本 UTF-8 64KB",
-            Self::SystemDiagnostics => "系统与诊断 本机权限 录屏 辅助功能 本地网络 驱动 WinUSB VDD UsbDk 防火墙 性能监测 连接健康 黑屏 卡顿 延迟 丢包 报告 脱敏 日志",
+            Self::SystemDiagnostics => "系统与诊断 本机权限 录屏 辅助功能 本地网络 驱动 WinUSB VDD UsbDk 防火墙 性能监测 连接健康 黑屏 卡顿 延迟 丢包 报告 脱敏报告 脱敏 日志 恢复 阻断",
         }
     }
 
@@ -312,12 +312,12 @@ pub const SETTINGS_SEARCH_ITEMS: &[SettingsSearchItem] = &[
     SettingsSearchItem {
         id: "display.idle_fps",
         section: SettingsSection::Display,
-        title: "屏幕不活跃刷新率（补帧）",
+        title: "屏幕不活跃刷新率（智能空闲补帧）",
         path_label: "显示 → 补帧与性能",
         scope_label: "全局默认",
         apply_timing: "立即生效",
         permission_hint: None,
-        keywords: &["刷新率", "补帧", "帧率", "不活跃", "FPS", "省电", "卡顿", "码率"],
+        keywords: &["刷新率", "补帧", "智能空闲", "自动", "1s/5s/30s", "帧率", "不活跃", "FPS", "省电", "卡顿", "码率"],
     },
     SettingsSearchItem {
         id: "display.hdr10",
@@ -332,12 +332,32 @@ pub const SETTINGS_SEARCH_ITEMS: &[SettingsSearchItem] = &[
     SettingsSearchItem {
         id: "display.perf_preference",
         section: SettingsSection::Display,
-        title: "性能偏好与编码策略",
-        path_label: "显示 → 性能偏好",
+        title: "性能偏好预设与编码策略",
+        path_label: "显示 → 性能预设",
         scope_label: "全局默认",
         apply_timing: "立即生效",
         permission_hint: None,
-        keywords: &["性能偏好", "智能均衡", "文字办公", "低延迟", "高画质", "节能", "码率", "卡顿"],
+        keywords: &["性能偏好", "性能预设", "智能均衡", "文字办公", "低延迟", "高画质", "节能", "自定义", "码率", "卡顿"],
+    },
+    SettingsSearchItem {
+        id: "display.power_thermal",
+        section: SettingsSection::Display,
+        title: "电量与热压力管理",
+        path_label: "显示 → 电量与热压力",
+        scope_label: "本机应用",
+        apply_timing: "立即生效",
+        permission_hint: None,
+        keywords: &["电量", "低电量", "充电", "热压力", "温度", "过热", "节能", "自动临时节能"],
+    },
+    SettingsSearchItem {
+        id: "display.multi_device_scheduler",
+        section: SettingsSection::Display,
+        title: "多设备调度概览",
+        path_label: "显示 → 多设备调度",
+        scope_label: "全局默认",
+        apply_timing: "立即生效",
+        permission_hint: None,
+        keywords: &["多设备调度", "优先级", "优先", "后台", "视频配额", "公平调度", "资源分配"],
     },
     // 4. 输入
     SettingsSearchItem {
@@ -505,12 +525,22 @@ pub const SETTINGS_SEARCH_ITEMS: &[SettingsSearchItem] = &[
     SettingsSearchItem {
         id: "diag.report",
         section: SettingsSection::SystemDiagnostics,
-        title: "诊断信息与脱敏报告",
+        title: "脱敏问题报告与排障导出",
         path_label: "系统与诊断 → 脱敏报告",
         scope_label: "当前设备",
         apply_timing: "立即生效",
         permission_hint: None,
-        keywords: &["日志", "脱敏", "报告", "复制诊断", "反馈", "排障"],
+        keywords: &["日志", "脱敏", "脱敏报告", "报告", "预览", "导出", "复制诊断", "反馈", "排障"],
+    },
+    SettingsSearchItem {
+        id: "diag.recovery",
+        section: SettingsSection::SystemDiagnostics,
+        title: "三级恢复与阻断引导",
+        path_label: "系统与诊断 → 恢复引导",
+        scope_label: "本机应用",
+        apply_timing: "立即生效",
+        permission_hint: None,
+        keywords: &["恢复", "阻断", "引导", "一键修复", "权限缺失", "驱动缺失", "排障"],
     },
 ];
 
@@ -688,9 +718,10 @@ impl MultiFingerGestureMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IdleFrameRatePolicy {
+    #[default]
+    Auto,
     Off,
     Fixed(u32),
-    #[default]
     MatchTarget,
 }
 
@@ -699,9 +730,35 @@ impl IdleFrameRatePolicy {
 
     pub fn badge_label(self) -> String {
         match self {
+            Self::Auto => "自动 (1s/5s/30s)".to_string(),
             Self::Off => "已关闭".to_string(),
             Self::Fixed(fps) => format!("{fps} FPS"),
             Self::MatchTarget => "跟随目标".to_string(),
+        }
+    }
+
+    pub fn config_mode(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Off => "off".to_string(),
+            Self::Fixed(fps) => format!("fixed:{fps}"),
+            Self::MatchTarget => "match_target".to_string(),
+        }
+    }
+
+    pub fn from_config_mode(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed == "auto" {
+            Some(Self::Auto)
+        } else if trimmed == "off" {
+            Some(Self::Off)
+        } else if trimmed == "match_target" || trimmed == "follow" {
+            Some(Self::MatchTarget)
+        } else {
+            trimmed
+                .strip_prefix("fixed:")
+                .and_then(|s| s.parse::<u32>().ok())
+                .map(|fps| Self::Fixed(fps.clamp(1, 120)))
         }
     }
 }

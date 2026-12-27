@@ -41,6 +41,13 @@ final class HomeSection {
         void onSelectWorkMode(String modeId);
         void onSendClipboardFromModes();
         void onDisconnectActive();
+        void onToggleModeReorder();
+        void onMoveModeOrder(int fromIndex, int toIndex);
+        void onResetModeOrder();
+        void onToggleHostSwitcher();
+        void onContinueCurrentHost(PcCardItem pc);
+        void onSelectVibeCodingQuickEntry();
+        void onSelectInputShareInfo();
     }
 
     static final class PcCardItem {
@@ -91,11 +98,22 @@ final class HomeSection {
 
     static final class PcListState {
         final List<PcCardItem> pcs = new ArrayList<>();
+        final List<String> orderedModeIds = new ArrayList<>();
         int onlineCount;
         int totalCount;
         boolean lanScanning;
         String lanStatusNotice = "";
         String updateBannerVersion = "";
+        boolean isPhone;
+        boolean modeReorderActive;
+        boolean modeOrderCustomized;
+        boolean hostSwitcherExpanded;
+        String activeModeId = "";
+        String continueActionLabel = "";
+        String continueTargetHint = "";
+        boolean hostSupportsMirror = true;
+        boolean hostSupportsStylus = true;
+        boolean hostConnected;
     }
 
     static final class ModesState {
@@ -112,6 +130,9 @@ final class HomeSection {
         boolean hostSupportsStylus = true;
         boolean hostSupportsClipboardSync;
         boolean isPhone;
+        boolean modeReorderActive;
+        boolean modeOrderCustomized;
+        final List<String> orderedModeIds = new ArrayList<>();
         int fps;
     }
 
@@ -163,33 +184,58 @@ final class HomeSection {
 
         if (state.pcs.isEmpty()) {
             content.addView(buildEmptyPcCard(activity, palette, state.lanScanning, cb));
-        } else if (wide) {
-            for (int i = 0; i < state.pcs.size(); i += 2) {
-                final LinearLayout row = new LinearLayout(activity);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.TOP);
-
-                final View leftCard = buildPcCard(activity, palette, state.pcs.get(i), cb);
-                final LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                leftLp.rightMargin = UiModels.dp(activity, 12f);
-                row.addView(leftCard, leftLp);
-
-                if (i + 1 < state.pcs.size()) {
-                    final View rightCard = buildPcCard(activity, palette, state.pcs.get(i + 1), cb);
-                    row.addView(rightCard, new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                } else {
-                    row.addView(new View(activity), new LinearLayout.LayoutParams(
-                        0, UiModels.dp(activity, 1f), 1f));
-                }
-                content.addView(row, UiModels.bottomMarginLp(activity, 12f));
-            }
         } else {
+            PcCardItem pinnedHost = null;
             for (int i = 0; i < state.pcs.size(); i++) {
+                final PcCardItem candidate = state.pcs.get(i);
+                if (candidate.activeSession) {
+                    pinnedHost = candidate;
+                    break;
+                }
+            }
+            if (pinnedHost == null) {
+                for (int i = 0; i < state.pcs.size(); i++) {
+                    final PcCardItem candidate = state.pcs.get(i);
+                    if (candidate.online && candidate.paired) {
+                        pinnedHost = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (pinnedHost != null) {
+                final List<PcCardItem> otherHosts = new ArrayList<>();
+                for (int i = 0; i < state.pcs.size(); i++) {
+                    final PcCardItem item = state.pcs.get(i);
+                    if (item != pinnedHost) {
+                        otherHosts.add(item);
+                    }
+                }
+
+                // T16 & T32: Merged current computer card with named continue CTA
                 content.addView(
-                    buildPcCard(activity, palette, state.pcs.get(i), cb),
-                    UiModels.bottomMarginLp(activity, 11f));
+                    buildMergedCurrentHostCard(
+                        activity, palette, wide, pinnedHost, otherHosts.size(), state, cb),
+                    UiModels.bottomMarginLp(activity, 14f));
+
+                // T17 & T31: Direct 1-tap mode entries with reorder/reset & Vibe Coding quick entry
+                content.addView(
+                    buildHomeModeSection(activity, palette, wide, state, cb),
+                    UiModels.bottomMarginLp(activity, 14f));
+
+                // Switcher / other hosts list
+                if (!otherHosts.isEmpty() && state.hostSwitcherExpanded) {
+                    final TextView otherHdr = new TextView(activity);
+                    otherHdr.setText(String.format(Locale.US, "其他电脑与历史记录 (%d)", otherHosts.size()));
+                    otherHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                    otherHdr.setTypeface(Typeface.DEFAULT_BOLD);
+                    otherHdr.setTextColor(palette.inkSecondary);
+                    otherHdr.setPadding(UiModels.dp(activity, 4f), 0, 0, UiModels.dp(activity, 8f));
+                    content.addView(otherHdr);
+                    appendPcCardList(activity, palette, wide, content, otherHosts, cb);
+                }
+            } else {
+                appendPcCardList(activity, palette, wide, content, state.pcs, cb);
             }
         }
 
@@ -687,37 +733,29 @@ final class HomeSection {
         topLp.bottomMargin = UiModels.dp(activity, 14f);
         root.addView(topWrap, topLp);
 
-        // 2. Centered 2x2 large mode cards (or list mode)
-        final List<ModeSpec> modes = new ArrayList<>(4);
-        modes.add(new ModeSpec(
-            UiModels.WORK_MODE_EXTEND_DISPLAY, "扩展副屏",
-            "独立扩展桌面 · 触控与音频", VectorGlyphDrawable.Glyph.MODE_EXTEND,
-            0xFF1D4ED8, 0xFF38BDF8, true));
-        modes.add(new ModeSpec(
-            UiModels.WORK_MODE_MIRROR_DISPLAY, "镜像主屏",
-            "同步显示主屏 · 演示共享", VectorGlyphDrawable.Glyph.MODE_MIRROR,
-            0xFF0F766E, 0xFF2DD4BF, state.hostSupportsMirror));
-        if (!state.isPhone) {
-            modes.add(new ModeSpec(
-                UiModels.WORK_MODE_DRAWING_TABLET, "数位板",
-                "压感倾斜绘板 · 侧边快捷键", VectorGlyphDrawable.Glyph.MODE_TABLET,
-                0xFF7C3AED, 0xFFEC4899, state.hostSupportsStylus));
-        }
-        modes.add(new ModeSpec(
-            UiModels.WORK_MODE_KEYBOARD_TRACKPAD, "键盘与触控板",
-            "上键盘下触控 · 多指手势", VectorGlyphDrawable.Glyph.MODE_TRACKPAD,
-            0xFFB45309, 0xFFF59E0B, true));
+        // 2. Centered large mode cards ordered by ModeOrderController (T17 + T31)
+        final List<ModeSpec> modes = buildOrderedModeSpecs(
+            state.orderedModeIds, state.isPhone, state.hostSupportsMirror, state.hostSupportsStylus,
+            true);
 
         final LinearLayout centerWrap = new LinearLayout(activity);
         centerWrap.setOrientation(LinearLayout.VERTICAL);
-        centerWrap.setGravity(state.gridLayout && !compact ? Gravity.CENTER_VERTICAL : Gravity.TOP);
+        centerWrap.setGravity(state.gridLayout && !compact && !state.modeReorderActive
+            ? Gravity.CENTER_VERTICAL : Gravity.TOP);
 
-        if (!state.gridLayout) {
+        centerWrap.addView(
+            buildModeOrderToolbar(
+                activity, palette, "选择工作模式",
+                state.modeReorderActive, state.modeOrderCustomized, cb),
+            UiModels.bottomMarginLp(activity, 10f));
+
+        if (!state.gridLayout || state.modeReorderActive) {
             for (int i = 0; i < modes.size(); i++) {
                 final ModeSpec mode = modes.get(i);
                 centerWrap.addView(
                     buildModeListRow(activity, palette, mode,
-                        TextUtils.equals(state.activeModeId, mode.id), cb),
+                        TextUtils.equals(state.activeModeId, mode.id),
+                        state.modeReorderActive, i, modes.size(), cb),
                     UiModels.bottomMarginLp(activity, 10f));
             }
         } else {
@@ -750,6 +788,13 @@ final class HomeSection {
                 }
                 centerWrap.addView(row, rowLp);
             }
+        }
+
+        // Tablet appends Vibe Coding quick entry card when not already inside orderedModeIds
+        if (!containsModeId(modes, MobileWorkspaceModel.ENTRY_VIBE_CODING)) {
+            centerWrap.addView(
+                buildVibeCodingQuickEntryCard(activity, palette, compact, cb),
+                topMarginLp(activity, 10f));
         }
 
         final LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
@@ -797,7 +842,7 @@ final class HomeSection {
         titleCol.addView(title);
 
         final TextView sub = new TextView(activity);
-        sub.setText(state.isPhone ? "3 种模式" : "4 种模式");
+        sub.setText(state.isPhone ? "3 种模式 · 含 Vibe 快捷入口" : "5 种工作模式 · 含 Vibe 快捷入口");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         sub.setTextColor(palette.inkSecondary);
         titleCol.addView(sub);
@@ -947,7 +992,15 @@ final class HomeSection {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         UiModels.attachPressScale(card);
-        card.setOnClickListener(v -> cb.onSelectWorkMode(mode.id));
+        card.setOnClickListener(v -> {
+            if (mode.quickEntry) {
+                cb.onSelectVibeCodingQuickEntry();
+            } else if (mode.gated) {
+                cb.onSelectInputShareInfo();
+            } else {
+                cb.onSelectWorkMode(mode.id);
+            }
+        });
         return card;
     }
 
@@ -956,12 +1009,23 @@ final class HomeSection {
                                          ModeSpec mode,
                                          boolean running,
                                          Callbacks cb) {
+        return buildModeListRow(activity, palette, mode, running, false, 0, 1, cb);
+    }
+
+    private static View buildModeListRow(Activity activity,
+                                         StudioDrawables.Palette palette,
+                                         ModeSpec mode,
+                                         boolean running,
+                                         boolean reorderActive,
+                                         int index,
+                                         int totalCount,
+                                         Callbacks cb) {
         final LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setClickable(true);
         row.setFocusable(true);
-        row.setAlpha(mode.available ? 1f : 0.56f);
+        row.setAlpha(mode.available ? 1f : 0.62f);
         row.setPadding(
             UiModels.dp(activity, 13f), UiModels.dp(activity, 13f),
             UiModels.dp(activity, 13f), UiModels.dp(activity, 13f));
@@ -994,7 +1058,13 @@ final class HomeSection {
         title.setTextColor(mode.available ? palette.ink : palette.inkSecondary);
         titleRow.addView(title);
 
-        if (running) {
+        if (mode.quickEntry) {
+            titleRow.addView(makeSmallBadge(activity, palette, "快捷入口",
+                palette.accentSoft, palette.accentDeep));
+        } else if (mode.gated) {
+            titleRow.addView(makeSmallBadge(activity, palette, "需独立授权",
+                palette.warningSoft, palette.warning));
+        } else if (running) {
             final LinearLayout pill = new LinearLayout(activity);
             pill.setOrientation(LinearLayout.HORIZONTAL);
             pill.setGravity(Gravity.CENTER_VERTICAL);
@@ -1023,20 +1093,56 @@ final class HomeSection {
         col.addView(titleRow, UiModels.bottomMarginLp(activity, 3f));
 
         final TextView sub = new TextView(activity);
-        sub.setText(mode.available ? mode.subtitle : "请升级电脑端桌伴至最新版本以启用该模式");
+        sub.setText(mode.available ? mode.subtitle
+            : (mode.gated ? mode.subtitle : "请升级电脑端桌伴至最新版本以启用该模式"));
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         sub.setTextColor(palette.inkSecondary);
+        sub.setMaxLines(2);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
         col.addView(sub);
         row.addView(col, new LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        final ImageView chev = UiIcons.glyphImage(
-            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, palette.inkMuted, 18f);
-        row.addView(chev, new LinearLayout.LayoutParams(
-            UiModels.dp(activity, 18f), UiModels.dp(activity, 18f)));
+        if (reorderActive) {
+            final LinearLayout moveBox = new LinearLayout(activity);
+            moveBox.setOrientation(LinearLayout.HORIZONTAL);
+            moveBox.setGravity(Gravity.CENTER_VERTICAL);
+            final View upBtn = makeSmallIconButton(
+                activity, palette, R.drawable.ic_quiet_arrow_up,
+                index > 0 ? palette.ink : palette.inkMuted,
+                "上移 " + mode.title, index > 0,
+                () -> cb.onMoveModeOrder(index, index - 1));
+            final LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
+                UiModels.dp(activity, 32f), UiModels.dp(activity, 32f));
+            upLp.rightMargin = UiModels.dp(activity, 6f);
+            moveBox.addView(upBtn, upLp);
+            final View downBtn = makeSmallIconButton(
+                activity, palette, R.drawable.ic_quiet_arrow_down,
+                index + 1 < totalCount ? palette.ink : palette.inkMuted,
+                "下移 " + mode.title, index + 1 < totalCount,
+                () -> cb.onMoveModeOrder(index, index + 1));
+            moveBox.addView(downBtn, new LinearLayout.LayoutParams(
+                UiModels.dp(activity, 32f), UiModels.dp(activity, 32f)));
+            row.addView(moveBox);
+        } else {
+            final ImageView chev = UiIcons.glyphImage(
+                activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, palette.inkMuted, 18f);
+            row.addView(chev, new LinearLayout.LayoutParams(
+                UiModels.dp(activity, 18f), UiModels.dp(activity, 18f)));
+        }
 
-        UiModels.attachPressScale(row);
-        row.setOnClickListener(v -> cb.onSelectWorkMode(mode.id));
+        if (!reorderActive) {
+            UiModels.attachPressScale(row);
+            row.setOnClickListener(v -> {
+                if (mode.quickEntry) {
+                    cb.onSelectVibeCodingQuickEntry();
+                } else if (mode.gated) {
+                    cb.onSelectInputShareInfo();
+                } else {
+                    cb.onSelectWorkMode(mode.id);
+                }
+            });
+        }
         return row;
     }
 
@@ -1218,6 +1324,506 @@ final class HomeSection {
         return btn;
     }
 
+    private static void appendPcCardList(Activity activity,
+                                         StudioDrawables.Palette palette,
+                                         boolean wide,
+                                         LinearLayout content,
+                                         List<PcCardItem> list,
+                                         Callbacks cb) {
+        if (wide) {
+            for (int i = 0; i < list.size(); i += 2) {
+                final LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.TOP);
+
+                final View leftCard = buildPcCard(activity, palette, list.get(i), cb);
+                final LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                leftLp.rightMargin = UiModels.dp(activity, 12f);
+                row.addView(leftCard, leftLp);
+
+                if (i + 1 < list.size()) {
+                    final View rightCard = buildPcCard(activity, palette, list.get(i + 1), cb);
+                    row.addView(rightCard, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                } else {
+                    row.addView(new View(activity), new LinearLayout.LayoutParams(
+                        0, UiModels.dp(activity, 1f), 1f));
+                }
+                content.addView(row, UiModels.bottomMarginLp(activity, 12f));
+            }
+        } else {
+            for (int i = 0; i < list.size(); i++) {
+                content.addView(
+                    buildPcCard(activity, palette, list.get(i), cb),
+                    UiModels.bottomMarginLp(activity, 11f));
+            }
+        }
+    }
+
+    private static View buildMergedCurrentHostCard(Activity activity,
+                                                   StudioDrawables.Palette palette,
+                                                   boolean wide,
+                                                   PcCardItem pc,
+                                                   int otherHostCount,
+                                                   PcListState state,
+                                                   Callbacks cb) {
+        final LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        final int pad = UiModels.dp(activity, wide ? 18f : 15f);
+        card.setPadding(pad, pad, pad, pad);
+        card.setBackground(StudioDrawables.card(
+            activity,
+            palette.surface,
+            pc.activeSession ? palette.accent : palette.hairline,
+            18f,
+            pc.activeSession ? 1.5f : 0.8f));
+
+        final LinearLayout topRow = new LinearLayout(activity);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.setClickable(true);
+        topRow.setFocusable(true);
+        topRow.setOnClickListener(v -> cb.onOpenPcOptions(pc));
+
+        final FrameLayout osBox = new FrameLayout(activity);
+        osBox.setBackground(StudioDrawables.card(
+            activity, palette.subtle, Color.TRANSPARENT, 14f, 0f));
+        final VectorGlyphDrawable.Glyph osGlyph = "macos".equals(pc.os)
+            ? VectorGlyphDrawable.Glyph.OS_MAC
+            : ("windows".equals(pc.os)
+                ? VectorGlyphDrawable.Glyph.OS_WINDOWS
+                : VectorGlyphDrawable.Glyph.OS_DESKTOP);
+        final int osColor = "windows".equals(pc.os) ? WINDOWS_BRAND_BLUE : palette.ink;
+        final ImageView osIcon = UiIcons.glyphImage(activity, osGlyph, osColor, 22f);
+        final int osPx = UiModels.dp(activity, 22f);
+        osBox.addView(osIcon, new FrameLayout.LayoutParams(osPx, osPx, Gravity.CENTER));
+        final LinearLayout.LayoutParams osLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 50f), UiModels.dp(activity, 50f));
+        osLp.rightMargin = UiModels.dp(activity, 13f);
+        topRow.addView(osBox, osLp);
+
+        final LinearLayout mid = new LinearLayout(activity);
+        mid.setOrientation(LinearLayout.VERTICAL);
+
+        final LinearLayout nameRow = new LinearLayout(activity);
+        nameRow.setOrientation(LinearLayout.HORIZONTAL);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView nameTv = new TextView(activity);
+        nameTv.setText(MobileWorkspaceModel.clampDisplayTitle(pc.name, 26));
+        nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+        nameTv.setTextColor(palette.ink);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        nameRow.addView(nameTv);
+
+        if (pc.activeSession) {
+            nameRow.addView(makeSmallBadge(activity, palette, "当前连接",
+                palette.positiveSoft, palette.onlineText));
+        }
+        mid.addView(nameRow, UiModels.bottomMarginLp(activity, 4f));
+
+        final LinearLayout metaRow = new LinearLayout(activity);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        metaRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView chBadge = new TextView(activity);
+        chBadge.setText(pc.isUsbIp ? "USB 共享网络" : ("usb".equals(pc.channel) ? "USB" : "LAN"));
+        chBadge.setSingleLine(true);
+        chBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        chBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        chBadge.setTextColor(palette.accentDeep);
+        chBadge.setPadding(
+            UiModels.dp(activity, 6f), UiModels.dp(activity, 1.5f),
+            UiModels.dp(activity, 6f), UiModels.dp(activity, 1.5f));
+        chBadge.setBackground(StudioDrawables.card(
+            activity, palette.accentSoft, Color.TRANSPARENT, 5f, 0f));
+        final LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        badgeLp.rightMargin = UiModels.dp(activity, 6f);
+        metaRow.addView(chBadge, badgeLp);
+
+        final View dot = new View(activity);
+        dot.setBackground(StudioDrawables.circleDot(pc.paired ? palette.online : palette.warning));
+        final LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 6.5f), UiModels.dp(activity, 6.5f));
+        dLp.rightMargin = UiModels.dp(activity, 5f);
+        metaRow.addView(dot, dLp);
+
+        final TextView statusTv = new TextView(activity);
+        statusTv.setText(pc.statusLine + (!TextUtils.isEmpty(pc.addressLine) ? " · " + pc.addressLine : ""));
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        statusTv.setTextColor(palette.inkSecondary);
+        statusTv.setFontFeatureSettings("tnum");
+        statusTv.setSingleLine(true);
+        statusTv.setEllipsize(TextUtils.TruncateAt.END);
+        metaRow.addView(statusTv, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mid.addView(metaRow);
+
+        topRow.addView(mid, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final ImageView moreIcon = UiIcons.decorativeImage(
+            activity, R.drawable.ic_quiet_more, palette.inkSecondary, 18f);
+        final LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 18f), UiModels.dp(activity, 18f));
+        mLp.leftMargin = UiModels.dp(activity, 8f);
+        topRow.addView(moreIcon, mLp);
+        card.addView(topRow);
+
+        final View div = UiModels.makeHairlineDivider(activity, palette.softHairline, 0.8f);
+        final LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, UiModels.dp(activity, 0.8f));
+        divLp.topMargin = UiModels.dp(activity, 12f);
+        divLp.bottomMargin = UiModels.dp(activity, 12f);
+        card.addView(div, divLp);
+
+        final LinearLayout actionRow = new LinearLayout(activity);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final String ctaText = !TextUtils.isEmpty(state.continueActionLabel)
+            ? state.continueActionLabel
+            : (state.isPhone ? "选择工作模式" : "扩展副屏");
+        final TextView continueBtn = new TextView(activity);
+        continueBtn.setText(ctaText);
+        continueBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        continueBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        continueBtn.setTextColor(palette.accentFg);
+        continueBtn.setGravity(Gravity.CENTER);
+        continueBtn.setSingleLine(true);
+        continueBtn.setEllipsize(TextUtils.TruncateAt.END);
+        continueBtn.setPadding(
+            UiModels.dp(activity, 16f), 0, UiModels.dp(activity, 16f), 0);
+        continueBtn.setBackground(StudioDrawables.accentButton(activity, palette));
+        UiIcons.setLeadingCompoundIcon(continueBtn, R.drawable.ic_quiet_play, palette.accentFg, 13f, 6f);
+        UiModels.attachPressScale(continueBtn);
+        continueBtn.setOnClickListener(v -> cb.onContinueCurrentHost(pc));
+        final LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+            0, UiModels.dp(activity, 40f), 1f);
+        actionRow.addView(continueBtn, cLp);
+
+        if (otherHostCount > 0) {
+            final TextView switchBtn = new TextView(activity);
+            switchBtn.setText(state.hostSwitcherExpanded
+                ? "收起列表"
+                : String.format(Locale.US, "切换电脑 (%d)", otherHostCount));
+            switchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            switchBtn.setTextColor(palette.ink);
+            switchBtn.setGravity(Gravity.CENTER);
+            switchBtn.setPadding(
+                UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f), 0);
+            switchBtn.setBackground(StudioDrawables.pill(
+                activity, palette.subtle, Color.TRANSPARENT, 0f));
+            UiModels.attachPressScale(switchBtn);
+            switchBtn.setOnClickListener(v -> cb.onToggleHostSwitcher());
+            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 40f));
+            sLp.leftMargin = UiModels.dp(activity, 10f);
+            actionRow.addView(switchBtn, sLp);
+        }
+
+        card.addView(actionRow);
+        return card;
+    }
+
+    private static View buildHomeModeSection(Activity activity,
+                                             StudioDrawables.Palette palette,
+                                             boolean wide,
+                                             PcListState state,
+                                             Callbacks cb) {
+        final LinearLayout section = new LinearLayout(activity);
+        section.setOrientation(LinearLayout.VERTICAL);
+
+        section.addView(
+            buildModeOrderToolbar(
+                activity, palette, "直达工作模式",
+                state.modeReorderActive, state.modeOrderCustomized, cb),
+            UiModels.bottomMarginLp(activity, 10f));
+
+        final List<ModeSpec> modes = buildOrderedModeSpecs(
+            state.orderedModeIds, state.isPhone, state.hostSupportsMirror, state.hostSupportsStylus,
+            true);
+
+        if (state.modeReorderActive || !wide) {
+            for (int i = 0; i < modes.size(); i++) {
+                final ModeSpec mode = modes.get(i);
+                section.addView(
+                    buildModeListRow(activity, palette, mode,
+                        state.hostConnected && TextUtils.equals(state.activeModeId, mode.id),
+                        state.modeReorderActive, i, modes.size(), cb),
+                    UiModels.bottomMarginLp(activity, 9f));
+            }
+        } else {
+            final int cols = 2;
+            for (int i = 0; i < modes.size(); i += cols) {
+                final LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                for (int c = 0; c < cols; c++) {
+                    final int idx = i + c;
+                    final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (c + 1 < cols) {
+                        lp.rightMargin = UiModels.dp(activity, 10f);
+                    }
+                    if (idx < modes.size()) {
+                        final ModeSpec mode = modes.get(idx);
+                        row.addView(
+                            buildModeListRow(activity, palette, mode,
+                                state.hostConnected && TextUtils.equals(state.activeModeId, mode.id),
+                                false, idx, modes.size(), cb), lp);
+                    } else {
+                        row.addView(new View(activity), lp);
+                    }
+                }
+                section.addView(row, UiModels.bottomMarginLp(activity, 10f));
+            }
+        }
+
+        // Tablet shows Vibe Coding quick entry prominently right under ordered mode cards
+        if (!containsModeId(modes, MobileWorkspaceModel.ENTRY_VIBE_CODING)) {
+            section.addView(buildVibeCodingQuickEntryCard(activity, palette, !wide, cb));
+        }
+
+        return section;
+    }
+
+    private static View buildModeOrderToolbar(Activity activity,
+                                              StudioDrawables.Palette palette,
+                                              String heading,
+                                              boolean reorderActive,
+                                              boolean customized,
+                                              Callbacks cb) {
+        final LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(UiModels.dp(activity, 2f), 0, UiModels.dp(activity, 2f), 0);
+
+        final TextView title = new TextView(activity);
+        title.setText(heading);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(palette.inkSecondary);
+        bar.addView(title, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (customized || reorderActive) {
+            final TextView resetBtn = new TextView(activity);
+            resetBtn.setText("恢复默认");
+            resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            resetBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            resetBtn.setTextColor(palette.inkSecondary);
+            resetBtn.setGravity(Gravity.CENTER);
+            resetBtn.setPadding(UiModels.dp(activity, 10f), 0, UiModels.dp(activity, 10f), 0);
+            resetBtn.setBackground(StudioDrawables.pill(
+                activity, palette.subtle, Color.TRANSPARENT, 0f));
+            UiModels.attachPressScale(resetBtn);
+            resetBtn.setOnClickListener(v -> cb.onResetModeOrder());
+            final LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 28f));
+            rLp.rightMargin = UiModels.dp(activity, 8f);
+            bar.addView(resetBtn, rLp);
+        }
+
+        final TextView reorderBtn = new TextView(activity);
+        reorderBtn.setText(reorderActive ? "完成排序" : "调整顺序");
+        reorderBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        reorderBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        reorderBtn.setTextColor(reorderActive ? palette.accentFg : palette.accentDeep);
+        reorderBtn.setGravity(Gravity.CENTER);
+        reorderBtn.setPadding(UiModels.dp(activity, 11f), 0, UiModels.dp(activity, 11f), 0);
+        reorderBtn.setBackground(StudioDrawables.pill(
+            activity,
+            reorderActive ? palette.accent : palette.accentSoft,
+            Color.TRANSPARENT, 0f));
+        UiModels.attachPressScale(reorderBtn);
+        reorderBtn.setOnClickListener(v -> cb.onToggleModeReorder());
+        bar.addView(reorderBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 28f)));
+
+        return bar;
+    }
+
+    private static View buildVibeCodingQuickEntryCard(Activity activity,
+                                                      StudioDrawables.Palette palette,
+                                                      boolean compact,
+                                                      Callbacks cb) {
+        final LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setClickable(true);
+        card.setFocusable(true);
+        card.setPadding(
+            UiModels.dp(activity, 14f), UiModels.dp(activity, compact ? 12f : 13f),
+            UiModels.dp(activity, 14f), UiModels.dp(activity, compact ? 12f : 13f));
+        card.setBackground(StudioDrawables.card(
+            activity, palette.surface, palette.accentBorder, 16f, 1.0f));
+
+        final FrameLayout iconBox = new FrameLayout(activity);
+        iconBox.setBackground(makeModeCoverGradient(activity, 0xFF2563EB, 0xFF06B6D4, 13f, 13f));
+        final ImageView icon = UiIcons.decorativeImage(
+            activity, R.drawable.ic_quiet_keyboard, Color.WHITE, 21f);
+        final int px = UiModels.dp(activity, 21f);
+        iconBox.addView(icon, new FrameLayout.LayoutParams(px, px, Gravity.CENTER));
+        final LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 46f), UiModels.dp(activity, 46f));
+        boxLp.rightMargin = UiModels.dp(activity, 13f);
+        card.addView(iconBox, boxLp);
+
+        final LinearLayout col = new LinearLayout(activity);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        final LinearLayout titleRow = new LinearLayout(activity);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView title = new TextView(activity);
+        title.setText(MobileWorkspaceModel.VIBE_CODING_TITLE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(palette.ink);
+        titleRow.addView(title);
+        titleRow.addView(makeSmallBadge(activity, palette, "快捷入口",
+            palette.accentSoft, palette.accentDeep));
+        col.addView(titleRow, UiModels.bottomMarginLp(activity, 3f));
+
+        final TextView sub = new TextView(activity);
+        sub.setText("语音 + AI 快捷键 + 触控板 · 直达 Vibe 布局");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        sub.setTextColor(palette.inkSecondary);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(sub);
+        card.addView(col, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final ImageView chev = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, palette.accentDeep, 17f);
+        card.addView(chev, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 17f), UiModels.dp(activity, 17f)));
+
+        UiModels.attachPressScale(card);
+        card.setOnClickListener(v -> cb.onSelectVibeCodingQuickEntry());
+        return card;
+    }
+
+    private static List<ModeSpec> buildOrderedModeSpecs(List<String> orderedIds,
+                                                        boolean isPhone,
+                                                        boolean supportsMirror,
+                                                        boolean supportsStylus,
+                                                        boolean includeInputShareGated) {
+        final List<String> ids = (orderedIds != null && !orderedIds.isEmpty())
+            ? orderedIds
+            : MobileWorkspaceModel.defaultModeOrder(isPhone);
+        final List<ModeSpec> out = new ArrayList<>(ids.size());
+        for (int i = 0; i < ids.size(); i++) {
+            final String id = ids.get(i);
+            if (isPhone && MobileWorkspaceModel.MODE_DRAWING_TABLET.equals(id)) {
+                continue;
+            }
+            if (MobileWorkspaceModel.MODE_EXTEND_DISPLAY.equals(id)) {
+                out.add(new ModeSpec(
+                    id, "扩展副屏", "把平板变成电脑的第二块屏幕",
+                    VectorGlyphDrawable.Glyph.MODE_EXTEND,
+                    0xFF1D4ED8, 0xFF38BDF8, true, false, false));
+            } else if (MobileWorkspaceModel.MODE_MIRROR_DISPLAY.equals(id)) {
+                out.add(new ModeSpec(
+                    id, "镜像主屏", "同步显示电脑屏幕",
+                    VectorGlyphDrawable.Glyph.MODE_MIRROR,
+                    0xFF0F766E, 0xFF2DD4BF, supportsMirror, false, false));
+            } else if (MobileWorkspaceModel.MODE_DRAWING_TABLET.equals(id)) {
+                out.add(new ModeSpec(
+                    id, "数位板", "在平板上用笔，在电脑上看画面",
+                    VectorGlyphDrawable.Glyph.MODE_TABLET,
+                    0xFF7C3AED, 0xFFEC4899, supportsStylus, false, false));
+            } else if (MobileWorkspaceModel.MODE_KEYBOARD_TRACKPAD.equals(id)) {
+                out.add(new ModeSpec(
+                    id, "键盘与触控板", "用手机或平板操控电脑",
+                    VectorGlyphDrawable.Glyph.MODE_TRACKPAD,
+                    0xFFB45309, 0xFFF59E0B, true, false, false));
+            } else if (MobileWorkspaceModel.ENTRY_VIBE_CODING.equals(id)) {
+                out.add(new ModeSpec(
+                    id, MobileWorkspaceModel.VIBE_CODING_TITLE,
+                    "语音 + AI 快捷键 + 触控板 · 直达 Vibe 布局",
+                    VectorGlyphDrawable.Glyph.MODE_TRACKPAD,
+                    0xFF2563EB, 0xFF06B6D4, true, true, false));
+            } else if (MobileWorkspaceModel.MODE_INPUT_SHARE.equals(id) && includeInputShareGated) {
+                out.add(new ModeSpec(
+                    id, "键鼠共享", "用电脑键鼠操控平板 · 需独立授权与验证",
+                    VectorGlyphDrawable.Glyph.CAT_CONNECT,
+                    0xFF475569, 0xFF64748B, false, false, true));
+            }
+        }
+        return out;
+    }
+
+    private static boolean containsModeId(List<ModeSpec> modes, String id) {
+        for (int i = 0; i < modes.size(); i++) {
+            if (TextUtils.equals(modes.get(i).id, id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static View makeSmallBadge(Activity activity,
+                                       StudioDrawables.Palette palette,
+                                       String text,
+                                       int bgColor,
+                                       int fgColor) {
+        final TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(fgColor);
+        tv.setSingleLine(true);
+        tv.setPadding(
+            UiModels.dp(activity, 6.5f), UiModels.dp(activity, 1.5f),
+            UiModels.dp(activity, 6.5f), UiModels.dp(activity, 1.5f));
+        tv.setBackground(StudioDrawables.pill(activity, bgColor, Color.TRANSPARENT, 0f));
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = UiModels.dp(activity, 6f);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private static View makeSmallIconButton(Activity activity,
+                                            StudioDrawables.Palette palette,
+                                            int drawableRes,
+                                            int iconColor,
+                                            String contentDesc,
+                                            boolean enabled,
+                                            Runnable onTap) {
+        final FrameLayout btn = new FrameLayout(activity);
+        btn.setContentDescription(contentDesc);
+        btn.setClickable(enabled);
+        btn.setFocusable(enabled);
+        btn.setEnabled(enabled);
+        btn.setAlpha(enabled ? 1f : 0.35f);
+        btn.setBackground(StudioDrawables.circleButton(
+            activity, palette.subtle, palette.hairline, 0.8f));
+        final ImageView iv = UiIcons.decorativeImage(activity, drawableRes, iconColor, 15f);
+        final int px = UiModels.dp(activity, 15f);
+        btn.addView(iv, new FrameLayout.LayoutParams(px, px, Gravity.CENTER));
+        if (enabled) {
+            UiModels.attachPressScale(btn);
+            btn.setOnClickListener(v -> onTap.run());
+        }
+        return btn;
+    }
+
+    private static LinearLayout.LayoutParams topMarginLp(Activity activity, float topDp) {
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = UiModels.dp(activity, topDp);
+        return lp;
+    }
+
     private static final class ModeSpec {
         final String id;
         final String title;
@@ -1226,10 +1832,13 @@ final class HomeSection {
         final int colorStart;
         final int colorEnd;
         final boolean available;
+        final boolean quickEntry;
+        final boolean gated;
 
         ModeSpec(String id, String title, String subtitle,
                  VectorGlyphDrawable.Glyph glyph,
-                 int colorStart, int colorEnd, boolean available) {
+                 int colorStart, int colorEnd, boolean available,
+                 boolean quickEntry, boolean gated) {
             this.id = id;
             this.title = title;
             this.subtitle = subtitle;
@@ -1237,6 +1846,8 @@ final class HomeSection {
             this.colorStart = colorStart;
             this.colorEnd = colorEnd;
             this.available = available;
+            this.quickEntry = quickEntry;
+            this.gated = gated;
         }
     }
 }

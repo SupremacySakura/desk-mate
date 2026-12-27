@@ -106,7 +106,8 @@ void SessionLink::start_new_session(std::uint32_t video_stream_id,
       deskmate::protocol::kInputCapColorProfile |
       deskmate::protocol::kInputCapMicUplink |
       deskmate::protocol::kInputCapLanUdpFec |
-      deskmate::protocol::kInputCapTextInput;
+      deskmate::protocol::kInputCapTextInput |
+      deskmate::protocol::kInputCapReadinessFeedback;
   if (stylus_pen_available_) {
     input_caps = static_cast<std::uint16_t>(
         input_caps | deskmate::protocol::kInputCapStylusPen);
@@ -551,6 +552,47 @@ SessionLink::take_uplink_audio_frames() {
     return {};
   }
   return session_->take_uplink_audio_frames();
+}
+
+std::vector<deskmate::protocol::SessionReadinessMessage>
+SessionLink::take_session_readiness_messages() {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr) {
+    return {};
+  }
+  return session_->take_session_readiness_messages();
+}
+
+bool SessionLink::peer_has_capabilities() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr && session_->peer_capabilities().has_value();
+}
+
+bool SessionLink::peer_supports_readiness_feedback() const {
+  std::lock_guard lock(session_mutex_);
+  return session_ != nullptr && session_->peer_supports_readiness_feedback();
+}
+
+std::uint16_t SessionLink::peer_protocol_caps() const {
+  std::lock_guard lock(session_mutex_);
+  if (session_ == nullptr || !session_->peer_capabilities().has_value()) {
+    return 0;
+  }
+  std::uint16_t caps = 0;
+  if (session_->peer_supports_clipboard_sync()) {
+    caps |= deskmate::protocol::kInputCapClipboardSync;
+  }
+  if (session_->peer_supports_readiness_feedback()) {
+    caps |= deskmate::protocol::kInputCapReadinessFeedback;
+  }
+  if (session_->peer_supports_input_share()) {
+    caps |= deskmate::protocol::kInputCapInputShare;
+  }
+  return caps;
+}
+
+std::size_t SessionLink::pending_video_frames() const {
+  return queued_video_frames_.load(std::memory_order_acquire);
 }
 
 bool SessionLink::request_resolution_reconfigure(std::uint16_t width,

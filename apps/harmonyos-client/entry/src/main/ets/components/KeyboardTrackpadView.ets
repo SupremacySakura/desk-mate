@@ -111,6 +111,8 @@ export struct KeyboardTrackpadView {
   @Prop micActive: boolean = false;
   @Prop @Watch('onExternalReleaseModifiers') releaseModifiersToken: number = 0;
   @Prop @Watch('onDismissModalTokenChanged') dismissModalToken: number = 0;
+  @Prop @Watch('onLaunchLayoutTokenChanged') launchLayoutMode: string = '';
+  @Prop @Watch('onLaunchLayoutTokenChanged') launchLayoutToken: number = 0;
   @StorageProp(REDUCE_MOTION_STORAGE_KEY) private reduceMotion: boolean = false;
   @StorageProp(USER_REDUCE_MOTION_STORAGE_KEY) private userReduceMotion: boolean = false;
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
@@ -159,11 +161,59 @@ export struct KeyboardTrackpadView {
 
   aboutToAppear(): void {
     this.syncDefaultOsLayout();
+    this.applyLaunchLayout(this.launchLayoutMode);
     this.onDeviceFormChanged();
     this.onTouchBarConfigJsonChanged();
     this.onTouchBarRecentAppsJsonChanged();
     this.onVibeConfigJsonChanged();
     this.onLayoutModeChanged(this.layoutMode);
+    this.syncVibeMicStandby();
+  }
+
+  private resolveLaunchLayout(raw: string): PeripheralLayoutMode {
+    const trimmed: string = raw.trim();
+    if (trimmed === 'vibe' || trimmed === 'vibe_coding') {
+      return 'vibe';
+    }
+    if (trimmed === 'trackpad') {
+      return 'trackpad';
+    }
+    if (trimmed === 'keyboard') {
+      return 'keyboard';
+    }
+    if (trimmed === 'split' && !this.isPhone) {
+      return 'split';
+    }
+    return this.isPhone ? 'keyboard' : 'split';
+  }
+
+  private applyLaunchLayout(raw: string): void {
+    const trimmed: string = raw.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    const target: PeripheralLayoutMode = this.resolveLaunchLayout(trimmed);
+    if (this.layoutMode === 'vibe' && target !== 'vibe') {
+      this.vibeAbortToken += 1;
+    }
+    this.layoutMode = target;
+    if (target === 'keyboard') {
+      this.touchBarExpanded = !this.isPhone;
+    } else {
+      this.touchBarExpanded = false;
+    }
+  }
+
+  private onLaunchLayoutTokenChanged(): void {
+    if (this.launchLayoutMode.trim().length === 0) {
+      return;
+    }
+    const prev: PeripheralLayoutMode = this.layoutMode;
+    this.applyLaunchLayout(this.launchLayoutMode);
+    if (prev !== this.layoutMode) {
+      this.onLayoutModeChanged(this.layoutMode);
+      this.syncVibeMicStandby();
+    }
   }
 
   private onVibeConfigJsonChanged(): void {

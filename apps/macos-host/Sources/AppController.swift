@@ -60,6 +60,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastUsbNetPollUptime: TimeInterval = 0
     var lastKnownUsbNetActiveIps: Set<String> = []
     var idleFrameRatePolicy: IdleFrameRatePolicy = .defaultPolicy
+    var performancePreset: PerformancePreferencePreset = .smartBalanced
+    var devicePresetOverrides: [String: PerformancePreferencePreset] = [:]
+    var devicePriorityTiers: [String: DevicePriorityTier] = [:]
     var serviceRunning = false
     var serviceTransitioning = false
     var onlineDeviceIDs: Set<String> = []
@@ -198,6 +201,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             from: .standard,
             key: Self.idleFrameRatePolicyPreference
         )
+        if let rawPreset = UserDefaults.standard.string(forKey: PerformancePreferencePreset.userDefaultsKey),
+           let parsedPreset = PerformancePreferencePreset(rawValue: rawPreset) {
+            self.performancePreset = parsedPreset
+        }
+        if let rawOverrides = UserDefaults.standard.dictionary(forKey: PerformancePreferencePreset.deviceOverridesKey) as? [String: String] {
+            var map: [String: PerformancePreferencePreset] = [:]
+            for (k, v) in rawOverrides {
+                if let parsed = PerformancePreferencePreset(rawValue: v) {
+                    map[k] = parsed
+                }
+            }
+            self.devicePresetOverrides = map
+        }
+        if let rawPriorities = UserDefaults.standard.dictionary(forKey: DevicePriorityTier.userDefaultsKey) as? [String: String] {
+            var map: [String: DevicePriorityTier] = [:]
+            for (k, v) in rawPriorities {
+                if let parsed = DevicePriorityTier(rawValue: v) {
+                    map[k] = parsed
+                }
+            }
+            self.devicePriorityTiers = map
+        }
         super.init()
     }
 

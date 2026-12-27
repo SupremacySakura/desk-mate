@@ -24,8 +24,28 @@ pub struct HostStateSnapshot {
     pub lan: SnapshotLan,
     pub usb_net: SnapshotUsbNet,
     pub update: SnapshotUpdate,
+    pub power_thermal: SnapshotPowerThermal,
     pub diagnostic_text: String,
     pub recent_logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnapshotPowerThermal {
+    pub battery_percent: Option<u8>,
+    pub is_charging: Option<bool>,
+    /// `"nominal" | "fair" | "serious" | "critical" | "unknown"`
+    pub thermal_pressure: String,
+}
+
+impl Default for SnapshotPowerThermal {
+    fn default() -> Self {
+        Self {
+            battery_percent: None,
+            is_charging: None,
+            thermal_pressure: "unknown".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -93,6 +113,18 @@ pub struct SnapshotActiveSession {
     pub readiness_stage: u8,
     pub surface_generation: u32,
     pub aoa_hid_verified: bool,
+    pub performance_preset: String,
+    pub priority_tier: String,
+    pub capture_new_fps: Option<f32>,
+    pub capture_idle_repeat_fps: Option<f32>,
+    pub encode_fps: Option<f32>,
+    pub send_fps: Option<f32>,
+    pub receive_fps: Option<f32>,
+    pub decode_fps: Option<f32>,
+    pub commit_fps: Option<f32>,
+    pub encode_ms: Option<f32>,
+    pub send_queue_depth: Option<u32>,
+    pub is_idle_paced: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -158,6 +190,7 @@ pub struct SnapshotIdleFpsPolicy {
     pub enabled: bool,
     pub idle_fps: i32,
     pub active_fps: i32,
+    pub mode: String,
 }
 
 impl Default for SnapshotIdleFpsPolicy {
@@ -166,6 +199,7 @@ impl Default for SnapshotIdleFpsPolicy {
             enabled: true,
             idle_fps: 60,
             active_fps: 60,
+            mode: String::new(),
         }
     }
 }

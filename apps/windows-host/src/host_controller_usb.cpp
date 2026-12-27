@@ -401,6 +401,11 @@ void HostController::discovery_loop() {
                 store_.scale_percent_for(final_dev_id, resolved_id.serial);
             ch->mirror_source_device_name =
                 store_.mirror_source_for(final_dev_id, resolved_id.serial);
+            ch->performance_preset_override =
+                store_.performance_preset_for(final_dev_id, resolved_id.serial);
+            ch->priority_tier =
+                store_.priority_tier_for(final_dev_id, resolved_id.serial);
+            apply_effective_performance_preset_locked(ch, false);
             ch->last_metric_time = std::chrono::steady_clock::now();
             ch->capture_diag.reset(static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1510,6 +1515,12 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
               TouchInputMode::NativeTouch) {
         ch->last_mouse_ns.store(now_ns, std::memory_order_release);
       }
+      if (!ordered_batch.empty() || !pen_batch.empty()) {
+        std::lock_guard lock(mutex_);
+        if (ch->capture != nullptr) {
+          ch->capture->notify_activity();
+        }
+      }
     }
 
     // Route Touch Bar messages (subscribe / actions) and drive collectors.
@@ -1660,6 +1671,27 @@ void HostController::link_worker_loop(const std::shared_ptr<LinkChannel>& ch) {
             latest_rms = muted ? 0.0F : (latest_rms * 0.55F + frame_rms * 0.45F);
           }
           ch->mic_rms_level.store(latest_rms, std::memory_order_release);
+        }
+      }
+
+      // T02: Drain SessionReadiness (0x1E) feedback and cache peer protocol caps.
+      const auto readiness_batch =
+          ch->session->take_session_readiness_messages();
+      for (const auto& rmsg : readiness_batch) {
+        ch->cached_readiness_stage.store(
+            static_cast<std::uint8_t>(rmsg.stage), std::memory_order_relaxed);
+        ch->cached_surface_generation.store(rmsg.surface_generation,
+                                            std::memory_order_relaxed);
+        if ((rmsg.flags & deskmate::protocol::kReadinessFlagLegacyPeer) != 0) {
+          ch->cached_peer_is_legacy.store(true, std::memory_order_relaxed);
+        }
+      }
+      if (ch->session->peer_has_capabilities()) {
+        const std::uint16_t peer_caps = ch->session->peer_protocol_caps();
+        ch->cached_peer_protocol_caps.store(peer_caps,
+                                            std::memory_order_relaxed);
+        if (!ch->session->peer_supports_readiness_feedback()) {
+          ch->cached_peer_is_legacy.store(true, std::memory_order_relaxed);
         }
       }
     }
@@ -1823,10 +1855,23 @@ void HostController::update_channel_metrics(
     const CaptureMetricSnapshot cap_snap =
         read_capture_metrics_guarded(ch->capture.get());
     const std::uint64_t captured = cap_snap.received_frames;
+    const std::uint64_t new_captured = cap_snap.new_captured_frames;
+    const std::uint64_t idle_repeat = cap_snap.idle_repeat_frames;
     const std::uint64_t encoded = cap_snap.encoded_frames;
     const std::uint64_t keyframes = cap_snap.keyframes;
     const std::uint64_t mft_congestion = cap_snap.mft_congestion_skips;
     const std::uint64_t usb_congestion = cap_snap.usb_congestion_skips;
+    ch->live_is_idle_paced = cap_snap.is_idle_paced;
+    if (cap_snap.active && cap_snap.last_encode_ms >= 0.0) {
+      ch->live_encode_ms = cap_snap.last_encode_ms;
+    } else if (!cap_snap.active) {
+      ch->live_encode_ms.reset();
+    }
+    ch->live_send_queue_depth =
+        ch->session != nullptr
+            ? std::optional<std::uint32_t>(
+                  static_cast<std::uint32_t>(ch->session->pending_video_frames()))
+            : std::nullopt;
 
     // P0/P4/P5: Drain capture diagnostic logs, refresh DXGI availability hint,
     // evaluate P4 strict first-frame watchdog and P5 session stall safeguard.
@@ -1896,6 +1941,10 @@ void HostController::update_channel_metrics(
     if (ch->session_generation != 0 &&
         ch->session_generation != ch->session->session_generation()) {
       ch->session_generation = ch->session->session_generation();
+      ch->cached_readiness_stage.store(0, std::memory_order_relaxed);
+      ch->cached_surface_generation.store(0, std::memory_order_relaxed);
+      ch->cached_peer_protocol_caps.store(0, std::memory_order_relaxed);
+      ch->cached_peer_is_legacy.store(false, std::memory_order_relaxed);
       ch->capture_window.rebase(captured, now_ns);
       ch->encode_window.rebase(encoded, now_ns);
       ch->send_window.rebase(st.frames_sent, now_ns);
@@ -1925,6 +1974,8 @@ void HostController::update_channel_metrics(
       ch->previous_send_backpressure = ch->write_blocked_events;
       ch->last_mft_congestion = mft_congestion;
       ch->last_metric_captured = captured;
+      ch->last_metric_new_captured = new_captured;
+      ch->last_metric_idle_repeat = idle_repeat;
       ch->last_metric_encoded = encoded;
     }
     (void)ch->capture_window.observe(captured, now_ns);
@@ -1970,16 +2021,33 @@ void HostController::update_channel_metrics(
       } else {
         ch->live_capture_fps = 0;
       }
+      if (ch->capture != nullptr && new_captured >= ch->last_metric_new_captured) {
+        ch->live_capture_new_fps =
+            static_cast<double>(new_captured - ch->last_metric_new_captured) / dt;
+      } else if (ch->capture == nullptr) {
+        ch->live_capture_new_fps.reset();
+      }
+      if (ch->capture != nullptr && idle_repeat >= ch->last_metric_idle_repeat) {
+        ch->live_capture_idle_repeat_fps =
+            static_cast<double>(idle_repeat - ch->last_metric_idle_repeat) / dt;
+      } else if (ch->capture == nullptr) {
+        ch->live_capture_idle_repeat_fps.reset();
+      }
       if (ch->capture != nullptr && encoded >= ch->last_metric_encoded) {
-        ch->live_encode_fps = static_cast<int>(
-            std::lround(static_cast<double>(encoded - ch->last_metric_encoded) /
-                        dt));
+        const double enc_fps =
+            static_cast<double>(encoded - ch->last_metric_encoded) / dt;
+        ch->live_encode_fps = static_cast<int>(std::lround(enc_fps));
+        ch->live_encode_fps_opt = enc_fps;
       } else {
         ch->live_encode_fps = 0;
+        if (ch->capture == nullptr) {
+          ch->live_encode_fps_opt.reset();
+        }
       }
       if (ch->capture != nullptr && sent >= ch->last_metric_frames) {
         const double inst_fps =
             static_cast<double>(sent - ch->last_metric_frames) / dt;
+        ch->live_send_fps_opt = inst_fps;
         const int smoothed =
             (ch->live_fps > 0 && inst_fps > 0.5)
                 ? static_cast<int>(
@@ -1988,6 +2056,9 @@ void HostController::update_channel_metrics(
         ch->live_fps = smoothed;
       } else {
         ch->live_fps = 0;
+        if (ch->capture == nullptr) {
+          ch->live_send_fps_opt.reset();
+        }
       }
       if (tx >= ch->last_metric_tx_bytes) {
         ch->live_bitrate_mbps =
@@ -2000,11 +2071,21 @@ void HostController::update_channel_metrics(
       ch->last_metric_frames = sent;
       ch->last_metric_tx_bytes = tx;
       ch->last_metric_captured = captured;
+      ch->last_metric_new_captured = new_captured;
+      ch->last_metric_idle_repeat = idle_repeat;
       ch->last_metric_encoded = encoded;
       if (ch->is_lan && ch->capture != nullptr && ch->session != nullptr) {
-        const std::uint32_t target_kbps =
+        const std::uint32_t raw_target_kbps =
             ch->session->lan_metrics().target_bitrate_kbps;
-        if (target_kbps > 0) {
+        if (raw_target_kbps > 0) {
+          const double weight =
+              ch->last_applied_priority_weight > 0.0
+                  ? ch->last_applied_priority_weight
+                  : 1.0;
+          const std::uint32_t target_kbps = static_cast<std::uint32_t>(
+              std::clamp<std::int64_t>(
+                  std::llround(static_cast<double>(raw_target_kbps) * weight),
+                  4000LL, 120000LL));
           const std::uint32_t prev_kbps = ch->last_applied_abr_bitrate_kbps;
           const std::uint32_t diff = (target_kbps > prev_kbps)
                                          ? (target_kbps - prev_kbps)

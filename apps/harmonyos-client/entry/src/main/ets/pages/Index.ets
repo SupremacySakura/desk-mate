@@ -68,6 +68,7 @@ import {
   buildWorkModesForState,
   codecDisplayName,
   colorProfileDisplayName,
+  defaultHarmonyModeOrder,
   normalizeColorProfileMode,
   dynamicRangeDisplayName,
   normalizeDynamicRangeMode,
@@ -79,15 +80,24 @@ import {
   findWorkModeById,
   HostDeviceItem,
   hostOsDisplayName,
+  HUD_PRIMARY_ACTIONS_STORAGE_KEY,
+  isHarmonyModeOrderCustomized,
   isSameRecentHost,
+  lookupPerHostLastMode,
   maxBitrateDisplayName,
+  MODE_ORDER_STORAGE_KEY_PHONE,
+  MODE_ORDER_STORAGE_KEY_TABLET,
+  ModeLaunchEntryId,
+  moveHarmonyModeOrderItem,
   normalizeMaxBitrateMbps,
   normalizeResolutionKey,
   normalizeStreamQualityPreset,
   normalizeTrackpadScrollSpeed,
   normalizeTrackpadSpeed,
   Page,
+  parseHarmonyModeOrderJson,
   parseRecentHostsJson,
+  PER_HOST_MODE_MEMORY_STORAGE_KEY,
   RecentHostRecord,
   recentRecordToOfflineItem,
   refreshDisplayName,
@@ -96,9 +106,11 @@ import {
   resolutionDisplayName,
   resolveTargetResolutionDims,
   resolveUsbHostIdentity,
+  serializeHarmonyModeOrder,
   serializeRecentHosts,
   shouldReturnHomeOnDisconnect,
   streamQualityDisplayName,
+  upsertPerHostLastModeJson,
   upsertRecentHost,
   WorkModeId,
   WorkModeItem
@@ -218,6 +230,10 @@ PersistentStorage.persistProp('deskMateThreeFingerGesture', true);
 PersistentStorage.persistProp('deskMateFourFingerMissionControl', true);
 PersistentStorage.persistProp('deskMateAudioPlayback', true);
 PersistentStorage.persistProp('deskMateMicAec', true);
+PersistentStorage.persistProp(MODE_ORDER_STORAGE_KEY_TABLET, '');
+PersistentStorage.persistProp(MODE_ORDER_STORAGE_KEY_PHONE, '');
+PersistentStorage.persistProp(PER_HOST_MODE_MEMORY_STORAGE_KEY, '[]');
+PersistentStorage.persistProp(HUD_PRIMARY_ACTIONS_STORAGE_KEY, '');
 
 interface LanHostCacheEntry {
   host: DiscoveredLanHost;
@@ -273,6 +289,10 @@ struct Index {
   @StorageLink('deskMateFourFingerMissionControl') private fourFingerMissionControlEnabled: boolean = true;
   @StorageLink('deskMateAudioPlayback') private audioPlaybackEnabled: boolean = true;
   @StorageLink('deskMateMicAec') private micAecEnabled: boolean = true;
+  @StorageLink(MODE_ORDER_STORAGE_KEY_TABLET) private modeOrderTabletJson: string = '';
+  @StorageLink(MODE_ORDER_STORAGE_KEY_PHONE) private modeOrderPhoneJson: string = '';
+  @StorageLink(PER_HOST_MODE_MEMORY_STORAGE_KEY) private perHostModeMemoryJson: string = '[]';
+  @StorageLink(HUD_PRIMARY_ACTIONS_STORAGE_KEY) private hudPrimaryActionsJson: string = '';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDarkMode: boolean = false;
   @State private selectedComputerName: string = '';
   @State private settingsReturnPage: Page = 'home';
@@ -323,6 +343,9 @@ struct Index {
   @State private micDriverUnavailable: boolean = false;
   @State private micHostAck: boolean = false;
   @State private keyboardLayoutMode: string = 'split';
+  @State private keyboardLaunchLayoutMode: string = '';
+  @State private keyboardLaunchLayoutToken: number = 0;
+  @State private displayPenActive: boolean = false;
   private vibeMicStandbyRequested: boolean = false;
   private vibeMicStandbyPausedForBackground: boolean = false;
   private audioDownlinkActive: boolean = false;
@@ -501,6 +524,7 @@ struct Index {
         this.tabletTargetHeight = 0;
         this.displayPenRouter.cancelIfActive(false);
         this.displayPenRouter.clearStylusActivity();
+        this.displayPenActive = false;
         this.displayGestureRecognizer.reset(true, this.displayGestureListener);
         this.displayGestureRecognizer.clearStylusActivity();
         this.clearDisplayGestureGateTimer();
@@ -872,6 +896,7 @@ struct Index {
         this.syncDisplayMultiFingerConfig();
       } else {
         this.displayPenRouter.cancelIfActive(false);
+        this.displayPenActive = false;
         this.displayGestureRecognizer.reset(true, this.displayGestureListener);
       }
       native.setTouchEnabled(active);
@@ -2003,6 +2028,7 @@ struct Index {
     } else {
       this.displayGestureRecognizer.reset(true, this.displayGestureListener);
       this.displayPenRouter.cancelIfActive(false);
+      this.displayPenActive = false;
       this.syncDisplayGestureGate();
     }
   }
@@ -3253,12 +3279,72 @@ struct Index {
     }
   }
 
-  private recordLastWorkMode(workMode: string): void {
-    const normalized: string = normalizeLastWorkMode(workMode);
-    if (normalized.length === 0 || normalized === this.lastWorkMode) {
+  private activeStableHostId(): string {
+    if (this.lanSessionActive) {
+      return `lan:${this.lanFingerprint.length > 0 ? this.lanFingerprint : (this.lanHostIp.length > 0 ? this.lanHostIp : 'host')}`;
+    }
+    return this.activeHostIdentity().id;
+  }
+
+  private currentModeOrder(): Array<ModeLaunchEntryId> {
+    const rawJson: string = this.isPhone ? this.modeOrderPhoneJson : this.modeOrderTabletJson;
+    return parseHarmonyModeOrderJson(rawJson, this.isPhone);
+  }
+
+  private isCurrentModeOrderCustomized(): boolean {
+    return isHarmonyModeOrderCustomized(this.currentModeOrder(), this.isPhone);
+  }
+
+  private handleMoveModeOrder(fromIndex: number, toIndex: number): void {
+    const next: Array<ModeLaunchEntryId> = moveHarmonyModeOrderItem(this.currentModeOrder(), fromIndex, toIndex);
+    const json: string = serializeHarmonyModeOrder(next);
+    if (this.isPhone) {
+      this.modeOrderPhoneJson = json;
+    } else {
+      this.modeOrderTabletJson = json;
+    }
+  }
+
+  private handleResetModeOrder(): void {
+    const json: string = serializeHarmonyModeOrder(defaultHarmonyModeOrder(this.isPhone));
+    if (this.isPhone) {
+      this.modeOrderPhoneJson = json;
+    } else {
+      this.modeOrderTabletJson = json;
+    }
+    this.showToast('已恢复默认模式顺序');
+  }
+
+  private recordPerHostLastMode(entryId: ModeLaunchEntryId): void {
+    const hostId: string = this.activeStableHostId();
+    if (hostId.length === 0 || this.link.state !== 'connected') {
       return;
     }
-    this.lastWorkMode = normalized;
+    const nextJson: string = upsertPerHostLastModeJson(this.perHostModeMemoryJson, hostId, entryId);
+    if (nextJson !== this.perHostModeMemoryJson) {
+      this.perHostModeMemoryJson = nextJson;
+    }
+  }
+
+  private isDisplayHudFaultPresent(): boolean {
+    const fault: ClientFaultAttribution = this.currentFaultAttribution();
+    return fault.kind !== 'none' && fault.title.length > 0;
+  }
+
+  private displayHudFaultMessage(): string {
+    const fault: ClientFaultAttribution = this.currentFaultAttribution();
+    return fault.kind !== 'none' ? fault.title : '';
+  }
+
+  private recordLastWorkMode(workMode: string): void {
+    const normalized: string = normalizeLastWorkMode(workMode);
+    if (normalized.length === 0) {
+      return;
+    }
+    if (normalized !== this.lastWorkMode) {
+      this.lastWorkMode = normalized;
+    }
+    this.recordPerHostLastMode(normalized as ModeLaunchEntryId);
   }
 
   private clearPendingMirrorAutoEnter(): void {
@@ -3284,12 +3370,12 @@ struct Index {
     this.lastDisplayWorkMode = 3;
     this.activeWorkModeId = 'mirror_display';
     this.enteredThisLink = true;
-    this.recordLastWorkMode('mirror_display');
     native.setWorkMode(3);
     const snap: EngineSnapshot | undefined = parsed !== undefined ? parsed : this.parseEngine();
     const mirrorFrameAlreadyReady: boolean =
       this.frameReady && snap !== undefined && snap.workMode === 3;
     if (mirrorFrameAlreadyReady) {
+      this.recordLastWorkMode('mirror_display');
       this.clearPendingMirrorAutoEnter();
       this.resetDisplayWatchdogForEntry();
       this.navigate('display');
@@ -3315,6 +3401,7 @@ struct Index {
       rendered > this.pendingMirrorBaselineRendered ||
       (this.pendingMirrorBaselineRendered > 0 && rendered > 0 && rendered < this.pendingMirrorBaselineRendered);
     if (parsed.workMode === 3 && this.frameReady && renderedAdvanced) {
+      this.recordLastWorkMode('mirror_display');
       this.clearPendingMirrorAutoEnter();
       this.resetDisplayWatchdogForEntry();
       this.navigate('display');
@@ -3378,7 +3465,29 @@ struct Index {
     this.clearKeyboardReconnectState();
     this.defaultConnectModeController.markConsumedForCurrentSession();
     this.activeWorkModeId = 'keyboard_trackpad';
+    const defaultLayout: string = this.isPhone ? 'keyboard' : 'split';
+    this.keyboardLaunchLayoutMode = defaultLayout;
+    this.keyboardLaunchLayoutToken += 1;
+    this.keyboardLayoutMode = defaultLayout;
     this.recordLastWorkMode('keyboard_trackpad');
+    this.enteredThisLink = true;
+    native.setWorkMode(2);
+    this.keyboardWorkModeLastSentAt = Date.now();
+    this.navigate('keyboard');
+  }
+
+  private enterVibeCodingQuickEntry(): void {
+    this.bgKeepAliveSuppressedByCancel = false;
+    this.clearKeyboardReconnectState();
+    this.defaultConnectModeController.markConsumedForCurrentSession();
+    this.activeWorkModeId = 'keyboard_trackpad';
+    this.keyboardLaunchLayoutMode = 'vibe';
+    this.keyboardLaunchLayoutToken += 1;
+    this.keyboardLayoutMode = 'vibe';
+    if ('keyboard_trackpad' !== this.lastWorkMode) {
+      this.lastWorkMode = 'keyboard_trackpad';
+    }
+    this.recordPerHostLastMode('vibe_coding');
     this.enteredThisLink = true;
     native.setWorkMode(2);
     this.keyboardWorkModeLastSentAt = Date.now();
@@ -3634,6 +3743,39 @@ struct Index {
     return 'extend_display';
   }
 
+  private handleSelectModeEntry(entryId: ModeLaunchEntryId): void {
+    if (entryId === 'vibe_coding') {
+      if (this.link.state === 'error') {
+        this.accessoryLink.retry();
+        return;
+      }
+      if (this.isDisconnected()) {
+        this.triggerReconnect(false);
+        return;
+      }
+      if (this.link.state === 'connected') {
+        this.enterVibeCodingQuickEntry();
+        return;
+      }
+      this.showToast('请先通过 USB-C 数据线或局域网连接电脑');
+      return;
+    }
+    this.handleSelectModeById(entryId as WorkModeId);
+  }
+
+  private handleLaunchModeFromHome(card: ComputerCardModel, entryId: ModeLaunchEntryId): void {
+    if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
+      if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
+        return;
+      }
+      this.selectedComputerName = card.name;
+      this.navigate('modes');
+      return;
+    }
+    this.selectedComputerName = card.name;
+    this.handleSelectModeEntry(entryId);
+  }
+
   private handleSelectModeById(modeId: WorkModeId): void {
     const modes: Array<WorkModeItem> = buildWorkModesForState(
       this.link.state,
@@ -3673,6 +3815,7 @@ struct Index {
       this.displayGestureToastVisible = false;
       this.displayGestureRecognizer.reset(true, this.displayGestureListener);
       this.displayPenRouter.cancelIfActive(false);
+      this.displayPenActive = false;
     }
     if (this.latestEngineJson !== this.engine) {
       this.engine = this.latestEngineJson;
@@ -4259,6 +4402,7 @@ struct Index {
           linkRttMs: this.linkRttMs,
           lanRttMs: this.lanRttMs,
           activeHostName: this.activeHostIdentity().name,
+          activeHostIdentityId: this.activeStableHostId(),
           activeHostOs: this.activeHostIdentity().os,
           activeTransport: this.activeTransport,
           lanSessionActive: this.lanSessionActive,
@@ -4272,6 +4416,12 @@ struct Index {
           recentHosts: this.visibleRecentHosts(),
           pendingPairToken: this.pendingPairToken,
           pendingPairCard: this.pendingPairCard,
+          modeOrder: this.currentModeOrder(),
+          modeOrderCustomized: this.isCurrentModeOrderCustomized(),
+          perHostLastModeJson: this.perHostModeMemoryJson,
+          currentWorkMode: this.currentWorkMode,
+          hostSupportsMirrorDisplay: this.hostSupportsMirrorDisplay,
+          hostSupportsStylusPen: this.hostSupportsStylusPen,
           onOpenDiagnostics: (card?: ComputerCardModel) => {
             this.inspectedCard = card;
             this.diagnosticsReturnPage = 'home';
@@ -4287,6 +4437,15 @@ struct Index {
           onRefreshAll: () => this.handleRefreshAll(),
           onOpenComputerModes: (card: ComputerCardModel) => this.handleOpenComputerModes(card),
           onQuickLaunchComputer: (card: ComputerCardModel) => this.handleQuickLaunchComputer(card),
+          onLaunchModeFromHome: (card: ComputerCardModel, entryId: ModeLaunchEntryId) => {
+            this.handleLaunchModeFromHome(card, entryId);
+          },
+          onMoveModeOrder: (fromIndex: number, toIndex: number) => {
+            this.handleMoveModeOrder(fromIndex, toIndex);
+          },
+          onResetModeOrder: () => {
+            this.handleResetModeOrder();
+          },
           onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint?: string) => {
             this.handleConnectLanHost(ip, port, pin, expectedFingerprint ?? '');
           },
@@ -4325,12 +4484,22 @@ struct Index {
             this.hostSupportsMirrorDisplay,
             this.hostSupportsStylusPen
           ),
+          modeOrder: this.currentModeOrder(),
+          modeOrderCustomized: this.isCurrentModeOrderCustomized(),
+          lastHostModeId: lookupPerHostLastMode(this.perHostModeMemoryJson, this.activeStableHostId(), this.isPhone),
           onBack: () => this.navigate('home'),
           onOpenSettings: () => {
             this.settingsReturnPage = 'modes';
             this.navigate('settings');
           },
-          onSelectMode: (modeId: WorkModeId) => this.handleSelectModeById(modeId),
+          onSelectMode: (_modeId: WorkModeId) => {},
+          onSelectModeEntry: (entryId: ModeLaunchEntryId) => this.handleSelectModeEntry(entryId),
+          onMoveModeOrder: (fromIndex: number, toIndex: number) => {
+            this.handleMoveModeOrder(fromIndex, toIndex);
+          },
+          onResetModeOrder: () => {
+            this.handleResetModeOrder();
+          },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, false);
           },
@@ -4675,6 +4844,7 @@ struct Index {
                   this.displayGestureRecognizer.notifyPenTipDown(this.displayGestureListener);
                 }
               }
+              this.displayPenActive = this.displayPenRouter.isPenInRange() || this.displayPenRouter.isPenDown();
               this.displayGestureRecognizer.recordStylusActivity(
                 Date.now(),
                 this.displayPenRouter.getLastNormX(),
@@ -4684,6 +4854,7 @@ struct Index {
               return;
             }
             this.displayPenRouter.noteNonStylusTouchEvent(event);
+            this.displayPenActive = this.displayPenRouter.isPenInRange() || this.displayPenRouter.isPenDown();
             this.syncDisplayGestureConfig();
             const nowMs: number = Date.now();
             if (!this.displayGestureRecognizer.isDisplayShortcutGateOpen(nowMs)
@@ -4716,6 +4887,7 @@ struct Index {
                 this.displayPenRouter.handleHover(isHover, event, this.displayPenSurfaceRect(), false);
               }
               if (isStylusSourceTool(event.sourceTool)) {
+                this.displayPenActive = isHover;
                 this.displayGestureRecognizer.recordStylusActivity(
                   Date.now(),
                   this.displayPenRouter.getLastNormX(),
@@ -4731,6 +4903,7 @@ struct Index {
                 this.displayPenRouter.handleHoverMove(event, this.displayPenSurfaceRect(), false);
               }
               if (isStylusSourceTool(event.sourceTool)) {
+                this.displayPenActive = true;
                 this.displayGestureRecognizer.recordStylusActivity(
                   Date.now(),
                   this.displayPenRouter.getLastNormX(),
@@ -4792,6 +4965,8 @@ struct Index {
           micActive: this.micActive,
           releaseModifiersToken: this.keyboardReleaseModifiersToken,
           dismissModalToken: this.keyboardDismissModalToken,
+          launchLayoutMode: this.keyboardLaunchLayoutMode,
+          launchLayoutToken: this.keyboardLaunchLayoutToken,
           onTouchBarConfigChanged: (json: string) => {
             this.touchBarConfigJson = json;
           },
@@ -4807,6 +4982,9 @@ struct Index {
           onLayoutModeChanged: (mode: string) => {
             if (this.keyboardLayoutMode !== mode) {
               this.keyboardLayoutMode = mode;
+              if (this.page === 'keyboard' && this.link.state === 'connected') {
+                this.recordPerHostLastMode(mode === 'vibe' ? 'vibe_coding' : 'keyboard_trackpad');
+              }
               if (this.page === 'keyboard' && this.isPhone) {
                 this.applyOrientationForPage();
               }
@@ -4900,8 +5078,14 @@ struct Index {
           hostSupportsClipboardSync: this.hostSupportsClipboardSync,
           displayKeyboardActive: this.displayKeyboardOpen,
           penOnlyMode: this.penOnlyMode,
+          penActive: this.displayPenActive,
           micActive: this.micActive,
           micMuted: this.micMuted,
+          audioPlaybackEnabled: this.audioPlaybackEnabled,
+          streamQualityPreset: normalizeStreamQualityPreset(this.streamQualityPreset),
+          faultPresent: this.isDisplayHudFaultPresent(),
+          faultMessage: this.displayHudFaultMessage(),
+          hudPrimaryActionsJson: this.hudPrimaryActionsJson,
           controlsExpanded: this.controlsExpanded,
           showFps: this.showFps,
           rxFps: this.rxFps,
@@ -4944,6 +5128,42 @@ struct Index {
           },
           onSendClipboard: (result: PasteButtonOnClickResult) => {
             void this.handlePasteButtonSend(result, true);
+          },
+          onToggleAudioPlayback: () => {
+            const next: boolean = !this.audioPlaybackEnabled;
+            this.audioPlaybackEnabled = next;
+            native.setAudioPlaybackEnabled(next);
+            this.syncBackgroundAudioKeepAlive();
+            this.showDisplayGestureToast(next ? '已开启音频输出' : '已静音音频输出', 1400);
+          },
+          onToggleQualityPreset: () => {
+            const next: number = normalizeStreamQualityPreset(this.streamQualityPreset) === 1 ? 0 : 1;
+            this.selectStreamQuality(next);
+            this.showDisplayGestureToast(next === 1 ? '已切换至文字清晰画质' : '已切换至标准流畅画质', 1400);
+          },
+          onOpenDiagnostics: () => {
+            this.controlsExpanded = false;
+            this.inspectedCard = undefined;
+            this.diagnosticsReturnPage = 'display';
+            this.navigate('diagnostics');
+          },
+          onOpenSettings: () => {
+            this.controlsExpanded = false;
+            this.settingsReturnPage = 'display';
+            this.navigate('settings');
+          },
+          onReconnectSession: () => {
+            this.controlsExpanded = false;
+            this.resetDisplayAutoReconnectBudget();
+            this.triggerReconnect(false);
+            this.showDisplayGestureToast('正在重连会话…', 1400);
+          },
+          onDisconnectSession: () => {
+            this.controlsExpanded = false;
+            this.handleDisconnectUsb();
+          },
+          onHudPrimaryActionsChanged: (json: string) => {
+            this.hudPrimaryActionsJson = json;
           },
           onToggleControls: () => {
             this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.28, 1.0), () => {

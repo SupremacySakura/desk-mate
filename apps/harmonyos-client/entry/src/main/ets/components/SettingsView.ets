@@ -47,6 +47,13 @@ import {
   SYSTEM_DARK_MODE_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
 import {
+  SETTINGS_GROUPS_V25,
+  SettingsGroupId,
+  SettingsGroupSpec,
+  searchSettingsItems,
+  SettingsSearchResult
+} from '../deskmate/MobileWorkspaceModel';
+import {
   CODEC_OPTIONS,
   CodecOption,
   COLOR_PROFILE_OPTIONS,
@@ -65,9 +72,6 @@ import {
   RESOLUTION_OPTIONS,
   ResolutionOption,
   resolutionDisplayName,
-  SETTINGS_CATEGORIES,
-  SettingsCategory,
-  SettingsCategoryItem,
   TRACKPAD_SCROLL_SPEED_MAX,
   TRACKPAD_SCROLL_SPEED_MIN,
   TRACKPAD_SCROLL_SPEED_STEP,
@@ -75,7 +79,7 @@ import {
   TRACKPAD_SPEED_MIN,
   TRACKPAD_SPEED_STEP
 } from '../deskmate/UiModels';
-import { SettingsCategoryIcon } from './SettingsCategoryIcon';
+import { SettingsGroupIcon } from './SettingsCategoryIcon';
 import { StudioGlyph } from './StudioGlyph';
 import { PillOption, SettingsPillSegment, SettingsToggleRow } from './SettingsControls';
 
@@ -207,8 +211,13 @@ export struct SettingsView {
   @StorageProp(ACCENT_PRESET_STORAGE_KEY) @Watch('syncCustomColorDraft') private accentPreset: string = 'amber';
   @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) @Watch('syncCustomColorDraft') private customAccentHex: string = '#F5B82E';
 
-  @State private settingsCategory: SettingsCategory = 'video';
-  @State private mobileExpandedCategory: string = 'video';
+  @State private activeGroup: SettingsGroupId = SettingsGroupId.GENERAL;
+  @State private mobileExpandedGroup: string = SettingsGroupId.GENERAL;
+  @State private searchQuery: string = '';
+  @State private highlightedItemTitle: string = '';
+  @State private highlightedItemPath: string = '';
+  @State private highlightedItemScope: string = '';
+  @State private highlightedItemTiming: string = '';
   @State private resolutionExpanded: boolean = false;
   @State private refreshExpanded: boolean = false;
   @State private customColorDraft: string = '';
@@ -279,15 +288,56 @@ export struct SettingsView {
     return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
   }
 
-  private toggleMobileCategory(id: SettingsCategory): void {
+  private toggleMobileGroup(id: SettingsGroupId): void {
     this.getUIContext().animateTo(uiSpringAnimateParam(this.reduceMotion || this.userReduceMotion, 0.28, 1.0), () => {
-      this.mobileExpandedCategory = this.mobileExpandedCategory === id ? '' : id;
+      this.mobileExpandedGroup = this.mobileExpandedGroup === id ? '' : id;
     });
   }
 
-  private selectTabletCategory(id: SettingsCategory): void {
-    this.settingsCategory = id;
+  private selectTabletGroup(id: SettingsGroupId): void {
+    this.activeGroup = id;
     this.tabletPaneScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+  }
+
+  private filteredSearchResults(): Array<SettingsSearchResult> {
+    if (this.searchQuery.trim().length === 0) {
+      return [];
+    }
+    const raw: Array<SettingsSearchResult> = searchSettingsItems(this.searchQuery);
+    const out: Array<SettingsSearchResult> = [];
+    for (let i: number = 0; i < raw.length; i++) {
+      // HarmonyOS does not support input_share (H1 hardware test).
+      if (raw[i].item.id === 'input_share_consent') {
+        continue;
+      }
+      out.push(raw[i]);
+    }
+    return out;
+  }
+
+  private jumpToSearchResult(res: SettingsSearchResult): void {
+    this.activeGroup = res.item.groupId;
+    this.mobileExpandedGroup = res.item.groupId;
+    this.highlightedItemTitle = res.item.title;
+    this.highlightedItemPath = res.item.path;
+    this.highlightedItemScope = res.item.scopeLabel;
+    this.highlightedItemTiming = res.item.applyTimingLabel;
+    if (res.item.id === 'display_resolution_scale') {
+      this.resolutionExpanded = true;
+    } else if (res.item.id === 'display_refresh_rate') {
+      this.refreshExpanded = true;
+    } else if (res.item.id === 'general_about_download') {
+      this.downloadGuideExpanded = true;
+    }
+    this.searchQuery = '';
+    this.tabletPaneScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+  }
+
+  private clearSearchHighlight(): void {
+    this.highlightedItemTitle = '';
+    this.highlightedItemPath = '';
+    this.highlightedItemScope = '';
+    this.highlightedItemTiming = '';
   }
 
   private expandTransition(): TransitionEffect {
@@ -1451,45 +1501,384 @@ export struct SettingsView {
   }
 
   @Builder
-  private tabletSectionBody() {
-    if (this.settingsCategory === 'video') {
-      this.videoSectionBody()
-    } else if (this.settingsCategory === 'screen') {
-      this.screenSectionBody()
-    } else if (this.settingsCategory === 'link') {
-      this.linkSectionBody()
-    } else if (this.settingsCategory === 'touch') {
-      this.touchSectionBody()
-    } else if (this.settingsCategory === 'stylus') {
-      this.stylusSectionBody()
-    } else if (this.settingsCategory === 'audio') {
-      this.audioSectionBody()
-    } else if (this.settingsCategory === 'clipboard') {
-      this.clipboardSectionBody()
-    } else if (this.settingsCategory === 'ui') {
-      this.uiSectionBody()
-    } else if (this.settingsCategory === 'diag') {
-      this.diagSectionBody()
-    } else {
-      this.aboutSectionBody()
+  private sectionSubHeader(title: string) {
+    Text(title)
+      .fontSize(11.5)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(this.theme().primaryDeep)
+      .width('100%')
+      .padding({ top: 14, bottom: 4 })
+  }
+
+  @Builder
+  private searchBarRow() {
+    Row({ space: 8 }) {
+      StudioGlyph({
+        name: 'info',
+        glyphSize: 15,
+        color: this.theme().text3,
+        strokeWidth: 1.9
+      })
+
+      TextInput({
+        placeholder: '搜索设置（如 无线触控板、AOA、HDR、黑屏、卡顿、没声音）',
+        text: this.searchQuery
+      })
+        .layoutWeight(1)
+        .height(36)
+        .fontSize(13)
+        .fontColor(this.theme().text)
+        .placeholderColor(this.theme().text3)
+        .backgroundColor(Color.Transparent)
+        .padding({ left: 0, right: 0 })
+        .onChange((val: string) => {
+          this.searchQuery = val;
+        })
+
+      if (this.searchQuery.length > 0) {
+        Button({ type: ButtonType.Circle }) {
+          StudioGlyph({
+            name: 'close',
+            glyphSize: 12,
+            color: this.theme().text2
+          })
+        }
+        .width(24)
+        .height(24)
+        .backgroundColor(this.theme().surface)
+        .accessibilityText('清空搜索')
+        .onClick(() => {
+          this.searchQuery = '';
+        })
+      }
+    }
+    .width('100%')
+    .height(42)
+    .padding({ left: 13, right: 10 })
+    .backgroundColor(this.theme().card)
+    .border({ width: 1, color: this.theme().border })
+    .borderRadius(13)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private searchResultsPane() {
+    Scroll() {
+      Column({ space: 10 }) {
+        if (this.filteredSearchResults().length === 0) {
+          Column({ space: 10 }) {
+            Text(`未找到与「${this.searchQuery.trim()}」匹配的设置项`)
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().text)
+            Text('可尝试搜索：无线触控板、数位屏画板、AOA、HDR、黑屏、卡顿、没声音')
+              .fontSize(12)
+              .fontColor(this.theme().text2)
+              .textAlign(TextAlign.Center)
+            Button('清空', { type: ButtonType.Capsule })
+              .height(34)
+              .padding({ left: 18, right: 18 })
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().onPrimary)
+              .backgroundColor(this.theme().primary)
+              .onClick(() => {
+                this.searchQuery = '';
+              })
+          }
+          .width('100%')
+          .padding({ top: 36, bottom: 36, left: 20, right: 20 })
+          .backgroundColor(this.theme().card)
+          .border({ width: 1, color: this.theme().border })
+          .borderRadius(RADIUS_CARD)
+          .alignItems(HorizontalAlign.Center)
+        } else {
+          Text(`找到 ${this.filteredSearchResults().length} 项匹配设置`)
+            .fontSize(11.5)
+            .fontColor(this.theme().text2)
+            .width('100%')
+            .padding({ left: 4 })
+
+          ForEach(
+            this.filteredSearchResults(),
+            (res: SettingsSearchResult) => {
+              Column({ space: 6 }) {
+                Row({ space: 8 }) {
+                  Text(res.item.title)
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.theme().text)
+                    .layoutWeight(1)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  StudioGlyph({
+                    name: 'chevron-right',
+                    glyphSize: 15,
+                    color: this.theme().text3
+                  })
+                }
+                .width('100%')
+
+                Text(res.item.path)
+                  .fontSize(11.5)
+                  .fontColor(this.theme().primaryDeep)
+                  .width('100%')
+
+                Row({ space: 6 }) {
+                  Text(res.item.scopeLabel)
+                    .fontSize(10.5)
+                    .fontColor(this.theme().text2)
+                    .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                    .backgroundColor(this.theme().well)
+                    .borderRadius(6)
+                  Text(res.item.applyTimingLabel)
+                    .fontSize(10.5)
+                    .fontColor(this.theme().onlineText)
+                    .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                    .backgroundColor(this.theme().onlineSoft)
+                    .borderRadius(6)
+                }
+                .width('100%')
+
+                Text(res.item.permissionHint)
+                  .fontSize(11)
+                  .fontColor(this.theme().text3)
+                  .width('100%')
+              }
+              .width('100%')
+              .padding(14)
+              .backgroundColor(this.theme().card)
+              .border({ width: 1, color: this.theme().border })
+              .borderRadius(RADIUS_CARD)
+              .alignItems(HorizontalAlign.Start)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
+              .onClick(() => this.jumpToSearchResult(res))
+            },
+            (res: SettingsSearchResult) => `search:${res.item.id}:${this.searchQuery}:${this.themeKey()}`
+          )
+        }
+      }
+      .width('100%')
+      .padding({
+        left: this.compact ? 14 : 20,
+        right: this.compact ? 14 : 24,
+        top: 2,
+        bottom: Math.max(24, this.safeBottomVp + 16)
+      })
+    }
+    .width('100%')
+    .layoutWeight(1)
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .edgeEffect(EdgeEffect.Spring)
+  }
+
+  @Builder
+  private highlightBanner() {
+    if (this.highlightedItemTitle.length > 0) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text('已定位')
+              .fontSize(10.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme().onPrimary)
+              .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+              .backgroundColor(this.theme().primary)
+              .borderRadius(6)
+            Text(this.highlightedItemTitle)
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.theme().text)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          Text(`${this.highlightedItemPath} · ${this.highlightedItemScope} · ${this.highlightedItemTiming}`)
+            .fontSize(11)
+            .fontColor(this.theme().primaryDeep)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Button({ type: ButtonType.Circle }) {
+          StudioGlyph({ name: 'close', glyphSize: 12, color: this.theme().text2 })
+        }
+        .width(24)
+        .height(24)
+        .backgroundColor(this.theme().surface)
+        .onClick(() => this.clearSearchHighlight())
+      }
+      .width('100%')
+      .padding({ left: 12, right: 10, top: 9, bottom: 9 })
+      .backgroundColor(this.theme().primarySoft)
+      .border({ width: 1, color: this.theme().primary })
+      .borderRadius(12)
+      .margin({ bottom: 10 })
     }
   }
 
   @Builder
-  private tabletNavTab(cat: SettingsCategoryItem) {
+  private generalGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('默认工作模式')
+      Column({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('连接后默认进入模式')
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().text)
+          Text('默认停留首页，按需自选')
+            .fontSize(11)
+            .fontColor(this.theme().text3)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+
+        SettingsPillSegment({
+          options: DEFAULT_MODE_PILL_OPTIONS,
+          selectedValue: normalizeDefaultConnectModePreference(this.defaultConnectMode),
+          compact: this.compact,
+          onSelect: (v: string) => this.onSelectDefaultConnectMode(v)
+        })
+      }
+      .width('100%')
+      .padding({ top: 10, bottom: 13 })
+
+      this.rowDivider()
+      this.sectionSubHeader('外观与主题')
+      this.uiSectionBody()
+
+      this.rowDivider()
+      this.sectionSubHeader('关于与下载指引')
+      this.aboutSectionBody()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private connectionGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('有线与无线链路')
+      Row({ space: 10 }) {
+        Column({ space: 2 }) {
+          Text('USB 直连（AOA）与高速有线（RNDIS）')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().text)
+          Text('插入数据线自动握手；也可在首页使用扫码或 6 位配对码连接局域网电脑')
+            .fontSize(11)
+            .lineHeight(16)
+            .fontColor(this.theme().text3)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ top: 8, bottom: 12 })
+
+      this.rowDivider()
+      this.linkSectionBody()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private displayGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('编码、分辨率与色彩')
+      this.videoSectionBody()
+      this.rowDivider()
+      this.sectionSubHeader('屏幕方向与安全区')
+      this.screenSectionBody()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private inputGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('键盘与触控板')
+      this.touchSectionBody()
+      this.rowDivider()
+      this.sectionSubHeader('数位板与手写笔')
+      this.stylusSectionBody()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private audioCollabGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('音频与麦克风')
+      this.audioSectionBody()
+      this.rowDivider()
+      this.sectionSubHeader('跨端剪贴板')
+      this.clipboardSectionBody()
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private systemDiagGroupBody() {
+    Column({ space: 0 }) {
+      this.sectionSubHeader('连接健康与诊断')
+      this.diagSectionBody()
+      this.rowDivider()
+      this.sectionSubHeader('本机权限与驱动说明')
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Text('权限与系统能力说明')
+            .fontSize(13.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().text)
+          Text('相机权限仅在扫码配对时按需请求；麦克风权限仅在主动启用语音/虚拟麦克风时按需请求。鸿蒙端当前不支持键鼠共享（受 USB 硬件端点限制）。')
+            .fontSize(11.5)
+            .lineHeight(17)
+            .fontColor(this.theme().text3)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ top: 10, bottom: 13 })
+    }
+    .width('100%')
+  }
+
+  @Builder
+  private groupContentFor(groupId: SettingsGroupId) {
+    if (groupId === SettingsGroupId.CONNECTION) {
+      this.connectionGroupBody()
+    } else if (groupId === SettingsGroupId.DISPLAY) {
+      this.displayGroupBody()
+    } else if (groupId === SettingsGroupId.INPUT) {
+      this.inputGroupBody()
+    } else if (groupId === SettingsGroupId.AUDIO_COLLAB) {
+      this.audioCollabGroupBody()
+    } else if (groupId === SettingsGroupId.SYSTEM_DIAG) {
+      this.systemDiagGroupBody()
+    } else {
+      this.generalGroupBody()
+    }
+  }
+
+  @Builder
+  private tabletNavTab(group: SettingsGroupSpec) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
-        SettingsCategoryIcon({
-          category: cat.id,
-          active: this.settingsCategory === cat.id,
+        SettingsGroupIcon({
+          groupId: group.id,
+          active: this.activeGroup === group.id,
           glyphSize: 20,
           activeColor: this.theme().primaryDeep,
           inactiveColor: this.theme().text2
         })
-        Text(cat.title)
+        Text(group.title)
           .fontSize(15)
-          .fontWeight(this.settingsCategory === cat.id ? 600 : FontWeight.Medium)
-          .fontColor(this.settingsCategory === cat.id ? this.theme().text : this.theme().text2)
+          .fontWeight(this.activeGroup === group.id ? 600 : FontWeight.Medium)
+          .fontColor(this.activeGroup === group.id ? this.theme().text : this.theme().text2)
           .maxLines(1)
           .layoutWeight(1)
       }
@@ -1498,50 +1887,25 @@ export struct SettingsView {
       .padding({ left: 16, right: 16, top: 13, bottom: 13 })
     }
     .width('100%')
-    .backgroundColor(this.settingsCategory === cat.id ? this.theme().card : Color.Transparent)
+    .backgroundColor(this.activeGroup === group.id ? this.theme().card : Color.Transparent)
     .border({
-      width: this.settingsCategory === cat.id ? 1 : 0,
-      color: this.settingsCategory === cat.id ? this.theme().border : Color.Transparent
+      width: this.activeGroup === group.id ? 1 : 0,
+      color: this.activeGroup === group.id ? this.theme().border : Color.Transparent
     })
     .borderRadius(14)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
-    .onClick(() => this.selectTabletCategory(cat.id))
+    .onClick(() => this.selectTabletGroup(group.id))
   }
 
   @Builder
-  private sectionContentFor(category: SettingsCategory) {
-    if (category === 'video') {
-      this.videoSectionBody()
-    } else if (category === 'screen') {
-      this.screenSectionBody()
-    } else if (category === 'link') {
-      this.linkSectionBody()
-    } else if (category === 'touch') {
-      this.touchSectionBody()
-    } else if (category === 'stylus') {
-      this.stylusSectionBody()
-    } else if (category === 'audio') {
-      this.audioSectionBody()
-    } else if (category === 'clipboard') {
-      this.clipboardSectionBody()
-    } else if (category === 'ui') {
-      this.uiSectionBody()
-    } else if (category === 'diag') {
-      this.diagSectionBody()
-    } else {
-      this.aboutSectionBody()
-    }
-  }
-
-  @Builder
-  private mobileAccordionGroup(cat: SettingsCategoryItem) {
+  private mobileAccordionGroup(group: SettingsGroupSpec) {
     Column({ space: 0 }) {
       Button({ type: ButtonType.Normal }) {
         Row({ space: 10 }) {
           Row() {
-            SettingsCategoryIcon({
-              category: cat.id,
-              active: this.mobileExpandedCategory === cat.id,
+            SettingsGroupIcon({
+              groupId: group.id,
+              active: this.mobileExpandedGroup === group.id,
               glyphSize: 15,
               activeColor: this.theme().primaryDeep,
               inactiveColor: this.theme().text2
@@ -1551,14 +1915,14 @@ export struct SettingsView {
           .height(30)
           .borderRadius(9)
           .backgroundColor(
-            this.mobileExpandedCategory === cat.id
+            this.mobileExpandedGroup === group.id
               ? this.theme().primarySoft
               : this.theme().well
           )
           .justifyContent(FlexAlign.Center)
           .alignItems(VerticalAlign.Center)
 
-          Text(cat.title)
+          Text(group.title)
             .fontSize(13.5)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.theme().text)
@@ -1567,9 +1931,9 @@ export struct SettingsView {
           StudioGlyph({
             name: 'chevron-down',
             glyphSize: 15,
-            color: this.mobileExpandedCategory === cat.id ? this.theme().text : this.theme().text3
+            color: this.mobileExpandedGroup === group.id ? this.theme().text : this.theme().text3
           })
-            .rotate({ angle: this.mobileExpandedCategory === cat.id ? 180 : 0 })
+            .rotate({ angle: this.mobileExpandedGroup === group.id ? 180 : 0 })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -1580,11 +1944,11 @@ export struct SettingsView {
       .border({ width: 1, color: this.theme().border })
       .borderRadius(RADIUS_ACCORDION_HEADER)
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
-      .onClick(() => this.toggleMobileCategory(cat.id))
+      .onClick(() => this.toggleMobileGroup(group.id))
 
-      if (this.mobileExpandedCategory === cat.id) {
+      if (this.mobileExpandedGroup === group.id) {
         Column() {
-          this.sectionContentFor(cat.id)
+          this.groupContentFor(group.id)
         }
         .width('100%')
         .padding({ left: 15, right: 15, top: 2, bottom: 6 })
@@ -1600,7 +1964,7 @@ export struct SettingsView {
 
   build() {
     Column() {
-      // Moonlight V+ Settings Header
+      // Settings Header
       Row({ space: this.compact ? 10 : 12 }) {
         Button({ type: ButtonType.Circle }) {
           StudioGlyph({
@@ -1622,35 +1986,45 @@ export struct SettingsView {
             .fontSize(this.compact ? 17 : 20)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.theme().text)
-          Text('自定义副屏体验')
+          Text('6 大分类 · 支持按项搜索与直达')
             .fontSize(this.compact ? 11 : 12)
             .fontColor(this.theme().text2)
         }
         .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
       .width('100%')
       .padding({
         left: this.compact ? 18 : 20,
         right: this.compact ? 18 : 24,
         top: Math.max(this.safeTopVp + 8, 14),
-        bottom: this.compact ? 10 : 14
+        bottom: 10
       })
 
-      if (!this.compact) {
-        // Tablet Landscape: Frameless 220vp Left Nav + Right Single Category Full-Width Card
+      // Item-level search bar
+      Column() {
+        this.searchBarRow()
+      }
+      .width('100%')
+      .padding({
+        left: this.compact ? 14 : 20,
+        right: this.compact ? 14 : 24,
+        bottom: 10
+      })
+
+      if (this.searchQuery.trim().length > 0) {
+        this.searchResultsPane()
+      } else if (!this.compact) {
+        // Tablet Landscape: 6 Canonical Groups Left Nav + Right Card
         Row({ space: 20 }) {
           Scroll() {
             Column({ space: 7 }) {
-              this.tabletNavTab(SETTINGS_CATEGORIES[0])
-              this.tabletNavTab(SETTINGS_CATEGORIES[1])
-              this.tabletNavTab(SETTINGS_CATEGORIES[2])
-              this.tabletNavTab(SETTINGS_CATEGORIES[3])
-              this.tabletNavTab(SETTINGS_CATEGORIES[4])
-              this.tabletNavTab(SETTINGS_CATEGORIES[5])
-              this.tabletNavTab(SETTINGS_CATEGORIES[6])
-              this.tabletNavTab(SETTINGS_CATEGORIES[7])
-              this.tabletNavTab(SETTINGS_CATEGORIES[8])
-              this.tabletNavTab(SETTINGS_CATEGORIES[9])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[0])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[1])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[2])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[3])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[4])
+              this.tabletNavTab(SETTINGS_GROUPS_V25[5])
             }
             .width('100%')
             .padding({ top: 2, bottom: 16 })
@@ -1663,10 +2037,11 @@ export struct SettingsView {
 
           Scroll(this.tabletPaneScroller) {
             Column() {
+              this.highlightBanner()
               this.reconnectBanner()
 
               Column() {
-                this.tabletSectionBody()
+                this.groupContentFor(this.activeGroup)
               }
               .width('100%')
               .padding({ left: 24, right: 24, top: 6, bottom: 14 })
@@ -1688,20 +2063,17 @@ export struct SettingsView {
         .padding({ left: 20, right: 24, bottom: 0 })
         .alignItems(VerticalAlign.Top)
       } else {
-        // Phone Portrait: 10-Group Accordion (rendered directly without static ForEach key freeze)
+        // Phone Portrait: 6 Canonical Groups Accordion
         Scroll() {
           Column({ space: 10 }) {
+            this.highlightBanner()
             this.reconnectBanner()
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[0])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[1])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[2])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[3])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[4])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[5])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[6])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[7])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[8])
-            this.mobileAccordionGroup(SETTINGS_CATEGORIES[9])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[0])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[1])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[2])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[3])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[4])
+            this.mobileAccordionGroup(SETTINGS_GROUPS_V25[5])
           }
           .width('100%')
           .padding({

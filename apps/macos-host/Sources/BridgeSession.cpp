@@ -459,6 +459,10 @@ void start_session(const std::shared_ptr<DeviceLink> &link) {
     link->cached_color_profile_revision = 0;
   }
   link->max_supported_refresh_hz.store(0);
+  link->cached_readiness_stage.store(0, std::memory_order_relaxed);
+  link->cached_surface_generation.store(0, std::memory_order_relaxed);
+  link->cached_peer_protocol_caps.store(0, std::memory_order_relaxed);
+  link->cached_peer_is_legacy.store(false, std::memory_order_relaxed);
   link->next_config_id = session_config.initial_config_id;
   link->keyframe_request_id.store(0);
   link->needs_keyframe.store(false);
@@ -1757,6 +1761,38 @@ void link_worker(std::shared_ptr<DeviceLink> link) {
             }
             mic_ctrl_batch = link->session->take_mic_control_messages();
             uplink_batch = link->session->take_uplink_audio_frames();
+            const auto readiness_batch =
+                link->session->take_session_readiness_messages();
+            for (const auto &rmsg : readiness_batch) {
+              link->cached_readiness_stage.store(
+                  static_cast<std::uint8_t>(rmsg.stage),
+                  std::memory_order_relaxed);
+              link->cached_surface_generation.store(rmsg.surface_generation,
+                                                    std::memory_order_relaxed);
+              if ((rmsg.flags & deskmate::protocol::kReadinessFlagLegacyPeer) !=
+                  0) {
+                link->cached_peer_is_legacy.store(true,
+                                                  std::memory_order_relaxed);
+              }
+            }
+            if (link->session->peer_capabilities().has_value()) {
+              std::uint16_t peer_caps = 0;
+              if (link->session->peer_supports_clipboard_sync()) {
+                peer_caps |= deskmate::protocol::kInputCapClipboardSync;
+              }
+              if (link->session->peer_supports_readiness_feedback()) {
+                peer_caps |= deskmate::protocol::kInputCapReadinessFeedback;
+              }
+              if (link->session->peer_supports_input_share()) {
+                peer_caps |= deskmate::protocol::kInputCapInputShare;
+              }
+              link->cached_peer_protocol_caps.store(peer_caps,
+                                                    std::memory_order_relaxed);
+              if (!link->session->peer_supports_readiness_feedback()) {
+                link->cached_peer_is_legacy.store(true,
+                                                  std::memory_order_relaxed);
+              }
+            }
             std::string snap_platform(
                 deskmate::protocol::client_platform_name(
                     link->session->peer_platform()));

@@ -6,6 +6,78 @@ struct DisplayChoice: Identifiable, Equatable {
     let title: String
 }
 
+enum PerformancePreferencePreset: String, CaseIterable, Equatable, Sendable {
+    case smartBalanced = "smart_balanced"
+    case textOffice = "text_office"
+    case lowLatency = "low_latency"
+    case highQuality = "high_quality"
+    case powerSaver = "power_saver"
+    case custom = "custom"
+
+    static let userDefaultsKey = "performancePreferencePreset"
+    static let deviceOverridesKey = "devicePerformancePresetOverrides"
+
+    var totalBitrateBudgetMbps: Double {
+        switch self {
+        case .powerSaver: return 30.0
+        case .lowLatency: return 60.0
+        case .textOffice: return 65.0
+        case .highQuality: return 120.0
+        case .smartBalanced, .custom: return 80.0
+        }
+    }
+
+    var defaultQualityPreset: StreamQualityPreset {
+        switch self {
+        case .textOffice, .highQuality: return .textSharp
+        case .smartBalanced, .lowLatency, .powerSaver, .custom: return .standard
+        }
+    }
+
+    var defaultMaxBitrateMbps: Int {
+        switch self {
+        case .powerSaver: return 15
+        case .lowLatency: return 25
+        case .smartBalanced, .textOffice, .highQuality, .custom: return 0
+        }
+    }
+
+    var defaultIdlePolicy: IdleFrameRatePolicy {
+        switch self {
+        case .smartBalanced, .textOffice, .powerSaver: return .auto
+        case .lowLatency: return .fixed(60)
+        case .highQuality: return .matchTarget
+        case .custom: return .defaultPolicy
+        }
+    }
+
+    var bitrateWeightMultiplier: Double {
+        switch self {
+        case .highQuality: return 1.25
+        case .textOffice: return 1.05
+        case .smartBalanced, .custom: return 1.0
+        case .lowLatency: return 0.9
+        case .powerSaver: return 0.6
+        }
+    }
+}
+
+enum DevicePriorityTier: String, CaseIterable, Equatable, Sendable {
+    case auto = "auto"
+    case prioritized = "prioritized"
+    case background = "background"
+
+    static let userDefaultsKey = "devicePriorityTiers"
+
+    var bitrateWeight: Double {
+        switch self {
+        case .prioritized: return 1.8
+        case .auto: return 1.0
+        case .background: return 0.55
+        }
+    }
+}
+
 struct AvailableTransportOption: Equatable {
     let kind: String
     let label: String
@@ -55,6 +127,19 @@ struct ActiveDisplaySessionState: Identifiable, Equatable {
     let isIdleStatic: Bool
     let hasActiveAnomaly: Bool
     let error: String?
+    var performancePreset: String = PerformancePreferencePreset.smartBalanced.rawValue
+    var priorityTier: String = DevicePriorityTier.auto.rawValue
+    var captureNewFps: Double? = nil
+    var captureIdleRepeatFps: Double? = nil
+    var encodeFps: Double? = nil
+    var sendFps: Double? = nil
+    var encodeMs: Double? = nil
+    var sendQueueDepth: UInt32? = nil
+    var isIdlePaced: Bool = false
+    var peerProtocolCaps: UInt16 = 0
+    var peerIsLegacy: Bool = false
+    var readinessStage: UInt8 = 0
+    var surfaceGeneration: UInt32 = 0
 
     var id: UInt64 { linkID }
 

@@ -615,6 +615,18 @@ void HostController::ensure_capture_for_channel(
   cap_opts.idle_fps_policy_enabled =
       idle_fps_policy_enabled_.load(std::memory_order_acquire);
   cap_opts.idle_fps = idle_fps_.load(std::memory_order_acquire);
+  {
+    std::lock_guard lock(mutex_);
+    if (ch->performance_preset_override.has_value()) {
+      if (const auto spec =
+              performance_preset_spec(*ch->performance_preset_override);
+          spec.has_value() && spec->updates_idle_policy) {
+        cap_opts.idle_fps_policy_enabled = spec->idle_fps_enabled;
+        cap_opts.idle_fps =
+            normalize_idle_fps_value(spec->idle_fps_enabled, spec->idle_fps);
+      }
+    }
+  }
   cap_opts.hevc = negotiated_hevc;
   cap_opts.pixel_format = sync_plan.target_pixel_format;
   cap_opts.dynamic_range_mode = color_req.dynamic_range_mode;

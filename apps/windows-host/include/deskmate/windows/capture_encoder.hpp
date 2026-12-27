@@ -420,6 +420,7 @@ class CaptureEncoder {
   virtual bool start(const CaptureOptions& options, FrameCallback on_frame,
                      FailureCallback on_failure, std::string& error) = 0;
   virtual void request_keyframe() = 0;
+  virtual void notify_activity() {}
   virtual void set_idle_fps_policy(bool enabled, int idle_fps) {
     (void)enabled;
     (void)idle_fps;
@@ -443,6 +444,14 @@ class CaptureEncoder {
   [[nodiscard]] virtual bool running() const = 0;
   [[nodiscard]] virtual std::uint64_t encoded_frame_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t received_frame_count() const { return 0; }
+  [[nodiscard]] virtual std::uint64_t new_captured_frame_count() const {
+    return received_frame_count();
+  }
+  [[nodiscard]] virtual std::uint64_t idle_repeat_frame_count() const {
+    return 0;
+  }
+  [[nodiscard]] virtual double last_encode_duration_ms() const { return -1.0; }
+  [[nodiscard]] virtual bool is_idle_paced() const { return false; }
   [[nodiscard]] virtual std::uint64_t duplication_attempt_count() const { return 0; }
   [[nodiscard]] virtual std::uint64_t duplication_lost_count() const { return 0; }
   [[nodiscard]] virtual bool duplication_null() const { return false; }
@@ -498,10 +507,14 @@ class CaptureEncoder {
 struct CaptureMetricSnapshot {
   bool active{false};
   std::uint64_t received_frames{0};
+  std::uint64_t new_captured_frames{0};
+  std::uint64_t idle_repeat_frames{0};
   std::uint64_t encoded_frames{0};
   std::uint64_t keyframes{0};
   std::uint64_t mft_congestion_skips{0};
   std::uint64_t usb_congestion_skips{0};
+  double last_encode_ms{-1.0};
+  bool is_idle_paced{false};
 };
 
 // Reads a consistent metric snapshot; caller MUST hold the mutex that guards
@@ -514,10 +527,14 @@ struct CaptureMetricSnapshot {
   return CaptureMetricSnapshot{
       true,
       capture->received_frame_count(),
+      capture->new_captured_frame_count(),
+      capture->idle_repeat_frame_count(),
       capture->encoded_frame_count(),
       capture->keyframe_count(),
       capture->mft_congestion_skips(),
       capture->usb_congestion_skips(),
+      capture->last_encode_duration_ms(),
+      capture->is_idle_paced(),
   };
 }
 
@@ -939,6 +956,30 @@ bool apply_monitor_layout(const std::vector<MonitorPlacement>& placements,
 // explicit CLI --fps fallback was supplied.
 [[nodiscard]] int resolve_advertised_refresh_hz(bool explicit_fallback,
                                                 int fallback_hz) noexcept;
+
+inline constexpr int kIdleFpsModeOff = 0;
+inline constexpr int kIdleFpsModeMatchTarget = -1;
+inline constexpr int kIdleFpsModeAuto = -2;
+
+// Normalizes an idle FPS policy value:
+//   disabled -> 0 ("off")
+//   -2       -> -2 ("auto", PRD 7.2 tiered repeat-frame cap)
+//   -1       -> -1 ("match_target")
+//   1..120   -> clamped fixed repeat-frame cap ("fixed")
+[[nodiscard]] int normalize_idle_fps_value(bool enabled, int idle_fps) noexcept;
+
+// Wire mode identifier for snapshot JSON: "off" | "auto" | "match_target" | "fixed".
+[[nodiscard]] const char* idle_fps_policy_mode_id(bool enabled,
+                                                  int idle_fps) noexcept;
+
+// Smart idle repeat-frame cap schedule (PRD 7.2):
+//   < 1s idle: target Hz
+//   1..5s idle: min(target, 30)
+//   5..30s idle: min(target, 10)
+//   >= 30s idle: min(target, 2)
+[[nodiscard]] double resolve_smart_idle_keepalive_hz(
+    double effective_hz, bool enabled, int idle_fps,
+    std::int64_t idle_elapsed_us) noexcept;
 
 // Steady-state idle keepalive matches the active target refresh rate so static
 // desktops maintain the same cadence as active windows without 60 Hz dips.

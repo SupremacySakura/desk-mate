@@ -956,6 +956,7 @@ private func testPolicyPersistenceAndFallback() {
         .fixed(90),
         .fixed(120),
         .matchTarget,
+        .auto,
     ]
     for policy in roundTripPolicies {
         policy.save(to: defaults)
@@ -970,7 +971,7 @@ private func testPolicyPersistenceAndFallback() {
     expect(IdleFrameRatePolicy.load(from: defaults) == .fixed(120), "fixed:999 must clamp to .fixed(120)")
 
     // Corrupted / unknown storage values fall back safely to default fixed(60).
-    for invalid in ["", "garbage", "fixed:", "fixed:-5", "fixed:abc", "auto"] {
+    for invalid in ["", "garbage", "fixed:", "fixed:-5", "fixed:abc", "unknown_mode"] {
         defaults.set(invalid, forKey: IdleFrameRatePolicy.userDefaultsKey)
         expect(IdleFrameRatePolicy.load(from: defaults) == .fixed(60),
                "Invalid stored value '\(invalid)' must fall back to fixed(60)")
@@ -1253,12 +1254,137 @@ private func testJittered11988HzIdlePacing() {
     print("PASS 119.88Hz jittered idle pacing (0 skips across 120 jittered ticks + late-tick phase lock)")
 }
 
+private func testAutoSmartIdleScheduleAndInstantWake() {
+    // PRD 7.2 schedule checks (never raises above target Hz).
+    expect(IdleFrameRatePolicy.auto.modeWireValue == "auto", "auto modeWireValue must be 'auto'")
+    expect(IdleFrameRatePolicy.off.modeWireValue == "off", "off modeWireValue must be 'off'")
+    expect(IdleFrameRatePolicy.matchTarget.modeWireValue == "match_target", "matchTarget modeWireValue must be 'match_target'")
+    expect(IdleFrameRatePolicy.fixed(30).modeWireValue == "fixed", "fixed modeWireValue must be 'fixed'")
+    expect(IdleFrameRatePolicy(storageValue: "auto") == .auto, "parse 'auto' storage value")
+    expect(IdleFrameRatePolicy(storageValue: "-2") == .auto, "parse '-2' storage value")
+    expect(IdleFrameRatePolicy(storageValue: "smart") == .auto, "parse 'smart' storage value")
+    expect(IdleFrameRatePolicy.auto.storageValue == "auto", "auto storageValue round-trip")
+
+    let matrix: [(Double, Double, Double)] = [
+        // 60 Hz target
+        (60.0, 0.0, 60.0),
+        (60.0, 0.5, 60.0),
+        (60.0, 1.0, 30.0),
+        (60.0, 2.0, 30.0),
+        (60.0, 4.99, 30.0),
+        (60.0, 5.0, 10.0),
+        (60.0, 10.0, 10.0),
+        (60.0, 29.99, 10.0),
+        (60.0, 30.0, 2.0),
+        (60.0, 35.0, 2.0),
+        // 120 Hz target
+        (120.0, 0.5, 120.0),
+        (120.0, 2.0, 30.0),
+        (120.0, 10.0, 10.0),
+        (120.0, 35.0, 2.0),
+        // Low target (24 Hz): never raises above target Hz
+        (24.0, 0.5, 24.0),
+        (24.0, 2.0, 24.0),
+        (24.0, 10.0, 10.0),
+        (24.0, 35.0, 2.0),
+        // Very low target (1 Hz): stays at 1 Hz everywhere
+        (1.0, 0.5, 1.0),
+        (1.0, 2.0, 1.0),
+        (1.0, 10.0, 1.0),
+        (1.0, 35.0, 1.0),
+    ]
+    for (target, elapsed, expected) in matrix {
+        let got = IdleFrameRatePolicy.auto.resolvedIdleFps(for: target, idleElapsedSeconds: elapsed)
+        expect(got == expected,
+               "auto policy at target=\(target) elapsed=\(elapsed)s gave \(got), expected \(expected)")
+    }
+
+    // End-to-end pacer state transitions across 0.5s -> 2s -> 10s -> 35s -> instant wake.
+    let src = makeNV12Buffer(
+        width: 16,
+        height: 16,
+        yBytesPerRow: 32,
+        uvBytesPerRow: 32,
+        primaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+        seed: 42
+    )
+    defer {
+        src.backingY.deallocate()
+        src.backingUV.deallocate()
+    }
+
+    let pacer = IdleFramePacer(targetFrameRate: 60.0, policy: .auto)
+    let t0 = 100.0
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: t0, preferredTimescale: 60000),
+        now: t0
+    )
+    expect(!pacer.isIdlePaced && pacer.idleElapsedSeconds == 0.0, "Live frame must clear idle state")
+
+    // 0.5s idle -> active tier (60 Hz)
+    let f05 = pacer.nextIdleFrame(now: t0 + 0.5, hostTime: CMTime(seconds: t0 + 0.5, preferredTimescale: 60000))
+    expect(f05 != nil, "Expected idle frame at +0.5s")
+    expect(pacer.isIdlePaced, "isIdlePaced must be true once repeat frame emitted")
+    expect(pacer.idleFps == 60.0, "At 0.5s auto must remain at 60 FPS, got \(pacer.idleFps)")
+    expect(abs(CMTimeGetSeconds(f05!.duration) - (1.0 / 60.0)) < 0.0001, "0.5s duration must match 60 FPS")
+
+    // 2.0s idle -> 30 FPS tier
+    let f2 = pacer.nextIdleFrame(now: t0 + 2.0, hostTime: CMTime(seconds: t0 + 2.0, preferredTimescale: 60000))
+    expect(f2 != nil, "Expected idle frame at +2.0s")
+    expect(pacer.idleFps == 30.0, "At 2.0s auto must drop to 30 FPS, got \(pacer.idleFps)")
+    expect(abs(CMTimeGetSeconds(f2!.duration) - (1.0 / 30.0)) < 0.0001, "2.0s duration must match 30 FPS")
+
+    // 10.0s idle -> 10 FPS tier
+    let f10 = pacer.nextIdleFrame(now: t0 + 10.0, hostTime: CMTime(seconds: t0 + 10.0, preferredTimescale: 60000))
+    expect(f10 != nil, "Expected idle frame at +10.0s")
+    expect(pacer.idleFps == 10.0, "At 10.0s auto must drop to 10 FPS, got \(pacer.idleFps)")
+    expect(abs(CMTimeGetSeconds(f10!.duration) - (1.0 / 10.0)) < 0.0001, "10.0s duration must match 10 FPS")
+
+    // 35.0s idle -> 2 FPS tier
+    let f35 = pacer.nextIdleFrame(now: t0 + 35.0, hostTime: CMTime(seconds: t0 + 35.0, preferredTimescale: 60000))
+    expect(f35 != nil, "Expected idle frame at +35.0s")
+    expect(pacer.idleFps == 2.0, "At 35.0s auto must drop to 2 FPS, got \(pacer.idleFps)")
+    expect(abs(CMTimeGetSeconds(f35!.duration) - (1.0 / 2.0)) < 0.0001, "35.0s duration must match 2 FPS")
+
+    // Instant wake on input/cursor/recovery activity WITHOUT waiting for next 0.5s tick!
+    let wakeTime = t0 + 35.05
+    let speedChanged = pacer.recordActivity(now: wakeTime)
+    expect(speedChanged, "Waking from 2 FPS tier must signal timer reschedule")
+    expect(!pacer.isIdlePaced, "Activity wake must clear isIdlePaced immediately")
+    expect(pacer.idleElapsedSeconds == 0.0, "Activity wake must reset idleElapsedSeconds to 0")
+    expect(pacer.idleFps == 60.0, "Activity wake must restore active target FPS (60), got \(pacer.idleFps)")
+    expect(abs(pacer.idleIntervalSeconds - (1.0 / 60.0)) < 0.0001, "Activity wake must restore 60 FPS interval")
+
+    // Entering idle again shortly after wake starts fresh at 60 FPS (< 1.0s).
+    let afterWakeIdle = pacer.nextIdleFrame(
+        now: wakeTime + 0.1,
+        hostTime: CMTime(seconds: wakeTime + 0.1, preferredTimescale: 60000)
+    )
+    expect(afterWakeIdle != nil && pacer.idleFps == 60.0, "Idle immediately after activity wake must stay at 60 FPS")
+
+    // Also verify instant wake via a new live frame from deep idle (2 FPS).
+    _ = pacer.nextIdleFrame(now: wakeTime + 35.0, hostTime: CMTime(seconds: wakeTime + 35.0, preferredTimescale: 60000))
+    expect(pacer.idleFps == 2.0 && pacer.isIdlePaced, "Expected deep idle 2 FPS tier before live wake")
+    let liveWakeTime = wakeTime + 35.02
+    _ = pacer.recordLiveFrame(
+        pixelBuffer: src.pixelBuffer,
+        presentationTime: CMTime(seconds: liveWakeTime, preferredTimescale: 60000),
+        now: liveWakeTime
+    )
+    expect(!pacer.isIdlePaced && pacer.idleElapsedSeconds == 0.0 && pacer.idleFps == 60.0,
+           "New live frame must instantly wake auto pacer from 2 FPS to 60 FPS")
+
+    print("PASS auto smart idle schedule (0.5s->target, 2s->30, 10s->10, 35s->2) and instant wake")
+}
+
 @main
 private enum IdleFramePacerTest {
     static func main() {
         testIdleFpsPolicy()
         testCustomPolicyClampingAndTargetCapping()
         testOffPolicyBehavior()
+        testAutoSmartIdleScheduleAndInstantWake()
         testHighRefresh120FpsCadence()
         testLiveHotPolicyUpdates()
         testPolicyPersistenceAndFallback()

@@ -310,21 +310,94 @@ DmHostStatus dispatch_host_controller_command(
         mark_dirty();
         return DM_HOST_OK;
     }
-    if (std::strcmp(command_id, "display.set_idle_fps_policy") == 0) {
+    if (std::strcmp(command_id, "display.set_idle_fps_policy") == 0 ||
+        std::strcmp(command_id, "capture.set_idle_fps_policy") == 0) {
         bool enabled = true;
-        json_get_bool(args, "enabled", &enabled);
+        const bool has_enabled = json_get_bool(args, "enabled", &enabled);
+        std::string mode;
+        const bool has_mode = json_get_string(args, "mode", &mode);
         int64_t idle_fps = 0;
-        if (!json_get_int64(args, "idle_fps", &idle_fps) ||
-            (enabled && idle_fps == 0) || idle_fps < -1 || idle_fps > 120 ||
-            (!enabled && idle_fps != 0)) {
-            return DM_HOST_ERR_INVALID_ARG;
-        }
+        const bool has_idle = json_get_int64(args, "idle_fps", &idle_fps);
         int64_t active_fps = 0;
         if (json_get_int64(args, "active_fps", &active_fps) &&
             (active_fps < 1 || active_fps > 240)) {
             return DM_HOST_ERR_INVALID_ARG;
         }
+        if (has_mode && mode == "auto") {
+            controller.set_idle_fps_policy(true, -2);
+            mark_dirty();
+            return DM_HOST_OK;
+        }
+        if (has_mode && mode == "off") {
+            controller.set_idle_fps_policy(false, 0);
+            mark_dirty();
+            return DM_HOST_OK;
+        }
+        if (has_mode && mode == "match_target") {
+            controller.set_idle_fps_policy(true, -1);
+            mark_dirty();
+            return DM_HOST_OK;
+        }
+        if (has_idle && idle_fps == -2) {
+            if (has_enabled && !enabled) {
+                return DM_HOST_ERR_INVALID_ARG;
+            }
+            controller.set_idle_fps_policy(true, -2);
+            mark_dirty();
+            return DM_HOST_OK;
+        }
+        if (!has_idle || (enabled && idle_fps == 0) || idle_fps < -2 ||
+            idle_fps > 120 || (!enabled && idle_fps != 0)) {
+            return DM_HOST_ERR_INVALID_ARG;
+        }
         controller.set_idle_fps_policy(enabled, static_cast<int>(idle_fps));
+        mark_dirty();
+        return DM_HOST_OK;
+    }
+
+    // Performance presets & multi-device priority scheduling
+    if (std::strcmp(command_id, "perf.set_preset") == 0) {
+        std::string preset;
+        if (!json_get_string(args, "preset", &preset) ||
+            !controller.set_global_performance_preset(preset)) {
+            return DM_HOST_ERR_INVALID_ARG;
+        }
+        mark_dirty();
+        return DM_HOST_OK;
+    }
+    if (std::strcmp(command_id, "perf.set_device_preset") == 0) {
+        std::string device_id;
+        json_get_string(args, "device_id", &device_id);
+        uint64_t link_id = 0;
+        json_get_uint64(args, "link_id", &link_id);
+        if (device_id.empty() && link_id == 0) {
+            return DM_HOST_ERR_INVALID_ARG;
+        }
+        std::string preset_str;
+        bool is_null = false;
+        std::optional<std::string> preset_opt;
+        if (json_get_string(args, "preset", &preset_str, &is_null)) {
+            if (!is_null && !preset_str.empty() && preset_str != "global") {
+                preset_opt = preset_str;
+            }
+        }
+        if (!controller.set_device_performance_preset(device_id, link_id, preset_opt)) {
+            return DM_HOST_ERR_INVALID_ARG;
+        }
+        mark_dirty();
+        return DM_HOST_OK;
+    }
+    if (std::strcmp(command_id, "session.set_priority_tier") == 0) {
+        std::string device_id;
+        json_get_string(args, "device_id", &device_id);
+        uint64_t link_id = 0;
+        json_get_uint64(args, "link_id", &link_id);
+        std::string priority;
+        if ((device_id.empty() && link_id == 0) ||
+            !json_get_string(args, "priority", &priority) ||
+            !controller.set_device_priority_tier(device_id, link_id, priority)) {
+            return DM_HOST_ERR_INVALID_ARG;
+        }
         mark_dirty();
         return DM_HOST_OK;
     }

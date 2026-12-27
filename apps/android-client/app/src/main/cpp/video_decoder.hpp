@@ -291,6 +291,7 @@ class VideoDecoder {
 
   struct Counters {
     std::atomic<std::uint64_t> submitted{0};
+    std::atomic<std::uint64_t> decoded{0};
     std::atomic<std::uint64_t> rendered{0};
     std::atomic<std::uint64_t> keyframes_rendered{0};
     std::atomic<std::uint64_t> dropped{0};
@@ -340,6 +341,7 @@ class VideoDecoder {
 
   struct Stats {
     std::uint64_t submitted{};
+    std::uint64_t decoded{};
     std::uint64_t rendered{};
     std::uint64_t keyframes_rendered{};
     std::uint64_t dropped{};

@@ -1,6 +1,56 @@
 import Foundation
+import IOKit.ps
 
 // Full `HostStateSnapshot` ABI v2 JSON serializer aligned with `desktop/ffi/PHASE1_FFI_SPEC.md` §1.2.
+
+enum SystemPowerThermalTelemetry {
+    static func thermalPressureString(_ state: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+
+    static func currentPowerThermalJson() -> [String: Any] {
+        var batteryPercent: Int? = nil
+        var isCharging: Bool? = nil
+
+        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
+            for ps in list {
+                guard let desc = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else {
+                    continue
+                }
+                let type = desc[kIOPSTypeKey as String] as? String
+                let isPresent = (desc[kIOPSIsPresentKey as String] as? Bool) ?? true
+                guard isPresent, type == kIOPSInternalBatteryType else {
+                    continue
+                }
+                if let current = (desc[kIOPSCurrentCapacityKey as String] as? NSNumber)?.doubleValue,
+                   let maximum = (desc[kIOPSMaxCapacityKey as String] as? NSNumber)?.doubleValue,
+                   maximum > 0 {
+                    let pct = Int(((current / maximum) * 100.0).rounded())
+                    batteryPercent = max(0, min(100, pct))
+                }
+                if let charging = desc[kIOPSIsChargingKey as String] as? Bool {
+                    isCharging = charging
+                } else if let chargingNum = desc[kIOPSIsChargingKey as String] as? NSNumber {
+                    isCharging = chargingNum.boolValue
+                }
+                break
+            }
+        }
+
+        return [
+            "battery_percent": batteryPercent.map { $0 as Any } ?? NSNull(),
+            "is_charging": isCharging.map { $0 as Any } ?? NSNull(),
+            "thermal_pressure": thermalPressureString(),
+        ]
+    }
+}
 
 enum RealBackendJson {
     static func updatePhaseString(_ phase: UpdatePhase) -> String {
@@ -19,11 +69,13 @@ enum RealBackendJson {
     static func idlePolicyJson(_ policy: IdleFrameRatePolicy) -> [String: Any] {
         switch policy.normalized {
         case .off:
-            return ["enabled": false, "idle_fps": 0, "active_fps": 60]
+            return ["enabled": false, "idle_fps": 0, "active_fps": 60, "mode": "off"]
+        case .auto:
+            return ["enabled": true, "idle_fps": -2, "active_fps": 60, "mode": "auto"]
         case .matchTarget:
-            return ["enabled": true, "idle_fps": -1, "active_fps": 60]
+            return ["enabled": true, "idle_fps": -1, "active_fps": 60, "mode": "match_target"]
         case .fixed(let fps):
-            return ["enabled": true, "idle_fps": fps, "active_fps": 60]
+            return ["enabled": true, "idle_fps": fps, "active_fps": 60, "mode": "fixed"]
         }
     }
 
@@ -79,6 +131,19 @@ enum RealBackendJson {
                 "lan_target_bitrate_kbps": s.lanTargetBitrateKbps,
                 "is_idle_static": s.isIdleStatic,
                 "has_active_anomaly": s.hasActiveAnomaly,
+                "performance_preset": s.performancePreset,
+                "priority_tier": s.priorityTier,
+                "capture_new_fps": s.captureNewFps.map { $0 as Any } ?? NSNull(),
+                "capture_idle_repeat_fps": s.captureIdleRepeatFps.map { $0 as Any } ?? NSNull(),
+                "encode_fps": s.encodeFps.map { $0 as Any } ?? NSNull(),
+                "send_fps": s.sendFps.map { $0 as Any } ?? NSNull(),
+                "encode_ms": s.encodeMs.map { $0 as Any } ?? NSNull(),
+                "send_queue_depth": s.sendQueueDepth.map { $0 as Any } ?? NSNull(),
+                "is_idle_paced": s.isIdlePaced,
+                "peer_protocol_caps": s.peerProtocolCaps,
+                "peer_is_legacy": s.peerIsLegacy,
+                "readiness_stage": s.readinessStage,
+                "surface_generation": s.surfaceGeneration,
                 "error": s.error.map { $0 as Any } ?? NSNull(),
             ]
         }
@@ -274,6 +339,7 @@ enum RealBackendJson {
                 "is_skipped": state.update.isUpdateSkipped,
                 "last_checked_text": state.update.lastCheckedText,
             ],
+            "power_thermal": SystemPowerThermalTelemetry.currentPowerThermalJson(),
             "diagnostic_text": state.diagnostic,
             "recent_logs": recentLogs,
         ]

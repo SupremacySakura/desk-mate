@@ -15,15 +15,28 @@ pub mod work_modes;
 
 pub use deskmate_desktop_core::capability::{
     AoaHidProbeState, CapabilityAssessment, CapabilityMatrix, CapabilityState, FeatureKind,
-    ResponsibilitySide,
+    ResponsibilitySide, TransportKind,
 };
 pub use deskmate_desktop_core::input_focus::{
     FocusEligibility, FocusEntryMode, FocusOwner, FocusRejectReason, FocusReleaseReason,
     FocusTransitionEffect, InputFocusCoordinator,
 };
+pub use deskmate_desktop_core::multi_device_scheduler::{
+    DeviceAllocation, DevicePriority, HostResourceEnvelope, MultiDeviceResourceAllocator,
+    ScheduledSessionInput,
+};
+pub use deskmate_desktop_core::perf_policy::{
+    auto_idle_repeat_cap_hz, IdlePacingMode, PerformancePreset, ThermalPressure,
+};
 pub use deskmate_desktop_core::readiness::{
     ConnectionPhase, DeviceReadinessTracker, InputShareSubState, ReadinessReceipt, ReadinessStage,
-    ReceiptOutcome,
+    ReceiptOutcome, WorkMode,
+};
+pub use deskmate_desktop_core::recovery::{
+    build_guided_fix_plan, BlockerKind, GuidedFixPlan, RecoveryTier,
+};
+pub use deskmate_desktop_core::transport::{
+    transport_label, TransportSwitchImpact, TransportSwitchTransaction,
 };
 pub use config::{
     backup_path_for_config_v2, default_config_v2_path, load_config_v2_with_recovery,
@@ -75,7 +88,7 @@ pub use work_modes::{
     is_video_work_mode, search_work_modes, work_mode_descriptor, work_mode_label,
     work_mode_status_label, work_mode_summary, WorkModeDescriptor, WORK_MODES, WORK_MODE_ORDER,
 };
-pub use snapshot::HostStateSnapshot;
+pub use snapshot::{HostStateSnapshot, SnapshotPowerThermal};
 pub use state::{
     perf_panel_size, AppState, ClientPlatform, ConnectionAttempt, DeviceCard, DeviceLifecycle,
     DeviceTransport, PendingAction, ThemeMode, TransportOption,

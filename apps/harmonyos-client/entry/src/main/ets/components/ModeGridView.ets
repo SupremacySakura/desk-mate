@@ -9,16 +9,24 @@ import {
   resolveOinkPalette,
   SYSTEM_DARK_MODE_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
-import { WorkModeId, WorkModeItem } from '../deskmate/UiModels';
+import {
+  defaultHarmonyModeOrder,
+  isValidHarmonyModeEntry,
+  ModeLaunchEntryId,
+  WorkModeId,
+  WorkModeItem
+} from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
 
 interface ModeCoverSpec {
-  id: WorkModeId;
+  id: ModeLaunchEntryId;
   title: string;
   subtitle: string;
+  tag: string;
   glyph: string;
   colorStart: string;
   colorEnd: string;
+  isQuickEntry: boolean;
 }
 
 const MODE_COVERS: Array<ModeCoverSpec> = [
@@ -26,33 +34,51 @@ const MODE_COVERS: Array<ModeCoverSpec> = [
     id: 'extend_display',
     title: '扩展副屏',
     subtitle: '把平板变成电脑的第二块屏幕',
+    tag: '',
     glyph: 'extend-mode',
     colorStart: '#1D4ED8',
-    colorEnd: '#38BDF8'
+    colorEnd: '#38BDF8',
+    isQuickEntry: false
   },
   {
     id: 'mirror_display',
     title: '镜像主屏',
     subtitle: '同步显示电脑屏幕',
+    tag: '',
     glyph: 'mirror-mode',
     colorStart: '#0F766E',
-    colorEnd: '#2DD4BF'
+    colorEnd: '#2DD4BF',
+    isQuickEntry: false
   },
   {
     id: 'drawing_tablet',
     title: '数位板',
     subtitle: '在平板上用笔，在电脑上看画面',
+    tag: '',
     glyph: 'pen',
     colorStart: '#7C3AED',
-    colorEnd: '#EC4899'
+    colorEnd: '#EC4899',
+    isQuickEntry: false
   },
   {
     id: 'keyboard_trackpad',
     title: '键盘与触控板',
     subtitle: '用手机或平板操控电脑',
+    tag: '',
     glyph: 'trackpad-mode',
     colorStart: '#B45309',
-    colorEnd: '#F59E0B'
+    colorEnd: '#F59E0B',
+    isQuickEntry: false
+  },
+  {
+    id: 'vibe_coding',
+    title: 'Vibe Coding',
+    subtitle: '语音 + AI 快捷键 + 触控板 · 直达 Vibe 布局',
+    tag: '快捷入口',
+    glyph: 'audio',
+    colorStart: '#4F46E5',
+    colorEnd: '#06B6D4',
+    isQuickEntry: true
   }
 ];
 
@@ -76,6 +102,9 @@ export struct ModeGridView {
   @Prop threeFingerGestureEnabled: boolean = true;
   @Prop fourFingerMissionControlEnabled: boolean = true;
   @Prop workModes: Array<WorkModeItem> = [];
+  @Prop modeOrder: Array<ModeLaunchEntryId> = [];
+  @Prop modeOrderCustomized: boolean = false;
+  @Prop lastHostModeId: string = '';
 
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
@@ -83,10 +112,14 @@ export struct ModeGridView {
   @StorageProp(CUSTOM_ACCENT_HEX_STORAGE_KEY) private customAccentHex: string = '#F5B82E';
 
   @State private listMode: boolean = false;
+  @State private reorderEditing: boolean = false;
 
   onBack: () => void = () => {};
   onOpenSettings: () => void = () => {};
   onSelectMode: (modeId: WorkModeId) => void = () => {};
+  onSelectModeEntry: (entryId: ModeLaunchEntryId) => void = () => {};
+  onMoveModeOrder: (fromIndex: number, toIndex: number) => void = () => {};
+  onResetModeOrder: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
   onToggleMicMute: () => void = () => {};
   onDisconnect: () => void = () => {};
@@ -104,7 +137,19 @@ export struct ModeGridView {
     return `${this.appearanceMode}:${this.systemDark ? 1 : 0}:${this.accentPreset}:${this.customAccentHex}`;
   }
 
-  private workModeItemFor(id: WorkModeId): WorkModeItem | undefined {
+  private findCoverSpec(id: ModeLaunchEntryId): ModeCoverSpec | undefined {
+    for (let i: number = 0; i < MODE_COVERS.length; i++) {
+      if (MODE_COVERS[i].id === id) {
+        return MODE_COVERS[i];
+      }
+    }
+    return undefined;
+  }
+
+  private workModeItemFor(id: ModeLaunchEntryId): WorkModeItem | undefined {
+    if (id === 'vibe_coding') {
+      return undefined;
+    }
     for (let i: number = 0; i < this.workModes.length; i++) {
       if (this.workModes[i].id === id) {
         return this.workModes[i];
@@ -114,33 +159,46 @@ export struct ModeGridView {
   }
 
   private visibleSpecs(): Array<ModeCoverSpec> {
-    if (this.workModes.length > 0) {
-      const ordered: Array<ModeCoverSpec> = [];
-      for (let i: number = 0; i < this.workModes.length; i++) {
-        const id: WorkModeId = this.workModes[i].id;
-        for (let j: number = 0; j < MODE_COVERS.length; j++) {
-          if (MODE_COVERS[j].id === id) {
-            ordered.push(MODE_COVERS[j]);
-            break;
-          }
-        }
+    const orderSource: Array<ModeLaunchEntryId> = this.modeOrder.length > 0
+      ? this.modeOrder
+      : defaultHarmonyModeOrder(this.isPhone);
+    const ordered: Array<ModeCoverSpec> = [];
+    const seen: Array<string> = [];
+    for (let i: number = 0; i < orderSource.length; i++) {
+      const id: ModeLaunchEntryId = orderSource[i];
+      if (!isValidHarmonyModeEntry(id, this.isPhone) || seen.indexOf(id) >= 0) {
+        continue;
       }
-      if (ordered.length > 0) {
-        return ordered;
+      const spec: ModeCoverSpec | undefined = this.findCoverSpec(id);
+      if (spec !== undefined) {
+        ordered.push(spec);
+        seen.push(id);
       }
     }
-    if (this.isPhone) {
-      return MODE_COVERS.filter((spec: ModeCoverSpec) => spec.id !== 'drawing_tablet');
+    const defaults: Array<ModeLaunchEntryId> = defaultHarmonyModeOrder(this.isPhone);
+    for (let i: number = 0; i < defaults.length; i++) {
+      const id: ModeLaunchEntryId = defaults[i];
+      if (seen.indexOf(id) >= 0) {
+        continue;
+      }
+      const spec: ModeCoverSpec | undefined = this.findCoverSpec(id);
+      if (spec !== undefined) {
+        ordered.push(spec);
+        seen.push(id);
+      }
     }
-    return MODE_COVERS;
+    return ordered;
   }
 
-  private isModeAvailable(id: WorkModeId): boolean {
+  private isModeAvailable(id: ModeLaunchEntryId): boolean {
+    if (id === 'vibe_coding') {
+      return true;
+    }
     const item: WorkModeItem | undefined = this.workModeItemFor(id);
     return item !== undefined ? item.available : true;
   }
 
-  private modeUnavailableTag(id: WorkModeId): string {
+  private modeUnavailableTag(id: ModeLaunchEntryId): string {
     const item: WorkModeItem | undefined = this.workModeItemFor(id);
     if (item !== undefined && !item.available) {
       return item.tag.length > 0 ? item.tag : '需更新主机';
@@ -156,7 +214,7 @@ export struct ModeGridView {
     return spec.subtitle;
   }
 
-  private isModeRunning(id: WorkModeId): boolean {
+  private isModeRunning(id: ModeLaunchEntryId): boolean {
     if (this.linkState !== 'connected' || this.disconnected) {
       return false;
     }
@@ -173,6 +231,25 @@ export struct ModeGridView {
       return this.currentWorkMode === 4;
     }
     return false;
+  }
+
+  private handleEntryClick(entryId: ModeLaunchEntryId): void {
+    if (this.reorderEditing) {
+      return;
+    }
+    this.onSelectModeEntry(entryId);
+    if (entryId !== 'vibe_coding') {
+      this.onSelectMode(entryId as WorkModeId);
+    }
+  }
+
+  private indexOfSpec(specs: Array<ModeCoverSpec>, id: ModeLaunchEntryId): number {
+    for (let i: number = 0; i < specs.length; i++) {
+      if (specs[i].id === id) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private isCompactLayout(): boolean {
@@ -228,7 +305,56 @@ export struct ModeGridView {
   }
 
   @Builder
-  private modeGridCard(spec: ModeCoverSpec) {
+  private reorderControlsRow(index: number, total: number, compactStyle: boolean) {
+    Row({ space: 4 }) {
+      Button({ type: ButtonType.Circle }) {
+        StudioGlyph({
+          name: 'chevron-up',
+          glyphSize: compactStyle ? 13 : 14,
+          color: index > 0 ? this.theme().text : this.theme().text3,
+          strokeWidth: 2
+        })
+      }
+      .width(compactStyle ? 26 : 28)
+      .height(compactStyle ? 26 : 28)
+      .backgroundColor(this.theme().surface)
+      .border({ width: 0.8, color: this.theme().border })
+      .enabled(index > 0)
+      .opacity(index > 0 ? 1 : 0.4)
+      .accessibilityText('前移')
+      .onClick(() => {
+        if (index > 0) {
+          this.onMoveModeOrder(index, index - 1);
+        }
+      })
+
+      Button({ type: ButtonType.Circle }) {
+        StudioGlyph({
+          name: 'chevron-down',
+          glyphSize: compactStyle ? 13 : 14,
+          color: index < total - 1 ? this.theme().text : this.theme().text3,
+          strokeWidth: 2
+        })
+      }
+      .width(compactStyle ? 26 : 28)
+      .height(compactStyle ? 26 : 28)
+      .backgroundColor(this.theme().surface)
+      .border({ width: 0.8, color: this.theme().border })
+      .enabled(index < total - 1)
+      .opacity(index < total - 1 ? 1 : 0.4)
+      .accessibilityText('后移')
+      .onClick(() => {
+        if (index < total - 1) {
+          this.onMoveModeOrder(index, index + 1);
+        }
+      })
+    }
+    .alignItems(VerticalAlign.Center)
+    .flexShrink(0)
+  }
+
+  @Builder
+  private modeGridCard(spec: ModeCoverSpec, index: number, total: number) {
     Column() {
       Stack({ alignContent: Alignment.Center }) {
         Stack({ alignContent: Alignment.Center }) {
@@ -267,6 +393,21 @@ export struct ModeGridView {
           .backgroundColor('#D91B1A18')
           .border({ width: 0.8, color: '#26FFFFFF' })
           .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
+        } else if (spec.isQuickEntry) {
+          Text(spec.tag)
+            .fontSize(this.isCompactLayout() ? 10 : 11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#E0E7FF')
+            .padding({
+              left: this.isCompactLayout() ? 8 : 10,
+              right: this.isCompactLayout() ? 8 : 10,
+              top: this.isCompactLayout() ? 3 : 4,
+              bottom: this.isCompactLayout() ? 3 : 4
+            })
+            .borderRadius(999)
+            .backgroundColor('#D91E1B4B')
+            .border({ width: 0.8, color: '#44A5B4FC' })
+            .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
         } else if (!this.isModeAvailable(spec.id)) {
           Text(this.modeUnavailableTag(spec.id))
             .fontSize(this.isCompactLayout() ? 10 : 11)
@@ -282,6 +423,21 @@ export struct ModeGridView {
             .backgroundColor('#D91B1A18')
             .border({ width: 0.8, color: '#33FDE68A' })
             .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
+        } else if (this.lastHostModeId === spec.id) {
+          Text('上次使用')
+            .fontSize(this.isCompactLayout() ? 10 : 11)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F4F4F6')
+            .padding({
+              left: this.isCompactLayout() ? 8 : 10,
+              right: this.isCompactLayout() ? 8 : 10,
+              top: this.isCompactLayout() ? 3 : 4,
+              bottom: this.isCompactLayout() ? 3 : 4
+            })
+            .borderRadius(999)
+            .backgroundColor('#C41B1A18')
+            .border({ width: 0.8, color: '#33FFFFFF' })
+            .position({ x: this.isCompactLayout() ? 8 : 12, y: this.isCompactLayout() ? 8 : 12 })
         }
       }
       .width('100%')
@@ -294,23 +450,31 @@ export struct ModeGridView {
         ]
       })
 
-      Column({ space: this.isCompactLayout() ? 3 : 4 }) {
-        Text(spec.title)
-          .fontSize(this.isCompactLayout() ? 14 : 16)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-        Text(this.modeSubtitle(spec))
-          .fontSize(this.isCompactLayout() ? 11.5 : 12.5)
-          .fontColor(this.theme().text2)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+      Row({ space: 8 }) {
+        Column({ space: this.isCompactLayout() ? 3 : 4 }) {
+          Text(spec.title)
+            .fontSize(this.isCompactLayout() ? 14 : 16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.isModeAvailable(spec.id) ? this.theme().text : this.theme().text2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Text(this.modeSubtitle(spec))
+            .fontSize(this.isCompactLayout() ? 11.5 : 12.5)
+            .fontColor(this.theme().text2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        if (this.reorderEditing) {
+          this.reorderControlsRow(index, total, this.isCompactLayout())
+        }
       }
       .width('100%')
-      .alignItems(HorizontalAlign.Start)
+      .alignItems(VerticalAlign.Center)
       .padding({
         top: this.isCompactLayout() ? 10 : 14,
         bottom: this.isCompactLayout() ? 12 : 15,
@@ -328,11 +492,11 @@ export struct ModeGridView {
     .opacity(this.isModeAvailable(spec.id) ? 1.0 : 0.56)
     .clip(true)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.975 })
-    .onClick(() => this.onSelectMode(spec.id))
+    .onClick(() => this.handleEntryClick(spec.id))
   }
 
   @Builder
-  private modeListCard(spec: ModeCoverSpec) {
+  private modeListCard(spec: ModeCoverSpec, index: number, total: number) {
     Row({ space: 13 }) {
       Stack({ alignContent: Alignment.Center }) {
         StudioGlyph({
@@ -375,6 +539,14 @@ export struct ModeGridView {
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
             .borderRadius(999)
             .backgroundColor(this.theme().onlineSoft)
+          } else if (spec.isQuickEntry) {
+            Text(spec.tag)
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().primaryDeep)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(this.theme().primarySoft)
           } else if (!this.isModeAvailable(spec.id)) {
             Text(this.modeUnavailableTag(spec.id))
               .fontSize(10)
@@ -383,6 +555,14 @@ export struct ModeGridView {
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .borderRadius(999)
               .backgroundColor(this.theme().unpairedSoft)
+          } else if (this.lastHostModeId === spec.id) {
+            Text('上次使用')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().text2)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(999)
+              .backgroundColor(this.theme().well)
           }
         }
         Text(this.modeSubtitle(spec))
@@ -392,11 +572,15 @@ export struct ModeGridView {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
 
-      StudioGlyph({
-        name: 'chevron-right',
-        glyphSize: 18,
-        color: this.theme().text3
-      })
+      if (this.reorderEditing) {
+        this.reorderControlsRow(index, total, true)
+      } else {
+        StudioGlyph({
+          name: 'chevron-right',
+          glyphSize: 18,
+          color: this.theme().text3
+        })
+      }
     }
     .width('100%')
     .padding(13)
@@ -409,7 +593,7 @@ export struct ModeGridView {
     .opacity(this.isModeAvailable(spec.id) ? 1.0 : 0.56)
     .alignItems(VerticalAlign.Center)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.985 })
-    .onClick(() => this.onSelectMode(spec.id))
+    .onClick(() => this.handleEntryClick(spec.id))
   }
 
   build() {
@@ -426,9 +610,10 @@ export struct ModeGridView {
               .fontColor(this.theme().text)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${this.visibleSpecs().length} 种模式`)
+            Text(this.isPhone ? '手机推荐优先 · 可自定义排序' : '工作模式与快捷入口 · 可自定义排序')
               .fontSize(11)
               .fontColor(this.theme().text2)
+              .maxLines(1)
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -437,6 +622,30 @@ export struct ModeGridView {
         .alignItems(VerticalAlign.Center)
 
         Row({ space: 8 }) {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: 4 }) {
+              StudioGlyph({
+                name: this.reorderEditing ? 'check' : 'drag',
+                glyphSize: 14,
+                color: this.reorderEditing ? this.theme().onPrimary : this.theme().text
+              })
+              Text(this.reorderEditing ? '完成' : '排序')
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.reorderEditing ? this.theme().onPrimary : this.theme().text)
+            }
+          }
+          .height(36)
+          .padding({ left: 11, right: 11 })
+          .borderRadius(999)
+          .backgroundColor(this.reorderEditing ? this.theme().primary : this.theme().surface)
+          .border({ width: 1, color: this.reorderEditing ? this.theme().primary : this.theme().border })
+          .accessibilityText(this.reorderEditing ? '完成排序' : '调整模式顺序')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => {
+            this.reorderEditing = !this.reorderEditing;
+          })
+
           Button({ type: ButtonType.Circle }) {
             StudioGlyph({
               name: this.listMode ? 'grid' : 'list',
@@ -468,15 +677,38 @@ export struct ModeGridView {
         bottom: 10
       })
 
+      if (this.reorderEditing || this.modeOrderCustomized) {
+        Row({ space: 8 }) {
+          Text(this.reorderEditing ? '点击卡片上的上下箭头调整顺序，改动自动保存' : '已使用自定义顺序')
+            .fontSize(11.5)
+            .fontColor(this.theme().text2)
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button('恢复默认顺序', { type: ButtonType.Capsule })
+            .height(28)
+            .padding({ left: 11, right: 11 })
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.theme().primaryDeep)
+            .backgroundColor(this.theme().primarySoft)
+            .onClick(() => this.onResetModeOrder())
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 960 })
+        .padding({ left: 18, right: 18, top: 0, bottom: 8 })
+        .alignItems(VerticalAlign.Center)
+      }
+
       // Mode Cards
       Scroll() {
         Column({ space: 12 }) {
           if (this.listMode) {
             Column({ space: 10 }) {
-              ForEach(this.visibleSpecs(), (spec: ModeCoverSpec) => {
-                this.modeListCard(spec)
-              }, (spec: ModeCoverSpec) =>
-                `list:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.themeKey()}`)
+              ForEach(this.visibleSpecs(), (spec: ModeCoverSpec, idx: number) => {
+                this.modeListCard(spec, idx, this.visibleSpecs().length)
+              }, (spec: ModeCoverSpec, idx: number) =>
+                `list:${spec.id}:${idx}:${this.reorderEditing ? 1 : 0}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.lastHostModeId}:${this.themeKey()}`)
             }
             .width('100%')
           } else {
@@ -489,12 +721,16 @@ export struct ModeGridView {
                       row,
                       (spec: ModeCoverSpec) => {
                         Column() {
-                          this.modeGridCard(spec)
+                          this.modeGridCard(
+                            spec,
+                            this.indexOfSpec(this.visibleSpecs(), spec.id),
+                            this.visibleSpecs().length
+                          )
                         }
                         .layoutWeight(1)
                       },
                       (spec: ModeCoverSpec) =>
-                        `grid:${spec.id}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${this.themeKey()}`
+                        `grid:${spec.id}:${this.indexOfSpec(this.visibleSpecs(), spec.id)}:${this.reorderEditing ? 1 : 0}:${this.isModeRunning(spec.id) ? 1 : 0}:${this.isModeAvailable(spec.id) ? 1 : 0}:${this.lastHostModeId}:${this.isCompactLayout() ? 1 : 0}:${this.themeKey()}`
                     )
                     if (row.length < 2) {
                       Column().layoutWeight(1)
@@ -504,7 +740,7 @@ export struct ModeGridView {
                   .alignItems(VerticalAlign.Top)
                 },
                 (row: Array<ModeCoverSpec>, rowIndex: number) =>
-                  `mode-grid-row-2-${rowIndex}:${this.isCompactLayout() ? 1 : 0}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.themeKey()}`
+                  `mode-grid-row-2-${rowIndex}:${this.reorderEditing ? 1 : 0}:${this.isCompactLayout() ? 1 : 0}:${row.map((s: ModeCoverSpec) => `${s.id}:${this.isModeRunning(s.id) ? 1 : 0}:${this.isModeAvailable(s.id) ? 1 : 0}`).join('|')}:${this.lastHostModeId}:${this.themeKey()}`
               )
             }
             .width('100%')

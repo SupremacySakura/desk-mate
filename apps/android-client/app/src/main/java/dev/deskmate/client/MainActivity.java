@@ -90,6 +90,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private static final String KEY_MIC_NOISE_SUPPRESSION = "deskMateMicNoiseSuppression";
     private static final String KEY_REDUCE_MOTION = "deskMateReduceMotion";
     private static final String KEY_MODES_GRID_LAYOUT = "deskMateModesGridLayout";
+    private static final String KEY_MODE_ORDER = "deskMateModeOrder";
+    private static final String KEY_PER_HOST_MODE_MEMORY = "deskMatePerHostModeMemory";
+    private static final String KEY_HUD_PRIMARY_ACTIONS = "deskMateHudPrimaryActions";
     private static final int REQ_POST_NOTIFICATIONS = 1001;
     private static final int REQ_RECORD_AUDIO = 1002;
     private static final int REQ_CAMERA_QR = 1003;
@@ -280,9 +283,17 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean micNoiseSuppression = true;
     private boolean reduceMotion;
     private boolean modesGridLayout = true;
+    private final MobileWorkspaceModel.ModeOrderController modeOrderController =
+        new MobileWorkspaceModel.ModeOrderController(false);
+    private boolean modeReorderActive;
+    private boolean hostSwitcherExpanded;
+    private boolean suppressVibeAutoMicPrompt;
     private static final long MIRROR_AUTO_ENTER_TIMEOUT_MS = 6000L;
     private String defaultConnectMode = DefaultConnectModePolicy.MODE_STAY_HOME;
     private String lastWorkMode = "";
+    private final DefaultConnectModePolicy.PerHostModeMemory perHostModeMemory =
+        new DefaultConnectModePolicy.PerHostModeMemory();
+    private int perHostModeMemoryRevision;
     private final DefaultConnectModePolicy.SessionController defaultConnectModeController =
         new DefaultConnectModePolicy.SessionController();
     private boolean pendingMirrorAutoEnter;
@@ -315,6 +326,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean orientationChangedWhileConnected;
     private UiModels.SettingsCategory settingsCategory = UiModels.SettingsCategory.VIDEO;
     private UiModels.SettingsCategory expandedPhoneCategory = UiModels.SettingsCategory.VIDEO;
+    private MobileWorkspaceModel.SettingsGroup settingsGroup =
+        MobileWorkspaceModel.SettingsGroup.GENERAL;
+    private MobileWorkspaceModel.SettingsGroup expandedPhoneGroup =
+        MobileWorkspaceModel.SettingsGroup.GENERAL;
+    private String settingsHighlightedItemId = "";
+    private final MobileWorkspaceModel.SettingsReturnTracker settingsReturnTracker =
+        new MobileWorkspaceModel.SettingsReturnTracker();
 
     private int fps;
     private int rxFps;
@@ -468,6 +486,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         compactLayout = DeviceLayout.isCompactLayout(this);
         cornerRadiusPx = DeviceLayout.readRoundedCornerRadiusPx(this, null, isPhone);
 
+        modeOrderController.setGridLayout(modesGridLayout);
+        modeOrderController.restore(prefs.getString(KEY_MODE_ORDER, ""), isPhone);
+        modesGridLayout = modeOrderController.isGridLayout();
+        loadPerHostModeMemory();
+
         rootView = findViewById(R.id.root);
         surfaceView = findViewById(R.id.video_surface);
         shellContainer = findViewById(R.id.shell_container);
@@ -501,6 +524,26 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 controlsExpanded = !controlsExpanded;
                 updateDisplayHudState();
             });
+        displayHudController.setSavedPrimaryActions(loadSavedHudPrimaryActions());
+        displayHudController.setSecondaryCallbacks(
+            this::openDisplayModePicker,
+            () -> {
+                controlsExpanded = false;
+                diagnosticsInspectTarget = null;
+                diagnosticsReturnPage = UiModels.Page.DISPLAY;
+                navigate(UiModels.Page.DIAGNOSTICS);
+            },
+            () -> {
+                controlsExpanded = false;
+                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+                triggerReconnect();
+            },
+            () -> {
+                controlsExpanded = false;
+                handleDisconnectUsb();
+                navigate(UiModels.Page.HOME);
+            },
+            this::saveHudPrimaryActions);
         initDisplayGestureToastPill();
 
         rootView.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -617,7 +660,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         effectiveOrientationMode(), page == UiModels.Page.KEYBOARD,
                         page == UiModels.Page.DRAWING_TABLET, keyboardVibeActive);
                     if (active) {
-                        startVibeMicStandbyIfEligible(true);
+                        startVibeMicStandbyIfEligible(!suppressVibeAutoMicPrompt);
                     } else {
                         stopVibeMicStandby();
                     }
@@ -1029,8 +1072,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             navigate(diagnosticsReturnPage);
             return;
         }
-        if (page == UiModels.Page.ABOUT) {
-            navigate(UiModels.Page.SETTINGS);
+        if (page == UiModels.Page.ABOUT || page == UiModels.Page.SETTINGS) {
+            returnFromSettings();
             return;
         }
         if (page == UiModels.Page.PC_MODES) {
@@ -1385,14 +1428,268 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         updateKeyboardViewState();
     }
 
-    private void recordLastWorkMode(String workMode) {
-        final String normalized = DefaultConnectModePolicy.normalizeLastWorkMode(workMode);
-        if (normalized.isEmpty() || normalized.equals(lastWorkMode)) {
+    private void persistModeOrder() {
+        if (prefs != null) {
+            prefs.edit()
+                .putString(KEY_MODE_ORDER, modeOrderController.serialize())
+                .putBoolean(KEY_MODES_GRID_LAYOUT, modeOrderController.isGridLayout())
+                .apply();
+        }
+    }
+
+    private String currentStableHostId() {
+        final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
+        return host != null ? DefaultConnectModePolicy.normalizeHostId(host.id) : "";
+    }
+
+    private String currentActiveModeIdForUi() {
+        if (!isTransportConnected()) {
+            return "";
+        }
+        if (currentWorkMode == 3) {
+            return UiModels.WORK_MODE_MIRROR_DISPLAY;
+        }
+        if (currentWorkMode == 4) {
+            return UiModels.WORK_MODE_DRAWING_TABLET;
+        }
+        if (currentWorkMode == 2) {
+            return UiModels.WORK_MODE_KEYBOARD_TRACKPAD;
+        }
+        if (frameReady) {
+            return UiModels.WORK_MODE_EXTEND_DISPLAY;
+        }
+        return "";
+    }
+
+    private void loadPerHostModeMemory() {
+        if (prefs == null) {
             return;
         }
-        lastWorkMode = normalized;
-        if (prefs != null) {
-            prefs.edit().putString(KEY_LAST_WORK_MODE, normalized).apply();
+        final String raw = prefs.getString(KEY_PER_HOST_MODE_MEMORY, "{}");
+        if (raw == null || raw.trim().isEmpty()) {
+            return;
+        }
+        try {
+            final JSONObject obj = new JSONObject(raw);
+            final java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                final String hostId = keys.next();
+                final JSONObject entry = obj.optJSONObject(hostId);
+                if (entry == null) {
+                    continue;
+                }
+                final String pref = entry.optString("pref", "");
+                if (!pref.isEmpty()) {
+                    perHostModeMemory.setHostDefaultPreference(hostId, pref);
+                }
+                final String last = entry.optString("last", "");
+                final boolean vibe = entry.optBoolean("vibe", false);
+                if (!last.isEmpty()) {
+                    perHostModeMemory.recordModeOutcome(
+                        hostId,
+                        vibe && DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD.equals(last)
+                            ? DefaultConnectModePolicy.MODE_VIBE_CODING
+                            : last,
+                        true);
+                }
+            }
+        } catch (Exception ignored) {
+            // Corrupt preference JSON safely falls back to empty memory.
+        }
+    }
+
+    private void savePerHostModeMemory() {
+        if (prefs == null) {
+            return;
+        }
+        try {
+            final JSONObject obj = new JSONObject(prefs.getString(KEY_PER_HOST_MODE_MEMORY, "{}"));
+            final String hostId = currentStableHostId();
+            if (!hostId.isEmpty()) {
+                final JSONObject entry = obj.optJSONObject(hostId) != null
+                    ? obj.optJSONObject(hostId)
+                    : new JSONObject();
+                final String last = perHostModeMemory.getLastSuccessfulWorkMode(hostId);
+                final boolean vibe = perHostModeMemory.wasLastModeVibeLayout(hostId);
+                final String hostPref = perHostModeMemory.getHostDefaultPreference(hostId, "");
+                if (!hostPref.isEmpty()) {
+                    entry.put("pref", hostPref);
+                }
+                if (!last.isEmpty()) {
+                    entry.put("last", last);
+                    entry.put("vibe", vibe);
+                }
+                obj.put(hostId, entry);
+            }
+            prefs.edit().putString(KEY_PER_HOST_MODE_MEMORY, obj.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private List<MobileWorkspaceModel.HudActionId> loadSavedHudPrimaryActions() {
+        final List<MobileWorkspaceModel.HudActionId> out = new ArrayList<>();
+        if (prefs == null) {
+            return out;
+        }
+        final String raw = prefs.getString(KEY_HUD_PRIMARY_ACTIONS, "");
+        if (raw == null || raw.trim().isEmpty()) {
+            return out;
+        }
+        final String[] parts = raw.split(",");
+        final MobileWorkspaceModel.HudActionId[] all = MobileWorkspaceModel.HudActionId.values();
+        for (int i = 0; i < parts.length; i++) {
+            final String id = parts[i].trim();
+            for (int j = 0; j < all.length; j++) {
+                if (all[j].id.equals(id) && all[j] != MobileWorkspaceModel.HudActionId.DISCONNECT) {
+                    out.add(all[j]);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private void saveHudPrimaryActions(List<MobileWorkspaceModel.HudActionId> actions) {
+        if (prefs == null) {
+            return;
+        }
+        final StringBuilder sb = new StringBuilder();
+        if (actions != null) {
+            for (int i = 0; i < actions.size(); i++) {
+                final MobileWorkspaceModel.HudActionId action = actions.get(i);
+                if (action == null || action == MobileWorkspaceModel.HudActionId.DISCONNECT) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(action.id);
+            }
+        }
+        prefs.edit().putString(KEY_HUD_PRIMARY_ACTIONS, sb.toString()).apply();
+    }
+
+    private boolean hasKnownHostForReturn() {
+        if (isTransportConnected()) {
+            return true;
+        }
+        if (!mergedLanHosts.isEmpty()) {
+            return true;
+        }
+        return !visibleRecentHosts().isEmpty();
+    }
+
+    private void openSettingsFrom(UiModels.Page originPage,
+                                  String scrollSection,
+                                  MobileWorkspaceModel.SettingsGroup group,
+                                  String itemId) {
+        settingsReturnTracker.recordEntry(
+            originPage.name(),
+            currentStableHostId(),
+            scrollSection,
+            currentActiveModeIdForUi(),
+            originPage == UiModels.Page.DISPLAY
+                || originPage == UiModels.Page.KEYBOARD
+                || originPage == UiModels.Page.DRAWING_TABLET);
+        if (group != null) {
+            settingsGroup = group;
+            expandedPhoneGroup = group;
+        }
+        settingsHighlightedItemId = itemId != null ? itemId : "";
+        resetSettingsRightScrollOnRebuild = true;
+        navigate(UiModels.Page.SETTINGS);
+    }
+
+    private void returnFromSettings() {
+        final MobileWorkspaceModel.ReturnDestination dest = settingsReturnTracker.resolveReturn(
+            hasKnownHostForReturn(),
+            isTransportConnected(),
+            isTransportConnected() ? "" : "当前会话已结束，已返回对应电脑卡片");
+        settingsHighlightedItemId = "";
+        if (!dest.explanation.isEmpty()) {
+            showToast(dest.explanation);
+        }
+        UiModels.Page target = UiModels.Page.HOME;
+        try {
+            target = UiModels.Page.valueOf(dest.page);
+        } catch (Exception ignored) {
+            target = UiModels.Page.HOME;
+        }
+        if (target == UiModels.Page.SETTINGS || target == UiModels.Page.ABOUT) {
+            target = UiModels.Page.HOME;
+        }
+        navigate(target);
+    }
+
+    private void showInputShareInfoDialog() {
+        StudioDialogs.showConfirmDialog(
+            this, palette,
+            "键鼠共享需要独立授权",
+            DefaultConnectModePolicy.NOTICE_INPUT_SHARE_REQUIRES_CONSENT
+                + "\n\n请在电脑端与本机完成独立授权和验证后再启用键鼠共享。",
+            "我知道了", false, () -> {});
+    }
+
+    private void openDisplayModePicker() {
+        controlsExpanded = false;
+        updateDisplayHudState();
+        final List<StudioDialogs.OptionItem> items = new ArrayList<>();
+        items.add(new StudioDialogs.OptionItem(
+            currentWorkMode == 1 ? "扩展副屏（当前）" : "扩展副屏",
+            false,
+            () -> {
+                if (currentWorkMode != 1) {
+                    toggleMirrorModeInSession();
+                }
+            }));
+        if (hostSupportsMirrorDisplay) {
+            items.add(new StudioDialogs.OptionItem(
+                currentWorkMode == 3 ? "镜像主屏（当前）" : "镜像主屏",
+                false,
+                () -> {
+                    if (currentWorkMode != 3) {
+                        toggleMirrorModeInSession();
+                    }
+                }));
+        }
+        if (!isPhone && hostSupportsStylusPen) {
+            items.add(new StudioDialogs.OptionItem(
+                "数位板", false, this::enterDrawingTabletMode));
+        }
+        items.add(new StudioDialogs.OptionItem(
+            "键盘与触控板", false, this::enterKeyboardTrackpadMode));
+        items.add(new StudioDialogs.OptionItem(
+            MobileWorkspaceModel.VIBE_CODING_TITLE + "（快捷入口）",
+            false, this::enterVibeCodingQuickEntry));
+        items.add(new StudioDialogs.OptionItem(
+            "键鼠共享（需独立授权）", false, this::showInputShareInfoDialog));
+        StudioDialogs.showOptionsDialog(
+            this, palette, "切换工作模式", "选择要切换的工作模式", items);
+    }
+
+    private void recordLastWorkMode(String workMode) {
+        final String raw = workMode != null ? workMode.trim() : "";
+        final String normalized = DefaultConnectModePolicy.normalizeLastWorkMode(raw);
+        if (normalized.isEmpty()) {
+            return;
+        }
+        final String hostId = currentStableHostId();
+        boolean changed = false;
+        if (!normalized.equals(lastWorkMode)) {
+            lastWorkMode = normalized;
+            if (prefs != null) {
+                prefs.edit().putString(KEY_LAST_WORK_MODE, normalized).apply();
+            }
+            changed = true;
+        }
+        if (!hostId.isEmpty() && perHostModeMemory.recordModeOutcome(hostId, raw, true)) {
+            perHostModeMemoryRevision++;
+            savePerHostModeMemory();
+            changed = true;
+        }
+        modeOrderController.recordUsage(raw);
+        if (changed && page == UiModels.Page.HOME) {
+            lastStructureKey = "";
         }
     }
 
@@ -1406,7 +1703,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         currentWorkMode = 3;
         lastDisplayWorkMode = 3;
         markPendingWorkMode(3);
-        recordLastWorkMode(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY);
         if (nativeHandle != 0L) {
             NativeBridge.setWorkMode(nativeHandle, 3);
         }
@@ -1414,6 +1710,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             frameReady && engine != null && engine.workMode == 3;
         if (mirrorFrameAlreadyReady) {
             clearPendingMirrorAutoEnter();
+            recordLastWorkMode(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY);
             resetDisplayStallWatchdog();
             navigate(UiModels.Page.DISPLAY);
             return true;
@@ -1440,6 +1737,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 && rendered < pendingMirrorBaselineRendered);
         if (engine != null && engine.workMode == 3 && frameReady && renderedAdvanced) {
             clearPendingMirrorAutoEnter();
+            recordLastWorkMode(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY);
             resetDisplayStallWatchdog();
             navigate(UiModels.Page.DISPLAY);
             return true;
@@ -1452,16 +1750,28 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
 
     private boolean maybeAutoEnterDefaultWorkMode(boolean sessionReady) {
+        final String hostId = currentStableHostId();
+        final String hostPref = perHostModeMemory.getHostDefaultPreference(
+            hostId, defaultConnectMode);
+        final String hostLast = perHostModeMemory.getLastSuccessfulWorkMode(hostId);
+        final String effectiveLast = !hostLast.isEmpty() ? hostLast : lastWorkMode;
+        final boolean hostLastVibe = !hostLast.isEmpty()
+            && perHostModeMemory.wasLastModeVibeLayout(hostId);
         final DefaultConnectModePolicy.Decision decision = defaultConnectModeController.evaluate(
             true,
             sessionReady,
             frameReady,
             page == UiModels.Page.HOME,
-            defaultConnectMode,
-            lastWorkMode,
+            hostPref,
+            effectiveLast,
             hostSupportsMirrorDisplay,
             hostSupportsStylusPen,
-            isPhone);
+            isPhone,
+            false,
+            false,
+            hostLastVibe,
+            null,
+            hostId);
         if (decision.action == DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE) {
             if (decision.noticeMessage != null && !decision.noticeMessage.isEmpty()) {
                 showToast(decision.noticeMessage);
@@ -1487,7 +1797,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return beginMirrorDisplayEntry();
         }
         if (DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD.equals(decision.targetWorkMode)) {
-            enterKeyboardTrackpadMode();
+            if (decision.openVibeLayout) {
+                enterVibeCodingQuickEntry();
+            } else {
+                enterKeyboardTrackpadMode();
+            }
             return true;
         }
         if (DefaultConnectModePolicy.MODE_DRAWING_TABLET.equals(decision.targetWorkMode)) {
@@ -1506,6 +1820,37 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             keyboardWorkModeLastSentAt = System.currentTimeMillis();
         }
         navigate(UiModels.Page.KEYBOARD);
+    }
+
+    private void enterVibeCodingQuickEntry() {
+        if (!lanSessionActive && link.state == AccessoryLink.State.ERROR) {
+            accessoryLink.retry();
+            return;
+        }
+        if (isDisconnected()) {
+            triggerReconnect();
+            return;
+        }
+        if (!isTransportConnected()) {
+            showToast("请先通过 USB 或局域网连接电脑");
+            return;
+        }
+        clearKeyboardReconnectState();
+        defaultConnectModeController.markConsumedForCurrentSession();
+        if (nativeHandle != 0L) {
+            NativeBridge.setWorkMode(nativeHandle, 2);
+            keyboardWorkModeLastSentAt = System.currentTimeMillis();
+        }
+        suppressVibeAutoMicPrompt = true;
+        try {
+            navigate(UiModels.Page.KEYBOARD);
+            if (keyboardTrackpadView != null) {
+                keyboardTrackpadView.openLayoutMode(KeyboardTrackpadView.LAYOUT_VIBE);
+            }
+        } finally {
+            suppressVibeAutoMicPrompt = false;
+        }
+        recordLastWorkMode(DefaultConnectModePolicy.MODE_VIBE_CODING);
     }
 
     private void markPendingWorkMode(int targetMode) {
@@ -1719,9 +2064,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         currentWorkMode = nextMode;
         lastDisplayWorkMode = nextMode;
         markPendingWorkMode(nextMode);
-        recordLastWorkMode(nextMode == 3
-            ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
-            : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
         controlsExpanded = false;
         displayTransition.beginModeSwitch(
             nextMode,
@@ -2454,6 +2796,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
                     : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
                 navigate(UiModels.Page.DISPLAY);
+            } else if ((parsed.workMode == 1 || parsed.workMode == 3)
+                    && page == UiModels.Page.DISPLAY && frameReady) {
+                recordLastWorkMode(parsed.workMode == 3
+                    ? DefaultConnectModePolicy.MODE_MIRROR_DISPLAY
+                    : DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
             }
         }
         if (parsed.hostOs != null && !parsed.hostOs.isEmpty()) {
@@ -2524,6 +2871,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             settingsDefaultConnectExpanded = false;
             settingsDownloadGuideExpanded = false;
             settingsPrivacyExpanded = false;
+            settingsHighlightedItemId = "";
+        }
+        if (target != UiModels.Page.HOME && target != UiModels.Page.PC_MODES) {
+            modeReorderActive = false;
         }
         if (settingsPressureCurveModal != null
                 && settingsPressureCurveModal.getVisibility() == View.VISIBLE) {
@@ -2559,7 +2910,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             keyboardTrackpadView.onActivated();
             if (keyboardVibeActive) {
                 vibeMicStartFailed = false;
-                startVibeMicStandbyIfEligible(true);
+                startVibeMicStandbyIfEligible(!suppressVibeAutoMicPrompt);
             }
         }
         if (enteringTablet && drawingTabletView != null) {
@@ -3134,8 +3485,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             + "|" + frameReady + "|" + isDisconnected()
             + "|" + hostSupportsMirrorDisplay + "|" + hostSupportsStylusPen
             + "|" + currentWorkMode + "|" + modesGridLayout
+            + "|" + modeOrderController.serialize()
+            + "|" + modeReorderActive + "|" + hostSwitcherExpanded
+            + "|" + lastWorkMode + "|" + perHostModeMemoryRevision
             + "|" + settingsCategory.name()
             + "|" + (expandedPhoneCategory != null ? expandedPhoneCategory.name() : "none")
+            + "|" + settingsGroup.name()
+            + "|" + (expandedPhoneGroup != null ? expandedPhoneGroup.name() : "none")
+            + "|" + settingsHighlightedItemId
             + "|" + settingsResolutionExpanded + "|" + settingsRefreshExpanded
             + "|" + settingsDefaultConnectExpanded + "|" + settingsDownloadGuideExpanded
             + "|" + settingsPrivacyExpanded
@@ -3170,6 +3527,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 ? engine.lanRttMs : linkRttMs;
             final double effLoss = (isLan && engine != null)
                 ? Math.max(engine.lanLossPct, dropRatePct) : dropRatePct;
+            final boolean hudFault = isDisconnected()
+                || (!lanSessionActive && link.state == AccessoryLink.State.ERROR);
+            displayHudController.setFaultState(
+                hudFault, hudFault ? "连接异常，点击立即重试" : "");
             displayHudController.update(
                 controlsExpanded, resolveEffectivePortrait(),
                 currentWorkMode == 3, displayKeyboardActive,
@@ -3235,6 +3596,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (page == UiModels.Page.ABOUT) {
                 settingsCategory = UiModels.SettingsCategory.ABOUT;
                 expandedPhoneCategory = UiModels.SettingsCategory.ABOUT;
+                settingsGroup = MobileWorkspaceModel.SettingsGroup.GENERAL;
+                expandedPhoneGroup = MobileWorkspaceModel.SettingsGroup.GENERAL;
+                settingsHighlightedItemId = "update";
             }
             final View settingsView = SettingsSection.buildScreen(
                 this, palette, wide, buildSettingsState(), settingsCallbacks());
@@ -3457,6 +3821,29 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
         state.onlineCount = online;
         state.totalCount = state.pcs.size();
+        state.isPhone = isPhone;
+        state.orderedModeIds.addAll(modeOrderController.orderedIds());
+        state.modeReorderActive = modeReorderActive;
+        state.modeOrderCustomized = modeOrderController.isUserCustomized();
+        state.hostSwitcherExpanded = hostSwitcherExpanded;
+        state.hostSupportsMirror = hostSupportsMirrorDisplay;
+        state.hostSupportsStylus = hostSupportsStylusPen;
+        state.hostConnected = isTransportConnected();
+        state.activeModeId = currentActiveModeIdForUi();
+        final String activeHostId = currentStableHostId();
+        final String lastForHost = perHostModeMemory.getLastSuccessfulWorkMode(activeHostId);
+        final String effectiveLast = !lastForHost.isEmpty() ? lastForHost : lastWorkMode;
+        final String recMode = DefaultConnectModePolicy.recommendedQuickAction(isPhone, effectiveLast);
+        if (isPhone) {
+            state.continueActionLabel = "选择工作模式";
+        } else if (!lastForHost.isEmpty()
+                && perHostModeMemory.wasLastModeVibeLayout(activeHostId)
+                && DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD.equals(lastForHost)) {
+            state.continueActionLabel = "继续 " + MobileWorkspaceModel.VIBE_CODING_TITLE;
+        } else if (!recMode.isEmpty()) {
+            final String recTitle = DefaultConnectModePolicy.workModeTitle(recMode);
+            state.continueActionLabel = !lastForHost.isEmpty() ? ("继续" + recTitle) : recTitle;
+        }
         return state;
     }
 
@@ -3491,6 +3878,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         s.hostSupportsClipboardSync = hostSupportsClipboardSync;
         s.fps = fps;
         s.isPhone = isPhone;
+        s.modeReorderActive = modeReorderActive;
+        s.modeOrderCustomized = modeOrderController.isUserCustomized();
+        s.orderedModeIds.addAll(modeOrderController.orderedIds());
         return s;
     }
 
@@ -3502,6 +3892,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final SettingsSection.State s = new SettingsSection.State();
         s.activeCategory = settingsCategory;
         s.expandedPhoneCategory = expandedPhoneCategory;
+        s.activeGroup = settingsGroup;
+        s.expandedPhoneGroup = expandedPhoneGroup;
+        s.highlightedItemId = settingsHighlightedItemId;
         s.resolutionExpanded = settingsResolutionExpanded;
         s.refreshExpanded = settingsRefreshExpanded;
         s.defaultConnectExpanded = settingsDefaultConnectExpanded;
@@ -3784,13 +4177,14 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onOpenUpdateSettings() {
                 settingsCategory = UiModels.SettingsCategory.ABOUT;
                 expandedPhoneCategory = UiModels.SettingsCategory.ABOUT;
-                resetSettingsRightScrollOnRebuild = true;
-                navigate(UiModels.Page.SETTINGS);
+                openSettingsFrom(
+                    page, "update",
+                    MobileWorkspaceModel.SettingsGroup.GENERAL, "update");
             }
 
             @Override
             public void onOpenSettings() {
-                navigate(UiModels.Page.SETTINGS);
+                openSettingsFrom(page, "", null, "");
             }
 
             @Override
@@ -3845,7 +4239,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override
             public void onToggleModesViewStyle() {
                 modesGridLayout = !modesGridLayout;
-                prefs.edit().putBoolean(KEY_MODES_GRID_LAYOUT, modesGridLayout).apply();
+                modeOrderController.setGridLayout(modesGridLayout);
+                persistModeOrder();
                 lastStructureKey = "";
                 renderAll();
             }
@@ -3864,6 +4259,83 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             public void onDisconnectActive() {
                 handleDisconnectUsb();
                 navigate(UiModels.Page.HOME);
+            }
+
+            @Override
+            public void onToggleModeReorder() {
+                modeReorderActive = !modeReorderActive;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onMoveModeOrder(int fromIndex, int toIndex) {
+                if (modeOrderController.reorder(fromIndex, toIndex)) {
+                    persistModeOrder();
+                    lastStructureKey = "";
+                    renderAll();
+                }
+            }
+
+            @Override
+            public void onResetModeOrder() {
+                modeOrderController.resetToDefault(isPhone);
+                modeReorderActive = false;
+                persistModeOrder();
+                lastStructureKey = "";
+                renderAll();
+                showToast("已恢复默认模式顺序");
+            }
+
+            @Override
+            public void onToggleHostSwitcher() {
+                hostSwitcherExpanded = !hostSwitcherExpanded;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onContinueCurrentHost(HomeSection.PcCardItem pc) {
+                selectedPcNameForModes = pc.name;
+                final String lastForPc = perHostModeMemory.getLastSuccessfulWorkMode(pc.id);
+                final String effectiveLast = !lastForPc.isEmpty() ? lastForPc : lastWorkMode;
+                final String targetMode =
+                    DefaultConnectModePolicy.recommendedQuickAction(isPhone, effectiveLast);
+                if (pc.activeSession) {
+                    if (isPhone || targetMode.isEmpty()) {
+                        navigate(UiModels.Page.PC_MODES);
+                        return;
+                    }
+                    if (!lastForPc.isEmpty()
+                            && perHostModeMemory.wasLastModeVibeLayout(pc.id)
+                            && DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD.equals(targetMode)) {
+                        enterVibeCodingQuickEntry();
+                        return;
+                    }
+                    handleSelectWorkModeById(targetMode);
+                    return;
+                }
+                if ("lan".equals(pc.channel) && !pc.ip.isEmpty() && pc.paired) {
+                    pendingQuickLaunchExtend =
+                        !isPhone && DefaultConnectModePolicy.MODE_EXTEND_DISPLAY.equals(targetMode);
+                    startLanConnection(
+                        pc.ip, pc.port, "", "", pc.fingerprint, pc.name, pc.isUsbIp, true);
+                    if (isPhone) {
+                        navigate(UiModels.Page.PC_MODES);
+                    }
+                    return;
+                }
+                showPcOptionsDialog(pc);
+            }
+
+            @Override
+            public void onSelectVibeCodingQuickEntry() {
+                enterVibeCodingQuickEntry();
+            }
+
+            @Override
+            public void onSelectInputShareInfo() {
+                showInputShareInfoDialog();
             }
         };
     }
@@ -3919,7 +4391,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         return new SettingsSection.Callbacks() {
             @Override
             public void onBack() {
-                navigate(UiModels.Page.HOME);
+                returnFromSettings();
             }
 
             @Override
@@ -3936,6 +4408,39 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     lastStructureKey = "";
                     renderAll();
                 }
+            }
+
+            @Override
+            public void onSelectGroup(MobileWorkspaceModel.SettingsGroup group) {
+                if (isWideLayout()) {
+                    if (settingsGroup != group) {
+                        settingsGroup = group;
+                        settingsHighlightedItemId = "";
+                        resetSettingsRightScrollOnRebuild = true;
+                        lastStructureKey = "";
+                        renderAll();
+                    }
+                } else {
+                    expandedPhoneGroup = (expandedPhoneGroup == group) ? null : group;
+                    settingsHighlightedItemId = "";
+                    lastStructureKey = "";
+                    renderAll();
+                }
+            }
+
+            @Override
+            public void onJumpToSearchHit(MobileWorkspaceModel.SettingsGroup group, String itemId) {
+                settingsGroup = group != null ? group : MobileWorkspaceModel.SettingsGroup.GENERAL;
+                expandedPhoneGroup = settingsGroup;
+                settingsHighlightedItemId = itemId != null ? itemId : "";
+                resetSettingsRightScrollOnRebuild = true;
+                lastStructureKey = "";
+                renderAll();
+            }
+
+            @Override
+            public void onOpenInputShareInfo() {
+                showInputShareInfoDialog();
             }
 
             @Override

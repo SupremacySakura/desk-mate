@@ -1,7 +1,7 @@
 use deskmate_app::{
     active_first_extension_hint, compute_onboarding_mode, is_video_work_mode, work_mode_label,
-    AddDeviceTab, AppState, DeviceCard, DisplayNode, DisplayPosition, DisplayScalePreset,
-    OnboardingMode, TopologyState, ViewportTransform,
+    AddDeviceTab, AppState, DeviceCard, DevicePriorityTier, DisplayNode, DisplayPosition,
+    DisplayScalePreset, OnboardingMode, TopologyState, ViewportTransform,
 };
 use deskmate_ui_kit::{
     flat_action_button, glyph, mono_font_family, plus_icon, primary_button, scope_icon,
@@ -256,6 +256,7 @@ pub type ScaleSelectCallback = Rc<dyn Fn(DisplayScalePreset, &mut Window, &mut A
 pub type TransportSwitchCallback = Rc<dyn Fn(u64, String, &mut Window, &mut App)>;
 pub type AddTabCallback = Rc<dyn Fn(AddDeviceTab, &mut Window, &mut App)>;
 pub type PositionSelectCallback = Rc<dyn Fn(DisplayPosition, &mut Window, &mut App)>;
+pub type PrioritySelectCallback = Rc<dyn Fn(DevicePriorityTier, &mut Window, &mut App)>;
 pub type MoreMenuCallback = Rc<dyn Fn(String, Pixels, Pixels, &mut Window, &mut App)>;
 
 pub struct TopologyCallbacks {
@@ -272,6 +273,7 @@ pub struct TopologyCallbacks {
     pub on_switch_transport: TransportSwitchCallback,
     pub on_toggle_audio: TopoActionCallback,
     pub on_set_position: PositionSelectCallback,
+    pub on_set_priority: PrioritySelectCallback,
     pub on_open_input_settings: TopoActionCallback,
     pub on_emergency_stop_share: TopoActionCallback,
     pub on_open_more_menu: MoreMenuCallback,
@@ -305,6 +307,7 @@ pub struct QuickBarPlan {
     pub show_scale: bool,
     pub show_position: bool,
     pub show_audio: bool,
+    pub show_priority: bool,
     pub show_mirror_hint: bool,
     pub show_input_shortcut: bool,
     pub show_tablet_hint: bool,
@@ -328,6 +331,7 @@ pub fn plan_quick_bar(state: &AppState, stage_width: f32) -> Option<QuickBarPlan
         show_scale: !narrow && dev.work_mode == 1 && dev.hi_dpi_capable,
         show_position: !narrow && dev.work_mode == 1,
         show_audio: !narrow && is_video_work_mode(dev.work_mode),
+        show_priority: !narrow,
         show_mirror_hint: dev.work_mode == 3,
         show_input_shortcut: dev.work_mode == 2,
         show_tablet_hint: dev.work_mode == 4,
@@ -1036,6 +1040,7 @@ pub fn render_topology_stage(
             callbacks.on_switch_transport,
             callbacks.on_toggle_audio,
             callbacks.on_set_position,
+            callbacks.on_set_priority,
             callbacks.on_open_input_settings,
             callbacks.on_emergency_stop_share,
             callbacks.on_open_more_menu,
@@ -1053,6 +1058,7 @@ fn render_bottom_bar(
     on_switch_transport: TransportSwitchCallback,
     on_toggle_audio: TopoActionCallback,
     on_set_position: PositionSelectCallback,
+    on_set_priority: PrioritySelectCallback,
     on_open_input_settings: TopoActionCallback,
     on_emergency_stop_share: TopoActionCallback,
     on_open_more_menu: MoreMenuCallback,
@@ -1136,6 +1142,7 @@ fn render_bottom_bar(
     let active_link_id = dev.link_id;
     let available_transports = dev.available_transports.clone();
     let current_scale_preset = dev.scale_preset;
+    let current_priority = state.device_priority_tier(&dev.id);
     let audio_enabled = dev.audio_enabled;
     let crossing_state_label = if dev.aoa_hid_verified {
         "穿屏边界已启用"
@@ -1254,6 +1261,56 @@ fn render_bottom_bar(
                                     })
                                     .child(label)
                             })),
+                    )
+                })
+                // T35: Per-device scheduling priority quick switcher
+                .when(plan.show_priority, |row| {
+                    let prio_cb = Rc::clone(&on_set_priority);
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(Radii::PILL)
+                            .bg(p.well)
+                            .children(
+                                [
+                                    (DevicePriorityTier::Auto, "自动"),
+                                    (DevicePriorityTier::Prioritized, "优先"),
+                                    (DevicePriorityTier::Background, "后台"),
+                                ]
+                                .into_iter()
+                                .map(|(tier, label)| {
+                                    let active = tier == current_priority;
+                                    let cb = Rc::clone(&prio_cb);
+                                    let wire = AppState::priority_tier_wire_id(tier);
+                                    div()
+                                        .id(SharedString::from(format!("qb-prio-{wire}")))
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(Radii::PILL)
+                                        .bg(if active {
+                                            p.card
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active { p.accent_deep } else { p.text2 })
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            cb(tier, w, cx);
+                                        })
+                                        .child(label)
+                                }),
+                            ),
                     )
                 })
                 // Extended (1): Scale presets

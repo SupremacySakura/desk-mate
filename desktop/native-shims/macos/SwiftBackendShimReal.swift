@@ -55,6 +55,7 @@ private final class EmbeddedMacBackend {
     private var eventCallback: DmHostEventCallback?
     private var eventUserData: UnsafeMutableRawPointer?
     private var perfTimer: Timer?
+    private var thermalObserver: NSObjectProtocol?
     private var inFlightCallbacks: Int = 0
     private var revision: UInt64 = 1
     private var cachedJsonBytes: [UInt8] = Array("{\"schema_version\":2,\"revision\":1}".utf8) + [0]
@@ -105,6 +106,15 @@ private final class EmbeddedMacBackend {
             self.perfTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.emitRealPerfSampleIfActive()
             }
+            // Refresh snapshot immediately on thermal state changes.
+            self.thermalObserver = NotificationCenter.default.addObserver(
+                forName: ProcessInfo.thermalStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, let ctrl = self.controller else { return }
+                self.storeSnapshot(ctrl.windowModel.state, notifyDirty: true)
+            }
         }
     }
 
@@ -150,6 +160,10 @@ private final class EmbeddedMacBackend {
         runOnMainSync {
             self.perfTimer?.invalidate()
             self.perfTimer = nil
+            if let obs = self.thermalObserver {
+                NotificationCenter.default.removeObserver(obs)
+                self.thermalObserver = nil
+            }
             self.cancellables.removeAll()
             if let ctrl = self.controller {
                 self.controller = nil
@@ -346,11 +360,63 @@ private final class EmbeddedMacBackend {
             DispatchQueue.main.async { [weak self] in self?.controller?.setDefaultPosition(pos) }
             return DmHostStatus(DM_HOST_OK)
 
-        case "display.set_idle_fps_policy":
+        case "display.set_idle_fps_policy", "capture.set_idle_fps_policy":
+            let mode = (parsed["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let enabled = (parsed["enabled"] as? Bool) ?? true
-            let idleFps = (parsed["idle_fps"] as? Int) ?? 60
-            let policy: IdleFrameRatePolicy = !enabled ? .off : (idleFps < 0 ? .matchTarget : .fixedClamped(idleFps))
+            let idleFps = (parsed["idle_fps"] as? NSNumber)?.intValue ?? 60
+            let policy: IdleFrameRatePolicy
+            if mode == "auto" || idleFps == -2 {
+                policy = .auto
+            } else if !enabled || mode == "off" || idleFps == 0 {
+                policy = .off
+            } else if mode == "match_target" || idleFps == -1 {
+                policy = .matchTarget
+            } else {
+                policy = .fixedClamped(idleFps)
+            }
             DispatchQueue.main.async { [weak self] in self?.controller?.setIdleFrameRatePolicy(policy) }
+            return DmHostStatus(DM_HOST_OK)
+
+        case "perf.set_preset":
+            guard let raw = parsed["preset"] as? String,
+                  let preset = PerformancePreferencePreset(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
+            DispatchQueue.main.async { [weak self] in self?.controller?.setGlobalPerformancePreset(preset) }
+            return DmHostStatus(DM_HOST_OK)
+
+        case "perf.set_device_preset":
+            let deviceID = (parsed["device_id"] as? String) ?? ""
+            let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value
+            let preset: PerformancePreferencePreset?
+            if let raw = parsed["preset"] as? String {
+                let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized.isEmpty || normalized == "global" {
+                    preset = nil
+                } else {
+                    guard let parsedPreset = PerformancePreferencePreset(rawValue: normalized) else {
+                        return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
+                    }
+                    preset = parsedPreset
+                }
+            } else if parsed["preset"] is NSNull || parsed["preset"] == nil {
+                preset = nil
+            } else {
+                return DmHostStatus(DM_HOST_ERR_INVALID_ARG)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?.setDevicePerformancePreset(deviceID: deviceID, linkID: linkID, preset: preset)
+            }
+            return DmHostStatus(DM_HOST_OK)
+
+        case "session.set_priority_tier":
+            let deviceID = (parsed["device_id"] as? String) ?? ""
+            let linkID = (parsed["link_id"] as? NSNumber)?.uint64Value
+            guard let raw = parsed["priority"] as? String,
+                  let tier = DevicePriorityTier(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            else { return DmHostStatus(DM_HOST_ERR_INVALID_ARG) }
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?.setDevicePriorityTier(deviceID: deviceID, linkID: linkID, tier: tier)
+            }
             return DmHostStatus(DM_HOST_OK)
 
         case "capture.set_video_enabled":

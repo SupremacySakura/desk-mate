@@ -41,6 +41,7 @@ extension AppController {
         } else {
             stopCapture(for: channel, destroyAutoDisplay: false)
         }
+        applyPerformanceAndPriorityAllocations()
         syncWindow()
     }
 
@@ -533,47 +534,12 @@ extension AppController {
         let streamKey = "\(target.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
 
         // Monotonic differential calculation for capture / encode / idle FPS
-        let receivedFrames = capStats?.receivedFrames ?? 0
-        let encodedFrames = capStats?.encodedFrames ?? 0
-        let idleFrames = capStats?.idlePacedFrames ?? 0
-        let resetDelta = target.lastPerfStreamKey != streamKey ||
-            target.lastPerfSampleUptime <= 0 ||
-            receivedFrames < target.lastPerfReceivedFrames ||
-            encodedFrames < target.lastPerfEncodedFrames ||
-            idleFrames < target.lastPerfIdleFrames
-        if resetDelta {
-            target.lastPerfStreamKey = streamKey
-            target.lastPerfSampleUptime = nowUptime
-            target.lastPerfReceivedFrames = receivedFrames
-            target.lastPerfEncodedFrames = encodedFrames
-            target.lastPerfIdleFrames = idleFrames
-            target.lastPerfCaptureFps = 0
-            target.lastPerfEncodeFps = 0
-            target.lastPerfIdleFps = 0
-        } else {
-            let dt = nowUptime - target.lastPerfSampleUptime
-            if dt >= 0.45 {
-                target.lastPerfCaptureFps = PerformanceMonitorMetrics.rateDelta(
-                    current: receivedFrames,
-                    previous: target.lastPerfReceivedFrames,
-                    elapsedSeconds: dt
-                )
-                target.lastPerfEncodeFps = PerformanceMonitorMetrics.rateDelta(
-                    current: encodedFrames,
-                    previous: target.lastPerfEncodedFrames,
-                    elapsedSeconds: dt
-                )
-                target.lastPerfIdleFps = PerformanceMonitorMetrics.rateDelta(
-                    current: idleFrames,
-                    previous: target.lastPerfIdleFrames,
-                    elapsedSeconds: dt
-                )
-                target.lastPerfSampleUptime = nowUptime
-                target.lastPerfReceivedFrames = receivedFrames
-                target.lastPerfEncodedFrames = encodedFrames
-                target.lastPerfIdleFrames = idleFrames
-            }
-        }
+        updateChannelStageMetrics(
+            for: target,
+            snap: snap,
+            capStats: capStats,
+            nowUptime: nowUptime
+        )
 
         let backlogDrops = snap?.framesDroppedBacklog ?? 0
         let backlogDropDelta: UInt64 = backlogDrops >= target.lastObservedBacklogDrops
@@ -646,7 +612,7 @@ extension AppController {
             (rttMs > 30.0)
         let isIdleStatic = PerformanceSampleRingBuffer.isNormalStaticZeroFps(
             streaming: streaming,
-            hasEncodedAnyFrame: encodedFrames > 0,
+            hasEncodedAnyFrame: (capStats?.encodedFrames ?? 0) > 0,
             idlePacingEnabled: idlePacingEnabled,
             hasRecentIdleFrame: hasRecentIdleOutput,
             hasActiveAnomaly: hasActiveAnomaly
@@ -953,9 +919,191 @@ extension AppController {
         idleFrameRatePolicy = normalized
         normalized.save(to: .standard, key: Self.idleFrameRatePolicyPreference)
         for channel in allActiveChannelsSorted() {
-            channel.capture?.updateIdleFrameRatePolicy(normalized)
+            let hasOverride = !channel.deviceID.isEmpty && devicePresetOverrides[channel.deviceID] != nil
+            if !hasOverride {
+                channel.capture?.updateIdleFrameRatePolicy(normalized)
+            }
         }
         syncWindow()
+    }
+
+    func updateChannelStageMetrics(
+        for channel: DeviceChannel,
+        snap: BridgeLinkSnapshot?,
+        capStats: CaptureStatsSnapshot?,
+        nowUptime: TimeInterval
+    ) {
+        let isLan = snap?.isLan ?? false
+        let streamKey = "\(channel.linkID):\(snap?.sessionGeneration ?? 0):\(snap?.lanDiagVideoStreamId ?? 0):\(snap?.lanDiagKeyEpoch ?? 0):\(isLan ? "lan" : "usb")"
+        let receivedFrames = capStats?.receivedFrames ?? 0
+        let encodedFrames = capStats?.encodedFrames ?? 0
+        let idleFrames = capStats?.idlePacedFrames ?? 0
+        let resetDelta = channel.lastPerfStreamKey != streamKey ||
+            channel.lastPerfSampleUptime <= 0 ||
+            receivedFrames < channel.lastPerfReceivedFrames ||
+            encodedFrames < channel.lastPerfEncodedFrames ||
+            idleFrames < channel.lastPerfIdleFrames
+        if resetDelta {
+            channel.lastPerfStreamKey = streamKey
+            channel.lastPerfSampleUptime = nowUptime
+            channel.lastPerfReceivedFrames = receivedFrames
+            channel.lastPerfEncodedFrames = encodedFrames
+            channel.lastPerfIdleFrames = idleFrames
+            channel.lastPerfCaptureFps = 0
+            channel.lastPerfEncodeFps = 0
+            channel.lastPerfIdleFps = 0
+        } else {
+            let dt = nowUptime - channel.lastPerfSampleUptime
+            if dt >= 0.45 {
+                channel.lastPerfCaptureFps = PerformanceMonitorMetrics.rateDelta(
+                    current: receivedFrames,
+                    previous: channel.lastPerfReceivedFrames,
+                    elapsedSeconds: dt
+                )
+                channel.lastPerfEncodeFps = PerformanceMonitorMetrics.rateDelta(
+                    current: encodedFrames,
+                    previous: channel.lastPerfEncodedFrames,
+                    elapsedSeconds: dt
+                )
+                channel.lastPerfIdleFps = PerformanceMonitorMetrics.rateDelta(
+                    current: idleFrames,
+                    previous: channel.lastPerfIdleFrames,
+                    elapsedSeconds: dt
+                )
+                channel.lastPerfSampleUptime = nowUptime
+                channel.lastPerfReceivedFrames = receivedFrames
+                channel.lastPerfEncodedFrames = encodedFrames
+                channel.lastPerfIdleFrames = idleFrames
+            }
+        }
+    }
+
+    func effectivePerformancePreset(for deviceID: String) -> PerformancePreferencePreset {
+        if !deviceID.isEmpty, let override = devicePresetOverrides[deviceID] {
+            return override
+        }
+        return performancePreset
+    }
+
+    func priorityTier(for deviceID: String) -> DevicePriorityTier {
+        if !deviceID.isEmpty, let tier = devicePriorityTiers[deviceID] {
+            return tier
+        }
+        return .auto
+    }
+
+    private func resolveDeviceID(deviceID: String, linkID: UInt64?) -> String {
+        if !deviceID.isEmpty { return deviceID }
+        if let linkID, let ch = channels[linkID], !ch.deviceID.isEmpty {
+            return ch.deviceID
+        }
+        return ""
+    }
+
+    private func persistPerformancePreferences() {
+        UserDefaults.standard.set(performancePreset.rawValue, forKey: PerformancePreferencePreset.userDefaultsKey)
+        let overridesRaw = Dictionary(uniqueKeysWithValues: devicePresetOverrides.map { ($0.key, $0.value.rawValue) })
+        UserDefaults.standard.set(overridesRaw, forKey: PerformancePreferencePreset.deviceOverridesKey)
+        let prioritiesRaw = Dictionary(uniqueKeysWithValues: devicePriorityTiers.map { ($0.key, $0.value.rawValue) })
+        UserDefaults.standard.set(prioritiesRaw, forKey: DevicePriorityTier.userDefaultsKey)
+    }
+
+    func setGlobalPerformancePreset(_ preset: PerformancePreferencePreset) {
+        performancePreset = preset
+        if preset != .custom {
+            idleFrameRatePolicy = preset.defaultIdlePolicy.normalized
+            idleFrameRatePolicy.save(to: .standard, key: Self.idleFrameRatePolicyPreference)
+        }
+        persistPerformancePreferences()
+        applyPerformanceAndPriorityAllocations()
+        syncWindow()
+    }
+
+    func setDevicePerformancePreset(
+        deviceID: String,
+        linkID: UInt64?,
+        preset: PerformancePreferencePreset?
+    ) {
+        let resolvedID = resolveDeviceID(deviceID: deviceID, linkID: linkID)
+        guard !resolvedID.isEmpty else { return }
+        if let preset {
+            devicePresetOverrides[resolvedID] = preset
+        } else {
+            devicePresetOverrides.removeValue(forKey: resolvedID)
+        }
+        persistPerformancePreferences()
+        applyPerformanceAndPriorityAllocations()
+        syncWindow()
+    }
+
+    func setDevicePriorityTier(
+        deviceID: String,
+        linkID: UInt64?,
+        tier: DevicePriorityTier
+    ) {
+        let resolvedID = resolveDeviceID(deviceID: deviceID, linkID: linkID)
+        guard !resolvedID.isEmpty else { return }
+        devicePriorityTiers[resolvedID] = tier
+        persistPerformancePreferences()
+        applyPerformanceAndPriorityAllocations()
+        syncWindow()
+    }
+
+    /// Distributes the global encoder bitrate envelope across active video sessions
+    /// using per-device priority tiers and performance presets. Non-video sessions
+    /// (e.g. KeyboardTrackpad mode or video disabled) consume 0 video quota.
+    func applyPerformanceAndPriorityAllocations() {
+        let activeVideoChannels = channels.values
+            .sorted { $0.linkID < $1.linkID }
+            .filter { ch in
+                let silenced = ch.lastBridgeLinkSnapshot?.lanSilenced ?? false
+                return !ch.removedFromBridge && !silenced && ch.videoEnabled && ch.workMode != 2 && ch.workMode != 4
+            }
+
+        guard !activeVideoChannels.isEmpty else { return }
+
+        let totalBudgetMbps = performancePreset.totalBitrateBudgetMbps
+        let entries: [(channel: DeviceChannel, preset: PerformancePreferencePreset, tier: DevicePriorityTier, weight: Double, maxCapMbps: Double)] = activeVideoChannels.map { ch in
+            let preset = effectivePerformancePreset(for: ch.deviceID)
+            let tier = priorityTier(for: ch.deviceID)
+            let weight = max(0.1, tier.bitrateWeight * preset.bitrateWeightMultiplier)
+            let transportKind = ch.lastBridgeLinkSnapshot?.transportKind ?? ((ch.lastBridgeLinkSnapshot?.isLan ?? false) ? "lan" : "usb_aoa")
+            let transportCapMbps: Double
+            switch transportKind {
+            case "usb_ip", "usb_net": transportCapMbps = 80.0
+            case "lan", "wifi": transportCapMbps = 35.0
+            default: transportCapMbps = 45.0
+            }
+            let presetOrClientCap = ch.maxBitrateMbps > 0 ? Double(ch.maxBitrateMbps) : (preset.defaultMaxBitrateMbps > 0 ? Double(preset.defaultMaxBitrateMbps) : transportCapMbps)
+            return (ch, preset, tier, weight, min(transportCapMbps, presetOrClientCap))
+        }
+
+        let totalWeight = entries.reduce(0.0) { $0 + $1.weight }
+        let minFloorMbps = min(5.0, totalBudgetMbps / Double(entries.count))
+
+        for entry in entries {
+            let ch = entry.channel
+            let share = totalWeight > 0 ? (totalBudgetMbps * entry.weight / totalWeight) : (totalBudgetMbps / Double(entries.count))
+            let clampedMbps = min(entry.maxCapMbps, max(minFloorMbps, share))
+            let targetKbps = max(1000, Int((clampedMbps * 1000.0).rounded()))
+
+            let desiredIdle = (entry.preset == .custom) ? idleFrameRatePolicy : entry.preset.defaultIdlePolicy.normalized
+            ch.capture?.updateIdleFrameRatePolicy(desiredIdle)
+
+            if ch.lastQualityRevision == 0 && ch.lastAppliedPresetQuality != entry.preset.defaultQualityPreset {
+                ch.lastAppliedPresetQuality = entry.preset.defaultQualityPreset
+                ch.qualityPreset = entry.preset.defaultQualityPreset
+                ch.capture?.updateStreamQuality(
+                    preset: entry.preset.defaultQualityPreset,
+                    maxBitrateMbps: Int(clampedMbps.rounded())
+                )
+            }
+
+            if abs(ch.lastAppliedAllocatedBitrateKbps - targetKbps) >= 250 {
+                ch.lastAppliedAllocatedBitrateKbps = targetKbps
+                ch.capture?.updateDynamicBitrate(kbps: targetKbps)
+            }
+        }
     }
 
     func setDeviceManualConnectOnly(id: String, manualOnly: Bool) {

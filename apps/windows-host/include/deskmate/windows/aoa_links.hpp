@@ -278,6 +278,15 @@ class LinkSession {
   take_uplink_audio_frames() {
     return {};
   }
+  [[nodiscard]] virtual std::vector<deskmate::protocol::SessionReadinessMessage>
+  take_session_readiness_messages() {
+    return {};
+  }
+  [[nodiscard]] virtual bool peer_has_capabilities() const { return false; }
+  [[nodiscard]] virtual bool peer_supports_readiness_feedback() const {
+    return false;
+  }
+  [[nodiscard]] virtual std::uint16_t peer_protocol_caps() const { return 0; }
   [[nodiscard]] virtual bool request_resolution_reconfigure(
       std::uint16_t width, std::uint16_t height, std::uint16_t refresh_hz) {
     (void)width;
@@ -293,6 +302,7 @@ class LinkSession {
   [[nodiscard]] virtual bool has_pending_output() const { return false; }
   [[nodiscard]] virtual bool video_congested() const { return false; }
   [[nodiscard]] virtual std::size_t pending_video_bytes() const { return 0; }
+  [[nodiscard]] virtual std::size_t pending_video_frames() const { return 0; }
   [[nodiscard]] virtual bool is_terminal() const { return false; }
   [[nodiscard]] virtual std::optional<deskmate::protocol::SessionFailure>
   failure() const {

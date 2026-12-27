@@ -1238,6 +1238,8 @@ Java_dev_deskmate_client_NativeBridge_snapshot(JNIEnv* env, jobject,
   append_json_double_field(json, "decoderOutMinGapMs", snapshot.decoder_out_min_gap_ms);
   append_json_double_field(json, "decoderOutAvgGapMs", snapshot.decoder_out_avg_gap_ms);
   append_json_double_field(json, "decoderOutMaxGapMs", snapshot.decoder_out_max_gap_ms);
+  append_json_u64_field(json, "surface_generation",
+                        snapshot.surface_generation);
   append_json_u64_field(json, "decoderFrames5s", snapshot.decoder_frames_5s);
   append_json_u64_field(json, "decoderPushJitter2x",
                         snapshot.decoder_push_jitter_2x);

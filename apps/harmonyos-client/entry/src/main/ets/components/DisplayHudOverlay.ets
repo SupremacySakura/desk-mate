@@ -1,6 +1,15 @@
 import { curves } from '@kit.ArkUI';
 import { lanTransportDisplayName } from '../deskmate/LanConnectionManager';
 import {
+  DEFAULT_HUD_PRIMARY_ACTIONS,
+  findHudActionSpec,
+  HudActionId,
+  HudActionSpec,
+  HudConfigController,
+  HudMandatoryBadge,
+  resolveMandatoryHudBadges
+} from '../deskmate/MobileWorkspaceModel';
+import {
   projectMomentum,
   REDUCE_MOTION_STORAGE_KEY,
   rubberbandOffset,
@@ -19,6 +28,20 @@ import { StudioGlyph } from './StudioGlyph';
 const IDLE_DIM_DELAY_MS: number = 3500;
 const IDLE_DIM_OPACITY: number = 0.36;
 
+const CUSTOMIZABLE_HUD_ACTIONS: Array<HudActionId> = [
+  HudActionId.BACK,
+  HudActionId.WORK_MODE,
+  HudActionId.ROTATE,
+  HudActionId.FLOATING_KEYBOARD,
+  HudActionId.QUALITY,
+  HudActionId.PALM_REJECTION,
+  HudActionId.AUDIO_OUTPUT,
+  HudActionId.MIC_CONTROL,
+  HudActionId.PERF_OVERLAY,
+  HudActionId.DIAGNOSTICS,
+  HudActionId.RECONNECT
+];
+
 @Component
 export struct DisplayHudOverlay {
   @Prop isPhone: boolean = false;
@@ -28,8 +51,14 @@ export struct DisplayHudOverlay {
   @Prop hostSupportsClipboardSync: boolean = false;
   @Prop displayKeyboardActive: boolean = false;
   @Prop penOnlyMode: boolean = false;
+  @Prop penActive: boolean = false;
   @Prop micActive: boolean = false;
   @Prop micMuted: boolean = false;
+  @Prop audioPlaybackEnabled: boolean = true;
+  @Prop streamQualityPreset: number = 0;
+  @Prop faultPresent: boolean = false;
+  @Prop faultMessage: string = '';
+  @Prop @Watch('onHudConfigJsonChanged') hudPrimaryActionsJson: string = '';
   @Prop @Watch('onControlsExpandedChanged') controlsExpanded: boolean = false;
   @Prop @Watch('onBoundsChanged') showFps: boolean = false;
   @Prop rxFps: number = 0;
@@ -66,12 +95,23 @@ export struct DisplayHudOverlay {
   onToggleControls: () => void = () => {};
   onToggleDisplayKeyboard: () => void = () => {};
   onSendClipboard: (result: PasteButtonOnClickResult) => void = () => {};
+  onToggleAudioPlayback: () => void = () => {};
+  onToggleQualityPreset: () => void = () => {};
+  onOpenDiagnostics: () => void = () => {};
+  onOpenSettings: () => void = () => {};
+  onReconnectSession: () => void = () => {};
+  onDisconnectSession: () => void = () => {};
+  onHudPrimaryActionsChanged: (json: string) => void = () => {};
 
   @State private dockSide: 'left' | 'right' = 'left';
   @State private hudX: number = 14;
   @State private hudY: number = 10;
   @State private isDragging: boolean = false;
   @State private isIdleDimmed: boolean = false;
+  @State private modeMenuOpen: boolean = false;
+  @State private moreDrawerOpen: boolean = false;
+  @State private customizeOpen: boolean = false;
+  @State private primaryActions: Array<HudActionId> = DEFAULT_HUD_PRIMARY_ACTIONS.slice();
 
   private containerW: number = 0;
   private containerH: number = 0;
@@ -80,10 +120,12 @@ export struct DisplayHudOverlay {
   private idleTimer: number = -1;
   private suppressClickUntilMs: number = 0;
   private positionInitialized: boolean = false;
+  private hudController: HudConfigController = new HudConfigController();
 
   aboutToAppear(): void {
     this.hudX = this.padLeft;
     this.hudY = this.padTop;
+    this.syncHudController();
     this.scheduleIdleDim();
   }
 
@@ -91,10 +133,22 @@ export struct DisplayHudOverlay {
     this.cancelIdleTimer();
   }
 
+  onHudConfigJsonChanged(): void {
+    this.syncHudController();
+  }
+
+  private syncHudController(): void {
+    this.hudController = HudConfigController.deserialize(this.hudPrimaryActionsJson);
+    this.primaryActions = this.hudController.getPrimaryActions();
+  }
+
   onControlsExpandedChanged(): void {
     if (this.controlsExpanded) {
       this.wakeFromIdle();
     } else {
+      this.modeMenuOpen = false;
+      this.moreDrawerOpen = false;
+      this.customizeOpen = false;
       this.scheduleIdleDim();
     }
   }
@@ -198,12 +252,12 @@ export struct DisplayHudOverlay {
 
   private scheduleIdleDim(): void {
     this.cancelIdleTimer();
-    if (this.controlsExpanded || this.isDragging) {
+    if (this.controlsExpanded || this.isDragging || this.micActive || this.faultPresent) {
       return;
     }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = -1;
-      if (!this.controlsExpanded && !this.isDragging) {
+      if (!this.controlsExpanded && !this.isDragging && !this.micActive && !this.faultPresent) {
         this.isIdleDimmed = true;
       }
     }, IDLE_DIM_DELAY_MS);
@@ -262,6 +316,239 @@ export struct DisplayHudOverlay {
     );
   }
 
+  private mandatoryBadges(): Array<HudMandatoryBadge> {
+    // inputShareActive is always false on HarmonyOS (excluded per H1 hardware test).
+    return resolveMandatoryHudBadges({
+      micActive: this.micActive,
+      micMuted: this.micMuted,
+      inputShareActive: false,
+      penActive: this.penActive,
+      palmRejectionEnabled: this.penOnlyMode,
+      faultPresent: this.faultPresent,
+      faultMessage: this.faultMessage
+    });
+  }
+
+  private shortLabelForAction(id: HudActionId): string {
+    if (id === HudActionId.BACK) {
+      return '返回';
+    }
+    if (id === HudActionId.WORK_MODE) {
+      return '模式';
+    }
+    if (id === HudActionId.ROTATE) {
+      return this.isPortrait ? '横屏' : '旋转';
+    }
+    if (id === HudActionId.FLOATING_KEYBOARD) {
+      return '悬浮键盘';
+    }
+    if (id === HudActionId.MORE) {
+      return '更多';
+    }
+    if (id === HudActionId.QUALITY) {
+      return this.streamQualityPreset === 1 ? '文字清晰' : '标准画质';
+    }
+    if (id === HudActionId.PALM_REJECTION) {
+      return '仅笔防误触';
+    }
+    if (id === HudActionId.AUDIO_OUTPUT) {
+      return this.audioPlaybackEnabled ? '音频开' : '音频关';
+    }
+    if (id === HudActionId.MIC_CONTROL) {
+      return this.micMuted ? '已静音' : '麦克风';
+    }
+    if (id === HudActionId.PERF_OVERLAY) {
+      return this.showFps ? '性能开' : '性能关';
+    }
+    if (id === HudActionId.DIAGNOSTICS) {
+      return '诊断';
+    }
+    if (id === HudActionId.RECONNECT) {
+      return '重连';
+    }
+    const spec: HudActionSpec | undefined = findHudActionSpec(id);
+    return spec !== undefined ? spec.label : '';
+  }
+
+  private glyphForAction(id: HudActionId): string {
+    if (id === HudActionId.BACK) {
+      return 'back';
+    }
+    if (id === HudActionId.WORK_MODE) {
+      return 'display';
+    }
+    if (id === HudActionId.ROTATE) {
+      return 'refresh';
+    }
+    if (id === HudActionId.FLOATING_KEYBOARD) {
+      return 'keyboard';
+    }
+    if (id === HudActionId.MORE) {
+      return 'more';
+    }
+    if (id === HudActionId.QUALITY) {
+      return 'video';
+    }
+    if (id === HudActionId.PALM_REJECTION) {
+      return 'edit';
+    }
+    if (id === HudActionId.AUDIO_OUTPUT) {
+      return this.audioPlaybackEnabled ? 'audio' : 'audio-off';
+    }
+    if (id === HudActionId.MIC_CONTROL) {
+      return 'audio-low';
+    }
+    if (id === HudActionId.PERF_OVERLAY) {
+      return 'performance';
+    }
+    if (id === HudActionId.DIAGNOSTICS) {
+      return 'diagnostics';
+    }
+    if (id === HudActionId.RECONNECT) {
+      return 'reconnect';
+    }
+    return 'info';
+  }
+
+  private isActionHighlighted(id: HudActionId): boolean {
+    if (id === HudActionId.WORK_MODE) {
+      return this.modeMenuOpen;
+    }
+    if (id === HudActionId.FLOATING_KEYBOARD) {
+      return this.displayKeyboardActive;
+    }
+    if (id === HudActionId.MORE) {
+      return this.moreDrawerOpen;
+    }
+    if (id === HudActionId.PALM_REJECTION) {
+      return this.penOnlyMode;
+    }
+    if (id === HudActionId.PERF_OVERLAY) {
+      return this.showFps;
+    }
+    if (id === HudActionId.MIC_CONTROL) {
+      return this.micActive && !this.micMuted;
+    }
+    return false;
+  }
+
+  private triggerHudAction(id: HudActionId): void {
+    this.wakeFromIdle();
+    if (id === HudActionId.BACK) {
+      this.modeMenuOpen = false;
+      this.moreDrawerOpen = false;
+      this.onReturnHome();
+      return;
+    }
+    if (id === HudActionId.WORK_MODE) {
+      this.moreDrawerOpen = false;
+      this.customizeOpen = false;
+      this.modeMenuOpen = !this.modeMenuOpen;
+      return;
+    }
+    if (id === HudActionId.ROTATE) {
+      if (!this.isMirrorMode) {
+        this.onToggleOrientation();
+      }
+      return;
+    }
+    if (id === HudActionId.FLOATING_KEYBOARD) {
+      this.modeMenuOpen = false;
+      this.moreDrawerOpen = false;
+      this.onToggleDisplayKeyboard();
+      return;
+    }
+    if (id === HudActionId.MORE) {
+      this.modeMenuOpen = false;
+      this.moreDrawerOpen = !this.moreDrawerOpen;
+      if (!this.moreDrawerOpen) {
+        this.customizeOpen = false;
+      }
+      return;
+    }
+    if (id === HudActionId.QUALITY) {
+      this.onToggleQualityPreset();
+      return;
+    }
+    if (id === HudActionId.PALM_REJECTION) {
+      this.onTogglePenOnlyMode();
+      return;
+    }
+    if (id === HudActionId.AUDIO_OUTPUT) {
+      this.onToggleAudioPlayback();
+      return;
+    }
+    if (id === HudActionId.MIC_CONTROL) {
+      this.onToggleMicMute();
+      return;
+    }
+    if (id === HudActionId.PERF_OVERLAY) {
+      this.onToggleShowFps();
+      return;
+    }
+    if (id === HudActionId.DIAGNOSTICS) {
+      this.onOpenDiagnostics();
+      return;
+    }
+    if (id === HudActionId.RECONNECT) {
+      this.onReconnectSession();
+    }
+  }
+
+  private togglePrimaryActionCustomization(id: HudActionId): void {
+    if (id === HudActionId.MORE) {
+      return;
+    }
+    const next: Array<HudActionId> = this.primaryActions.slice();
+    const existingIdx: number = next.indexOf(id);
+    if (existingIdx >= 0) {
+      next.splice(existingIdx, 1);
+    } else {
+      const moreIdx: number = next.indexOf(HudActionId.MORE);
+      if (next.length >= 5) {
+        // Keep MORE locked and replace the last non-MORE slot.
+        for (let i: number = next.length - 1; i >= 0; i--) {
+          if (next[i] !== HudActionId.MORE) {
+            next.splice(i, 1);
+            break;
+          }
+        }
+      }
+      if (moreIdx >= 0 && next.indexOf(HudActionId.MORE) >= 0) {
+        next.splice(next.indexOf(HudActionId.MORE), 0, id);
+      } else {
+        next.push(id);
+      }
+    }
+    this.hudController.setPrimaryActions(next);
+    this.primaryActions = this.hudController.getPrimaryActions();
+    this.onHudPrimaryActionsChanged(this.hudController.serialize());
+  }
+
+  private resetHudPrimaryDefaults(): void {
+    this.hudController.resetDefaults();
+    this.primaryActions = this.hudController.getPrimaryActions();
+    this.onHudPrimaryActionsChanged(this.hudController.serialize());
+  }
+
+  private handleMandatoryBadgeTap(badge: HudMandatoryBadge): void {
+    this.wakeFromIdle();
+    if (badge.actionId === HudActionId.MIC_CONTROL) {
+      this.onToggleMicMute();
+    } else if (badge.actionId === HudActionId.PALM_REJECTION) {
+      this.onTogglePenOnlyMode();
+    } else if (badge.actionId === HudActionId.RECONNECT) {
+      this.onReconnectSession();
+    }
+  }
+
+  private orderedPrimaryActions(): Array<HudActionId> {
+    if (this.dockSide === 'right') {
+      return this.primaryActions.slice().reverse();
+    }
+    return this.primaryActions;
+  }
+
   @Builder
   private togglePillButton() {
     Button({ type: ButtonType.Normal }) {
@@ -272,19 +559,6 @@ export struct DisplayHudOverlay {
           color: '#F4F4F6'
         })
           .rotate({ angle: this.chevronRotationAngle() })
-
-        if (this.penOnlyMode && !this.controlsExpanded) {
-          Row() {
-            StudioGlyph({
-              name: 'edit',
-              glyphSize: 9,
-              color: this.theme().primary
-            })
-          }
-          .position({ x: this.pillSize() - 13, y: this.pillSize() - 13 })
-          .opacity(0.78)
-          .hitTestBehavior(HitTestMode.None)
-        }
 
         if (this.micActive && !this.controlsExpanded) {
           Row() {}
@@ -367,307 +641,376 @@ export struct DisplayHudOverlay {
   }
 
   @Builder
-  private penOnlyPillButton() {
+  private primaryActionPill(id: HudActionId) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 4 }) {
         StudioGlyph({
-          name: 'edit',
+          name: this.glyphForAction(id),
           glyphSize: 15,
-          color: this.penOnlyMode ? this.theme().onPrimary : '#F4F4F6'
+          color: this.isActionHighlighted(id) ? this.theme().onPrimary : '#F4F4F6'
         })
-        Text('仅笔防误触')
-          .fontSize(this.isPhone ? 12 : 12.5)
+        Text(this.shortLabelForAction(id))
+          .fontSize(this.isPhone ? 11.5 : 12.5)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.penOnlyMode ? this.theme().onPrimary : '#F4F4F6')
+          .fontColor(this.isActionHighlighted(id) ? this.theme().onPrimary : '#F4F4F6')
+          .maxLines(1)
       }
       .alignItems(VerticalAlign.Center)
     }
     .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.penOnlyMode ? this.theme().primary : '#B81B1A18')
+    .padding({ left: this.isPhone ? 10 : 12, right: this.isPhone ? 10 : 12 })
+    .backgroundColor(this.isActionHighlighted(id) ? this.theme().primary : '#B81B1A18')
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
       adaptiveColor: AdaptiveColor.DEFAULT,
       scale: 0.85
     })
-    .border({ width: 0.8, color: this.penOnlyMode ? this.theme().primary : '#29FFFFFF' })
+    .border({ width: 0.8, color: this.isActionHighlighted(id) ? this.theme().primary : '#29FFFFFF' })
     .borderRadius(999)
+    .enabled(!(id === HudActionId.ROTATE && this.isMirrorMode))
+    .opacity(id === HudActionId.ROTATE && this.isMirrorMode ? 0.45 : 1.0)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
     .transition(this.hudControlTransition())
-    .accessibilityText(this.penOnlyMode ? '关闭仅笔防误触' : '开启仅笔防误触')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onTogglePenOnlyMode();
-    })
+    .accessibilityText(this.shortLabelForAction(id))
+    .onClick(() => this.triggerHudAction(id))
   }
 
   @Builder
-  private telemetryPillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'performance',
-          glyphSize: 15,
-          color: this.showFps ? this.theme().primary : '#F4F4F6'
-        })
-        Text(this.showFps ? '隐藏性能' : '性能显示')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F6')
-      }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.showFps ? this.theme().primarySoft : '#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: this.showFps ? this.theme().primary : '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText(this.showFps ? '隐藏性能显示' : '开启性能显示')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onToggleShowFps();
-    })
-  }
-
-  @Builder
-  private micPillButton() {
+  private mandatorySafetyBadgePill(badge: HudMandatoryBadge) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 5 }) {
         Row() {}
           .width(6)
           .height(6)
           .borderRadius(99)
-          .backgroundColor(this.micMuted ? '#9CA3AF' : '#34D399')
-        Text(this.micMuted ? '已静音' : '收音中')
-          .fontSize(this.isPhone ? 12 : 12.5)
+          .backgroundColor(badge.urgent ? '#F87171' : (badge.id === 'mic_status' && !this.micMuted ? '#34D399' : '#FBBF24'))
+        Text(badge.label)
+          .fontSize(this.isPhone ? 11 : 12)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.micMuted ? '#D1D5DB' : '#D1FAE5')
+          .fontColor(badge.urgent ? '#FEE2E2' : '#F4F4F6')
+          .maxLines(1)
       }
       .alignItems(VerticalAlign.Center)
     }
     .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.micMuted ? '#B81B1A18' : '#BF0D2B22')
+    .padding({ left: 10, right: 11 })
+    .backgroundColor(badge.urgent ? '#D9451A1A' : (badge.id === 'mic_status' && !this.micMuted ? '#BF0D2B22' : '#CC1B1A18'))
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
       colorMode: ThemeColorMode.DARK,
       adaptiveColor: AdaptiveColor.DEFAULT,
       scale: 0.85
     })
-    .border({ width: 0.8, color: this.micMuted ? '#29FFFFFF' : '#7034D399' })
+    .border({
+      width: 0.8,
+      color: badge.urgent ? '#80F87171' : (badge.id === 'mic_status' && !this.micMuted ? '#7034D399' : '#33FFFFFF')
+    })
     .borderRadius(999)
     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText(this.micMuted ? '取消麦克风静音' : '静音麦克风')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onToggleMicMute();
-    })
+    .onClick(() => this.handleMandatoryBadgeTap(badge))
   }
 
   @Builder
-  private homePillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'back',
-          glyphSize: 18,
-          color: '#F4F4F6'
+  private workModeSwitcherPanel() {
+    Column({ space: 8 }) {
+      Text('切换工作模式')
+        .fontSize(12)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#F4F4F6')
+        .width('100%')
+
+      if (this.hostSupportsMirrorDisplay) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            StudioGlyph({
+              name: this.isMirrorMode ? 'extend-mode' : 'mirror-mode',
+              glyphSize: 15,
+              color: '#F4F4F6'
+            })
+            Column({ space: 1 }) {
+              Text(this.isMirrorMode ? '切到扩展副屏' : '切到镜像主屏')
+                .fontSize(12.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F4F4F6')
+              Text('保留实时视频画面')
+                .fontSize(10.5)
+                .fontColor('#9E9B95')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        }
+        .width('100%')
+        .backgroundColor('#24FFFFFF')
+        .borderRadius(11)
+        .onClick(() => {
+          this.modeMenuOpen = false;
+          this.onToggleMirrorMode();
         })
-        Text('返回主页')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F6')
       }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 12 : 14, right: this.isPhone ? 12 : 14 })
-    .backgroundColor('#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText('返回主页')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onReturnHome();
-    })
-  }
 
-  @Builder
-  private displayKeyboardPillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'keyboard',
-          glyphSize: 15,
-          color: this.displayKeyboardActive ? this.theme().onPrimary : '#F4F4F6'
-        })
-        Text('键盘')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.displayKeyboardActive ? this.theme().onPrimary : '#F4F4F6')
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          StudioGlyph({ name: 'keyboard', glyphSize: 15, color: '#F4F4F6' })
+          Column({ space: 1 }) {
+            Text('打开悬浮键盘')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F4F4F6')
+            Text('保留当前画面，随时输入')
+              .fontSize(10.5)
+              .fontColor('#9E9B95')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.displayKeyboardActive ? this.theme().primary : '#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: this.displayKeyboardActive ? this.theme().primary : '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText(this.displayKeyboardActive ? '收起悬浮键盘' : '展开悬浮键盘')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onToggleDisplayKeyboard();
-    })
-  }
-
-  @Builder
-  private keyboardPillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'touch',
-          glyphSize: 16,
-          color: '#F4F4F6'
-        })
-        Text('触控板')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F6')
-      }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor('#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText('切换为键盘与触控板')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onSwitchToKeyboard();
-    })
-  }
-
-  @Builder
-  private orientationPillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'refresh',
-          glyphSize: 15,
-          color: '#F4F4F6'
-        })
-        Text(this.isPortrait ? '横屏' : '竖屏')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F6')
-      }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor('#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText(this.isPortrait ? '切换为横屏副屏' : '切换为竖屏副屏')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onToggleOrientation();
-    })
-  }
-
-  @Builder
-  private mirrorPillButton() {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 4 }) {
-        StudioGlyph({
-          name: 'display',
-          glyphSize: 15,
-          color: this.isMirrorMode ? this.theme().primary : '#F4F4F6'
-        })
-        Text(this.isMirrorMode ? '扩展' : '镜像')
-          .fontSize(this.isPhone ? 12 : 12.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor('#F4F4F6')
-      }
-      .alignItems(VerticalAlign.Center)
-    }
-    .height(this.pillSize())
-    .padding({ left: this.isPhone ? 11 : 13, right: this.isPhone ? 11 : 13 })
-    .backgroundColor(this.isMirrorMode ? this.theme().primarySoft : '#B81B1A18')
-    .backgroundBlurStyle(BlurStyle.BACKGROUND_THIN, {
-      colorMode: ThemeColorMode.DARK,
-      adaptiveColor: AdaptiveColor.DEFAULT,
-      scale: 0.85
-    })
-    .border({ width: 0.8, color: this.isMirrorMode ? this.theme().primary : '#29FFFFFF' })
-    .borderRadius(999)
-    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-    .transition(this.hudControlTransition())
-    .accessibilityText(this.isMirrorMode ? '切换为扩展副屏' : '切换为镜像主屏')
-    .onClick(() => {
-      this.wakeFromIdle();
-      this.onToggleMirrorMode();
-    })
-  }
-
-  @Builder
-  private clipboardPillButton() {
-    PasteButton({
-      icon: PasteIconStyle.LINES,
-      buttonType: ButtonType.Capsule
-    })
-      .iconSize(16)
-      .iconColor('#F4F4F6')
-      .backgroundColor('#D91B1A18')
-      .borderWidth(0.8)
-      .borderColor('#29FFFFFF')
-      .height(this.pillSize())
-      .padding({
-        left: this.isPhone ? 11 : 13,
-        right: this.isPhone ? 11 : 13,
-        top: 6,
-        bottom: 6
+      .width('100%')
+      .backgroundColor('#24FFFFFF')
+      .borderRadius(11)
+      .onClick(() => {
+        this.modeMenuOpen = false;
+        this.onToggleDisplayKeyboard();
       })
-      .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-        this.wakeFromIdle();
-        this.onSendClipboard(result);
+
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          StudioGlyph({ name: 'trackpad-mode', glyphSize: 15, color: '#F4F4F6' })
+          Column({ space: 1 }) {
+            Text('键盘与触控板（无视频）')
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F4F4F6')
+            Text('切换为纯外设操控，关闭画面流')
+              .fontSize(10.5)
+              .fontColor('#FDE68A')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+      }
+      .width('100%')
+      .backgroundColor('#24FFFFFF')
+      .borderRadius(11)
+      .onClick(() => {
+        this.modeMenuOpen = false;
+        this.onSwitchToKeyboard();
       })
+    }
+    .width(230)
+    .padding(12)
+    .backgroundColor('#E01B1A18')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.9
+    })
+    .border({ width: 0.8, color: '#33FFFFFF' })
+    .borderRadius(16)
+  }
+
+  @Builder
+  private moreDrawerRow(
+    glyph: string,
+    title: string,
+    badge: string,
+    danger: boolean,
+    onTap: () => void
+  ) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        StudioGlyph({
+          name: glyph,
+          glyphSize: 15,
+          color: danger ? '#FCA5A5' : '#F4F4F6'
+        })
+        Text(title)
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(danger ? '#FCA5A5' : '#F4F4F6')
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        if (badge.length > 0) {
+          Text(badge)
+            .fontSize(10.5)
+            .fontColor(danger ? '#FCA5A5' : '#B8B5AE')
+        }
+      }
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    }
+    .width('100%')
+    .backgroundColor(danger ? '#33DC2626' : '#18FFFFFF')
+    .borderRadius(10)
+    .onClick(() => onTap())
+  }
+
+  @Builder
+  private moreControlsDrawer() {
+    Scroll() {
+      Column({ space: 6 }) {
+        Row({ space: 6 }) {
+          Text(this.customizeOpen ? '自定义常用栏（最多 5 项）' : '更多控制')
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#F4F4F6')
+            .layoutWeight(1)
+          Button(this.customizeOpen ? '完成' : '自定义常用栏', { type: ButtonType.Capsule })
+            .height(24)
+            .padding({ left: 9, right: 9 })
+            .fontSize(10.5)
+            .fontColor(this.customizeOpen ? this.theme().onPrimary : '#F4F4F6')
+            .backgroundColor(this.customizeOpen ? this.theme().primary : '#28FFFFFF')
+            .onClick(() => {
+              this.customizeOpen = !this.customizeOpen;
+            })
+        }
+        .width('100%')
+        .padding({ bottom: 2 })
+
+        if (this.customizeOpen) {
+          Text('「更多」始终保留；麦克风收音中与异常重试徽标不可隐藏。')
+            .fontSize(10.5)
+            .lineHeight(15)
+            .fontColor('#9E9B95')
+            .width('100%')
+
+          ForEach(CUSTOMIZABLE_HUD_ACTIONS, (actionId: HudActionId) => {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 8 }) {
+                StudioGlyph({
+                  name: this.glyphForAction(actionId),
+                  glyphSize: 14,
+                  color: this.primaryActions.indexOf(actionId) >= 0 ? this.theme().primary : '#B8B5AE'
+                })
+                Text(findHudActionSpec(actionId)?.label ?? actionId)
+                  .fontSize(12)
+                  .fontColor('#F4F4F6')
+                  .layoutWeight(1)
+                  .textAlign(TextAlign.Start)
+                Text(this.primaryActions.indexOf(actionId) >= 0 ? '已在常用栏' : '加入')
+                  .fontSize(10.5)
+                  .fontColor(this.primaryActions.indexOf(actionId) >= 0 ? this.theme().primary : '#9E9B95')
+              }
+              .width('100%')
+              .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+            }
+            .width('100%')
+            .backgroundColor(this.primaryActions.indexOf(actionId) >= 0 ? '#2EFFFFFF' : '#14FFFFFF')
+            .borderRadius(9)
+            .onClick(() => this.togglePrimaryActionCustomization(actionId))
+          }, (actionId: HudActionId) => `cust:${actionId}:${this.primaryActions.indexOf(actionId) >= 0 ? 1 : 0}`)
+
+          Button('恢复默认', { type: ButtonType.Capsule })
+            .width('100%')
+            .height(30)
+            .fontSize(11.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F4F4F6')
+            .backgroundColor('#28FFFFFF')
+            .margin({ top: 4 })
+            .onClick(() => this.resetHudPrimaryDefaults())
+        } else {
+          this.moreDrawerRow(
+            'video',
+            '画质与缩放',
+            this.streamQualityPreset === 1 ? '文字清晰' : '标准',
+            false,
+            () => this.onToggleQualityPreset()
+          )
+          this.moreDrawerRow(
+            'edit',
+            '仅笔防误触',
+            this.penOnlyMode ? '已开启' : '已关闭',
+            false,
+            () => this.onTogglePenOnlyMode()
+          )
+          this.moreDrawerRow(
+            this.audioPlaybackEnabled ? 'audio' : 'audio-off',
+            '音频输出',
+            this.audioPlaybackEnabled ? '开启' : '静音',
+            false,
+            () => this.onToggleAudioPlayback()
+          )
+          if (this.micActive) {
+            this.moreDrawerRow(
+              'audio-low',
+              this.micMuted ? '恢复麦克风收音' : '静音麦克风',
+              this.micMuted ? '已静音' : '收音中',
+              false,
+              () => this.onToggleMicMute()
+            )
+          }
+          if (this.hostSupportsClipboardSync) {
+            PasteButton({
+              icon: PasteIconStyle.LINES,
+              text: PasteDescription.PASTE,
+              buttonType: ButtonType.Normal
+            })
+              .iconSize(14)
+              .fontSize(12)
+              .fontColor('#F4F4F6')
+              .iconColor('#F4F4F6')
+              .backgroundColor('#18FFFFFF')
+              .borderRadius(10)
+              .width('100%')
+              .height(34)
+              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                this.wakeFromIdle();
+                this.onSendClipboard(result);
+              })
+          }
+          this.moreDrawerRow(
+            'performance',
+            '性能浮窗',
+            this.showFps ? '显示中' : '已隐藏',
+            false,
+            () => this.onToggleShowFps()
+          )
+          this.moreDrawerRow('diagnostics', '连接诊断', '', false, () => {
+            this.moreDrawerOpen = false;
+            this.onOpenDiagnostics();
+          })
+          this.moreDrawerRow('settings', '设置', '', false, () => {
+            this.moreDrawerOpen = false;
+            this.onOpenSettings();
+          })
+          this.moreDrawerRow('reconnect', '重连会话', '', false, () => {
+            this.moreDrawerOpen = false;
+            this.onReconnectSession();
+          })
+
+          Divider().color('#22FFFFFF').strokeWidth(0.8).margin({ top: 2, bottom: 2 })
+
+          this.moreDrawerRow('back', '返回首页', '保持连接', false, () => {
+            this.moreDrawerOpen = false;
+            this.onReturnHome();
+          })
+          this.moreDrawerRow('power', '断开连接', '结束会话', true, () => {
+            this.moreDrawerOpen = false;
+            this.onDisconnectSession();
+          })
+        }
+      }
+      .width('100%')
+    }
+    .width(this.isPhone ? 248 : 268)
+    .constraintSize({ maxHeight: Math.max(200, this.containerH - this.padTop - this.padBottom - this.pillSize() - 20) })
+    .padding(12)
+    .backgroundColor('#E61B1A18')
+    .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK, {
+      colorMode: ThemeColorMode.DARK,
+      adaptiveColor: AdaptiveColor.DEFAULT,
+      scale: 0.9
+    })
+    .border({ width: 0.8, color: '#33FFFFFF' })
+    .borderRadius(16)
+    .scrollBar(BarState.Off)
   }
 
   @Builder
@@ -785,58 +1128,54 @@ export struct DisplayHudOverlay {
         .hitTestBehavior(HitTestMode.None)
       }
 
-      Row({ space: 8 }) {
-        if (this.dockSide === 'left') {
-          this.togglePillButton()
-          if (this.controlsExpanded) {
-            this.homePillButton()
-            if (this.hostSupportsMirrorDisplay) {
-              this.mirrorPillButton()
+      Column({ space: 8 }) {
+        Row({ space: 7 }) {
+          if (this.dockSide === 'left') {
+            this.togglePillButton()
+            if (this.controlsExpanded) {
+              ForEach(this.orderedPrimaryActions(), (actionId: HudActionId) => {
+                this.primaryActionPill(actionId)
+              }, (actionId: HudActionId) =>
+                `hud-l:${actionId}:${this.modeMenuOpen ? 1 : 0}:${this.moreDrawerOpen ? 1 : 0}:${this.displayKeyboardActive ? 1 : 0}:${this.penOnlyMode ? 1 : 0}:${this.showFps ? 1 : 0}:${this.micMuted ? 1 : 0}:${this.isPortrait ? 1 : 0}:${this.isMirrorMode ? 1 : 0}:${this.audioPlaybackEnabled ? 1 : 0}:${this.streamQualityPreset}`)
             }
-            if (!this.isMirrorMode) {
-              this.orientationPillButton()
+            // Mandatory safety badges remain ALWAYS visible even when collapsed or customized
+            ForEach(this.mandatoryBadges(), (badge: HudMandatoryBadge) => {
+              this.mandatorySafetyBadgePill(badge)
+            }, (badge: HudMandatoryBadge) => `badge-l:${badge.id}:${badge.label}`)
+          } else {
+            ForEach(this.mandatoryBadges(), (badge: HudMandatoryBadge) => {
+              this.mandatorySafetyBadgePill(badge)
+            }, (badge: HudMandatoryBadge) => `badge-r:${badge.id}:${badge.label}`)
+            if (this.controlsExpanded) {
+              ForEach(this.orderedPrimaryActions(), (actionId: HudActionId) => {
+                this.primaryActionPill(actionId)
+              }, (actionId: HudActionId) =>
+                `hud-r:${actionId}:${this.modeMenuOpen ? 1 : 0}:${this.moreDrawerOpen ? 1 : 0}:${this.displayKeyboardActive ? 1 : 0}:${this.penOnlyMode ? 1 : 0}:${this.showFps ? 1 : 0}:${this.micMuted ? 1 : 0}:${this.isPortrait ? 1 : 0}:${this.isMirrorMode ? 1 : 0}:${this.audioPlaybackEnabled ? 1 : 0}:${this.streamQualityPreset}`)
             }
-            this.keyboardPillButton()
-            this.displayKeyboardPillButton()
-            this.telemetryPillButton()
-            this.penOnlyPillButton()
-            if (this.micActive) {
-              this.micPillButton()
-            }
-            if (this.hostSupportsClipboardSync) {
-              this.clipboardPillButton()
-            }
+            this.togglePillButton()
           }
-        } else {
-          if (this.controlsExpanded) {
-            if (this.hostSupportsClipboardSync) {
-              this.clipboardPillButton()
-            }
-            if (this.micActive) {
-              this.micPillButton()
-            }
-            this.penOnlyPillButton()
-            this.telemetryPillButton()
-            this.displayKeyboardPillButton()
-            this.keyboardPillButton()
-            if (!this.isMirrorMode) {
-              this.orientationPillButton()
-            }
-            if (this.hostSupportsMirrorDisplay) {
-              this.mirrorPillButton()
-            }
-            this.homePillButton()
-          }
-          this.togglePillButton()
+        }
+        .alignItems(VerticalAlign.Center)
+
+        if (this.controlsExpanded && this.modeMenuOpen) {
+          this.workModeSwitcherPanel()
+        }
+
+        if (this.controlsExpanded && this.moreDrawerOpen) {
+          this.moreControlsDrawer()
         }
       }
-      .alignItems(VerticalAlign.Center)
+      .alignItems(this.dockSide === 'right' ? HorizontalAlign.End : HorizontalAlign.Start)
       .position({
         x: this.dockSide === 'right' ? (this.hudX + this.pillSize()) : this.hudX,
         y: this.hudY
       })
       .markAnchor({ x: this.dockSide === 'right' ? '100%' : '0%', y: 0 })
-      .opacity(this.controlsExpanded || this.isDragging || !this.isIdleDimmed ? 1.0 : IDLE_DIM_OPACITY)
+      .opacity(
+        this.controlsExpanded || this.isDragging || !this.isIdleDimmed || this.micActive || this.faultPresent
+          ? 1.0
+          : IDLE_DIM_OPACITY
+      )
       .animation({ duration: this.controlsExpanded ? 0 : (this.isIdleDimmed ? 420 : 140), curve: Curve.EaseOut })
     }
     .width('100%')

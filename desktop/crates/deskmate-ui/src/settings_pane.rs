@@ -2,8 +2,10 @@ use crate::main_window::BackendCommandCallback;
 use crate::text_input::StudioTextInput;
 use deskmate_app::{
     is_video_work_mode, search_settings_items, AccentPreset, AddDeviceTab, AppState,
-    AppearanceMode, DisplayPosition, HexColor, IdleFrameRatePolicy, MultiFingerGestureMode,
-    NavMode, SettingsSearchItem, SettingsSection, TouchInputMode, UsbNetRoutingMode, WORK_MODES,
+    AppearanceMode, BlockerKind, DevicePriorityTier, DisplayPosition, HexColor,
+    IdleFrameRatePolicy, MultiFingerGestureMode, NavMode, PerformancePreferencePreset,
+    ResponsibilitySide, SettingsSearchItem, SettingsSection, TouchInputMode, UsbNetRoutingMode,
+    WORK_MODES,
 };
 use deskmate_ui_kit::{
     glyph, hairline_divider, hairline_toggle, mono_font_family, oink_card, primary_button,
@@ -1308,19 +1310,32 @@ fn render_section_card(
                 .into_any_element()
         }
 
-        // 3. 显示: 布局 / 虚拟屏 / 缩放 / 性能偏好 / 补帧 / HDR
+        // 3. 显示: 布局 / 虚拟屏 / 缩放 / 性能偏好 / 补帧 / HDR / 电量与热压力 / 多设备调度
         SettingsSection::Display => {
             let st_auto = st.clone();
             let st_pos = st.clone();
             let st_snap = st.clone();
             let st_vid = st.clone();
-            let st_idle = st;
+            let st_idle = st.clone();
+            let st_preset = st.clone();
+            let st_battery = st;
             let cmd_auto = Rc::clone(&on_exec_command);
             let cmd_pos = Rc::clone(&on_exec_command);
             let cmd_snap = Rc::clone(&on_exec_command);
             let cmd_vid = Rc::clone(&on_exec_command);
-            let cmd_idle = on_exec_command;
+            let cmd_idle = Rc::clone(&on_exec_command);
+            let cmd_preset = Rc::clone(&on_exec_command);
             let cur_policy = state.idle_fps_policy;
+            let cur_preset = state.performance_preset;
+            let thermal = state.thermal_pressure();
+            let battery_text = match (state.host_battery_percent, state.host_is_charging) {
+                (Some(pct), Some(true)) => format!("{pct}% · 充电中"),
+                (Some(pct), Some(false)) => format!("{pct}% · 电池供电"),
+                (Some(pct), None) => format!("{pct}% · 充电状态未知"),
+                (None, Some(true)) => "未知 · 充电中".to_string(),
+                (None, _) => "未知".to_string(),
+            };
+            let allocations = state.compute_multi_device_allocations();
 
             oink_card(p)
                 .child(focusable_item(
@@ -1547,7 +1562,36 @@ fn render_section_card(
                                 ),
                         )
                         .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text3)
+                                .child("自动：1s→30 / 5s→10 / 30s→2 FPS，活动立即恢复；不改变系统显示器刷新率"),
+                        )
+                        .child(
                             segment_bar(p)
+                                .child(segment_option(
+                                    "idle-auto",
+                                    p,
+                                    "自动",
+                                    IdleFrameRatePolicy::Auto,
+                                    cur_policy == IdleFrameRatePolicy::Auto,
+                                    true,
+                                    {
+                                        let s = st_idle.clone();
+                                        let c = Rc::clone(&cmd_idle);
+                                        move |pol, _, cx| {
+                                            c(
+                                                "capture.set_idle_fps_policy",
+                                                r#"{"mode":"auto","enabled":true,"idle_fps":-2}"#,
+                                            );
+                                            s.update(cx, |st, cx| {
+                                                st.idle_fps_policy = pol;
+                                                st.sync_config_fields();
+                                                cx.notify();
+                                            });
+                                        }
+                                    },
+                                ))
                                 .child(segment_option(
                                     "idle-off",
                                     p,
@@ -1565,6 +1609,7 @@ fn render_section_card(
                                             );
                                             s.update(cx, |st, cx| {
                                                 st.idle_fps_policy = pol;
+                                                st.sync_config_fields();
                                                 cx.notify();
                                             });
                                         }
@@ -1590,6 +1635,7 @@ fn render_section_card(
                                             );
                                             s.update(cx, |st, cx| {
                                                 st.idle_fps_policy = v;
+                                                st.sync_config_fields();
                                                 cx.notify();
                                             });
                                         },
@@ -1612,6 +1658,7 @@ fn render_section_card(
                                             );
                                             s.update(cx, |st, cx| {
                                                 st.idle_fps_policy = v;
+                                                st.sync_config_fields();
                                                 cx.notify();
                                             });
                                         }
@@ -1756,39 +1803,269 @@ fn render_section_card(
                     focused,
                     div()
                         .px(px(16.0))
-                        .py(px(11.5))
+                        .py(px(12.0))
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .gap(px(9.0))
                         .child(
                             div()
-                                .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .child("性能偏好与编码策略"),
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("性能偏好预设"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text3)
+                                                .child(perf_preset_description(cur_preset)),
+                                        ),
+                                )
+                                .child(meta_pill(
+                                    p,
+                                    cur_preset.label(),
+                                    p.accent_soft,
+                                    p.accent_deep,
+                                )),
+                        )
+                        .child(
+                            segment_bar(p).children(
+                                PerformancePreferencePreset::ALL.into_iter().map(|preset| {
+                                    let s_p = st_preset.clone();
+                                    let c_p = Rc::clone(&cmd_preset);
+                                    segment_option(
+                                        SharedString::from(format!(
+                                            "perf-preset-{}",
+                                            AppState::performance_preset_wire_id(preset)
+                                        )),
+                                        p,
+                                        preset.label(),
+                                        preset,
+                                        cur_preset == preset,
+                                        true,
+                                        move |val, _, cx| {
+                                            let wire = AppState::performance_preset_wire_id(val);
+                                            c_p(
+                                                "perf.set_preset",
+                                                &format!(r#"{{"preset":"{wire}"}}"#),
+                                            );
+                                            s_p.update(cx, |s, cx| {
+                                                s.set_global_performance_preset(val);
+                                                s.toast_message = Some(format!(
+                                                    "已切换性能偏好预设为「{}」",
+                                                    val.label()
+                                                ));
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                }),
+                            ),
+                        ),
+                ))
+                .child(hairline_divider(p))
+                .child(focusable_item(
+                    p,
+                    "display.power_thermal",
+                    focused,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(16.0))
+                                .py(px(11.5))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("电量与热压力状态"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text3)
+                                                .child("仅显示真实系统传感器读数，未上报时显示「未知」"),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(p.text3)
-                                        .child("保留原有手动画质与码率设置，不覆盖用户自定义参数"),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(status_badge(
+                                            p,
+                                            if state.host_battery_percent.is_some_and(|b| b <= 20)
+                                                && state.host_is_charging == Some(false)
+                                            {
+                                                Tone::Warning
+                                            } else {
+                                                Tone::Neutral
+                                            },
+                                            format!("电量：{battery_text}"),
+                                        ))
+                                        .child(status_badge(
+                                            p,
+                                            match thermal {
+                                                deskmate_app::ThermalPressure::Critical => {
+                                                    Tone::Danger
+                                                }
+                                                deskmate_app::ThermalPressure::Serious => {
+                                                    Tone::Warning
+                                                }
+                                                deskmate_app::ThermalPressure::Nominal
+                                                | deskmate_app::ThermalPressure::Fair => {
+                                                    Tone::Positive
+                                                }
+                                                deskmate_app::ThermalPressure::Unknown => {
+                                                    Tone::Neutral
+                                                }
+                                            },
+                                            format!("热压力：{}", thermal.label()),
+                                        )),
                                 ),
                         )
-                        .child(meta_pill(
+                        .child(hairline_divider(p))
+                        .child(toggle_row(
                             p,
-                            state.config.preferences.performance_preset.label(),
-                            p.accent_soft,
-                            p.accent_deep,
+                            "set-low-battery-auto-saver",
+                            "电量低于 10% 时允许自动临时节能",
+                            Some("默认关闭；仅在你明确开启且拔电低于 10% 时临时启用"),
+                            state.low_battery_auto_saver_consent,
+                            state.reduced_motion,
+                            move |_, cx| {
+                                st_battery.update(cx, |s, cx| {
+                                    let next = !s.low_battery_auto_saver_consent;
+                                    s.set_low_battery_auto_saver_consent(next);
+                                    cx.notify();
+                                });
+                            },
                         )),
                 ))
+                .when(!allocations.is_empty(), |card| {
+                    card.child(hairline_divider(p)).child(focusable_item(
+                        p,
+                        "display.multi_device_scheduler",
+                        focused,
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("多设备调度概览"),
+                                    )
+                                    .child(meta_pill(
+                                        p,
+                                        "实时公平分配",
+                                        p.accent_soft,
+                                        p.accent_deep,
+                                    )),
+                            )
+                            .children(allocations.into_iter().map(|alloc| {
+                                let dev_name = state
+                                    .devices
+                                    .iter()
+                                    .find(|d| d.id == alloc.device_id)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| alloc.device_id.clone());
+                                let tier = state.device_priority_tier(&alloc.device_id);
+                                let quota = if alloc.video_quota_active {
+                                    format!(
+                                        "{:.1} Mbps · {} FPS",
+                                        alloc.allocated_bitrate_mbps, alloc.allocated_fps
+                                    )
+                                } else {
+                                    "无视频配额".to_string()
+                                };
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(Radii::CONTROL)
+                                    .bg(p.well)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(dev_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(meta_pill(
+                                                        p,
+                                                        tier_short_label(tier),
+                                                        p.card,
+                                                        p.text2,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font_family())
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.accent_deep)
+                                                            .child(quota),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text3)
+                                            .child(alloc.allocation_reason),
+                                    )
+                            })),
+                    ))
+                })
                 .into_any_element()
         }
 
@@ -2488,11 +2765,18 @@ fn render_section_card(
                 deskmate_app::StabilityLevel::Offline => Tone::Neutral,
             };
             let summary = state.perf_buffer.summary();
-            let st_copy = st;
+            let recovery_plan = state.active_recovery_plan();
+            let report_preview = state.redacted_report_preview.clone();
+            let st_copy = st.clone();
+            let st_gen_rep = st.clone();
+            let st_copy_rep = st.clone();
+            let st_export_rep = st.clone();
+            let st_clear_rep = st.clone();
             let cmd_perm_s = Rc::clone(&on_exec_command);
             let cmd_perm_i = Rc::clone(&on_exec_command);
             let cmd_ax_req = Rc::clone(&on_exec_command);
             let cmd_ax_rst = Rc::clone(&on_exec_command);
+            let cmd_recovery = Rc::clone(&on_exec_command);
 
             let diag_text = if !state.diagnostic_text.trim().is_empty() {
                 state.diagnostic_text.clone()
@@ -2630,6 +2914,77 @@ fn render_section_card(
             };
 
             oink_card(p)
+                .when_some(recovery_plan, |card, plan| {
+                    let blocker = plan.blocker;
+                    let c_rec = Rc::clone(&cmd_recovery);
+                    card.child(focusable_item(
+                        p,
+                        "diag.recovery",
+                        focused,
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(p.warning_soft)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(glyph("warning", px(13.0), p.warning))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child(plan.headline),
+                                            )
+                                            .child(meta_pill(
+                                                p,
+                                                responsibility_side_label(plan.responsible_side),
+                                                p.card,
+                                                p.warning,
+                                            ))
+                                            .child(meta_pill(
+                                                p,
+                                                plan.tier.label(),
+                                                p.card,
+                                                p.text2,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text2)
+                                            .child(plan.detail),
+                                    ),
+                            )
+                            .child(
+                                primary_button(
+                                    "diag-recovery-primary",
+                                    p,
+                                    plan.primary_action_label,
+                                    state.reduced_motion,
+                                )
+                                .on_click(move |_, _, _| {
+                                    let (cmd, args) = recovery_primary_command(blocker);
+                                    c_rec(cmd, args);
+                                }),
+                            ),
+                    ))
+                    .child(hairline_divider(p))
+                })
                 .child(top_section)
                 .child(hairline_divider(p))
                 .child(focusable_item(
@@ -2810,11 +3165,150 @@ fn render_section_card(
                             .on_click(move |_, w, cx| on_toggle_perf(w, cx)),
                         ),
                 ))
+                .child(hairline_divider(p))
+                .child(focusable_item(
+                    p,
+                    "diag.report",
+                    focused,
+                    div()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child("脱敏问题报告"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text3)
+                                                .child("预览与导出内容完全一致，自动剔除设备名、IP、PIN、路径与日志原文，绝不自动上传"),
+                                        ),
+                                )
+                                .child(meta_pill(p, "仅本地保存", p.well, p.text2)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    primary_button(
+                                        "diag-gen-redacted-btn",
+                                        p,
+                                        "生成并预览脱敏报告",
+                                        state.reduced_motion,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_gen_rep.update(cx, |s, cx| {
+                                            s.generate_redacted_report_preview();
+                                            s.toast_message =
+                                                Some("已生成脱敏报告预览，请核对后再复制或导出".to_string());
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .when(report_preview.is_some(), |row| {
+                                    let preview_for_copy =
+                                        report_preview.clone().unwrap_or_default();
+                                    row.child(
+                                        secondary_button(
+                                            "diag-copy-redacted-btn",
+                                            p,
+                                            "复制脱敏报告",
+                                            state.reduced_motion,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                preview_for_copy.clone(),
+                                            ));
+                                            st_copy_rep.update(cx, |s, cx| {
+                                                s.toast_message =
+                                                    Some("已复制脱敏报告".to_string());
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            "diag-export-redacted-btn",
+                                            p,
+                                            "导出到本地文件",
+                                            state.reduced_motion,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_export_rep.update(cx, |s, cx| {
+                                                match s.export_current_redacted_report() {
+                                                    Ok(path) => {
+                                                        s.toast_message = Some(format!(
+                                                            "已导出脱敏报告至 {}",
+                                                            path.display()
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        s.toast_message = Some(err);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        secondary_button(
+                                            "diag-clear-redacted-btn",
+                                            p,
+                                            "关闭预览",
+                                            state.reduced_motion,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_clear_rep.update(cx, |s, cx| {
+                                                s.redacted_report_preview = None;
+                                                s.redacted_report_bundle = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                        )
+                        .when_some(report_preview, |col, preview_text| {
+                            col.child(
+                                div()
+                                    .id("diag-redacted-preview-scroll")
+                                    .max_h(px(200.0))
+                                    .p(px(12.0))
+                                    .rounded(Radii::CONTROL)
+                                    .bg(p.well)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .overflow_y_scroll()
+                                    .font_family(mono_font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(p.text2)
+                                    .child(preview_text),
+                            )
+                        }),
+                ))
                 .when(!logs.is_empty(), |card| {
-                    card.child(hairline_divider(p)).child(focusable_item(
-                        p,
-                        "diag.report",
-                        focused,
+                    card.child(hairline_divider(p)).child(
                         div()
                             .id("diag-logs-scroll")
                             .max_h(px(140.0))
@@ -2831,7 +3325,7 @@ fn render_section_card(
                                     .text_color(p.text2)
                                     .child(line)
                             })),
-                    ))
+                    )
                 })
                 .into_any_element()
         }
@@ -3037,4 +3531,57 @@ fn consumer_metric_card(
                 .child(value),
         )
         .child(div().text_size(px(11.0)).text_color(p.text2).child(subtitle))
+}
+
+fn perf_preset_description(preset: PerformancePreferencePreset) -> &'static str {
+    match preset {
+        PerformancePreferencePreset::SmartBalanced => {
+            "管理：智能码率上限、自动空闲补帧、均衡延迟与画质"
+        }
+        PerformancePreferencePreset::TextOffice => {
+            "管理：文字锐化、4:4:4 色彩优先、自动空闲补帧，适合代码与文档"
+        }
+        PerformancePreferencePreset::LowLatency => {
+            "管理：关闭空闲节流、低排队缓冲，优先保障触控与指针响应"
+        }
+        PerformancePreferencePreset::HighQuality => {
+            "管理：高码率上限、4:4:4 与 HDR10 协商、跟随目标补帧"
+        }
+        PerformancePreferencePreset::PowerSaver => {
+            "管理：20 Mbps 码率上限与自动空闲补帧，降低电量与发热消耗"
+        }
+        PerformancePreferencePreset::Custom => {
+            "保留你手动调整的画质、码率上限与补帧参数，不被预设覆盖"
+        }
+    }
+}
+
+fn responsibility_side_label(side: ResponsibilitySide) -> &'static str {
+    match side {
+        ResponsibilitySide::None => "无需处理",
+        ResponsibilitySide::Host => "电脑端",
+        ResponsibilitySide::Client => "移动端",
+        ResponsibilitySide::Both => "双端配合",
+    }
+}
+
+fn tier_short_label(tier: DevicePriorityTier) -> &'static str {
+    match tier {
+        DevicePriorityTier::Auto => "自动",
+        DevicePriorityTier::Prioritized => "优先",
+        DevicePriorityTier::Background => "后台",
+    }
+}
+
+fn recovery_primary_command(blocker: BlockerKind) -> (&'static str, &'static str) {
+    match blocker {
+        BlockerKind::ServiceStopped => ("service.set_running", r#"{"enabled":true}"#),
+        BlockerKind::MacOsScreenPermissionMissing => ("permission.open", r#"{"screen":true}"#),
+        BlockerKind::MacOsInputPermissionMissing => ("permission.open", r#"{"screen":false}"#),
+        BlockerKind::WindowsVddMissing => ("driver.install_vdd", "{}"),
+        BlockerKind::WindowsWinUsbMissing => ("driver.bind_winusb", "{}"),
+        BlockerKind::WindowsFirewallBlocked => ("lan.fix_firewall", "{}"),
+        BlockerKind::UsbPortOccupied => ("driver.resolve_usb_conflicts", "{}"),
+        _ => ("display.refresh", "{}"),
+    }
 }

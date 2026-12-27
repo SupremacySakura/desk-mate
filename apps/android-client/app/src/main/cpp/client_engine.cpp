@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <random>
 #include <sstream>
+#include <tuple>
 
 #define LOG_TAG "DeskMateClient"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -348,6 +349,7 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
       owner_.active_codec_ = codec_label;
       owner_.active_resolution_ = res_label;
       owner_.decoder_config_ = profile;
+      owner_.reset_readiness_state_locked();
     }
     owner_.note_diagnostic_stream_change(video_stream_id);
     owner_.decoder_release_.store(false, std::memory_order_release);
@@ -384,11 +386,13 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
         owner_.active_codec_ = codec_label;
         owner_.active_resolution_ = res_label;
         owner_.decoder_config_ = prev;
+        owner_.reset_readiness_state_locked();
         restore_previous = true;
         restored_stream_id = owner_.active_stream_->video_stream_id;
       } else {
         owner_.active_stream_.reset();
         owner_.decoder_config_.reset();
+        owner_.reset_readiness_state_locked();
       }
     }
     owner_.note_diagnostic_stream_change(restored_stream_id);
@@ -420,6 +424,7 @@ class ClientEngine::Boundary final : public deskmate::protocol::DeviceBoundary {
       owner_.active_stream_.reset();
       owner_.previous_stream_.reset();
       owner_.decoder_config_.reset();
+      owner_.reset_readiness_state_locked();
     }
     owner_.note_diagnostic_stream_change(0U);
     owner_.decoder_release_.store(true, std::memory_order_release);
@@ -636,11 +641,24 @@ bool ClientEngine::start(int accessory_fd, ANativeWindow* window, int width,
   }
   accessory_fd_ = accessory_fd;
   if (window != nullptr) {
-    std::lock_guard lock(surface_mutex_);
-    if (pending_window_ != nullptr) {
-      ANativeWindow_release(pending_window_);
+    bool bump_gen = false;
+    {
+      std::lock_guard lock(surface_mutex_);
+      if (pending_window_ != nullptr) {
+        if (window != pending_window_ && window != active_window_) {
+          bump_gen = true;
+        }
+        ANativeWindow_release(pending_window_);
+      } else if (window != active_window_) {
+        bump_gen = true;
+      }
+      pending_window_ = window;
     }
-    pending_window_ = window;
+    if (bump_gen) {
+      surface_generation_.fetch_add(1U, std::memory_order_acq_rel);
+      std::lock_guard lock(mutex_);
+      reset_readiness_state_locked();
+    }
   }
   const int safe_w = width > 0 ? width : 1920;
   const int safe_h = height > 0 ? height : 1200;
@@ -866,11 +884,24 @@ bool ClientEngine::start_lan(const deskmate::platform::LanConnectRequest& req,
   stop_lan();
 
   if (window != nullptr) {
-    std::lock_guard lock(surface_mutex_);
-    if (pending_window_ != nullptr) {
-      ANativeWindow_release(pending_window_);
+    bool bump_gen = false;
+    {
+      std::lock_guard lock(surface_mutex_);
+      if (pending_window_ != nullptr) {
+        if (window != pending_window_ && window != active_window_) {
+          bump_gen = true;
+        }
+        ANativeWindow_release(pending_window_);
+      } else if (window != active_window_) {
+        bump_gen = true;
+      }
+      pending_window_ = window;
     }
-    pending_window_ = window;
+    if (bump_gen) {
+      surface_generation_.fetch_add(1U, std::memory_order_acq_rel);
+      std::lock_guard lock(mutex_);
+      reset_readiness_state_locked();
+    }
   }
   const int safe_w = width > 0 ? width : 1920;
   const int safe_h = height > 0 ? height : 1200;
@@ -1359,6 +1390,8 @@ void ClientEngine::stop() {
 void ClientEngine::set_surface(ANativeWindow* window) {
   ANativeWindow* previous = nullptr;
   std::uint64_t target_ack = 0;
+  bool should_bump_surface_gen = false;
+  bool should_reset_readiness = false;
   {
     std::lock_guard lock(surface_mutex_);
     previous = pending_window_;
@@ -1366,9 +1399,21 @@ void ClientEngine::set_surface(ANativeWindow* window) {
     if (window == nullptr) {
       target_ack = surface_detach_ack_ + 1;
       surface_detached_.store(true, std::memory_order_release);
+      should_reset_readiness = true;
     } else {
       surface_changed_.store(true, std::memory_order_release);
+      if (window != active_window_ && window != previous) {
+        should_bump_surface_gen = true;
+        should_reset_readiness = true;
+      }
     }
+  }
+  if (should_bump_surface_gen) {
+    surface_generation_.fetch_add(1U, std::memory_order_acq_rel);
+  }
+  if (should_reset_readiness) {
+    std::lock_guard lock(mutex_);
+    reset_readiness_state_locked();
   }
   // Java transferred a reference to us; drop the superseded one only after the
   // swap so the decoder never sees a window that is already released.
@@ -1560,7 +1605,10 @@ bool ClientEngine::set_work_mode(int mode) {
   pending_work_mode_.store(mode, std::memory_order_release);
   {
     std::lock_guard lock(mutex_);
-    work_mode_ = mode;
+    if (work_mode_ != mode) {
+      work_mode_ = mode;
+      reset_readiness_state_locked();
+    }
   }
   wake_worker();
   LOGI("requested work mode=%d", mode);
@@ -2167,6 +2215,7 @@ void ClientEngine::clear_queues_and_state_for_teardown(const char* next_state,
     audio_active_ = false;
     audio_diag_ = AudioDiagnostics{};
     host_capabilities_ = deskmate::protocol::HostCapabilities{};
+    reset_readiness_state_locked();
     clipboard_sync_negotiated_ = false;
     clipboard_outbound_queue_.clear();
     touchbar_outbound_queue_.clear();
@@ -2361,6 +2410,7 @@ bool ClientEngine::ensure_decoder() {
   ANativeWindow* retired = nullptr;
   ANativeWindow* redundant = nullptr;
   ANativeWindow* window = nullptr;
+  std::uint32_t window_surface_gen = 0;
   (void)surface_changed_.exchange(false, std::memory_order_acq_rel);
   {
     std::lock_guard lock(surface_mutex_);
@@ -2378,6 +2428,7 @@ bool ClientEngine::ensure_decoder() {
       }
     }
     window = active_window_;
+    window_surface_gen = surface_generation_.load(std::memory_order_acquire);
   }
   if (redundant != nullptr) {
     ANativeWindow_release(redundant);
@@ -2409,6 +2460,7 @@ bool ClientEngine::ensure_decoder() {
     {
       std::lock_guard lock(mutex_);
       decoder_stream_id_ = target_stream_id;
+      decoder_surface_generation_ = window_surface_gen;
     }
     surface_attached_.store(true, std::memory_order_release);
     return true;
@@ -2455,6 +2507,7 @@ bool ClientEngine::ensure_decoder() {
     std::lock_guard lock(mutex_);
     decoder_ = std::move(new_decoder);
     decoder_stream_id_ = target_stream_id;
+    decoder_surface_generation_ = window_surface_gen;
     active_pixel_format_ = config.is_10bit ? "p010" : "nv12";
     last_error_.clear();
   }
@@ -2469,6 +2522,168 @@ bool ClientEngine::ensure_decoder() {
         deskmate::platform::RecoveryRequestSource::StreamChange);
   }
   return true;
+}
+
+void ClientEngine::reset_readiness_state_locked() {
+  readiness_work_mode_ = 0;
+  readiness_stream_id_ = 0;
+  readiness_surface_generation_ = 0;
+  readiness_packets_received_ = false;
+  readiness_decoded_baseline_ =
+      decoder_counters_ != nullptr
+          ? decoder_counters_->decoded.load(std::memory_order_relaxed)
+          : 0ULL;
+  readiness_rendered_baseline_ =
+      decoder_counters_ != nullptr
+          ? decoder_counters_->rendered.load(std::memory_order_relaxed)
+          : 0ULL;
+  readiness_highest_stage_ = 0;
+  readiness_has_emitted_ = false;
+}
+
+void ClientEngine::note_readiness_packet_received(std::uint32_t stream_id) {
+  std::lock_guard lock(mutex_);
+  if (!active_stream_.has_value() ||
+      active_stream_->video_stream_id != stream_id) {
+    return;
+  }
+  if (work_mode_ !=
+          static_cast<int>(deskmate::protocol::WorkMode::ExtendedDisplay) &&
+      work_mode_ !=
+          static_cast<int>(deskmate::protocol::WorkMode::MirrorDisplay)) {
+    return;
+  }
+  const std::uint32_t cur_surface_gen =
+      surface_generation_.load(std::memory_order_acquire);
+  if (readiness_work_mode_ != work_mode_ ||
+      readiness_stream_id_ != stream_id ||
+      readiness_surface_generation_ != cur_surface_gen) {
+    reset_readiness_state_locked();
+    readiness_work_mode_ = work_mode_;
+    readiness_stream_id_ = stream_id;
+    readiness_surface_generation_ = cur_surface_gen;
+  }
+  readiness_packets_received_ = true;
+}
+
+void ClientEngine::update_session_readiness() {
+  if (session_ == nullptr || !session_->readiness_feedback_negotiated() ||
+      session_->state() != deskmate::protocol::SessionState::Streaming ||
+      !session_->negotiated_stream().has_value()) {
+    return;
+  }
+  const deskmate::protocol::WorkMode wm = session_->work_mode();
+  const int wm_int = static_cast<int>(wm);
+  const bool is_video_mode =
+      wm == deskmate::protocol::WorkMode::ExtendedDisplay ||
+      wm == deskmate::protocol::WorkMode::MirrorDisplay;
+  const bool is_input_mode =
+      wm == deskmate::protocol::WorkMode::KeyboardTrackpad ||
+      wm == deskmate::protocol::WorkMode::DrawingTablet;
+  if (!is_video_mode && !is_input_mode) {
+    return;
+  }
+  const auto neg = *session_->negotiated_stream();
+  const std::uint32_t cur_surface_gen =
+      surface_generation_.load(std::memory_order_acquire);
+  const bool surface_attached =
+      surface_attached_.load(std::memory_order_acquire);
+
+  std::vector<deskmate::protocol::SessionReadinessMessage> pending;
+  {
+    std::lock_guard lock(mutex_);
+    const std::uint32_t expected_stream_id =
+        is_video_mode
+            ? (active_stream_.has_value() ? active_stream_->video_stream_id
+                                          : neg.video_stream_id)
+            : 0U;
+    if (readiness_work_mode_ != wm_int ||
+        readiness_stream_id_ != expected_stream_id ||
+        readiness_surface_generation_ != cur_surface_gen) {
+      reset_readiness_state_locked();
+      readiness_work_mode_ = wm_int;
+      readiness_stream_id_ = expected_stream_id;
+      readiness_surface_generation_ = cur_surface_gen;
+    }
+    auto maybe_queue = [&](deskmate::protocol::ReadinessStage stage,
+                           std::uint8_t flags, std::uint8_t current_highest,
+                           bool current_emitted) {
+      const std::uint8_t stage_val = static_cast<std::uint8_t>(stage);
+      if (current_emitted && stage_val <= current_highest) {
+        return std::pair<std::uint8_t, bool>{current_highest, current_emitted};
+      }
+      deskmate::protocol::SessionReadinessMessage msg;
+      msg.version = deskmate::protocol::kSessionReadinessEncodingVersion;
+      msg.work_mode = wm;
+      msg.stage = stage;
+      msg.flags = flags;
+      msg.video_stream_id = expected_stream_id;
+      msg.surface_generation = cur_surface_gen;
+      msg.config_generation = neg.config_id;
+      msg.reason_code = 0;
+      pending.push_back(msg);
+      return std::pair<std::uint8_t, bool>{stage_val, true};
+    };
+
+    std::uint8_t highest = readiness_highest_stage_;
+    bool emitted = readiness_has_emitted_;
+    if (is_input_mode) {
+      std::tie(highest, emitted) = maybe_queue(
+          deskmate::protocol::ReadinessStage::InputChannelReady, 0U, highest,
+          emitted);
+    } else {
+      const bool decoder_matches =
+          decoder_ != nullptr && surface_attached &&
+          decoder_stream_id_ == expected_stream_id &&
+          decoder_surface_generation_ == cur_surface_gen;
+      const std::uint64_t decoded_now =
+          decoder_counters_ != nullptr
+              ? decoder_counters_->decoded.load(std::memory_order_relaxed)
+              : 0ULL;
+      const std::uint64_t rendered_now =
+          decoder_counters_ != nullptr
+              ? decoder_counters_->rendered.load(std::memory_order_relaxed)
+              : 0ULL;
+      const bool saw_rendered =
+          decoder_matches && rendered_now > readiness_rendered_baseline_;
+      const bool saw_decoded =
+          decoder_matches &&
+          (decoded_now > readiness_decoded_baseline_ || saw_rendered);
+      const bool saw_packets = readiness_packets_received_ || saw_decoded;
+      if (saw_packets) {
+        std::tie(highest, emitted) = maybe_queue(
+            deskmate::protocol::ReadinessStage::PacketsReceived,
+            deskmate::protocol::kReadinessFlagVideoMode, highest, emitted);
+      }
+      if (saw_decoded) {
+        std::tie(highest, emitted) = maybe_queue(
+            deskmate::protocol::ReadinessStage::DecodedOutput,
+            deskmate::protocol::kReadinessFlagVideoMode, highest, emitted);
+      }
+      if (saw_rendered) {
+        std::tie(highest, emitted) = maybe_queue(
+            deskmate::protocol::ReadinessStage::RenderCommitted,
+            deskmate::protocol::kReadinessFlagVideoMode, highest, emitted);
+      }
+    }
+  }
+
+  for (const auto& msg : pending) {
+    if (session_->send_session_readiness(msg) !=
+        deskmate::protocol::SessionCommandStatus::Ok) {
+      break;
+    }
+    std::lock_guard lock(mutex_);
+    if (readiness_work_mode_ == wm_int &&
+        readiness_surface_generation_ == cur_surface_gen &&
+        readiness_stream_id_ == msg.video_stream_id) {
+      const std::uint8_t stage_val = static_cast<std::uint8_t>(msg.stage);
+      if (!readiness_has_emitted_ || stage_val > readiness_highest_stage_) {
+        readiness_highest_stage_ = stage_val;
+        readiness_has_emitted_ = true;
+      }
+    }
+  }
 }
 
 void ClientEngine::drain_video() {
@@ -2501,6 +2716,7 @@ void ClientEngine::drain_video() {
         ++pre_dropped;
         continue;
       }
+      note_readiness_packet_received(frame.header.video_stream_id);
       const bool keyframe =
           (frame.header.flags & deskmate::protocol::kFlagKeyFrame) != 0;
       // VideoDecoder::push counts decoder-side drops in its own counters.
@@ -2951,6 +3167,7 @@ void ClientEngine::pump_session_step(
   observe_auto_recovery();
   drain_video();
   observe_auto_recovery();
+  update_session_readiness();
   drain_touchbar();
   drain_clipboard();
   drain_mic_control();
@@ -3073,6 +3290,7 @@ void ClientEngine::worker_main() {
         random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc,
         deskmate::protocol::ClientPlatform::Android);
     config.supports_clipboard_sync = true;
+    config.supports_readiness_feedback = true;
     if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
         config.capabilities.resolutions.size() <
             deskmate::protocol::kMaxCapabilityItems) {
@@ -3318,6 +3536,9 @@ void ClientEngine::worker_main() {
       }
       {
         std::lock_guard lock(mutex_);
+        if (work_mode_ != cur_wm) {
+          reset_readiness_state_locked();
+        }
         work_mode_ = cur_wm;
         work_mode_rejection_count_ = wm_rej;
         work_mode_ack_revision_ = wm_ack_rev;
@@ -3554,6 +3775,7 @@ bool ClientEngine::push_lan_udp_frame(
     frames_dropped_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
+  note_readiness_packet_received(frame.video_stream_id);
   const bool pushed = dec->push(
       std::move(frame.payload),
       static_cast<std::int64_t>(frame.timestamp_us), frame.is_keyframe);
@@ -3591,6 +3813,7 @@ void ClientEngine::drain_lan_video(
       ++pre_dropped;
       continue;
     }
+    note_readiness_packet_received(frame.video_stream_id);
     const bool keyframe = frame.is_keyframe;
     if (dec->push(std::move(frame.payload),
                   static_cast<std::int64_t>(frame.timestamp_us), keyframe)) {
@@ -3765,6 +3988,7 @@ bool ClientEngine::run_lan_connection(
       random_nonzero_u32(), target_w, target_h, target_hz, prefer_hevc,
       deskmate::protocol::ClientPlatform::Android);
   config.supports_clipboard_sync = true;
+  config.supports_readiness_feedback = true;
   if (has_custom_res && (disp_w != pref_w || disp_h != pref_h) &&
       config.capabilities.resolutions.size() <
           deskmate::protocol::kMaxCapabilityItems) {
@@ -4054,6 +4278,9 @@ bool ClientEngine::run_lan_connection(
         decoder_ != nullptr ? decoder_->last_error() : std::string{};
     {
       std::lock_guard lock(mutex_);
+      if (work_mode_ != cur_wm) {
+        reset_readiness_state_locked();
+      }
       work_mode_ = cur_wm;
       work_mode_rejection_count_ = wm_rej;
       work_mode_ack_revision_ = wm_ack_rev;
@@ -4325,6 +4552,8 @@ ClientEngine::Snapshot ClientEngine::snapshot() const {
   }
   copy.surface =
       surface_attached_.load(std::memory_order_acquire) ? "attached" : "none";
+  copy.surface_generation =
+      surface_generation_.load(std::memory_order_acquire);
   copy.frames = frames_.load(std::memory_order_relaxed);
   copy.frames_received = frames_received_.load(std::memory_order_relaxed);
   copy.frames_dropped = frames_dropped_.load(std::memory_order_relaxed);

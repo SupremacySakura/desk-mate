@@ -875,6 +875,11 @@ void HostController::attach_lan_peer(deskmate::platform::AcceptedLanPeer peer) {
         store_.scale_percent_for(ch->device_id, ch->lan_fingerprint);
     ch->mirror_source_device_name =
         store_.mirror_source_for(ch->device_id, ch->lan_fingerprint);
+    ch->performance_preset_override =
+        store_.performance_preset_for(ch->device_id, ch->lan_fingerprint);
+    ch->priority_tier =
+        store_.priority_tier_for(ch->device_id, ch->lan_fingerprint);
+    apply_effective_performance_preset_locked(ch, false);
     ch->last_metric_time = std::chrono::steady_clock::now();
     ch->capture_diag.reset(static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(

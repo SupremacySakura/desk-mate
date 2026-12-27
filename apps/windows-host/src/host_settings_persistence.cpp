@@ -521,12 +521,12 @@ bool SettingsStore::load() {
   prefs_.idle_fps_policy_enabled =
       root.get_bool("idle_fps_policy_enabled", prefs_.idle_fps_policy_enabled);
   const auto idle_fps = root.get_i64("idle_fps", prefs_.idle_fps);
-  if (!prefs_.idle_fps_policy_enabled) {
-    prefs_.idle_fps = 0;
-  } else if (idle_fps < 0) {
-    prefs_.idle_fps = -1;
-  } else {
-    prefs_.idle_fps = std::clamp(static_cast<int>(idle_fps), 1, 120);
+  prefs_.idle_fps = normalize_idle_fps_value(prefs_.idle_fps_policy_enabled,
+                                             static_cast<int>(idle_fps));
+  if (const auto perf = normalize_performance_preset_id(
+          root.get_string("performance_preset", prefs_.performance_preset));
+      perf.has_value()) {
+    prefs_.performance_preset = *perf;
   }
   if (const auto pos =
           display_position_from_id(root.get_string("default_position", "right"));
@@ -663,6 +663,16 @@ bool SettingsStore::load() {
           static_cast<int>(item.get_i64("scale_percent", 0)));
       dev.mirror_source_device_name =
           item.get_string("mirror_source_device_name");
+      if (const auto* dev_perf = item.find("performance_preset");
+          dev_perf != nullptr && dev_perf->type == JsonValue::Type::String) {
+        dev.performance_preset =
+            normalize_performance_preset_id(dev_perf->str_val);
+      }
+      if (const auto dev_prio = normalize_priority_tier_id(
+              item.get_string("priority_tier", "auto"));
+          dev_prio.has_value()) {
+        dev.priority_tier = *dev_prio;
+      }
       prefs_.paired_devices.push_back(std::move(dev));
     }
   }
@@ -690,6 +700,8 @@ bool SettingsStore::save() const {
   out << "  \"idle_fps_policy_enabled\": "
       << (prefs_.idle_fps_policy_enabled ? "true" : "false") << ",\n";
   out << "  \"idle_fps\": " << prefs_.idle_fps << ",\n";
+  out << "  \"performance_preset\": \""
+      << json_escape(prefs_.performance_preset) << "\",\n";
   out << "  \"default_position\": \""
       << display_position_id(prefs_.default_position) << "\",\n";
   out << "  \"default_virtual_scale_percent\": "
@@ -812,7 +824,15 @@ bool SettingsStore::save() const {
         << display_scale_preset_id(d.scale_preset) << "\",\n";
     out << "      \"scale_percent\": " << d.scale_percent << ",\n";
     out << "      \"mirror_source_device_name\": \""
-        << json_escape(d.mirror_source_device_name) << "\"\n";
+        << json_escape(d.mirror_source_device_name) << "\",\n";
+    if (d.performance_preset.has_value()) {
+      out << "      \"performance_preset\": \""
+          << json_escape(*d.performance_preset) << "\",\n";
+    } else {
+      out << "      \"performance_preset\": null,\n";
+    }
+    out << "      \"priority_tier\": \"" << json_escape(d.priority_tier)
+        << "\"\n";
     out << "    }" << (i + 1 < prefs_.paired_devices.size() ? "," : "") << "\n";
   }
   out << "  ]\n}\n";

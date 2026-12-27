@@ -152,6 +152,12 @@ int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
                                  int32_t *enabled_out, int32_t *muted_out,
                                  int32_t *permission_denied_out,
                                  float *rms_out);
+/* Reads the latest SessionReadiness (0x1E) feedback and negotiated peer capability flags for link_id. Returns 1 if link exists. */
+int32_t dm_bridge_link_readiness_state(DMBridge *bridge, uint64_t link_id,
+                                       uint8_t *readiness_stage_out,
+                                       uint32_t *surface_generation_out,
+                                       uint16_t *peer_protocol_caps_out,
+                                       int32_t *peer_is_legacy_out);
 /* Immediately zeroes and deactivates the virtual microphone shared ring buffer. */
 void dm_bridge_silence_virtual_mic(DMBridge *bridge);
 /* Silences, closes the mapped virtual microphone shared ring, and clears any cached error. */

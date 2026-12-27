@@ -690,6 +690,203 @@ export function resolutionDisplayName(
 
 export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad' | 'drawing_tablet';
 
+export type ModeLaunchEntryId = WorkModeId | 'vibe_coding';
+
+export const MODE_ORDER_STORAGE_KEY_TABLET: string = 'deskMateModeOrderTablet';
+export const MODE_ORDER_STORAGE_KEY_PHONE: string = 'deskMateModeOrderPhone';
+export const PER_HOST_MODE_MEMORY_STORAGE_KEY: string = 'deskMatePerHostModeMemory';
+export const HUD_PRIMARY_ACTIONS_STORAGE_KEY: string = 'deskMateHudPrimaryActions';
+
+export const HARMONY_TABLET_DEFAULT_MODE_ORDER: Array<ModeLaunchEntryId> = [
+  'extend_display',
+  'mirror_display',
+  'drawing_tablet',
+  'keyboard_trackpad',
+  'vibe_coding'
+];
+
+export const HARMONY_PHONE_DEFAULT_MODE_ORDER: Array<ModeLaunchEntryId> = [
+  'keyboard_trackpad',
+  'vibe_coding',
+  'mirror_display',
+  'extend_display'
+];
+
+export function defaultHarmonyModeOrder(isPhone: boolean): Array<ModeLaunchEntryId> {
+  const src: Array<ModeLaunchEntryId> = isPhone
+    ? HARMONY_PHONE_DEFAULT_MODE_ORDER
+    : HARMONY_TABLET_DEFAULT_MODE_ORDER;
+  const out: Array<ModeLaunchEntryId> = [];
+  for (let i: number = 0; i < src.length; i++) {
+    out.push(src[i]);
+  }
+  return out;
+}
+
+export function isValidHarmonyModeEntry(id: string, isPhone: boolean): boolean {
+  if (id === 'extend_display' || id === 'mirror_display' || id === 'keyboard_trackpad' || id === 'vibe_coding') {
+    return true;
+  }
+  if (id === 'drawing_tablet') {
+    return !isPhone;
+  }
+  return false;
+}
+
+export function normalizeHarmonyModeOrder(raw: Array<string>, isPhone: boolean): Array<ModeLaunchEntryId> {
+  const defaults: Array<ModeLaunchEntryId> = defaultHarmonyModeOrder(isPhone);
+  const out: Array<ModeLaunchEntryId> = [];
+  for (let i: number = 0; i < raw.length; i++) {
+    const candidate: string = typeof raw[i] === 'string' ? raw[i].trim() : '';
+    if (!isValidHarmonyModeEntry(candidate, isPhone)) {
+      continue;
+    }
+    const typed: ModeLaunchEntryId = candidate as ModeLaunchEntryId;
+    if (out.indexOf(typed) < 0) {
+      out.push(typed);
+    }
+  }
+  for (let i: number = 0; i < defaults.length; i++) {
+    if (out.indexOf(defaults[i]) < 0) {
+      out.push(defaults[i]);
+    }
+  }
+  return out;
+}
+
+interface RawHarmonyModeOrderDto {
+  order?: Array<string>;
+}
+
+export function parseHarmonyModeOrderJson(rawJson: string, isPhone: boolean): Array<ModeLaunchEntryId> {
+  if (!rawJson || rawJson.trim().length === 0) {
+    return defaultHarmonyModeOrder(isPhone);
+  }
+  try {
+    const parsed: RawHarmonyModeOrderDto = JSON.parse(rawJson) as RawHarmonyModeOrderDto;
+    if (parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.order)) {
+      return normalizeHarmonyModeOrder(parsed.order, isPhone);
+    }
+  } catch (_err) {
+    // Fallback to default form-factor order.
+  }
+  return defaultHarmonyModeOrder(isPhone);
+}
+
+export function serializeHarmonyModeOrder(order: Array<ModeLaunchEntryId>): string {
+  return JSON.stringify({ order: order });
+}
+
+export function isHarmonyModeOrderCustomized(order: Array<ModeLaunchEntryId>, isPhone: boolean): boolean {
+  const defaults: Array<ModeLaunchEntryId> = defaultHarmonyModeOrder(isPhone);
+  if (order.length !== defaults.length) {
+    return true;
+  }
+  for (let i: number = 0; i < defaults.length; i++) {
+    if (order[i] !== defaults[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function moveHarmonyModeOrderItem(
+  order: Array<ModeLaunchEntryId>,
+  fromIndex: number,
+  toIndex: number
+): Array<ModeLaunchEntryId> {
+  if (fromIndex < 0 || fromIndex >= order.length || toIndex < 0 || toIndex >= order.length || fromIndex === toIndex) {
+    return order.slice();
+  }
+  const next: Array<ModeLaunchEntryId> = order.slice();
+  const moved: ModeLaunchEntryId = next[fromIndex];
+  next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function harmonyModeLaunchTitle(entryId: string): string {
+  if (entryId === 'extend_display') {
+    return '扩展副屏';
+  }
+  if (entryId === 'mirror_display') {
+    return '镜像主屏';
+  }
+  if (entryId === 'drawing_tablet') {
+    return '数位板';
+  }
+  if (entryId === 'keyboard_trackpad') {
+    return '键盘与触控板';
+  }
+  if (entryId === 'vibe_coding') {
+    return 'Vibe Coding';
+  }
+  return '';
+}
+
+export interface PerHostModeMemoryRecord {
+  hostId: string;
+  modeId: string;
+}
+
+export function parsePerHostModeMemoryJson(rawJson: string): Array<PerHostModeMemoryRecord> {
+  if (!rawJson || rawJson.trim().length === 0) {
+    return [];
+  }
+  try {
+    const parsed: Object = JSON.parse(rawJson) as Object;
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const items: Array<PerHostModeMemoryRecord> = parsed as Array<PerHostModeMemoryRecord>;
+    const out: Array<PerHostModeMemoryRecord> = [];
+    for (let i: number = 0; i < items.length; i++) {
+      const entry: PerHostModeMemoryRecord = items[i];
+      if (entry === null || entry === undefined) {
+        continue;
+      }
+      const hostId: string = typeof entry.hostId === 'string' ? entry.hostId.trim() : '';
+      const modeId: string = typeof entry.modeId === 'string' ? entry.modeId.trim() : '';
+      if (hostId.length > 0 && modeId.length > 0 && isValidHarmonyModeEntry(modeId, false)) {
+        out.push({ hostId: hostId, modeId: modeId });
+      }
+    }
+    return out;
+  } catch (_err) {
+    return [];
+  }
+}
+
+export function lookupPerHostLastMode(rawJson: string, hostId: string, isPhone: boolean): string {
+  const key: string = hostId.trim();
+  if (key.length === 0) {
+    return '';
+  }
+  const records: Array<PerHostModeMemoryRecord> = parsePerHostModeMemoryJson(rawJson);
+  for (let i: number = 0; i < records.length; i++) {
+    if (records[i].hostId === key) {
+      return isValidHarmonyModeEntry(records[i].modeId, isPhone) ? records[i].modeId : '';
+    }
+  }
+  return '';
+}
+
+export function upsertPerHostLastModeJson(rawJson: string, hostId: string, modeId: string): string {
+  const key: string = hostId.trim();
+  const mode: string = modeId.trim();
+  if (key.length === 0 || !isValidHarmonyModeEntry(mode, false)) {
+    return rawJson;
+  }
+  const records: Array<PerHostModeMemoryRecord> = parsePerHostModeMemoryJson(rawJson);
+  const next: Array<PerHostModeMemoryRecord> = [{ hostId: key, modeId: mode }];
+  for (let i: number = 0; i < records.length && next.length < 24; i++) {
+    if (records[i].hostId !== key) {
+      next.push(records[i]);
+    }
+  }
+  return JSON.stringify(next);
+}
+
 export interface WorkModeItem {
   id: WorkModeId;
   title: string;

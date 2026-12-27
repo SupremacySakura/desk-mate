@@ -487,6 +487,12 @@ extension AppController {
             let lanDiagKeyEpoch = linkSnap?.lanDiagKeyEpoch ?? 0
             let nowUptime = ProcessInfo.processInfo.systemUptime
             let capStats = channel.capture?.statsSnapshot()
+            updateChannelStageMetrics(
+                for: channel,
+                snap: linkSnap,
+                capStats: capStats,
+                nowUptime: nowUptime
+            )
             let idlePacingEnabled = (idleFrameRatePolicy != .off)
             let hasRecentIdleFrame = PerformanceSampleRingBuffer.hasRecentIdleOutput(
                 lastEncodedOutputUptime: capStats?.lastEncodedOutputUptime ?? 0,
@@ -506,6 +512,17 @@ extension AppController {
                 hasRecentIdleFrame: hasRecentIdleFrame,
                 hasActiveAnomaly: hasActiveAnomaly
             )
+            let hasMeasuredCapture = (channel.capture != nil && channel.lastPerfSampleUptime > 0)
+            let measuredSendFps: Double? = {
+                guard let elapsedNs = linkSnap?.sendWindowElapsedNs, elapsedNs > 0 else {
+                    return nil
+                }
+                return Double(linkSnap?.sendWindowFrames ?? 0) * 1_000_000_000.0 / Double(elapsedNs)
+            }()
+            let measuredEncodeMs: Double? = {
+                guard let avg = capStats?.encodeAvgMs, avg > 0 else { return nil }
+                return avg
+            }()
             return ActiveDisplaySessionState(
                 linkID: channel.linkID,
                 deviceID: channel.deviceID,
@@ -547,7 +564,20 @@ extension AppController {
                 lanDiagKeyEpoch: lanDiagKeyEpoch,
                 isIdleStatic: isIdleStatic,
                 hasActiveAnomaly: hasActiveAnomaly,
-                error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError)
+                error: channel.captureError ?? (channel.bridgeError.isEmpty ? nil : channel.bridgeError),
+                performancePreset: effectivePerformancePreset(for: channel.deviceID).rawValue,
+                priorityTier: priorityTier(for: channel.deviceID).rawValue,
+                captureNewFps: hasMeasuredCapture ? channel.lastPerfCaptureFps : nil,
+                captureIdleRepeatFps: hasMeasuredCapture ? channel.lastPerfIdleFps : nil,
+                encodeFps: hasMeasuredCapture ? channel.lastPerfEncodeFps : nil,
+                sendFps: measuredSendFps,
+                encodeMs: measuredEncodeMs,
+                sendQueueDepth: linkSnap?.pendingVideoFrames,
+                isIdlePaced: capStats?.isIdlePaced ?? false,
+                peerProtocolCaps: linkSnap?.peerProtocolCaps ?? 0,
+                peerIsLegacy: linkSnap?.peerIsLegacy ?? false,
+                readinessStage: linkSnap?.readinessStage ?? 0,
+                surfaceGeneration: linkSnap?.surfaceGeneration ?? 0
             )
         }
 
@@ -1560,6 +1590,7 @@ extension AppController {
                               bounds.origin.x, bounds.origin.y, bounds.width, bounds.height)
                     }
                     _ = channel.inputEngine.process(DMInputEventValue(event), displayBounds: bounds)
+                    channel.capture?.notifyActivity()
                     syncMomentumTimer()
                 }
             } else {

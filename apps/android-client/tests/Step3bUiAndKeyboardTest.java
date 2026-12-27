@@ -199,7 +199,7 @@ public final class Step3bUiAndKeyboardTest {
         final String hud = readSource(base + "DisplayHudController.java");
         check(hud.contains("R.drawable.ic_quiet_keyboard"),
             "DisplayHudController uses ic_quiet_keyboard for floating keyboard button");
-        check(hud.contains("性能显示") && hud.contains("隐藏性能"),
+        check((hud.contains("性能显示") || hud.contains("显示性能胶囊")) && hud.contains("隐藏性能"),
             "DisplayHudController has telemetry toggle pill");
         check(hud.contains("Wi-Fi UDP") && hud.contains("Wi-Fi TCP") && hud.contains("Wi-Fi 连接中"),
             "DisplayHudController shows wireless transport labels");

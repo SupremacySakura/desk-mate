@@ -146,16 +146,60 @@ int resolve_advertised_refresh_hz(bool explicit_fallback,
   return 144;
 }
 
-double resolve_idle_keepalive_hz(double effective_hz, bool enabled,
-                                 int idle_fps) noexcept {
+int normalize_idle_fps_value(bool enabled, int idle_fps) noexcept {
   if (!enabled) {
+    return kIdleFpsModeOff;
+  }
+  if (idle_fps == kIdleFpsModeAuto) {
+    return kIdleFpsModeAuto;
+  }
+  if (idle_fps < 0) {
+    return kIdleFpsModeMatchTarget;
+  }
+  return std::clamp(idle_fps, 1, 120);
+}
+
+const char* idle_fps_policy_mode_id(bool enabled, int idle_fps) noexcept {
+  if (!enabled || idle_fps == kIdleFpsModeOff) {
+    return "off";
+  }
+  if (idle_fps == kIdleFpsModeAuto) {
+    return "auto";
+  }
+  if (idle_fps < 0) {
+    return "match_target";
+  }
+  return "fixed";
+}
+
+double resolve_smart_idle_keepalive_hz(double effective_hz, bool enabled,
+                                       int idle_fps,
+                                       std::int64_t idle_elapsed_us) noexcept {
+  if (!enabled || idle_fps == kIdleFpsModeOff) {
     return 0.0;
   }
   const double active_hz = std::clamp(effective_hz, 1.0, 240.0);
+  if (idle_fps == kIdleFpsModeAuto) {
+    if (idle_elapsed_us < 1'000'000LL) {
+      return active_hz;
+    }
+    if (idle_elapsed_us < 5'000'000LL) {
+      return std::min(active_hz, 30.0);
+    }
+    if (idle_elapsed_us < 30'000'000LL) {
+      return std::min(active_hz, 10.0);
+    }
+    return std::min(active_hz, 2.0);
+  }
   return idle_fps < 0
              ? active_hz
              : std::min(active_hz,
                         static_cast<double>(std::clamp(idle_fps, 1, 120)));
+}
+
+double resolve_idle_keepalive_hz(double effective_hz, bool enabled,
+                                 int idle_fps) noexcept {
+  return resolve_smart_idle_keepalive_hz(effective_hz, enabled, idle_fps, 0);
 }
 
 std::uint32_t compute_idle_acquire_wait_ms(std::int64_t now_us,

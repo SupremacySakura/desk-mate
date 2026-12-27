@@ -5,6 +5,7 @@
 #include "deskmate/platform/lan_host_service.hpp"
 #include "deskmate/protocol.hpp"
 #include "deskmate/session_types.hpp"
+#include "deskmate/windows/capture_encoder.hpp"
 #include "deskmate/windows/display_topology.hpp"
 #include "deskmate/windows/host_state.hpp"
 #include "deskmate/windows/input_injector.hpp"
@@ -249,6 +250,19 @@ std::string serialize_host_ui_state_json(
         out += "\"lan_target_bitrate_kbps\":" + std::to_string(ch.lan_target_bitrate_kbps) + ",";
         out += "\"is_idle_static\":" + json_bool(ch.is_idle_static) + ",";
         out += "\"has_active_anomaly\":" + json_bool(ch.has_active_anomaly) + ",";
+        out += "\"performance_preset\":" + json_string(ch.performance_preset) + ",";
+        out += "\"priority_tier\":" + json_string(ch.priority_tier) + ",";
+        out += "\"capture_new_fps\":" + (ch.capture_new_fps.has_value() ? json_double(*ch.capture_new_fps) : "null") + ",";
+        out += "\"capture_idle_repeat_fps\":" + (ch.capture_idle_repeat_fps.has_value() ? json_double(*ch.capture_idle_repeat_fps) : "null") + ",";
+        out += "\"encode_fps\":" + (ch.encode_fps.has_value() ? json_double(*ch.encode_fps) : "null") + ",";
+        out += "\"send_fps\":" + (ch.send_fps.has_value() ? json_double(*ch.send_fps) : "null") + ",";
+        out += "\"encode_ms\":" + (ch.encode_ms.has_value() ? json_double(*ch.encode_ms) : "null") + ",";
+        out += "\"send_queue_depth\":" + (ch.send_queue_depth.has_value() ? std::to_string(*ch.send_queue_depth) : "null") + ",";
+        out += "\"is_idle_paced\":" + json_bool(ch.is_idle_paced) + ",";
+        out += "\"peer_protocol_caps\":" + std::to_string(ch.peer_protocol_caps) + ",";
+        out += "\"peer_is_legacy\":" + json_bool(ch.peer_is_legacy) + ",";
+        out += "\"readiness_stage\":" + std::to_string(ch.readiness_stage) + ",";
+        out += "\"surface_generation\":" + std::to_string(ch.surface_generation) + ",";
         out += "\"error\":" + json_string(ch.error);
         out += "}";
     }
@@ -417,7 +431,11 @@ std::string serialize_host_ui_state_json(
     out += "\"negotiated_refresh_label\":" + json_string(s.negotiated_refresh_label) + ",";
     out += "\"idle_fps_policy\":{\"enabled\":" + json_bool(s.idle_fps_policy_enabled) +
            ",\"idle_fps\":" + std::to_string(s.idle_fps) + ",\"active_fps\":" +
-           std::to_string(s.negotiated_refresh_hz > 0 ? s.negotiated_refresh_hz : 60) + "},";
+           std::to_string(s.negotiated_refresh_hz > 0 ? s.negotiated_refresh_hz : 60) +
+           ",\"mode\":" +
+           json_string(deskmate::windows::idle_fps_policy_mode_id(
+               s.idle_fps_policy_enabled, s.idle_fps)) +
+           "},";
     out += "\"touch_input_mode\":" + json_string(touch_id ? touch_id : "compatible") + ",";
     out += "\"multi_finger_gesture_mode\":" + json_string(gesture_id ? gesture_id : "three_or_four") + ",";
     out += "\"game_touch_multi_finger_gestures\":" + json_bool(s.game_touch_multi_finger_gestures) + ",";
@@ -564,6 +582,20 @@ std::string serialize_host_ui_state_json(
     out += "\"legacy_file_count\":" + std::to_string(s.update.legacy_file_count) + ",";
     out += "\"legacy_total_bytes\":" + std::to_string(s.update.legacy_total_bytes) + ",";
     out += "\"legacy_cleanup_message\":" + json_string(s.update.legacy_cleanup_message);
+    out += "},";
+
+    // power_thermal (real Win32 GetSystemPowerStatus; thermal honestly unknown)
+    out += "\"power_thermal\":{";
+    out += "\"battery_percent\":" +
+           (s.battery_percent.has_value()
+                ? std::to_string(static_cast<unsigned>(*s.battery_percent))
+                : "null") +
+           ",";
+    out += "\"is_charging\":" +
+           (s.is_charging.has_value() ? json_bool(*s.is_charging) : "null") +
+           ",";
+    out += "\"thermal_pressure\":" +
+           json_string(s.thermal_pressure.empty() ? "unknown" : s.thermal_pressure);
     out += "},";
 
     // diagnostics & recent_logs

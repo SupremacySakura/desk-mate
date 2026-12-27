@@ -661,6 +661,34 @@ int32_t dm_bridge_link_mic_state(DMBridge *bridge, uint64_t link_id,
   return 1;
 }
 
+int32_t dm_bridge_link_readiness_state(DMBridge *bridge, uint64_t link_id,
+                                       uint8_t *readiness_stage_out,
+                                       uint32_t *surface_generation_out,
+                                       uint16_t *peer_protocol_caps_out,
+                                       int32_t *peer_is_legacy_out) {
+  auto link = find_link(bridge, link_id);
+  if (link == nullptr) {
+    return 0;
+  }
+  if (readiness_stage_out != nullptr) {
+    *readiness_stage_out =
+        link->cached_readiness_stage.load(std::memory_order_relaxed);
+  }
+  if (surface_generation_out != nullptr) {
+    *surface_generation_out =
+        link->cached_surface_generation.load(std::memory_order_relaxed);
+  }
+  if (peer_protocol_caps_out != nullptr) {
+    *peer_protocol_caps_out =
+        link->cached_peer_protocol_caps.load(std::memory_order_relaxed);
+  }
+  if (peer_is_legacy_out != nullptr) {
+    *peer_is_legacy_out =
+        link->cached_peer_is_legacy.load(std::memory_order_relaxed) ? 1 : 0;
+  }
+  return 1;
+}
+
 void dm_bridge_silence_virtual_mic(DMBridge *bridge) {
   if (bridge == nullptr) {
     return;
@@ -2170,6 +2198,22 @@ char *dm_bridge_snapshot(DMBridge *bridge) {
                << ",\"writeTimeoutBytes\":"
                << link->perf_write_timeout_bytes.load()
                << ",\"pendingVideoBytes\":" << link->pending_video_bytes.load()
+               << ",\"pendingVideoFrames\":"
+               << [&link] {
+                    std::lock_guard video_lock(link->video_mutex);
+                    return static_cast<std::uint32_t>(link->video_queue.size());
+                  }()
+               << ",\"readinessStage\":"
+               << static_cast<unsigned>(
+                      link->cached_readiness_stage.load(std::memory_order_relaxed))
+               << ",\"surfaceGeneration\":"
+               << link->cached_surface_generation.load(std::memory_order_relaxed)
+               << ",\"peerProtocolCaps\":"
+               << link->cached_peer_protocol_caps.load(std::memory_order_relaxed)
+               << ",\"peerIsLegacy\":"
+               << (link->cached_peer_is_legacy.load(std::memory_order_relaxed)
+                       ? "true"
+                       : "false")
                << ",\"inputEvents\":" << inputs
                << ",\"reconnects\":" << reconn << ",\"rxBytes\":" << rx
                << ",\"txBytes\":" << tx << ",\"bulkErrors\":" << bulk_err

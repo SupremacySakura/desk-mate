@@ -385,6 +385,11 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     on_failure_ = std::move(on_failure);
     encoded_frames_.store(0, std::memory_order_relaxed);
     received_frames_.store(0, std::memory_order_relaxed);
+    idle_repeat_frames_.store(0, std::memory_order_relaxed);
+    is_idle_paced_.store(false, std::memory_order_relaxed);
+    last_encode_us_.store(-1, std::memory_order_relaxed);
+    last_activity_us_.store(static_cast<std::int64_t>(current_time_us()),
+                            std::memory_order_relaxed);
     dropped_frames_.store(0, std::memory_order_relaxed);
     pool_forced_reuse_.store(0, std::memory_order_relaxed);
     usb_cong_skips_.store(0, std::memory_order_relaxed);
@@ -456,6 +461,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     last_rendered_slot_ = -1;
     encode_pts_index_ = 0;
     submitted_timestamps_us_.clear();
+    submitted_start_us_.clear();
     last_emitted_timestamp_us_ = 0;
     need_input_count_.store(0, std::memory_order_release);
     prev_cursor_patch_rect_ = {};
@@ -621,15 +627,29 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   void request_keyframe() override {
     force_keyframe_.store(true, std::memory_order_release);
+    last_activity_us_.store(static_cast<std::int64_t>(current_time_us()),
+                            std::memory_order_release);
+    is_idle_paced_.store(false, std::memory_order_release);
+    signal_work();
+  }
+
+  void notify_activity() override {
+    last_activity_us_.store(static_cast<std::int64_t>(current_time_us()),
+                            std::memory_order_release);
+    is_idle_paced_.store(false, std::memory_order_release);
     signal_work();
   }
 
   void set_idle_fps_policy(bool enabled, int idle_fps) override {
+    const int normalized = normalize_idle_fps_value(enabled, idle_fps);
     idle_fps_policy_enabled_.store(enabled, std::memory_order_release);
-    idle_fps_.store(!enabled
-                        ? 0
-                        : (idle_fps < 0 ? -1 : std::clamp(idle_fps, 1, 120)),
-                    std::memory_order_release);
+    idle_fps_.store(normalized, std::memory_order_release);
+    if (normalized != kIdleFpsModeAuto) {
+      is_idle_paced_.store(false, std::memory_order_release);
+    } else {
+      last_activity_us_.store(static_cast<std::int64_t>(current_time_us()),
+                              std::memory_order_release);
+    }
     signal_work();
   }
 
@@ -747,6 +767,23 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
   [[nodiscard]] std::uint64_t received_frame_count() const override {
     return received_frames_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t new_captured_frame_count() const override {
+    return received_frames_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t idle_repeat_frame_count() const override {
+    return idle_repeat_frames_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] double last_encode_duration_ms() const override {
+    const std::int64_t us = last_encode_us_.load(std::memory_order_relaxed);
+    return us >= 0 ? (static_cast<double>(us) / 1000.0) : -1.0;
+  }
+
+  [[nodiscard]] bool is_idle_paced() const override {
+    return is_idle_paced_.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] std::uint64_t duplication_attempt_count() const override {
@@ -2227,6 +2264,7 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     need_input_count_.store(0, std::memory_order_release);
     encode_pts_index_ = 0;
     submitted_timestamps_us_.clear();
+    submitted_start_us_.clear();
     awaiting_forced_idr_ = false;
     forced_idr_submitted_at_ = {};
     return true;
@@ -2776,10 +2814,23 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
     auto submit_cached_frame_if_due = [&](std::uint64_t frame_now_us,
                                           std::int64_t frame_now_i64,
                                           bool immediate) {
-      const double idle_hz = resolve_idle_keepalive_hz(
-          effective_hz,
-          idle_fps_policy_enabled_.load(std::memory_order_acquire),
-          idle_fps_.load(std::memory_order_acquire));
+      const bool policy_enabled =
+          idle_fps_policy_enabled_.load(std::memory_order_acquire);
+      const int policy_idle_fps = idle_fps_.load(std::memory_order_acquire);
+      const std::int64_t last_act =
+          last_activity_us_.load(std::memory_order_acquire);
+      const std::int64_t idle_elapsed_us =
+          (last_act > 0 && frame_now_i64 >= last_act)
+              ? (frame_now_i64 - last_act)
+              : 0LL;
+      const double idle_hz = resolve_smart_idle_keepalive_hz(
+          effective_hz, policy_enabled, policy_idle_fps, idle_elapsed_us);
+      const bool smart_paced =
+          !immediate && policy_enabled &&
+          policy_idle_fps == kIdleFpsModeAuto &&
+          idle_elapsed_us >= 1'000'000LL &&
+          idle_hz > 0.0 && idle_hz < (effective_hz - 0.01);
+      is_idle_paced_.store(smart_paced, std::memory_order_release);
       if (!immediate &&
           (idle_hz <= 0.0 ||
            !is_capture_min_interval_satisfied(
@@ -2790,6 +2841,9 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
       const bool submitted = submit_cached_frame(frame_now_us);
       if (submitted) {
         last_idle_submit_us = frame_now_i64;
+        if (!immediate) {
+          idle_repeat_frames_.fetch_add(1, std::memory_order_relaxed);
+        }
       }
       if (!record_capture_submit_result(last_submit_us, frame_now_i64,
                                         submitted)) {
@@ -2957,6 +3011,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
           if (copied) {
             escalation_policy_.on_frame_received();
             received_frames_.fetch_add(1, std::memory_order_relaxed);
+            last_activity_us_.store(now_i64, std::memory_order_release);
+            is_idle_paced_.store(false, std::memory_order_release);
             record_first_capture_frame();
             if (!congested && (need_immediate || spacing_ok)) {
               if (record_capture_submit_result(
@@ -2975,6 +3031,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         }
         if (!wgc_.cursor_capture_enabled && poll_cursor_changed()) {
           cursor_dirty = true;
+          last_activity_us_.store(now_i64, std::memory_order_release);
+          is_idle_paced_.store(false, std::memory_order_release);
         }
         if (!congested && (need_immediate || spacing_ok)) {
           if (vp_frame_unencoded_ && has_valid_vp_input_) {
@@ -3020,6 +3078,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         if (!last_nv12_.empty() && !congested &&
             (need_immediate || spacing_ok)) {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
+          last_activity_us_.store(now_i64, std::memory_order_release);
+          is_idle_paced_.store(false, std::memory_order_release);
           (void)record_capture_submit_result(
               last_submit_us, now_i64, submit_nv12(last_nv12_, now_us));
         }
@@ -3152,6 +3212,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
         bool copied = false;
         if (SUCCEEDED(resource.As(&texture)) && texture != nullptr) {
           received_frames_.fetch_add(1, std::memory_order_relaxed);
+          last_activity_us_.store(now_i64, std::memory_order_release);
+          is_idle_paced_.store(false, std::memory_order_release);
           copied = copy_source_for_readback(texture.Get(), src_desc, used_gpu_vp);
         }
         // Release the DXGI frame immediately after the GPU CopyResource so DWM
@@ -3181,6 +3243,8 @@ class DxgiCaptureEncoder final : public CaptureEncoder {
 
       if (poll_cursor_changed()) {
         cursor_dirty = true;
+        last_activity_us_.store(now_i64, std::memory_order_release);
+        is_idle_paced_.store(false, std::memory_order_release);
       }
       if (!congested && (need_immediate || spacing_ok)) {
         if (vp_frame_unencoded_ && has_valid_vp_input_) {
@@ -6029,6 +6093,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     need_input_count_.store(0, std::memory_order_release);
     encode_pts_index_ = 0;
     submitted_timestamps_us_.clear();
+    submitted_start_us_.clear();
     awaiting_forced_idr_ = false;
     forced_idr_submitted_at_ = {};
     auto lifecycle = std::shared_ptr<MftEventLifecycle>(
@@ -6108,6 +6173,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
     consecutive_process_input_errors_ = 0;
     encode_pts_index_ = 0;
     submitted_timestamps_us_.clear();
+    submitted_start_us_.clear();
     reset_slot_bookkeeping();
     {
       std::lock_guard lock(pool_mutex_);
@@ -6495,6 +6561,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
                                 dur_100ns);
     (void)sample->SetSampleDuration(dur_100ns);
 
+    const std::uint64_t process_input_start_us = current_time_us();
     const HRESULT hr = encoder_->ProcessInput(0, sample, 0);
     if (FAILED(hr)) {
       last_encode_error_ = "ProcessInput failed: " + hex_hr(hr);
@@ -6545,6 +6612,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       submitted_timestamps_us_.pop_front();
     }
     submitted_timestamps_us_.push_back(timestamp_us);
+    if (submitted_start_us_.size() >= 32U) {
+      submitted_start_us_.pop_front();
+    }
+    submitted_start_us_.push_back(process_input_start_us);
     if (is_async_mft_.load(std::memory_order_acquire)) {
       commit_inflight_slot(pool_slot);
     } else if (pool_slot >= 0) {
@@ -6692,6 +6763,16 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
       } else if (out_timestamp_us == 0) {
         out_timestamp_us = current_time_us();
       }
+      const std::uint64_t emit_wall_us = current_time_us();
+      if (!submitted_start_us_.empty()) {
+        const std::uint64_t submit_start_us = submitted_start_us_.front();
+        submitted_start_us_.pop_front();
+        if (emit_wall_us >= submit_start_us) {
+          last_encode_us_.store(
+              static_cast<std::int64_t>(emit_wall_us - submit_start_us),
+              std::memory_order_relaxed);
+        }
+      }
       if (out_timestamp_us <= last_emitted_timestamp_us_) {
         out_timestamp_us = last_emitted_timestamp_us_ + 1U;
       }
@@ -6764,6 +6845,10 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::uint32_t last_applied_dynamic_bitrate_kbps_{0};
   std::atomic<std::uint64_t> encoded_frames_{0};
   std::atomic<std::uint64_t> received_frames_{0};
+  std::atomic<std::uint64_t> idle_repeat_frames_{0};
+  std::atomic<bool> is_idle_paced_{false};
+  std::atomic<std::int64_t> last_encode_us_{-1};
+  std::atomic<std::int64_t> last_activity_us_{0};
   std::atomic<std::uint64_t> dropped_frames_{0};
   std::atomic<std::uint64_t> keyframe_count_{0};
   std::atomic<std::uint64_t> pool_forced_reuse_{0};
@@ -6840,6 +6925,7 @@ float2 p010_uv_ps(VSOut i) : SV_Target {
   std::chrono::steady_clock::time_point first_submit_time_{};
   std::uint64_t encode_pts_index_{0};
   std::deque<std::uint64_t> submitted_timestamps_us_;
+  std::deque<std::uint64_t> submitted_start_us_;
   std::uint64_t last_emitted_timestamp_us_{0};
   mutable std::mutex name_mutex_;
   std::string encoder_name_;

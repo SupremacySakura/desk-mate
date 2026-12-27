@@ -2,7 +2,8 @@ use crate::main_window::BackendCommandCallback;
 use deskmate_app::snapshot::SnapshotPhysicalDisplay;
 use deskmate_app::{
     is_video_work_mode, work_mode_descriptor, AppState, CapabilityState, DeviceCard,
-    DisplayPosition, DisplayScalePreset, FeatureKind, FocusReleaseReason, WORK_MODE_ORDER,
+    DevicePriorityTier, DisplayPosition, DisplayScalePreset, FeatureKind, FocusReleaseReason,
+    PerformancePreferencePreset, PreferenceSource, WORK_MODE_ORDER,
 };
 use deskmate_ui_kit::{glyph, mono_font_family, platform_glyph, Palette, Radii};
 use gpui::{div, prelude::*, px, App, Entity, FontWeight, MouseButton, SharedString, Window};
@@ -107,6 +108,8 @@ pub fn estimate_context_menu_height(
             h += 54.0; // 连接方式 segmented
         }
         h += 54.0; // 音频 segmented
+        h += 54.0; // 调度优先级 segmented (T35)
+        h += 80.0; // 性能偏好（单设备） segmented (T25/T20)
         if device.hi_dpi_capable && device.work_mode == 1 {
             h += 54.0; // 画面缩放 segmented
         }
@@ -482,8 +485,20 @@ pub fn render_device_context_menu(
                             let st = st_tr.clone();
                             let id = id_tr.clone();
                             let c = Rc::clone(&cmd_tr);
+                            let from_kind = device.transport_kind.clone();
+                            let mode_for_tx = device.work_mode;
                             let kind = opt.kind.clone();
-                            let label = opt.label.clone();
+                            let (canonical_label, impact_summary) =
+                                AppState::plan_transport_switch_hint(
+                                    &from_kind,
+                                    &kind,
+                                    mode_for_tx,
+                                );
+                            let label = if opt.label.is_empty() {
+                                canonical_label.to_string()
+                            } else {
+                                opt.label.clone()
+                            };
                             seg_pill(
                                 p,
                                 format!("ctx-tr-{kind}"),
@@ -509,8 +524,9 @@ pub fn render_device_context_menu(
                                                 }
                                             }
                                         }
-                                        s.toast_message =
-                                            Some(format!("正在切换连接方式为「{label}」"));
+                                        s.toast_message = Some(format!(
+                                            "正在切换为「{canonical_label}」：{impact_summary}"
+                                        ));
                                         s.context_menu_device_id = None;
                                         cx.notify();
                                     });
@@ -565,6 +581,161 @@ pub fn render_device_context_menu(
                     }),
                 ],
             ))
+            // T35: Per-device scheduling priority tier
+            .child({
+                let cur_tier = state.device_priority_tier(&device.id);
+                let st_prio = state_entity.clone();
+                let id_prio = dev_id.clone();
+                let cmd_prio = Rc::clone(&on_exec_command);
+                seg_section(
+                    p,
+                    "调度优先级",
+                    [
+                        (DevicePriorityTier::Auto, "自动"),
+                        (DevicePriorityTier::Prioritized, "优先"),
+                        (DevicePriorityTier::Background, "后台"),
+                    ]
+                    .into_iter()
+                    .map(|(tier, label)| {
+                        let st = st_prio.clone();
+                        let id = id_prio.clone();
+                        let c = Rc::clone(&cmd_prio);
+                        let wire = AppState::priority_tier_wire_id(tier);
+                        let lid_json = link_id
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "null".to_string());
+                        seg_pill(
+                            p,
+                            format!("ctx-prio-{wire}"),
+                            label,
+                            cur_tier == tier,
+                            move |_, cx| {
+                                c(
+                                    "session.set_priority_tier",
+                                    &format!(
+                                        r#"{{"device_id":"{id}","link_id":{lid_json},"priority":"{wire}"}}"#
+                                    ),
+                                );
+                                st.update(cx, |s, cx| {
+                                    s.set_device_priority_tier(&id, tier);
+                                    s.toast_message =
+                                        Some(format!("已将设备调度优先级设为「{label}」"));
+                                    s.context_menu_device_id = None;
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })
+                    .collect(),
+                )
+            })
+            // T25 + T20: Per-device performance preset override & reset to global
+            .child({
+                let resolved = state.resolve_device_performance_preset(&device.id);
+                let is_override = resolved.source == PreferenceSource::DeviceOverride;
+                let active_override = is_override.then_some(resolved.preferred_value);
+                let st_pr = state_entity.clone();
+                let id_pr = dev_id.clone();
+                let cmd_pr = Rc::clone(&on_exec_command);
+                let lid_json = link_id
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string());
+                let row1 = vec![
+                    (None, "跟随全局"),
+                    (Some(PerformancePreferencePreset::SmartBalanced), "智能均衡"),
+                    (Some(PerformancePreferencePreset::TextOffice), "文字办公"),
+                ];
+                let row2 = vec![
+                    (Some(PerformancePreferencePreset::LowLatency), "低延迟"),
+                    (Some(PerformancePreferencePreset::HighQuality), "高画质"),
+                    (Some(PerformancePreferencePreset::PowerSaver), "节能"),
+                ];
+                let make_pill = |opt: Option<PerformancePreferencePreset>, label: &'static str| {
+                    let st = st_pr.clone();
+                    let id = id_pr.clone();
+                    let c = Rc::clone(&cmd_pr);
+                    let lid_s = lid_json.clone();
+                    let active = active_override == opt;
+                    let pill_id = match opt {
+                        None => "ctx-dev-preset-global".to_string(),
+                        Some(pr) => format!(
+                            "ctx-dev-preset-{}",
+                            AppState::performance_preset_wire_id(pr)
+                        ),
+                    };
+                    seg_pill(p, pill_id, label, active, move |_, cx| {
+                        let preset_json = match opt {
+                            None => "null".to_string(),
+                            Some(pr) => {
+                                format!(r#""{}""#, AppState::performance_preset_wire_id(pr))
+                            }
+                        };
+                        c(
+                            "perf.set_device_preset",
+                            &format!(
+                                r#"{{"device_id":"{id}","link_id":{lid_s},"preset":{preset_json}}}"#
+                            ),
+                        );
+                        st.update(cx, |s, cx| {
+                            s.set_device_performance_preset(&id, opt);
+                            s.toast_message = Some(match opt {
+                                None => "已恢复跟随全局性能预设".to_string(),
+                                Some(pr) => {
+                                    format!("已为该设备单独设为「{}」", pr.label())
+                                }
+                            });
+                            s.context_menu_device_id = None;
+                            cx.notify();
+                        });
+                    })
+                };
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text3)
+                                    .child("性能偏好（单设备）"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(if is_override { p.accent_deep } else { p.text3 })
+                                    .child(resolved.source.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(p.well)
+                            .children(row1.into_iter().map(|(opt, lbl)| make_pill(opt, lbl))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(8.0))
+                            .bg(p.well)
+                            .children(row2.into_iter().map(|(opt, lbl)| make_pill(opt, lbl))),
+                    )
+            })
             .when(device.hi_dpi_capable && cur_mode == 1, |m| {
                 m.child(seg_section(
                     p,

@@ -31,6 +31,11 @@ struct BridgeLinkSnapshot: Decodable {
     let writeTimeouts: UInt64?
     let writeTimeoutBytes: UInt64?
     let pendingVideoBytes: UInt64?
+    let pendingVideoFrames: UInt32?
+    let readinessStage: UInt8?
+    let surfaceGeneration: UInt32?
+    let peerProtocolCaps: UInt16?
+    let peerIsLegacy: Bool?
     let inputEvents: UInt64
     let reconnects: UInt64
     let rxBytes: UInt64
@@ -309,6 +314,8 @@ final class DeviceChannel {
     var lastPerfCaptureFps: Double = 0
     var lastPerfEncodeFps: Double = 0
     var lastPerfIdleFps: Double = 0
+    var lastAppliedAllocatedBitrateKbps: Int = 0
+    var lastAppliedPresetQuality: StreamQualityPreset? = nil
     var liveFps: Int = 0
     var liveBitrateMbps: Double = 0.0
     var nextKeyframeRetry: Double = 0.0

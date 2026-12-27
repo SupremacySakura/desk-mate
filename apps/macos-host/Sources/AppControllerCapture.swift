@@ -915,6 +915,9 @@ extension AppController {
                 }
             }
             pipeline.requestKeyframe()
+            channel.lastAppliedAllocatedBitrateKbps = 0
+            channel.lastAppliedPresetQuality = nil
+            applyPerformanceAndPriorityAllocations()
             NSLog("DeskMate: [link %llu] capture started on display %u (%@) at %dx%d@%.2f %@ %@",
                   channel.linkID, displaySession.info.displayID, displaySession.info.summary,
                   captureWidth, captureHeight, captureFrameRate, captureCodec,

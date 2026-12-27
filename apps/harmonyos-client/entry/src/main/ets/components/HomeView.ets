@@ -15,8 +15,13 @@ import {
   SYSTEM_DARK_MODE_STORAGE_KEY
 } from '../deskmate/ThemeTokens';
 import {
+  defaultHarmonyModeOrder,
+  harmonyModeLaunchTitle,
   HostDeviceItem,
-  HostOsType
+  HostOsType,
+  isValidHarmonyModeEntry,
+  lookupPerHostLastMode,
+  ModeLaunchEntryId
 } from '../deskmate/UiModels';
 import { StudioGlyph } from './StudioGlyph';
 
@@ -24,6 +29,7 @@ export type ComputerCardState = 'online' | 'unpaired' | 'offline';
 
 export interface ComputerCardModel {
   id: string;
+  hostIdentityId?: string;
   name: string;
   os: HostOsType;
   channelTag: string;
@@ -256,6 +262,7 @@ export struct HomeView {
   @Prop @Watch('onCardInputsChanged') linkRttMs: number = -1;
   @Prop @Watch('onCardInputsChanged') lanRttMs: number = -1;
   @Prop @Watch('onCardInputsChanged') activeHostName: string = '桌伴电脑主机';
+  @Prop @Watch('onCardInputsChanged') activeHostIdentityId: string = '';
   @Prop @Watch('onCardInputsChanged') activeHostOs: HostOsType = 'desktop';
   @Prop @Watch('onCardInputsChanged') activeTransport: string = 'usb';
   @Prop @Watch('onCardInputsChanged') lanSessionActive: boolean = false;
@@ -269,6 +276,12 @@ export struct HomeView {
   @Prop @Watch('onCardInputsChanged') recentHosts: Array<HostDeviceItem> = [];
   @Prop @Watch('onPendingPairTokenChanged') pendingPairToken: number = 0;
   @Prop pendingPairCard: ComputerCardModel = EMPTY_COMPUTER_CARD;
+  @Prop modeOrder: Array<ModeLaunchEntryId> = [];
+  @Prop modeOrderCustomized: boolean = false;
+  @Prop perHostLastModeJson: string = '[]';
+  @Prop currentWorkMode: number = 1;
+  @Prop hostSupportsMirrorDisplay: boolean = true;
+  @Prop hostSupportsStylusPen: boolean = false;
 
   @StorageProp(APPEARANCE_MODE_STORAGE_KEY) private appearanceMode: string = 'system';
   @StorageProp(SYSTEM_DARK_MODE_STORAGE_KEY) private systemDark: boolean = false;
@@ -295,6 +308,7 @@ export struct HomeView {
   private componentAlive: boolean = true;
 
   @State private pickerCard: ComputerCardModel | undefined = undefined;
+  @State private modeReorderEditing: boolean = false;
 
   onOpenDiagnostics: (card?: ComputerCardModel) => void = () => {};
   onScanLanQr: () => void = () => {};
@@ -302,6 +316,9 @@ export struct HomeView {
   onRefreshAll: () => void = () => {};
   onOpenComputerModes: (card: ComputerCardModel) => void = () => {};
   onQuickLaunchComputer: (card: ComputerCardModel) => void = () => {};
+  onLaunchModeFromHome: (card: ComputerCardModel, entryId: ModeLaunchEntryId) => void = () => {};
+  onMoveModeOrder: (fromIndex: number, toIndex: number) => void = () => {};
+  onResetModeOrder: () => void = () => {};
   onConnectLanHost: (ip: string, port: number, pin: string, expectedFingerprint: string) => void = () => {};
   onProbeLanHost: (ip: string) => Promise<Array<DiscoveredLanHost>> = async (_ip: string): Promise<Array<DiscoveredLanHost>> => [];
   onReconnectUsb: () => void = () => {};
@@ -404,6 +421,9 @@ export struct HomeView {
 
       cards.push({
         id: isLan ? `active-lan:${this.lanFingerprint.length > 0 ? this.lanFingerprint : this.lanHostIp}` : 'active-usb',
+        hostIdentityId: this.activeHostIdentityId.length > 0
+          ? this.activeHostIdentityId
+          : (isLan ? `lan:${this.lanHostIp.length > 0 ? this.lanHostIp : 'host'}` : 'usb-host-primary'),
         name: this.activeHostName,
         os: this.activeHostOs,
         channelTag: isUsbIp ? 'USB 共享网络' : (isLan ? 'LAN' : 'USB'),
@@ -441,6 +461,7 @@ export struct HomeView {
       const isUsbIpHost: boolean = host.isUsbIp === true;
       cards.push({
         id: `lan:${host.fingerprint.length > 0 ? host.fingerprint : host.ip}`,
+        hostIdentityId: `lan:${host.fingerprint.length > 0 ? host.fingerprint : host.ip}`,
         name: host.hostName,
         os: this.normalizeOsFromTag(host.osTag),
         channelTag: isUsbIpHost ? 'USB 共享网络' : 'LAN',
@@ -497,6 +518,7 @@ export struct HomeView {
         isUsbRecent && matchesDisconnectedUsbHost && (this.disconnected || this.linkState === 'error');
       cards.push({
         id: `recent:${recent.id}`,
+        hostIdentityId: recent.id,
         name: recent.name,
         os: recent.os,
         channelTag: isUsbRecent ? 'USB' : 'LAN',
@@ -644,6 +666,502 @@ export struct HomeView {
     const fp: string = ip === this.addProbedIp ? this.addExpectedFingerprint.trim() : '';
     this.closeAddSheet();
     this.onConnectLanHost(ip, port, pin, fp);
+  }
+
+  private resolvedModeOrder(): Array<ModeLaunchEntryId> {
+    const src: Array<ModeLaunchEntryId> = this.modeOrder.length > 0
+      ? this.modeOrder
+      : defaultHarmonyModeOrder(this.isPhone);
+    const out: Array<ModeLaunchEntryId> = [];
+    for (let i: number = 0; i < src.length; i++) {
+      const id: ModeLaunchEntryId = src[i];
+      if (isValidHarmonyModeEntry(id, this.isPhone) && out.indexOf(id) < 0) {
+        out.push(id);
+      }
+    }
+    const defaults: Array<ModeLaunchEntryId> = defaultHarmonyModeOrder(this.isPhone);
+    for (let i: number = 0; i < defaults.length; i++) {
+      if (out.indexOf(defaults[i]) < 0) {
+        out.push(defaults[i]);
+      }
+    }
+    return out;
+  }
+
+  private stableHostIdForCard(card: ComputerCardModel): string {
+    if (card.hostIdentityId !== undefined && card.hostIdentityId.trim().length > 0) {
+      return card.hostIdentityId.trim();
+    }
+    if (card.isActiveSession && this.activeHostIdentityId.trim().length > 0) {
+      return this.activeHostIdentityId.trim();
+    }
+    return card.id;
+  }
+
+  private lastModeForCard(card: ComputerCardModel): string {
+    return lookupPerHostLastMode(this.perHostLastModeJson, this.stableHostIdForCard(card), this.isPhone);
+  }
+
+  private primaryContinueEntryForCard(card: ComputerCardModel): ModeLaunchEntryId {
+    const remembered: string = this.lastModeForCard(card);
+    if (remembered.length > 0 && isValidHarmonyModeEntry(remembered, this.isPhone)) {
+      return remembered as ModeLaunchEntryId;
+    }
+    return this.isPhone ? 'keyboard_trackpad' : 'extend_display';
+  }
+
+  private primaryContinueLabelForCard(card: ComputerCardModel): string {
+    const remembered: string = this.lastModeForCard(card);
+    if (remembered.length > 0 && isValidHarmonyModeEntry(remembered, this.isPhone)) {
+      return `继续上次：${harmonyModeLaunchTitle(remembered)}`;
+    }
+    return this.isPhone ? '进入：键盘与触控板' : '进入：扩展副屏';
+  }
+
+  private modeChipGlyph(entryId: ModeLaunchEntryId): string {
+    if (entryId === 'extend_display') {
+      return 'extend-mode';
+    }
+    if (entryId === 'mirror_display') {
+      return 'mirror-mode';
+    }
+    if (entryId === 'drawing_tablet') {
+      return 'pen';
+    }
+    if (entryId === 'keyboard_trackpad') {
+      return 'trackpad-mode';
+    }
+    return 'audio';
+  }
+
+  private modeChipSubtitle(entryId: ModeLaunchEntryId): string {
+    if (entryId === 'extend_display') {
+      return '第二块屏幕';
+    }
+    if (entryId === 'mirror_display') {
+      return '同步主屏';
+    }
+    if (entryId === 'drawing_tablet') {
+      return '压感手写';
+    }
+    if (entryId === 'keyboard_trackpad') {
+      return '操控电脑';
+    }
+    return '快捷入口';
+  }
+
+  private isModeChipAvailable(card: ComputerCardModel, entryId: ModeLaunchEntryId): boolean {
+    if (!card.isActiveSession) {
+      return true;
+    }
+    if (entryId === 'mirror_display') {
+      return this.hostSupportsMirrorDisplay;
+    }
+    if (entryId === 'drawing_tablet') {
+      return this.hostSupportsStylusPen;
+    }
+    return true;
+  }
+
+  private isModeChipRunning(card: ComputerCardModel, entryId: ModeLaunchEntryId): boolean {
+    if (!card.isActiveSession) {
+      return false;
+    }
+    if (entryId === 'extend_display') {
+      return this.currentWorkMode === 1 && this.frameReady;
+    }
+    if (entryId === 'mirror_display') {
+      return this.currentWorkMode === 3 && this.frameReady;
+    }
+    if (entryId === 'keyboard_trackpad') {
+      return this.currentWorkMode === 2;
+    }
+    if (entryId === 'drawing_tablet') {
+      return this.currentWorkMode === 4;
+    }
+    return false;
+  }
+
+  private primaryHeroCard(): ComputerCardModel | undefined {
+    for (let i: number = 0; i < this.cards.length; i++) {
+      if (this.cards[i].isActiveSession && this.cards[i].state === 'online' && this.cards[i].paired) {
+        return this.cards[i];
+      }
+    }
+    for (let i: number = 0; i < this.cards.length; i++) {
+      if (this.cards[i].state === 'online' && this.cards[i].paired) {
+        return this.cards[i];
+      }
+    }
+    return undefined;
+  }
+
+  private secondaryCards(hero: ComputerCardModel | undefined): Array<ComputerCardModel> {
+    if (hero === undefined) {
+      return this.cards;
+    }
+    const rest: Array<ComputerCardModel> = [];
+    for (let i: number = 0; i < this.cards.length; i++) {
+      if (this.cards[i].id !== hero.id || this.cards[i].channelTag !== hero.channelTag) {
+        rest.push(this.cards[i]);
+      }
+    }
+    return rest;
+  }
+
+  private modeChipRows(order: Array<ModeLaunchEntryId>): Array<Array<ModeLaunchEntryId>> {
+    const cols: number = this.compact ? 2 : 3;
+    const rows: Array<Array<ModeLaunchEntryId>> = [];
+    for (let i: number = 0; i < order.length; i += cols) {
+      rows.push(order.slice(i, i + cols));
+    }
+    return rows;
+  }
+
+  private indexOfModeEntry(order: Array<ModeLaunchEntryId>, entryId: ModeLaunchEntryId): number {
+    for (let i: number = 0; i < order.length; i++) {
+      if (order[i] === entryId) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  @Builder
+  private mergedModeChip(
+    card: ComputerCardModel,
+    entryId: ModeLaunchEntryId,
+    index: number,
+    total: number,
+    rememberedMode: string
+  ) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: this.modeChipGlyph(entryId),
+            glyphSize: 16,
+            color: entryId === 'vibe_coding'
+              ? '#FFFFFF'
+              : (this.isModeChipRunning(card, entryId) ? this.theme().onPrimary : this.theme().text),
+            strokeWidth: 1.85
+          })
+        }
+        .width(30)
+        .height(30)
+        .borderRadius(9)
+        .backgroundColor(entryId === 'vibe_coding'
+          ? '#4F46E5'
+          : (this.isModeChipRunning(card, entryId) ? this.theme().primary : this.theme().surface))
+        .flexShrink(0)
+
+        Column({ space: 1.5 }) {
+          Row({ space: 4 }) {
+            Text(harmonyModeLaunchTitle(entryId))
+              .fontSize(12.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.isModeChipAvailable(card, entryId) ? this.theme().text : this.theme().text3)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            if (rememberedMode === entryId) {
+              Row()
+                .width(6)
+                .height(6)
+                .borderRadius(3)
+                .backgroundColor(this.theme().primary)
+                .flexShrink(0)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text(this.isModeChipRunning(card, entryId)
+            ? '运行中'
+            : (this.isModeChipAvailable(card, entryId)
+              ? this.modeChipSubtitle(entryId)
+              : '需更新主机'))
+            .fontSize(10.5)
+            .fontColor(this.isModeChipRunning(card, entryId)
+              ? this.theme().onlineText
+              : (entryId === 'vibe_coding' ? this.theme().primaryDeep : this.theme().text3))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.modeReorderEditing) {
+        Row({ space: 6 }) {
+          Button({ type: ButtonType.Normal }) {
+            StudioGlyph({
+              name: 'chevron-up',
+              glyphSize: 12,
+              color: index > 0 ? this.theme().text : this.theme().text3
+            })
+          }
+          .layoutWeight(1)
+          .height(24)
+          .borderRadius(7)
+          .backgroundColor(this.theme().surface)
+          .enabled(index > 0)
+          .opacity(index > 0 ? 1 : 0.4)
+          .accessibilityText('前移')
+          .onClick(() => {
+            if (index > 0) {
+              this.onMoveModeOrder(index, index - 1);
+            }
+          })
+
+          Button({ type: ButtonType.Normal }) {
+            StudioGlyph({
+              name: 'chevron-down',
+              glyphSize: 12,
+              color: index < total - 1 ? this.theme().text : this.theme().text3
+            })
+          }
+          .layoutWeight(1)
+          .height(24)
+          .borderRadius(7)
+          .backgroundColor(this.theme().surface)
+          .enabled(index < total - 1)
+          .opacity(index < total - 1 ? 1 : 0.4)
+          .accessibilityText('后移')
+          .onClick(() => {
+            if (index < total - 1) {
+              this.onMoveModeOrder(index, index + 1);
+            }
+          })
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding({ left: 10, right: 10, top: 10, bottom: 10 })
+    .backgroundColor(this.isModeChipRunning(card, entryId) ? this.theme().primarySoft : this.theme().well)
+    .border({
+      width: this.isModeChipRunning(card, entryId) ? 1.2 : 0.8,
+      color: this.isModeChipRunning(card, entryId)
+        ? this.theme().primary
+        : (entryId === 'vibe_coding' ? '#334F46E5' : this.theme().border)
+    })
+    .borderRadius(12)
+    .opacity(this.isModeChipAvailable(card, entryId) ? 1 : 0.56)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+    .onClick(() => {
+      if (this.modeReorderEditing) {
+        return;
+      }
+      this.onLaunchModeFromHome(card, entryId);
+    })
+  }
+
+  @Builder
+  private mergedHeroComputerCard(card: ComputerCardModel) {
+    Column({ space: 13 }) {
+      // Top host summary row + named continue action
+      Row({ space: 13 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          StudioGlyph({
+            name: homeOsGlyphName(card.os),
+            glyphSize: 22,
+            color: homeOsGlyphColor(card.os, this.theme()),
+            strokeWidth: 1.8
+          })
+        }
+        .width(50)
+        .height(50)
+        .borderRadius(RADIUS_AVATAR)
+        .backgroundColor(this.theme().well)
+        .flexShrink(0)
+
+        Column({ space: 3 }) {
+          Text(card.name)
+            .fontSize(15.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Row({ space: 6 }) {
+            if (card.channelTag.length > 0) {
+              Text(card.channelTag)
+                .fontSize(10)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().primaryDeep)
+                .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                .backgroundColor(this.theme().primarySoft)
+                .borderRadius(5)
+                .flexShrink(0)
+            }
+            Text(card.addressText)
+              .fontSize(11.5)
+              .fontColor(this.theme().text2)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row({ space: 6 }) {
+            Row()
+              .width(7)
+              .height(7)
+              .borderRadius(4)
+              .backgroundColor(this.theme().online)
+            Text(card.statusText)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().onlineText)
+              .fontFeature('"tnum" 1')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        if (!this.compact) {
+          Button(this.primaryContinueLabelForCard(card), { type: ButtonType.Capsule })
+            .height(36)
+            .padding({ left: 14, right: 14 })
+            .fontSize(12.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(this.theme().onPrimary)
+            .backgroundColor(this.theme().primary)
+            .flexShrink(0)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            .onClick(() => this.onLaunchModeFromHome(card, this.primaryContinueEntryForCard(card)))
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.onOpenComputerModes(card))
+      .gesture(
+        LongPressGesture({ repeat: false, duration: 420 })
+          .onAction(() => {
+            this.pickerCard = card;
+          })
+      )
+
+      if (this.compact) {
+        Button(this.primaryContinueLabelForCard(card), { type: ButtonType.Capsule })
+          .width('100%')
+          .height(38)
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.theme().onPrimary)
+          .backgroundColor(this.theme().primary)
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.97 })
+          .onClick(() => this.onLaunchModeFromHome(card, this.primaryContinueEntryForCard(card)))
+      }
+
+      Divider().color(this.theme().divider).strokeWidth(0.8)
+
+      // Quick mode strip header
+      Row({ space: 8 }) {
+        Text('一键进入模式')
+          .fontSize(11.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.theme().text2)
+        if (this.lastModeForCard(card).length > 0) {
+          Text(`上次：${harmonyModeLaunchTitle(this.lastModeForCard(card))}`)
+            .fontSize(10.5)
+            .fontColor(this.theme().primaryDeep)
+            .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+            .backgroundColor(this.theme().primarySoft)
+            .borderRadius(999)
+        }
+        Blank()
+        if (this.modeReorderEditing || this.modeOrderCustomized) {
+          Button('恢复默认顺序', { type: ButtonType.Capsule })
+            .height(24)
+            .padding({ left: 8, right: 8 })
+            .fontSize(10.5)
+            .fontColor(this.theme().primaryDeep)
+            .backgroundColor(this.theme().primarySoft)
+            .onClick(() => this.onResetModeOrder())
+        }
+        Button(this.modeReorderEditing ? '完成' : '排序', { type: ButtonType.Capsule })
+          .height(24)
+          .padding({ left: 9, right: 9 })
+          .fontSize(10.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.modeReorderEditing ? this.theme().onPrimary : this.theme().text2)
+          .backgroundColor(this.modeReorderEditing ? this.theme().primary : this.theme().well)
+          .onClick(() => {
+            this.modeReorderEditing = !this.modeReorderEditing;
+          })
+        Button('全部', { type: ButtonType.Capsule })
+          .height(24)
+          .padding({ left: 9, right: 9 })
+          .fontSize(10.5)
+          .fontColor(this.theme().text2)
+          .backgroundColor(this.theme().well)
+          .onClick(() => this.onOpenComputerModes(card))
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      // Form-factor-ordered quick mode chips
+      Column({ space: 8 }) {
+        ForEach(
+          this.modeChipRows(this.resolvedModeOrder()),
+          (row: Array<ModeLaunchEntryId>, rowIndex: number) => {
+            Row({ space: 8 }) {
+              ForEach(
+                row,
+                (entryId: ModeLaunchEntryId) => {
+                  Column() {
+                    this.mergedModeChip(
+                      card,
+                      entryId,
+                      this.indexOfModeEntry(this.resolvedModeOrder(), entryId),
+                      this.resolvedModeOrder().length,
+                      this.lastModeForCard(card)
+                    )
+                  }
+                  .layoutWeight(1)
+                },
+                (entryId: ModeLaunchEntryId) =>
+                  `hero-mode:${card.id}:${entryId}:${this.indexOfModeEntry(this.resolvedModeOrder(), entryId)}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`
+              )
+              if (row.length < (this.compact ? 2 : 3)) {
+                ForEach(
+                  this.compact ? [0] : (row.length === 1 ? [0, 1] : [0]),
+                  (spacerIdx: number) => {
+                    Column().layoutWeight(1)
+                  },
+                  (spacerIdx: number) => `spacer:${rowIndex}:${spacerIdx}`
+                )
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+          },
+          (row: Array<ModeLaunchEntryId>, rowIndex: number) =>
+            `hero-row:${rowIndex}:${this.compact ? 2 : 3}:${row.join('|')}:${this.modeReorderEditing ? 1 : 0}:${this.currentWorkMode}:${this.frameReady ? 1 : 0}:${this.lastModeForCard(card)}:${this.themeKey()}`
+        )
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor(this.theme().card)
+    .border({
+      width: card.isActiveSession ? 1.5 : 1,
+      color: card.isActiveSession ? this.theme().primary : this.theme().border
+    })
+    .borderRadius(RADIUS_CARD)
   }
 
   private handleCardTap(card: ComputerCardModel): void {
@@ -1121,41 +1639,58 @@ export struct HomeView {
         if (this.cards.length === 0) {
           this.emptyStateCard()
         } else {
-          Column({ space: this.compact ? 11 : 12 }) {
-            ForEach(
-              this.cardRowsList,
-              (row: Array<ComputerCardModel>, _rowIndex: number) => {
-                Row({ space: 12 }) {
-                  ForEach(
-                    row,
-                    (card: ComputerCardModel) => {
-                      Column() {
-                        HomeComputerCard({
-                          cardKey: `${card.id}:${card.channelTag}`,
-                          card: card,
-                          onTap: (selected: ComputerCardModel) => this.handleCardTap(selected),
-                          onQuickLaunch: (selected: ComputerCardModel) => this.onQuickLaunchComputer(selected),
-                          onLongPress: (selected: ComputerCardModel) => {
-                            this.pickerCard = selected;
-                          }
-                        })
-                      }
-                      .layoutWeight(1)
-                    },
-                    (card: ComputerCardModel) => `${card.id}:${card.channelTag}`
-                  )
-                  if (!this.compact && row.length < 2) {
-                    Blank().layoutWeight(1)
-                  }
-                }
-                .width('100%')
-                .alignItems(VerticalAlign.Top)
-              },
-              (row: Array<ComputerCardModel>, rowIndex: number) =>
-                `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => c.id).join('|')}`
-            )
+          if (this.primaryHeroCard() !== undefined) {
+            this.mergedHeroComputerCard(this.primaryHeroCard()!)
           }
-          .width('100%')
+
+          if (this.secondaryCards(this.primaryHeroCard()).length > 0) {
+            if (this.primaryHeroCard() !== undefined) {
+              Row() {
+                Text(`其他电脑（${this.secondaryCards(this.primaryHeroCard()).length}）`)
+                  .fontSize(12)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.theme().text2)
+              }
+              .width('100%')
+              .padding({ left: 2, top: 4 })
+            }
+
+            Column({ space: this.compact ? 11 : 12 }) {
+              ForEach(
+                this.cardRows(this.secondaryCards(this.primaryHeroCard())),
+                (row: Array<ComputerCardModel>, _rowIndex: number) => {
+                  Row({ space: 12 }) {
+                    ForEach(
+                      row,
+                      (card: ComputerCardModel) => {
+                        Column() {
+                          HomeComputerCard({
+                            cardKey: `${card.id}:${card.channelTag}`,
+                            card: card,
+                            onTap: (selected: ComputerCardModel) => this.handleCardTap(selected),
+                            onQuickLaunch: (selected: ComputerCardModel) => this.onQuickLaunchComputer(selected),
+                            onLongPress: (selected: ComputerCardModel) => {
+                              this.pickerCard = selected;
+                            }
+                          })
+                        }
+                        .layoutWeight(1)
+                      },
+                      (card: ComputerCardModel) => `${card.id}:${card.channelTag}`
+                    )
+                    if (!this.compact && row.length < 2) {
+                      Blank().layoutWeight(1)
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Top)
+                },
+                (row: Array<ComputerCardModel>, rowIndex: number) =>
+                  `pc-row-${this.compact ? '1' : '2'}-${rowIndex}:${row.map((c: ComputerCardModel) => c.id).join('|')}`
+              )
+            }
+            .width('100%')
+          }
         }
       }
       .width('100%')

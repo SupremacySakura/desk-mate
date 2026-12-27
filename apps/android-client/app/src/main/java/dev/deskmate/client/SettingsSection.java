@@ -33,6 +33,9 @@ final class SettingsSection {
     interface Callbacks {
         void onBack();
         void onSelectCategory(UiModels.SettingsCategory category);
+        void onSelectGroup(MobileWorkspaceModel.SettingsGroup group);
+        void onJumpToSearchHit(MobileWorkspaceModel.SettingsGroup group, String itemId);
+        void onOpenInputShareInfo();
         void onToggleResolutionExpanded();
         void onToggleRefreshExpanded();
         void onToggleDefaultConnectExpanded();
@@ -88,6 +91,9 @@ final class SettingsSection {
     static final class State {
         UiModels.SettingsCategory activeCategory = UiModels.SettingsCategory.VIDEO;
         UiModels.SettingsCategory expandedPhoneCategory = UiModels.SettingsCategory.VIDEO;
+        MobileWorkspaceModel.SettingsGroup activeGroup = MobileWorkspaceModel.SettingsGroup.GENERAL;
+        MobileWorkspaceModel.SettingsGroup expandedPhoneGroup = MobileWorkspaceModel.SettingsGroup.GENERAL;
+        String highlightedItemId = "";
 
         boolean resolutionExpanded;
         boolean refreshExpanded;
@@ -173,6 +179,7 @@ final class SettingsSection {
     private static final String TAG_DIAG_HEADLINE = "settings_diag_headline";
     private static final String TAG_DIAG_SUB = "settings_diag_sub";
     private static final String TAG_DIAG_COPY_BTN = "settings_diag_copy_btn";
+    private static final String TAG_SEARCH_RESULT_LIST = "settings_search_result_list";
 
     private static final String[][] ANDROID_PRIVACY_SECTIONS = {
         {
@@ -236,18 +243,297 @@ final class SettingsSection {
         final int padH = UiModels.dp(activity, wide ? 20f : 16f);
         final View topBar = buildTopBar(activity, palette, cb);
         topBar.setPadding(padH, UiModels.dp(activity, 14f),
-            UiModels.dp(activity, wide ? 24f : 16f), UiModels.dp(activity, 10f));
+            UiModels.dp(activity, wide ? 24f : 16f), UiModels.dp(activity, 8f));
         root.addView(topBar, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        if (wide) {
-            root.addView(buildTabletSplit(activity, palette, state, cb),
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        } else {
-            root.addView(buildPhoneAccordion(activity, palette, state, cb),
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // T22: Live item-level settings search bar (updates results in place without focus loss)
+        final LinearLayout resultsWrap = new LinearLayout(activity);
+        resultsWrap.setTag(TAG_SEARCH_RESULT_LIST);
+        resultsWrap.setOrientation(LinearLayout.VERTICAL);
+        resultsWrap.setVisibility(View.GONE);
+        resultsWrap.setPadding(padH, 0, UiModels.dp(activity, wide ? 24f : 16f), UiModels.dp(activity, 8f));
+
+        final View contentArea = wide
+            ? buildTabletSplit(activity, palette, state, cb)
+            : buildPhoneAccordion(activity, palette, state, cb);
+
+        final View searchBar = buildSearchBar(activity, palette, resultsWrap, contentArea, cb);
+        searchBar.setPadding(padH, 0, UiModels.dp(activity, wide ? 24f : 16f), UiModels.dp(activity, 10f));
+        root.addView(searchBar, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(resultsWrap, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(contentArea,
+            new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        if (!TextUtils.isEmpty(state.highlightedItemId)) {
+            root.post(() -> scrollToAndHighlightItem(
+                root, palette, wide, state.highlightedItemId));
         }
         return root;
+    }
+
+    private static View buildSearchBar(Activity activity,
+                                       StudioDrawables.Palette p,
+                                       LinearLayout resultsWrap,
+                                       View contentArea,
+                                       Callbacks cb) {
+        final LinearLayout wrap = new LinearLayout(activity);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        final LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(
+            UiModels.dp(activity, 12f), 0,
+            UiModels.dp(activity, 8f), 0);
+        box.setMinimumHeight(UiModels.dp(activity, 40f));
+        box.setBackground(StudioDrawables.card(
+            activity, p.surface, p.hairline, 12f, 0.8f));
+
+        final ImageView icon = UiIcons.glyphImage(
+            activity, VectorGlyphDrawable.Glyph.STATUS_PULSE, p.inkMuted, 16f);
+        final LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f));
+        iLp.rightMargin = UiModels.dp(activity, 8f);
+        box.addView(icon, iLp);
+
+        final EditText edit = new EditText(activity);
+        edit.setHint("搜索设置（如 分辨率、AOA、HDR、黑屏、没声音）");
+        edit.setHintTextColor(p.inkMuted);
+        edit.setTextColor(p.ink);
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        edit.setSingleLine(true);
+        edit.setBackground(null);
+        edit.setPadding(0, UiModels.dp(activity, 8f), 0, UiModels.dp(activity, 8f));
+        edit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        box.addView(edit, new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final FrameLayout clearBtn = new FrameLayout(activity);
+        clearBtn.setContentDescription("清空搜索");
+        clearBtn.setVisibility(View.GONE);
+        clearBtn.setClickable(true);
+        clearBtn.setFocusable(true);
+        final ImageView clearIcon = UiIcons.decorativeImage(
+            activity, R.drawable.ic_quiet_close, p.inkSecondary, 16f);
+        clearBtn.addView(clearIcon, new FrameLayout.LayoutParams(
+            UiModels.dp(activity, 16f), UiModels.dp(activity, 16f), Gravity.CENTER));
+        box.addView(clearBtn, new LinearLayout.LayoutParams(
+            UiModels.dp(activity, 32f), UiModels.dp(activity, 32f)));
+
+        final Runnable clearAction = () -> edit.setText("");
+        clearBtn.setOnClickListener(v -> clearAction.run());
+
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                final String q = s != null ? s.toString().trim() : "";
+                clearBtn.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
+                renderSearchResults(activity, p, resultsWrap, contentArea, q, clearAction, cb);
+            }
+        });
+
+        wrap.addView(box, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrap;
+    }
+
+    private static void renderSearchResults(Activity activity,
+                                            StudioDrawables.Palette p,
+                                            LinearLayout resultsWrap,
+                                            View contentArea,
+                                            String query,
+                                            Runnable onClear,
+                                            Callbacks cb) {
+        resultsWrap.removeAllViews();
+        if (TextUtils.isEmpty(query)) {
+            resultsWrap.setVisibility(View.GONE);
+            contentArea.setVisibility(View.VISIBLE);
+            return;
+        }
+        resultsWrap.setVisibility(View.VISIBLE);
+        contentArea.setVisibility(View.GONE);
+
+        final java.util.List<MobileWorkspaceModel.SettingsSearchHit> hits =
+            MobileWorkspaceModel.searchSettings(query);
+        if (hits.isEmpty()) {
+            final LinearLayout empty = new LinearLayout(activity);
+            empty.setOrientation(LinearLayout.VERTICAL);
+            empty.setGravity(Gravity.CENTER_HORIZONTAL);
+            empty.setPadding(
+                UiModels.dp(activity, 18f), UiModels.dp(activity, 28f),
+                UiModels.dp(activity, 18f), UiModels.dp(activity, 28f));
+            empty.setBackground(StudioDrawables.card(
+                activity, p.surface, p.hairline, 16f, 0.8f));
+
+            final TextView msg = new TextView(activity);
+            msg.setText("未找到与「" + MobileWorkspaceModel.clampDisplayTitle(query, 24) + "」相关的设置");
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            msg.setTypeface(Typeface.DEFAULT_BOLD);
+            msg.setTextColor(p.ink);
+            msg.setGravity(Gravity.CENTER);
+            empty.addView(msg, UiModels.bottomMarginLp(activity, 12f));
+
+            final TextView clearPill = new TextView(activity);
+            clearPill.setText("清空搜索");
+            clearPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            clearPill.setTypeface(Typeface.DEFAULT_BOLD);
+            clearPill.setTextColor(p.accentFg);
+            clearPill.setGravity(Gravity.CENTER);
+            clearPill.setPadding(UiModels.dp(activity, 16f), 0, UiModels.dp(activity, 16f), 0);
+            clearPill.setBackground(StudioDrawables.accentButton(activity, p));
+            UiModels.attachPressScale(clearPill);
+            clearPill.setOnClickListener(v -> onClear.run());
+            empty.addView(clearPill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 34f)));
+
+            resultsWrap.addView(empty, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return;
+        }
+
+        final ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(false);
+        final LinearLayout listCard = new LinearLayout(activity);
+        listCard.setOrientation(LinearLayout.VERTICAL);
+        listCard.setPadding(
+            UiModels.dp(activity, 14f), UiModels.dp(activity, 4f),
+            UiModels.dp(activity, 14f), UiModels.dp(activity, 4f));
+        listCard.setBackground(StudioDrawables.card(
+            activity, p.surface, p.hairline, 16f, 0.8f));
+
+        for (int i = 0; i < hits.size(); i++) {
+            final MobileWorkspaceModel.SettingsSearchHit hit = hits.get(i);
+            final LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setPadding(0, UiModels.dp(activity, 12f), 0, UiModels.dp(activity, 12f));
+
+            final LinearLayout topLine = new LinearLayout(activity);
+            topLine.setOrientation(LinearLayout.HORIZONTAL);
+            topLine.setGravity(Gravity.CENTER_VERTICAL);
+
+            final TextView titleTv = new TextView(activity);
+            titleTv.setText(hit.title);
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setTextColor(p.ink);
+            topLine.addView(titleTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final ImageView chev = UiIcons.glyphImage(
+                activity, VectorGlyphDrawable.Glyph.CHEVRON_RIGHT, p.inkMuted, 15f);
+            topLine.addView(chev, new LinearLayout.LayoutParams(
+                UiModels.dp(activity, 15f), UiModels.dp(activity, 15f)));
+            row.addView(topLine, UiModels.bottomMarginLp(activity, 3f));
+
+            final TextView pathTv = new TextView(activity);
+            pathTv.setText(hit.pathLabel);
+            pathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            pathTv.setTextColor(p.accentDeep);
+            row.addView(pathTv, UiModels.bottomMarginLp(activity, 5f));
+
+            final LinearLayout metaRow = new LinearLayout(activity);
+            metaRow.setOrientation(LinearLayout.HORIZONTAL);
+            metaRow.setGravity(Gravity.CENTER_VERTICAL);
+            metaRow.addView(makeMetaTag(activity, p, hit.scopeLabel, p.subtle, p.inkSecondary));
+            metaRow.addView(makeMetaTag(activity, p, hit.applyTiming, p.accentSoft, p.accentDeep));
+            row.addView(metaRow);
+
+            if (!TextUtils.isEmpty(hit.permissionNote)) {
+                final TextView permTv = new TextView(activity);
+                permTv.setText(hit.permissionNote);
+                permTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                permTv.setTextColor(p.warning);
+                final LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pLp.topMargin = UiModels.dp(activity, 4f);
+                row.addView(permTv, pLp);
+            }
+
+            UiModels.attachPressScale(row);
+            row.setOnClickListener(v -> {
+                onClear.run();
+                cb.onJumpToSearchHit(hit.group, hit.itemId);
+            });
+            listCard.addView(row);
+            if (i + 1 < hits.size()) {
+                SettingsRows.addDivider(activity, p, listCard);
+            }
+        }
+        scroll.addView(listCard, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        resultsWrap.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private static View makeMetaTag(Activity activity,
+                                    StudioDrawables.Palette p,
+                                    String label,
+                                    int bgColor,
+                                    int fgColor) {
+        final TextView tv = new TextView(activity);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(fgColor);
+        tv.setSingleLine(true);
+        tv.setPadding(
+            UiModels.dp(activity, 7f), UiModels.dp(activity, 2f),
+            UiModels.dp(activity, 7f), UiModels.dp(activity, 2f));
+        tv.setBackground(StudioDrawables.pill(activity, bgColor, Color.TRANSPARENT, 0f));
+        final LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = UiModels.dp(activity, 6f);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private static void scrollToAndHighlightItem(View root,
+                                                 StudioDrawables.Palette p,
+                                                 boolean wide,
+                                                 String itemId) {
+        final View target = root.findViewWithTag("setting_item_" + itemId);
+        if (target == null) {
+            return;
+        }
+        final View scrollView = root.findViewWithTag(
+            wide ? TAG_TABLET_RIGHT_SCROLL : TAG_PHONE_ACCORDION_SCROLL);
+        if (scrollView instanceof ScrollView) {
+            final ScrollView sv = (ScrollView) scrollView;
+            final android.graphics.Rect rect = new android.graphics.Rect();
+            target.getDrawingRect(rect);
+            sv.offsetDescendantRectToMyCoords(target, rect);
+            sv.smoothScrollTo(0, Math.max(0, rect.top - UiModels.dp(target.getContext(), 20f)));
+        }
+        target.setBackground(StudioDrawables.card(
+            (Activity) root.getContext(), p.accentSoft, p.accent, 10f, 1.0f));
+        target.postDelayed(() -> target.setBackground(null), 1600L);
+    }
+
+    private static VectorGlyphDrawable.Glyph glyphForGroup(MobileWorkspaceModel.SettingsGroup group) {
+        switch (group) {
+            case GENERAL:
+                return VectorGlyphDrawable.Glyph.CAT_APPEARANCE;
+            case CONNECTION:
+                return VectorGlyphDrawable.Glyph.CAT_CONNECT;
+            case DISPLAY:
+                return VectorGlyphDrawable.Glyph.CAT_DISPLAY;
+            case INPUT:
+                return VectorGlyphDrawable.Glyph.CAT_TOUCH;
+            case AUDIO_COLLAB:
+                return VectorGlyphDrawable.Glyph.CAT_AUDIO;
+            case SYSTEM_DIAGNOSTICS:
+            default:
+                return VectorGlyphDrawable.Glyph.CAT_DIAGNOSTICS;
+        }
     }
 
     private static View buildTopBar(Activity activity, StudioDrawables.Palette palette,
@@ -309,10 +595,10 @@ final class SettingsSection {
         navCol.setOrientation(LinearLayout.VERTICAL);
         navCol.setPadding(0, UiModels.dp(activity, 2f), 0, UiModels.dp(activity, 16f));
 
-        final UiModels.SettingsCategory[] cats = UiModels.SettingsCategory.values();
-        for (int i = 0; i < cats.length; i++) {
-            final UiModels.SettingsCategory cat = cats[i];
-            final boolean active = cat == state.activeCategory;
+        final MobileWorkspaceModel.SettingsGroup[] groups = MobileWorkspaceModel.SettingsGroup.values();
+        for (int i = 0; i < groups.length; i++) {
+            final MobileWorkspaceModel.SettingsGroup group = groups[i];
+            final boolean active = group == state.activeGroup;
             final LinearLayout item = new LinearLayout(activity);
             item.setOrientation(LinearLayout.HORIZONTAL);
             item.setGravity(Gravity.CENTER_VERTICAL);
@@ -332,15 +618,15 @@ final class SettingsSection {
                 item.setElevation(UiModels.dp(activity, 1f));
             }
 
-            final SettingsCategoryIconView icon = new SettingsCategoryIconView(
-                activity, cat, active ? palette.accentDeep : palette.inkSecondary);
+            final ImageView icon = UiIcons.glyphImage(
+                activity, glyphForGroup(group), active ? palette.accentDeep : palette.inkSecondary, 19f);
             final int iPx = UiModels.dp(activity, 19f);
             final LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(iPx, iPx);
             iLp.rightMargin = UiModels.dp(activity, 10f);
             item.addView(icon, iLp);
 
             final TextView lbl = new TextView(activity);
-            lbl.setText(cat.title);
+            lbl.setText(group.title);
             lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
             lbl.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             lbl.setTextColor(active ? palette.ink : palette.inkSecondary);
@@ -349,7 +635,7 @@ final class SettingsSection {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             UiModels.attachPressScale(item);
-            item.setOnClickListener(v -> cb.onSelectCategory(cat));
+            item.setOnClickListener(v -> cb.onSelectGroup(group));
             navCol.addView(item, UiModels.bottomMarginLp(activity, 6f));
         }
         navScroll.addView(navCol, new FrameLayout.LayoutParams(
@@ -381,7 +667,7 @@ final class SettingsSection {
         card.setBackground(StudioDrawables.card(
             activity, palette.surface, palette.hairline, 18f, 0.8f));
 
-        populateCategoryContent(activity, palette, card, state.activeCategory, state, cb, false);
+        populateGroupContent(activity, palette, card, state.activeGroup, state, cb, false);
 
         rightWrap.addView(card, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -415,10 +701,10 @@ final class SettingsSection {
                 UiModels.bottomMarginLp(activity, 10f));
         }
 
-        final UiModels.SettingsCategory[] cats = UiModels.SettingsCategory.values();
-        for (int i = 0; i < cats.length; i++) {
-            final UiModels.SettingsCategory cat = cats[i];
-            final boolean expanded = cat == state.expandedPhoneCategory;
+        final MobileWorkspaceModel.SettingsGroup[] groups = MobileWorkspaceModel.SettingsGroup.values();
+        for (int i = 0; i < groups.length; i++) {
+            final MobileWorkspaceModel.SettingsGroup group = groups[i];
+            final boolean expanded = group == state.expandedPhoneGroup;
 
             final LinearLayout header = new LinearLayout(activity);
             header.setOrientation(LinearLayout.HORIZONTAL);
@@ -435,8 +721,8 @@ final class SettingsSection {
             iconBox.setBackground(StudioDrawables.card(
                 activity, expanded ? palette.accentSoft : palette.subtle,
                 Color.TRANSPARENT, 9f, 0f));
-            final SettingsCategoryIconView icon = new SettingsCategoryIconView(
-                activity, cat, expanded ? palette.accentDeep : palette.inkSecondary);
+            final ImageView icon = UiIcons.glyphImage(
+                activity, glyphForGroup(group), expanded ? palette.accentDeep : palette.inkSecondary, 15f);
             final int iPx = UiModels.dp(activity, 15f);
             iconBox.addView(icon, new FrameLayout.LayoutParams(iPx, iPx, Gravity.CENTER));
             final LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
@@ -445,7 +731,7 @@ final class SettingsSection {
             header.addView(iconBox, boxLp);
 
             final TextView title = new TextView(activity);
-            title.setText(cat.title);
+            title.setText(group.title);
             title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             title.setTypeface(Typeface.DEFAULT_BOLD);
             title.setTextColor(palette.ink);
@@ -460,7 +746,7 @@ final class SettingsSection {
                 UiModels.dp(activity, 15f), UiModels.dp(activity, 15f)));
 
             UiModels.attachPressScale(header);
-            header.setOnClickListener(v -> cb.onSelectCategory(cat));
+            header.setOnClickListener(v -> cb.onSelectGroup(group));
             col.addView(header, UiModels.bottomMarginLp(activity, expanded ? 8f : 10f));
 
             if (expanded) {
@@ -471,7 +757,7 @@ final class SettingsSection {
                     UiModels.dp(activity, 15f), UiModels.dp(activity, 6f));
                 bodyCard.setBackground(StudioDrawables.card(
                     activity, palette.surface, palette.hairline, 16f, 0.8f));
-                populateCategoryContent(activity, palette, bodyCard, cat, state, cb, true);
+                populateGroupContent(activity, palette, bodyCard, group, state, cb, true);
                 col.addView(bodyCard, UiModels.bottomMarginLp(activity, 10f));
             }
         }
@@ -511,6 +797,139 @@ final class SettingsSection {
         banner.addView(btn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 28f)));
         return banner;
+    }
+
+    /**
+     * T22: 6 canonical groups preserving ALL existing setting rows.
+     */
+    private static void populateGroupContent(Activity activity,
+                                             StudioDrawables.Palette p,
+                                             LinearLayout card,
+                                             MobileWorkspaceModel.SettingsGroup group,
+                                             State s,
+                                             Callbacks cb,
+                                             boolean compact) {
+        switch (group) {
+            case GENERAL:
+                addTaggedSection(activity, p, card, "appearance_mode",
+                    () -> buildAppearanceGroup(activity, p, card, s, cb, compact));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "default_work_mode",
+                    () -> SettingsRows.addDisclosureRow(
+                        activity, p, card,
+                        "连接后默认进入模式",
+                        DefaultConnectModePolicy.preferenceTitle(s.defaultConnectMode),
+                        s.defaultConnectExpanded,
+                        cb::onToggleDefaultConnectExpanded,
+                        s.defaultConnectExpanded ? buildDefaultConnectPanel(activity, p, s, cb, compact) : null));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "update",
+                    () -> buildAboutGroup(activity, p, card, s, cb, compact));
+                break;
+
+            case CONNECTION:
+                addTaggedSection(activity, p, card, "lan_direct",
+                    () -> SettingsRows.addPillSegmentRow(
+                        activity, p, card, "局域网 UDP + FEC 抗抖动", "仅私网传输 · 零公网外联",
+                        new String[] {
+                            String.valueOf(LanClientPolicy.FEC_AUTO),
+                            String.valueOf(LanClientPolicy.FEC_HIGH),
+                            String.valueOf(LanClientPolicy.FEC_OFF)
+                        },
+                        new String[] { "自动", "高抗丢包", "关闭" },
+                        String.valueOf(LanClientPolicy.normalizeFecMode(s.lanFecLevel)),
+                        null, compact, false,
+                        val -> cb.onSelectLanFecLevel(Integer.parseInt(val))));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "usb_direct", () -> {
+                    SettingsRows.addSwitchRow(activity, p, card, "有线优先", "同设备插线自动切换 USB",
+                        s.wiredFirst, cb::onToggleWiredFirst);
+                    SettingsRows.addDivider(activity, p, card);
+                    SettingsRows.addSwitchRow(activity, p, card, "插线自动唤起", "接入电脑 USB 时自动打开桌伴",
+                        s.usbAutoLaunch, cb::onToggleUsbAutoLaunch);
+                });
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "auto_reconnect",
+                    () -> SettingsRows.addSwitchRow(activity, p, card, "断线自动重连", "网络或线缆波动时自动恢复",
+                        s.autoReconnect, cb::onToggleAutoReconnect));
+                break;
+
+            case DISPLAY:
+                addTaggedSection(activity, p, card, "resolution",
+                    () -> buildVideoGroup(activity, p, card, s, cb, compact));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "orientation_safe_area",
+                    () -> buildDisplayGroup(activity, p, card, s, cb, compact));
+                break;
+
+            case INPUT:
+                addTaggedSection(activity, p, card, "trackpad_speed",
+                    () -> buildTouchGroup(activity, p, card, s, cb, compact));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "stylus_pressure",
+                    () -> buildStylusGroup(activity, p, card, s, cb, compact));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "input_share_consent",
+                    () -> SettingsRows.addActionRow(
+                        activity, p, card,
+                        "键鼠共享与授权",
+                        "需独立授权与验证后方可启用",
+                        cb::onOpenInputShareInfo));
+                break;
+
+            case AUDIO_COLLAB:
+                addTaggedSection(activity, p, card, "audio_output",
+                    () -> buildAudioGroup(activity, p, card, s, cb, compact));
+                SettingsRows.addDivider(activity, p, card);
+                addTaggedSection(activity, p, card, "clipboard_sync",
+                    () -> buildClipboardGroup(activity, p, card, s, cb, compact));
+                break;
+
+            case SYSTEM_DIAGNOSTICS:
+                addTaggedSection(activity, p, card, "connection_health",
+                    () -> buildDiagnosticsGroup(activity, p, card, s, cb, compact));
+                break;
+        }
+    }
+
+    private static void addTaggedSection(Activity activity,
+                                         StudioDrawables.Palette p,
+                                         LinearLayout card,
+                                         String itemId,
+                                         Runnable builder) {
+        final int before = card.getChildCount();
+        builder.run();
+        if (card.getChildCount() > before) {
+            final View first = card.getChildAt(before);
+            first.setTag("setting_item_" + itemId);
+            if ("appearance_mode".equals(itemId)) {
+                tagChild(card, before, "accent_color");
+                tagChild(card, before + 2, "appearance_mode");
+                tagChild(card, before + 6, "reduce_motion");
+            } else if ("resolution".equals(itemId)) {
+                tagChild(card, before, "resolution");
+                tagChild(card, before + 2, "refresh_rate");
+                tagChild(card, before + 6, "stream_quality");
+                tagChild(card, card.getChildCount() - 1, "hdr_color");
+            } else if ("trackpad_speed".equals(itemId)) {
+                tagChild(card, before, "trackpad_speed");
+                tagChild(card, before + 4, "gestures");
+            } else if ("audio_output".equals(itemId)) {
+                tagChild(card, before, "audio_output");
+                tagChild(card, before + 2, "mic_uplink");
+            } else if ("connection_health".equals(itemId)) {
+                tagChild(card, before, "connection_health");
+                tagChild(card, before + 2, "perf_monitor");
+            } else if ("update".equals(itemId)) {
+                tagChild(card, before + 2, "update");
+            }
+        }
+    }
+
+    private static void tagChild(LinearLayout card, int index, String itemId) {
+        if (index >= 0 && index < card.getChildCount()) {
+            card.getChildAt(index).setTag("setting_item_" + itemId);
+        }
     }
 
     private static void populateCategoryContent(Activity activity,

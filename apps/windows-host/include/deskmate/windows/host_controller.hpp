@@ -97,6 +97,13 @@ class HostController {
                               const std::string& monitor_device_name);
   void set_link_quality_preset(std::uint64_t link_id,
                                deskmate::protocol::StreamQualityPreset preset);
+  bool set_global_performance_preset(const std::string& preset_id);
+  bool set_device_performance_preset(
+      const std::string& device_id, std::uint64_t link_id,
+      const std::optional<std::string>& preset_id);
+  bool set_device_priority_tier(const std::string& device_id,
+                                std::uint64_t link_id,
+                                const std::string& priority_id);
   void apply_display_layout(const std::vector<MonitorPlacement>& placements);
   void refresh_displays();
   void disconnect_link(std::uint64_t link_id);
@@ -191,6 +198,13 @@ class HostController {
     int scale_percent{0};
     std::string mirror_source_device_name;
     std::optional<deskmate::protocol::StreamQualityPreset> quality_override;
+    std::optional<std::string> performance_preset_override;
+    std::string priority_tier{"auto"};
+    double last_applied_priority_weight{1.0};
+    std::atomic<std::uint8_t> cached_readiness_stage{0};
+    std::atomic<std::uint32_t> cached_surface_generation{0};
+    std::atomic<std::uint16_t> cached_peer_protocol_caps{0};
+    std::atomic<bool> cached_peer_is_legacy{false};
 
     std::shared_ptr<LinkSession> session;
     mutable std::mutex capture_mutex;
@@ -275,6 +289,8 @@ class HostController {
     std::uint64_t last_metric_frames{0};
     std::uint64_t last_metric_tx_bytes{0};
     std::uint64_t last_metric_captured{0};
+    std::uint64_t last_metric_new_captured{0};
+    std::uint64_t last_metric_idle_repeat{0};
     std::uint64_t last_metric_encoded{0};
     deskmate::platform::CounterWindow capture_window;
     deskmate::platform::CounterWindow encode_window;
@@ -313,6 +329,13 @@ class HostController {
     int live_fps{0};
     int live_capture_fps{0};
     int live_encode_fps{0};
+    std::optional<double> live_capture_new_fps;
+    std::optional<double> live_capture_idle_repeat_fps;
+    std::optional<double> live_encode_fps_opt;
+    std::optional<double> live_send_fps_opt;
+    std::optional<double> live_encode_ms;
+    std::optional<std::uint32_t> live_send_queue_depth;
+    bool live_is_idle_paced{false};
     double live_bitrate_mbps{0.0};
     std::uint32_t last_applied_abr_bitrate_kbps{0};
     std::chrono::steady_clock::time_point last_device_touch{};
@@ -415,6 +438,9 @@ class HostController {
   DisplayPosition default_position_for_new_channel_locked(
       const std::string& device_id, const std::string& serial = {}) const;
   void update_channel_metrics(const std::shared_ptr<LinkChannel>& ch);
+  void apply_effective_performance_preset_locked(
+      const std::shared_ptr<LinkChannel>& ch, bool trigger_sync);
+  void rebalance_priority_bitrate_budgets();
   void update_power_assertion();
   void wake_channel(const std::shared_ptr<LinkChannel>& ch);
   static void signal_channel(const std::shared_ptr<LinkChannel>& ch);
@@ -511,6 +537,7 @@ class HostController {
   bool window_snapback_enabled_{true};
   std::atomic<bool> idle_fps_policy_enabled_{true};
   std::atomic<int> idle_fps_{15};
+  std::string global_performance_preset_{"smart_balanced"};
   DisplayPosition default_position_{DisplayPosition::Right};
   int default_virtual_scale_percent_{0};
   bool auto_start_service_{true};

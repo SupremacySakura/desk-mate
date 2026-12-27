@@ -35,6 +35,37 @@ enum class DisplayPosition {
 [[nodiscard]] deskmate::protocol::ClientPlatform fallback_client_platform(
     const std::string& manufacturer, const std::string& device_name);
 
+// Normalizes a performance preset wire id:
+//   "smart_balanced" | "text_office" | "low_latency" | "high_quality" |
+//   "power_saver" | "custom".
+// Returns std::nullopt on unknown input.
+[[nodiscard]] std::optional<std::string> normalize_performance_preset_id(
+    const std::string& raw);
+
+// Normalizes a device priority tier wire id:
+//   "auto" | "prioritized" | "background".
+// Returns std::nullopt on unknown input.
+[[nodiscard]] std::optional<std::string> normalize_priority_tier_id(
+    const std::string& raw);
+
+// Relative bitrate weighting factor for active video sessions.
+// Non-video sessions always consume 0 quota (handled at scheduling site).
+[[nodiscard]] double priority_tier_weight(const std::string& tier) noexcept;
+
+struct PerformancePresetSpec {
+  deskmate::protocol::StreamQualityPreset quality_preset{
+      deskmate::protocol::StreamQualityPreset::Standard};
+  double bitrate_scale{1.0};
+  bool updates_idle_policy{true};
+  bool idle_fps_enabled{true};
+  int idle_fps{-2};
+};
+
+// Returns tuning parameters for a canonical performance preset id.
+// Returns std::nullopt for "custom" (preserve explicit user tuning).
+[[nodiscard]] std::optional<PerformancePresetSpec>
+performance_preset_spec(const std::string& preset_id) noexcept;
+
 struct PairedDevice {
   std::string id;
   std::string default_name;
@@ -54,6 +85,8 @@ struct PairedDevice {
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int scale_percent{0};
   std::string mirror_source_device_name;
+  std::optional<std::string> performance_preset;
+  std::string priority_tier{"auto"};
 
   [[nodiscard]] std::string display_name() const;
   [[nodiscard]] deskmate::protocol::ClientPlatform resolved_platform() const;
@@ -65,6 +98,7 @@ struct HostPreferences {
   bool window_snapback_enabled{true};
   bool idle_fps_policy_enabled{true};
   int idle_fps{15};
+  std::string performance_preset{"smart_balanced"};
   DisplayPosition default_position{DisplayPosition::Right};
   // 0 = Auto (Windows recommended scale); otherwise native % (100..500).
   int default_virtual_scale_percent{0};
@@ -150,6 +184,15 @@ class SettingsStore {
       const std::string& id, const std::string& serial = {}) const;
   void set_mirror_source(const std::string& id,
                          const std::string& device_name,
+                         const std::string& serial = {});
+  [[nodiscard]] std::optional<std::string> performance_preset_for(
+      const std::string& id, const std::string& serial = {}) const;
+  void set_performance_preset(const std::string& id,
+                              const std::optional<std::string>& preset_id,
+                              const std::string& serial = {});
+  [[nodiscard]] std::string priority_tier_for(
+      const std::string& id, const std::string& serial = {}) const;
+  void set_priority_tier(const std::string& id, const std::string& tier,
                          const std::string& serial = {});
 
   [[nodiscard]] static std::string relative_time_text(
@@ -261,6 +304,19 @@ struct ActiveSessionView {
   std::uint32_t lan_loss_ppm{0};
   std::uint64_t lan_fec_recovered{0};
   std::uint32_t lan_target_bitrate_kbps{0};
+  std::string performance_preset{"smart_balanced"};
+  std::string priority_tier{"auto"};
+  std::optional<double> capture_new_fps;
+  std::optional<double> capture_idle_repeat_fps;
+  std::optional<double> encode_fps;
+  std::optional<double> send_fps;
+  std::optional<double> encode_ms;
+  std::optional<std::uint32_t> send_queue_depth;
+  bool is_idle_paced{false};
+  std::uint16_t peer_protocol_caps{0};
+  bool peer_is_legacy{false};
+  std::uint8_t readiness_stage{0};
+  std::uint32_t surface_generation{0};
   std::string error;
 };
 
@@ -461,6 +517,10 @@ struct HostUiState {
   bool window_snapback_enabled{true};
   bool idle_fps_policy_enabled{true};
   int idle_fps{15};
+  std::string performance_preset{"smart_balanced"};
+  std::optional<std::uint8_t> battery_percent;
+  std::optional<bool> is_charging;
+  std::string thermal_pressure{"unknown"};
   DisplayPosition position{DisplayPosition::Right};
   int default_virtual_scale_percent{0};
   int negotiated_refresh_hz{0};

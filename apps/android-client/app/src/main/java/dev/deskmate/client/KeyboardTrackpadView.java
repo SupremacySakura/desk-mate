@@ -58,6 +58,11 @@ final class KeyboardTrackpadView extends FrameLayout {
         LayoutMode(String label) { this.label = label; }
     }
 
+    static final LayoutMode LAYOUT_SPLIT = LayoutMode.SPLIT;
+    static final LayoutMode LAYOUT_KEYBOARD = LayoutMode.KEYBOARD;
+    static final LayoutMode LAYOUT_TRACKPAD = LayoutMode.TRACKPAD;
+    static final LayoutMode LAYOUT_VIBE = LayoutMode.VIBE;
+
     private final long nativeHandle;
     private final boolean isPhone;
     private final Callbacks callbacks;
@@ -865,6 +870,23 @@ final class KeyboardTrackpadView extends FrameLayout {
                 layoutMode == LayoutMode.KEYBOARD && touchBarExpanded);
         }
         refreshChrome();
+    }
+
+    /**
+     * Public/package entry point to open a specific layout (e.g. LAYOUT_VIBE)
+     * directly without auto-starting recording, PTT lock, or sending messages.
+     */
+    void openLayoutMode(LayoutMode next) {
+        if (next == null) {
+            return;
+        }
+        if (isPhone && next == LayoutMode.SPLIT) {
+            next = LayoutMode.KEYBOARD;
+        }
+        if (next == LayoutMode.VIBE && vibePanel != null) {
+            vibePanel.abortSafety(false);
+        }
+        setLayoutMode(next);
     }
 
     private void setLayoutMode(LayoutMode next) {

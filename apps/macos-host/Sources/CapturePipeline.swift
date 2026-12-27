@@ -45,6 +45,7 @@ struct CaptureStatsSnapshot {
     let effectiveColorSpaceLabel: String
     let lastEncodedOutputUptime: TimeInterval
     let lastIdleSubmittedUptime: TimeInterval
+    let isIdlePaced: Bool
 }
 
 enum ColorProfileAckRetryPolicy {
@@ -129,6 +130,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private let captureQueue: DispatchQueue
     private let encodeQueue: DispatchQueue
     private let idlePacer: IdleFramePacer
+    private var cachedIsIdlePaced = false
     private let stateLock = NSLock()
     private var encoder: VideoEncoderCore?
     private struct PendingEncodeFrame {
@@ -380,7 +382,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func statsSnapshot() -> CaptureStatsSnapshot {
-        let (received, idlePaced, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorConfig, windowKeyframes, lastCompletedKeyframeWindow, lastEncOut, lastIdleSub) = locked {
+        let (received, idlePaced, skipped, wFps, wMin, wAvg, wMax, activeEncoder, colorConfig, windowKeyframes, lastCompletedKeyframeWindow, lastEncOut, lastIdleSub, isIdlePaced) = locked {
             let fps = lastWindowFps > 0 ? lastWindowFps : (
                 windowStartUptime > 0 ? Double(windowFrames) / max(0.001, ProcessInfo.processInfo.systemUptime - windowStartUptime) : 0
             )
@@ -402,7 +404,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
                 keyframeWindowBaseline = currentKeyframes
             }
             let windowKeyframes = max(0, currentKeyframes - keyframeWindowBaseline)
-            return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, resolvedColorConfig, windowKeyframes, keyframeLastCompletedWindow, lastEncodedOutputUptime, lastIdleSubmittedUptime)
+            return (framesReceived, idlePacedFrames, framesSkippedStatus, fps, minMs, avgMs, maxMs, encoder, resolvedColorConfig, windowKeyframes, keyframeLastCompletedWindow, lastEncodedOutputUptime, lastIdleSubmittedUptime, cachedIsIdlePaced)
         }
         let encodeLatency = activeEncoder?.encodeLatencyMetrics ?? .zero
         return CaptureStatsSnapshot(
@@ -425,7 +427,8 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
             targetBitrateMbps: Double(activeEncoder?.targetBitRateBps ?? 0) / 1_000_000.0,
             effectiveColorSpaceLabel: colorConfig.diagnosticLabel,
             lastEncodedOutputUptime: lastEncOut,
-            lastIdleSubmittedUptime: lastIdleSub
+            lastIdleSubmittedUptime: lastIdleSub,
+            isIdlePaced: isIdlePaced
         )
     }
 
@@ -479,7 +482,21 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.async { [weak self] in
             guard let self else { return }
             self.idlePacer.updatePolicy(policy)
+            self.locked { self.cachedIsIdlePaced = self.idlePacer.isIdlePaced }
             self.startIdleTimerOnCaptureQueue()
+        }
+    }
+
+    /// Wakes the idle frame pacer immediately on cursor/input or recovery activity
+    /// without waiting for the next slow auto-idle timer tick.
+    func notifyActivity() {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let speedChanged = self.idlePacer.recordActivity()
+            self.locked { self.cachedIsIdlePaced = self.idlePacer.isIdlePaced }
+            if speedChanged {
+                self.startIdleTimerOnCaptureQueue()
+            }
         }
     }
 
@@ -1045,6 +1062,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.sync {
             self.stopIdleTimerOnCaptureQueue()
             self.idlePacer.reset()
+            self.locked { self.cachedIsIdlePaced = false }
         }
         encodeQueue.sync {}
         failedEncoder?.stop()
@@ -1210,6 +1228,7 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         captureQueue.sync {
             self.stopIdleTimerOnCaptureQueue()
             self.idlePacer.reset()
+            self.locked { self.cachedIsIdlePaced = false }
         }
         let oldEncoder = locked { () -> VideoEncoderCore? in
             nextEncoderTokenCounter &+= 1
@@ -1287,11 +1306,16 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         guard let (activeEncoder, activeToken) = activeEncoderInfo else { return }
+        let prevInterval = idlePacer.idleIntervalSeconds
         let submittedPTS = idlePacer.recordLiveFrame(
             pixelBuffer: pixelBuffer,
             presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
             now: now
         )
+        locked { cachedIsIdlePaced = idlePacer.isIdlePaced }
+        if idlePacer.isEnabled && abs(prevInterval - idlePacer.idleIntervalSeconds) > 0.0001 {
+            startIdleTimerOnCaptureQueue()
+        }
         applyPendingKeyframeRequestIfNeeded(encoder: activeEncoder, now: now)
         enqueueEncode(
             pixelBuffer: pixelBuffer,
@@ -1338,7 +1362,12 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     private func handleIdleTimerTick() {
         guard !locked({ stopping || runtimeFailure != nil }), locked({ started }) else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let prevInterval = idlePacer.idleIntervalSeconds
         guard let idleFrame = idlePacer.nextIdleFrame(now: now) else { return }
+        locked { cachedIsIdlePaced = idlePacer.isIdlePaced }
+        if idlePacer.isEnabled && abs(prevInterval - idlePacer.idleIntervalSeconds) > 0.0001 {
+            startIdleTimerOnCaptureQueue()
+        }
         guard let (activeEncoder, activeToken) = locked({ () -> (VideoEncoderCore, UInt64)? in
             guard let encoder else { return nil }
             return (encoder, encoderToken)
@@ -1450,11 +1479,18 @@ final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func applyPendingKeyframeRequestIfNeeded(encoder: VideoEncoderCore, now: Double) {
-        idlePacer.applyPendingKeyframeRequestIfNeeded(
+        let triggered = idlePacer.applyPendingKeyframeRequestIfNeeded(
             now: now,
             requestIDProvider: keyframeRequestIDProvider,
             requestKeyframe: { encoder.requestKeyframe() }
         )
+        if triggered {
+            let speedChanged = idlePacer.recordActivity(now: now)
+            locked { cachedIsIdlePaced = idlePacer.isIdlePaced }
+            if speedChanged {
+                startIdleTimerOnCaptureQueue()
+            }
+        }
     }
 
     private func frameStatus(_ sampleBuffer: CMSampleBuffer) -> SCFrameStatus? {

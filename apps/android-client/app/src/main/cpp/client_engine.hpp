@@ -147,6 +147,7 @@ class ClientEngine {
     std::string display_resolution;
     int display_refresh_hz{60};
     std::string surface{"none"};
+    std::uint32_t surface_generation{0};
     std::string error;
     std::uint64_t frames{};
     std::uint64_t frames_received{};
@@ -358,6 +359,9 @@ class ClientEngine {
                                    std::uint64_t now_ns);
   void reset_diagnostics_for_session();
   void note_diagnostic_stream_change(std::uint32_t stream_id);
+  void reset_readiness_state_locked();
+  void note_readiness_packet_received(std::uint32_t stream_id);
+  void update_session_readiness();
   void note_disconnect(const std::string& reason);
   void note_reconnect_attempt(const std::string& source);
   void note_reconnect_completed(const std::string& source);
@@ -426,6 +430,16 @@ class ClientEngine {
   std::atomic<bool> surface_detached_{false};
   std::atomic<bool> surface_changed_{false};
   std::atomic<bool> surface_attached_{false};
+  std::atomic<std::uint32_t> surface_generation_{0};
+  std::uint32_t decoder_surface_generation_{0};
+  int readiness_work_mode_{0};
+  std::uint32_t readiness_stream_id_{0};
+  std::uint32_t readiness_surface_generation_{0};
+  bool readiness_packets_received_{false};
+  std::uint64_t readiness_decoded_baseline_{0};
+  std::uint64_t readiness_rendered_baseline_{0};
+  std::uint8_t readiness_highest_stage_{0};
+  bool readiness_has_emitted_{false};
   std::optional<deskmate::protocol::StreamProfile> decoder_config_;
   std::optional<deskmate::protocol::NegotiatedStream> active_stream_;
   std::optional<deskmate::protocol::NegotiatedStream> previous_stream_;

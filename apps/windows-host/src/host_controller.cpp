@@ -81,6 +81,10 @@ HostController::HostController(HostOptions options, std::string settings_path)
   idle_fps_policy_enabled_.store(prefs.idle_fps_policy_enabled,
                                  std::memory_order_relaxed);
   idle_fps_.store(prefs.idle_fps, std::memory_order_relaxed);
+  if (const auto preset = normalize_performance_preset_id(prefs.performance_preset);
+      preset.has_value()) {
+    global_performance_preset_ = *preset;
+  }
   default_position_ = prefs.default_position;
   default_virtual_scale_percent_ = prefs.default_virtual_scale_percent;
   allow_input_ = prefs.allow_input;
@@ -759,6 +763,27 @@ HostUiState HostController::snapshot_ui_state() {
   view.idle_fps_policy_enabled =
       idle_fps_policy_enabled_.load(std::memory_order_acquire);
   view.idle_fps = idle_fps_.load(std::memory_order_acquire);
+  view.performance_preset = global_performance_preset_;
+#ifdef _WIN32
+  {
+    SYSTEM_POWER_STATUS sps{};
+    if (GetSystemPowerStatus(&sps) != FALSE) {
+      if ((sps.BatteryFlag & 128U) == 0U && sps.BatteryLifePercent <= 100U) {
+        view.battery_percent = static_cast<std::uint8_t>(sps.BatteryLifePercent);
+      } else {
+        view.battery_percent.reset();
+      }
+      if (sps.ACLineStatus == 1U) {
+        view.is_charging = true;
+      } else if (sps.ACLineStatus == 0U) {
+        view.is_charging = false;
+      } else {
+        view.is_charging.reset();
+      }
+    }
+  }
+#endif
+  view.thermal_pressure = "unknown";
   view.default_virtual_scale_percent = default_virtual_scale_percent_;
   view.hevc_available = hevc_available_;
   view.hevc_main10_available = hevc_main10_available_;
@@ -1074,6 +1099,25 @@ HostUiState HostController::snapshot_ui_state() {
     sv.live_fps = ch->live_fps;
     sv.live_capture_fps = ch->live_capture_fps;
     sv.live_encode_fps = ch->live_encode_fps;
+    sv.performance_preset =
+        ch->performance_preset_override.value_or(global_performance_preset_);
+    sv.priority_tier =
+        normalize_priority_tier_id(ch->priority_tier).value_or("auto");
+    sv.capture_new_fps = ch->live_capture_new_fps;
+    sv.capture_idle_repeat_fps = ch->live_capture_idle_repeat_fps;
+    sv.encode_fps = ch->live_encode_fps_opt;
+    sv.send_fps = ch->live_send_fps_opt;
+    sv.encode_ms = ch->live_encode_ms;
+    sv.send_queue_depth = ch->live_send_queue_depth;
+    sv.is_idle_paced = ch->live_is_idle_paced;
+    sv.peer_protocol_caps =
+        ch->cached_peer_protocol_caps.load(std::memory_order_relaxed);
+    sv.peer_is_legacy =
+        ch->cached_peer_is_legacy.load(std::memory_order_relaxed);
+    sv.readiness_stage =
+        ch->cached_readiness_stage.load(std::memory_order_relaxed);
+    sv.surface_generation =
+        ch->cached_surface_generation.load(std::memory_order_relaxed);
     sv.live_bitrate_mbps = ch->live_bitrate_mbps;
     sv.session_generation =
         ch->session_generation != 0 ? ch->session_generation
@@ -1552,6 +1596,8 @@ std::string HostController::build_diagnostic_locked() const {
      << "，不活跃补帧=";
   if (!idle_fps_policy_enabled_.load(std::memory_order_acquire)) {
     ss << "关闭";
+  } else if (idle_fps_.load(std::memory_order_acquire) == kIdleFpsModeAuto) {
+    ss << "自动（1s→30 / 5s→10 / 30s→2 FPS）";
   } else if (idle_fps_.load(std::memory_order_acquire) < 0) {
     ss << "跟随目标";
   } else {

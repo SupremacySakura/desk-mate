@@ -588,6 +588,10 @@ struct DeviceLink : public std::enable_shared_from_this<DeviceLink> {
   std::atomic<bool> mic_aec_ns_enabled{false};
   std::atomic<float> mic_rms_level{0.0F};
   std::atomic<std::uint64_t> mic_last_frame_ns{0};
+  std::atomic<std::uint8_t> cached_readiness_stage{0};
+  std::atomic<std::uint32_t> cached_surface_generation{0};
+  std::atomic<std::uint16_t> cached_peer_protocol_caps{0};
+  std::atomic<bool> cached_peer_is_legacy{false};
   std::uint32_t next_config_id{0};
 
   std::atomic<int32_t> last_dispatched_capture_intent{0};
@@ -746,7 +750,8 @@ struct DMBridge {
           deskmate::protocol::kInputCapColorProfile |
           deskmate::protocol::kInputCapMicUplink |
           deskmate::protocol::kInputCapLanUdpFec |
-          deskmate::protocol::kInputCapTextInput};
+          deskmate::protocol::kInputCapTextInput |
+          deskmate::protocol::kInputCapReadinessFeedback};
 
   std::atomic<bool> lan_enabled{true};
   std::atomic<bool> lan_stop_requested{false};

@@ -813,6 +813,7 @@ impl StudioMainWindow {
         let st_switch_tr = self.state.clone();
         let st_audio = self.state.clone();
         let st_pos = self.state.clone();
+        let st_prio = self.state.clone();
         let st_stop_share = self.state.clone();
         let st_more = self.state.clone();
         let st_start = self.state.clone();
@@ -824,6 +825,7 @@ impl StudioMainWindow {
         let cmd_switch_tr = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_audio = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_pos_qb = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_prio_qb = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_stop_share = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_pos_up = Rc::clone(&self.callbacks.on_exec_command);
         let apply_layout_cb = Rc::clone(&self.callbacks.on_apply_layout);
@@ -1114,6 +1116,18 @@ impl StudioMainWindow {
                                 ),
                             );
                             st_switch_tr.update(cx, |st, cx| {
+                                let (from_kind, work_mode) = st
+                                    .devices
+                                    .iter()
+                                    .find(|d| d.link_id == Some(link_id))
+                                    .map(|d| (d.transport_kind.clone(), d.work_mode))
+                                    .unwrap_or_else(|| (String::new(), 1));
+                                let (label, impact_summary) =
+                                    AppState::plan_transport_switch_hint(
+                                        &from_kind,
+                                        &target_kind,
+                                        work_mode,
+                                    );
                                 if st.is_mock_demo_mode() {
                                     if let Some(d) =
                                         st.devices.iter_mut().find(|d| d.link_id == Some(link_id))
@@ -1124,12 +1138,9 @@ impl StudioMainWindow {
                                         }
                                     }
                                 }
-                                let label = match target_kind.as_str() {
-                                    "usb_ip" => "USB 共享网络",
-                                    "lan" => "局域网",
-                                    _ => "USB 有线",
-                                };
-                                st.toast_message = Some(format!("正在切换连接方式为「{label}」"));
+                                st.toast_message = Some(format!(
+                                    "正在切换为「{label}」：{impact_summary}"
+                                ));
                                 cx.notify();
                             });
                         }),
@@ -1199,6 +1210,36 @@ impl StudioMainWindow {
                                         "正在调整设备方位为「{}」...",
                                         pos.short_label()
                                     ));
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_set_priority: Rc::new(move |tier, _w, cx| {
+                            let c = Rc::clone(&cmd_prio_qb);
+                            let wire = AppState::priority_tier_wire_id(tier);
+                            st_prio.update(cx, |st, cx| {
+                                let target = st
+                                    .selected_device()
+                                    .filter(|d| d.is_online())
+                                    .map(|d| (d.id.clone(), d.link_id));
+                                if let Some((id, link_id)) = target {
+                                    let lid_json = link_id
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| "null".to_string());
+                                    c(
+                                        "session.set_priority_tier",
+                                        &format!(
+                                            r#"{{"device_id":"{id}","link_id":{lid_json},"priority":"{wire}"}}"#
+                                        ),
+                                    );
+                                    st.set_device_priority_tier(&id, tier);
+                                    let label = match tier {
+                                        deskmate_app::DevicePriorityTier::Auto => "自动",
+                                        deskmate_app::DevicePriorityTier::Prioritized => "优先",
+                                        deskmate_app::DevicePriorityTier::Background => "后台",
+                                    };
+                                    st.toast_message =
+                                        Some(format!("已将设备调度优先级设为「{label}」"));
                                 }
                                 cx.notify();
                             });

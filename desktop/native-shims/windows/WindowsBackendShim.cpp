@@ -796,6 +796,25 @@ std::string build_lightweight_state_json(DmHostHandle* handle, uint64_t* out_rev
             ",\"tcp_port\":19820,\"pin\":" + json_string(pin) +
             ",\"qr_remaining_seconds\":" + std::to_string(qr_rem) +
             ",\"mdns_status\":" + json_string((lan_on && running) ? "mDNS 广播中" : "未发布") + "},";
+    std::string power_json = "\"power_thermal\":{\"battery_percent\":null,\"is_charging\":null,\"thermal_pressure\":\"unknown\"},";
+#ifdef _WIN32
+    {
+        SYSTEM_POWER_STATUS sps{};
+        if (GetSystemPowerStatus(&sps) != FALSE) {
+            const std::string bat =
+                ((sps.BatteryFlag & 128U) == 0U && sps.BatteryLifePercent <= 100U)
+                    ? std::to_string(static_cast<unsigned>(sps.BatteryLifePercent))
+                    : "null";
+            const std::string chg =
+                sps.ACLineStatus == 1U ? "true"
+                : (sps.ACLineStatus == 0U ? "false" : "null");
+            power_json = "\"power_thermal\":{\"battery_percent\":" + bat +
+                         ",\"is_charging\":" + chg +
+                         ",\"thermal_pressure\":\"unknown\"},";
+        }
+    }
+#endif
+    json += power_json;
     json += "\"update\":{\"current_version\":\"2.3.0\",\"phase\":\"upToDate\","
             "\"status_text\":\"已是最新版本\",\"auto_check_updates\":true}";
     json += "}";

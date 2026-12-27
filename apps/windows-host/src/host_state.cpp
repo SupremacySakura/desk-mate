@@ -163,6 +163,71 @@ deskmate::protocol::ClientPlatform PairedDevice::resolved_platform() const {
   return fallback_client_platform(manufacturer, display_name());
 }
 
+std::optional<std::string> normalize_performance_preset_id(
+    const std::string& raw) {
+  std::string low = trim_ws(raw);
+  for (char& ch : low) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (low == "smart_balanced" || low == "text_office" ||
+      low == "low_latency" || low == "high_quality" ||
+      low == "power_saver" || low == "custom") {
+    return low;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> normalize_priority_tier_id(const std::string& raw) {
+  std::string low = trim_ws(raw);
+  for (char& ch : low) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (low == "auto" || low == "prioritized" || low == "background") {
+    return low;
+  }
+  return std::nullopt;
+}
+
+double priority_tier_weight(const std::string& tier) noexcept {
+  if (tier == "prioritized") {
+    return 1.6;
+  }
+  if (tier == "background") {
+    return 0.55;
+  }
+  return 1.0;
+}
+
+std::optional<PerformancePresetSpec> performance_preset_spec(
+    const std::string& preset_id) noexcept {
+  if (preset_id == "smart_balanced") {
+    return PerformancePresetSpec{
+        deskmate::protocol::StreamQualityPreset::Standard, 1.0, true, true,
+        kIdleFpsModeAuto};
+  }
+  if (preset_id == "text_office") {
+    return PerformancePresetSpec{
+        deskmate::protocol::StreamQualityPreset::TextSharp, 1.15, true, true,
+        kIdleFpsModeAuto};
+  }
+  if (preset_id == "low_latency") {
+    return PerformancePresetSpec{
+        deskmate::protocol::StreamQualityPreset::Standard, 0.85, true, true,
+        kIdleFpsModeMatchTarget};
+  }
+  if (preset_id == "high_quality") {
+    return PerformancePresetSpec{
+        deskmate::protocol::StreamQualityPreset::TextSharp, 1.35, true, false,
+        kIdleFpsModeOff};
+  }
+  if (preset_id == "power_saver") {
+    return PerformancePresetSpec{
+        deskmate::protocol::StreamQualityPreset::Standard, 0.65, true, true,
+        10};
+  }
+  return std::nullopt;
+}
+
 bool PairedDevice::is_generic_name(const std::string& name) {
   const std::string t = trim_ws(name);
   return t.empty() || t == "Android" || t == "Accessory" || t == "DeskMate" ||
@@ -665,6 +730,60 @@ void SettingsStore::set_mirror_source(const std::string& id,
     auto& d = prefs_.paired_devices[*idx];
     if (d.mirror_source_device_name != device_name) {
       d.mirror_source_device_name = device_name;
+      save();
+    }
+  }
+}
+
+std::optional<std::string> SettingsStore::performance_preset_for(
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    return prefs_.paired_devices[*idx].performance_preset;
+  }
+  return std::nullopt;
+}
+
+void SettingsStore::set_performance_preset(
+    const std::string& id, const std::optional<std::string>& preset_id,
+    const std::string& serial) {
+  std::optional<std::string> normalized;
+  if (preset_id.has_value() && !preset_id->empty()) {
+    normalized = normalize_performance_preset_id(*preset_id);
+    if (!normalized.has_value()) {
+      return;
+    }
+  }
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.performance_preset != normalized) {
+      d.performance_preset = std::move(normalized);
+      save();
+    }
+  }
+}
+
+std::string SettingsStore::priority_tier_for(
+    const std::string& id, const std::string& serial) const {
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    const auto& tier = prefs_.paired_devices[*idx].priority_tier;
+    if (normalize_priority_tier_id(tier).has_value()) {
+      return tier;
+    }
+  }
+  return "auto";
+}
+
+void SettingsStore::set_priority_tier(const std::string& id,
+                                      const std::string& tier,
+                                      const std::string& serial) {
+  const auto normalized = normalize_priority_tier_id(tier);
+  if (!normalized.has_value()) {
+    return;
+  }
+  if (const auto idx = find_device_index(id, serial); idx.has_value()) {
+    auto& d = prefs_.paired_devices[*idx];
+    if (d.priority_tier != *normalized) {
+      d.priority_tier = *normalized;
       save();
     }
   }

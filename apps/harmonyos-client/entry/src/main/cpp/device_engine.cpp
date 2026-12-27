@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <random>
 #include <sstream>
+#include <tuple>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -851,6 +852,7 @@ bool DeviceEngine::StopSession()
     if (!worker_.joinable()) {
         running_.store(false);
         std::lock_guard lock(mutex_);
+        ResetReadinessStateLocked();
         transport_kind_ = TransportKind::None;
         lan_is_usb_ip_ = false;
         lan_user_initiated_ = false;
@@ -862,6 +864,7 @@ bool DeviceEngine::StopSession()
     running_.store(false);
     {
         std::lock_guard lock(mutex_);
+        ResetReadinessStateLocked();
         transport_kind_ = TransportKind::None;
         lan_is_usb_ip_ = false;
         lan_user_initiated_ = false;
@@ -930,6 +933,7 @@ bool DeviceEngine::SurfaceDestroyed(const std::string &surface_id)
             old_window = native_window_;
             native_window_ = nullptr;
             surface_dirty_ = true;
+            ResetReadinessStateLocked();
             config_dirty_.store(true, std::memory_order_release);
         }
     }
@@ -952,6 +956,12 @@ void DeviceEngine::SetNativeWindow(void *window)
         old_window = native_window_;
         native_window_ = window;
         surface_dirty_ = true;
+        if (window != old_window) {
+            if (window != nullptr) {
+                surface_generation_.fetch_add(1U, std::memory_order_acq_rel);
+            }
+            ResetReadinessStateLocked();
+        }
         config_dirty_.store(true, std::memory_order_release);
         const int fd = wake_fd_.load(std::memory_order_acquire);
         if (fd >= 0) {
@@ -1227,7 +1237,10 @@ bool DeviceEngine::SetWorkMode(int mode)
     pending_work_mode_.store(mode, std::memory_order_release);
     {
         std::lock_guard lock(mutex_);
-        work_mode_ = mode;
+        if (work_mode_ != mode) {
+            work_mode_ = mode;
+            ResetReadinessStateLocked();
+        }
     }
     const int fd = wake_fd_.load(std::memory_order_acquire);
     if (fd >= 0) {
@@ -1888,6 +1901,7 @@ bool DeviceEngine::CommitProfile(const StreamProfile &profile,
     performance_diagnostics_.ObserveStream(video_stream_id, now_ns);
     if (stream_changed) {
         observed_recovery_id_ = 0;
+        ResetReadinessStateLocked();
         render_stall_policy_.Reset(
             static_cast<std::int64_t>(now_ns / 1'000'000ULL),
             frames_received_,
@@ -1920,6 +1934,7 @@ void DeviceEngine::RollbackStream(std::uint32_t config_id,
         performance_diagnostics_.ObserveStream(
             previous_stream_->video_stream_id, SteadyNowNs());
         observed_recovery_id_ = 0;
+        ResetReadinessStateLocked();
         active_stream_ = previous_stream_;
         previous_stream_.reset();
         pending_profile_ = active_stream_->profile;
@@ -1929,6 +1944,7 @@ void DeviceEngine::RollbackStream(std::uint32_t config_id,
     } else {
         performance_diagnostics_.ObserveStream(0, SteadyNowNs());
         observed_recovery_id_ = 0;
+        ResetReadinessStateLocked();
         active_stream_.reset();
         pending_profile_.reset();
         profile_dirty_ = false;
@@ -1962,6 +1978,7 @@ void DeviceEngine::ReleaseDecoder(std::uint32_t config_id,
     }
     performance_diagnostics_.ObserveStream(0, SteadyNowNs());
     observed_recovery_id_ = 0;
+    ResetReadinessStateLocked();
     active_stream_.reset();
     previous_stream_.reset();
     pending_profile_.reset();
@@ -1987,6 +2004,7 @@ bool DeviceEngine::EnsureDecoder()
     std::optional<StreamProfile> profile;
     std::uint32_t target_stream_id = 0;
     void *window = nullptr;
+    std::uint32_t window_surface_gen = 0;
     bool is_lan_transport = false;
     std::shared_ptr<VideoDecoder> old_dec;
     {
@@ -1998,6 +2016,7 @@ bool DeviceEngine::EnsureDecoder()
         profile = pending_profile_;
         target_stream_id = active_stream_.has_value() ? active_stream_->video_stream_id : 0;
         window = native_window_;
+        window_surface_gen = surface_generation_.load(std::memory_order_acquire);
         if (window != nullptr) {
             std::lock_guard wlock(window_ref_mutex_);
             (void)RetainEngineNativeWindow(window);
@@ -2005,6 +2024,7 @@ bool DeviceEngine::EnsureDecoder()
         is_lan_transport = (transport_kind_ == TransportKind::Lan);
         old_dec = std::move(decoder_);
         decoder_stream_id_ = 0;
+        decoder_surface_generation_ = 0;
     }
     if (old_dec != nullptr) {
         old_dec->Close();
@@ -2044,6 +2064,7 @@ bool DeviceEngine::EnsureDecoder()
         if (ok) {
             decoder_ = dec;
             decoder_stream_id_ = target_stream_id;
+            decoder_surface_generation_ = window_surface_gen;
             decoder_is_10bit_ = config.is_10bit;
             ++decoder_opens_;
             active_codec_ = profile->encoder == VideoEncoder::Hevc ? "HEVC" : "H.264";
@@ -2474,6 +2495,156 @@ void DeviceEngine::TriggerRuntimeMain10Fallback(const char *reason)
     }
 }
 
+void DeviceEngine::ResetReadinessStateLocked()
+{
+    readiness_work_mode_ = 0;
+    readiness_stream_id_ = 0;
+    readiness_surface_generation_ = 0;
+    readiness_packets_received_ = false;
+    readiness_highest_stage_ = 0;
+    readiness_has_emitted_ = false;
+}
+
+void DeviceEngine::NoteReadinessPacketReceived(std::uint32_t stream_id)
+{
+    std::lock_guard lock(mutex_);
+    if (!active_stream_.has_value() ||
+        active_stream_->video_stream_id != stream_id) {
+        return;
+    }
+    if (work_mode_ != static_cast<int>(protocol::WorkMode::ExtendedDisplay) &&
+        work_mode_ != static_cast<int>(protocol::WorkMode::MirrorDisplay)) {
+        return;
+    }
+    const std::uint32_t cur_surface_gen =
+        surface_generation_.load(std::memory_order_acquire);
+    if (readiness_work_mode_ != work_mode_ ||
+        readiness_stream_id_ != stream_id ||
+        readiness_surface_generation_ != cur_surface_gen) {
+        ResetReadinessStateLocked();
+        readiness_work_mode_ = work_mode_;
+        readiness_stream_id_ = stream_id;
+        readiness_surface_generation_ = cur_surface_gen;
+    }
+    readiness_packets_received_ = true;
+}
+
+void DeviceEngine::UpdateSessionReadiness(
+    const VideoDecoder::Stats &decoder_stats)
+{
+    if (session_ == nullptr ||
+        !session_->readiness_feedback_negotiated() ||
+        session_->state() != SessionState::Streaming ||
+        !session_->negotiated_stream().has_value()) {
+        return;
+    }
+    const protocol::WorkMode wm = session_->work_mode();
+    const int wm_int = static_cast<int>(wm);
+    const bool is_video_mode =
+        wm == protocol::WorkMode::ExtendedDisplay ||
+        wm == protocol::WorkMode::MirrorDisplay;
+    const bool is_input_mode =
+        wm == protocol::WorkMode::KeyboardTrackpad ||
+        wm == protocol::WorkMode::DrawingTablet;
+    if (!is_video_mode && !is_input_mode) {
+        return;
+    }
+    const auto neg = *session_->negotiated_stream();
+    const std::uint32_t cur_surface_gen =
+        surface_generation_.load(std::memory_order_acquire);
+
+    std::vector<protocol::SessionReadinessMessage> pending;
+    {
+        std::lock_guard lock(mutex_);
+        const std::uint32_t expected_stream_id =
+            is_video_mode
+                ? (active_stream_.has_value() ? active_stream_->video_stream_id
+                                              : neg.video_stream_id)
+                : 0U;
+        if (readiness_work_mode_ != wm_int ||
+            readiness_stream_id_ != expected_stream_id ||
+            readiness_surface_generation_ != cur_surface_gen) {
+            ResetReadinessStateLocked();
+            readiness_work_mode_ = wm_int;
+            readiness_stream_id_ = expected_stream_id;
+            readiness_surface_generation_ = cur_surface_gen;
+        }
+        auto maybe_queue = [&](protocol::ReadinessStage stage,
+                               std::uint8_t flags,
+                               std::uint8_t current_highest,
+                               bool current_emitted) {
+            const std::uint8_t stage_val = static_cast<std::uint8_t>(stage);
+            if (current_emitted && stage_val <= current_highest) {
+                return std::pair<std::uint8_t, bool>{current_highest, current_emitted};
+            }
+            protocol::SessionReadinessMessage msg;
+            msg.version = protocol::kSessionReadinessEncodingVersion;
+            msg.work_mode = wm;
+            msg.stage = stage;
+            msg.flags = flags;
+            msg.video_stream_id = expected_stream_id;
+            msg.surface_generation = cur_surface_gen;
+            msg.config_generation = neg.config_id;
+            msg.reason_code = 0;
+            pending.push_back(msg);
+            return std::pair<std::uint8_t, bool>{stage_val, true};
+        };
+
+        std::uint8_t highest = readiness_highest_stage_;
+        bool emitted = readiness_has_emitted_;
+        if (is_input_mode) {
+            std::tie(highest, emitted) = maybe_queue(
+                protocol::ReadinessStage::InputChannelReady, 0U,
+                highest, emitted);
+        } else {
+            const bool decoder_matches =
+                decoder_ != nullptr &&
+                decoder_->surface_attached() &&
+                decoder_stream_id_ == expected_stream_id &&
+                decoder_surface_generation_ == cur_surface_gen;
+            const bool saw_rendered =
+                decoder_matches && decoder_stats.frames_rendered > 0;
+            const bool saw_decoded =
+                decoder_matches &&
+                (decoder_stats.output_callbacks > 0 || saw_rendered);
+            const bool saw_packets =
+                readiness_packets_received_ || saw_decoded;
+            if (saw_packets) {
+                std::tie(highest, emitted) = maybe_queue(
+                    protocol::ReadinessStage::PacketsReceived,
+                    protocol::kReadinessFlagVideoMode, highest, emitted);
+            }
+            if (saw_decoded) {
+                std::tie(highest, emitted) = maybe_queue(
+                    protocol::ReadinessStage::DecodedOutput,
+                    protocol::kReadinessFlagVideoMode, highest, emitted);
+            }
+            if (saw_rendered) {
+                std::tie(highest, emitted) = maybe_queue(
+                    protocol::ReadinessStage::RenderCommitted,
+                    protocol::kReadinessFlagVideoMode, highest, emitted);
+            }
+        }
+    }
+
+    for (const auto &msg : pending) {
+        if (session_->send_session_readiness(msg) !=
+            protocol::SessionCommandStatus::Ok) {
+            break;
+        }
+        std::lock_guard lock(mutex_);
+        if (readiness_work_mode_ == wm_int &&
+            readiness_surface_generation_ == cur_surface_gen &&
+            readiness_stream_id_ == msg.video_stream_id) {
+            const std::uint8_t stage_val = static_cast<std::uint8_t>(msg.stage);
+            if (!readiness_has_emitted_ || stage_val > readiness_highest_stage_) {
+                readiness_highest_stage_ = stage_val;
+                readiness_has_emitted_ = true;
+            }
+        }
+    }
+}
+
 void DeviceEngine::DrainVideo()
 {
     if (session_ == nullptr || decoder_ == nullptr) {
@@ -2504,6 +2675,7 @@ void DeviceEngine::DrainVideo()
         const bool keyframe =
             (frame.header.flags & protocol::kFlagKeyFrame) != 0;
         const std::optional<std::uint32_t> recovery_id = frame.recovery_id;
+        NoteReadinessPacketReceived(frame.header.video_stream_id);
         if (decoder_->Push(std::move(frame.payload),
                            static_cast<std::int64_t>(frame.header.timestamp_us),
                            keyframe)) {
@@ -2904,9 +3076,11 @@ void DeviceEngine::WorkerMain()
         session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
         session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
         session_config.supports_clipboard_sync = true;
+        session_config.supports_readiness_feedback = true;
         const std::uint64_t io_rx_baseline = io.stats().bytes_read;
         {
             std::lock_guard lock(mutex_);
+            ResetReadinessStateLocked();
             session_failure_.clear();
             ++performance_generation_;
             performance_rx_baseline_bytes_ = io_rx_baseline;
@@ -3088,6 +3262,7 @@ void DeviceEngine::WorkerMain()
             if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
                 {
                     std::lock_guard lock(mutex_);
+                    ResetReadinessStateLocked();
                     session_state_ = "reconnecting";
                     host_capabilities_ = protocol::HostCapabilities{};
                     input_queue_.clear();
@@ -3412,6 +3587,9 @@ void DeviceEngine::WorkerMain()
                 std::lock_guard lock(mutex_);
                 decoder_stats_ = latest_decoder;
                 rx_bytes_ = io_snapshot.bytes_read;
+                if (work_mode_ != cur_wm) {
+                    ResetReadinessStateLocked();
+                }
                 work_mode_ = cur_wm;
                 work_mode_rejection_count_ = rej_count;
                 work_mode_ack_revision_ = wm_ack_rev;
@@ -3436,11 +3614,17 @@ void DeviceEngine::WorkerMain()
                             *session_->failure()));
                 }
             }
+            if (!session_->is_terminal()) {
+                const VideoDecoder::Stats rd_decoder =
+                    decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+                UpdateSessionReadiness(rd_decoder);
+            }
 
             if (session_->is_terminal()) {
                 const auto failure = session_->failure();
                 {
                     std::lock_guard lock(mutex_);
+                    ResetReadinessStateLocked();
                     session_state_ =
                         (failure.has_value() &&
                          *failure == protocol::SessionFailure::PeerDisconnected)
@@ -3733,6 +3917,7 @@ bool DeviceEngine::PushLanUdpFrame(deskmate::lan::LanReassembledFrame &&frame)
         ++frames_dropped_;
         return false;
     }
+    NoteReadinessPacketReceived(frame.video_stream_id);
     const bool keyframe = frame.is_keyframe;
     const bool was_waiting =
         keyframe ? dec->stats().waiting_for_keyframe : false;
@@ -3804,6 +3989,7 @@ void DeviceEngine::DrainLanVideo(platform::LanClientSession &lan_client)
             ++tcp_batch_dropped;
             continue;
         }
+        NoteReadinessPacketReceived(frame.header.video_stream_id);
         const bool keyframe =
             (frame.header.flags & protocol::kFlagKeyFrame) != 0;
         const bool was_waiting =
@@ -4060,8 +4246,10 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
     session_config.client_platform = protocol::ClientPlatform::HarmonyOS;
     session_config.limits.initial_idr_timeout_ns = 10'000'000'000ULL;
     session_config.supports_clipboard_sync = true;
+    session_config.supports_readiness_feedback = true;
     {
         std::lock_guard lock(mutex_);
+        ResetReadinessStateLocked();
         active_pixel_format_.clear();
         session_failure_.clear();
         active_stream_.reset();
@@ -4574,6 +4762,9 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
             std::lock_guard lock(mutex_);
             decoder_stats_ = latest_decoder;
             rx_bytes_ = lan_client.tcp_rx_bytes();
+            if (work_mode_ != cur_wm) {
+                ResetReadinessStateLocked();
+            }
             work_mode_ = cur_wm;
             work_mode_rejection_count_ = rej_count;
             work_mode_ack_revision_ = wm_ack_rev;
@@ -4615,6 +4806,11 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                     std::string(protocol::session_failure_name(*session_->failure()));
             }
         }
+        if (!session_->is_terminal()) {
+            const VideoDecoder::Stats rd_decoder =
+                decoder_ != nullptr ? decoder_->stats() : VideoDecoder::Stats{};
+            UpdateSessionReadiness(rd_decoder);
+        }
 
         const std::uint64_t perf_now_ns = SteadyNowNs();
         const bool perf_due =
@@ -4644,6 +4840,7 @@ bool DeviceEngine::RunLanConnection(platform::LanConnectRequest &req,
                 req = trusted_reconnect_req;
                 {
                     std::lock_guard lock(mutex_);
+                    ResetReadinessStateLocked();
                     session_state_ = "reconnecting";
                     host_capabilities_ = protocol::HostCapabilities{};
                     input_queue_.clear();
@@ -4784,6 +4981,7 @@ std::string DeviceEngine::SnapshotJson() const
          << "\"rxBytes\":" << rx_bytes_ << ","
          << "\"lifecycle\":\"" << lifecycle_ << "\","
          << "\"surface\":\"" << (surface_id_.empty() ? "none" : "attached") << "\","
+         << "\"surface_generation\":" << surface_generation_.load(std::memory_order_acquire) << ","
          << "\"framesReceived\":" << frames_received_.load(std::memory_order_relaxed) << ","
          << "\"framesDropped\":" << frames_dropped_ << ","
          << "\"decoderRendered\":" << decoder_stats.frames_rendered << ","
