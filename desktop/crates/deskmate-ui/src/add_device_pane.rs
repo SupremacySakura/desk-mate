@@ -99,14 +99,18 @@ pub fn render_add_device_canvas(
         .rounded(Radii::STAGE)
         .bg(p.well)
         .flex()
+        .flex_col()
         .items_center()
-        .justify_center()
+        .justify_start()
         .overflow_y_scroll()
-        .p(px(20.0))
+        .px(px(20.0))
+        .pt(px(20.0))
+        .pb(px(28.0))
         .child(
             div()
                 .w_full()
                 .max_w(px(520.0))
+                .flex_shrink_0()
                 .p(px(24.0))
                 .rounded(Radii::CARD)
                 .bg(p.card)
@@ -231,6 +235,7 @@ fn render_pairing_section(
         })
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -240,13 +245,16 @@ fn render_pairing_section(
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
+                        .text_center()
                         .child(model.instruction_label),
                 )
                 .child(
                     div()
+                        .w_full()
                         .font_family(mono_font_family())
                         .text_size(px(11.5))
                         .text_color(p.text3)
+                        .text_center()
                         .child(format!("{address_text} · 接入 USB 数据线可免配对直连")),
                 ),
         )
@@ -387,6 +395,7 @@ fn render_download_section(
         )
         .child(
             div()
+                .w_full()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -396,10 +405,12 @@ fn render_download_section(
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
+                        .text_center()
                         .child(model.instruction_label),
                 )
                 .child(
                     div()
+                        .w_full()
                         .text_size(px(12.0))
                         .text_color(p.text2)
                         .text_center()
@@ -407,9 +418,11 @@ fn render_download_section(
                 )
                 .child(
                     div()
+                        .w_full()
                         .font_family(mono_font_family())
                         .text_size(px(11.0))
                         .text_color(p.text3)
+                        .text_center()
                         .child(url),
                 ),
         )
@@ -417,6 +430,8 @@ fn render_download_section(
             div()
                 .flex()
                 .items_center()
+                .justify_center()
+                .flex_wrap()
                 .gap(px(8.0))
                 .child(
                     primary_button("dl-copy-url", p, "复制下载链接", state.reduced_motion)

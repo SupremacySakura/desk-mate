@@ -147,6 +147,7 @@ struct HomeComputerCard {
               .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
               .backgroundColor(this.theme().primarySoft)
               .borderRadius(5)
+              .maxLines(1)
               .flexShrink(0)
           }
 
@@ -997,6 +998,7 @@ export struct HomeView {
                 .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
                 .backgroundColor(this.theme().primarySoft)
                 .borderRadius(5)
+                .maxLines(1)
                 .flexShrink(0)
             }
             Text(card.addressText)
@@ -1015,6 +1017,7 @@ export struct HomeView {
               .height(7)
               .borderRadius(4)
               .backgroundColor(this.theme().online)
+              .flexShrink(0)
             Text(card.statusText)
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
@@ -1068,49 +1071,95 @@ export struct HomeView {
       Divider().color(this.theme().divider).strokeWidth(0.8)
 
       // Quick mode strip header
-      Row({ space: 8 }) {
-        Text('一键进入模式')
-          .fontSize(11.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.theme().text2)
-        if (this.lastModeForCard(card).length > 0) {
-          Text(`上次：${harmonyModeLaunchTitle(this.lastModeForCard(card))}`)
-            .fontSize(10.5)
-            .fontColor(this.theme().primaryDeep)
-            .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
-            .backgroundColor(this.theme().primarySoft)
-            .borderRadius(999)
-        }
-        Blank()
-        if (this.modeReorderEditing || this.modeOrderCustomized) {
-          Button('恢复默认顺序', { type: ButtonType.Capsule })
+      Column({ space: 6 }) {
+        Row({ space: 6 }) {
+          if (this.compact) {
+            Text('一键进入模式')
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.theme().text2)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          } else {
+            Row({ space: 6 }) {
+              Text('一键进入模式')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme().text2)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .flexShrink(0)
+              if (this.lastModeForCard(card).length > 0) {
+                Text(`上次：${harmonyModeLaunchTitle(this.lastModeForCard(card))}`)
+                  .fontSize(10.5)
+                  .fontColor(this.theme().primaryDeep)
+                  .padding({ left: 6, right: 6, top: 1.5, bottom: 1.5 })
+                  .backgroundColor(this.theme().primarySoft)
+                  .borderRadius(999)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .flexShrink(1)
+              }
+            }
+            .layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
+          }
+          if (!this.compact && (this.modeReorderEditing || this.modeOrderCustomized)) {
+            Button('恢复默认顺序', { type: ButtonType.Capsule })
+              .height(24)
+              .padding({ left: 8, right: 8 })
+              .fontSize(10.5)
+              .fontColor(this.theme().primaryDeep)
+              .backgroundColor(this.theme().primarySoft)
+              .flexShrink(0)
+              .onClick(() => this.onResetModeOrder())
+          }
+          Button(this.modeReorderEditing ? '完成' : '排序', { type: ButtonType.Capsule })
             .height(24)
-            .padding({ left: 8, right: 8 })
+            .padding({ left: 9, right: 9 })
             .fontSize(10.5)
-            .fontColor(this.theme().primaryDeep)
-            .backgroundColor(this.theme().primarySoft)
-            .onClick(() => this.onResetModeOrder())
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.modeReorderEditing ? this.theme().onPrimary : this.theme().text2)
+            .backgroundColor(this.modeReorderEditing ? this.theme().primary : this.theme().well)
+            .flexShrink(0)
+            .onClick(() => {
+              this.modeReorderEditing = !this.modeReorderEditing;
+            })
+          Button('全部', { type: ButtonType.Capsule })
+            .height(24)
+            .padding({ left: 9, right: 9 })
+            .fontSize(10.5)
+            .fontColor(this.theme().text2)
+            .backgroundColor(this.theme().well)
+            .flexShrink(0)
+            .onClick(() => this.onOpenComputerModes(card))
         }
-        Button(this.modeReorderEditing ? '完成' : '排序', { type: ButtonType.Capsule })
-          .height(24)
-          .padding({ left: 9, right: 9 })
-          .fontSize(10.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.modeReorderEditing ? this.theme().onPrimary : this.theme().text2)
-          .backgroundColor(this.modeReorderEditing ? this.theme().primary : this.theme().well)
-          .onClick(() => {
-            this.modeReorderEditing = !this.modeReorderEditing;
-          })
-        Button('全部', { type: ButtonType.Capsule })
-          .height(24)
-          .padding({ left: 9, right: 9 })
-          .fontSize(10.5)
-          .fontColor(this.theme().text2)
-          .backgroundColor(this.theme().well)
-          .onClick(() => this.onOpenComputerModes(card))
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        if (this.compact && (this.modeReorderEditing || this.modeOrderCustomized)) {
+          Row({ space: 8 }) {
+            Text(this.modeReorderEditing ? '点击卡片箭头调整顺序' : '已使用自定义顺序')
+              .fontSize(10.5)
+              .fontColor(this.theme().text3)
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Button('恢复默认顺序', { type: ButtonType.Capsule })
+              .height(24)
+              .padding({ left: 8, right: 8 })
+              .fontSize(10.5)
+              .fontColor(this.theme().primaryDeep)
+              .backgroundColor(this.theme().primarySoft)
+              .flexShrink(0)
+              .onClick(() => this.onResetModeOrder())
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
       }
       .width('100%')
-      .alignItems(VerticalAlign.Center)
 
       // Form-factor-ordered quick mode chips
       Column({ space: 8 }) {

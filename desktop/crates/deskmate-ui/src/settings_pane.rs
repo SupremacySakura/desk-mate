@@ -3293,17 +3293,26 @@ fn render_section_card(
                             col.child(
                                 div()
                                     .id("diag-redacted-preview-scroll")
+                                    .w_full()
                                     .max_h(px(200.0))
+                                    .flex_shrink_0()
                                     .p(px(12.0))
                                     .rounded(Radii::CONTROL)
                                     .bg(p.well)
                                     .border_1()
                                     .border_color(p.line)
                                     .overflow_y_scroll()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .text_color(p.text2)
-                                    .child(preview_text),
+                                    .on_scroll(|_ev, _w, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .font_family(mono_font_family())
+                                            .text_size(px(10.5))
+                                            .text_color(p.text2)
+                                            .child(preview_text),
+                                    ),
                             )
                         }),
                 ))
@@ -3311,10 +3320,15 @@ fn render_section_card(
                     card.child(hairline_divider(p)).child(
                         div()
                             .id("diag-logs-scroll")
+                            .w_full()
                             .max_h(px(140.0))
+                            .flex_shrink_0()
                             .p(px(12.0))
                             .bg(p.well)
                             .overflow_y_scroll()
+                            .on_scroll(|_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
                             .flex()
                             .flex_col()
                             .gap(px(3.0))

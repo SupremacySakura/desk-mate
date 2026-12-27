@@ -263,16 +263,20 @@ fn is_valid_pairing_uri(uri: &str) -> bool {
     let query = &uri["deskmate://pair?".len()..];
     let mut has_valid_ip = false;
     let mut has_non_empty_pin = false;
+    let mut has_non_empty_tok = false;
+    let mut port_valid = true;
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
                 "ip" => has_valid_ip = !is_unspecified_ip(v),
                 "pin" => has_non_empty_pin = !v.trim().is_empty(),
+                "tok" => has_non_empty_tok = !v.trim().is_empty(),
+                "port" => port_valid = matches!(v.trim().parse::<u16>(), Ok(p) if p > 0),
                 _ => {}
             }
         }
     }
-    has_valid_ip && has_non_empty_pin
+    has_valid_ip && port_valid && (has_non_empty_pin || has_non_empty_tok)
 }
 
 /// Offline installation instructions shown when internet access is unavailable (T14 / C01).
@@ -612,6 +616,63 @@ mod tests {
                 payload: "deskmate://pair?ip=192.168.101.10&port=19820&pin=123456".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn pairing_qr_accepts_v2_tok_and_legacy_pin_and_rejects_invalid_uris() {
+        let mut state = AppState::new(Vec::new());
+        state.lan_enabled = true;
+        state.lan_running = true;
+        state.lan_local_ip = "192.168.101.105".to_string();
+        state.lan_tcp_port = 19820;
+        state.lan_pin = "654321".to_string();
+        state.lan_qr_remaining_s = 120;
+
+        // Real LAN v2 URI with ephemeral `tok=` instead of `pin=`.
+        let v2_uri = "deskmate://pair?v=2&ip=192.168.101.105&port=19820&fp=abcdef0123456789&tok=0123456789abcdef&name=Mac%20Mini";
+        state.lan_qr_uri = v2_uri.to_string();
+        assert_eq!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Ready {
+                payload: v2_uri.to_string(),
+            }
+        );
+
+        // Legacy `pin=` URI remains supported.
+        let legacy_uri = "deskmate://pair?ip=192.168.101.105&port=19820&pin=654321";
+        state.lan_qr_uri = legacy_uri.to_string();
+        assert_eq!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Ready {
+                payload: legacy_uri.to_string(),
+            }
+        );
+
+        // Missing both `pin` and `tok`.
+        state.lan_qr_uri = "deskmate://pair?v=2&ip=192.168.101.105&port=19820&fp=abcdef".to_string();
+        assert!(matches!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Unavailable { .. }
+        ));
+
+        // Invalid `port=0` and non-numeric port.
+        state.lan_qr_uri = "deskmate://pair?v=2&ip=192.168.101.105&port=0&tok=0123456789abcdef".to_string();
+        assert!(matches!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Unavailable { .. }
+        ));
+        state.lan_qr_uri = "deskmate://pair?v=2&ip=192.168.101.105&port=abc&tok=0123456789abcdef".to_string();
+        assert!(matches!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Unavailable { .. }
+        ));
+
+        // Unspecified IP rejected even when `tok=` is present.
+        state.lan_qr_uri = "deskmate://pair?v=2&ip=0.0.0.0&port=19820&tok=0123456789abcdef".to_string();
+        assert!(matches!(
+            pairing_qr_model(&state).availability,
+            QrAvailability::Unavailable { .. }
+        ));
     }
 
     #[test]
