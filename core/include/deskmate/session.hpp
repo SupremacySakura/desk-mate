@@ -66,6 +66,8 @@ class HostSession {
   [[nodiscard]] WorkMode work_mode() const;
   void set_mirror_available(bool available);
   [[nodiscard]] bool mirror_available() const;
+  void set_input_share_available(bool available);
+  [[nodiscard]] bool input_share_available() const;
   [[nodiscard]] SessionCommandStatus set_work_mode(WorkMode mode);
   [[nodiscard]] StreamQualityMessage stream_quality() const;
   [[nodiscard]] std::uint64_t stream_quality_revision() const;
@@ -137,6 +139,18 @@ class HostSession {
   take_lan_transport_feedback_messages();
   [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
   last_lan_transport_feedback() const;
+  [[nodiscard]] bool peer_supports_readiness_feedback() const;
+  [[nodiscard]] bool readiness_feedback_negotiated() const;
+  [[nodiscard]] bool peer_supports_input_share() const;
+  [[nodiscard]] bool input_share_negotiated() const;
+  [[nodiscard]] SessionCommandStatus send_session_readiness(
+      const SessionReadinessMessage& message);
+  [[nodiscard]] std::vector<SessionReadinessMessage>
+  take_session_readiness_messages();
+  [[nodiscard]] SessionCommandStatus send_input_share_control(
+      const InputShareControlMessage& message);
+  [[nodiscard]] std::vector<InputShareControlMessage>
+  take_input_share_control_messages();
 
  private:
   struct Impl;
@@ -218,6 +232,18 @@ class DeviceSession {
   take_lan_transport_feedback_messages();
   [[nodiscard]] const std::optional<LanTransportFeedbackMessage>&
   last_lan_transport_feedback() const;
+  [[nodiscard]] bool peer_supports_readiness_feedback() const;
+  [[nodiscard]] bool readiness_feedback_negotiated() const;
+  [[nodiscard]] bool peer_supports_input_share() const;
+  [[nodiscard]] bool input_share_negotiated() const;
+  [[nodiscard]] SessionCommandStatus send_session_readiness(
+      const SessionReadinessMessage& message);
+  [[nodiscard]] std::vector<SessionReadinessMessage>
+  take_session_readiness_messages();
+  [[nodiscard]] SessionCommandStatus send_input_share_control(
+      const InputShareControlMessage& message);
+  [[nodiscard]] std::vector<InputShareControlMessage>
+  take_input_share_control_messages();
   [[nodiscard]] WorkMode work_mode() const;
   [[nodiscard]] HostCapabilities host_capabilities() const;
   [[nodiscard]] SessionCommandStatus request_idr();

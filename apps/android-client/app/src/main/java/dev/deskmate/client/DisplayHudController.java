@@ -24,7 +24,7 @@ import java.util.Locale;
  * Full-screen display HUD mirroring HarmonyOS DisplayHudOverlay.ets:
  * - Draggable toggle pill with 1:1 tracking, rubberband overscroll, momentum
  *   edge snap (left/right), and 3.5s idle dimming
- * - Expandable pills: 返回主页 / 横竖屏翻转 / 键鼠
+ * - Expandable pills: 返回主页 / 横竖屏翻转 / 触控板
  * - Top-right two-row telemetry capsule with incremental diff updates
  */
 final class DisplayHudController {
@@ -209,7 +209,7 @@ final class DisplayHudController {
             wakeFromIdle();
             onToggleOrientation.run();
         });
-        hudKeyboardBtn = makeActionPill("键鼠", R.drawable.ic_quiet_touch, 16f, () -> {
+        hudKeyboardBtn = makeActionPill("触控板", R.drawable.ic_quiet_touch, 16f, () -> {
             wakeFromIdle();
             onSwitchToKeyboard.run();
         });

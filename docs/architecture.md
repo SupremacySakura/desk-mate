@@ -18,8 +18,11 @@ macOS Host (apps/macos-host)             HarmonyOS Client (apps/harmonyos-client
 └─ Bridge.cpp（libusb 多链路 AOA 中心）
                  │                                              │
                  ├── 桌面共享纯逻辑 (desktop-core/, Rust) ── Windows Host (apps/windows-host)
-                 │   C-ABI 静态库：WindowSnapbackPlanner · DisplayTopology
-                 │   TrackpadEngine · MultiFingerGestureRouter（零外部依赖）
+                 │   C-ABI 静态库（零外部 crate 依赖）：
+                 │   snapback · topology · trackpad · gestures
+                 │   v2.5.0: capability · input_focus · readiness · recovery
+                 │           transport · input_share_routing · perf_policy
+                 │           multi_device_scheduler
                  │                                              │
                  └────────── 共享 C++20 核心 (core/) ───────────┘
                      32B 显式小端头部 · HostSession / DeviceSession
@@ -53,6 +56,46 @@ GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合�
 | **FEC 与密码学加速（`lan_fec` / `lan_crypto`）** | GF(256) RS-FEC 采用 ARM NEON（`vqtbl1q_u8`）/ x86 SSSE3（`_mm_shuffle_epi8`）SIMD 查表与零分配 scratch 池；ChaCha20 采用 NEON/SSE2 4 块向量化加密，降低高刷大帧 CPU 开销。 |
 | **会话状态机（`session`）** | `CLIENT_HELLO → STREAM_PREPARE → STREAM_READY → STREAM_COMMIT → STREAM_COMMITTED → 首个匹配 IDR`；`STREAM_PREPARE` 支持 `kClientConfigFlagExtendedPrepare (0x0100)` 向后兼容扩展 4 字节 `HostCapabilities` 尾部（含 `kInputCapCanvasNativeTouch = 0x0100`、`kInputCapColorProfile = 0x0200`、`kInputCapMicUplink = 0x0400`、`kInputCapHdr10 = 0x0800`）；支持 `SetWorkMode (0x0C)` 在不断连下热切换工作模式、`SetColorProfile (0x1A)` 切换 8-bit/Display P3 色彩配置及 `DynamicRangeMode`（`Sdr8Bit` / `Sdr10Bit` / `Hdr10Pq`，支持 `PixelFormat::P010` 协商与自动回退 `Nv12`）、`MicControl (0x19)` 协调双向音频静音/启停、`Pause/PauseAck`、`Resume`、两阶段运行中重配、1 秒心跳与 3 秒失联检测、锁屏/睡眠/权限撤销独立降级状态、以及 `0x05` 四时间戳 RTT/漂移估算。 |
 | **优先级发送与恢复（`scheduler` / `recovery`）** | 控制、输入与校时消息在视频分片边界优先发送；拥塞（待发字节超限或未发帧年龄超限）时仅在完整 GOP 边界丢弃尚未开始发送的旧帧并请求新 IDR；接收端 `DeviceRecoveryGate` 维护 `recovery_id` 与 150 ms 重试去抖，旧代际 P 帧不进入解码器，故障期间冻结并保留 **Last Good Frame**。 |
+
+### 2.1 `desktop-core/` 零外部依赖 Rust 模块清单
+
+`desktop-core/`（C-ABI 静态库，零外部 crate 依赖）集中维护桌面双端共享的纯逻辑与策略引擎：
+
+| 模块 | 职责 |
+| --- | --- |
+| `snapback` | 窗口回弹规划（`WindowSnapbackPlanner`） |
+| `topology` | 多屏空间拓扑与锚点排布（`DisplayTopology`） |
+| `trackpad` | 纯用户态触控板物理引擎（`TrackpadEngine`） |
+| `gestures` | 多指手势路由（`MultiFingerGestureRouter`） |
+| `capability`（v2.5.0） | 五态设备能力评估矩阵与协议能力位镜像（含 `kInputCapReadinessFeedback` / `kInputCapInputShare`） |
+| `input_focus`（v2.5.0） | 单一输入焦点协调器（快捷键同步切换 / 边缘穿屏首次点击转移键盘 / 焦点拒绝与释放） |
+| `readiness`（v2.5.0） | 11 阶段连接状态机与代际就绪证据跟踪（`DeviceReadinessTracker`、`ReadinessStage`） |
+| `recovery`（v2.5.0） | 三级恢复升级模型与按 `(device_id, attempt_id, stage_key)` 有界重试预算（默认 `2` 次） |
+| `transport`（v2.5.0） | 兼容链路排序与切换保护（高速有线 IP-over-USB > USB 直连 AOA > 无线局域网） |
+| `input_share_routing`（v2.5.0） | 键鼠共享快捷键冲突检测、边缘穿屏边界与路由规则 |
+| `perf_policy`（v2.5.0） | 单设备权威性能偏好、智能空闲补帧、弱网连续性、电量/热压力与本地场景调节 |
+| `multi_device_scheduler`（v2.5.0） | 多设备手动优先级（自动/优先/后台）与控制/音频保底公平资源分配 |
+
+### 2.2 `apps/common/` 零外部依赖 C++20 v2.5.0 新增组件
+
+| 头文件 / 模块 | 职责与能力边界 |
+| --- | --- |
+| `aoa.hpp` / `aoa_hid.hpp`（`aoa_hid`） | `aoa.hpp` 新增 AOA 2.0 HID 控制请求常量（`54/55/56/57`）与 `is_aoa_hid_protocol_supported()`；`aoa_hid.hpp` 提供 `AoaHidController`、`UsbControlTransport`、`AoaHidProbeSummary`，封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（8B）/ Relative Mouse+Wheel（5B）报告、分片描述符上传、原子回滚与幂等注销。 |
+| `input_share.hpp`（`input_share`） | 键鼠共享（模式 5）宿主引擎 `InputShareEngine`：入口门禁（`InputShareEntryConfig::combination_verified` 默认 `false`）、独立授权决策、强身份校验、控制通道租约看门狗、本地优先急停（不等待对端 ACK）、切入前按住键抑制、系统保留快捷键屏蔽、macOS 6 项编辑键转换与零键入内容 `DiagnosticSnapshot`。 |
+| `performance_diagnostics.hpp`（`StagedPerformanceSnapshot`） | 新增 `StagedPerformanceSnapshot` 与有界单调 `FrameIntervalWindow`：用 `std::optional` 严格区分未采集与实测 `0`，独立记录采集新帧/空闲重复帧/编码/发送/接收/解码输出/渲染提交/系统呈现 FPS、活跃与静止分离的最近秩 P95/P99、码率分解与丢包分子分母；`staged_presentation_label()` 避免将渲染提交或 RTT 混同为光学呈现；切流/换设备时自动清零。 |
+
+### 2.3 `desktop/crates/deskmate-app/` 业务状态与配置模块（v2.5.0）
+
+除既有 `config`、`config_writer`、`migration`、`perf`、`snapshot`、`state`、`theme`、`topology` 外，v2.5.0 补充以下核心模块并复用 `desktop-core` 的 `capability` / `input_focus` / `readiness`：
+
+| 模块 | 职责 |
+| --- | --- |
+| `preferences` | 全局默认与单设备独立覆盖继承（`PreferenceResolver`）、设备身份强度分类（`DeviceIdentityStrength`）、编辑态保护（`EditSessionGuard`）与设备移除清理；**独立授权持久化文件 `input-share-auth.json`**（`InputShareAuthorizationStore`），与普通 `config-v2.json` 严格隔离。 |
+| `report` | 白名单本地脱敏报告生成与原子导出（`build_redacted_report`、`export_report_atomic`、`assert_no_sensitive_leaks`），确保预览与导出内容一致且不自动上传。 |
+| `onboarding` | 首次安装 / 已有用户 / 手动重开引导态、下载码与配对码分离模型、离线安装指引以及首次扩展成功后的真实边缘方向提示（`FirstExtensionDirectionHint`）。 |
+| `work_modes` | 统一五种工作模式词典（`WORK_MODES`、`WORK_MODE_ORDER`：扩展副屏 `1` / 镜像主屏 `3` / 键鼠共享 `5` / 键盘与触控板 `2` / 数位板 `4`）、旧名搜索别名与无视频状态文案保护（Vibe Coding 归属模式 `2` 内部布局，非第六模式）。 |
+| `perf_attribution` | 基于分阶段真实数据的瓶颈归因（`classify_perf_sample`、`PerfAttributionTracker`），严格区分正常静止节流与编码/网络/USB/解码瓶颈。 |
+| `settings` | **6 组规范设置架构**（`SettingsSection`：通用 / 连接 / 显示 / 输入 / 音频与协同 / 系统与诊断）、单项搜索注册表（`SETTINGS_SEARCH_ITEMS`）及旧入口跳转解析。 |
 
 ---
 
@@ -128,9 +171,24 @@ GPUI 使用单个后台写入线程持久化 `config-v2.json`。待写配置合�
 - **画质与最高码率设置（`SettingsView.ets`）**：设置页提供「画质模式」（标准 / 文字清晰）与「最高码率」（自动或具体 Mbps 档位），选择后经 `native.setStreamQuality()` 下发 `SetStreamQuality`（`0x0D`）热更新，**实时生效、无需重连**；`normalizeMaxBitrateMbps()` 把取值钳制到 `5–120 Mbps`（`0` 表示自动）。诊断页同步展示**工作模式**、**画质与码率**与**主机能力**（含镜像 / 画质 / HDR10 能力位）及 **10-bit / HDR** 状态行，便于核对当前生效档位与主机支持情况。
 - **透明交互承接层与自定义 Touch Bar 场景（`TouchBarCustomScenes.ets`、`TouchBarEditorModal.ets`）**：`DisplayHudOverlay` 保持 `HitTestMode.None` 空白穿透且避免外层 `zIndex` 拦截底层触控与手写笔事件；客户端支持最多 12 套自定义 Touch Bar 场景、4–8 槽位可视化编辑与按前台应用 `350 ms` 防抖自动切换，并支持 `OH_AVCapability` Main10 探测与 `OH_COLORSPACE_BT2020_PQ_LIMIT` HDR Surface 渲染。
 
+### 4.4 Android 与 HarmonyOS 同构纯逻辑模型（v2.5.0）
+
+为保证双移动端离线单元测试（无 Android SDK / HarmonyOS runtime 依赖）与状态语义严格一致，双端对称维护以下纯逻辑模块：
+
+| 模型（Android Java / HarmonyOS ArkTS） | 职责 |
+| --- | --- |
+| `InputShareConsentState` | 模式 5（键鼠共享）独立授权状态机、弱身份仅允许「仅本次允许」保护、后台常驻停止状态栏语义与隔离的受信任主机列表。 |
+| `MobileWorkspaceModel` | 首页电脑卡合并与设置返回来源（T16）、手机/平板默认模式排序与自定义重排/重置（T17）、统一五种工作模式词典与旧名别名（T21）、6 组规范设置与单项搜索（T22）、精简全屏悬浮栏与不可隐藏安全状态（T30）、Vibe Coding 快捷入口（非第六模式，T31）以及减弱动态效果/长名称排版辅助（T33/T34）。 |
+| `DisplayTransitionState`（已更新） | 新增 `WORK_MODE_INPUT_SHARE = 5` 与无视频模式判定（`isVideoMode()`）、`ReadinessStage`（`0..=5`）阶段文案以及渲染表面重建时的 `surfaceGeneration` 证据作废机制。 |
+| `DefaultConnectModePolicy`（已更新） | 新增 `MODE_INPUT_SHARE` 与 `MODE_VIBE_CODING`（仅作为模式 `2` 内部布局别名，非第六模式）；强制阻止在应用重启或自动连接时静默恢复键鼠共享、录音、PTT 锁定或未完成发送。 |
+
 ---
 
 ## 5. 已确认的官方平台参考与边界
+
+- **v2.5.0 键鼠共享与无线 HID 能力边界**：
+  - 有线 **键鼠共享（`WorkMode::InputShare = 5` / AOA 2.0 HID）** 已完成协议、共享引擎与双端状态机契约实现，但**严格受逐组合（macOS/Windows × Android/HarmonyOS NEXT 具体机型与系统版本）真机 H0–H4 物理验证门禁限制**（`combination_verified` 默认 `false`）；未通过验证的组合禁止开放，继续保留原有四种工作模式且不残留外设或输入。
+  - **无线 / 蓝牙 HID（T37）** 在 v2.5.0 仅处于**技术预研阶段**，不作为已支持或可启用的正式功能对外提供。
 
 - **HarmonyOS**：
   - [usbManager API](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-usbmanager/)（`openAccessory`、`requestAccessoryRight`、`closeAccessory`）

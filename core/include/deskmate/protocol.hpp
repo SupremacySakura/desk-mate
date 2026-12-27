@@ -6,6 +6,7 @@
 #include "deskmate/protocol_touchbar.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@ enum class WorkMode : std::uint8_t {
   KeyboardTrackpad = 2,
   MirrorDisplay = 3,
   DrawingTablet = 4,
+  InputShare = 5,
 };
 
 enum class HostOs : std::uint8_t {
@@ -47,6 +49,28 @@ inline constexpr std::uint16_t kInputCapMicUplink = 0x0400;
 inline constexpr std::uint16_t kInputCapHdr10 = 0x0800;
 inline constexpr std::uint16_t kInputCapLanUdpFec = 0x1000;
 inline constexpr std::uint16_t kInputCapTextInput = 0x2000;
+inline constexpr std::uint16_t kInputCapReadinessFeedback = 0x4000;
+inline constexpr std::uint16_t kInputCapInputShare = 0x8000;
+
+[[nodiscard]] constexpr bool supports_readiness_feedback(
+    std::uint16_t host_caps, std::uint16_t peer_caps) noexcept {
+  return (host_caps & kInputCapReadinessFeedback) != 0 &&
+         (peer_caps & kInputCapReadinessFeedback) != 0;
+}
+
+[[nodiscard]] constexpr bool supports_input_share_protocol(
+    std::uint16_t host_caps, std::uint16_t peer_caps) noexcept {
+  return (host_caps & kInputCapInputShare) != 0 &&
+         (peer_caps & kInputCapInputShare) != 0;
+}
+
+[[nodiscard]] constexpr std::optional<WorkMode> sanitize_outgoing_work_mode(
+    WorkMode mode, bool peer_supports_input_share) noexcept {
+  if (mode == WorkMode::InputShare && !peer_supports_input_share) {
+    return std::nullopt;
+  }
+  return mode;
+}
 
 struct HostCapabilities {
   HostOs host_os{HostOs::Unknown};
@@ -232,6 +256,71 @@ struct TextInputMessage {
                          const TextInputMessage&) = default;
 };
 
+inline constexpr std::uint8_t kSessionReadinessEncodingVersion = 1;
+inline constexpr std::size_t kSessionReadinessBodySize = 18;
+inline constexpr std::uint8_t kReadinessFlagAck = 0x01;
+inline constexpr std::uint8_t kReadinessFlagVideoMode = 0x02;
+inline constexpr std::uint8_t kReadinessFlagLegacyPeer = 0x04;
+
+enum class ReadinessStage : std::uint8_t {
+  Waiting = 0,
+  PacketsReceived = 1,
+  DecodedOutput = 2,
+  RenderCommitted = 3,
+  SystemPresented = 4,
+  InputChannelReady = 5,
+  PeerUnsupported = 6,
+  Failed = 7,
+};
+
+struct SessionReadinessMessage {
+  std::uint8_t version{kSessionReadinessEncodingVersion};
+  WorkMode work_mode{WorkMode::ExtendedDisplay};
+  ReadinessStage stage{ReadinessStage::Waiting};
+  std::uint8_t flags{0};
+  std::uint32_t video_stream_id{0};
+  std::uint32_t surface_generation{0};
+  std::uint32_t config_generation{0};
+  std::uint16_t reason_code{0};
+
+  friend bool operator==(const SessionReadinessMessage&,
+                         const SessionReadinessMessage&) = default;
+};
+
+inline constexpr std::uint8_t kInputShareControlEncodingVersion = 1;
+inline constexpr std::size_t kInputShareControlHeaderSize = 13;
+inline constexpr std::size_t kMaxInputShareHostIdentityHashBytes = 64;
+inline constexpr std::uint8_t kInputShareFlagAck = 0x01;
+inline constexpr std::uint8_t kInputShareFlagRequireActiveUsbHid = 0x02;
+inline constexpr std::uint8_t kInputShareFlagEdgeCrossingAllowed = 0x04;
+
+enum class InputShareAction : std::uint8_t {
+  CapabilityProbe = 1,
+  RequestConsent = 2,
+  ConsentGrantOnce = 3,
+  ConsentGrantAlways = 4,
+  ConsentDeny = 5,
+  Revoke = 6,
+  FocusEnter = 7,
+  FocusLeave = 8,
+  EmergencyStop = 9,
+  Heartbeat = 10,
+  StatusSync = 11,
+};
+
+struct InputShareControlMessage {
+  std::uint8_t version{kInputShareControlEncodingVersion};
+  InputShareAction action{InputShareAction::CapabilityProbe};
+  std::uint8_t flags{0};
+  std::uint32_t auth_generation{0};
+  std::uint32_t lease_ttl_ms{0};
+  std::uint16_t reason_code{0};
+  std::string host_identity_hash;
+
+  friend bool operator==(const InputShareControlMessage&,
+                         const InputShareControlMessage&) = default;
+};
+
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode_set_work_mode(
     const SetWorkModeMessage& message);
 [[nodiscard]] Result<SetWorkModeMessage> decode_set_work_mode(
@@ -280,6 +369,20 @@ struct TextInputMessage {
     const TextInputMessage& message);
 [[nodiscard]] Result<TextInputMessage> decode_text_input(
     std::span<const std::uint8_t> body);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_session_readiness(
+    const SessionReadinessMessage& message);
+[[nodiscard]] Result<SessionReadinessMessage> decode_session_readiness(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view readiness_stage_name(
+    ReadinessStage stage) noexcept;
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> encode_input_share_control(
+    const InputShareControlMessage& message);
+[[nodiscard]] Result<InputShareControlMessage> decode_input_share_control(
+    std::span<const std::uint8_t> body);
+[[nodiscard]] std::string_view input_share_action_name(
+    InputShareAction action) noexcept;
 
 [[nodiscard]] std::string_view work_mode_name(WorkMode mode) noexcept;
 [[nodiscard]] std::string_view host_os_name(HostOs os) noexcept;

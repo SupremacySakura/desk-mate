@@ -635,6 +635,64 @@ function makeHealth(overrides) {
   check(!dt.isVisible(), "workmode_rejected", "clears on rejection");
 }
 
+// 5B. Surface generation invalidation (4 -> 5), readiness labels, non-video modes (2, 4, 5), and static black screen
+{
+  const dt = new DisplayTransitionState();
+  dt.onSurfaceGenerationChanged(4, 1000);
+  check(dt.getSurfaceGeneration() === 4, "surface_gen", "surface gen should be 4");
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_WAITING, "surface_gen", "gen 4 starts waiting");
+  dt.onFrameRenderCommitted(4);
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "surface_gen", "gen 4 committed");
+  check(dt.getReadinessLabel() === '画面已提交，等待显示确认', "surface_gen", "must not claim system presented: " + dt.getReadinessLabel());
+
+  dt.onSurfaceGenerationChanged(5, 2000);
+  check(dt.getSurfaceGeneration() === 5, "surface_gen", "surface gen should be 5");
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_WAITING, "surface_gen", "gen 5 resets readiness");
+
+  // Stale gen 4 evidence MUST be rejected
+  dt.onPacketsReceived(4);
+  dt.onDecodedOutput(4);
+  dt.onFrameRenderCommitted(4);
+  dt.onSystemPresented(4);
+  dt.onSessionSample(true, true, 'streaming', 1, 10, 1, 1, 2100, makeHealth({ framesReceived: 100, framesRendered: 100 }), 4);
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_WAITING, "surface_gen", "stale gen 4 rejected");
+
+  // New gen 5 commit advances to RENDER_COMMITTED only
+  dt.onFrameRenderCommitted(5);
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "surface_gen", "gen 5 commit accepted");
+  check(dt.getReadinessLabel() === '画面已提交，等待显示确认', "surface_gen", "gen 5 commit label mismatch");
+  dt.onSystemPresented(4);
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "surface_gen", "stale gen 4 presented rejected");
+  dt.onSystemPresented(5);
+  check(dt.getReadinessStage() === DisplayTransitionState.READINESS_SYSTEM_PRESENTED, "surface_gen", "gen 5 explicit system presentation");
+
+  // Non-video modes (2, 4, 5) never wait for video frame
+  for (const mode of [
+    DisplayTransitionState.WORK_MODE_KEYBOARD,
+    DisplayTransitionState.WORK_MODE_DRAWING,
+    DisplayTransitionState.WORK_MODE_INPUT_SHARE,
+  ]) {
+    const dtn = new DisplayTransitionState();
+    dtn.beginModeSwitch(mode, 0, 0, 0, 1000);
+    check(!dtn.isVisible(), "non_video_" + mode, "never visible on switch");
+    dtn.onSessionSample(true, true, 'awaiting_first_idr', mode, 0, 0, 0, 1500, makeHealth({ workMode: mode, framesReceived: 0, framesRendered: 0 }));
+    check(!dtn.isVisible(), "non_video_" + mode, "never shows waiting overlay");
+    check(dtn.getReadinessStage() === DisplayTransitionState.READINESS_INPUT_CHANNEL_READY, "non_video_" + mode, "directly INPUT_CHANNEL_READY");
+  }
+
+  // Static black screen (constant rendered count, zero diff, no abnormal counters) must not trigger stall or regress readiness
+  const dtb = new DisplayTransitionState();
+  dtb.onSurfaceGenerationChanged(1, 1000);
+  dtb.onSessionSample(true, true, 'streaming', 1, 1, 1, 1, 1500, makeHealth({ framesReceived: 1, framesRendered: 1 }), 1);
+  check(!dtb.isVisible(), "static_black", "hidden after first frame");
+  check(dtb.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "static_black", "committed after first frame");
+  for (let t = 2000; t <= 32000; t += 2000) {
+    dtb.onSessionSample(true, true, 'streaming', 1, 1, 1, 1, t, makeHealth({ framesReceived: 1, framesRendered: 1 }), 1);
+    check(!dtb.isVisible(), "static_black", "no stall overlay at t=" + t);
+    check(dtb.getReadinessStage() === DisplayTransitionState.READINESS_RENDER_COMMITTED, "static_black", "readiness stays RENDER_COMMITTED at t=" + t);
+  }
+}
+
 // 6. Health evaluation: jitter, recovery, and smooth USB/LAN streams
 {
   // 90 Hz severe jitter (exact reported values, even with jitter3x === 1)

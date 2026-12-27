@@ -25,17 +25,96 @@ import android.widget.Toast;
 final class DesktopDownloadCard {
     static final String TITLE = "电脑端下载";
     static final String BADGE = "macOS / Windows";
+    static final String ENTRY_PROMPT = "电脑还没安装？";
+    static final String OFFICIAL_DOWNLOAD_URL = "https://supremacysakura.github.io/desk-mate/";
+    static final String RELEASES_DOWNLOAD_URL =
+        "https://github.com/SupremacySakura/desk-mate/releases";
+    static final String COPY_ACTION_TEXT = "复制下载链接";
     static final String GUIDE_NOTE =
         "需在 macOS / Windows 电脑安装「桌伴副屏」桌面端，用 USB 线连接后即可使用；请在电脑浏览器输入或复制上述地址下载。";
+    static final String OFFLINE_INSTALL_GUIDE =
+        "离线环境可使用已提前下载的桌面端安装包完成安装，再用 USB 数据线直连，无需联网即可使用。";
+    static final String DOWNLOAD_QR_BADGE = "下载码 · macOS / Windows";
+    static final String DOWNLOAD_QR_HINT = "用系统相机打开下载页";
+    static final String PAIRING_QR_BADGE = "配对码 · 本地直连";
+    static final String PAIRING_QR_HINT = "用桌伴扫码连接这台电脑";
+    static final String SCAN_FALLBACK_DENIED =
+        "未授予相机权限，已停止重复请求。请改用 6 位配对码或手动输入电脑 IP 连接。";
+    static final String SCAN_FALLBACK_CANCELLED =
+        "已取消扫码，请改用 6 位配对码或手动输入电脑 IP 连接。";
+    static final String SCAN_FALLBACK_UNAVAILABLE =
+        "当前设备无法启动扫码，请改用 6 位配对码或手动输入电脑 IP 连接。";
     static final String COPY_TOAST = "已复制，请在电脑浏览器中打开";
     static final String COPY_FAILED_TOAST = "复制失败，请手动输入网址";
 
     static final String[][] DOWNLOAD_URLS = {
-        { "website", "官网与下载指引", "https://supremacysakura.github.io/desk-mate/" },
-        { "releases", "GitHub Releases", "https://github.com/SupremacySakura/desk-mate/releases" }
+        { "website", "官网与下载指引", OFFICIAL_DOWNLOAD_URL },
+        { "releases", "GitHub Releases", RELEASES_DOWNLOAD_URL }
     };
 
+    enum QrPurpose {
+        DOWNLOAD,
+        PAIRING
+    }
+
+    enum ScanFallbackReason {
+        PERMISSION_DENIED,
+        CANCELLED,
+        UNAVAILABLE
+    }
+
+    static final class ScanFallbackGuidance {
+        final ScanFallbackReason reason;
+        final String message;
+        final boolean suggestPinPairing;
+        final boolean suggestManualIp;
+        final boolean retryPermissionAutomatically;
+
+        ScanFallbackGuidance(
+                ScanFallbackReason reason,
+                String message,
+                boolean suggestPinPairing,
+                boolean suggestManualIp,
+                boolean retryPermissionAutomatically) {
+            this.reason = reason;
+            this.message = message;
+            this.suggestPinPairing = suggestPinPairing;
+            this.suggestManualIp = suggestManualIp;
+            this.retryPermissionAutomatically = retryPermissionAutomatically;
+        }
+    }
+
     private DesktopDownloadCard() {}
+
+    static boolean isOfficialDownloadUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        final String trimmed = url.trim();
+        return OFFICIAL_DOWNLOAD_URL.equals(trimmed) || RELEASES_DOWNLOAD_URL.equals(trimmed);
+    }
+
+    static String qrPurposeHint(QrPurpose purpose) {
+        return purpose == QrPurpose.DOWNLOAD ? DOWNLOAD_QR_HINT : PAIRING_QR_HINT;
+    }
+
+    static String qrPurposeBadge(QrPurpose purpose) {
+        return purpose == QrPurpose.DOWNLOAD ? DOWNLOAD_QR_BADGE : PAIRING_QR_BADGE;
+    }
+
+    static ScanFallbackGuidance scanFallbackGuidance(ScanFallbackReason reason) {
+        if (reason == ScanFallbackReason.PERMISSION_DENIED) {
+            return new ScanFallbackGuidance(reason, SCAN_FALLBACK_DENIED, true, true, false);
+        }
+        if (reason == ScanFallbackReason.CANCELLED) {
+            return new ScanFallbackGuidance(reason, SCAN_FALLBACK_CANCELLED, true, true, false);
+        }
+        return new ScanFallbackGuidance(reason, SCAN_FALLBACK_UNAVAILABLE, true, true, false);
+    }
+
+    static String installGuideSummary(boolean offline) {
+        return ENTRY_PROMPT + " " + (offline ? OFFLINE_INSTALL_GUIDE : GUIDE_NOTE);
+    }
 
     static View build(Activity activity, StudioDrawables.Palette palette, boolean compact) {
         final LinearLayout card = new LinearLayout(activity);
@@ -97,7 +176,14 @@ final class DesktopDownloadCard {
         noteTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         noteTv.setLineSpacing(UiModels.dp(activity, 2.5f), 1.0f);
         noteTv.setTextColor(palette.inkSecondary);
-        card.addView(noteTv);
+        card.addView(noteTv, UiModels.bottomMarginLp(activity, 6f));
+
+        final TextView offlineNoteTv = new TextView(activity);
+        offlineNoteTv.setText(OFFLINE_INSTALL_GUIDE);
+        offlineNoteTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        offlineNoteTv.setLineSpacing(UiModels.dp(activity, 2f), 1.0f);
+        offlineNoteTv.setTextColor(palette.inkSecondary);
+        card.addView(offlineNoteTv);
         return card;
     }
 

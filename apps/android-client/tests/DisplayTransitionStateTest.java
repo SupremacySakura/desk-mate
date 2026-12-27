@@ -19,6 +19,9 @@ public final class DisplayTransitionStateTest {
         testTimeoutAutoDismissAt10Seconds();
         testWorkModeRejectedAndDisconnectClear();
         testLeavingDisplayPageClearsOverlay();
+        testSurfaceGenerationInvalidationAndReadinessStages();
+        testNonVideoModesNeverWaitAndReportInputChannelReady();
+        testStaticBlackScreenDoesNotTriggerStallOrRegressReadiness();
 
         if (failures > 0) {
             System.err.println("DisplayTransitionStateTest failed with " + failures + " failure(s).");
@@ -152,5 +155,92 @@ public final class DisplayTransitionStateTest {
         check(state.isVisible(), "visible on display page");
         state.onSessionSample(false, true, "reconfiguring", DisplayTransitionState.WORK_MODE_EXTENDED, 5L, 1L, 2L, 30250L);
         check(!state.isVisible(), "clears when leaving display page");
+    }
+
+    private static void testSurfaceGenerationInvalidationAndReadinessStages() {
+        DisplayTransitionState state = new DisplayTransitionState();
+        state.onSurfaceGenerationChanged(4L, 1000L);
+        check(state.getSurfaceGeneration() == 4L, "surface generation updated to 4");
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_WAITING, "gen 4 starts waiting");
+
+        state.onPacketsReceived(4L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_PACKETS_RECEIVED, "gen 4 packets received");
+        state.onDecodedOutput(4L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_DECODED_OUTPUT, "gen 4 decoded output");
+        state.onFrameRenderCommitted(4L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_RENDER_COMMITTED, "gen 4 render committed");
+        check("画面已提交，等待显示确认".equals(state.getReadinessLabel()), "render committed label must not claim system presented");
+
+        // Surface recreated: gen 4 -> gen 5 resets readiness evidence!
+        state.onSurfaceGenerationChanged(5L, 2000L);
+        check(state.getSurfaceGeneration() == 5L, "surface generation updated to 5");
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_WAITING, "gen 5 resets readiness to waiting");
+
+        // Stale evidence from gen 4 MUST be rejected.
+        state.onPacketsReceived(4L);
+        state.onDecodedOutput(4L);
+        state.onFrameRenderCommitted(4L);
+        state.onSystemPresented(4L);
+        state.onSessionSample(true, true, "streaming", DisplayTransitionState.WORK_MODE_EXTENDED, 10L, 1L, 1L, 2100L, 4L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_WAITING, "stale gen 4 evidence must not confirm gen 5");
+
+        // Same generation call is a no-op once gen 5 begins progressing.
+        state.onPacketsReceived(5L);
+        state.onSurfaceGenerationChanged(5L, 2150L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_PACKETS_RECEIVED, "same gen change must not reset readiness");
+
+        // New gen 5 frame confirms RENDER_COMMITTED only (never SYSTEM_PRESENTED).
+        state.onFrameRenderCommitted(5L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_RENDER_COMMITTED, "gen 5 commit advances to RENDER_COMMITTED");
+        check("画面已提交，等待显示确认".equals(state.getReadinessLabel()), "gen 5 render committed label");
+
+        // Stale gen 4 presentation cannot upgrade gen 5.
+        state.onSystemPresented(4L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_RENDER_COMMITTED, "stale gen 4 presented ignored");
+
+        // Explicit gen 5 system presentation upgrades to SYSTEM_PRESENTED, and repeated commit does not regress it.
+        state.onSystemPresented(5L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_SYSTEM_PRESENTED, "gen 5 explicit system presentation");
+        state.onFrameRenderCommitted(5L);
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_SYSTEM_PRESENTED, "readiness stage is monotonic within surface generation");
+    }
+
+    private static void testNonVideoModesNeverWaitAndReportInputChannelReady() {
+        final int[] nonVideoModes = {
+            DisplayTransitionState.WORK_MODE_KEYBOARD,
+            DisplayTransitionState.WORK_MODE_DRAWING,
+            DisplayTransitionState.WORK_MODE_INPUT_SHARE
+        };
+        for (int mode : nonVideoModes) {
+            DisplayTransitionState state = new DisplayTransitionState();
+            state.beginModeSwitch(mode, 0L, 0L, 0L, 1000L);
+            check(!state.isVisible(), "non-video mode " + mode + " never shows waiting overlay on switch");
+
+            state.onSessionSample(true, true, "awaiting_first_idr", mode, 0L, 0L, 0L, 1500L);
+            check(!state.isVisible(), "non-video mode " + mode + " never shows overlay on awaiting_first_idr");
+            check(state.getReadinessStage() == DisplayTransitionState.READINESS_INPUT_CHANNEL_READY,
+                    "non-video mode " + mode + " transitions directly to INPUT_CHANNEL_READY");
+
+            state.onSessionSample(true, true, "streaming", mode, 0L, 0L, 0L, 25000L);
+            check(!state.isVisible(), "non-video mode " + mode + " never times out waiting for video");
+            check(state.getReadinessStage() == DisplayTransitionState.READINESS_INPUT_CHANNEL_READY,
+                    "non-video mode " + mode + " stays INPUT_CHANNEL_READY");
+        }
+    }
+
+    private static void testStaticBlackScreenDoesNotTriggerStallOrRegressReadiness() {
+        DisplayTransitionState state = new DisplayTransitionState();
+        state.onSurfaceGenerationChanged(1L, 1000L);
+        state.onFrameRenderCommitted(1L);
+        check(!state.isVisible(), "hidden after first frame");
+        check(state.getReadinessStage() == DisplayTransitionState.READINESS_RENDER_COMMITTED, "committed after first frame");
+
+        // Constant frame count (static black desktop with zero pixel diff) for 30s.
+        for (long t = 2000L; t <= 32000L; t += 2000L) {
+            state.onSessionSample(true, true, "streaming", DisplayTransitionState.WORK_MODE_EXTENDED, 1L, 1L, 1L, t, 1L);
+            check(!state.isVisible(), "static black screen must not show stall overlay at t=" + t);
+            check(state.getReadinessStage() == DisplayTransitionState.READINESS_RENDER_COMMITTED,
+                    "static black screen must keep RENDER_COMMITTED at t=" + t);
+        }
     }
 }

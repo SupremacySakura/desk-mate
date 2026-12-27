@@ -550,7 +550,7 @@ export struct DisplayHudOverlay {
           glyphSize: 16,
           color: '#F4F4F6'
         })
-        Text('键鼠')
+        Text('触控板')
           .fontSize(this.isPhone ? 12 : 12.5)
           .fontWeight(FontWeight.Medium)
           .fontColor('#F4F4F6')

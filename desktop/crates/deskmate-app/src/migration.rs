@@ -1,9 +1,25 @@
-use crate::config::{ConfigV2, PairedDeviceV2};
+use crate::config::{backup_path_for_config_v2, ConfigV2, PairedDeviceV2};
+use crate::preferences::PerformancePreferencePreset;
 use crate::theme::{AccentPreset, AppearanceMode, HexColor};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Stored when upgrading a v2.4.0 config that lacks `idle_fps_mode`, so an
+/// existing user's fixed idle FPS policy is never silently overwritten with `"auto"`.
+pub const LEGACY_IDLE_FPS_PRESERVE: &str = "legacy_fixed";
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConfigV25MigrationReport {
+    pub upgraded: bool,
+    pub already_migrated: bool,
+    pub backup_created: bool,
+    pub backup_path: Option<PathBuf>,
+    pub idle_fps_preserved: Option<String>,
+    pub warnings: Vec<String>,
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ImportReport {
@@ -174,6 +190,15 @@ pub fn import_legacy_configs_with_oink(
                             preferred_scale_preset: dev.preferred_scale_preset,
                             manual_connect_only: dev.manual_connect_only.unwrap_or(false),
                             source: "macos_legacy".to_string(),
+                            trusted_fingerprint: None,
+                            preferred_transport: None,
+                            preferred_audio_enabled: None,
+                            preferred_performance_preset: None,
+                            preferred_priority_tier: None,
+                            preferred_mirror_source: None,
+                            preferred_work_mode: None,
+                            last_successful_work_mode: None,
+                            custom_bitrate_mbps: None,
                         });
                     }
                     report.macos_devices_imported = cfg.paired_devices.len();
@@ -314,6 +339,114 @@ pub fn import_legacy_configs_with_oink(
     (cfg, report)
 }
 
+fn infer_legacy_performance_preset(
+    raw_prefs: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> PerformancePreferencePreset {
+    let Some(prefs) = raw_prefs else {
+        return PerformancePreferencePreset::SmartBalanced;
+    };
+    let manual_cap = prefs
+        .get("manual_bitrate_cap_mbps")
+        .or_else(|| prefs.get("bitrate_cap_mbps"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let quality = prefs
+        .get("quality_preset")
+        .or_else(|| prefs.get("stream_quality_preset"))
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase);
+
+    if manual_cap > 0 {
+        return PerformancePreferencePreset::Custom;
+    }
+    match quality.as_deref() {
+        Some("text_sharp") | Some("textsharp") => PerformancePreferencePreset::TextOffice,
+        Some("standard") | None => PerformancePreferencePreset::SmartBalanced,
+        Some(_) => PerformancePreferencePreset::Custom,
+    }
+}
+
+/// Losslessly and idempotently upgrades a parsed v2.4.0 (or already-migrated v2.5.0)
+/// `config-v2.json` value to the v2.5.0 schema shape without overwriting legacy settings.
+pub fn upgrade_config_v2_value(
+    raw: &serde_json::Value,
+    legacy_idle_fps_hint: Option<&str>,
+) -> Result<(ConfigV2, ConfigV25MigrationReport), serde_json::Error> {
+    let mut report = ConfigV25MigrationReport::default();
+    let mut cfg: ConfigV2 = serde_json::from_value(raw.clone())?;
+
+    if cfg.legacy_import_meta.migrated_v2_5 {
+        report.already_migrated = true;
+        report.idle_fps_preserved = Some(cfg.preferences.idle_fps_mode.clone());
+        return Ok((cfg, report));
+    }
+
+    let raw_prefs = raw.get("preferences").and_then(|v| v.as_object());
+
+    // Preserve explicit idle_fps_mode verbatim; if absent in v2.4.0, never silently
+    // overwrite with "auto".
+    let explicit_idle = raw_prefs
+        .and_then(|p| p.get("idle_fps_mode"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let resolved_idle = explicit_idle
+        .or_else(|| legacy_idle_fps_hint.filter(|s| !s.trim().is_empty()).map(str::to_string))
+        .unwrap_or_else(|| LEGACY_IDLE_FPS_PRESERVE.to_string());
+    cfg.preferences.idle_fps_mode = resolved_idle.clone();
+    report.idle_fps_preserved = Some(resolved_idle);
+
+    // Infer performance_preset only if the v2.4.0 file did not explicitly store one.
+    let has_explicit_preset = raw_prefs
+        .and_then(|p| p.get("performance_preset"))
+        .is_some();
+    if !has_explicit_preset {
+        cfg.preferences.performance_preset = infer_legacy_performance_preset(raw_prefs);
+    }
+
+    cfg.legacy_import_meta.migrated_v2_5 = true;
+    report.upgraded = true;
+    Ok((cfg, report))
+}
+
+/// Migrates `target_path` in-place from v2.4.0 to v2.5.0 idempotently, creating a
+/// non-destructive `config-v2.backup-pre-2.5.json` backup before the first upgrade.
+pub fn migrate_config_v2_file(
+    target_path: &Path,
+    legacy_idle_fps_hint: Option<&str>,
+) -> io::Result<ConfigV25MigrationReport> {
+    let raw_bytes = fs::read(target_path)?;
+    let raw_value: serde_json::Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let (upgraded_cfg, mut report) = upgrade_config_v2_value(&raw_value, legacy_idle_fps_hint)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let backup_path = backup_path_for_config_v2(target_path);
+    if report.already_migrated {
+        if backup_path.exists() {
+            report.backup_path = Some(backup_path);
+        }
+        return Ok(report);
+    }
+
+    if !backup_path.exists() {
+        let parent = backup_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&raw_bytes)?;
+        temp.persist(&backup_path).map_err(|err| err.error)?;
+        report.backup_created = true;
+    }
+    report.backup_path = Some(backup_path);
+
+    upgraded_cfg.save_to_path(target_path)?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +557,233 @@ mod tests {
         cfg.save_to_path(&v2_path).unwrap();
         let reloaded = ConfigV2::load_from_path(&v2_path).unwrap();
         assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn u05_upgrade_v240_is_idempotent_preserves_custom_settings_and_rolls_back() {
+        use crate::config::{backup_path_for_config_v2, rollback_config_v2};
+        use crate::preferences::{
+            clear_device_override, DevicePreferenceField, PreferenceResolver, PreferenceSource,
+        };
+
+        let dir = tempdir().unwrap();
+        let v2_path = dir.path().join("config-v2.json");
+        let v240_json = r##"{
+  "schema_version": 2,
+  "appearance": "dark",
+  "accent_preset": "amber",
+  "custom_accent_hex": "#FF7A2F",
+  "reduced_motion": false,
+  "sidebar_collapsed": false,
+  "floating_panel": {
+    "enabled": true,
+    "mini_mode": false,
+    "pinned": true,
+    "details_expanded": false,
+    "x": 120.0,
+    "y": 80.0
+  },
+  "paired_devices": [
+    {
+      "id": "dev-pad-1",
+      "default_name": "Xiaomi Pad 6S Pro",
+      "custom_name": null,
+      "serial": "SN-001",
+      "manufacturer": "Xiaomi",
+      "allowed": true,
+      "platform": "android",
+      "last_resolution": "3048x2032",
+      "preferred_position": "left",
+      "preferred_scale_preset": "larger_text",
+      "manual_connect_only": false,
+      "source": "usb"
+    },
+    {
+      "id": "dev-pad-2",
+      "default_name": "Xiaomi Pad 6S Pro",
+      "custom_name": null,
+      "serial": "SN-002",
+      "manufacturer": "Xiaomi",
+      "allowed": true,
+      "platform": "android",
+      "last_resolution": "3048x2032",
+      "preferred_position": "right",
+      "preferred_scale_preset": "more_space",
+      "manual_connect_only": true,
+      "source": "usb"
+    }
+  ],
+  "preferences": {
+    "auto_virtual_display": true,
+    "window_snapback_enabled": true,
+    "default_position": "left",
+    "default_virtual_scale_percent": 150,
+    "allow_input": true,
+    "clipboard_sync_enabled": true,
+    "touch_input_mode": "compatible_gestures",
+    "multi_finger_gesture_mode": "three_or_four_fingers",
+    "auto_start_service": true,
+    "auto_connect_on_plug": true,
+    "auto_check_updates": true,
+    "lan_service_enabled": false,
+    "lan_tcp_port": 19820,
+    "preferred_monitor_name": "Studio Display",
+    "update_mirror_prefix": "",
+    "skipped_update_version": "",
+    "quality_preset": "text_sharp",
+    "bitrate_cap_mbps": 45
+  },
+  "legacy_import_meta": {
+    "imported_macos_paired_devices": true,
+    "imported_macos_snapback": false,
+    "imported_macos_oink_prefs": false,
+    "imported_windows_preferences": false,
+    "source_paths_preserved": []
+  }
+}"##;
+        fs::write(&v2_path, v240_json).unwrap();
+
+        // First upgrade with explicit legacy fixed idle FPS hint (60 FPS).
+        let report1 = migrate_config_v2_file(&v2_path, Some("fixed:60")).unwrap();
+        assert!(report1.upgraded);
+        assert!(!report1.already_migrated);
+        assert!(report1.backup_created);
+        assert_eq!(report1.idle_fps_preserved.as_deref(), Some("fixed:60"));
+
+        let after_first = ConfigV2::load_from_path(&v2_path).unwrap();
+        assert_eq!(after_first.preferences.idle_fps_mode, "fixed:60");
+        assert_ne!(after_first.preferences.idle_fps_mode, "auto");
+        // Manual bitrate cap => Custom preset, and extra fields preserved losslessly.
+        assert_eq!(
+            after_first.preferences.performance_preset,
+            PerformancePreferencePreset::Custom
+        );
+        assert_eq!(
+            after_first
+                .preferences
+                .preserved_fields
+                .get("quality_preset")
+                .and_then(|v| v.as_str()),
+            Some("text_sharp")
+        );
+        assert_eq!(
+            after_first
+                .preferences
+                .preserved_fields
+                .get("bitrate_cap_mbps")
+                .and_then(|v| v.as_u64()),
+            Some(45)
+        );
+        assert!(!after_first.preferences.low_battery_auto_saver_consent);
+        assert_eq!(after_first.paired_devices.len(), 2);
+
+        // Second upgrade MUST be a complete no-op (idempotent).
+        let report2 = migrate_config_v2_file(&v2_path, Some("fixed:15")).unwrap();
+        assert!(!report2.upgraded);
+        assert!(report2.already_migrated);
+        assert!(!report2.backup_created);
+
+        let after_second = ConfigV2::load_from_path(&v2_path).unwrap();
+        assert_eq!(after_second, after_first);
+        assert_eq!(after_second.preferences.idle_fps_mode, "fixed:60");
+
+        // Independent per-device overrides on identical-name devices.
+        let mut cfg_edit = after_second;
+        cfg_edit.paired_devices[0].preferred_transport = Some("usb_aoa".to_string());
+        cfg_edit.paired_devices[1].preferred_transport = Some("lan".to_string());
+        assert_eq!(
+            PreferenceResolver::resolve_transport(
+                &cfg_edit.preferences,
+                Some(&cfg_edit.paired_devices[0]),
+                None,
+                None,
+            )
+            .preferred_value,
+            "usb_aoa"
+        );
+        assert_eq!(
+            PreferenceResolver::resolve_transport(
+                &cfg_edit.preferences,
+                Some(&cfg_edit.paired_devices[1]),
+                None,
+                None,
+            )
+            .preferred_value,
+            "lan"
+        );
+        assert!(clear_device_override(
+            &mut cfg_edit.paired_devices[0],
+            DevicePreferenceField::PreferredTransport
+        ));
+        let cleared = PreferenceResolver::resolve_transport(
+            &cfg_edit.preferences,
+            Some(&cfg_edit.paired_devices[0]),
+            None,
+            None,
+        );
+        assert_eq!(cleared.preferred_value, "usb_ip");
+        assert_eq!(cleared.source, PreferenceSource::GlobalDefault);
+        assert_eq!(
+            cfg_edit.paired_devices[1].preferred_transport.as_deref(),
+            Some("lan")
+        );
+
+        // Rollback restores original v2.4.0 JSON byte-for-byte.
+        let backup = backup_path_for_config_v2(&v2_path);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), v240_json);
+        rollback_config_v2(&v2_path, &backup).unwrap();
+        assert_eq!(fs::read_to_string(&v2_path).unwrap(), v240_json);
+    }
+
+    #[test]
+    fn upgrade_v240_without_idle_fps_never_silently_switches_to_auto() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r##"{
+  "schema_version": 2,
+  "appearance": "system",
+  "accent_preset": "amber",
+  "custom_accent_hex": "#FF7A2F",
+  "reduced_motion": false,
+  "sidebar_collapsed": false,
+  "floating_panel": { "enabled": false, "mini_mode": false, "pinned": true, "details_expanded": false, "x": null, "y": null },
+  "paired_devices": [],
+  "preferences": {
+    "auto_virtual_display": true,
+    "window_snapback_enabled": true,
+    "default_position": "right",
+    "default_virtual_scale_percent": 0,
+    "allow_input": true,
+    "clipboard_sync_enabled": true,
+    "touch_input_mode": "compatible_gestures",
+    "multi_finger_gesture_mode": "three_or_four_fingers",
+    "auto_start_service": true,
+    "auto_connect_on_plug": true,
+    "auto_check_updates": true,
+    "lan_service_enabled": false,
+    "lan_tcp_port": 19820,
+    "preferred_monitor_name": "",
+    "update_mirror_prefix": "",
+    "skipped_update_version": "",
+    "quality_preset": "text_sharp"
+  },
+  "legacy_import_meta": {
+    "imported_macos_paired_devices": false,
+    "imported_macos_snapback": false,
+    "imported_macos_oink_prefs": false,
+    "imported_windows_preferences": false,
+    "source_paths_preserved": []
+  }
+}"##,
+        )
+        .unwrap();
+
+        let (cfg, report) = upgrade_config_v2_value(&raw, None).unwrap();
+        assert!(report.upgraded);
+        assert_eq!(cfg.preferences.idle_fps_mode, LEGACY_IDLE_FPS_PRESERVE);
+        assert_ne!(cfg.preferences.idle_fps_mode, "auto");
+        assert_eq!(
+            cfg.preferences.performance_preset,
+            PerformancePreferencePreset::TextOffice
+        );
     }
 }

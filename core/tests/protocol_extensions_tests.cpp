@@ -1027,6 +1027,267 @@ void test_text_input_codec_and_validation() {
   CHECK(!decode_text_input(std::vector<std::uint8_t>{1, 0, 1, 0, 0xFF}));
 }
 
+void test_session_readiness_and_input_share_protocol_extensions() {
+  using namespace deskmate::protocol;
+
+  // Reserved 0x0F remains untouched, new opcodes sit after 0x1D.
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::TextInput), 0x1DU);
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::SessionReadiness), 0x1EU);
+  CHECK_EQ(static_cast<unsigned>(ControlOpcode::InputShareControl), 0x1FU);
+  CHECK(!is_touch_bar_opcode(ControlOpcode::SessionReadiness));
+  CHECK(!is_touch_bar_opcode(ControlOpcode::InputShareControl));
+
+  // New capability bits and negotiation helpers.
+  CHECK_EQ(kInputCapReadinessFeedback, 0x4000U);
+  CHECK_EQ(kInputCapInputShare, 0x8000U);
+  CHECK(!supports_readiness_feedback(kInputCapReadinessFeedback, 0U));
+  CHECK(!supports_readiness_feedback(0U, kInputCapReadinessFeedback));
+  CHECK(supports_readiness_feedback(
+      static_cast<std::uint16_t>(kInputCapReadinessFeedback | kInputCapTextInput),
+      kInputCapReadinessFeedback));
+  CHECK(!supports_input_share_protocol(kInputCapInputShare, 0U));
+  CHECK(!supports_input_share_protocol(0U, kInputCapInputShare));
+  CHECK(supports_input_share_protocol(
+      kInputCapInputShare,
+      static_cast<std::uint16_t>(kInputCapInputShare | kInputCapReadinessFeedback)));
+
+  // sanitize_outgoing_work_mode blocks WorkMode::InputShare for legacy peers.
+  CHECK(sanitize_outgoing_work_mode(WorkMode::ExtendedDisplay, false) ==
+        WorkMode::ExtendedDisplay);
+  CHECK(sanitize_outgoing_work_mode(WorkMode::KeyboardTrackpad, false) ==
+        WorkMode::KeyboardTrackpad);
+  CHECK(sanitize_outgoing_work_mode(WorkMode::MirrorDisplay, false) ==
+        WorkMode::MirrorDisplay);
+  CHECK(sanitize_outgoing_work_mode(WorkMode::DrawingTablet, false) ==
+        WorkMode::DrawingTablet);
+  CHECK(!sanitize_outgoing_work_mode(WorkMode::InputShare, false).has_value());
+  CHECK(sanitize_outgoing_work_mode(WorkMode::InputShare, true) ==
+        WorkMode::InputShare);
+
+  // WorkMode::InputShare = 5 round-trip and name.
+  CHECK_EQ(static_cast<unsigned>(WorkMode::InputShare), 5U);
+  CHECK_EQ(work_mode_name(WorkMode::InputShare),
+           std::string_view("input_share"));
+  const SetWorkModeMessage input_share_wm{WorkMode::InputShare, kWorkModeFlagAck};
+  const auto wm_enc = encode_set_work_mode(input_share_wm);
+  CHECK(wm_enc);
+  const auto wm_dec = decode_set_work_mode(wm_enc.value());
+  CHECK(wm_dec);
+  CHECK(wm_dec.value() == input_share_wm);
+  CHECK(!decode_set_work_mode(std::array<std::uint8_t, 2>{6, 0}));
+
+  // SessionReadiness (0x1E): all stages + name + control envelope round-trip.
+  CHECK_EQ(kSessionReadinessBodySize, 18U);
+  const std::array<std::pair<ReadinessStage, std::string_view>, 8> stages{{
+      {ReadinessStage::Waiting, "waiting"},
+      {ReadinessStage::PacketsReceived, "packets_received"},
+      {ReadinessStage::DecodedOutput, "decoded_output"},
+      {ReadinessStage::RenderCommitted, "render_committed"},
+      {ReadinessStage::SystemPresented, "system_presented"},
+      {ReadinessStage::InputChannelReady, "input_channel_ready"},
+      {ReadinessStage::PeerUnsupported, "peer_unsupported"},
+      {ReadinessStage::Failed, "failed"},
+  }};
+  for (const auto& [stage, name] : stages) {
+    CHECK_EQ(readiness_stage_name(stage), name);
+    const SessionReadinessMessage msg{
+        kSessionReadinessEncodingVersion,
+        WorkMode::InputShare,
+        stage,
+        static_cast<std::uint8_t>(kReadinessFlagAck | kReadinessFlagVideoMode),
+        0x11223344U,
+        5U,
+        0xAABBCCDDU,
+        0x1234U,
+    };
+    const auto enc = encode_session_readiness(msg);
+    CHECK(enc);
+    CHECK_EQ(enc.value().size(), 18U);
+    const auto dec = decode_session_readiness(enc.value());
+    CHECK(dec);
+    CHECK(dec.value() == msg);
+
+    ControlMessage ctrl{};
+    ctrl.opcode = ControlOpcode::SessionReadiness;
+    ctrl.config_id = 9;
+    ctrl.body = enc.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire);
+    const auto ctrl_back = decode_control_payload(wire.value());
+    CHECK(ctrl_back);
+    CHECK(ctrl_back.value().opcode == ControlOpcode::SessionReadiness);
+    const auto decoded_body = decode_session_readiness(ctrl_back.value().body);
+    CHECK(decoded_body);
+    CHECK(decoded_body.value() == msg);
+  }
+  CHECK_EQ(readiness_stage_name(static_cast<ReadinessStage>(8)),
+           std::string_view("unknown"));
+
+  // SessionReadiness rejections: wrong version, truncated, oversized, bad mode/stage.
+  const SessionReadinessMessage valid_sr{};
+  const auto valid_sr_bytes = encode_session_readiness(valid_sr).value();
+  {
+    SessionReadinessMessage bad_ver_msg = valid_sr;
+    bad_ver_msg.version = 2;
+    CHECK(!encode_session_readiness(bad_ver_msg));
+    SessionReadinessMessage bad_mode_msg = valid_sr;
+    bad_mode_msg.work_mode = static_cast<WorkMode>(6);
+    CHECK(!encode_session_readiness(bad_mode_msg));
+    SessionReadinessMessage bad_stage_msg = valid_sr;
+    bad_stage_msg.stage = static_cast<ReadinessStage>(8);
+    CHECK(!encode_session_readiness(bad_stage_msg));
+
+    const auto trunc = decode_session_readiness(
+        std::span<const std::uint8_t>(valid_sr_bytes).first(17));
+    CHECK(!trunc);
+    CHECK_EQ(static_cast<int>(trunc.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+
+    auto over = valid_sr_bytes;
+    over.push_back(0);
+    const auto over_res = decode_session_readiness(over);
+    CHECK(!over_res);
+    CHECK_EQ(static_cast<int>(over_res.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+
+    auto bad_ver = valid_sr_bytes;
+    bad_ver[0] = 9;
+    const auto bad_ver_res = decode_session_readiness(bad_ver);
+    CHECK(!bad_ver_res);
+    CHECK_EQ(static_cast<int>(bad_ver_res.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+
+    auto bad_mode = valid_sr_bytes;
+    bad_mode[1] = 0;
+    const auto bad_mode0 = decode_session_readiness(bad_mode);
+    CHECK(!bad_mode0);
+    CHECK_EQ(static_cast<int>(bad_mode0.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+    bad_mode[1] = 6;
+    const auto bad_mode6 = decode_session_readiness(bad_mode);
+    CHECK(!bad_mode6);
+    CHECK_EQ(static_cast<int>(bad_mode6.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+
+    auto bad_stage = valid_sr_bytes;
+    bad_stage[2] = 8;
+    const auto bad_stage_res = decode_session_readiness(bad_stage);
+    CHECK(!bad_stage_res);
+    CHECK_EQ(static_cast<int>(bad_stage_res.error().code),
+             static_cast<int>(ErrorCode::InvalidControlPayload));
+  }
+
+  // InputShareControl (0x1F): all actions + name + control envelope round-trip.
+  CHECK_EQ(kInputShareControlHeaderSize, 13U);
+  CHECK_EQ(kMaxInputShareHostIdentityHashBytes, 64U);
+  const std::array<std::pair<InputShareAction, std::string_view>, 11> actions{{
+      {InputShareAction::CapabilityProbe, "capability_probe"},
+      {InputShareAction::RequestConsent, "request_consent"},
+      {InputShareAction::ConsentGrantOnce, "consent_grant_once"},
+      {InputShareAction::ConsentGrantAlways, "consent_grant_always"},
+      {InputShareAction::ConsentDeny, "consent_deny"},
+      {InputShareAction::Revoke, "revoke"},
+      {InputShareAction::FocusEnter, "focus_enter"},
+      {InputShareAction::FocusLeave, "focus_leave"},
+      {InputShareAction::EmergencyStop, "emergency_stop"},
+      {InputShareAction::Heartbeat, "heartbeat"},
+      {InputShareAction::StatusSync, "status_sync"},
+  }};
+  const std::string max_hash(64, 'a');
+  for (const auto& [action, name] : actions) {
+    CHECK_EQ(input_share_action_name(action), name);
+    const InputShareControlMessage msg{
+        kInputShareControlEncodingVersion,
+        action,
+        static_cast<std::uint8_t>(kInputShareFlagAck |
+                                  kInputShareFlagRequireActiveUsbHid |
+                                  kInputShareFlagEdgeCrossingAllowed),
+        42U,
+        3000U,
+        0x0042U,
+        (action == InputShareAction::EmergencyStop)
+            ? std::string{}
+            : ((action == InputShareAction::StatusSync)
+                   ? max_hash
+                   : std::string("sha256:0123456789abcdef_ABCDEF-01")),
+    };
+    const auto enc = encode_input_share_control(msg);
+    CHECK(enc);
+    CHECK_EQ(enc.value().size(),
+             kInputShareControlHeaderSize + 1U + msg.host_identity_hash.size());
+    const auto dec = decode_input_share_control(enc.value());
+    CHECK(dec);
+    CHECK(dec.value() == msg);
+
+    ControlMessage ctrl{};
+    ctrl.opcode = ControlOpcode::InputShareControl;
+    ctrl.config_id = 11;
+    ctrl.body = enc.value();
+    const auto wire = encode_control_payload(ctrl);
+    CHECK(wire);
+    const auto ctrl_back = decode_control_payload(wire.value());
+    CHECK(ctrl_back);
+    CHECK(ctrl_back.value().opcode == ControlOpcode::InputShareControl);
+    const auto decoded_body = decode_input_share_control(ctrl_back.value().body);
+    CHECK(decoded_body);
+    CHECK(decoded_body.value() == msg);
+  }
+  CHECK_EQ(input_share_action_name(static_cast<InputShareAction>(0)),
+           std::string_view("unknown"));
+
+  // InputShareControl rejections: wrong version, unknown action, truncated,
+  // trailing bytes, >64-byte hash, and non-ASCII/PII characters.
+  {
+    InputShareControlMessage bad_ver_msg{};
+    bad_ver_msg.version = 2;
+    CHECK(!encode_input_share_control(bad_ver_msg));
+    InputShareControlMessage bad_act_msg{};
+    bad_act_msg.action = static_cast<InputShareAction>(0);
+    CHECK(!encode_input_share_control(bad_act_msg));
+    bad_act_msg.action = static_cast<InputShareAction>(12);
+    CHECK(!encode_input_share_control(bad_act_msg));
+    InputShareControlMessage long_hash_msg{};
+    long_hash_msg.host_identity_hash.assign(65, 'f');
+    CHECK(!encode_input_share_control(long_hash_msg));
+    InputShareControlMessage pii_hash_msg{};
+    pii_hash_msg.host_identity_hash = "Alice MacBook";
+    CHECK(!encode_input_share_control(pii_hash_msg));
+
+    const InputShareControlMessage valid_isc{
+        kInputShareControlEncodingVersion,
+        InputShareAction::RequestConsent,
+        kInputShareFlagRequireActiveUsbHid,
+        1U,
+        1500U,
+        0U,
+        "deadbeef0123",
+    };
+    const auto valid_isc_bytes = encode_input_share_control(valid_isc).value();
+    CHECK(!decode_input_share_control(
+        std::span<const std::uint8_t>(valid_isc_bytes).first(13)));
+    auto trunc_hash = valid_isc_bytes;
+    trunc_hash.pop_back();
+    CHECK(!decode_input_share_control(trunc_hash));
+    auto trailing = valid_isc_bytes;
+    trailing.push_back(0x00);
+    CHECK(!decode_input_share_control(trailing));
+    auto bad_ver = valid_isc_bytes;
+    bad_ver[0] = 2;
+    CHECK(!decode_input_share_control(bad_ver));
+    auto bad_act = valid_isc_bytes;
+    bad_act[1] = 12;
+    CHECK(!decode_input_share_control(bad_act));
+    std::vector<std::uint8_t> wire_65 = valid_isc_bytes;
+    wire_65.resize(kInputShareControlHeaderSize + 1U);
+    wire_65[kInputShareControlHeaderSize] = 65;
+    wire_65.resize(kInputShareControlHeaderSize + 1U + 65U, 'a');
+    CHECK(!decode_input_share_control(wire_65));
+    auto bad_ascii = valid_isc_bytes;
+    bad_ascii.back() = ' ';
+    CHECK(!decode_input_share_control(bad_ascii));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1047,6 +1308,8 @@ int main() {
        test_hdr10_capability_dynamic_range_mode_and_sanitize},
       {"text input codec and validation",
        test_text_input_codec_and_validation},
+      {"session readiness and input share protocol extensions",
+       test_session_readiness_and_input_share_protocol_extensions},
   };
   return deskmate::test::run_test_suite(tests,
                                         "All protocol extension tests passed");

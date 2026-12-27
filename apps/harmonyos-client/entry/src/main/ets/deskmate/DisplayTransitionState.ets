@@ -22,7 +22,17 @@ export class DisplayTransitionState {
   public static readonly TIMEOUT_MS: number = 10000;
   public static readonly STALL_SHOW_DELAY_MS: number = 1200;
   public static readonly WORK_MODE_EXTENDED: number = 1;
+  public static readonly WORK_MODE_KEYBOARD: number = 2;
   public static readonly WORK_MODE_MIRROR: number = 3;
+  public static readonly WORK_MODE_DRAWING: number = 4;
+  public static readonly WORK_MODE_INPUT_SHARE: number = 5;
+
+  public static readonly READINESS_WAITING: number = 0;
+  public static readonly READINESS_PACKETS_RECEIVED: number = 1;
+  public static readonly READINESS_DECODED_OUTPUT: number = 2;
+  public static readonly READINESS_RENDER_COMMITTED: number = 3;
+  public static readonly READINESS_SYSTEM_PRESENTED: number = 4;
+  public static readonly READINESS_INPUT_CHANNEL_READY: number = 5;
 
   private visible: boolean = false;
   private title: string = '';
@@ -36,6 +46,16 @@ export class DisplayTransitionState {
   private targetWorkMode: number = 0;
   private sawNonStreaming: boolean = false;
 
+  // Readiness stage and surface generation tracking.
+  private readinessStage: number = 0;
+  private surfaceGeneration: number = 0;
+  private surfaceChangedAwaitingEvidence: boolean = false;
+  private lastKeyframesRendered: number = 0;
+  private lastDecoderOpens: number = 0;
+  private surfaceBaselineKeyframes: number = 0;
+  private surfaceBaselineFrames: number = 0;
+  private surfaceBaselineDecoderOpens: number = 0;
+
   // Health tracking for first-frame wait and abnormal stall recovery.
   private lastRenderedCount: number = 0;
   private lastReceivedCount: number = 0;
@@ -46,6 +66,12 @@ export class DisplayTransitionState {
   private lastWorkModeObserved: number = 0;
   private firstFrameTimedOut: boolean = false;
   private stallTimedOutAtRendered: number = -1;
+
+  public static isVideoMode(workMode: number): boolean {
+    return workMode !== DisplayTransitionState.WORK_MODE_KEYBOARD &&
+      workMode !== DisplayTransitionState.WORK_MODE_DRAWING &&
+      workMode !== DisplayTransitionState.WORK_MODE_INPUT_SHARE;
+  }
 
   public isVisible(): boolean {
     return this.visible;
@@ -63,6 +89,103 @@ export class DisplayTransitionState {
     return this.reason;
   }
 
+  public getReadinessStage(): number {
+    return this.readinessStage;
+  }
+
+  public getReadinessLabel(): string {
+    if (this.readinessStage === DisplayTransitionState.READINESS_PACKETS_RECEIVED) {
+      return '已收到视频数据，等待解码';
+    }
+    if (this.readinessStage === DisplayTransitionState.READINESS_DECODED_OUTPUT) {
+      return '已完成解码，等待提交渲染';
+    }
+    if (this.readinessStage === DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+      return '画面已提交，等待显示确认';
+    }
+    if (this.readinessStage === DisplayTransitionState.READINESS_SYSTEM_PRESENTED) {
+      return '画面已呈现';
+    }
+    if (this.readinessStage === DisplayTransitionState.READINESS_INPUT_CHANNEL_READY) {
+      return '输入通道已就绪';
+    }
+    return '等待首帧画面';
+  }
+
+  public getSurfaceGeneration(): number {
+    return this.surfaceGeneration;
+  }
+
+  public onSurfaceGenerationChanged(generation: number, nowMs: number): void {
+    const normalized: number = generation > 0 ? generation : 0;
+    if (normalized === this.surfaceGeneration) {
+      return;
+    }
+    this.surfaceGeneration = normalized;
+    this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+    this.surfaceChangedAwaitingEvidence = true;
+    this.surfaceBaselineKeyframes = this.lastKeyframesRendered;
+    this.surfaceBaselineFrames = this.lastRenderedCount;
+    this.surfaceBaselineDecoderOpens = this.lastDecoderOpens;
+    this.firstFrameTimedOut = false;
+    this.stallTimedOutAtRendered = -1;
+    if (this.visible && nowMs > 0) {
+      this.startedAtMs = nowMs;
+      this.sawNonStreaming = true;
+      this.baselineKeyframesRendered = this.lastKeyframesRendered;
+      this.baselineFramesRendered = this.lastRenderedCount;
+      this.baselineDecoderOpens = this.lastDecoderOpens;
+    }
+  }
+
+  public onPacketsReceived(surfaceGen: number): void {
+    if (surfaceGen !== this.surfaceGeneration) {
+      return;
+    }
+    if (this.readinessStage < DisplayTransitionState.READINESS_PACKETS_RECEIVED) {
+      this.readinessStage = DisplayTransitionState.READINESS_PACKETS_RECEIVED;
+    }
+  }
+
+  public onDecodedOutput(surfaceGen: number): void {
+    if (surfaceGen !== this.surfaceGeneration) {
+      return;
+    }
+    if (this.readinessStage < DisplayTransitionState.READINESS_DECODED_OUTPUT) {
+      this.readinessStage = DisplayTransitionState.READINESS_DECODED_OUTPUT;
+    }
+  }
+
+  public onFrameRenderCommitted(surfaceGen: number): void {
+    if (surfaceGen !== this.surfaceGeneration) {
+      return;
+    }
+    this.surfaceChangedAwaitingEvidence = false;
+    this.firstFrameTimedOut = false;
+    this.stallTimedOutAtRendered = -1;
+    if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+      this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+    }
+    if (this.visible && this.targetWorkMode === 0) {
+      this.clearOverlayOnly();
+    }
+  }
+
+  public onSystemPresented(surfaceGen: number): void {
+    if (surfaceGen !== this.surfaceGeneration) {
+      return;
+    }
+    this.surfaceChangedAwaitingEvidence = false;
+    this.firstFrameTimedOut = false;
+    this.stallTimedOutAtRendered = -1;
+    if (this.readinessStage < DisplayTransitionState.READINESS_SYSTEM_PRESENTED) {
+      this.readinessStage = DisplayTransitionState.READINESS_SYSTEM_PRESENTED;
+    }
+    if (this.visible && this.targetWorkMode === 0) {
+      this.clearOverlayOnly();
+    }
+  }
+
   public beginModeSwitch(
     targetWorkMode: number,
     baselineKeyframesRendered: number,
@@ -70,6 +193,14 @@ export class DisplayTransitionState {
     baselineWorkModeAckRevision: number,
     nowMs: number
   ): void {
+    if (!DisplayTransitionState.isVideoMode(targetWorkMode)) {
+      this.clearOverlayOnly();
+      this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+      this.surfaceChangedAwaitingEvidence = false;
+      this.firstFrameTimedOut = false;
+      this.stallTimedOutAtRendered = -1;
+      return;
+    }
     this.visible = true;
     this.reason = 'mode_switch';
     this.targetWorkMode = targetWorkMode;
@@ -79,6 +210,8 @@ export class DisplayTransitionState {
     this.baselineWorkModeAckRevision = baselineWorkModeAckRevision > 0 ? baselineWorkModeAckRevision : 0;
     this.startedAtMs = nowMs;
     this.sawNonStreaming = false;
+    this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+    this.surfaceChangedAwaitingEvidence = false;
     this.firstFrameTimedOut = false;
     this.stallTimedOutAtRendered = -1;
     if (targetWorkMode === DisplayTransitionState.WORK_MODE_MIRROR) {
@@ -108,6 +241,8 @@ export class DisplayTransitionState {
     this.baselineWorkModeAckRevision = 0;
     this.startedAtMs = nowMs;
     this.sawNonStreaming = false;
+    this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+    this.surfaceChangedAwaitingEvidence = false;
     this.firstFrameTimedOut = false;
     this.stallTimedOutAtRendered = -1;
     this.title = targetPortrait ? '正在切换为竖屏副屏…' : '正在切换为横屏副屏…';
@@ -120,6 +255,13 @@ export class DisplayTransitionState {
 
   public clear(): void {
     this.clearOverlayOnly();
+    this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+    this.surfaceChangedAwaitingEvidence = false;
+    this.lastKeyframesRendered = 0;
+    this.lastDecoderOpens = 0;
+    this.surfaceBaselineKeyframes = 0;
+    this.surfaceBaselineFrames = 0;
+    this.surfaceBaselineDecoderOpens = 0;
     this.lastRenderedCount = 0;
     this.lastReceivedCount = 0;
     this.lastWaitingDropsCount = 0;
@@ -176,7 +318,8 @@ export class DisplayTransitionState {
     decoderOpens: number,
     workModeAckRevision: number,
     nowMs: number,
-    health?: DisplayTransitionHealthSample
+    health?: DisplayTransitionHealthSample,
+    surfaceGeneration?: number
   ): void {
     if (!isDisplayPage || !connected) {
       this.clear();
@@ -191,11 +334,32 @@ export class DisplayTransitionState {
 
     const effectiveWorkMode: number =
       health !== undefined && health.workMode > 0 ? health.workMode : currentWorkMode;
-    const isVideoMode: boolean = effectiveWorkMode !== 2 && effectiveWorkMode !== 4;
+    const isVideoMode: boolean = DisplayTransitionState.isVideoMode(effectiveWorkMode);
     const modeChanged: boolean =
       this.lastWorkModeObserved !== 0 && effectiveWorkMode !== this.lastWorkModeObserved;
     this.lastWorkModeObserved = effectiveWorkMode;
     const isReconfiguringStage = (stage === 'reconfiguring' || stage === 'awaiting_first_idr');
+
+    if (!isVideoMode) {
+      if (health !== undefined) {
+        this.syncHealthBaselines(health, nowMs);
+      }
+      this.clearOverlayOnly();
+      this.surfaceChangedAwaitingEvidence = false;
+      this.readinessStage = DisplayTransitionState.READINESS_INPUT_CHANNEL_READY;
+      this.firstFrameTimedOut = false;
+      this.stallTimedOutAtRendered = -1;
+      return;
+    }
+
+    if (surfaceGeneration !== undefined && surfaceGeneration !== this.surfaceGeneration) {
+      return;
+    }
+
+    const safeKeyframes: number = keyframesRendered > 0 ? keyframesRendered : 0;
+    const safeDecoderOpens: number = decoderOpens > 0 ? decoderOpens : 0;
+    this.lastKeyframesRendered = safeKeyframes;
+    this.lastDecoderOpens = safeDecoderOpens;
 
     // Update render progress tracking whenever a full health sample is supplied.
     let renderAdvanced: boolean = false;
@@ -269,29 +433,43 @@ export class DisplayTransitionState {
             : 0;
         }
       }
-    } else if (!isVideoMode) {
-      this.clearOverlayOnly();
-      return;
     }
 
     if (!this.visible) {
       if (health !== undefined && isVideoMode && health.inForegroundWithSurface) {
         const renderedNow: number = health.framesRendered > 0 ? health.framesRendered : 0;
-        if (renderedNow <= 0) {
+        if (renderedNow <= 0 || this.surfaceChangedAwaitingEvidence) {
+          if (this.surfaceChangedAwaitingEvidence) {
+            const newEvidenceAfterSurface: boolean =
+              renderedNow > this.surfaceBaselineFrames ||
+              (safeKeyframes > this.surfaceBaselineKeyframes && renderedNow > 0) ||
+              (safeDecoderOpens > this.surfaceBaselineDecoderOpens && renderedNow > 0);
+            if (newEvidenceAfterSurface) {
+              this.surfaceChangedAwaitingEvidence = false;
+              if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+                this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+              }
+              return;
+            }
+          }
           if (!this.firstFrameTimedOut) {
             this.visible = true;
             this.reason = 'first_frame';
             this.title = '正在协商画面…';
             this.subtitle = '等待桌面端下发首帧画面';
             this.startedAtMs = nowMs;
-            this.baselineKeyframesRendered = keyframesRendered > 0 ? keyframesRendered : 0;
-            this.baselineFramesRendered = 0;
-            this.baselineDecoderOpens = decoderOpens > 0 ? decoderOpens : 0;
+            this.baselineKeyframesRendered = safeKeyframes;
+            this.baselineFramesRendered = this.surfaceChangedAwaitingEvidence ? this.surfaceBaselineFrames : 0;
+            this.baselineDecoderOpens = safeDecoderOpens;
             this.baselineWorkModeAckRevision = workModeAckRevision > 0 ? workModeAckRevision : 0;
             this.targetWorkMode = 0;
             this.sawNonStreaming = stage !== 'streaming';
           }
           return;
+        }
+        if (stage === 'streaming' && !isReconfiguringStage &&
+            this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+          this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
         }
         if (isReconfiguringStage) {
           this.visible = true;
@@ -305,6 +483,8 @@ export class DisplayTransitionState {
           this.baselineWorkModeAckRevision = workModeAckRevision > 0 ? workModeAckRevision : 0;
           this.targetWorkMode = 0;
           this.sawNonStreaming = true;
+          this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+          this.surfaceChangedAwaitingEvidence = false;
           return;
         }
         const shouldShowStall: boolean =
@@ -339,6 +519,8 @@ export class DisplayTransitionState {
         this.baselineWorkModeAckRevision = workModeAckRevision > 0 ? workModeAckRevision : 0;
         this.targetWorkMode = 0;
         this.sawNonStreaming = true;
+        this.readinessStage = DisplayTransitionState.READINESS_WAITING;
+        this.surfaceChangedAwaitingEvidence = false;
       }
       return;
     }
@@ -374,9 +556,25 @@ export class DisplayTransitionState {
     const renderedNowForClear: number =
       health !== undefined && health.framesRendered > 0 ? health.framesRendered : 0;
 
+    if (this.surfaceChangedAwaitingEvidence) {
+      const decoderReopenedAfterSurface: boolean =
+        safeDecoderOpens > this.surfaceBaselineDecoderOpens;
+      const newFrameAfterSurface: boolean =
+        renderedNowForClear > this.surfaceBaselineFrames ||
+        safeKeyframes > this.surfaceBaselineKeyframes ||
+        (decoderReopenedAfterSurface && (renderedNowForClear > 0 || safeKeyframes > 0));
+      if (!newFrameAfterSurface) {
+        return;
+      }
+      this.surfaceChangedAwaitingEvidence = false;
+    }
+
     if (this.reason === 'first_frame') {
       if (renderedNowForClear > this.baselineFramesRendered ||
           (decoderReopened && renderedNowForClear > 0)) {
+        if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+          this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+        }
         this.clearOverlayOnly();
       }
       return;
@@ -386,14 +584,17 @@ export class DisplayTransitionState {
       if (renderAdvanced ||
           renderedNowForClear > this.baselineFramesRendered ||
           (decoderReopened && renderedNowForClear > 0)) {
+        if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+          this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+        }
         this.clearOverlayOnly();
       }
       return;
     }
 
-    const newDecoderKeyframeRendered = decoderReopened && keyframesRendered > 0;
+    const newDecoderKeyframeRendered = decoderReopened && safeKeyframes > 0;
     const sameDecoderKeyframeRendered =
-      !decoderReopened && keyframesRendered > this.baselineKeyframesRendered;
+      !decoderReopened && safeKeyframes > this.baselineKeyframesRendered;
 
     if (this.targetWorkMode > 0) {
       const ackOrTransitionObserved =
@@ -403,12 +604,18 @@ export class DisplayTransitionState {
       if (effectiveWorkMode === this.targetWorkMode &&
           ackOrTransitionObserved &&
           (newDecoderKeyframeRendered || sameDecoderKeyframeRendered)) {
+        if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+          this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+        }
         this.clearOverlayOnly();
       }
       return;
     }
 
     if (newDecoderKeyframeRendered || (this.sawNonStreaming && sameDecoderKeyframeRendered)) {
+      if (this.readinessStage < DisplayTransitionState.READINESS_RENDER_COMMITTED) {
+        this.readinessStage = DisplayTransitionState.READINESS_RENDER_COMMITTED;
+      }
       this.clearOverlayOnly();
     }
   }

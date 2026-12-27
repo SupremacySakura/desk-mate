@@ -12,6 +12,18 @@ target_link_libraries(deskmate-wire-compat-tests PRIVATE
 )
 add_test(NAME deskmate-wire-compat-tests COMMAND deskmate-wire-compat-tests)
 
+add_executable(deskmate-aoa-hid-tests aoa_hid_tests.cpp)
+target_link_libraries(deskmate-aoa-hid-tests PRIVATE
+    deskmate_platform_common
+)
+add_test(NAME deskmate-aoa-hid-tests COMMAND deskmate-aoa-hid-tests)
+
+add_executable(deskmate-input-share-tests input_share_tests.cpp)
+target_link_libraries(deskmate-input-share-tests PRIVATE
+    deskmate_platform_common
+)
+add_test(NAME deskmate-input-share-tests COMMAND deskmate-input-share-tests)
+
 add_executable(deskmate-aoa-session-tests aoa_session_tests.cpp)
 target_link_libraries(deskmate-aoa-session-tests PRIVATE
     deskmate_platform_common

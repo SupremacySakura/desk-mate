@@ -178,8 +178,13 @@ fn main() {
                 gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
             );
             let backend_init = backend.clone();
+            let is_mock_backend = backend.backend_name().starts_with("mock-");
             let state = cx.new(|_| {
-                let mut st = AppState::from_config(displays.clone(), initial_config);
+                let mut st = if is_mock_backend {
+                    AppState::from_config_demo(displays.clone(), initial_config)
+                } else {
+                    AppState::from_config(displays.clone(), initial_config)
+                };
                 st.system_is_dark = sys_dark;
                 let _ = fetch_and_apply_snapshot(backend_init.as_ref(), &mut st);
                 st
@@ -323,7 +328,11 @@ fn main() {
                                 open_or_focus_main_window(cx);
                                 if let Some(window) = cx.global::<SharedRuntime>().main_window {
                                     let _ = window.update(cx, |view, _, cx| {
-                                        view.jump_to_settings_section(SettingsSection::System, cx);
+                                        view.jump_to_settings_item(
+                                            SettingsSection::General,
+                                            Some("general.updates"),
+                                            cx,
+                                        );
                                     });
                                 }
                             }
@@ -392,10 +401,10 @@ fn main() {
                             "topo_vp={cw:.0}x{ch:.0} tiles={} all_inside={all_inside} [{desc}]",
                             rects.len()
                         );
-                        // Jump to Settings -> System to verify live ScrollHandle offset change.
+                        // Jump to Settings -> SystemDiagnostics to verify live ScrollHandle offset change.
                         if let Some(h) = main_handle {
                             let _ = h.update(cx, |view, _, cx| {
-                                view.jump_to_settings_section(SettingsSection::System, cx);
+                                view.jump_to_settings_section(SettingsSection::SystemDiagnostics, cx);
                             });
                         }
                         (info, before)

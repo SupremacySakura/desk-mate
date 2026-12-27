@@ -320,3 +320,22 @@ host/device ROI）；`--luminance-csv` / `--luminance-json` 一律为
 
 操作顺序见 [probes/gate4a/RUNBOOK.md](../probes/gate4a/RUNBOOK.md)，证据模板见
 [probes/gate4a/evidence/TEMPLATE.md](../probes/gate4a/evidence/TEMPLATE.md)。
+
+---
+
+## 4. DeskMate v2.5.0 研发阶段自动化验证与真机门禁总览（2026-12-27）
+
+基于 `v2.4.0`（`2be39a1`），v2.5.0 已完成 Phase 1–6 的代码与自动化单元测试，并在 Phase 7（本机 Apple M6 / macOS `27.3.1` Build `26C91` / ARM64）完成了 Gate 4A 软件流水线复测对照与 T40 硬件测量台账建档。详细台账见：
+
+- 实施总台账与阶段交接：[v2.5.0-implementation-tracker.md](./v2.5.0-implementation-tracker.md)
+- AOA 2.0 HID 四组合验证矩阵（T06）：[v2.5.0-aoa-hid-matrix.md](./v2.5.0-aoa-hid-matrix.md)
+- 性能基线、Phase 7 复测、高速摄影与功耗对照台账（T09 / T40）：[v2.5.0-perf-baseline.md](./v2.5.0-perf-baseline.md)
+- 无线与蓝牙 HID 可行性预研报告（T37）：[v2.5.0-wireless-hid-feasibility.md](./v2.5.0-wireless-hid-feasibility.md)
+
+### 4.1 证据分层总表（严格遵守 PRD 10.1 / 10.6 / 11.3）
+
+| 类别 | 范围与实测证据 | 当前状态 |
+| --- | --- | --- |
+| **代码已实现 / 自动化通过** | • **共享 C++20 核心**：`make test`（7 个测试程序 / 23 suites 通过，含 `0x1E` 就绪反馈、`0x1F` 键鼠共享控制与 `WorkMode::InputShare=5` 兼容协商）<br>• **桌面共享 Rust 核心**：`desktop-core` `115/115`（clippy 零警告、零外部 crate），覆盖就绪状态机、五态能力矩阵、三级恢复、资源生命周期保护、兼容链路选择、单一输入焦点、快捷键/穿屏路由、智能空闲/弱网/电量热压力策略与公平多设备调度<br>• **桌面 GPUI 业务与界面**：`desktop` `75/75`（`deskmate-app` 64/64、`deskmate-ui` 5/5，clippy 零警告），覆盖真实状态防伪、配置迁移/回滚、白名单脱敏报告、五模式统一命名、六组设置单项搜索、拓扑与快捷控制、分阶段监测与 7 类归因<br>• **跨平台公共层与移动端逻辑**：`run_platform_tests.sh` 通过（含 `aoa-hid-tests`、`input-share-tests`、`wire-compat-tests`）；Android Java 16 组逻辑测试全通过（`JDK 17 -Werror -Xlint:all` 零警告）；HarmonyOS ArkTS 同构测试与双图标生成器 `--check` 全通过<br>• **Gate 4A Phase 7 软件复测**：`make -C probes/gate4a clean && make -C probes/gate4a test` 通过（153 项 Python 单测 in 0.459s + C++ `--self-test` + 受跟踪基线校验 `PASS`）；`gate4a-bench --json /tmp/gate4a-v250-phase7.json` 显示 12/12 档载荷校验全通过、零丢帧、核心流水线无回归（`90hz-session-p-frame-40kib` 单次尾抖动 +2.4 μs，仍低于帧预算 1,234 倍） | 已通过（仅限本机自动化与内存软件基准） |
+| **待真机（严禁记为通过）** | • **四组合 AOA 2.0 HID 真机 H0–H4**：本机 USB 扫描仅见 2 个 Apple Hub（0 移动设备），Windows 构建机离线<br>• **P0 可靠性门禁（C03–C09、U01、H01–H05、R01–R05）**：8h 办公浸泡、100 次模式切换、20 次插拔 + 10 次休眠唤醒、双机 2h 并发、首次 60s / 有线 3s / 无线 5s 计时<br>• **P1 显示与光学门禁（T40 / P05）**：60/120Hz 有效输出帧率与丢帧率、1h 120Hz 浸泡（`NOT_EVALUATED`）、≥240 fps 光学相对光子延迟（`PENDING_HARDWARE_CAPTURE`）<br>• **P2 功耗对照（T40 / P06）**：`v2.4.0` vs `v2.5.0 智能均衡` vs `v2.5.0 节能` 双端分开计量（`PENDING_HARDWARE_POWER_METER`）<br>• **四端真机 UI / 截图 / 读屏与打包验收**：macOS/Windows 正式打包、Android APK、HarmonyOS `.hap` 与深浅色/窄屏/无障碍实机检查<br>• **既有 Schema 漂移**：`kMaxVideoFragments=255` vs `probes/gate4a/scripts/validate_records.py` 硬编码 `== 64` | **`待真机` / 暂不放行发版门禁** |
+| **可公开支持（当前对外口径）** | • **继续保留并支持 `v2.4.0` 既有四模式**（扩展副屏、镜像主屏、键盘与触控板、数位板，含既有 Vibe、双向音频、文本剪贴板、手写笔、升级与多设备能力）<br>• **暂不对外承诺/开放**：第五模式「键鼠共享」（`combination_verified` 保持 `false`，待四组合真机 H0–H4 通过后逐组合开放）、无线/蓝牙 HID（T37 预研表明公开 API 不满足原生全局控制）、任何光学延迟数值或功耗节省百分比（`-20%` / `-25%` 仅作待真机校准目标） | 仅限于已验证既有能力 |

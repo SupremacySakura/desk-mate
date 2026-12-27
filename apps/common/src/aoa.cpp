@@ -28,6 +28,10 @@ std::string hex_byte(std::uint8_t value) {
 
 }  // namespace
 
+bool is_aoa_hid_protocol_supported(std::uint16_t protocol_version) noexcept {
+  return protocol_version >= kAoaMinHidProtocolVersion;
+}
+
 bool is_aoa_accessory(std::uint16_t vendor_id,
                       std::uint16_t product_id) noexcept {
   return vendor_id == kAccessoryVendorId &&

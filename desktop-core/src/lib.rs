@@ -1,7 +1,15 @@
+pub mod capability;
 pub mod gestures;
+pub mod input_focus;
+pub mod input_share_routing;
+pub mod multi_device_scheduler;
+pub mod perf_policy;
+pub mod readiness;
+pub mod recovery;
 pub mod snapback;
 pub mod topology;
 pub mod trackpad;
+pub mod transport;
 
 pub const DM_DESKTOP_CORE_ABI_VERSION: u32 = 1;
 

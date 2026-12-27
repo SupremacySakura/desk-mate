@@ -4,7 +4,9 @@ use crate::settings_pane::render_settings_pane;
 use crate::sidebar::render_sidebar;
 use crate::text_input::StudioTextInput;
 use crate::topology_canvas::{render_topology_stage, DragSession, TopologyCallbacks, GHOST_DISPLAY_ID};
-use deskmate_app::{AppState, DisplayPosition, NavMode, SettingsSection, TopologyState};
+use deskmate_app::{
+    AppState, DisplayPosition, FocusReleaseReason, NavMode, SettingsSection, TopologyState,
+};
 use deskmate_ui_kit::{
     flat_action_button, glyph, mono_font_family, oink_brand_logo, primary_button,
     secondary_button, sidebar_toggle_icon, Palette, Radii, Tone,
@@ -195,14 +197,26 @@ impl StudioMainWindow {
     /// Switches to `NavMode::Settings` (if needed), updates active section highlight, and
     /// scrolls the right-hand settings pane so `section` lands cleanly at the top.
     pub fn jump_to_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.jump_to_settings_item(section, None, cx);
+    }
+
+    /// Deep-links directly to a specific Settings section and optional item focus ring,
+    /// preserving the exact non-Settings origin for returning back (PRD 6.5 / T22).
+    pub fn jump_to_settings_item(
+        &mut self,
+        section: SettingsSection,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         let target_idx = self.state.update(cx, |s, cx| {
-            if !section.matches(&s.settings_search_query) {
+            if item_id.is_some() || !section.matches(&s.settings_search_query) {
                 s.settings_search_query.clear();
             }
-            s.settings_section = section;
-            s.nav_mode = NavMode::Settings;
-            let visible = SettingsSection::filtered(&s.settings_search_query);
-            let idx = visible.iter().position(|item| *item == section).unwrap_or(0);
+            s.open_settings_from_origin(Some(section), item_id);
+            let idx = SettingsSection::ALL
+                .iter()
+                .position(|item| *item == section)
+                .unwrap_or(0);
             cx.notify();
             idx
         });
@@ -332,11 +346,22 @@ impl Render for StudioMainWindow {
                 this.schedule_scroll_spy(cx);
             });
         });
+        let view_for_jump = cx.entity().clone();
+        let on_jump_to_item =
+            Rc::new(move |section: SettingsSection, item_id: &'static str, _w: &mut Window, cx: &mut App| {
+                view_for_jump.update(cx, |this, cx| {
+                    this.jump_to_settings_item(section, Some(item_id), cx);
+                });
+            });
         let right_pane_content = match s.nav_mode {
             NavMode::Devices => self.render_home_canvas_pane(&p, &s, cx),
-            NavMode::Add => {
-                render_add_device_canvas(&p, &s, state_entity.clone()).into_any_element()
-            }
+            NavMode::Add => render_add_device_canvas(
+                &p,
+                &s,
+                state_entity.clone(),
+                Rc::clone(&self.callbacks.on_exec_command),
+            )
+            .into_any_element(),
             NavMode::Settings => render_settings_pane(
                 &p,
                 &s,
@@ -344,6 +369,7 @@ impl Render for StudioMainWindow {
                 self.hex_input.clone(),
                 &self.settings_scroll_handle,
                 on_scroll_spy,
+                on_jump_to_item,
                 move |w, cx| on_perf_set(w, cx),
                 Rc::clone(&self.callbacks.on_exec_command),
             )
@@ -426,10 +452,10 @@ impl Render for StudioMainWindow {
                 let est_h = estimate_context_menu_height(&dev, physical_displays);
                 let max_menu_h = (win_h - 60.0).max(200.0);
                 let menu_h = est_h.min(max_menu_h);
-                let menu_x = if rx + 232.0 > win_w - 12.0 {
-                    (rx - 224.0).max(8.0)
+                let menu_x = if rx + 268.0 > win_w - 12.0 {
+                    (rx - 260.0).max(8.0)
                 } else {
-                    rx.clamp(8.0, (win_w - 236.0).max(8.0))
+                    rx.clamp(8.0, (win_w - 272.0).max(8.0))
                 };
                 let menu_y = if ry + menu_h <= win_h - 12.0 {
                     ry.max(48.0)
@@ -448,6 +474,7 @@ impl Render for StudioMainWindow {
                         .overflow_y_scroll()
                         .child(render_device_context_menu(
                             &p,
+                            &s,
                             state_entity.clone(),
                             &dev,
                             physical_displays,
@@ -660,7 +687,11 @@ impl StudioMainWindow {
                             .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
                                 cx.stop_propagation();
                                 st_back.update(cx, |st, cx| {
-                                    st.nav_mode = NavMode::Devices;
+                                    if st.nav_mode == NavMode::Settings {
+                                        let _ = st.return_from_settings();
+                                    } else {
+                                        st.nav_mode = NavMode::Devices;
+                                    }
                                     cx.notify();
                                 });
                             })
@@ -705,7 +736,11 @@ impl StudioMainWindow {
                         .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
                             cx.stop_propagation();
                             view_upd.update(cx, |this, cx| {
-                                this.jump_to_settings_section(SettingsSection::System, cx);
+                                this.jump_to_settings_item(
+                                    SettingsSection::General,
+                                    Some("general.updates"),
+                                    cx,
+                                );
                             });
                         })
                         .child(glyph("update", px(11.0), p.accent_deep))
@@ -769,10 +804,17 @@ impl StudioMainWindow {
         let view_move = cx.entity().clone();
         let view_up = cx.entity().clone();
         let st_add = self.state.clone();
+        let st_add_tab = self.state.clone();
+        let st_usb_hint = self.state.clone();
+        let st_dismiss_hint = self.state.clone();
         let st_mirror = self.state.clone();
         let st_refresh = self.state.clone();
         let st_scale = self.state.clone();
         let st_switch_tr = self.state.clone();
+        let st_audio = self.state.clone();
+        let st_pos = self.state.clone();
+        let st_stop_share = self.state.clone();
+        let st_more = self.state.clone();
         let st_start = self.state.clone();
         let cmd_start = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_refresh = Rc::clone(&self.callbacks.on_exec_command);
@@ -780,9 +822,14 @@ impl StudioMainWindow {
         let cmd_mirror = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_scale = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_switch_tr = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_audio = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_pos_qb = Rc::clone(&self.callbacks.on_exec_command);
+        let cmd_stop_share = Rc::clone(&self.callbacks.on_exec_command);
         let cmd_pos_up = Rc::clone(&self.callbacks.on_exec_command);
         let apply_layout_cb = Rc::clone(&self.callbacks.on_apply_layout);
         let view_go_upd = cx.entity().clone();
+        let view_go_input = cx.entity().clone();
+        let ctx_menu_pos_more = Rc::clone(&self.ctx_menu_pos);
 
         div()
             .size_full()
@@ -839,7 +886,11 @@ impl StudioMainWindow {
                             primary_button("banner-go-upd", p, "立即更新", s.reduced_motion)
                                 .on_click(move |_, _w, cx| {
                                     view_go_upd.update(cx, |this, cx| {
-                                        this.jump_to_settings_section(SettingsSection::System, cx);
+                                        this.jump_to_settings_item(
+                                            SettingsSection::General,
+                                            Some("general.updates"),
+                                            cx,
+                                        );
                                     });
                                 }),
                         ),
@@ -962,21 +1013,51 @@ impl StudioMainWindow {
                                 cx.notify();
                             });
                         }),
+                        on_open_add_tab: Rc::new(move |tab, _w, cx| {
+                            st_add_tab.update(cx, |st, cx| {
+                                st.add_device_tab = tab;
+                                st.nav_mode = NavMode::Add;
+                                cx.notify();
+                            });
+                        }),
+                        on_usb_hint: Rc::new(move |_w, cx| {
+                            st_usb_hint.update(cx, |st, cx| {
+                                st.toast_message = Some(
+                                    "请使用支持数据传输的 USB 线连接手机或平板，并打开移动端桌伴副屏".to_string(),
+                                );
+                                cx.notify();
+                            });
+                        }),
+                        on_dismiss_ext_hint: Rc::new(move |_w, cx| {
+                            st_dismiss_hint.update(cx, |st, cx| {
+                                st.first_extension_hint_dismissed = true;
+                                cx.notify();
+                            });
+                        }),
                         on_toggle_mirror: Rc::new(move |_w, cx| {
                             let c = Rc::clone(&cmd_mirror);
                             st_mirror.update(cx, |st, cx| {
-                                let target_id = st.active_perf_device().map(|d| d.id.clone());
-                                if let Some(id) = target_id {
-                                    if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
-                                        d.work_mode = if d.work_mode == 3 { 1 } else { 3 };
-                                        if let Some(link_id) = d.link_id {
-                                            c(
-                                                "session.set_work_mode",
-                                                &format!(
-                                                    r#"{{"link_id":{link_id},"mode":{}}}"#,
-                                                    d.work_mode
-                                                ),
-                                            );
+                                let target = st
+                                    .selected_device()
+                                    .filter(|d| d.is_online())
+                                    .map(|d| (d.id.clone(), d.link_id, d.work_mode));
+                                if let Some((id, link_id, cur_mode)) = target {
+                                    let next_mode = if cur_mode == 3 { 1 } else { 3 };
+                                    if let Some(lid) = link_id {
+                                        c(
+                                            "session.set_work_mode",
+                                            &format!(
+                                                r#"{{"link_id":{lid},"mode":{next_mode}}}"#
+                                            ),
+                                        );
+                                    }
+                                    st.begin_mode_switch(&id, next_mode);
+                                    if st.is_mock_demo_mode() {
+                                        if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                            d.work_mode = next_mode;
+                                            d.last_confirmed_work_mode = next_mode;
+                                            d.pending_work_mode = None;
+                                            d.in_flight_status = None;
                                         }
                                     }
                                 }
@@ -994,22 +1075,31 @@ impl StudioMainWindow {
                         on_select_scale: Rc::new(move |preset, _w, cx| {
                             let c = Rc::clone(&cmd_scale);
                             st_scale.update(cx, |st, cx| {
-                                let target_id = st.active_perf_device().map(|d| d.id.clone());
-                                if let Some(id) = target_id {
-                                    if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
-                                        d.scale_preset = preset;
-                                        if let Some(link_id) = d.link_id {
-                                            let p_str = match preset {
-                                                deskmate_app::DisplayScalePreset::LargerText => "largerText",
-                                                deskmate_app::DisplayScalePreset::Default => "standard",
-                                                deskmate_app::DisplayScalePreset::MoreSpace => "moreSpace",
-                                            };
-                                            c(
-                                                "session.set_scale_preset",
-                                                &format!(
-                                                    r#"{{"link_id":{link_id},"preset":"{p_str}"}}"#
-                                                ),
-                                            );
+                                let target = st
+                                    .selected_device()
+                                    .filter(|d| d.is_online())
+                                    .map(|d| (d.id.clone(), d.link_id));
+                                if let Some((id, link_id)) = target {
+                                    if let Some(lid) = link_id {
+                                        let p_str = match preset {
+                                            deskmate_app::DisplayScalePreset::LargerText => "largerText",
+                                            deskmate_app::DisplayScalePreset::Default => "standard",
+                                            deskmate_app::DisplayScalePreset::MoreSpace => "moreSpace",
+                                        };
+                                        c(
+                                            "session.set_scale_preset",
+                                            &format!(
+                                                r#"{{"link_id":{lid},"preset":"{p_str}"}}"#
+                                            ),
+                                        );
+                                    }
+                                    st.toast_message = Some(format!(
+                                        "正在切换画面缩放为「{}」",
+                                        preset.short_label()
+                                    ));
+                                    if st.is_mock_demo_mode() {
+                                        if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                            d.scale_preset = preset;
                                         }
                                     }
                                 }
@@ -1024,10 +1114,14 @@ impl StudioMainWindow {
                                 ),
                             );
                             st_switch_tr.update(cx, |st, cx| {
-                                if let Some(d) = st.devices.iter_mut().find(|d| d.link_id == Some(link_id)) {
-                                    d.transport_kind = target_kind.clone();
-                                    for o in &mut d.available_transports {
-                                        o.active = o.kind == target_kind;
+                                if st.is_mock_demo_mode() {
+                                    if let Some(d) =
+                                        st.devices.iter_mut().find(|d| d.link_id == Some(link_id))
+                                    {
+                                        d.transport_kind = target_kind.clone();
+                                        for o in &mut d.available_transports {
+                                            o.active = o.kind == target_kind;
+                                        }
                                     }
                                 }
                                 let label = match target_kind.as_str() {
@@ -1036,6 +1130,117 @@ impl StudioMainWindow {
                                     _ => "USB 有线",
                                 };
                                 st.toast_message = Some(format!("正在切换连接方式为「{label}」"));
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_audio: Rc::new(move |_w, cx| {
+                            let c = Rc::clone(&cmd_audio);
+                            st_audio.update(cx, |st, cx| {
+                                let target = st
+                                    .selected_device()
+                                    .filter(|d| d.is_online())
+                                    .map(|d| (d.id.clone(), !d.audio_enabled));
+                                if let Some((id, next_enabled)) = target {
+                                    c(
+                                        "audio.set_device_enabled",
+                                        &format!(
+                                            r#"{{"device_id":"{id}","enabled":{next_enabled}}}"#
+                                        ),
+                                    );
+                                    if st.is_mock_demo_mode() {
+                                        if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                            d.audio_enabled = next_enabled;
+                                        }
+                                    }
+                                    st.toast_message = Some(if next_enabled {
+                                        "正在切换音频至副屏...".to_string()
+                                    } else {
+                                        "正在切换音频至本机...".to_string()
+                                    });
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_set_position: Rc::new(move |pos, _w, cx| {
+                            let c = Rc::clone(&cmd_pos_qb);
+                            let pos_str = match pos {
+                                DisplayPosition::Right => "right",
+                                DisplayPosition::Left => "left",
+                                DisplayPosition::Top => "top",
+                                DisplayPosition::Bottom => "bottom",
+                            };
+                            st_pos.update(cx, |st, cx| {
+                                let target = st
+                                    .selected_device()
+                                    .filter(|d| d.is_online())
+                                    .map(|d| (d.id.clone(), d.link_id));
+                                if let Some((id, link_id)) = target {
+                                    if let Some(lid) = link_id {
+                                        c(
+                                            "session.set_position",
+                                            &format!(
+                                                r#"{{"link_id":{lid},"position":"{pos_str}"}}"#
+                                            ),
+                                        );
+                                    } else {
+                                        c(
+                                            "device.set_preferred_position",
+                                            &format!(
+                                                r#"{{"device_id":"{id}","position":"{pos_str}"}}"#
+                                            ),
+                                        );
+                                    }
+                                    if st.is_mock_demo_mode() {
+                                        if let Some(d) = st.devices.iter_mut().find(|d| d.id == id) {
+                                            d.preferred_position = Some(pos);
+                                        }
+                                    }
+                                    st.toast_message = Some(format!(
+                                        "正在调整设备方位为「{}」...",
+                                        pos.short_label()
+                                    ));
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_open_input_settings: Rc::new(move |_w, cx| {
+                            view_go_input.update(cx, |this, cx| {
+                                this.jump_to_settings_item(
+                                    SettingsSection::Input,
+                                    Some("input.touch_mode"),
+                                    cx,
+                                );
+                            });
+                        }),
+                        on_emergency_stop_share: Rc::new(move |_w, cx| {
+                            let c = Rc::clone(&cmd_stop_share);
+                            st_stop_share.update(cx, |st, cx| {
+                                if let Some(dev_id) = st
+                                    .selected_device()
+                                    .map(|d| d.id.clone())
+                                    .or_else(|| {
+                                        st.input_focus.active_remote_device().map(str::to_string)
+                                    })
+                                {
+                                    c(
+                                        "input_share.stop",
+                                        &format!(r#"{{"device_id":"{dev_id}"}}"#),
+                                    );
+                                }
+                                let _ = st
+                                    .input_focus
+                                    .reclaim_local_emergency(FocusReleaseReason::EmergencyReclaim);
+                                st.toast_message =
+                                    Some("已停止远程键鼠控制，本机输入已取回".to_string());
+                                cx.notify();
+                            });
+                        }),
+                        on_open_more_menu: Rc::new(move |device_id, x, y, _w, cx| {
+                            *ctx_menu_pos_more.borrow_mut() = Some(point(x, y));
+                            st_more.update(cx, |st, cx| {
+                                st.selected_device_id = Some(device_id.clone());
+                                st.local_host_selected = false;
+                                st.context_menu_device_id = Some(device_id);
                                 cx.notify();
                             });
                         }),

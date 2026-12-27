@@ -276,6 +276,99 @@ void test_video_fragment_limit_is_enforced() {
   CHECK(!over_limit.has_value());
 }
 
+void test_legacy_peer_compatibility_and_v250_extensions() {
+  using namespace deskmate::protocol;
+
+  // Legacy peers (no 0x4000 / 0x8000) still connect cleanly in modes 1..4.
+  Pair pair;
+  pair.start(1920, 1200, 60);
+  pair.pump(256);
+  CHECK(pair.host->state() == SessionState::Streaming);
+  CHECK(pair.device->state() == SessionState::AwaitingFirstIdr);
+
+  constexpr std::uint16_t kLegacyCaps =
+      kInputCapHidKeyboard | kInputCapTrackpadSurface | kInputCapTextInput;
+  constexpr std::uint16_t kNewCaps =
+      static_cast<std::uint16_t>(kLegacyCaps | kInputCapReadinessFeedback |
+                                 kInputCapInputShare);
+
+  CHECK(!supports_readiness_feedback(kNewCaps, kLegacyCaps));
+  CHECK(!supports_readiness_feedback(kLegacyCaps, kNewCaps));
+  CHECK(supports_readiness_feedback(kNewCaps, kNewCaps));
+  CHECK(!supports_input_share_protocol(kNewCaps, kLegacyCaps));
+  CHECK(!supports_input_share_protocol(kLegacyCaps, kNewCaps));
+  CHECK(supports_input_share_protocol(kNewCaps, kNewCaps));
+
+  CHECK(!sanitize_outgoing_work_mode(
+             WorkMode::InputShare,
+             supports_input_share_protocol(kNewCaps, kLegacyCaps))
+             .has_value());
+  CHECK(sanitize_outgoing_work_mode(
+            WorkMode::ExtendedDisplay,
+            supports_input_share_protocol(kNewCaps, kLegacyCaps)) ==
+        WorkMode::ExtendedDisplay);
+  CHECK(sanitize_outgoing_work_mode(
+            WorkMode::InputShare,
+            supports_input_share_protocol(kNewCaps, kNewCaps)) ==
+        WorkMode::InputShare);
+
+  // Wire round-trip for SessionReadiness (0x1E) and InputShareControl (0x1F)
+  // over full packet framing (32-byte V1 header unchanged).
+  const SessionReadinessMessage readiness{
+      kSessionReadinessEncodingVersion,
+      WorkMode::ExtendedDisplay,
+      ReadinessStage::RenderCommitted,
+      static_cast<std::uint8_t>(kReadinessFlagAck | kReadinessFlagVideoMode),
+      7U,
+      5U,
+      3U,
+      0U,
+  };
+  const auto readiness_body = encode_session_readiness(readiness);
+  CHECK(readiness_body.has_value());
+  const auto readiness_ctrl = encode_control_payload(ControlMessage{
+      ControlOpcode::SessionReadiness, 0U, 3U, readiness_body.value()});
+  CHECK(readiness_ctrl.has_value());
+  Packet readiness_pkt{};
+  readiness_pkt.header.type = static_cast<std::uint8_t>(MessageType::Control);
+  readiness_pkt.header.session_nonce = 0xA1B2C3D4U;
+  readiness_pkt.header.payload_len =
+      static_cast<std::uint32_t>(readiness_ctrl.value().size());
+  readiness_pkt.payload = readiness_ctrl.value();
+  const auto readiness_wire = encode_packet(readiness_pkt);
+  CHECK(readiness_wire.has_value());
+  CHECK(decode_header(readiness_wire.value()).has_value());
+  const auto decoded_r_ctrl = decode_control_payload(
+      std::span<const std::uint8_t>(readiness_wire.value())
+          .subspan(kWireHeaderSize));
+  CHECK(decoded_r_ctrl.has_value());
+  CHECK(decoded_r_ctrl.value().opcode == ControlOpcode::SessionReadiness);
+  const auto decoded_r = decode_session_readiness(decoded_r_ctrl.value().body);
+  CHECK(decoded_r.has_value());
+  CHECK(decoded_r.value() == readiness);
+
+  const InputShareControlMessage isc{
+      kInputShareControlEncodingVersion,
+      InputShareAction::FocusEnter,
+      static_cast<std::uint8_t>(kInputShareFlagRequireActiveUsbHid),
+      2U,
+      2000U,
+      0U,
+      "sha256:abcdef0123456789",
+  };
+  const auto isc_body = encode_input_share_control(isc);
+  CHECK(isc_body.has_value());
+  const auto isc_ctrl = encode_control_payload(ControlMessage{
+      ControlOpcode::InputShareControl, 0U, 4U, isc_body.value()});
+  CHECK(isc_ctrl.has_value());
+  const auto decoded_isc_ctrl = decode_control_payload(isc_ctrl.value());
+  CHECK(decoded_isc_ctrl.has_value());
+  CHECK(decoded_isc_ctrl.value().opcode == ControlOpcode::InputShareControl);
+  const auto decoded_isc = decode_input_share_control(decoded_isc_ctrl.value().body);
+  CHECK(decoded_isc.has_value());
+  CHECK(decoded_isc.value() == isc);
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +378,7 @@ int main() {
   test_host_and_device_capability_intersection();
   test_negotiated_profile_matches_both_ends();
   test_video_fragment_limit_is_enforced();
+  test_legacy_peer_compatibility_and_v250_extensions();
   if (failures != 0) {
     std::fprintf(stderr, "%d wire compatibility test(s) failed\n", failures);
     return 1;

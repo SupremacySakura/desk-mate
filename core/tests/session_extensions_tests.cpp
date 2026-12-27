@@ -216,14 +216,39 @@ void test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails() {
   SessionPair pair(default_host_config(), default_device_config());
   drive_to_streaming_with_first_idr(pair);
 
-  // Send a 2-byte SET_WORK_MODE with an unknown future mode (5).
+  // Unnegotiated WorkMode::InputShare (5) is rejected gracefully without terminating.
+  CHECK(!pair.host.input_share_available());
+  CHECK(!pair.host.input_share_negotiated());
+  CHECK(pair.host.set_work_mode(deskmate::protocol::WorkMode::InputShare) ==
+        SessionCommandStatus::InvalidState);
+  CHECK(pair.device.request_work_mode(deskmate::protocol::WorkMode::InputShare) ==
+        SessionCommandStatus::InvalidState);
+  ControlMessage unnegotiated_mode_ctrl{};
+  unnegotiated_mode_ctrl.opcode = ControlOpcode::SetWorkMode;
+  unnegotiated_mode_ctrl.config_id = pair.host.negotiated_stream()->config_id;
+  unnegotiated_mode_ctrl.body = {5, 0};
+  const auto unneg_wire =
+      deskmate::protocol::encode_control_payload(unnegotiated_mode_ctrl);
+  CHECK(unneg_wire);
+  append_packet(pair.device_to_host, 0x88888888, 0, 100,
+                deskmate::protocol::MessageType::Control, unneg_wire.value());
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == deskmate::protocol::WorkMode::ExtendedDisplay);
+  CHECK(pair.device.last_work_mode_rejected());
+
+  // Send a 2-byte SET_WORK_MODE with an unknown future mode (6).
   ControlMessage unknown_mode_ctrl{};
   unknown_mode_ctrl.opcode = ControlOpcode::SetWorkMode;
   unknown_mode_ctrl.config_id = pair.host.negotiated_stream()->config_id;
-  unknown_mode_ctrl.body = {5, 0};
+  unknown_mode_ctrl.body = {6, 0};
   const auto wire = deskmate::protocol::encode_control_payload(unknown_mode_ctrl);
   CHECK(wire);
-  append_packet(pair.device_to_host, 0x88888888, 0, 100,
+  append_packet(pair.device_to_host, 0x88888888, 0, 101,
                 deskmate::protocol::MessageType::Control, wire.value());
   for (int i = 0; i < 4; ++i) {
     pair.host.pump();
@@ -236,10 +261,10 @@ void test_unknown_work_mode_rejects_without_terminating_and_bad_len_fails() {
 
   // A truncated 1-byte SET_WORK_MODE body still fails with MalformedControlMessage.
   ControlMessage malformed_ctrl = unknown_mode_ctrl;
-  malformed_ctrl.body = {5};
+  malformed_ctrl.body = {6};
   const auto bad_wire = deskmate::protocol::encode_control_payload(malformed_ctrl);
   CHECK(bad_wire);
-  append_packet(pair.device_to_host, 0x88888888, 0, 101,
+  append_packet(pair.device_to_host, 0x88888888, 0, 102,
                 deskmate::protocol::MessageType::Control, bad_wire.value());
   pair.host.pump();
   CHECK(pair.host.is_terminal());
@@ -1585,6 +1610,150 @@ void test_text_input_session_roundtrip_capability_gate_and_queue_bound() {
   CHECK(pair.host.take_text_input_messages().empty());
 }
 
+void test_session_readiness_and_input_share_session_roundtrip_and_gating() {
+  using namespace deskmate::protocol;
+
+  HostSessionConfig host_cfg = default_host_config();
+  host_cfg.host_capabilities.input_capabilities =
+      static_cast<std::uint16_t>(kInputCapReadinessFeedback |
+                                 kInputCapInputShare);
+  DeviceSessionConfig dev_cfg = default_device_config();
+  dev_cfg.supports_readiness_feedback = true;
+  dev_cfg.supports_input_share = true;
+
+  SessionPair pair(host_cfg, dev_cfg);
+  drive_to_streaming_with_first_idr(pair);
+
+  CHECK(pair.host.readiness_feedback_negotiated());
+  CHECK(pair.device.readiness_feedback_negotiated());
+  CHECK(pair.host.input_share_negotiated());
+  CHECK(pair.device.input_share_negotiated());
+  CHECK(!pair.host.input_share_available());
+
+  // Even when negotiated, WorkMode::InputShare (5) stays rejected until host
+  // explicitly enables input_share_available(true).
+  CHECK(pair.host.set_work_mode(WorkMode::InputShare) ==
+        SessionCommandStatus::InvalidState);
+  CHECK(pair.device.request_work_mode(WorkMode::InputShare) ==
+        SessionCommandStatus::Ok);
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.work_mode() == WorkMode::ExtendedDisplay);
+  CHECK(pair.device.last_work_mode_rejected());
+
+  // Round-trip SessionReadiness (0x1E) both directions.
+  const SessionReadinessMessage dev_readiness{
+      kSessionReadinessEncodingVersion,
+      WorkMode::ExtendedDisplay,
+      ReadinessStage::RenderCommitted,
+      static_cast<std::uint8_t>(kReadinessFlagAck | kReadinessFlagVideoMode),
+      pair.host.negotiated_stream()->video_stream_id,
+      5U,
+      pair.host.negotiated_stream()->config_id,
+      0U,
+  };
+  CHECK(pair.device.send_session_readiness(dev_readiness) ==
+        SessionCommandStatus::Ok);
+  const SessionReadinessMessage host_readiness{
+      kSessionReadinessEncodingVersion,
+      WorkMode::ExtendedDisplay,
+      ReadinessStage::Waiting,
+      kReadinessFlagVideoMode,
+      pair.host.negotiated_stream()->video_stream_id,
+      5U,
+      pair.host.negotiated_stream()->config_id,
+      0U,
+  };
+  CHECK(pair.host.send_session_readiness(host_readiness) ==
+        SessionCommandStatus::Ok);
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto rx_host_r = pair.host.take_session_readiness_messages();
+  CHECK_EQ(rx_host_r.size(), 1U);
+  CHECK(rx_host_r[0] == dev_readiness);
+  const auto rx_dev_r = pair.device.take_session_readiness_messages();
+  CHECK_EQ(rx_dev_r.size(), 1U);
+  CHECK(rx_dev_r[0] == host_readiness);
+
+  // Round-trip InputShareControl (0x1F) both directions.
+  const InputShareControlMessage host_isc{
+      kInputShareControlEncodingVersion,
+      InputShareAction::RequestConsent,
+      kInputShareFlagRequireActiveUsbHid,
+      3U,
+      2500U,
+      0U,
+      "sha256:0123456789abcdef",
+  };
+  const InputShareControlMessage dev_isc{
+      kInputShareControlEncodingVersion,
+      InputShareAction::ConsentGrantOnce,
+      kInputShareFlagAck,
+      3U,
+      2500U,
+      0U,
+      "sha256:0123456789abcdef",
+  };
+  CHECK(pair.host.send_input_share_control(host_isc) ==
+        SessionCommandStatus::Ok);
+  CHECK(pair.device.send_input_share_control(dev_isc) ==
+        SessionCommandStatus::Ok);
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  const auto rx_dev_isc = pair.device.take_input_share_control_messages();
+  CHECK_EQ(rx_dev_isc.size(), 1U);
+  CHECK(rx_dev_isc[0] == host_isc);
+  const auto rx_host_isc = pair.host.take_input_share_control_messages();
+  CHECK_EQ(rx_host_isc.size(), 1U);
+  CHECK(rx_host_isc[0] == dev_isc);
+
+  // Malformed 0x1E / 0x1F bodies are discarded cleanly without terminating.
+  ControlMessage bad_sr{};
+  bad_sr.opcode = ControlOpcode::SessionReadiness;
+  bad_sr.config_id = pair.host.negotiated_stream()->config_id;
+  bad_sr.body = {1, 2, 3};
+  const auto bad_sr_wire = encode_control_payload(bad_sr);
+  CHECK(bad_sr_wire);
+  append_packet(pair.device_to_host, 0x88888888, 0, 200, MessageType::Control,
+                bad_sr_wire.value());
+  ControlMessage bad_isc{};
+  bad_isc.opcode = ControlOpcode::InputShareControl;
+  bad_isc.config_id = pair.host.negotiated_stream()->config_id;
+  bad_isc.body = {9, 9};
+  const auto bad_isc_wire = encode_control_payload(bad_isc);
+  CHECK(bad_isc_wire);
+  append_packet(pair.device_to_host, 0x88888888, 0, 201, MessageType::Control,
+                bad_isc_wire.value());
+  for (int i = 0; i < 4; ++i) {
+    pair.host.pump();
+    pair.device.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.take_session_readiness_messages().empty());
+  CHECK(pair.host.take_input_share_control_messages().empty());
+
+  // Once host explicitly enables input_share_available(true), mode 5 succeeds.
+  pair.host.set_input_share_available(true);
+  CHECK(pair.device.request_work_mode(WorkMode::InputShare) ==
+        SessionCommandStatus::Ok);
+  for (int i = 0; i < 6; ++i) {
+    pair.device.pump();
+    pair.host.pump();
+  }
+  CHECK(!pair.host.is_terminal());
+  CHECK(pair.host.work_mode() == WorkMode::InputShare);
+  CHECK(pair.device.work_mode() == WorkMode::InputShare);
+  CHECK(!pair.device.last_work_mode_rejected());
+}
+
 }  // namespace
 
 int main() {
@@ -1612,6 +1781,8 @@ int main() {
       {"device work mode ack revision tracks host acks only", test_device_work_mode_ack_revision_tracks_host_acks_only},
       {"text input session roundtrip capability gate and queue bound",
        test_text_input_session_roundtrip_capability_gate_and_queue_bound},
+      {"session readiness and input share session roundtrip and gating",
+       test_session_readiness_and_input_share_session_roundtrip_and_gating},
   };
   return deskmate::test::run_test_suite(tests, "All session extension tests passed");
 }

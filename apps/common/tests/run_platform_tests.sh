@@ -53,6 +53,14 @@ build "$BUILD/update-tests" \
   "$ROOT/apps/common/tests/update_tests.cpp" \
   "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
 
+build "$BUILD/aoa-hid-tests" \
+  "$ROOT/apps/common/tests/aoa_hid_tests.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
+build "$BUILD/input-share-tests" \
+  "$ROOT/apps/common/tests/input_share_tests.cpp" \
+  "${COMMON_SOURCES[@]}" "${CORE_SOURCES[@]}"
+
 build "$BUILD/aoa-session-tests" \
   -I"$ROOT/apps/windows-host/include" \
   "$ROOT/apps/common/tests/aoa_session_tests.cpp" \
@@ -174,6 +182,8 @@ fi
 "$BUILD/platform-tests"
 "$BUILD/wire-compat-tests"
 "$BUILD/update-tests"
+"$BUILD/aoa-hid-tests"
+"$BUILD/input-share-tests"
 "$BUILD/aoa-session-tests"
 "$BUILD/windows-contract-tests"
 "$BUILD/lan-host-service-tests"

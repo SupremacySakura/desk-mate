@@ -25,7 +25,7 @@ const MODE_COVERS: Array<ModeCoverSpec> = [
   {
     id: 'extend_display',
     title: '扩展副屏',
-    subtitle: '独立扩展桌面 · 触控与音频',
+    subtitle: '把平板变成电脑的第二块屏幕',
     glyph: 'extend-mode',
     colorStart: '#1D4ED8',
     colorEnd: '#38BDF8'
@@ -33,23 +33,31 @@ const MODE_COVERS: Array<ModeCoverSpec> = [
   {
     id: 'mirror_display',
     title: '镜像主屏',
-    subtitle: '同步显示主屏 · 演示共享',
+    subtitle: '同步显示电脑屏幕',
     glyph: 'mirror-mode',
     colorStart: '#0F766E',
     colorEnd: '#2DD4BF'
   },
   {
+    id: 'input_share',
+    title: '键鼠共享',
+    subtitle: '用电脑键鼠操控平板',
+    glyph: 'link',
+    colorStart: '#334155',
+    colorEnd: '#64748B'
+  },
+  {
     id: 'drawing_tablet',
-    title: '数位屏画板',
-    subtitle: '压感倾斜绘板 · 侧边快捷键',
+    title: '数位板',
+    subtitle: '在平板上用笔，在电脑上看画面',
     glyph: 'pen',
     colorStart: '#7C3AED',
     colorEnd: '#EC4899'
   },
   {
     id: 'keyboard_trackpad',
-    title: '无线触控板',
-    subtitle: '上键盘下触控 · 多指手势',
+    title: '键盘与触控板',
+    subtitle: '用手机或平板操控电脑',
     glyph: 'trackpad-mode',
     colorStart: '#B45309',
     colorEnd: '#F59E0B'
@@ -171,6 +179,9 @@ export struct ModeGridView {
     }
     if (id === 'drawing_tablet') {
       return this.currentWorkMode === 4;
+    }
+    if (id === 'input_share') {
+      return this.currentWorkMode === 5;
     }
     return false;
   }

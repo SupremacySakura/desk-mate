@@ -2,6 +2,8 @@
 
 本文档与 `core/include/deskmate/lan_*.hpp`、`core/src/lan_*.cpp` 及 `core/include/deskmate/protocol.hpp` 实际实现 100% 逐字段对齐。所有多字节整数均采用 **小端序（Little-Endian）**，命名空间为 `deskmate::lan`（协议扩展位于 `deskmate::protocol`）。
 
+> **v2.5.0 基线核对说明**：已对照 `core/include/deskmate/lan_video.hpp`、`core/src/lan_video.cpp`、`core/include/deskmate/lan_fec.hpp` 及 `core/src/lan_fec.cpp` 修正历史设计参数，包括默认分片载荷与 Tailscale 载荷、Pacing 摊开时间、RS-FEC 冗余下限、并发重组槽位、超时与乱序宽限窗口、以及 `LanAbrController` 的抖动阈值 / 降档系数 / 恢复窗口数。
+
 ---
 
 ## 1. 架构总览与默认端口
@@ -150,7 +152,7 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
 | 0 | 1 | `uint8` | `version` | 固定为 `1` |
 | 1 | 1 | `uint8` | `flags` | 有效掩码 `kLanVideoConfigValidFlagsMask = 0x0F`：bit0 `0x01` = `kLanVideoConfigFlagAck`（确认响应）；bit1 `0x02` = `kLanVideoConfigFlagFallbackTcp`（回退加密 TCP）；bit2 `0x04` = `kLanVideoConfigFlagMultiBlockUdp`（协商启用 UDP v2 36 字节多块小矩阵 FEC）；bit3 `0x08` = `kLanVideoConfigFlagUdpAudio`（协商启用独立 `'D','A'` UDP 音频通道，Host 仅在 UDP 套接字已绑定且健康时在 ACK 中回显） |
 | 2 | 2 | `uint16_le` | `udp_port` | 接收端 UDP 端口（`FallbackTcp` 时可为 `0`） |
-| 4 | 2 | `uint16_le` | `max_shard_payload` | `256..1400`（默认 `1200`；`FallbackTcp` 时可为 `0`） |
+| 4 | 2 | `uint16_le` | `max_shard_payload` | `256..1400`（协议结构体字段默认初值 `1200`；`LanVideoFragmenter` 默认使用 `kDefaultLanShardPayload = 1260`，CGNAT/Tailscale 使用 `kTailscaleLanShardPayload = 1120`；`FallbackTcp` 时可为 `0`） |
 | 6 | 1 | `uint8` | `fec_mode` | `0 = Auto`, `1 = Off`, `2 = High` |
 | 7 | 1 | `uint8` | `key_epoch` | 密钥轮换代次 |
 | 8 | 4 | `uint32_le` | `video_stream_id` | 关联视频流 ID |
@@ -199,36 +201,46 @@ deskmate://pair?v=2&ip=<ip>&port=<1..65535>&fp=<16hex>&tok=<32hex>&name=<percent
   - `[4..7]`：`uint32_le(frame_seq)`
   - `[8..9]`：`uint16_le(shard_index)`
   - `[10..11]`：`uint16_le(0)`
-- **单帧上限与 TCP 兜底**：默认 `max_shard_payload = 1200`、`k <= 200`，即单帧 UDP 块上限为 `240,000` 字节；超过时 `LanVideoFragmenter::fragment_and_encrypt()` 返回 `ExceedsUdpBlockLimit`，由上层通过加密 TCP 通道发送该帧。
-- **发包 Pacing**：当总分片数 `> 12` 时，返回微秒级 `pacing_interval_us`，将突发发送平滑摊开在 `2500 us`（2.5ms）内。
+- **单帧上限与 TCP 兜底**：
+  - `LanVideoFragmenter` 默认 `kDefaultLanShardPayload = 1260`（Wi-Fi/PPPoE/VLAN MTU 安全：`1260 + 36 (v2 头) + 16 (Tag) + 8 (UDP) + 20 (IPv4) = 1340 B`）；
+  - WireGuard/Tailscale 1280 B MTU 安全值 `kTailscaleLanShardPayload = 1120`（`1120 + 36 + 16 + 8 + 20 = 1200 B < 1280 B`）；
+  - 单块 v1 模式（`kMaxLanDataShards = 200`）：默认单帧 UDP 上限为 `200 * 1260 = 252,000` 字节（Tailscale 下为 `224,000` 字节）；
+  - 多块 v2 模式（`kMaxLanV2BlocksPerFrame = 64`、`kMaxLanV2BlockDataShards = 32`）：默认单帧 UDP 上限为 `64 * 32 * 1260 = 2,580,480` 字节（Tailscale 下为 `2,293,760` 字节）；
+  - 超过当前上限时 `LanVideoFragmenter::fragment_and_encrypt()` 返回 `ExceedsUdpBlockLimit`，由上层通过加密 TCP 通道发送该帧。
+- **发包 Pacing**：当总分片数 `> 12`（`kLanPacingShardThreshold = 12`）时，返回 `pacing_interval_us = 750 / (total - 1)`，将突发发送平滑摊开在 `kLanPacingMaxSpreadUs = 750 us` 内；总分片数 `<= 12` 时 `pacing_interval_us = 0`。
 
 ### 6.2 GF(2^8) 系统性 Cauchy RS-FEC 与动态冗余策略
 
-- 有限域 `GF(2^8)` 采用本原多项式 `0x11D`（$x^8 + x^4 + x^3 + x^2 + 1$），预计算 exp/log 查表与 Cauchy 编码矩阵。
+- 有限域 `GF(2^8)` 采用本原多项式 `0x11D`（$x^8 + x^4 + x^3 + x^2 + 1$），预计算 exp/log 查表与 Cauchy 编码矩阵（支持 NEON / SSSE3 / SSE2 SIMD 加速；`k <= 32` 时使用栈上矩阵避免堆分配）。
 - **零丢包快路径**：若数据片 `0..k-1` 全部到达，`decode_missing()` 零矩阵运算直接返回成功（`used_fast_path = true`）。
-- **动态冗余策略（`LanFecPolicy`）**：
+- **动态冗余策略（`LanFecPolicy::compute_parity_shards`）**：
   - `Off`：`m = 0`；
-  - `Auto`：普通 P 帧 `< 5,000 ppm` 10%（至少 1 片）、`5,000..29,999 ppm` 20%、`>= 30,000 ppm` 30%；关键帧（I/IDR）至少 25% 且 `>= 2` 片；
-  - `High`：普通 P 帧 30%（至少 2 片）、关键帧 40%（至少 3 片）；
-  - 所有模式均保证 `k + m <= 255`（超限截断至 `255 - k`）。
+  - `Auto`：
+    - 基础比例：`loss_ppm < 5,000` 为 `10%`、`5,000..29,999` 为 `20%`、`>= 30,000` 为 `30%`；
+    - 关键帧（I/IDR）：比例取 `max(基础比例, loss_ppm >= 5,000 ? 30% : 25%)`，下限为 `k >= 4 ? 3 : 2` 片；
+    - 普通 P 帧：按基础比例向上取整，下限为 `k >= 2 ? 2 : 1` 片（保证常见 2 包突发丢包不会直接打断 P 帧）；
+  - `High`：普通 P 帧 `max(2, ceil(k * 30%))`，关键帧 `max(3, ceil(k * 40%))`；
+  - 所有模式均受限于 `m <= 55`（`kMaxLanFecParityShards`）且 `k + m <= 255`（`kMaxFecTotalShards`）。
 
-### 6.3 接收重组、25ms 超时丢弃与 AIMD ABR
+### 6.3 接收重组、超时丢弃、乱序宽限与 AIMD ABR
 
-- **4 槽位并发重组（`LanVideoReassembler`）**：
+- **8 槽位并发重组（`LanVideoReassembler`，`kMaxInFlightLanVideoFrames = 8`）**：
   - 严格校验 `session_nonce`、`video_stream_id`、`key_epoch` 与 AEAD Tag；
   - 乱序到达自动归位、重复分片静默去重；
-  - 收到任意 `k` 个有效分片即可交帧。交帧后若还有分片未到，只保留接收位图和元数据，最多保留最近 16 条记录。后到的原始片或校验片仍须通过认证和去重，只参与统计，不再解码。分片到齐、交帧后超过 25 ms 或记录被覆盖时结算一次。FEC 恢复次数按解码时是否重建数据记录，即使原始片随后补齐，恢复次数仍保留。
-  - 每帧的实收、应收和恢复情况在同一个反馈窗口入账。未收齐的在途帧可以跨窗口。新的 UDP 帧重组完成时，若序号有缺口，整帧缺失计入不可恢复帧数，部分到达的帧单独结算一次。整帧缺失时无法确定分片数，不推算分片丢包率。大帧回退 TCP 不占用 UDP 序号。为兼容旧主机，跨 TCP 视频帧不按缺号推断整帧丢失。
-  - 帧级等待超时上限为 `min(25,000 us, 2 * target_frame_interval_us)`；超时仍不足 `k` 片则立即丢弃并记为 `unrecoverable_frames`，触发节流周期为 `250 ms` 的 `RequestIdr` 请求信号。
+  - 收到任意 `k` 个有效分片即可交帧（或按乱序宽限暂存）。交帧后若还有分片未到，只保留接收位图和元数据，最多保留最近 16 条记录。后到的原始片或校验片仍须通过认证和去重，只参与统计，不再解码。分片到齐、交帧后超过 `kMaxLanFrameWaitUs = 30 ms` 或记录被覆盖时结算一次。FEC 恢复次数按解码时是否重建数据记录，即使原始片随后补齐，恢复次数仍保留。
+  - **紧窗口乱序宽限**：`reorder_grace_us_` 默认为 `0`（兼容旧的立即零队头阻塞驱逐）；启用时（如 `kDefaultLanReorderGraceUs = 12 ms`），非关键帧在有更新鲜的旧不完整槽位时最多暂存 `kMaxLanHeldFrames = 3` 帧，使迟到分片或 FEC 校验片有机会补齐后按 `frame_seq` 升序释放；关键帧到来时立即清空旧暂存帧以维持零队头阻塞，且不会将已完整暂存的旧帧误计为不可恢复丢帧。
+  - 每帧的实收、应收和恢复情况在同一个反馈窗口入账。未收齐的在途帧可以跨窗口。新的 UDP 帧重组完成并释放时，若序号有缺口，整帧缺失计入不可恢复帧数，部分到达的帧单独结算一次。整帧缺失时无法确定分片数，不推算分片丢包率。大帧回退 TCP 不占用 UDP 序号。为兼容旧主机，跨 TCP 视频帧不按缺号推断整帧丢失。
+  - **帧级等待超时（`expire_stale_frames`）**：`target_frame_interval_us == 0` 时为 `kMaxLanFrameWaitUs = 30,000 us`；否则为 `clamp(3 * target_frame_interval_us, 25,000 us, 35,000 us)`。当有更新帧被乱序宽限暂存时，阻塞槽位的有效超时收紧为 `min(max_wait, reorder_grace_us_)`。超时仍不足 `k` 片则立即丢弃并记为 `unrecoverable_frames`，触发节流周期为 `kLanIdrThrottleUs = 250 ms` 的 `RequestIdr` 请求信号。
   - 等待恢复时，丢弃依赖缺失帧的 UDP 差分帧。UDP 头只有恢复标志，无法携带请求编号。主机将请求交给 `HostSession`，由加密 TCP 发送带匹配编号的关键帧，之后恢复 UDP。旧主机发来的已认证 UDP 关键帧可恢复解码，但无法确认会话请求。
 - **AIMD 自适应码率（`LanAbrController`）**：
-  - 两个桌面端默认从 24 Mbps 起步，自动上限 80 Mbps。客户端设置了最高码率时取它和局域网上限的较小值，显式设为 5 Mbps 时也遵守。放宽上限后保留当前网络降档结果，随有效反馈逐步恢复。
-  - 连续 2 个窗口出现 `loss_ppm > 40,000` 或 `unrecoverable_frames > 0` 或 `jitter_us > 15,000` 时，乘性降低 `0.75x`（`3/4`，不低于 `min_bitrate_kbps`，默认 `6000 kbps`）；
-  - 连续 12 个窗口保持 `loss_ppm < 10,000` 且 `unrecoverable_frames == 0` 时，加性爬升 `+10%`（不超过 `max_bitrate_kbps`）。
+  - 构造函数默认 `min_bitrate_kbps = 6000`（内部下限钳位不低于 `1000 kbps`）；两个桌面端默认从 24 Mbps 起步，自动上限 80 Mbps。客户端设置了最高码率时取它和局域网上限的较小值；`set_max_bitrate_kbps()` 允许用户上限低于默认 6 Mbps 下限（如 5 Mbps），放宽上限后自动恢复原 6 Mbps 下限并保留当前网络降档结果。
+  - **空报告忽略**：当 `rx_bitrate_kbps == 0 && loss_ppm == 0 && fec_recovered_frames == 0 && unrecoverable_frames == 0` 时直接返回当前目标码率，不推进连续好/差窗口计数。
+  - **降档**：连续 **2 个**窗口出现 `unrecoverable_frames > 0` 或 `loss_ppm > 40,000`（4%）或 `jitter_us > 25,000`（25 ms）时，乘性降低为 **`0.85x`（`17/20`，降幅约 15%**，不低于 `min_bitrate_kbps()`），并清零连续差窗口计数。
+  - **升档**：连续 **4 个**窗口（约 1 秒）保持 `unrecoverable_frames == 0`、`loss_ppm < 10,000`（1%）且未触发差窗口（`jitter_us <= 25,000`）时，提高 **`+10%`**（每次至少 `+1 kbps`，不超过 `max_bitrate_kbps_`），并清零连续好窗口计数。
 
 ### 6.4 UDP v2 多块分片（`0x04`）与独立 UDP 音频通道（`0x08`）
 
-- **`kLanVideoConfigFlagMultiBlockUdp (0x04)`**：双方在 `LanVideoConfig (0x1B)` 请求与 ACK 中同时置位 `0x04` 时启用 36 字节 UDP v2 多块小矩阵 FEC 分片头（在 32 字节基准头末尾追加 `block_index`、`block_total` 与 `block_payload_bytes`）；未置位时回退兼容 32 字节 v1 分片头。
+- **`kLanVideoConfigFlagMultiBlockUdp (0x04)`**：双方在 `LanVideoConfig (0x1B)` 请求与 ACK 中同时置位 `0x04` 时启用 36 字节 UDP v2 多块小矩阵 FEC 分片头（在 32 字节基准头末尾追加 `block_index`、`block_total` 与 `block_payload_bytes`，单块上限 `kMaxLanV2BlockDataShards = 32`，每帧最多 `kMaxLanV2BlocksPerFrame = 64` 块，Nonce `[10..11] = 0x8000 | block_index`）；未置位时回退兼容 32 字节 v1 分片头。
 - **`kLanVideoConfigFlagUdpAudio (0x08)`**：双方在 `LanVideoConfig (0x1B)` 中协商启用独立 `'D','A'` UDP 音频数据报通道（28 字节显式小端头部 + 16 字节 Poly1305 Tag + 加密 PCM，`kLanUdpAudioVersion = 1`，支持 `kLanUdpAudioFlagRedundant = 0x01` 的 1 帧前向冗余，`kLanUdpAudioRedundancyMaxGapNs = 50 ms`、`kLanUdpAudioReorderTimeoutNs = 12 ms`、`kMaxLanUdpAudioPayloadBytes = 4088`）。Nonce `[10..11] = 0x4000`，与视频 v1（`0x0000`）和 v2（`0x8000..0x803F`）严格正交隔离；Host 仅在 UDP 套接字已绑定且健康时于 ACK 回显 `0x08`，未启用或 TCP 回退时自动走加密 TCP `MessageType::Audio (0x02)`。
 
 详细字节偏移与参数见 [docs/protocol.md](./protocol.md) 的「局域网 UDP v2 多块小矩阵 FEC」与「局域网独立 UDP 音频通道」章节。

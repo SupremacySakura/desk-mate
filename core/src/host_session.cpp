@@ -146,6 +146,14 @@ struct HostSession::Impl final : EndpointCore {
       handle_text_input(message);
       return;
     }
+    if (message.opcode == ControlOpcode::SessionReadiness) {
+      handle_session_readiness(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::InputShareControl) {
+      handle_input_share_control(header, message);
+      return;
+    }
     if (message.opcode == ControlOpcode::RequestIdr) {
       const auto recovery_id = decode_recovery_id(message.body);
       const auto stream = negotiated_stream();
@@ -436,6 +444,107 @@ struct HostSession::Impl final : EndpointCore {
 
   [[nodiscard]] std::uint64_t text_input_messages_dropped() const {
     return text_input_messages_dropped_;
+  }
+
+  [[nodiscard]] bool peer_supports_readiness_feedback() const {
+    return peer_supports_readiness_feedback_;
+  }
+
+  [[nodiscard]] bool readiness_feedback_negotiated() const {
+    return peer_supports_readiness_feedback_ &&
+           (host_capabilities_.input_capabilities &
+            kInputCapReadinessFeedback) != 0;
+  }
+
+  [[nodiscard]] bool peer_supports_input_share() const {
+    return peer_supports_input_share_;
+  }
+
+  [[nodiscard]] bool input_share_negotiated() const {
+    return peer_supports_input_share_ &&
+           (host_capabilities_.input_capabilities & kInputCapInputShare) != 0;
+  }
+
+  void handle_session_readiness(const Header& header,
+                                const ControlMessage& message) {
+    if (header.video_stream_id != 0 || !readiness_feedback_negotiated()) {
+      return;
+    }
+    auto decoded = decode_session_readiness(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (readiness_messages_.size() >= kMaxQueuedReadinessMessages) {
+      readiness_messages_.erase(readiness_messages_.begin());
+    }
+    readiness_messages_.push_back(std::move(decoded.value()));
+  }
+
+  SessionCommandStatus send_session_readiness(
+      const SessionReadinessMessage& message) {
+    if (is_terminal() || !negotiated_stream().has_value() ||
+        !readiness_feedback_negotiated()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::AwaitingFirstIdr &&
+        state() != SessionState::Reconfiguring &&
+        state() != SessionState::Paused) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto encoded = encode_session_readiness(message);
+    if (!encoded) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::SessionReadiness, 0,
+                  negotiated_stream()->config_id, encoded.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<SessionReadinessMessage> take_session_readiness_messages() {
+    return std::exchange(readiness_messages_, {});
+  }
+
+  void handle_input_share_control(const Header& header,
+                                  const ControlMessage& message) {
+    if (header.video_stream_id != 0 || !input_share_negotiated()) {
+      return;
+    }
+    auto decoded = decode_input_share_control(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (input_share_control_messages_.size() >=
+        kMaxQueuedInputShareControlMessages) {
+      input_share_control_messages_.erase(
+          input_share_control_messages_.begin());
+    }
+    input_share_control_messages_.push_back(std::move(decoded.value()));
+  }
+
+  SessionCommandStatus send_input_share_control(
+      const InputShareControlMessage& message) {
+    if (is_terminal() || !negotiated_stream().has_value() ||
+        !input_share_negotiated()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::AwaitingFirstIdr &&
+        state() != SessionState::Reconfiguring &&
+        state() != SessionState::Paused) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto encoded = encode_input_share_control(message);
+    if (!encoded) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::InputShareControl, 0,
+                  negotiated_stream()->config_id, encoded.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<InputShareControlMessage> take_input_share_control_messages() {
+    return std::exchange(input_share_control_messages_, {});
   }
 
   void handle_clipboard_sync(const ControlMessage& message) {
@@ -1049,6 +1158,10 @@ struct HostSession::Impl final : EndpointCore {
         client_supports_extended_prepare(message.config_id);
     peer_supports_clipboard_sync_ =
         client_supports_clipboard_sync(message.config_id);
+    peer_supports_readiness_feedback_ =
+        client_supports_readiness_feedback(message.config_id);
+    peer_supports_input_share_ =
+        client_supports_input_share(message.config_id);
     const auto selected = intersect_capabilities(
         config_.capabilities, device_capabilities.value(),
         config_.accept_device_resolution);
@@ -1176,7 +1289,10 @@ struct HostSession::Impl final : EndpointCore {
     const bool needs_physical_display =
         next_mode == WorkMode::MirrorDisplay ||
         next_mode == WorkMode::DrawingTablet;
-    if (needs_physical_display && !mirror_available_) {
+    const bool needs_input_share = next_mode == WorkMode::InputShare;
+    if ((needs_physical_display && !mirror_available_) ||
+        (needs_input_share &&
+         !(input_share_available_ && input_share_negotiated()))) {
       const auto rejected = encode_set_work_mode(SetWorkModeMessage{
           work_mode_,
           static_cast<std::uint8_t>(kWorkModeFlagAck | kWorkModeFlagRejected)});
@@ -1203,13 +1319,18 @@ struct HostSession::Impl final : EndpointCore {
     if (mode != WorkMode::ExtendedDisplay &&
         mode != WorkMode::KeyboardTrackpad &&
         mode != WorkMode::MirrorDisplay &&
-        mode != WorkMode::DrawingTablet) {
+        mode != WorkMode::DrawingTablet &&
+        mode != WorkMode::InputShare) {
       return SessionCommandStatus::InvalidArgument;
     }
     if ((mode == WorkMode::MirrorDisplay ||
          mode == WorkMode::DrawingTablet) &&
         !mirror_available_) {
       return SessionCommandStatus::DisplayUnavailable;
+    }
+    if (mode == WorkMode::InputShare &&
+        !(input_share_available_ && input_share_negotiated())) {
+      return SessionCommandStatus::InvalidState;
     }
     if (mode == work_mode_) {
       return SessionCommandStatus::Duplicate;
@@ -1252,6 +1373,12 @@ struct HostSession::Impl final : EndpointCore {
   [[nodiscard]] WorkMode work_mode() const { return work_mode_; }
   void set_mirror_available(bool available) { mirror_available_ = available; }
   [[nodiscard]] bool mirror_available() const { return mirror_available_; }
+  void set_input_share_available(bool available) {
+    input_share_available_ = available;
+  }
+  [[nodiscard]] bool input_share_available() const {
+    return input_share_available_;
+  }
   [[nodiscard]] StreamQualityMessage stream_quality() const {
     return stream_quality_;
   }
@@ -1665,8 +1792,11 @@ struct HostSession::Impl final : EndpointCore {
   HostCapabilities host_capabilities_{};
   bool peer_supports_extended_prepare_{};
   bool peer_supports_clipboard_sync_{};
+  bool peer_supports_readiness_feedback_{};
+  bool peer_supports_input_share_{};
   WorkMode work_mode_{WorkMode::ExtendedDisplay};
   bool mirror_available_{true};
+  bool input_share_available_{false};
   StreamQualityMessage stream_quality_{};
   std::uint64_t stream_quality_revision_{};
   std::optional<CapabilitySet> peer_capabilities_;
@@ -1716,6 +1846,8 @@ struct HostSession::Impl final : EndpointCore {
   std::vector<TextInputMessage> text_input_messages_;
   std::vector<std::uint64_t> text_input_seqs_;
   std::uint64_t text_input_messages_dropped_{};
+  std::vector<SessionReadinessMessage> readiness_messages_;
+  std::vector<InputShareControlMessage> input_share_control_messages_;
   std::optional<TabletTargetInfoMessage> tablet_target_info_;
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
   std::vector<ReceivedAudioFrame> received_uplink_audio_frames_;
@@ -1802,6 +1934,12 @@ void HostSession::set_mirror_available(bool available) {
   impl_->set_mirror_available(available);
 }
 bool HostSession::mirror_available() const { return impl_->mirror_available(); }
+void HostSession::set_input_share_available(bool available) {
+  impl_->set_input_share_available(available);
+}
+bool HostSession::input_share_available() const {
+  return impl_->input_share_available();
+}
 SessionCommandStatus HostSession::set_work_mode(WorkMode mode) {
   return impl_->set_work_mode(mode);
 }
@@ -1950,6 +2088,34 @@ HostSession::take_lan_transport_feedback_messages() {
 const std::optional<LanTransportFeedbackMessage>&
 HostSession::last_lan_transport_feedback() const {
   return impl_->last_lan_transport_feedback();
+}
+bool HostSession::peer_supports_readiness_feedback() const {
+  return impl_->peer_supports_readiness_feedback();
+}
+bool HostSession::readiness_feedback_negotiated() const {
+  return impl_->readiness_feedback_negotiated();
+}
+bool HostSession::peer_supports_input_share() const {
+  return impl_->peer_supports_input_share();
+}
+bool HostSession::input_share_negotiated() const {
+  return impl_->input_share_negotiated();
+}
+SessionCommandStatus HostSession::send_session_readiness(
+    const SessionReadinessMessage& message) {
+  return impl_->send_session_readiness(message);
+}
+std::vector<SessionReadinessMessage>
+HostSession::take_session_readiness_messages() {
+  return impl_->take_session_readiness_messages();
+}
+SessionCommandStatus HostSession::send_input_share_control(
+    const InputShareControlMessage& message) {
+  return impl_->send_input_share_control(message);
+}
+std::vector<InputShareControlMessage>
+HostSession::take_input_share_control_messages() {
+  return impl_->take_input_share_control_messages();
 }
 
 }  // namespace deskmate::protocol

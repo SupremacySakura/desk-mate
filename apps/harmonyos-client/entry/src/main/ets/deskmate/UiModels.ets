@@ -688,7 +688,7 @@ export function resolutionDisplayName(
   return found !== undefined ? found.title : '自适应';
 }
 
-export type WorkModeId = 'extend_display' | 'mirror_display' | 'keyboard_trackpad' | 'drawing_tablet';
+export type WorkModeId = 'extend_display' | 'mirror_display' | 'input_share' | 'keyboard_trackpad' | 'drawing_tablet';
 
 export interface WorkModeItem {
   id: WorkModeId;
@@ -735,7 +735,7 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
   {
     id: 'extend_display',
     title: '扩展副屏',
-    description: '独立扩展桌面 · 支持触控与音频同步',
+    description: '把平板变成电脑的第二块屏幕',
     tag: '默认推荐',
     iconName: 'display',
     primary: true,
@@ -745,7 +745,7 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
   {
     id: 'mirror_display',
     title: '镜像主屏',
-    description: '同步显示电脑主屏画面 · 适合演示与共享',
+    description: '同步显示电脑屏幕',
     tag: '镜像模式',
     iconName: 'display',
     primary: false,
@@ -753,25 +753,40 @@ export const WORK_MODE_CATALOG: Array<WorkModeItem> = [
     requiresLandscape: true
   },
   {
-    id: 'keyboard_trackpad',
-    title: '键盘与触控板',
-    description: '上键盘下触控板 · 低功耗键鼠输入与多指手势',
-    tag: '外设模式',
+    id: 'input_share',
+    title: '键鼠共享',
+    description: '用电脑键鼠操控平板 · 需独立授权与验证',
+    tag: '需验证',
+    iconName: 'link',
+    primary: false,
+    available: false,
+    requiresLandscape: false
+  },
+  {
+    id: 'drawing_tablet',
+    title: '数位板',
+    description: '在平板上用笔，在电脑上看画面',
+    tag: '绘画模式',
     iconName: 'touch',
     primary: false,
     available: true,
     requiresLandscape: true
   },
   {
-    id: 'drawing_tablet',
-    title: '数位板',
-    description: '压感与倾斜手写画板 · 暗色画布与侧边快捷键',
-    tag: '绘画模式',
+    id: 'keyboard_trackpad',
+    title: '键盘与触控板',
+    description: '用手机或平板操控电脑',
+    tag: '外设模式',
     iconName: 'touch',
     primary: false,
     available: true,
     requiresLandscape: true
   }
+];
+
+export const LEGACY_WORK_MODE_SEARCH_ALIASES: Array<string> = [
+  '无线触控板',
+  '数位屏画板'
 ];
 
 export function findWorkModeById(id: string): WorkModeItem | undefined {
@@ -784,7 +799,8 @@ export function buildWorkModesForState(
   disconnected: boolean,
   isPhone: boolean,
   hostSupportsMirrorDisplay: boolean = true,
-  hostSupportsStylusPen: boolean = true
+  hostSupportsStylusPen: boolean = true,
+  hostSupportsInputShare: boolean = false
 ): Array<WorkModeItem> {
   const result: Array<WorkModeItem> = [];
   for (let i: number = 0; i < WORK_MODE_CATALOG.length; i++) {
@@ -824,6 +840,24 @@ export function buildWorkModesForState(
         tag = '准备中';
       } else {
         tag = '待连接';
+      }
+    } else if (item.id === 'input_share') {
+      if (linkState === 'error') {
+        tag = '需重试';
+        available = false;
+      } else if (disconnected) {
+        tag = '待验证';
+        available = false;
+      } else if (linkState === 'connected' && !hostSupportsInputShare) {
+        tag = '需验证';
+        description = '当前组合尚未验证支持键鼠共享 · 需独立授权';
+        available = false;
+      } else if (linkState === 'connected') {
+        tag = '需授权';
+        available = true;
+      } else {
+        tag = '需验证';
+        available = false;
       }
     } else if (item.id === 'keyboard_trackpad') {
       if (linkState === 'error') {

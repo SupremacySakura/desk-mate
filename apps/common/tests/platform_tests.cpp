@@ -1005,6 +1005,149 @@ void test_performance_recovery_sources_and_elapsed() {
   CHECK(tracker.snapshot().epoch == 4);
 }
 
+void test_staged_performance_diagnostics_and_percentiles() {
+  using namespace deskmate::platform;
+
+  // Missing / uncollected metrics stay std::nullopt rather than coercing to 0.
+  StagedPerformanceSnapshot empty;
+  CHECK(!empty.target_refresh_hz.has_value());
+  CHECK(!empty.capture_new_fps.has_value());
+  CHECK(!empty.capture_idle_repeat_fps.has_value());
+  CHECK(!empty.encode_fps.has_value());
+  CHECK(!empty.send_fps.has_value());
+  CHECK(!empty.receive_fps.has_value());
+  CHECK(!empty.decode_output_fps.has_value());
+  CHECK(!empty.render_commit_fps.has_value());
+  CHECK(!empty.system_present_fps.has_value());
+  CHECK(!empty.active_frame_interval_p95_ms.has_value());
+  CHECK(!empty.active_frame_interval_p99_ms.has_value());
+  CHECK(!empty.static_frame_interval_p95_ms.has_value());
+  CHECK(!empty.static_frame_interval_p99_ms.has_value());
+  CHECK(!empty.user_bitrate_cap_mbps.has_value());
+  CHECK(!empty.encoder_target_mbps.has_value());
+  CHECK(!empty.source_bitrate_mbps.has_value());
+  CHECK(!empty.wire_bitrate_mbps.has_value());
+  CHECK(!empty.wire_includes_fec);
+  CHECK(!empty.send_queue_depth.has_value());
+  CHECK(!empty.send_queue_wait_ms.has_value());
+  CHECK(!empty.link_rtt_ms.has_value());
+  CHECK(!empty.encode_ms.has_value());
+  CHECK(!empty.decode_ms.has_value());
+  CHECK(!empty.packets_lost.has_value());
+  CHECK(!empty.packets_total.has_value());
+  CHECK(empty.is_video_mode);
+  CHECK(!empty.is_idle_paced);
+
+  // compute_loss_pct: missing denominator / zero total => std::nullopt.
+  CHECK(!compute_loss_pct(0, 0).has_value());
+  CHECK(!compute_loss_pct(5, 0).has_value());
+  CHECK(!compute_loss_pct(empty.packets_lost, empty.packets_total).has_value());
+  CHECK(!compute_loss_pct(std::optional<std::uint64_t>{3}, std::nullopt)
+             .has_value());
+  CHECK(!compute_loss_pct(std::optional<std::uint64_t>{3},
+                          std::optional<std::uint64_t>{0})
+             .has_value());
+
+  const auto zero_loss = compute_loss_pct(0, 100);
+  CHECK(zero_loss.has_value() && std::fabs(*zero_loss - 0.0) < 1e-9);
+  const auto pct = compute_loss_pct(3, 200);
+  CHECK(pct.has_value() && std::fabs(*pct - 1.5) < 1e-9);
+  const auto clamped = compute_loss_pct(150, 100);
+  CHECK(clamped.has_value() && std::fabs(*clamped - 100.0) < 1e-9);
+
+  // staged_presentation_label: commit / RTT never masquerade as system_presented.
+  CHECK(std::string(staged_presentation_label(empty)) == "unconfirmed");
+  empty.link_rtt_ms = 2.5;
+  empty.decode_output_fps = 60.0;
+  CHECK(std::string(staged_presentation_label(empty)) == "unconfirmed");
+  empty.render_commit_fps = 59.8;
+  CHECK(std::string(staged_presentation_label(empty)) == "render_committed");
+  empty.system_present_fps = 59.5;
+  CHECK(std::string(staged_presentation_label(empty)) == "system_presented");
+  // Explicit 0.0 present fps is still a measured system_present signal.
+  empty.system_present_fps = 0.0;
+  CHECK(std::string(staged_presentation_label(empty)) == "system_presented");
+
+  // FrameIntervalWindow: separate active vs static nearest-rank P95/P99.
+  FrameIntervalWindow win(100);
+  CHECK(!win.active_p95_ms().has_value());
+  CHECK(!win.active_p99_ms().has_value());
+  CHECK(!win.static_p95_ms().has_value());
+  CHECK(!win.static_p99_ms().has_value());
+  CHECK(win.sync_stream(10, 1, "dev-a"));
+
+  // Feed 100 active intervals: 1..100 ms (first frame establishes baseline).
+  std::uint64_t ts_ns = 1'000'000'000ULL;
+  win.record_frame(ts_ns, false);
+  for (std::uint64_t ms = 1; ms <= 100; ++ms) {
+    ts_ns += ms * 1'000'000ULL;
+    win.record_frame(ts_ns, false);
+  }
+  // Non-monotonic timestamp jump must be ignored without corrupting percentiles.
+  win.record_frame(ts_ns - 50'000'000ULL, false);
+  CHECK(win.active_sample_count() == 100U);
+  CHECK(win.static_sample_count() == 0U);
+  CHECK(std::fabs(*win.active_p95_ms() - 95.0) < 1e-9);
+  CHECK(std::fabs(*win.active_p99_ms() - 99.0) < 1e-9);
+  CHECK(!win.static_p95_ms().has_value());
+  CHECK(!win.static_p99_ms().has_value());
+
+  // Feed 10 static intervals (100..1000 ms, step 100 ms).
+  // Re-anchor with a valid frame first; record_frame uses the delta from last ts.
+  win.record_interval_ms(100.0, true);
+  for (int i = 2; i <= 10; ++i) {
+    win.record_interval_ms(static_cast<double>(i * 100), true);
+  }
+  CHECK(win.static_sample_count() == 10U);
+  // Nearest-rank P95 of 10 = ceil(9.5) = 10th element = 1000 ms.
+  CHECK(std::fabs(*win.static_p95_ms() - 1000.0) < 1e-9);
+  CHECK(std::fabs(*win.static_p99_ms() - 1000.0) < 1e-9);
+  // Active percentiles remain completely independent from static samples.
+  CHECK(std::fabs(*win.active_p95_ms() - 95.0) < 1e-9);
+  CHECK(std::fabs(*win.active_p99_ms() - 99.0) < 1e-9);
+
+  // Bounded ring buffer overwrites oldest samples cleanly.
+  FrameIntervalWindow bounded(4);
+  for (double v : {10.0, 20.0, 30.0, 40.0, 50.0}) {
+    bounded.record_interval_ms(v, false);
+  }
+  CHECK(bounded.active_sample_count() == 4U);
+  CHECK(std::fabs(*bounded.active_p95_ms() - 50.0) < 1e-9);
+  // Evicted 10.0; verify lowest is now 20.0 via single-element buffer check.
+  bounded.reset(20, 2, "dev-a");
+  CHECK(bounded.active_sample_count() == 0U);
+  CHECK(!bounded.active_p95_ms().has_value());
+
+  // Stream generation / device switch clears cleanly.
+  StagedPerformanceSnapshot snap;
+  win.apply_to(snap);
+  CHECK(snap.video_stream_id == 10U);
+  CHECK(snap.session_generation == 1U);
+  CHECK(snap.sample_count == 110U);
+  CHECK(snap.active_frame_interval_p95_ms.has_value());
+  CHECK(snap.static_frame_interval_p95_ms.has_value());
+
+  // Generation bump clears old samples.
+  win.record_frame_for_stream(ts_ns + 16'000'000ULL, false, 10, 2, "dev-a");
+  CHECK(win.total_sample_count() == 0U);
+  CHECK(win.session_generation() == 2U);
+  win.apply_to(snap);
+  CHECK(!snap.active_frame_interval_p95_ms.has_value());
+  CHECK(!snap.static_frame_interval_p95_ms.has_value());
+  CHECK(snap.sample_count == 0U);
+
+  // Device switch clears old samples even with identical stream/generation.
+  win.record_interval_ms(16.0, false);
+  CHECK(win.active_sample_count() == 1U);
+  CHECK(win.sync_stream(10, 2, "dev-b"));
+  CHECK(win.total_sample_count() == 0U);
+  CHECK(win.device_id() == "dev-b");
+  // Same stream/generation/device is a no-op.
+  win.record_interval_ms(16.0, false);
+  CHECK(!win.sync_stream(10, 2, "dev-b"));
+  CHECK(win.active_sample_count() == 1U);
+}
+
 void test_audio_ring_buffer_no_deadlock_and_request_reset() {
   deskmate::platform::AudioPcmRingBuffer rb(8192, 1024);
   std::vector<std::uint8_t> pcm(1024, 0x5A);
@@ -1310,6 +1453,7 @@ int main() {
   test_clipboard_loop_guard_and_utf8_limits();
   test_performance_counter_window_zero_cross_and_rollback();
   test_performance_recovery_sources_and_elapsed();
+  test_staged_performance_diagnostics_and_percentiles();
   test_audio_ring_buffer_no_deadlock_and_request_reset();
   test_audio_ring_buffer_clock_drift_plus_minus_500ppm();
   test_audio_ring_buffer_burst_trim_and_crossfade();

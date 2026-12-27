@@ -5,9 +5,11 @@ project(deskmate_platform_common LANGUAGES CXX)
 add_library(deskmate_platform_common STATIC
     src/annex_b.cpp
     src/aoa.cpp
+    src/aoa_hid.cpp
     src/clipboard_sync.cpp
     src/connection_diagnostics.cpp
     src/input_frames.cpp
+    src/input_share.cpp
     src/lan_client_service.cpp
     src/lan_host_service.cpp
     src/lan_socket.cpp

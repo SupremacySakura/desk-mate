@@ -59,6 +59,8 @@ enum class ControlOpcode : std::uint8_t {
   LanVideoConfig = 0x1B,
   LanTransportFeedback = 0x1C,
   TextInput = 0x1D,
+  SessionReadiness = 0x1E,
+  InputShareControl = 0x1F,
 };
 
 inline constexpr std::uint16_t kFlagKeyFrame = 0x0001;

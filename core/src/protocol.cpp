@@ -66,8 +66,11 @@ bool is_known_control_opcode(std::uint8_t value) {
       value == static_cast<std::uint8_t>(ControlOpcode::LanVideoConfig) ||
       value == static_cast<std::uint8_t>(ControlOpcode::LanTransportFeedback) ||
       value == static_cast<std::uint8_t>(ControlOpcode::TextInput);
+  const bool v250_readiness_opcode =
+      value == static_cast<std::uint8_t>(ControlOpcode::SessionReadiness) ||
+      value == static_cast<std::uint8_t>(ControlOpcode::InputShareControl);
   return core_opcode || touch_bar_opcode || clipboard_opcode || v120_opcode ||
-         v200_lan_opcode;
+         v200_lan_opcode || v250_readiness_opcode;
 }
 
 inline constexpr std::size_t kMaxControlBodyBytes = kMaxNonVideoPayload - 10;
@@ -140,7 +143,29 @@ bool read_str_u16(std::span<const std::uint8_t> body, std::size_t& offset,
 
 bool is_known_work_mode(std::uint8_t value) {
   return value >= static_cast<std::uint8_t>(WorkMode::ExtendedDisplay) &&
-         value <= static_cast<std::uint8_t>(WorkMode::DrawingTablet);
+         value <= static_cast<std::uint8_t>(WorkMode::InputShare);
+}
+
+bool is_known_readiness_stage(std::uint8_t value) {
+  return value <= static_cast<std::uint8_t>(ReadinessStage::Failed);
+}
+
+bool is_known_input_share_action(std::uint8_t value) {
+  return value >= static_cast<std::uint8_t>(InputShareAction::CapabilityProbe) &&
+         value <= static_cast<std::uint8_t>(InputShareAction::StatusSync);
+}
+
+bool is_ascii_identity_hash(std::string_view value) noexcept {
+  for (const unsigned char ch : value) {
+    const bool is_alnum = (ch >= '0' && ch <= '9') ||
+                          (ch >= 'a' && ch <= 'z') ||
+                          (ch >= 'A' && ch <= 'Z');
+    const bool is_sep = ch == ':' || ch == '-' || ch == '_' || ch == '.';
+    if (!is_alnum && !is_sep) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool is_known_pen_phase(std::uint8_t value) {
@@ -944,6 +969,203 @@ Result<TextInputMessage> decode_text_input(
       TextInputMessage{std::string(text_view)});
 }
 
+Result<std::vector<std::uint8_t>> encode_session_readiness(
+    const SessionReadinessMessage& message) {
+  if (message.version != kSessionReadinessEncodingVersion) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SESSION_READINESS unsupported version"));
+  }
+  const auto mode = static_cast<std::uint8_t>(message.work_mode);
+  const auto stage = static_cast<std::uint8_t>(message.stage);
+  if (!is_known_work_mode(mode)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SESSION_READINESS unknown work_mode"));
+  }
+  if (!is_known_readiness_stage(stage)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "SESSION_READINESS unknown stage"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(kSessionReadinessBodySize);
+  out.push_back(message.version);
+  out.push_back(mode);
+  out.push_back(stage);
+  out.push_back(message.flags);
+  append_u32(out, message.video_stream_id);
+  append_u32(out, message.surface_generation);
+  append_u32(out, message.config_generation);
+  append_u16(out, message.reason_code);
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<SessionReadinessMessage> decode_session_readiness(
+    std::span<const std::uint8_t> body) {
+  if (body.size() != kSessionReadinessBodySize) {
+    return Result<SessionReadinessMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SESSION_READINESS body must be exactly 18 bytes"));
+  }
+  if (body[0] != kSessionReadinessEncodingVersion) {
+    return Result<SessionReadinessMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SESSION_READINESS unsupported version"));
+  }
+  if (!is_known_work_mode(body[1])) {
+    return Result<SessionReadinessMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SESSION_READINESS unknown work_mode"));
+  }
+  if (!is_known_readiness_stage(body[2])) {
+    return Result<SessionReadinessMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "SESSION_READINESS unknown stage"));
+  }
+  SessionReadinessMessage msg;
+  msg.version = body[0];
+  msg.work_mode = static_cast<WorkMode>(body[1]);
+  msg.stage = static_cast<ReadinessStage>(body[2]);
+  msg.flags = body[3];
+  msg.video_stream_id = read_u32(body, 4);
+  msg.surface_generation = read_u32(body, 8);
+  msg.config_generation = read_u32(body, 12);
+  msg.reason_code = read_u16(body, 16);
+  return Result<SessionReadinessMessage>::success(msg);
+}
+
+std::string_view readiness_stage_name(ReadinessStage stage) noexcept {
+  switch (stage) {
+    case ReadinessStage::Waiting:
+      return "waiting";
+    case ReadinessStage::PacketsReceived:
+      return "packets_received";
+    case ReadinessStage::DecodedOutput:
+      return "decoded_output";
+    case ReadinessStage::RenderCommitted:
+      return "render_committed";
+    case ReadinessStage::SystemPresented:
+      return "system_presented";
+    case ReadinessStage::InputChannelReady:
+      return "input_channel_ready";
+    case ReadinessStage::PeerUnsupported:
+      return "peer_unsupported";
+    case ReadinessStage::Failed:
+      return "failed";
+  }
+  return "unknown";
+}
+
+Result<std::vector<std::uint8_t>> encode_input_share_control(
+    const InputShareControlMessage& message) {
+  if (message.version != kInputShareControlEncodingVersion) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "INPUT_SHARE_CONTROL unsupported version"));
+  }
+  const auto action = static_cast<std::uint8_t>(message.action);
+  if (!is_known_input_share_action(action)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "INPUT_SHARE_CONTROL unknown action"));
+  }
+  if (message.host_identity_hash.size() > kMaxInputShareHostIdentityHashBytes) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "INPUT_SHARE_CONTROL host_identity_hash exceeds 64 bytes"));
+  }
+  if (!is_ascii_identity_hash(message.host_identity_hash)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "INPUT_SHARE_CONTROL host_identity_hash must be ASCII/hex safe"));
+  }
+  std::vector<std::uint8_t> out;
+  out.reserve(kInputShareControlHeaderSize + 1U +
+              message.host_identity_hash.size());
+  out.push_back(message.version);
+  out.push_back(action);
+  out.push_back(message.flags);
+  append_u32(out, message.auth_generation);
+  append_u32(out, message.lease_ttl_ms);
+  append_u16(out, message.reason_code);
+  if (!append_str_u8(out, message.host_identity_hash,
+                     kMaxInputShareHostIdentityHashBytes)) {
+    return Result<std::vector<std::uint8_t>>::failure(error(
+        ErrorCode::InvalidLocalArgument, ErrorAction::RejectLocalArgument,
+        "INPUT_SHARE_CONTROL host_identity_hash exceeds 64 bytes"));
+  }
+  return Result<std::vector<std::uint8_t>>::success(std::move(out));
+}
+
+Result<InputShareControlMessage> decode_input_share_control(
+    std::span<const std::uint8_t> body) {
+  if (body.size() < kInputShareControlHeaderSize + 1U) {
+    return Result<InputShareControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "INPUT_SHARE_CONTROL body shorter than fixed header"));
+  }
+  if (body[0] != kInputShareControlEncodingVersion) {
+    return Result<InputShareControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "INPUT_SHARE_CONTROL unsupported version"));
+  }
+  if (!is_known_input_share_action(body[1])) {
+    return Result<InputShareControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "INPUT_SHARE_CONTROL unknown action"));
+  }
+  InputShareControlMessage msg;
+  msg.version = body[0];
+  msg.action = static_cast<InputShareAction>(body[1]);
+  msg.flags = body[2];
+  msg.auth_generation = read_u32(body, 3);
+  msg.lease_ttl_ms = read_u32(body, 7);
+  msg.reason_code = read_u16(body, 11);
+  std::size_t offset = kInputShareControlHeaderSize;
+  if (!read_str_u8(body, offset, kMaxInputShareHostIdentityHashBytes,
+                   msg.host_identity_hash) ||
+      offset != body.size()) {
+    return Result<InputShareControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "INPUT_SHARE_CONTROL malformed host_identity_hash or trailing bytes"));
+  }
+  if (!is_ascii_identity_hash(msg.host_identity_hash)) {
+    return Result<InputShareControlMessage>::failure(error(
+        ErrorCode::InvalidControlPayload, ErrorAction::DiscardMessage,
+        "INPUT_SHARE_CONTROL host_identity_hash must be ASCII/hex safe"));
+  }
+  return Result<InputShareControlMessage>::success(std::move(msg));
+}
+
+std::string_view input_share_action_name(InputShareAction action) noexcept {
+  switch (action) {
+    case InputShareAction::CapabilityProbe:
+      return "capability_probe";
+    case InputShareAction::RequestConsent:
+      return "request_consent";
+    case InputShareAction::ConsentGrantOnce:
+      return "consent_grant_once";
+    case InputShareAction::ConsentGrantAlways:
+      return "consent_grant_always";
+    case InputShareAction::ConsentDeny:
+      return "consent_deny";
+    case InputShareAction::Revoke:
+      return "revoke";
+    case InputShareAction::FocusEnter:
+      return "focus_enter";
+    case InputShareAction::FocusLeave:
+      return "focus_leave";
+    case InputShareAction::EmergencyStop:
+      return "emergency_stop";
+    case InputShareAction::Heartbeat:
+      return "heartbeat";
+    case InputShareAction::StatusSync:
+      return "status_sync";
+  }
+  return "unknown";
+}
+
 Result<std::vector<std::uint8_t>> encode_touch_bar_subscribe(
     const TouchBarSubscribeMessage& message) {
   if (message.spectrum_hz > 60 || message.spectrum_bands > kTbMaxSpectrumBands ||
@@ -1730,6 +1952,8 @@ std::string_view work_mode_name(WorkMode mode) noexcept {
       return "mirror_display";
     case WorkMode::DrawingTablet:
       return "drawing_tablet";
+    case WorkMode::InputShare:
+      return "input_share";
   }
   return "unknown";
 }

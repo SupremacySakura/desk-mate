@@ -1,6 +1,9 @@
 use crate::main_window::BackendCommandCallback;
 use crate::text_input::StudioTextInput;
-use deskmate_app::{AppState, ClientPlatform, DeviceCard, NavMode, SettingsSection};
+use deskmate_app::{
+    is_video_work_mode, work_mode_status_label, AppState, ClientPlatform, DeviceCard, NavMode,
+    SettingsSection,
+};
 use deskmate_ui_kit::{
     glyph, mic_icon, mono_font_family, oink_signal_bars, platform_glyph, plus_icon,
     primary_button, search_icon, secondary_button, Palette, Radii,
@@ -373,17 +376,18 @@ fn render_local_host_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
                 .overflow_hidden()
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
+                        .truncate()
                         .child(state.host_name.clone()),
                 )
                 .child(
@@ -469,9 +473,11 @@ fn render_local_host_row(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text3)
+                .whitespace_nowrap()
                 .child("本机"),
         )
         .into_any_element()
@@ -567,8 +573,15 @@ fn render_online_row(
     let st_aud = state_entity.clone();
     let st_mic = state_entity.clone();
     let st_sw = state_entity.clone();
-    let dev_vid_effective = dev.video_enabled && state.video_enabled;
+    let is_video_mode = is_video_work_mode(dev.work_mode);
+    let dev_vid_effective = is_video_mode && dev.video_enabled && state.video_enabled;
     let dev_tch_effective = dev.input_enabled && state.input_enabled;
+    let mode_label = work_mode_status_label(dev.work_mode, dev.ready, dev.pending_work_mode);
+    let trailing_metric = if !is_video_mode {
+        "无视频".to_string()
+    } else {
+        dev.latency_pill_label()
+    };
     let multi_transport_next = if dev.available_transports.len() > 1 {
         let cur_idx = dev
             .available_transports
@@ -635,12 +648,14 @@ fn render_online_row(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(3.5))
                         .overflow_hidden()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(13.0))
                                 .font_weight(if is_selected {
                                     FontWeight::SEMIBOLD
@@ -648,9 +663,29 @@ fn render_online_row(
                                     FontWeight::MEDIUM
                                 })
                                 .text_color(p.text)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
+                                .truncate()
                                 .child(dev.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if dev.pending_work_mode.is_some() {
+                                            p.accent_deep
+                                        } else {
+                                            p.text3
+                                        })
+                                        .child(mode_label),
+                                ),
                         )
                         .child(
                             div()
@@ -778,6 +813,7 @@ fn render_online_row(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .items_end()
@@ -812,12 +848,14 @@ fn render_online_row(
                                         );
                                     }
                                     st_sw.update(cx, |s, cx| {
-                                        if let Some(d) =
-                                            s.devices.iter_mut().find(|d| d.id == sw_id)
-                                        {
-                                            d.transport_kind = next_kind.clone();
-                                            for opt in &mut d.available_transports {
-                                                opt.active = opt.kind == next_kind;
+                                        if s.is_mock_demo_mode() {
+                                            if let Some(d) =
+                                                s.devices.iter_mut().find(|d| d.id == sw_id)
+                                            {
+                                                d.transport_kind = next_kind.clone();
+                                                for opt in &mut d.available_transports {
+                                                    opt.active = opt.kind == next_kind;
+                                                }
                                             }
                                         }
                                         s.toast_message =
@@ -825,7 +863,7 @@ fn render_online_row(
                                         cx.notify();
                                     });
                                 })
-                                .child(format!("{} ⇄", dev.latency_pill_label()))
+                                .child(format!("{trailing_metric} · 切链路"))
                                 .into_any_element()
                         } else {
                             div()
@@ -834,7 +872,7 @@ fn render_online_row(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text3)
                                 .whitespace_nowrap()
-                                .child(dev.latency_pill_label())
+                                .child(trailing_metric)
                                 .into_any_element()
                         }),
                 ),
@@ -861,6 +899,7 @@ fn render_pending_row(
 ) -> impl IntoElement {
     let id_conn = dev.id.clone();
     let st_conn = state_entity;
+    let is_connecting = dev.in_flight_attempt_id.is_some();
     let hover_bg = p.hover;
     let mut well_soft = p.well;
     well_soft.a *= 0.55;
@@ -878,12 +917,15 @@ fn render_pending_row(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_, _w, cx| {
+                if is_connecting {
+                    return;
+                }
                 on_exec_command(
                     "device.connect_pending",
                     &format!(r#"{{"device_id":"{id_conn}"}}"#),
                 );
                 st_conn.update(cx, |s, cx| {
-                    s.connect_device(&id_conn);
+                    let _ = s.begin_connect_attempt(&id_conn);
                     cx.notify();
                 });
             })
@@ -918,40 +960,52 @@ fn render_pending_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .overflow_hidden()
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
+                        .truncate()
                         .child(dev.name.clone()),
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(10.5))
-                        .text_color(p.text3)
-                        .child(dev.last_seen_label.clone()),
+                        .text_color(if is_connecting { p.accent_deep } else { p.text3 })
+                        .child(
+                            dev.in_flight_status
+                                .clone()
+                                .unwrap_or_else(|| dev.last_seen_label.clone()),
+                        ),
                 ),
         )
         .child(
             primary_button(
                 SharedString::from(format!("pending-conn-{}", dev.id)),
                 p,
-                "连接",
+                if is_connecting { "连接中..." } else { "连接" },
                 state.reduced_motion,
             )
+            .flex_shrink_0()
+            .when(is_connecting, |btn| btn.opacity(0.65))
             .on_click(move |_, _w, cx| {
+                if is_connecting {
+                    return;
+                }
                 on_exec_command(
                     "device.connect_pending",
                     &format!(r#"{{"device_id":"{id_conn}"}}"#),
                 );
                 st_conn.update(cx, |s, cx| {
-                    s.connect_device(&id_conn);
+                    let _ = s.begin_connect_attempt(&id_conn);
                     cx.notify();
                 });
             }),
@@ -1046,21 +1100,24 @@ fn render_offline_row(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .overflow_hidden()
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text2)
-                                .whitespace_nowrap()
-                                .overflow_hidden()
+                                .truncate()
                                 .child(dev.name.clone()),
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(if !dev.allowed { p.warning } else { p.text3 })
                                 .child(subtitle),
@@ -1252,8 +1309,12 @@ fn render_add_sidebar(
                         .on_click(move |_, _w, cx| {
                             cmd_enable("lan.set_enabled", r#"{"enabled":true}"#);
                             st_enable.update(cx, |s, cx| {
-                                s.lan_enabled = true;
-                                s.lan_running = true;
+                                if s.is_mock_demo_mode() {
+                                    s.lan_enabled = true;
+                                    s.lan_running = true;
+                                } else {
+                                    s.toast_message = Some("正在开启无线连接...".to_string());
+                                }
                                 cx.notify();
                             });
                         }),
@@ -1389,11 +1450,17 @@ fn render_add_sidebar(
                             .on_click(move |_, _w, cx| {
                                 cmd_refresh("lan.refresh_pairing", "{}");
                                 st_refresh.update(cx, |s, cx| {
-                                    let next = (s.lan_qr_remaining_s.wrapping_mul(37) + 123456) % 900000 + 100000;
-                                    let d = format!("{next:06}");
-                                    s.lan_pin = format!("{} {}", &d[0..3], &d[3..6]);
-                                    s.lan_qr_remaining_s = 120;
-                                    s.toast_message = Some("已刷新 6 位配对码".to_string());
+                                    if s.is_mock_demo_mode() {
+                                        let next = (s.lan_qr_remaining_s.wrapping_mul(37) + 123456)
+                                            % 900000
+                                            + 100000;
+                                        let d = format!("{next:06}");
+                                        s.lan_pin = format!("{} {}", &d[0..3], &d[3..6]);
+                                        s.lan_qr_remaining_s = 120;
+                                        s.toast_message = Some("已刷新 6 位配对码".to_string());
+                                    } else {
+                                        s.toast_message = Some("正在刷新配对码...".to_string());
+                                    }
                                     cx.notify();
                                 });
                             }),
@@ -1600,11 +1667,11 @@ fn render_sidebar_footer(
         .hover(move |s| s.bg(if in_settings { p.accent_soft } else { hover_bg }))
         .on_click(move |_, _w, cx| {
             st_set.update(cx, |s, cx| {
-                s.nav_mode = if s.nav_mode == NavMode::Settings {
-                    NavMode::Devices
+                if s.nav_mode == NavMode::Settings {
+                    let _ = s.return_from_settings();
                 } else {
-                    NavMode::Settings
-                };
+                    s.open_settings_from_origin(None, None);
+                }
                 cx.notify();
             });
         })

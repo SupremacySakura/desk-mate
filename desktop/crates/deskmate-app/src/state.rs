@@ -1,5 +1,6 @@
 use crate::config::ConfigV2;
 use crate::perf::PerfRingBuffer;
+use crate::preferences::{classify_device_identity, InputShareAuthorizationStore};
 use crate::settings::{
     DisplayPosition, DisplayScalePreset, IdleFrameRatePolicy, MultiFingerGestureMode, NavMode,
     SettingsSection, TouchInputMode, UsbNetRoutingMode,
@@ -7,6 +8,15 @@ use crate::settings::{
 use crate::snapshot::{SnapshotPhysicalDisplay, UpdatePhase};
 use crate::theme::{AccentPreset, AppearanceMode, HexColor};
 use crate::topology::{DisplayNode, TopologyState};
+use deskmate_desktop_core::capability::{
+    evaluate_device_capabilities, AoaHidProbeState, CapabilityAssessment, CapabilityMatrix,
+    CapabilityProbeInput, ClientPlatform as CoreClientPlatform, FeatureKind, HostOs,
+    TransportKind as CoreTransportKind,
+};
+use deskmate_desktop_core::input_focus::{FocusTransitionEffect, InputFocusCoordinator};
+use deskmate_desktop_core::readiness::{
+    ConnectionPhase, DeviceReadinessTracker, ReadinessReceipt, ReceiptOutcome,
+};
 
 /// Backwards-compatible alias for earlier Phase 0 imports.
 pub type ThemeMode = AppearanceMode;
@@ -68,6 +78,26 @@ pub struct TransportOption {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAction {
+    Connect,
+    Disconnect,
+    SwitchWorkMode(i32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionAttempt {
+    pub attempt_id: u64,
+    pub device_id: String,
+    pub pending_action: PendingAction,
+    pub pending_work_mode: Option<i32>,
+    pub negotiated_session_gen: Option<u64>,
+    pub negotiated_stream_id: Option<u64>,
+    pub expected_surface_gen: Option<u64>,
+    pub cancelled: bool,
+    pub in_flight_status: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceCard {
     pub id: String,
@@ -96,6 +126,17 @@ pub struct DeviceCard {
     pub manual_connect_only: bool,
     pub preferred_position: Option<DisplayPosition>,
     pub last_seen_label: String,
+    pub session_gen: u64,
+    pub surface_gen: u64,
+    pub video_stream_id: u64,
+    pub in_flight_attempt_id: Option<u64>,
+    pub in_flight_status: Option<String>,
+    pub pending_work_mode: Option<i32>,
+    pub last_confirmed_work_mode: i32,
+    pub ready: bool,
+    pub peer_protocol_caps: u16,
+    pub peer_is_legacy: bool,
+    pub aoa_hid_verified: bool,
 }
 
 impl DeviceCard {
@@ -133,6 +174,8 @@ pub struct AppState {
     pub sidebar_collapsed: bool,
     pub settings_section: SettingsSection,
     pub settings_search_query: String,
+    pub settings_return_origin: Option<NavMode>,
+    pub focused_setting_item_id: Option<String>,
 
     // Oink theme state
     pub appearance_mode: AppearanceMode,
@@ -146,6 +189,7 @@ pub struct AppState {
     pub host_name: String,
     pub host_platform: String,
     pub has_real_snapshot: bool,
+    pub is_demo_mode: bool,
     pub status_title: String,
     pub status_guidance: String,
     pub status_badge: String,
@@ -223,23 +267,165 @@ pub struct AppState {
     pub perf_pinned: bool,
     pub perf_details_expanded: bool,
     pub perf_device_index: usize,
+    pub perf_device_id: Option<String>,
+    pub perf_session_gen: Option<u64>,
     pub perf_real_mode: bool,
+    pub next_attempt_id: u64,
+    pub connection_attempts: std::collections::HashMap<String, ConnectionAttempt>,
     pub last_snapshot_revision: u64,
     pub topology_locked: bool,
     pub topology_lock_until: Option<std::time::Instant>,
     pub perf_buffer: PerfRingBuffer,
+
+    // Phase 2: Capability matrix, single input focus, per-device readiness & isolated auth
+    pub input_focus: InputFocusCoordinator,
+    pub input_share_auth: InputShareAuthorizationStore,
+    pub device_capabilities: std::collections::HashMap<String, CapabilityMatrix>,
+    pub device_readiness: std::collections::HashMap<String, DeviceReadinessTracker>,
+
+    // Phase 3: Embedded onboarding, dual QR tab/platform, dismissible first-extension hint
+    pub add_device_tab: crate::onboarding::AddDeviceTab,
+    pub download_platform: crate::onboarding::MobileDownloadPlatform,
+    pub first_extension_hint_dismissed: bool,
 }
 
 impl AppState {
     pub fn new(platform_displays: Vec<DisplayNode>) -> Self {
-        let topology = if platform_displays.is_empty() {
-            TopologyState::default_demo()
-        } else {
-            TopologyState::new(platform_displays)
-        };
+        let topology = TopologyState::new(platform_displays);
         let first_display_id = topology.displays().first().map(|d| d.id);
 
-        let devices = vec![
+        let cfg = ConfigV2::default();
+        let host_name = if cfg!(target_os = "macos") {
+            "Mac 主机".to_string()
+        } else {
+            "Windows 主机".to_string()
+        };
+
+        Self {
+            appearance_mode: cfg.appearance,
+            accent_preset: cfg.accent_preset,
+            custom_accent_hex: cfg.custom_accent_hex.clone(),
+            custom_hex_draft: cfg.custom_accent_hex.clone(),
+            reduced_motion: cfg.reduced_motion,
+            sidebar_collapsed: cfg.sidebar_collapsed,
+            perf_mini_mode: cfg.floating_panel.mini_mode,
+            perf_pinned: cfg.floating_panel.pinned,
+            perf_details_expanded: cfg.floating_panel.details_expanded,
+            config: cfg,
+            topology,
+            nav_mode: NavMode::Devices,
+            settings_section: SettingsSection::General,
+            settings_search_query: String::new(),
+            settings_return_origin: None,
+            focused_setting_item_id: None,
+            system_is_dark: true,
+            host_name,
+            host_platform: if cfg!(target_os = "macos") {
+                "macos".to_string()
+            } else {
+                "windows".to_string()
+            },
+            has_real_snapshot: false,
+            is_demo_mode: false,
+            status_title: "等待设备连接".to_string(),
+            status_guidance: "打开设备上的桌伴副屏，再接上 USB 数据线。".to_string(),
+            status_badge: "未连接".to_string(),
+            service_running: true,
+            app_version: "2.1.0".to_string(),
+            update_phase: UpdatePhase::Idle,
+            host_restart_requested: false,
+            windows_drivers: Default::default(),
+            update_available_version: None,
+            update_skipped: false,
+            update_skipped_version: None,
+            auto_check_updates: true,
+            update_status_text: "已是最新版本".to_string(),
+            diagnostic_text: String::new(),
+            recent_logs: Vec::new(),
+            local_host_selected: true,
+            selected_display_id: first_display_id,
+            selected_device_id: None,
+            context_menu_device_id: None,
+            renaming_device_id: None,
+            rename_draft: String::new(),
+            toast_message: None,
+            dock_hidden: false,
+            devices: Vec::new(),
+            physical_displays: Vec::new(),
+            launch_at_login: false,
+            auto_start_service: true,
+            auto_connect_on_plug: true,
+            lan_enabled: true,
+            lan_running: false,
+            lan_local_ip: String::new(),
+            lan_local_ips: Vec::new(),
+            lan_tcp_port: 19820,
+            lan_bonjour_status: "未启动".to_string(),
+            lan_pin: String::new(),
+            lan_qr_remaining_s: 0,
+            lan_qr_uri: String::new(),
+            lan_trusted_count: 0,
+            lan_firewall_hint: String::new(),
+            lan_firewall_public_missing: false,
+            lan_firewall_fixing: false,
+            lan_firewall_fix_message: String::new(),
+            usb_net_installed: false,
+            usb_net_enabled: false,
+            usb_net_routing_mode: UsbNetRoutingMode::CompanionOnly,
+            auto_virtual_display: true,
+            default_position: DisplayPosition::Right,
+            window_snapback_enabled: true,
+            video_enabled: true,
+            idle_fps_policy: IdleFrameRatePolicy::MatchTarget,
+            custom_idle_fps_draft: 45,
+            hardware_hdr10_supported: false,
+            input_enabled: true,
+            touch_input_mode: TouchInputMode::CompatibleGestures,
+            multi_finger_gesture_mode: MultiFingerGestureMode::default(),
+            pointer_speed_gain: 1.0,
+            clipboard_sync_enabled: true,
+            audio_mute_host: false,
+            audio_active: false,
+            virtual_mic_installed: false,
+            virtual_mic_busy: false,
+            auto_switch_mic: true,
+            screen_permission: false,
+            input_permission: false,
+            floating_panel_open: false,
+            perf_device_index: 0,
+            perf_device_id: None,
+            perf_session_gen: None,
+            perf_real_mode: false,
+            next_attempt_id: 1,
+            connection_attempts: std::collections::HashMap::new(),
+            last_snapshot_revision: 0,
+            topology_locked: false,
+            topology_lock_until: None,
+            perf_buffer: PerfRingBuffer::new(60),
+            input_focus: InputFocusCoordinator::new(),
+            input_share_auth: InputShareAuthorizationStore::new(),
+            device_capabilities: std::collections::HashMap::new(),
+            device_readiness: std::collections::HashMap::new(),
+            add_device_tab: crate::onboarding::AddDeviceTab::Pairing,
+            download_platform: crate::onboarding::MobileDownloadPlatform::Android,
+            first_extension_hint_dismissed: false,
+        }
+    }
+
+    /// Explicit demo/preview constructor with synthetic devices, LAN info, and perf curve.
+    /// NEVER use for real backends.
+    pub fn new_demo(platform_displays: Vec<DisplayNode>) -> Self {
+        Self::new(platform_displays).with_demo_data()
+    }
+
+    /// Populates synthetic demo data for mock backend previews and UI tests.
+    pub fn with_demo_data(mut self) -> Self {
+        if self.topology.displays().is_empty() {
+            self.topology = TopologyState::default_demo();
+            self.selected_display_id = self.topology.displays().first().map(|d| d.id);
+        }
+        self.is_demo_mode = true;
+        self.devices = vec![
             DeviceCard {
                 id: "dev-matepad".to_string(),
                 link_id: None,
@@ -267,6 +453,17 @@ impl AppState {
                 manual_connect_only: false,
                 preferred_position: Some(DisplayPosition::Right),
                 last_seen_label: "在线".to_string(),
+                session_gen: 1,
+                surface_gen: 1,
+                video_stream_id: 1,
+                in_flight_attempt_id: None,
+                in_flight_status: None,
+                pending_work_mode: None,
+                last_confirmed_work_mode: 1,
+                ready: true,
+                peer_protocol_caps: 0,
+                peer_is_legacy: false,
+                aoa_hid_verified: false,
             },
             DeviceCard {
                 id: "dev-android-pending".to_string(),
@@ -295,6 +492,17 @@ impl AppState {
                 manual_connect_only: false,
                 preferred_position: Some(DisplayPosition::Left),
                 last_seen_label: "USB 已接入".to_string(),
+                session_gen: 0,
+                surface_gen: 0,
+                video_stream_id: 0,
+                in_flight_attempt_id: None,
+                in_flight_status: None,
+                pending_work_mode: None,
+                last_confirmed_work_mode: 1,
+                ready: false,
+                peer_protocol_caps: 0,
+                peer_is_legacy: false,
+                aoa_hid_verified: false,
             },
             DeviceCard {
                 id: "dev-win-offline".to_string(),
@@ -323,111 +531,36 @@ impl AppState {
                 manual_connect_only: false,
                 preferred_position: None,
                 last_seen_label: "昨天".to_string(),
+                session_gen: 0,
+                surface_gen: 0,
+                video_stream_id: 0,
+                in_flight_attempt_id: None,
+                in_flight_status: None,
+                pending_work_mode: None,
+                last_confirmed_work_mode: 1,
+                ready: false,
+                peer_protocol_caps: 0,
+                peer_is_legacy: false,
+                aoa_hid_verified: false,
             },
         ];
-
-        let cfg = ConfigV2::default();
-        let host_name = if cfg!(target_os = "macos") {
-            "Mac 主机".to_string()
-        } else {
-            "Windows 主机".to_string()
-        };
-
-        Self {
-            appearance_mode: cfg.appearance,
-            accent_preset: cfg.accent_preset,
-            custom_accent_hex: cfg.custom_accent_hex.clone(),
-            custom_hex_draft: cfg.custom_accent_hex.clone(),
-            reduced_motion: cfg.reduced_motion,
-            sidebar_collapsed: cfg.sidebar_collapsed,
-            perf_mini_mode: cfg.floating_panel.mini_mode,
-            perf_pinned: cfg.floating_panel.pinned,
-            perf_details_expanded: cfg.floating_panel.details_expanded,
-            config: cfg,
-            topology,
-            nav_mode: NavMode::Devices,
-            settings_section: SettingsSection::General,
-            settings_search_query: String::new(),
-            system_is_dark: true,
-            host_name,
-            host_platform: if cfg!(target_os = "macos") {
-                "macos".to_string()
-            } else {
-                "windows".to_string()
-            },
-            has_real_snapshot: false,
-            status_title: "等待设备连接".to_string(),
-            status_guidance: "打开设备上的桌伴副屏，再接上 USB 数据线。".to_string(),
-            status_badge: "未连接".to_string(),
-            service_running: true,
-            app_version: "2.1.0".to_string(),
-            update_phase: UpdatePhase::Idle,
-            host_restart_requested: false,
-            windows_drivers: Default::default(),
-            update_available_version: None,
-            update_skipped: false,
-            update_skipped_version: None,
-            auto_check_updates: true,
-            update_status_text: "已是最新版本".to_string(),
-            diagnostic_text: String::new(),
-            recent_logs: Vec::new(),
-            local_host_selected: true,
-            selected_display_id: first_display_id,
-            selected_device_id: None,
-            context_menu_device_id: None,
-            renaming_device_id: None,
-            rename_draft: String::new(),
-            toast_message: None,
-            dock_hidden: false,
-            devices,
-            physical_displays: Vec::new(),
-            launch_at_login: false,
-            auto_start_service: true,
-            auto_connect_on_plug: true,
-            lan_enabled: true,
-            lan_running: true,
-            lan_local_ip: "192.168.43.12".to_string(),
-            lan_local_ips: vec!["192.168.43.12".to_string(), "100.64.0.8".to_string()],
-            lan_tcp_port: 19820,
-            lan_bonjour_status: "Bonjour 广播中".to_string(),
-            lan_pin: "482 910".to_string(),
-            lan_qr_remaining_s: 118,
-            lan_qr_uri: String::new(),
-            lan_trusted_count: 2,
-            lan_firewall_hint: String::new(),
-            lan_firewall_public_missing: false,
-            lan_firewall_fixing: false,
-            lan_firewall_fix_message: String::new(),
-            usb_net_installed: true,
-            usb_net_enabled: true,
-            usb_net_routing_mode: UsbNetRoutingMode::CompanionOnly,
-            auto_virtual_display: true,
-            default_position: DisplayPosition::Right,
-            window_snapback_enabled: true,
-            video_enabled: true,
-            idle_fps_policy: IdleFrameRatePolicy::MatchTarget,
-            custom_idle_fps_draft: 45,
-            hardware_hdr10_supported: true,
-            input_enabled: true,
-            touch_input_mode: TouchInputMode::CompatibleGestures,
-            multi_finger_gesture_mode: MultiFingerGestureMode::default(),
-            pointer_speed_gain: 1.0,
-            clipboard_sync_enabled: true,
-            audio_mute_host: false,
-            audio_active: false,
-            virtual_mic_installed: false,
-            virtual_mic_busy: false,
-            auto_switch_mic: true,
-            screen_permission: true,
-            input_permission: true,
-            floating_panel_open: false,
-            perf_device_index: 0,
-            perf_real_mode: false,
-            last_snapshot_revision: 0,
-            topology_locked: false,
-            topology_lock_until: None,
-            perf_buffer: PerfRingBuffer::seeded(60, 48),
-        }
+        self.lan_enabled = true;
+        self.lan_running = true;
+        self.lan_local_ip = "192.168.43.12".to_string();
+        self.lan_local_ips = vec!["192.168.43.12".to_string(), "100.64.0.8".to_string()];
+        self.lan_bonjour_status = "Bonjour 广播中".to_string();
+        self.lan_pin = "482 910".to_string();
+        self.lan_qr_remaining_s = 118;
+        self.lan_trusted_count = 2;
+        self.usb_net_installed = true;
+        self.usb_net_enabled = true;
+        self.hardware_hdr10_supported = true;
+        self.screen_permission = true;
+        self.input_permission = true;
+        self.perf_device_id = Some("dev-matepad".to_string());
+        self.perf_session_gen = Some(1);
+        self.perf_buffer = PerfRingBuffer::seeded(60, 48);
+        self
     }
 
     pub fn from_config(platform_displays: Vec<DisplayNode>, cfg: ConfigV2) -> Self {
@@ -445,6 +578,14 @@ impl AppState {
         st
     }
 
+    pub fn from_config_demo(platform_displays: Vec<DisplayNode>, cfg: ConfigV2) -> Self {
+        Self::from_config(platform_displays, cfg).with_demo_data()
+    }
+
+    pub fn is_mock_demo_mode(&self) -> bool {
+        !self.has_real_snapshot && self.is_demo_mode
+    }
+
     /// Applies an ABI v2 `HostStateSnapshot` fetched from `PlatformBackend`.
     pub fn apply_host_snapshot(&mut self, snap: &crate::snapshot::HostStateSnapshot) {
         if snap.revision < self.last_snapshot_revision {
@@ -456,10 +597,13 @@ impl AppState {
         if is_real {
             self.has_real_snapshot = true;
             self.perf_real_mode = true;
+            self.is_demo_mode = false;
         }
         if entering_real {
             // Drop demo synthetic samples once connected to a real backend engine.
             self.perf_buffer.clear();
+            self.perf_device_id = None;
+            self.perf_session_gen = None;
         }
         if !snap.platform.is_empty() {
             self.host_platform = snap.platform.clone();
@@ -543,9 +687,16 @@ impl AppState {
                 .map(|device| (device.id.as_str(), device.manual_connect_only))
                 .collect();
 
+            let prev_by_id: std::collections::HashMap<String, &DeviceCard> = self
+                .devices
+                .iter()
+                .map(|d| (d.id.clone(), d))
+                .collect();
             let mut merged: Vec<DeviceCard> = Vec::new();
             let mut active_ids = std::collections::HashSet::new();
             let mut pending_ids = std::collections::HashSet::new();
+            let mut confirmed_online_ids = Vec::new();
+            let mut confirmed_offline_ids = Vec::new();
 
             for sess in &snap.active_sessions {
                 let id = if !sess.device_id.is_empty() {
@@ -594,6 +745,47 @@ impl AppState {
                         active: opt.active,
                     })
                     .collect();
+                let confirmed_mode = if sess.work_mode == 0 {
+                    1
+                } else {
+                    sess.work_mode
+                };
+                let prev = prev_by_id.get(&id).copied();
+                let session_gen = match prev {
+                    Some(p) if p.lifecycle == DeviceLifecycle::Online && p.link_id == Some(sess.link_id) => {
+                        p.session_gen.max(1)
+                    }
+                    Some(p) => p.session_gen.saturating_add(1),
+                    None => 1,
+                };
+                let (in_flight_attempt_id, in_flight_status, pending_work_mode) = match self
+                    .connection_attempts
+                    .get(&id)
+                {
+                    Some(att) if !att.cancelled => match att.pending_action {
+                        PendingAction::Connect => (None, None, None),
+                        PendingAction::Disconnect => (
+                            Some(att.attempt_id),
+                            Some(att.in_flight_status.clone()),
+                            None,
+                        ),
+                        PendingAction::SwitchWorkMode(target) => {
+                            if confirmed_mode == target {
+                                (None, None, None)
+                            } else {
+                                (
+                                    Some(att.attempt_id),
+                                    Some(att.in_flight_status.clone()),
+                                    Some(target),
+                                )
+                            }
+                        }
+                    },
+                    _ => (None, None, None),
+                };
+                if in_flight_attempt_id.is_none() {
+                    confirmed_online_ids.push(id.clone());
+                }
                 merged.push(DeviceCard {
                     id: id.clone(),
                     link_id: Some(sess.link_id),
@@ -612,11 +804,7 @@ impl AppState {
                     input_enabled: sess.input_enabled,
                     lifecycle: DeviceLifecycle::Online,
                     resolution: sess.stream_summary.clone(),
-                    work_mode: if sess.work_mode == 0 {
-                        1
-                    } else {
-                        sess.work_mode
-                    },
+                    work_mode: confirmed_mode,
                     scale_preset: parse_scale(&sess.scale_preset),
                     hi_dpi_capable: sess.hidpi_capable,
                     signal_bars,
@@ -636,6 +824,21 @@ impl AppState {
                     } else {
                         sess.badge.clone()
                     },
+                    session_gen,
+                    surface_gen: if sess.surface_generation > 0 {
+                        sess.surface_generation as u64
+                    } else {
+                        prev.map(|p| p.surface_gen).unwrap_or(0)
+                    },
+                    video_stream_id: prev.map(|p| p.video_stream_id).unwrap_or(0),
+                    in_flight_attempt_id,
+                    in_flight_status,
+                    pending_work_mode,
+                    last_confirmed_work_mode: confirmed_mode,
+                    ready: sess.streaming,
+                    peer_protocol_caps: sess.peer_protocol_caps,
+                    peer_is_legacy: sess.peer_is_legacy,
+                    aoa_hid_verified: sess.aoa_hid_verified,
                 });
             }
 
@@ -644,6 +847,18 @@ impl AppState {
                     continue;
                 }
                 pending_ids.insert(pend.id.clone());
+                let (in_flight_attempt_id, in_flight_status) = match self
+                    .connection_attempts
+                    .get(&pend.id)
+                {
+                    Some(att) if !att.cancelled && att.pending_action == PendingAction::Connect => {
+                        (Some(att.attempt_id), Some(att.in_flight_status.clone()))
+                    }
+                    _ => {
+                        confirmed_offline_ids.push(pend.id.clone());
+                        (None, None)
+                    }
+                };
                 merged.push(DeviceCard {
                     id: pend.id.clone(),
                     link_id: None,
@@ -677,7 +892,20 @@ impl AppState {
                         .copied()
                         .unwrap_or(pend.manual_only),
                     preferred_position: None,
-                    last_seen_label: "USB 已接入".to_string(),
+                    last_seen_label: in_flight_status
+                        .clone()
+                        .unwrap_or_else(|| "USB 已接入".to_string()),
+                    session_gen: 0,
+                    surface_gen: 0,
+                    video_stream_id: 0,
+                    in_flight_attempt_id,
+                    in_flight_status,
+                    pending_work_mode: None,
+                    last_confirmed_work_mode: 1,
+                    ready: false,
+                    peer_protocol_caps: 0,
+                    peer_is_legacy: false,
+                    aoa_hid_verified: false,
                 });
             }
 
@@ -691,6 +919,18 @@ impl AppState {
                     pd.default_name.clone()
                 } else {
                     pd.id.clone()
+                };
+                let (in_flight_attempt_id, in_flight_status) = match self
+                    .connection_attempts
+                    .get(&pd.id)
+                {
+                    Some(att) if !att.cancelled && att.pending_action == PendingAction::Connect => {
+                        (Some(att.attempt_id), Some(att.in_flight_status.clone()))
+                    }
+                    _ => {
+                        confirmed_offline_ids.push(pd.id.clone());
+                        (None, None)
+                    }
                 };
                 merged.push(DeviceCard {
                     id: pd.id.clone(),
@@ -718,7 +958,9 @@ impl AppState {
                     allowed: pd.allowed,
                     manual_connect_only: pd.manual_connect_only,
                     preferred_position: Some(parse_pos(&pd.preferred_position)),
-                    last_seen_label: if !pd.allowed {
+                    last_seen_label: if let Some(ref st) = in_flight_status {
+                        st.clone()
+                    } else if !pd.allowed {
                         "已屏蔽".to_string()
                     } else if pd.manually_disconnected {
                         "已手动断开".to_string()
@@ -727,10 +969,100 @@ impl AppState {
                     } else {
                         "离线".to_string()
                     },
+                    session_gen: 0,
+                    surface_gen: 0,
+                    video_stream_id: 0,
+                    in_flight_attempt_id,
+                    in_flight_status,
+                    pending_work_mode: None,
+                    last_confirmed_work_mode: 1,
+                    ready: false,
+                    peer_protocol_caps: 0,
+                    peer_is_legacy: false,
+                    aoa_hid_verified: false,
                 });
             }
 
+            for id in confirmed_online_ids.into_iter().chain(confirmed_offline_ids) {
+                self.connection_attempts.remove(&id);
+            }
+
+            // Clear selection / context menu if target device disappeared from snapshot.
+            if let Some(sel_id) = self.selected_device_id.as_deref() {
+                if !merged.iter().any(|d| d.id == sel_id) {
+                    self.selected_device_id = None;
+                    self.local_host_selected = true;
+                }
+            }
+            if let Some(ctx_id) = self.context_menu_device_id.as_deref() {
+                if !merged.iter().any(|d| d.id == ctx_id) {
+                    self.context_menu_device_id = None;
+                }
+            }
+
+            // Keep perf monitor target isolated per device and session generation.
+            match self.perf_device_id.as_deref() {
+                Some(pid) => {
+                    if let Some(dev) = merged
+                        .iter()
+                        .find(|d| d.id == pid && d.lifecycle == DeviceLifecycle::Online)
+                    {
+                        if self.perf_session_gen != Some(dev.session_gen) {
+                            self.perf_session_gen = Some(dev.session_gen);
+                            self.perf_buffer.clear();
+                        }
+                    } else {
+                        self.perf_device_id = None;
+                        self.perf_session_gen = None;
+                        self.perf_buffer.clear();
+                    }
+                }
+                None => {
+                    if let Some(first_online) = merged
+                        .iter()
+                        .find(|d| d.lifecycle == DeviceLifecycle::Online)
+                    {
+                        self.perf_device_id = Some(first_online.id.clone());
+                        self.perf_session_gen = Some(first_online.session_gen);
+                    }
+                }
+            }
+
+            // Identify previously online or focused devices that went offline/disappeared.
+            let mut went_offline: Vec<(String, u64)> = prev_by_id
+                .iter()
+                .filter(|(id, dev)| {
+                    dev.lifecycle == DeviceLifecycle::Online && !active_ids.contains(id.as_str())
+                })
+                .map(|(id, dev)| (id.clone(), dev.session_gen))
+                .collect();
+            if let Some(focused_id) = self.input_focus.active_remote_device() {
+                if !active_ids.contains(focused_id)
+                    && !went_offline.iter().any(|(id, _)| id == focused_id)
+                {
+                    let prev_gen = prev_by_id
+                        .get(focused_id)
+                        .map(|d| d.session_gen)
+                        .unwrap_or(0);
+                    went_offline.push((focused_id.to_string(), prev_gen));
+                }
+            }
+
             self.devices = merged;
+
+            // Release focus / auth / readiness / selection for any device that went offline.
+            for (off_id, off_gen) in went_offline {
+                self.on_device_disconnected_cleanup(&off_id);
+                if off_gen > 0 {
+                    self.input_share_auth.end_session(&off_id, off_gen);
+                }
+            }
+
+            // Drop cached capabilities for devices no longer present in the snapshot.
+            let live_ids: std::collections::HashSet<&str> =
+                self.devices.iter().map(|d| d.id.as_str()).collect();
+            self.device_capabilities
+                .retain(|id, _| live_ids.contains(id.as_str()));
         }
 
         self.video_enabled = snap.capture_and_input.video_enabled;
@@ -850,6 +1182,14 @@ impl AppState {
         if !snap.recent_logs.is_empty() {
             self.recent_logs = snap.recent_logs.clone();
         }
+
+        // Re-evaluate capability matrices after permissions, drivers, and hardware flags settle.
+        if is_real {
+            let device_ids: Vec<String> = self.devices.iter().map(|d| d.id.clone()).collect();
+            for dev_id in device_ids {
+                self.evaluate_capabilities_for_device(&dev_id);
+            }
+        }
     }
 
     pub fn actionable_update_version(&self) -> Option<&str> {
@@ -860,6 +1200,46 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Opens Settings while remembering the exact non-Settings origin so returning lands back
+    /// where the user came from (PRD v2.5.0 Section 6.5 / T22 / U06).
+    pub fn open_settings_from_origin(
+        &mut self,
+        section: Option<SettingsSection>,
+        focused_item_id: Option<&str>,
+    ) {
+        if self.nav_mode != NavMode::Settings {
+            self.settings_return_origin = Some(self.nav_mode);
+        }
+        self.nav_mode = NavMode::Settings;
+        if let Some(sec) = section {
+            self.settings_section = sec;
+        }
+        if let Some(item_id) = focused_item_id {
+            self.focused_setting_item_id = Some(item_id.to_string());
+        } else if section.is_some() {
+            self.focused_setting_item_id = None;
+        }
+    }
+
+    /// Resolves a legacy settings deep link into the 6 canonical groups + item ID and opens it.
+    pub fn open_legacy_settings_target(&mut self, legacy_key: &str) -> (SettingsSection, &'static str) {
+        let (section, item_id) = crate::settings::resolve_legacy_settings_target(legacy_key);
+        self.open_settings_from_origin(Some(section), Some(item_id));
+        (section, item_id)
+    }
+
+    /// Exits Settings back to the exact origin recorded by `open_settings_from_origin`.
+    pub fn return_from_settings(&mut self) -> NavMode {
+        let origin = self
+            .settings_return_origin
+            .take()
+            .filter(|m| *m != NavMode::Settings)
+            .unwrap_or(NavMode::Devices);
+        self.nav_mode = origin;
+        self.focused_setting_item_id = None;
+        origin
     }
 
     pub fn is_dark(&self) -> bool {
@@ -924,41 +1304,356 @@ impl AppState {
             .collect()
     }
 
+    /// Resolves the currently selected device strictly from `selected_device_id`
+    /// (or `selected_display_id` matched against `device.display_id`).
+    /// NEVER redirects to the first online device or highest-FPS device.
+    pub fn selected_device(&self) -> Option<&DeviceCard> {
+        if let Some(id) = self.selected_device_id.as_deref() {
+            return self.devices.iter().find(|d| d.id == id);
+        }
+        if let Some(display_id) = self.selected_display_id {
+            return self
+                .devices
+                .iter()
+                .find(|d| d.display_id == Some(display_id));
+        }
+        None
+    }
+
+    /// Resolves the performance monitor target strictly from `perf_device_id`
+    /// (or `perf_device_index` only when no explicit target is pinned).
+    /// NEVER silently jumps away from a 0-FPS online device to another streaming device.
     pub fn active_perf_device(&self) -> Option<&DeviceCard> {
+        if let Some(perf_id) = self.perf_device_id.as_deref() {
+            return self
+                .devices
+                .iter()
+                .find(|d| d.id == perf_id && d.lifecycle == DeviceLifecycle::Online);
+        }
         let online = self.online_devices();
         if online.is_empty() {
             return None;
         }
-        let selected = online[self.perf_device_index % online.len()];
-        // Never stick on an idle 0-FPS device when another online device is actively streaming.
-        if selected.fps > 0.05 {
-            return Some(selected);
+        Some(online[self.perf_device_index % online.len()])
+    }
+
+    pub fn set_perf_device(&mut self, device_id: Option<&str>) {
+        let next_id = device_id.map(str::to_string);
+        if self.perf_device_id != next_id {
+            self.perf_device_id = next_id;
+            self.perf_session_gen = self.perf_device_id.as_deref().and_then(|id| {
+                self.devices
+                    .iter()
+                    .find(|d| d.id == id && d.lifecycle == DeviceLifecycle::Online)
+                    .map(|d| d.session_gen)
+            });
+            self.perf_buffer.clear();
         }
-        if let Some(streaming) = online.iter().copied().find(|d| d.fps > 0.05) {
-            return Some(streaming);
+    }
+
+    pub fn cycle_perf_device(&mut self) -> Option<String> {
+        let online: Vec<(String, u64)> = self
+            .online_devices()
+            .into_iter()
+            .map(|d| (d.id.clone(), d.session_gen))
+            .collect();
+        if online.is_empty() {
+            self.perf_device_id = None;
+            self.perf_session_gen = None;
+            self.perf_buffer.clear();
+            return None;
         }
-        Some(selected)
+        let cur_idx = self
+            .perf_device_id
+            .as_deref()
+            .and_then(|pid| online.iter().position(|(id, _)| id == pid))
+            .unwrap_or_else(|| self.perf_device_index % online.len());
+        let next_idx = (cur_idx + 1) % online.len();
+        self.perf_device_index = next_idx;
+        let (next_id, next_gen) = online[next_idx].clone();
+        if self.perf_device_id.as_deref() != Some(next_id.as_str())
+            || self.perf_session_gen != Some(next_gen)
+        {
+            self.perf_device_id = Some(next_id.clone());
+            self.perf_session_gen = Some(next_gen);
+            self.perf_buffer.clear();
+        }
+        Some(next_id)
+    }
+
+    /// Starts a tracked connection attempt without fabricating Online / FPS / latency.
+    /// Deduplicates when a non-cancelled connect attempt is already in flight.
+    pub fn begin_connect_attempt(&mut self, device_id: &str) -> Option<u64> {
+        let idx = self.devices.iter().position(|d| d.id == device_id)?;
+        if self.devices[idx].lifecycle == DeviceLifecycle::Online {
+            return None;
+        }
+        if let Some(existing) = self.connection_attempts.get(device_id) {
+            if !existing.cancelled && existing.pending_action == PendingAction::Connect {
+                return None;
+            }
+        }
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let dev_name = self.devices[idx].name.clone();
+        self.connection_attempts.insert(
+            device_id.to_string(),
+            ConnectionAttempt {
+                attempt_id,
+                device_id: device_id.to_string(),
+                pending_action: PendingAction::Connect,
+                pending_work_mode: None,
+                negotiated_session_gen: None,
+                negotiated_stream_id: None,
+                expected_surface_gen: None,
+                cancelled: false,
+                in_flight_status: "正在连接...".to_string(),
+            },
+        );
+        let dev = &mut self.devices[idx];
+        dev.in_flight_attempt_id = Some(attempt_id);
+        dev.in_flight_status = Some("正在连接...".to_string());
+        dev.last_seen_label = "正在连接...".to_string();
+        self.toast_message = Some(format!("正在连接 {dev_name}..."));
+        Some(attempt_id)
+    }
+
+    pub fn cancel_connect_attempt(&mut self, device_id: &str, attempt_id: u64) -> bool {
+        let matched = self
+            .connection_attempts
+            .get(device_id)
+            .is_some_and(|a| a.attempt_id == attempt_id && !a.cancelled);
+        if !matched {
+            return false;
+        }
+        if let Some(attempt) = self.connection_attempts.get_mut(device_id) {
+            attempt.cancelled = true;
+            attempt.in_flight_status = "已取消".to_string();
+        }
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            if dev.in_flight_attempt_id == Some(attempt_id) {
+                dev.in_flight_attempt_id = None;
+                dev.in_flight_status = None;
+                if dev.lifecycle != DeviceLifecycle::Online {
+                    dev.last_seen_label = "已取消".to_string();
+                }
+            }
+        }
+        true
+    }
+
+    pub fn record_attempt_negotiated(
+        &mut self,
+        device_id: &str,
+        attempt_id: u64,
+        session_gen: u64,
+        work_mode: i32,
+        video_stream_id: u64,
+        surface_gen: u64,
+    ) -> bool {
+        let Some(attempt) = self.connection_attempts.get_mut(device_id) else {
+            return false;
+        };
+        if attempt.attempt_id != attempt_id || attempt.cancelled {
+            return false;
+        }
+        attempt.negotiated_session_gen = Some(session_gen);
+        attempt.pending_work_mode = Some(work_mode);
+        attempt.negotiated_stream_id = Some(video_stream_id);
+        attempt.expected_surface_gen = Some(surface_gen);
+        attempt.in_flight_status = "等待设备确认...".to_string();
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            dev.in_flight_status = Some("等待设备确认...".to_string());
+            dev.pending_work_mode = Some(work_mode);
+            dev.ready = false;
+        }
+        true
+    }
+
+    pub fn update_attempt_surface_gen(
+        &mut self,
+        device_id: &str,
+        attempt_id: u64,
+        session_gen: u64,
+        surface_gen: u64,
+    ) -> bool {
+        let Some(attempt) = self.connection_attempts.get_mut(device_id) else {
+            return false;
+        };
+        if attempt.attempt_id != attempt_id
+            || attempt.cancelled
+            || attempt.negotiated_session_gen != Some(session_gen)
+        {
+            return false;
+        }
+        attempt.expected_surface_gen = Some(surface_gen);
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            dev.ready = false;
+        }
+        true
+    }
+
+    /// Accepts a connect/ready receipt ONLY if attempt_id, session_gen, stream_id, and surface_gen
+    /// all match the current non-cancelled attempt. Stale/duplicate receipts are rejected.
+    pub fn accept_connect_receipt(
+        &mut self,
+        device_id: &str,
+        attempt_id: u64,
+        session_gen: u64,
+        work_mode: i32,
+        video_stream_id: u64,
+        surface_gen: u64,
+    ) -> bool {
+        let Some(attempt) = self.connection_attempts.get(device_id) else {
+            return false;
+        };
+        if attempt.attempt_id != attempt_id
+            || attempt.cancelled
+            || attempt.pending_action != PendingAction::Connect
+        {
+            return false;
+        }
+        if let Some(expected_gen) = attempt.negotiated_session_gen {
+            if expected_gen != session_gen {
+                return false;
+            }
+        }
+        if let Some(expected_stream) = attempt.negotiated_stream_id {
+            if expected_stream != video_stream_id {
+                return false;
+            }
+        }
+        if let Some(expected_surface) = attempt.expected_surface_gen {
+            if expected_surface != surface_gen {
+                return false;
+            }
+        }
+        if let Some(expected_mode) = attempt.pending_work_mode {
+            if expected_mode != work_mode {
+                return false;
+            }
+        }
+
+        let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) else {
+            return false;
+        };
+        if dev.lifecycle == DeviceLifecycle::Online
+            && dev.session_gen == session_gen
+            && dev.work_mode == work_mode
+            && dev.video_stream_id == video_stream_id
+            && dev.surface_gen == surface_gen
+            && dev.ready
+        {
+            return false;
+        }
+        dev.lifecycle = DeviceLifecycle::Online;
+        dev.session_gen = session_gen;
+        dev.work_mode = work_mode;
+        dev.last_confirmed_work_mode = work_mode;
+        dev.pending_work_mode = None;
+        dev.video_stream_id = video_stream_id;
+        dev.surface_gen = surface_gen;
+        dev.ready = true;
+        dev.in_flight_attempt_id = None;
+        dev.in_flight_status = None;
+        dev.last_seen_label = "在线".to_string();
+        let dev_name = dev.name.clone();
+        self.connection_attempts.remove(device_id);
+        self.toast_message = Some(format!("{dev_name} 已就绪"));
+        true
+    }
+
+    pub fn begin_disconnect_attempt(&mut self, device_id: &str) -> bool {
+        let Some(idx) = self.devices.iter().position(|d| d.id == device_id) else {
+            return false;
+        };
+        if let Some(existing) = self.connection_attempts.get(device_id) {
+            if !existing.cancelled && existing.pending_action == PendingAction::Disconnect {
+                return false;
+            }
+        }
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let dev_name = self.devices[idx].name.clone();
+        let sess_gen = self.devices[idx].session_gen;
+        self.connection_attempts.insert(
+            device_id.to_string(),
+            ConnectionAttempt {
+                attempt_id,
+                device_id: device_id.to_string(),
+                pending_action: PendingAction::Disconnect,
+                pending_work_mode: None,
+                negotiated_session_gen: Some(sess_gen),
+                negotiated_stream_id: None,
+                expected_surface_gen: None,
+                cancelled: false,
+                in_flight_status: "正在断开...".to_string(),
+            },
+        );
+        let dev = &mut self.devices[idx];
+        dev.in_flight_attempt_id = Some(attempt_id);
+        dev.in_flight_status = Some("正在断开...".to_string());
+        self.toast_message = Some(format!("正在断开 {dev_name}..."));
+        true
+    }
+
+    pub fn begin_mode_switch(&mut self, device_id: &str, target_mode: i32) -> bool {
+        let Some(idx) = self.devices.iter().position(|d| d.id == device_id) else {
+            return false;
+        };
+        if let Some(existing) = self.connection_attempts.get(device_id) {
+            if !existing.cancelled && existing.pending_work_mode == Some(target_mode) {
+                return false;
+            }
+        }
+        let attempt_id = self.next_attempt_id;
+        self.next_attempt_id = self.next_attempt_id.saturating_add(1);
+        let dev_name = self.devices[idx].name.clone();
+        let sess_gen = self.devices[idx].session_gen;
+        self.connection_attempts.insert(
+            device_id.to_string(),
+            ConnectionAttempt {
+                attempt_id,
+                device_id: device_id.to_string(),
+                pending_action: PendingAction::SwitchWorkMode(target_mode),
+                pending_work_mode: Some(target_mode),
+                negotiated_session_gen: Some(sess_gen),
+                negotiated_stream_id: None,
+                expected_surface_gen: None,
+                cancelled: false,
+                in_flight_status: "正在切换模式...".to_string(),
+            },
+        );
+        let dev = &mut self.devices[idx];
+        dev.pending_work_mode = Some(target_mode);
+        dev.in_flight_attempt_id = Some(attempt_id);
+        dev.in_flight_status = Some("正在切换模式...".to_string());
+        self.toast_message = Some(format!("正在切换 {dev_name} 的工作模式..."));
+        true
+    }
+
+    pub fn reject_mode_switch(&mut self, device_id: &str, reason: &str) {
+        self.connection_attempts.remove(device_id);
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            dev.pending_work_mode = None;
+            dev.work_mode = dev.last_confirmed_work_mode;
+            dev.in_flight_attempt_id = None;
+            dev.in_flight_status = None;
+            let name = dev.name.clone();
+            self.toast_message = Some(if reason.trim().is_empty() {
+                format!("{name} 切换模式失败，已恢复原模式")
+            } else {
+                format!("{name} 切换模式失败：{reason}")
+            });
+        }
     }
 
     pub fn connect_device(&mut self, id: &str) {
-        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == id) {
-            dev.lifecycle = DeviceLifecycle::Online;
-            dev.signal_bars = 3;
-            dev.fps = 60.0;
-            dev.latency_ms = if dev.transport.is_lan() { 6.2 } else { 1.8 };
-            dev.last_seen_label = "在线".to_string();
-            self.toast_message = Some(format!("已连接 {}", dev.name));
-        }
+        let _ = self.begin_connect_attempt(id);
     }
 
     pub fn disconnect_device(&mut self, id: &str) {
-        if let Some(dev) = self.devices.iter_mut().find(|d| d.id == id) {
-            dev.lifecycle = DeviceLifecycle::Offline;
-            dev.signal_bars = 0;
-            dev.fps = 0.0;
-            dev.last_seen_label = "已断开".to_string();
-            self.toast_message = Some(format!("已断开 {}", dev.name));
-        }
+        let _ = self.begin_disconnect_attempt(id);
     }
 
     pub fn rename_device(&mut self, id: &str, new_name: &str) {
@@ -973,10 +1668,842 @@ impl AppState {
     }
 
     pub fn remove_device(&mut self, id: &str) {
+        self.on_device_disconnected_cleanup(id);
         self.devices.retain(|d| d.id != id);
-        if self.selected_device_id.as_deref() == Some(id) {
+        self.connection_attempts.remove(id);
+        self.device_capabilities.remove(id);
+        self.device_readiness.remove(id);
+    }
+
+    /// Evaluates the full 13-feature capability matrix for `device_id` from real
+    /// `AppState`, `DeviceCard`, and `InputShareAuthorizationStore` facts, caching
+    /// the result in `self.device_capabilities`.
+    ///
+    /// Honestly reports `AoaHidProbeState::NotChecked` unless the snapshot explicitly
+    /// reported verified H0–H4 evidence via `aoa_hid_verified`.
+    pub fn evaluate_capabilities_for_device(&mut self, device_id: &str) -> Option<CapabilityMatrix> {
+        let device = self.devices.iter().find(|d| d.id == device_id)?;
+        let host_os = match self.host_platform.trim().to_ascii_lowercase().as_str() {
+            "macos" => HostOs::MacOs,
+            "windows" => HostOs::Windows,
+            _ => HostOs::Unknown,
+        };
+        let client_platform = match device.platform {
+            ClientPlatform::Android => CoreClientPlatform::Android,
+            ClientPlatform::HarmonyOS => CoreClientPlatform::HarmonyOs,
+            _ => CoreClientPlatform::Unknown,
+        };
+        let active_transport = if device.lifecycle != DeviceLifecycle::Online {
+            CoreTransportKind::None
+        } else {
+            match device.transport {
+                DeviceTransport::UsbAoa => CoreTransportKind::UsbAoa,
+                DeviceTransport::UsbNet => CoreTransportKind::UsbNet,
+                DeviceTransport::LanWifi => CoreTransportKind::LanWifi,
+            }
+        };
+        let available_transports = device
+            .available_transports
+            .iter()
+            .filter_map(|opt| match opt.kind.trim().to_ascii_lowercase().as_str() {
+                "usb_aoa" => Some(CoreTransportKind::UsbAoa),
+                "usb_ip" | "usb_net" | "rndis" => Some(CoreTransportKind::UsbNet),
+                "lan" | "wifi" => Some(CoreTransportKind::LanWifi),
+                _ => None,
+            })
+            .collect();
+        let aoa_hid_probe_state = if device.aoa_hid_verified {
+            AoaHidProbeState::VerifiedH0ToH4
+        } else {
+            AoaHidProbeState::NotChecked
+        };
+        let paired = self.config.paired_devices.iter().find(|p| p.id == device.id);
+        let (identity_strength, trusted_fp) = match paired {
+            Some(pd) => (
+                classify_device_identity(
+                    &device.id,
+                    &pd.serial,
+                    pd.trusted_fingerprint.as_deref(),
+                ),
+                pd.trusted_fingerprint.as_deref(),
+            ),
+            None => (classify_device_identity(&device.id, "", None), None),
+        };
+        let input_share_consent_granted = self
+            .input_share_auth
+            .is_authorized(&device.id, device.session_gen, identity_strength, trusted_fp)
+            .is_some();
+        let winusb_ready = host_os == HostOs::Windows
+            && !self.windows_drivers.winusb_binding
+            && self.windows_drivers.driver_hint.is_empty();
+        let checked_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let input = CapabilityProbeInput {
+            host_os,
+            screen_permission: self.screen_permission,
+            input_permission: self.input_permission,
+            vdd_installed: self.windows_drivers.vdd_installed,
+            winusb_ready,
+            hardware_hdr10_supported: self.hardware_hdr10_supported,
+            virtual_mic_installed: self.virtual_mic_installed,
+            aoa_hid_probe_state,
+            input_share_hotkey_available: false,
+            client_platform,
+            is_phone_form_factor: false,
+            peer_protocol_caps: device.peer_protocol_caps,
+            peer_is_legacy: device.peer_is_legacy,
+            client_hdr10_supported: false,
+            client_stylus_supported: false,
+            client_mic_permission: false,
+            active_transport,
+            available_transports,
+            input_share_consent_granted,
+            natural_edge_crossing_verified: false,
+            checked_epoch_ms,
+        };
+        let matrix = evaluate_device_capabilities(&input);
+        self.device_capabilities
+            .insert(device_id.to_string(), matrix.clone());
+        Some(matrix)
+    }
+
+    pub fn capability_of(
+        &self,
+        device_id: &str,
+        feature: FeatureKind,
+    ) -> Option<&CapabilityAssessment> {
+        self.device_capabilities
+            .get(device_id)
+            .and_then(|matrix| matrix.get(feature))
+    }
+
+    pub fn readiness_of(&self, device_id: &str) -> Option<&DeviceReadinessTracker> {
+        self.device_readiness.get(device_id)
+    }
+
+    /// Routes a readiness receipt strictly to `device_id`'s tracker and updates
+    /// `DeviceCard.ready` / `last_seen_label` ONLY for matching device and generation.
+    pub fn on_readiness_receipt(
+        &mut self,
+        device_id: &str,
+        receipt: ReadinessReceipt,
+    ) -> ReceiptOutcome {
+        let (outcome, phase, detail, tracker_session_gen, tracker_surface_gen, tracker_stream_id, is_video) = {
+            let Some(tracker) = self.device_readiness.get_mut(device_id) else {
+                return ReceiptOutcome::IgnoredStale;
+            };
+            let outcome = tracker.apply_receipt(receipt);
+            let is_video = tracker.work_mode().is_some_and(|m| m.is_video_mode());
+            (
+                outcome,
+                tracker.phase(),
+                tracker.status_detail().to_string(),
+                tracker.session_gen(),
+                tracker.surface_gen(),
+                tracker.video_stream_id(),
+                is_video,
+            )
+        };
+        if outcome == ReceiptOutcome::Applied {
+            if let Some(dev) = self.devices.iter_mut().find(|d| d.id == device_id) {
+                let gen_matches = dev.session_gen == tracker_session_gen
+                    && (!is_video
+                        || ((dev.surface_gen == 0 || dev.surface_gen == tracker_surface_gen)
+                            && (dev.video_stream_id == 0
+                                || dev.video_stream_id == tracker_stream_id)));
+                if gen_matches {
+                    dev.ready = phase == ConnectionPhase::Ready;
+                    dev.last_seen_label = detail;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Cleans up focus, once-only session auth, readiness tracker, selection, and
+    /// perf monitor target when `device_id` disconnects—without hijacking another device.
+    pub fn on_device_disconnected_cleanup(
+        &mut self,
+        device_id: &str,
+    ) -> Vec<FocusTransitionEffect> {
+        let focus_effects = self.input_focus.on_device_disconnected(device_id);
+
+        if let Some(dev_gen) = self
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.session_gen)
+            .filter(|&g| g > 0)
+        {
+            self.input_share_auth.end_session(device_id, dev_gen);
+        }
+        if let Some(tracker) = self.device_readiness.get_mut(device_id) {
+            let tracker_gen = tracker.session_gen();
+            if tracker_gen > 0 {
+                self.input_share_auth.end_session(device_id, tracker_gen);
+            }
+            tracker.on_disconnected("已断开");
+        }
+
+        if self.selected_device_id.as_deref() == Some(device_id) {
             self.selected_device_id = None;
             self.local_host_selected = true;
         }
+        if self.context_menu_device_id.as_deref() == Some(device_id) {
+            self.context_menu_device_id = None;
+        }
+        if self.perf_device_id.as_deref() == Some(device_id) {
+            self.perf_device_id = None;
+            self.perf_session_gen = None;
+            self.perf_buffer.clear();
+        }
+        focus_effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::HostStateSnapshot;
+
+    fn make_device(id: &str, lifecycle: DeviceLifecycle, work_mode: i32, fps: f32) -> DeviceCard {
+        DeviceCard {
+            id: id.to_string(),
+            link_id: if lifecycle == DeviceLifecycle::Online {
+                Some(1)
+            } else {
+                None
+            },
+            display_id: None,
+            mirror_source_display_id: None,
+            name: id.to_string(),
+            platform: ClientPlatform::Android,
+            transport: DeviceTransport::UsbAoa,
+            transport_kind: "usb_aoa".to_string(),
+            available_transports: vec![],
+            video_enabled: true,
+            input_enabled: true,
+            lifecycle,
+            resolution: String::new(),
+            work_mode,
+            scale_preset: DisplayScalePreset::Default,
+            hi_dpi_capable: false,
+            signal_bars: if lifecycle == DeviceLifecycle::Online {
+                3
+            } else {
+                0
+            },
+            latency_ms: 0.0,
+            fps,
+            audio_enabled: false,
+            mic_enabled: false,
+            mic_muted: false,
+            allowed: true,
+            manual_connect_only: false,
+            preferred_position: None,
+            last_seen_label: String::new(),
+            session_gen: if lifecycle == DeviceLifecycle::Online {
+                1
+            } else {
+                0
+            },
+            surface_gen: if lifecycle == DeviceLifecycle::Online {
+                1
+            } else {
+                0
+            },
+            video_stream_id: if lifecycle == DeviceLifecycle::Online {
+                1
+            } else {
+                0
+            },
+            in_flight_attempt_id: None,
+            in_flight_status: None,
+            pending_work_mode: None,
+            last_confirmed_work_mode: work_mode,
+            ready: lifecycle == DeviceLifecycle::Online,
+            peer_protocol_caps: 0,
+            peer_is_legacy: false,
+            aoa_hid_verified: false,
+        }
+    }
+
+    #[test]
+    fn production_app_state_starts_clean_without_fake_data() {
+        let state = AppState::new(Vec::new());
+        assert!(!state.is_demo_mode);
+        assert!(!state.is_mock_demo_mode());
+        assert!(state.devices.is_empty());
+        assert!(state.lan_local_ip.is_empty());
+        assert!(state.lan_local_ips.is_empty());
+        assert!(state.lan_pin.is_empty());
+        assert!(!state.lan_running);
+        assert_eq!(state.lan_trusted_count, 0);
+        assert!(state.perf_buffer.is_empty());
+        assert!(state.topology.displays().is_empty());
+        assert!(state.selected_device().is_none());
+        assert!(state.active_perf_device().is_none());
+
+        let demo = AppState::new_demo(Vec::new());
+        assert!(demo.is_demo_mode);
+        assert!(demo.is_mock_demo_mode());
+        assert!(!demo.devices.is_empty());
+        assert!(!demo.perf_buffer.is_empty());
+    }
+
+    #[test]
+    fn begin_connect_attempt_does_not_fake_online_or_fps_and_deduplicates() {
+        let mut state = AppState::new(Vec::new());
+        state
+            .devices
+            .push(make_device("dev-b", DeviceLifecycle::Pending, 1, 0.0));
+
+        let att = state.begin_connect_attempt("dev-b");
+        assert!(att.is_some());
+        // Duplicate click while connecting is ignored.
+        assert!(state.begin_connect_attempt("dev-b").is_none());
+
+        let b = state.devices.iter().find(|d| d.id == "dev-b").unwrap();
+        assert_eq!(b.lifecycle, DeviceLifecycle::Pending);
+        assert_eq!(b.fps, 0.0);
+        assert_eq!(b.latency_ms, 0.0);
+        assert_eq!(b.in_flight_status.as_deref(), Some("正在连接..."));
+        assert!(!b.ready);
+
+        // connect_device / disconnect_device must also not fake instant completion.
+        state
+            .devices
+            .push(make_device("dev-a", DeviceLifecycle::Online, 1, 60.0));
+        state.disconnect_device("dev-a");
+        let a = state.devices.iter().find(|d| d.id == "dev-a").unwrap();
+        assert_eq!(a.lifecycle, DeviceLifecycle::Online);
+        assert_eq!(a.in_flight_status.as_deref(), Some("正在断开..."));
+    }
+
+    #[test]
+    fn prd_3_2_six_step_attempt_and_surface_generation_sequence() {
+        let mut state = AppState::new(Vec::new());
+        state.next_attempt_id = 17;
+
+        // Step 1: A online (extended), B pending, perf monitor watching A.
+        let mut a = make_device("dev-a", DeviceLifecycle::Online, 1, 60.0);
+        a.display_id = Some(100);
+        let b = make_device("dev-b", DeviceLifecycle::Pending, 1, 0.0);
+        state.devices = vec![a, b];
+        state.set_perf_device(Some("dev-a"));
+        assert_eq!(state.active_perf_device().map(|d| d.id.as_str()), Some("dev-a"));
+        assert!(state.devices.iter().find(|d| d.id == "dev-a").unwrap().ready);
+        assert!(!state.devices.iter().find(|d| d.id == "dev-b").unwrap().ready);
+
+        // Step 2: Connect B -> attempt 17, then select A.
+        let attempt_17 = state.begin_connect_attempt("dev-b").unwrap();
+        assert_eq!(attempt_17, 17);
+        state.selected_device_id = Some("dev-a".to_string());
+        state.local_host_selected = false;
+
+        assert_eq!(state.selected_device().map(|d| d.id.as_str()), Some("dev-a"));
+        assert_eq!(state.active_perf_device().map(|d| d.id.as_str()), Some("dev-a"));
+        let b_mid = state.devices.iter().find(|d| d.id == "dev-b").unwrap();
+        assert_eq!(b_mid.lifecycle, DeviceLifecycle::Pending);
+        assert_eq!(b_mid.in_flight_status.as_deref(), Some("正在连接..."));
+
+        // Step 3: Cancel attempt 17, start attempt 18.
+        assert!(state.cancel_connect_attempt("dev-b", attempt_17));
+        let attempt_18 = state.begin_connect_attempt("dev-b").unwrap();
+        assert_eq!(attempt_18, 18);
+        assert!(!state.devices.iter().find(|d| d.id == "dev-b").unwrap().ready);
+
+        // Step 4: Stale success receipt from attempt 17 must be rejected without mutating A or B.
+        assert!(!state.accept_connect_receipt("dev-b", attempt_17, 1, 1, 10, 4));
+        assert_eq!(
+            state.devices.iter().find(|d| d.id == "dev-b").unwrap().lifecycle,
+            DeviceLifecycle::Pending
+        );
+        assert_eq!(
+            state.devices.iter().find(|d| d.id == "dev-a").unwrap().lifecycle,
+            DeviceLifecycle::Online
+        );
+
+        // Step 5: Attempt 18 negotiates mirror (mode 3), surface rebuilds from gen 4 -> gen 5.
+        assert!(state.record_attempt_negotiated("dev-b", attempt_18, 2, 3, 99, 4));
+        assert!(state.update_attempt_surface_gen("dev-b", attempt_18, 2, 5));
+        // Old surface gen 4 cannot confirm ready!
+        assert!(!state.accept_connect_receipt("dev-b", attempt_18, 2, 3, 99, 4));
+        assert!(!state.devices.iter().find(|d| d.id == "dev-b").unwrap().ready);
+        // Wrong mode or stream also rejected.
+        assert!(!state.accept_connect_receipt("dev-b", attempt_18, 2, 1, 99, 5));
+        assert!(!state.accept_connect_receipt("dev-b", attempt_18, 2, 3, 98, 5));
+
+        // Step 6: Matching attempt 18, session_gen 2, mode 3, stream 99, surface_gen 5 confirms B.
+        assert!(state.accept_connect_receipt("dev-b", attempt_18, 2, 3, 99, 5));
+        let b_done = state.devices.iter().find(|d| d.id == "dev-b").unwrap();
+        assert_eq!(b_done.lifecycle, DeviceLifecycle::Online);
+        assert!(b_done.ready);
+        assert_eq!(b_done.work_mode, 3);
+        assert_eq!(b_done.session_gen, 2);
+        assert_eq!(b_done.video_stream_id, 99);
+        assert_eq!(b_done.surface_gen, 5);
+        assert!(b_done.in_flight_status.is_none());
+
+        // Duplicate receipt is idempotent and does not fire again.
+        state.toast_message = None;
+        assert!(!state.accept_connect_receipt("dev-b", attempt_18, 2, 3, 99, 5));
+        assert!(state.toast_message.is_none());
+
+        // A remains untouched.
+        let a_done = state.devices.iter().find(|d| d.id == "dev-a").unwrap();
+        assert_eq!(a_done.lifecycle, DeviceLifecycle::Online);
+        assert_eq!(a_done.work_mode, 1);
+        assert_eq!(state.selected_device().map(|d| d.id.as_str()), Some("dev-a"));
+        assert_eq!(state.active_perf_device().map(|d| d.id.as_str()), Some("dev-a"));
+    }
+
+    #[test]
+    fn selected_and_perf_device_are_decoupled_and_never_hijack() {
+        let mut state = AppState::new(Vec::new());
+        let mut a = make_device("dev-a", DeviceLifecycle::Online, 1, 0.0); // 0 FPS online!
+        a.link_id = Some(10);
+        let mut b = make_device("dev-b", DeviceLifecycle::Online, 1, 60.0);
+        b.link_id = Some(20);
+        state.devices = vec![a, b];
+
+        state.set_perf_device(Some("dev-a"));
+        state.perf_buffer.push_synthetic();
+        state.selected_device_id = Some("dev-b".to_string());
+        state.local_host_selected = false;
+
+        // Perf monitor MUST stay on 0-FPS A, never jump to 60-FPS B!
+        assert_eq!(state.active_perf_device().map(|d| d.id.as_str()), Some("dev-a"));
+        assert_eq!(state.selected_device().map(|d| d.id.as_str()), Some("dev-b"));
+
+        // Explicit cycle switches perf device to B and clears stale buffer from A.
+        let next = state.cycle_perf_device();
+        assert_eq!(next.as_deref(), Some("dev-b"));
+        assert_eq!(state.active_perf_device().map(|d| d.id.as_str()), Some("dev-b"));
+        assert!(state.perf_buffer.is_empty());
+
+        // When selected device B disappears from real snapshot, selected_device() becomes None
+        // and MUST NOT redirect to A.
+        let snap = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "revision": 2,
+                "platform": "macos",
+                "active_sessions": [
+                    {"link_id": 10, "device_id": "dev-a", "device_name": "A", "linked": true, "streaming": true, "work_mode": 1, "live_fps": 0.0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        state.apply_host_snapshot(&snap);
+        assert!(state.selected_device_id.is_none());
+        assert!(state.selected_device().is_none());
+        assert!(state.local_host_selected);
+    }
+
+    #[test]
+    fn mode_switch_reject_restores_last_confirmed_mode() {
+        let mut state = AppState::new(Vec::new());
+        state
+            .devices
+            .push(make_device("dev-a", DeviceLifecycle::Online, 1, 60.0));
+
+        assert!(state.begin_mode_switch("dev-a", 3));
+        let mid = state.devices.iter().find(|d| d.id == "dev-a").unwrap();
+        assert_eq!(mid.work_mode, 1); // Last confirmed preserved while switching!
+        assert_eq!(mid.pending_work_mode, Some(3));
+        assert_eq!(mid.in_flight_status.as_deref(), Some("正在切换模式..."));
+
+        state.reject_mode_switch("dev-a", "目标不支持镜像");
+        let after = state.devices.iter().find(|d| d.id == "dev-a").unwrap();
+        assert_eq!(after.work_mode, 1);
+        assert!(after.pending_work_mode.is_none());
+        assert!(after.in_flight_status.is_none());
+    }
+
+    #[test]
+    fn multi_device_focus_disconnect_isolation() {
+        use deskmate_desktop_core::input_focus::{
+            FocusEligibility, FocusEntryMode, FocusOwner, FocusReleaseReason,
+        };
+
+        let mut state = AppState::new(Vec::new());
+        let mut dev_a = make_device("dev-a", DeviceLifecycle::Online, 5, 0.0);
+        dev_a.link_id = Some(10);
+        dev_a.session_gen = 7;
+        let mut dev_b = make_device("dev-b", DeviceLifecycle::Online, 1, 60.0);
+        dev_b.link_id = Some(20);
+        dev_b.session_gen = 3;
+        state.devices = vec![dev_a, dev_b];
+
+        // B is selected and perf monitor watches B.
+        state.selected_device_id = Some("dev-b".to_string());
+        state.local_host_selected = false;
+        state.set_perf_device(Some("dev-b"));
+
+        // A holds input focus and has an in-memory once-only auth grant.
+        state.input_share_auth.grant_once("dev-a", 7, 1).unwrap();
+        let entered = state
+            .input_focus
+            .enter_remote(
+                FocusEligibility {
+                    device_id: "dev-a".to_string(),
+                    session_gen: 7,
+                    auth_gen: 1,
+                    consent_valid: true,
+                    hid_ready: true,
+                    hotkey_reclaim_available: true,
+                    control_channel_alive: true,
+                    edge_crossing_verified: false,
+                },
+                FocusEntryMode::Hotkey,
+            )
+            .unwrap();
+        assert_eq!(entered.len(), 1);
+        assert_eq!(state.input_focus.active_remote_device(), Some("dev-a"));
+
+        // Trackers for A and B.
+        let mut tracker_a = DeviceReadinessTracker::new();
+        assert!(tracker_a.begin_attempt(1));
+        assert!(tracker_a.on_connected_idle(1, 7, true));
+        state.device_readiness.insert("dev-a".to_string(), tracker_a);
+
+        let mut tracker_b = DeviceReadinessTracker::new();
+        assert!(tracker_b.begin_attempt(1));
+        assert!(tracker_b.on_connected_idle(1, 3, true));
+        state.device_readiness.insert("dev-b".to_string(), tracker_b);
+
+        // Disconnect A via direct cleanup.
+        let effects = state.on_device_disconnected_cleanup("dev-a");
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            FocusTransitionEffect::SendReleaseAll {
+                device_id,
+                session_gen: 7
+            } if device_id == "dev-a"
+        )));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            FocusTransitionEffect::RestoreLocalControl {
+                reason: FocusReleaseReason::DeviceDisconnected
+            }
+        )));
+        assert!(matches!(state.input_focus.owner(), FocusOwner::LocalHost));
+        assert_eq!(state.input_share_auth.once_grants_count(), 0);
+        assert_eq!(
+            state.readiness_of("dev-a").map(DeviceReadinessTracker::phase),
+            Some(ConnectionPhase::CancelledOrDisconnected)
+        );
+
+        // B's selection, perf monitoring, and readiness remain completely undisturbed!
+        assert_eq!(state.selected_device_id.as_deref(), Some("dev-b"));
+        assert!(!state.local_host_selected);
+        assert_eq!(state.perf_device_id.as_deref(), Some("dev-b"));
+        assert_eq!(
+            state.readiness_of("dev-b").map(DeviceReadinessTracker::phase),
+            Some(ConnectionPhase::ConnectedIdle)
+        );
+
+        // Also verify apply_host_snapshot triggers focus cleanup when focused device vanishes.
+        let mut state2 = AppState::new(Vec::new());
+        state2.input_share_auth.grant_once("dev-a", 1, 2).unwrap();
+        let snap1 = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "revision": 1,
+                "platform": "macos",
+                "active_sessions": [
+                    {"link_id": 10, "device_id": "dev-a", "device_name": "A", "linked": true, "streaming": true, "work_mode": 5},
+                    {"link_id": 20, "device_id": "dev-b", "device_name": "B", "linked": true, "streaming": true, "work_mode": 1}
+                ]
+            }"#,
+        )
+        .unwrap();
+        state2.apply_host_snapshot(&snap1);
+        state2.selected_device_id = Some("dev-b".to_string());
+        state2.local_host_selected = false;
+        state2.set_perf_device(Some("dev-b"));
+        state2
+            .input_focus
+            .enter_remote(
+                FocusEligibility {
+                    device_id: "dev-a".to_string(),
+                    session_gen: 1,
+                    auth_gen: 2,
+                    consent_valid: true,
+                    hid_ready: true,
+                    hotkey_reclaim_available: true,
+                    control_channel_alive: true,
+                    edge_crossing_verified: false,
+                },
+                FocusEntryMode::Hotkey,
+            )
+            .unwrap();
+
+        let snap2 = HostStateSnapshot::from_json(
+            r#"{
+                "schema_version": 2,
+                "revision": 2,
+                "platform": "macos",
+                "active_sessions": [
+                    {"link_id": 20, "device_id": "dev-b", "device_name": "B", "linked": true, "streaming": true, "work_mode": 1}
+                ]
+            }"#,
+        )
+        .unwrap();
+        state2.apply_host_snapshot(&snap2);
+        assert!(state2.input_focus.is_local());
+        assert_eq!(state2.input_share_auth.once_grants_count(), 0);
+        assert_eq!(state2.selected_device_id.as_deref(), Some("dev-b"));
+        assert_eq!(state2.perf_device_id.as_deref(), Some("dev-b"));
+    }
+
+    #[test]
+    fn capability_matrix_integration_blocks_rndis_lan_and_legacy_readiness() {
+        use deskmate_desktop_core::capability::{
+            CapabilityState, INPUT_CAP_INPUT_SHARE, INPUT_CAP_READINESS_FEEDBACK,
+        };
+
+        let mut state = AppState::new(Vec::new());
+        let caps = INPUT_CAP_INPUT_SHARE | INPUT_CAP_READINESS_FEEDBACK;
+        let snap = HostStateSnapshot::from_json(&format!(
+            r#"{{
+                "schema_version": 2,
+                "revision": 5,
+                "platform": "macos",
+                "permissions_and_drivers": {{ "screen_permission": true, "input_permission": true }},
+                "active_sessions": [
+                    {{
+                        "link_id": 1,
+                        "device_id": "rndis-dev",
+                        "device_name": "RNDIS Tab",
+                        "platform": "android",
+                        "linked": true,
+                        "streaming": true,
+                        "transport_label": "USB RNDIS",
+                        "transport_kind": "usb_ip",
+                        "is_lan": false,
+                        "peer_protocol_caps": {caps},
+                        "peer_is_legacy": false,
+                        "aoa_hid_verified": true
+                    }},
+                    {{
+                        "link_id": 2,
+                        "device_id": "lan-dev",
+                        "device_name": "LAN Tab",
+                        "platform": "harmonyos",
+                        "linked": true,
+                        "streaming": true,
+                        "is_lan": true,
+                        "transport_kind": "lan",
+                        "peer_protocol_caps": {caps},
+                        "peer_is_legacy": false,
+                        "aoa_hid_verified": true
+                    }},
+                    {{
+                        "link_id": 3,
+                        "device_id": "legacy-dev",
+                        "device_name": "Legacy Tab",
+                        "platform": "android",
+                        "linked": true,
+                        "streaming": true,
+                        "is_lan": false,
+                        "transport_kind": "usb_aoa",
+                        "peer_protocol_caps": 0,
+                        "peer_is_legacy": true,
+                        "aoa_hid_verified": false
+                    }},
+                    {{
+                        "link_id": 4,
+                        "device_id": "unverified-aoa",
+                        "device_name": "AOA Unverified",
+                        "platform": "android",
+                        "linked": true,
+                        "streaming": true,
+                        "is_lan": false,
+                        "transport_kind": "usb_aoa",
+                        "peer_protocol_caps": {caps},
+                        "peer_is_legacy": false,
+                        "aoa_hid_verified": false
+                    }}
+                ]
+            }}"#
+        ))
+        .unwrap();
+
+        state.apply_host_snapshot(&snap);
+
+        assert_ne!(
+            state
+                .capability_of("rndis-dev", FeatureKind::WorkModeInputShare)
+                .map(|a| a.state),
+            Some(CapabilityState::Ready)
+        );
+        assert_eq!(
+            state
+                .capability_of("rndis-dev", FeatureKind::WorkModeInputShare)
+                .map(|a| a.state),
+            Some(CapabilityState::NeedsComponentOrTransport)
+        );
+        assert_ne!(
+            state
+                .capability_of("lan-dev", FeatureKind::WorkModeInputShare)
+                .map(|a| a.state),
+            Some(CapabilityState::Ready)
+        );
+        assert_eq!(
+            state
+                .capability_of("lan-dev", FeatureKind::WorkModeInputShare)
+                .map(|a| a.state),
+            Some(CapabilityState::NeedsComponentOrTransport)
+        );
+        assert_eq!(
+            state
+                .capability_of("legacy-dev", FeatureKind::ReadinessFeedback)
+                .map(|a| a.state),
+            Some(CapabilityState::Unsupported)
+        );
+        // Unverified AOA must honestly stay PendingCheck, never Ready.
+        assert_eq!(
+            state
+                .capability_of("unverified-aoa", FeatureKind::WorkModeInputShare)
+                .map(|a| a.state),
+            Some(CapabilityState::PendingCheck)
+        );
+    }
+
+    #[test]
+    fn on_readiness_receipt_routes_strictly_and_rejects_stale_generations() {
+        use deskmate_desktop_core::readiness::{ReadinessStage, WorkMode};
+
+        let mut state = AppState::new(Vec::new());
+        let mut dev_a = make_device("dev-a", DeviceLifecycle::Online, 1, 0.0);
+        dev_a.session_gen = 10;
+        dev_a.video_stream_id = 100;
+        dev_a.surface_gen = 5;
+        dev_a.ready = false;
+        dev_a.last_seen_label = "正在发送画面".to_string();
+
+        let mut dev_b = make_device("dev-b", DeviceLifecycle::Online, 1, 0.0);
+        dev_b.session_gen = 20;
+        dev_b.video_stream_id = 200;
+        dev_b.surface_gen = 2;
+        dev_b.ready = false;
+        dev_b.last_seen_label = "正在发送画面".to_string();
+
+        state.devices = vec![dev_a, dev_b];
+
+        let mut tracker_a = DeviceReadinessTracker::new();
+        assert!(tracker_a.begin_attempt(1));
+        assert!(tracker_a.on_connected_idle(1, 10, true));
+        assert!(tracker_a.request_work_mode(1, 10, WorkMode::ExtendedDisplay));
+        assert_eq!(
+            tracker_a.on_work_mode_ack(1, 10, WorkMode::ExtendedDisplay, 100, 5),
+            ReceiptOutcome::Applied
+        );
+        state.device_readiness.insert("dev-a".to_string(), tracker_a);
+
+        let mut tracker_b = DeviceReadinessTracker::new();
+        assert!(tracker_b.begin_attempt(2));
+        assert!(tracker_b.on_connected_idle(2, 20, true));
+        assert!(tracker_b.request_work_mode(2, 20, WorkMode::ExtendedDisplay));
+        assert_eq!(
+            tracker_b.on_work_mode_ack(2, 20, WorkMode::ExtendedDisplay, 200, 2),
+            ReceiptOutcome::Applied
+        );
+        state.device_readiness.insert("dev-b".to_string(), tracker_b);
+
+        // Stale surface generation for A must be ignored.
+        assert_eq!(
+            state.on_readiness_receipt(
+                "dev-a",
+                ReadinessReceipt {
+                    attempt_id: 1,
+                    session_gen: 10,
+                    work_mode: WorkMode::ExtendedDisplay,
+                    video_stream_id: 100,
+                    surface_gen: 4,
+                    stage: ReadinessStage::SystemPresented,
+                    detail: None,
+                },
+            ),
+            ReceiptOutcome::IgnoredStale
+        );
+        assert!(!state.devices[0].ready);
+
+        // Receipt with A's identity routed to B must be ignored.
+        assert_eq!(
+            state.on_readiness_receipt(
+                "dev-b",
+                ReadinessReceipt {
+                    attempt_id: 1,
+                    session_gen: 10,
+                    work_mode: WorkMode::ExtendedDisplay,
+                    video_stream_id: 100,
+                    surface_gen: 5,
+                    stage: ReadinessStage::SystemPresented,
+                    detail: None,
+                },
+            ),
+            ReceiptOutcome::IgnoredStale
+        );
+        assert!(!state.devices[1].ready);
+
+        // Matching receipt for A marks ONLY A ready.
+        assert_eq!(
+            state.on_readiness_receipt(
+                "dev-a",
+                ReadinessReceipt {
+                    attempt_id: 1,
+                    session_gen: 10,
+                    work_mode: WorkMode::ExtendedDisplay,
+                    video_stream_id: 100,
+                    surface_gen: 5,
+                    stage: ReadinessStage::SystemPresented,
+                    detail: None,
+                },
+            ),
+            ReceiptOutcome::Applied
+        );
+        assert!(state.devices[0].ready);
+        assert_eq!(state.devices[0].last_seen_label, "画面已就绪");
+        assert!(!state.devices[1].ready);
+        assert_eq!(state.devices[1].last_seen_label, "正在发送画面");
+    }
+
+    #[test]
+    fn settings_open_from_origin_and_return_round_trip() {
+        let mut state = AppState::new(Vec::new());
+        assert_eq!(state.nav_mode, NavMode::Devices);
+        assert!(state.settings_return_origin.is_none());
+
+        // Enter Settings from Add via legacy deep link ("updates").
+        state.nav_mode = NavMode::Add;
+        let (sec, item_id) = state.open_legacy_settings_target("updates");
+        assert_eq!(sec, SettingsSection::General);
+        assert_eq!(item_id, "general.updates");
+        assert_eq!(state.nav_mode, NavMode::Settings);
+        assert_eq!(state.settings_return_origin, Some(NavMode::Add));
+        assert_eq!(state.focused_setting_item_id.as_deref(), Some("general.updates"));
+
+        // Jumping within Settings preserves original origin (Add), not Settings!
+        state.open_settings_from_origin(Some(SettingsSection::Input), Some("input.touch_mode"));
+        assert_eq!(state.settings_return_origin, Some(NavMode::Add));
+        assert_eq!(state.settings_section, SettingsSection::Input);
+        assert_eq!(state.focused_setting_item_id.as_deref(), Some("input.touch_mode"));
+
+        // Returning lands back on Add and clears focus ring & origin.
+        let returned = state.return_from_settings();
+        assert_eq!(returned, NavMode::Add);
+        assert_eq!(state.nav_mode, NavMode::Add);
+        assert!(state.settings_return_origin.is_none());
+        assert!(state.focused_setting_item_id.is_none());
+
+        // Fallback when returning without recorded origin goes to Devices.
+        state.nav_mode = NavMode::Settings;
+        assert_eq!(state.return_from_settings(), NavMode::Devices);
     }
 }

@@ -29,6 +29,8 @@ inline constexpr std::size_t kDefaultVideoFragmentPayload = 32U * 1024U;
 inline constexpr std::size_t kMaxCapabilityItems = 8;
 inline constexpr std::size_t kMaxQueuedInputEvents = 256;
 inline constexpr std::size_t kMaxQueuedTextInputMessages = 64;
+inline constexpr std::size_t kMaxQueuedReadinessMessages = 64;
+inline constexpr std::size_t kMaxQueuedInputShareControlMessages = 64;
 inline constexpr std::size_t kMaxQueuedAudioFrames = 8;
 
 enum class VideoEncoder : std::uint8_t {
@@ -96,6 +98,8 @@ enum class ClientPlatform : std::uint8_t {
 
 inline constexpr std::uint32_t kClientConfigFlagExtendedPrepare = 0x0100U;
 inline constexpr std::uint32_t kClientConfigFlagClipboardSync = 0x0200U;
+inline constexpr std::uint32_t kClientConfigFlagReadinessFeedback = 0x0400U;
+inline constexpr std::uint32_t kClientConfigFlagInputShare = 0x0800U;
 
 [[nodiscard]] inline std::uint32_t encode_client_platform(
     ClientPlatform platform) noexcept {
@@ -110,6 +114,16 @@ inline constexpr std::uint32_t kClientConfigFlagClipboardSync = 0x0200U;
 [[nodiscard]] inline bool client_supports_clipboard_sync(
     std::uint32_t raw) noexcept {
   return (raw & kClientConfigFlagClipboardSync) != 0;
+}
+
+[[nodiscard]] inline bool client_supports_readiness_feedback(
+    std::uint32_t raw) noexcept {
+  return (raw & kClientConfigFlagReadinessFeedback) != 0;
+}
+
+[[nodiscard]] inline bool client_supports_input_share(
+    std::uint32_t raw) noexcept {
+  return (raw & kClientConfigFlagInputShare) != 0;
 }
 
 [[nodiscard]] inline ClientPlatform decode_client_platform(
@@ -404,6 +418,8 @@ struct DeviceSessionConfig {
   SessionLimits limits{};
   DeviceRecoveryConfig recovery{};
   bool supports_clipboard_sync{true};
+  bool supports_readiness_feedback{false};
+  bool supports_input_share{false};
 };
 
 class DeviceBoundary {

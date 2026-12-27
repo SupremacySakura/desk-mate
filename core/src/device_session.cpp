@@ -36,6 +36,12 @@ struct DeviceSession::Impl final : EndpointCore {
     if (config_.supports_clipboard_sync) {
       client_config_flags |= kClientConfigFlagClipboardSync;
     }
+    if (config_.supports_readiness_feedback) {
+      client_config_flags |= kClientConfigFlagReadinessFeedback;
+    }
+    if (config_.supports_input_share) {
+      client_config_flags |= kClientConfigFlagInputShare;
+    }
     queue_control(ControlOpcode::ClientHello, config_.protocol_revision,
                   client_config_flags, capabilities.value(), 0);
   }
@@ -113,6 +119,14 @@ struct DeviceSession::Impl final : EndpointCore {
     }
     if (message.opcode == ControlOpcode::LanTransportFeedback) {
       handle_lan_transport_feedback_impl(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::SessionReadiness) {
+      handle_session_readiness(header, message);
+      return;
+    }
+    if (message.opcode == ControlOpcode::InputShareControl) {
+      handle_input_share_control(header, message);
       return;
     }
     if (message.opcode == ControlOpcode::StreamPrepare) {
@@ -852,8 +866,12 @@ struct DeviceSession::Impl final : EndpointCore {
     if (mode != WorkMode::ExtendedDisplay &&
         mode != WorkMode::KeyboardTrackpad &&
         mode != WorkMode::MirrorDisplay &&
-        mode != WorkMode::DrawingTablet) {
+        mode != WorkMode::DrawingTablet &&
+        mode != WorkMode::InputShare) {
       return SessionCommandStatus::InvalidArgument;
+    }
+    if (mode == WorkMode::InputShare && !input_share_negotiated()) {
+      return SessionCommandStatus::InvalidState;
     }
     const auto body = encode_set_work_mode(SetWorkModeMessage{mode, 0});
     if (!body) {
@@ -980,6 +998,106 @@ struct DeviceSession::Impl final : EndpointCore {
 
   [[nodiscard]] bool clipboard_sync_negotiated() const {
     return config_.supports_clipboard_sync && peer_supports_clipboard_sync();
+  }
+
+  [[nodiscard]] bool peer_supports_readiness_feedback() const {
+    return (host_capabilities_.input_capabilities &
+            kInputCapReadinessFeedback) != 0;
+  }
+
+  [[nodiscard]] bool readiness_feedback_negotiated() const {
+    return config_.supports_readiness_feedback &&
+           peer_supports_readiness_feedback();
+  }
+
+  [[nodiscard]] bool peer_supports_input_share() const {
+    return (host_capabilities_.input_capabilities & kInputCapInputShare) != 0;
+  }
+
+  [[nodiscard]] bool input_share_negotiated() const {
+    return config_.supports_input_share && peer_supports_input_share();
+  }
+
+  void handle_session_readiness(const Header& header,
+                                const ControlMessage& message) {
+    if (header.video_stream_id != 0 || !readiness_feedback_negotiated()) {
+      return;
+    }
+    auto decoded = decode_session_readiness(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (readiness_messages_.size() >= kMaxQueuedReadinessMessages) {
+      readiness_messages_.erase(readiness_messages_.begin());
+    }
+    readiness_messages_.push_back(std::move(decoded.value()));
+  }
+
+  SessionCommandStatus send_session_readiness(
+      const SessionReadinessMessage& message) {
+    if (is_terminal() || !negotiated_stream().has_value() ||
+        !readiness_feedback_negotiated()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::AwaitingFirstIdr &&
+        state() != SessionState::Reconfiguring &&
+        state() != SessionState::Paused) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto encoded = encode_session_readiness(message);
+    if (!encoded) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::SessionReadiness, 0,
+                  negotiated_stream()->config_id, encoded.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<SessionReadinessMessage> take_session_readiness_messages() {
+    return std::exchange(readiness_messages_, {});
+  }
+
+  void handle_input_share_control(const Header& header,
+                                  const ControlMessage& message) {
+    if (header.video_stream_id != 0 || !input_share_negotiated()) {
+      return;
+    }
+    auto decoded = decode_input_share_control(message.body);
+    if (!decoded) {
+      return;
+    }
+    if (input_share_control_messages_.size() >=
+        kMaxQueuedInputShareControlMessages) {
+      input_share_control_messages_.erase(
+          input_share_control_messages_.begin());
+    }
+    input_share_control_messages_.push_back(std::move(decoded.value()));
+  }
+
+  SessionCommandStatus send_input_share_control(
+      const InputShareControlMessage& message) {
+    if (is_terminal() || !negotiated_stream().has_value() ||
+        !input_share_negotiated()) {
+      return SessionCommandStatus::InvalidState;
+    }
+    if (state() != SessionState::Streaming &&
+        state() != SessionState::AwaitingFirstIdr &&
+        state() != SessionState::Reconfiguring &&
+        state() != SessionState::Paused) {
+      return SessionCommandStatus::InvalidState;
+    }
+    const auto encoded = encode_input_share_control(message);
+    if (!encoded) {
+      return SessionCommandStatus::InvalidArgument;
+    }
+    queue_control(ControlOpcode::InputShareControl, 0,
+                  negotiated_stream()->config_id, encoded.value(), 0);
+    return SessionCommandStatus::Ok;
+  }
+
+  std::vector<InputShareControlMessage> take_input_share_control_messages() {
+    return std::exchange(input_share_control_messages_, {});
   }
 
   void handle_clipboard_sync(const ControlMessage& message) {
@@ -1397,6 +1515,8 @@ struct DeviceSession::Impl final : EndpointCore {
   std::uint64_t tablet_target_info_revision_{};
   HostCapabilities host_capabilities_{};
   std::vector<ReceivedTouchBarMessage> received_touch_bar_messages_;
+  std::vector<SessionReadinessMessage> readiness_messages_;
+  std::vector<InputShareControlMessage> input_share_control_messages_;
 };
 
 DeviceSession::DeviceSession(ByteIo& io, MonotonicClock& clock,
@@ -1562,6 +1682,34 @@ DeviceSession::take_lan_transport_feedback_messages() {
 const std::optional<LanTransportFeedbackMessage>&
 DeviceSession::last_lan_transport_feedback() const {
   return impl_->last_lan_transport_feedback();
+}
+bool DeviceSession::peer_supports_readiness_feedback() const {
+  return impl_->peer_supports_readiness_feedback();
+}
+bool DeviceSession::readiness_feedback_negotiated() const {
+  return impl_->readiness_feedback_negotiated();
+}
+bool DeviceSession::peer_supports_input_share() const {
+  return impl_->peer_supports_input_share();
+}
+bool DeviceSession::input_share_negotiated() const {
+  return impl_->input_share_negotiated();
+}
+SessionCommandStatus DeviceSession::send_session_readiness(
+    const SessionReadinessMessage& message) {
+  return impl_->send_session_readiness(message);
+}
+std::vector<SessionReadinessMessage>
+DeviceSession::take_session_readiness_messages() {
+  return impl_->take_session_readiness_messages();
+}
+SessionCommandStatus DeviceSession::send_input_share_control(
+    const InputShareControlMessage& message) {
+  return impl_->send_input_share_control(message);
+}
+std::vector<InputShareControlMessage>
+DeviceSession::take_input_share_control_messages() {
+  return impl_->take_input_share_control_messages();
 }
 WorkMode DeviceSession::work_mode() const { return impl_->work_mode(); }
 HostCapabilities DeviceSession::host_capabilities() const {

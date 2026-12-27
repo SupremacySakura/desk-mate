@@ -55,6 +55,7 @@ unsafe extern "C" fn host_event_trampoline(event: *const DmHostEvent, user_data:
                     encode_ms: ev.perf.encode_ms,
                     rtt_ms: ev.perf.rtt_ms,
                     loss_pct: ev.perf.loss_pct,
+                    ..PerfSample::default()
                 };
                 let _ = ctx.tx.try_send(HostBackendEvent::PerfSample(sample));
             }

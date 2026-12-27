@@ -86,6 +86,14 @@ bash apps/common/tests/run_platform_tests.sh
 
 其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码及主机确定性 `serialNumber`/`description` 格式化，`windows-contract-tests` 验证 `SendInput` 状态机（主键归属、拖拽、取消）、`TrackpadEngine` 物理触控/手势/120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`、虚拟屏匹配与物理屏模式修改保护、BT.709 Limited BGRA→NV12 转换、DisplayConfig 增量路径激活/复制拆分规划器（不主动激活未启用的物理显示器），`clipboardSyncEnabled` 配置持久化与 `ClipboardLoopGuard` / `SessionLink` 剪贴板防回环同步，以及 `WindowSnapback` 拔插窗口记忆归位规划与持久化，`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
 
+## v2.5.0 工作模式与能力边界
+
+工作台与文档统一使用 5 种工作模式名称：**扩展副屏**、**镜像主屏**、**键鼠共享**、**键盘与触控板**、**数位板**（**Vibe Coding** 为「键盘与触控板」内的布局，非第六模式）。
+
+- **键鼠共享（有线 USB AOA 2.0 HID）**：受逐组合真机验证（H0–H4）与独立授权门禁保护；`Windows × Android` 与 `Windows × HarmonyOS NEXT` 两个组合当前均为 **待真机**，尚未全局开放。
+- **范围边界**：无线/蓝牙 HID 本版仅完成可行性预研（v2.5.0 不支持）；未立项的通用文件互传、图片剪贴板、单应用投屏、工作空间预设与电脑输入法桥接均不支持。
+- **已落地 v2.5.0 增强**：六组设置（通用 / 连接 / 显示 / 输入 / 音频与协同 / 系统与诊断）与单项搜索（兼容旧称与技术词直达、返回来源页）；白名单本地脱敏诊断报告（预览即导出，无自动上传）；智能空闲阶梯补帧、5 档性能偏好 + 自定义与 7 类分阶段归因；全局默认与单设备偏好分离（无损迁移与回滚）；官方下载码与本地配对码双二维码分离。
+
 ## 传输与媒体架构
 
 - **USB AOA 发现与传输**：非阻塞后台发现与热插拔重连，持续扫描 `18d1:2d00..2d05` 并自动将 `12d1:5000`（HDC）或复合接口切换为 AOA（握手基于系统 `MachineGuid` 与主机名透传确定性 `serialNumber` `dm:v1:windows:<hash16>` 与 `description` `DeskMate · <主机名>`）；候选与 UsbDk 回退前会先按设备级/接口级描述符排除蓝牙与无线控制器（如共享 `0E8D` VID 的 MediaTek RZ616 `0E8D:0616` 及 `0xE0/0x01/0x01` 等接口，保留 `0xE0/0x01/0x03` RNDIS 共享网络），缺少配置描述符仅凭 VID 入选的设备禁止自动 UsbDk 接管并在打开前二次核对目标描述符；目标匹配先收集全部候选再决策（唯一完整物理端口优先，跨后端回退前拦截所有已知端口冲突，仅保留跨后端唯一端口后缀匹配）；WinUSB 与 UsbDk 切换成功走统一状态机（使用可重复读取的单调时钟，入口判冷却、同步 USB I/O 完成时刻起算完整 8 s post-START 保护与失败退避，兼容序列号由缺失变为可读，不阻塞已进入 AOA 的配件，同端口换机不继承旧保护）；退避键按 `VID:PID + 可靠序列号/端口` 区分同端口换机与同设备地址变化，并按到期/宽限自动淘汰陈旧缓存。视频分片固定 **12 KiB 载荷**（32 B 头 + 12 KiB < 16 KiB 读缓冲）；Bulk IN 独立读线程，退出仅 `release_interface` + `close`。流式期间支持 `SetWorkMode (0x0C)` 热切换「扩展副屏」与「键盘与触控板」模式，切入键鼠模式时暂停采集推流并保持 USB 链路与虚拟屏在线。

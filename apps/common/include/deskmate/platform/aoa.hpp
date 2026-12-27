@@ -19,6 +19,16 @@ inline constexpr std::uint8_t kAoaGetProtocol = 51;
 inline constexpr std::uint8_t kAoaSendString = 52;
 inline constexpr std::uint8_t kAoaStart = 53;
 
+// AOA 2.0 HID control requests (requires protocol version >= 2).
+inline constexpr std::uint8_t kAoaRegisterHid = 54;
+inline constexpr std::uint8_t kAoaUnregisterHid = 55;
+inline constexpr std::uint8_t kAoaSetHidReportDesc = 56;
+inline constexpr std::uint8_t kAoaSendHidEvent = 57;
+inline constexpr std::uint16_t kAoaMinHidProtocolVersion = 2;
+
+[[nodiscard]] bool is_aoa_hid_protocol_supported(
+    std::uint16_t protocol_version) noexcept;
+
 [[nodiscard]] bool is_aoa_accessory(std::uint16_t vendor_id,
                                     std::uint16_t product_id) noexcept;
 [[nodiscard]] bool is_aoa_hdc_candidate(std::uint16_t vendor_id,

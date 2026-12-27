@@ -1,7 +1,8 @@
-use deskmate_app::{AppState, PerfSample, StabilityLevel};
-use deskmate_ui_kit::{
-    expand_collapse_icon, glyph, mono_font_family, pin_icon, Palette, Radii,
+use deskmate_app::{
+    AppState, AttributionContext, AttributionDiagnosis, AttributionKind, PerfAttributionTracker,
+    PerfSample, StabilityLevel,
 };
+use deskmate_ui_kit::{expand_collapse_icon, glyph, mono_font_family, pin_icon, Palette, Radii};
 use gpui::{
     canvas, div, ease_out_quint, fill, point, prelude::*, px, quad, size, Animation,
     AnimationExt, App, BorderStyle, Bounds, Context, Entity, Font, FontWeight, MouseButton,
@@ -19,11 +20,11 @@ pub struct PerfPanelCallbacks {
     pub on_toggle_pin: PanelActionCallback,
 }
 
-/// 1:1 `PerformanceMonitorPanel` from `PerformanceMonitorPanel.swift`:
+/// Floating `PerformanceMonitorPanel` matching Quiet Squircle metrics:
 /// - Mini pill: `248 × 40` (r14)
-/// - Standard card: `316 × 236` (r16)
-/// - Details expanded card: `316 × 316` (r16)
-/// - 1.0s rolling sampling interval (60 points = 60s window), avoiding 60Hz global redraws.
+/// - Standard card: `316 × 236` (r16) — consumer status, spec, FPS, link RTT & attribution banner
+/// - Details expanded card: `316 × 316` (r16) — independent stages, active/static P95/P99,
+///   bitrate/queue breakdown & evidence-based attribution
 ///
 /// Whole blank card drags via `window.start_window_move()`; buttons stop propagation.
 pub struct FloatingPerfPanel {
@@ -47,8 +48,8 @@ impl FloatingPerfPanel {
                 .await;
             let ok = cx.update(|_window, cx| {
                 state_tick.update(cx, |s, cx| {
-                    // Only synthesize demo jitter when running without a real backend engine.
-                    if !s.perf_real_mode {
+                    // Only synthesize demo jitter when explicitly in mock-demo mode.
+                    if s.is_mock_demo_mode() {
                         s.perf_buffer.push_synthetic();
                         cx.notify();
                     }
@@ -69,6 +70,29 @@ impl FloatingPerfPanel {
     }
 }
 
+fn fmt_opt_fps(opt: Option<f32>) -> String {
+    opt.map(|v| format!("{v:.0}"))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn build_attribution_context(state: &AppState, active_id: Option<&str>) -> AttributionContext {
+    let online = state.online_devices();
+    let mut active_video_session_count = 0_usize;
+    let mut competing_sessions = Vec::new();
+    for dev in online {
+        if !matches!(dev.work_mode, 2 | 4 | 5) && dev.video_enabled {
+            active_video_session_count += 1;
+            if Some(dev.id.as_str()) != active_id {
+                competing_sessions.push(dev.name.clone());
+            }
+        }
+    }
+    AttributionContext {
+        active_video_session_count,
+        competing_sessions,
+    }
+}
+
 impl Render for FloatingPerfPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx);
@@ -79,24 +103,59 @@ impl Render for FloatingPerfPanel {
         let online = s.online_devices();
         let active = s.active_perf_device();
         let connected = active.is_some();
+        let is_non_video_mode = active.is_some_and(|d| matches!(d.work_mode, 2 | 4 | 5));
         let device_name = active
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "未连接设备".to_string());
+        let active_spec = active
+            .map(|d| d.resolution.trim().to_string())
+            .filter(|r| !r.is_empty());
         let is_lan = active.is_some_and(|d| d.transport.is_lan());
         let multi_label = if online.len() > 1 {
-            Some(format!(
-                "{}/{}",
-                (s.perf_device_index % online.len()) + 1,
-                online.len()
-            ))
+            let idx = active
+                .and_then(|a| online.iter().position(|d| d.id == a.id))
+                .unwrap_or(0);
+            Some(format!("{}/{}", idx + 1, online.len()))
         } else {
             None
         };
 
-        let stability = s.perf_buffer.evaluate_stability(connected);
-        let summary = s.perf_buffer.summary();
-        let samples: Vec<PerfSample> = s.perf_buffer.samples().iter().copied().collect();
-        let scale_max = s.perf_buffer.fps_scale_max(60);
+        // Guard against showing samples belonging to another device.
+        let buffer_matches_active = match (active, s.perf_buffer.active_stream_identity()) {
+            (Some(dev), Some((buf_dev, _, _))) => buf_dev == dev.id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        let stability = if buffer_matches_active {
+            s.perf_buffer.evaluate_stability(connected)
+        } else {
+            StabilityLevel::Offline
+        };
+        let summary = if buffer_matches_active {
+            s.perf_buffer.summary()
+        } else {
+            Default::default()
+        };
+        let has_samples = buffer_matches_active && summary.has_samples && !is_non_video_mode;
+        let samples: Vec<PerfSample> = if !buffer_matches_active || is_non_video_mode {
+            Vec::new()
+        } else {
+            s.perf_buffer.samples().iter().cloned().collect()
+        };
+        let scale_max = if buffer_matches_active {
+            s.perf_buffer
+                .fps_scale_max(summary.latest_target_hz.unwrap_or(60))
+        } else {
+            60.0
+        };
+
+        let attribution: Option<AttributionDiagnosis> = if has_samples {
+            let ctx = build_attribution_context(s, active.map(|d| d.id.as_str()));
+            PerfAttributionTracker::evaluate_window(s.perf_buffer.samples(), &ctx)
+        } else {
+            None
+        };
 
         let stability_color = match stability {
             StabilityLevel::Excellent => p.success,
@@ -117,23 +176,60 @@ impl Render for FloatingPerfPanel {
         let on_toggle_pin = self.callbacks.on_toggle_pin.clone();
         let st_cycle = self.state.clone();
         let hover_bg = p.hover;
-
         let reduced_motion = s.reduced_motion;
+
+        // Honest FPS readout: prefer real receive FPS, else send FPS, else overall FPS.
+        let (primary_fps_text, primary_fps_label) = if !has_samples {
+            ("—".to_string(), "接收/发送 FPS")
+        } else if let Some(recv) = summary.latest_receive_fps {
+            (format!("{recv:.0}"), "接收 FPS")
+        } else if let Some(send) = summary.latest_send_fps {
+            (format!("{send:.0}"), "发送 FPS")
+        } else {
+            (format!("{:.0}", summary.latest_fps), "采样 FPS")
+        };
+
+        // Honest link RTT readout — NEVER labeled "显示延迟"!
+        let (rtt_tile, rtt_label) = if !connected {
+            ("—".to_string(), "链路 RTT")
+        } else if !is_lan {
+            ("USB".to_string(), "链路 RTT (USB)")
+        } else {
+            let val = summary
+                .latest_rtt_ms_opt
+                .map(|v| format!("{v:.1} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            (val, "链路 RTT (LAN)")
+        };
+
         if mini {
             let rtt_text = if connected && is_lan {
-                format!("{:.1}ms", summary.latest_rtt_ms)
+                summary
+                    .latest_rtt_ms_opt
+                    .map(|v| format!("LAN {v:.1}ms"))
+                    .unwrap_or_else(|| "LAN —".to_string())
+            } else if connected {
+                "USB".to_string()
             } else {
-                "--".to_string()
+                "离线".to_string()
             };
-            let chan = if connected {
-                if is_lan { "LAN" } else { "USB" }
-            } else {
-                "离线"
-            };
-            let label = if connected {
-                format!("{:.0} FPS · {} · {}", summary.latest_fps, rtt_text, chan)
-            } else {
+            let label = if !connected {
                 "离线 · 待连接".to_string()
+            } else if is_non_video_mode {
+                format!("无视频模式 · {rtt_text}")
+            } else if !has_samples {
+                format!("暂无数据 · {rtt_text}")
+            } else if attribution
+                .as_ref()
+                .is_some_and(|a| a.kind == AttributionKind::StaticScreenThrottling)
+            {
+                format!("静止节能 · {:.0} FPS · {rtt_text}", summary.latest_fps)
+            } else {
+                let shown_fps = summary
+                    .latest_receive_fps
+                    .or(summary.latest_send_fps)
+                    .unwrap_or(summary.latest_fps);
+                format!("{shown_fps:.0} FPS · {rtt_text}")
             };
 
             let mini_el = div()
@@ -208,13 +304,6 @@ impl Render for FloatingPerfPanel {
         }
 
         // Standard (316×236) / Details Expanded (316×316) card
-        let rtt_tile = if !connected {
-            "--".to_string()
-        } else if !is_lan {
-            "USB".to_string()
-        } else {
-            format!("{:.1} ms", summary.latest_rtt_ms)
-        };
         let channel_label = if !connected {
             "未连接"
         } else if is_lan {
@@ -222,14 +311,67 @@ impl Render for FloatingPerfPanel {
         } else {
             "USB 有线"
         };
-        let summary_text = if !connected {
+        let loss_text = if !connected {
             "等待接入".to_string()
+        } else if is_non_video_mode {
+            "无视频模式".to_string()
+        } else if !has_samples {
+            "暂无数据".to_string()
+        } else if let Some(eff_loss) = summary.latest_effective_loss_pct {
+            format!("丢包 {eff_loss:.1}%")
         } else if is_lan {
-            format!("丢包 {:.1}%", summary.latest_loss_pct)
+            "丢包 —".to_string()
         } else {
-            "有线直连".to_string()
+            active_spec
+                .clone()
+                .unwrap_or_else(|| "有线直连".to_string())
         };
 
+        let bitrate_value = if has_samples {
+            if let Some(wire) = summary.latest_wire_bitrate_mbps {
+                format!("{wire:.1} M")
+            } else if let Some(src) = summary.latest_source_bitrate_mbps {
+                format!("{src:.1} M")
+            } else if summary.latest_bitrate_mbps > 0.0 {
+                format!("{:.1} M", summary.latest_bitrate_mbps)
+            } else {
+                "—".to_string()
+            }
+        } else {
+            "—".to_string()
+        };
+        let bitrate_label = if has_samples && summary.latest_wire_bitrate_mbps.is_some() {
+            if summary.latest_wire_includes_fec {
+                "传输(含FEC)"
+            } else {
+                "传输码率"
+            }
+        } else {
+            "源视频码率"
+        };
+
+        // Attribution banner (consumer view: neutral/success for static throttling!)
+        let (banner_icon, banner_text, banner_color, banner_bg) = if !connected {
+            ("info", "等待设备连接".to_string(), p.text3, p.well)
+        } else if is_non_video_mode {
+            ("info", "当前为无视频模式".to_string(), p.text2, p.well)
+        } else if !has_samples {
+            ("info", "暂无数据".to_string(), p.text3, p.well)
+        } else if let Some(ref diag) = attribution {
+            if diag.is_healthy_normal {
+                ("check", diag.headline.clone(), p.success_text, p.well)
+            } else if diag.kind == AttributionKind::InsufficientOrConflictingEvidence {
+                ("info", diag.headline.clone(), p.text2, p.well)
+            } else {
+                ("warning", diag.headline.clone(), p.warning, p.well)
+            }
+        } else if let Some(spec) = active_spec.as_deref() {
+            ("check", format!("链路正常 · {spec}"), p.success_text, p.well)
+        } else {
+            ("check", "链路状态正常".to_string(), p.success_text, p.well)
+        };
+
+        let spark_h = 70.0_f32;
         let expanded_el = div()
             .id("perf-expanded-root")
             .size_full()
@@ -266,8 +408,7 @@ impl Render for FloatingPerfPanel {
                                     .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
                                         cx.stop_propagation();
                                         st_cycle.update(cx, |s, cx| {
-                                            s.perf_device_index =
-                                                s.perf_device_index.wrapping_add(1);
+                                            let _ = s.cycle_perf_device();
                                             cx.notify();
                                         });
                                     })
@@ -380,54 +521,95 @@ impl Render for FloatingPerfPanel {
             )
             // Hairline divider
             .child(div().w_full().h(px(1.0)).bg(p.line))
-            // 3 Metric Tiles (left-aligned, 15px Bold Mono + 9.5px Medium)
+            // 3 Metric Tiles (honest labels: FPS, 链路 RTT, bitrate)
             .child(
                 div()
                     .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(8.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
                     .flex()
                     .gap(px(8.0))
                     .child(metric_tile(
                         &p,
-                        if connected {
-                            format!("{:.0}", summary.latest_fps)
-                        } else {
-                            "--".to_string()
-                        },
-                        "FPS",
-                        if connected { p.accent_deep } else { p.text3 },
+                        primary_fps_text,
+                        primary_fps_label,
+                        if has_samples { p.accent_deep } else { p.text3 },
                     ))
                     .child(metric_tile(
                         &p,
                         rtt_tile,
-                        "RTT 延迟",
+                        rtt_label,
                         if connected { p.text } else { p.text3 },
                     ))
                     .child(metric_tile(
                         &p,
-                        if connected {
-                            format!("{:.1} M", summary.latest_bitrate_mbps)
-                        } else {
-                            "--".to_string()
-                        },
-                        "实时码率",
-                        if connected { p.success_text } else { p.text3 },
+                        bitrate_value,
+                        bitrate_label,
+                        if has_samples { p.success_text } else { p.text3 },
                     )),
+            )
+            // Concise attribution hint banner
+            .child(
+                div()
+                    .mx(px(12.0))
+                    .mb(px(6.0))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(Radii::CONTROL)
+                    .bg(banner_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(glyph(banner_icon, px(11.0), banner_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(banner_color)
+                            .whitespace_nowrap()
+                            .child(banner_text),
+                    ),
             )
             // 60s Rolling FPS Sparkline Well
             .child(
                 div()
                     .mx(px(12.0))
-                    .mb(px(if details { 8.0 } else { 12.0 }))
+                    .mb(px(if details { 6.0 } else { 10.0 }))
                     .px(px(9.0))
-                    .py(px(7.0))
+                    .py(px(6.0))
                     .rounded(Radii::CONTROL)
                     .bg(p.well)
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .child(render_fps_sparkline(&p, samples, scale_max))
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(spark_h))
+                            .child(render_fps_sparkline(&p, samples, scale_max, spark_h))
+                            .when(is_non_video_mode || (connected && !has_samples), |w| {
+                                w.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text3)
+                                        .child(if is_non_video_mode {
+                                            "无视频模式"
+                                        } else {
+                                            "暂无数据"
+                                        }),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -436,7 +618,7 @@ impl Render for FloatingPerfPanel {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text2)
                                     .whitespace_nowrap()
@@ -445,11 +627,13 @@ impl Render for FloatingPerfPanel {
                             .child(div().flex_1())
                             .child(
                                 div()
+                                    .max_w(px(150.0))
+                                    .truncate()
                                     .font_family(mono_font_family())
-                                    .text_size(px(9.5))
+                                    .text_size(px(9.0))
                                     .text_color(p.text3)
                                     .whitespace_nowrap()
-                                    .child(summary_text),
+                                    .child(loss_text),
                             )
                             .child(
                                 div()
@@ -468,7 +652,7 @@ impl Render for FloatingPerfPanel {
                                     })
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
+                                            .text_size(px(9.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text2)
                                             .child(if details { "收起" } else { "详情" }),
@@ -485,45 +669,121 @@ impl Render for FloatingPerfPanel {
                             ),
                     ),
             )
-            // Expandable pipeline details drawer
+            // Expandable pro pipeline details drawer
             .when(details, |card| {
+                // Row 1: Independent per-stage counts — explicit "提交" when only commit exists!
+                let stage_text = if !connected {
+                    "—".to_string()
+                } else if is_non_video_mode {
+                    "无视频模式".to_string()
+                } else if !has_samples {
+                    "暂无数据".to_string()
+                } else {
+                    let cap_part = match (
+                        summary.latest_capture_new_fps,
+                        summary.latest_capture_idle_repeat_fps,
+                    ) {
+                        (Some(n), Some(r)) => format!("{n:.0}/{r:.0}"),
+                        (Some(n), None) => format!("{n:.0}/—"),
+                        (None, Some(r)) => format!("—/{r:.0}"),
+                        (None, None) => fmt_opt_fps(summary.latest_capture_fps),
+                    };
+                    let (out_lbl, out_val) = match summary.presentation_stage_fps() {
+                        Some((lbl, fps)) => (lbl, format!("{fps:.0}")),
+                        None => ("提交", "—".to_string()),
+                    };
+                    format!(
+                        "采{cap_part} 编{} 发{} 收{} 解{} {out_lbl}{out_val}",
+                        fmt_opt_fps(summary.latest_encode_fps),
+                        fmt_opt_fps(summary.latest_send_fps),
+                        fmt_opt_fps(summary.latest_receive_fps),
+                        fmt_opt_fps(summary.latest_decode_fps),
+                    )
+                };
+
+                // Row 2: Active frame-interval P95/P99 + sample count
+                let interval_text = if !has_samples {
+                    "—".to_string()
+                } else {
+                    let fi = summary.frame_intervals;
+                    let fmt_pair = |p95: Option<f32>, p99: Option<f32>| match (p95, p99) {
+                        (Some(a), Some(b)) => format!("{a:.1}/{b:.1}ms"),
+                        _ => "—".to_string(),
+                    };
+                    format!(
+                        "活 {} · 静 {} · n={}",
+                        fmt_pair(fi.active_p95_ms, fi.active_p99_ms),
+                        fmt_pair(fi.static_p95_ms, fi.static_p99_ms),
+                        summary.sample_count
+                    )
+                };
+
+                // Row 3: Queue depth/wait & bitrate breakdown
+                let queue_bitrate_text = if !has_samples {
+                    "—".to_string()
+                } else {
+                    let qd = summary
+                        .latest_send_queue_depth
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "—".to_string());
+                    let qw = summary
+                        .latest_send_queue_wait_ms
+                        .map(|w| format!("{w:.1}ms"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let cap_txt = summary
+                        .latest_user_bitrate_cap_mbps
+                        .map(|v| format!("上{v:.0}"))
+                        .unwrap_or_else(|| "上—".to_string());
+                    let fec_tag = if summary.latest_wire_bitrate_mbps.is_some()
+                        && summary.latest_wire_includes_fec
+                    {
+                        "(含FEC)"
+                    } else {
+                        ""
+                    };
+                    let wire_txt = summary
+                        .latest_wire_bitrate_mbps
+                        .map(|v| format!("传{v:.1}{fec_tag}"))
+                        .unwrap_or_else(|| "传—".to_string());
+                    format!("队{qd}/{qw} · {cap_txt} {wire_txt}")
+                };
+
+                // Row 4: Attribution evidence summary
+                let (diag_text, diag_color) = if !connected {
+                    ("未连接".to_string(), p.text3)
+                } else if is_non_video_mode {
+                    ("无视频模式".to_string(), p.text2)
+                } else if !has_samples {
+                    ("暂无数据".to_string(), p.text3)
+                } else if let Some(ref diag) = attribution {
+                    let col = if diag.is_healthy_normal {
+                        p.success_text
+                    } else if diag.kind == AttributionKind::InsufficientOrConflictingEvidence {
+                        p.text2
+                    } else {
+                        p.warning
+                    };
+                    (diag.evidence_summary.clone(), col)
+                } else {
+                    ("链路无异常".to_string(), p.success_text)
+                };
+
                 card.child(
                     div()
                         .mx(px(12.0))
-                        .mb(px(12.0))
-                        .py(px(3.0))
+                        .mb(px(8.0))
+                        .py(px(2.0))
                         .rounded(Radii::CONTROL)
                         .bg(p.well)
                         .flex()
                         .flex_col()
-                        .child(detail_row(
-                            &p,
-                            "全链路",
-                            format!(
-                                "采 {:.0} · 编 {:.0}({:.1}ms) · 发 {:.0}",
-                                summary.latest_fps,
-                                summary.latest_fps,
-                                summary.latest_encode_ms,
-                                summary.latest_fps
-                            ),
-                            p.text,
-                        ))
+                        .child(detail_row(&p, "阶段", stage_text, p.text))
                         .child(div().mx(px(8.0)).h(px(1.0)).bg(p.line))
-                        .child(detail_row(
-                            &p,
-                            "规格",
-                            active
-                                .map(|d| d.resolution.clone())
-                                .unwrap_or_else(|| "--".to_string()),
-                            p.text2,
-                        ))
+                        .child(detail_row(&p, "帧隔", interval_text, p.text2))
                         .child(div().mx(px(8.0)).h(px(1.0)).bg(p.line))
-                        .child(detail_row(
-                            &p,
-                            "异常",
-                            "链路无异常".to_string(),
-                            p.success_text,
-                        )),
+                        .child(detail_row(&p, "积压", queue_bitrate_text, p.text2))
+                        .child(div().mx(px(8.0)).h(px(1.0)).bg(p.line))
+                        .child(detail_row(&p, "归因", diag_text, diag_color)),
                 )
             });
 
@@ -546,7 +806,7 @@ impl Render for FloatingPerfPanel {
     }
 }
 
-/// 1:1 `metricTile` from `PerformanceMonitorPanel.swift:808-827` (left-aligned).
+/// Compact left-aligned metric tile matching Quiet Squircle palette.
 fn metric_tile(
     p: &Palette,
     value: String,
@@ -555,8 +815,8 @@ fn metric_tile(
 ) -> impl IntoElement {
     div()
         .flex_1()
-        .px(px(9.0))
-        .py(px(7.0))
+        .px(px(8.0))
+        .py(px(6.0))
         .rounded(Radii::CONTROL)
         .bg(p.well)
         .flex()
@@ -566,7 +826,7 @@ fn metric_tile(
         .child(
             div()
                 .font_family(mono_font_family())
-                .text_size(px(15.0))
+                .text_size(px(14.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(val_color)
                 .whitespace_nowrap()
@@ -574,7 +834,7 @@ fn metric_tile(
         )
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(9.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text3)
                 .whitespace_nowrap()
@@ -582,18 +842,20 @@ fn metric_tile(
         )
 }
 
-/// 1:1 `FpsSparklineView` from `PerformanceMonitorPanel.swift:835-922`:
-/// - 24px right Y-axis column with `60/30/0` (or `120/60/0`) 8.5px monospace labels
-/// - dashed `[3, 3]` top & mid grid lines, solid bottom baseline
-/// - `0.16` area fill + `1.8px` accent stroke
-fn render_fps_sparkline(p: &Palette, samples: Vec<PerfSample>, scale_max: f32) -> impl IntoElement {
+/// Rolling FPS sparkline with right Y-axis labels, dashed gridlines, area fill & stroke.
+fn render_fps_sparkline(
+    p: &Palette,
+    samples: Vec<PerfSample>,
+    scale_max: f32,
+    height: f32,
+) -> impl IntoElement {
     let grid_line = p.line;
     let tick_color = p.text3;
     let accent = p.accent;
     let mut area_fill = p.accent;
     area_fill.a = 0.16;
 
-    div().w_full().h(px(92.0)).overflow_hidden().child(
+    div().w_full().h(px(height)).overflow_hidden().child(
         canvas(
             |b, _, _| b,
             move |bounds, _, window, cx| {
@@ -601,8 +863,8 @@ fn render_fps_sparkline(p: &Palette, samples: Vec<PerfSample>, scale_max: f32) -
                 let h = f32::from(bounds.size.height);
                 let axis_w = 24.0_f32;
                 let plot_w = (w - axis_w).max(10.0);
-                let top_pad = 6.0_f32;
-                let bot_pad = 6.0_f32;
+                let top_pad = 5.0_f32;
+                let bot_pad = 5.0_f32;
                 let plot_h = (h - top_pad - bot_pad).max(10.0);
 
                 let top_tick = scale_max.round() as i32;
@@ -640,7 +902,6 @@ fn render_fps_sparkline(p: &Palette, samples: Vec<PerfSample>, scale_max: f32) -
                         ));
                     }
 
-                    // Draw Y-axis tick label right-aligned inside the 24px gutter
                     let run = TextRun {
                         len: label.len(),
                         font: mono_font.clone(),
@@ -732,15 +993,16 @@ fn detail_row(
     value_color: gpui::Hsla,
 ) -> impl IntoElement {
     div()
-        .h(px(22.0))
-        .px(px(9.0))
+        .h(px(19.0))
+        .px(px(8.0))
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .child(
             div()
-                .w(px(36.0))
-                .text_size(px(9.5))
+                .flex_shrink_0()
+                .w(px(28.0))
+                .text_size(px(9.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text3)
                 .child(label),
@@ -748,8 +1010,10 @@ fn detail_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
+                .truncate()
                 .font_family(mono_font_family())
-                .text_size(px(9.5))
+                .text_size(px(8.5))
                 .text_color(value_color)
                 .whitespace_nowrap()
                 .overflow_hidden()

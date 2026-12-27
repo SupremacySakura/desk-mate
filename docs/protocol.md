@@ -253,7 +253,10 @@ Session Nonce 与 Stream Epoch 的视频，并在首个 keyframe 前忽略 P 帧
 `SET_COLOR_PROFILE=0x1A`（色彩空间与 10-bit / HDR10 动态范围配置同步，4 字节定长小端载荷）、
 `LAN_VIDEO_CONFIG=0x1B`（局域网 UDP 视频/音频通道协商；`flags` 含 `kLanVideoConfigFlagMultiBlockUdp = 0x04` 与 `kLanVideoConfigFlagUdpAudio = 0x08`，详见下文与 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
 `LAN_TRANSPORT_FEEDBACK=0x1C`（28 字节局域网丢包/抖动/FEC 恢复反馈，详见 [lan-protocol-v2.md](./lan-protocol-v2.md)）、
-`TEXT_INPUT=0x1D`（UTF-8 短文本 / Prompt 宏注入，4 字节定长头 + UTF-8 载荷，上限 `4000 B`，详见下文）。
+`TEXT_INPUT=0x1D`（UTF-8 短文本 / Prompt 宏注入，4 字节定长头 + UTF-8 载荷，上限 `4000 B`，详见下文）、
+`SESSION_READINESS=0x1E`（v2.5.0 会话就绪阶段反馈，18 字节定长小端载荷，双向，见下文）、
+`INPUT_SHARE_CONTROL=0x1F`（v2.5.0 键鼠共享授权/焦点/租约/急停控制，13 字节小端头 + `u8` 长度 `host_identity_hash`，双向，见下文）。
+`0x0F` 继续保留用于核心流控制，本版未占用。
 `CLIENT_HELLO` 与 `STREAM_PREPARE` 必须携带非零 `proto_rev`；单调递增检查属于
 Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的修订。
 `CLIENT_HELLO` 的 `config_id` 低 8 位（`config_id & 0xFFU`，高 24 位保留为 `0`）用于携带可选的客户端系统平台标识 `ClientPlatform`，由 `HostSession::peer_platform()` 在收到 `CLIENT_HELLO` 后通过 `decode_client_platform(config_id)` 解析暴露（未定义值统一解码为 `Unknown`）：
@@ -266,7 +269,7 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | `3` | `MacOS` | macOS 客户端（预留） |
 | `4` | `Windows` | Windows 客户端（预留） |
 
-旧版客户端在 `CLIENT_HELLO` 中固定发送 `config_id = 0`，旧版主控端亦不校验 `CLIENT_HELLO.config_id`，因此该扩展在不改动 32 字节包头与 `proto_rev` 的前提下保持 100% 双向向后兼容。`CLIENT_HELLO.config_id` 高位同时承载可选客户端能力位：`kClientConfigFlagExtendedPrepare = 0x0100`（支持 13 字节扩展 `STREAM_PREPARE`）与 `kClientConfigFlagClipboardSync = 0x0200`（支持 `0x18 CLIPBOARD_SYNC` 双向纯文本同步）。
+旧版客户端在 `CLIENT_HELLO` 中固定发送 `config_id = 0`，旧版主控端亦不校验 `CLIENT_HELLO.config_id`，因此该扩展在不改动 32 字节包头与 `proto_rev` 的前提下保持 100% 双向向后兼容。`CLIENT_HELLO.config_id` 高位同时承载可选客户端能力位：`kClientConfigFlagExtendedPrepare = 0x0100U`（支持 13 字节扩展 `STREAM_PREPARE`）、`kClientConfigFlagClipboardSync = 0x0200U`（支持 `0x18 CLIPBOARD_SYNC` 双向纯文本同步）、`kClientConfigFlagReadinessFeedback = 0x0400U`（支持 `0x1E SESSION_READINESS` 阶段就绪反馈）与 `kClientConfigFlagInputShare = 0x0800U`（支持 `0x1F INPUT_SHARE_CONTROL` 与键鼠共享能力协商）。对应的解析辅助函数为 `client_supports_extended_prepare()`、`client_supports_clipboard_sync()`、`client_supports_readiness_feedback()` 与 `client_supports_input_share()`。
 
 ### Session 控制 body
 
@@ -297,16 +300,16 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 | 7 | `refresh_hz`，LE `uint16` |
 | 9 | `host_os`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=MacOS`、`2=Windows` |
 | 10 | `trackpad_backend`（仅 13B 扩展），`uint8`：`0=Unknown`、`1=NativeVirtualHID`、`2=QuartzCompatible`、`3=SimulatedPhysics` |
-| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 麦克风上行（`kInputCapMicUplink`，支持 USB / 私有局域网）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`）、`bit13` (`0x2000`) UTF-8 文本注入能力（`kInputCapTextInput`） |
+| 11 | `input_capabilities`（仅 13B 扩展），LE `uint16`：`bit0` 标准 HID 键盘、`bit1` Consumer 多媒体键、`bit2` 独立触控板表面、`bit3` Touch Bar 控制协议（`0x10..0x17`，详见 `docs/touch-bar-design.md`）、`bit4` (`0x0010`) 镜像主屏模式（`MirrorDisplay`）、`bit5` (`0x0020`) 实时画质与码率控制（`SetStreamQuality`）、`bit6` (`0x0040`) 手写笔与数位板模式（`kInputCapStylusPen`）、`bit7` (`0x0080`) 跨端纯文本剪贴板同步（`kInputCapClipboardSync`）、`bit8` (`0x0100`) 画布原生触控手势透传（`kInputCapCanvasNativeTouch`）、`bit9` (`0x0200`) 8-bit / Display P3 色彩配置（`kInputCapColorProfile`）、`bit10` (`0x0400`) 麦克风上行（`kInputCapMicUplink`，支持 USB / 私有局域网）、`bit11` (`0x0800`) 10-bit P010 / HDR10 (PQ) 输出能力（`kInputCapHdr10`）、`bit12` (`0x1000`) 局域网 UDP FEC 能力（`kInputCapLanUdpFec`）、`bit13` (`0x2000`) UTF-8 文本注入能力（`kInputCapTextInput`）、`bit14` (`0x4000`) 会话就绪阶段反馈（`kInputCapReadinessFeedback`）、`bit15` (`0x8000`) 键鼠共享控制协议（`kInputCapInputShare`） |
 
 `SET_WORK_MODE` (`0x0C`) 的 body 固定为 2 字节，用于在不断开 USB/控制链路的前提下热切换工作模式（耗时 < 300 ms）：
 
 | 偏移 | 字段 | 编码 |
 | ---: | --- | --- |
-| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay`、`4=DrawingTablet` |
+| 0 | `mode` | `uint8`：`1=ExtendedDisplay`、`2=KeyboardTrackpad`、`3=MirrorDisplay`、`4=DrawingTablet`、`5=InputShare`（键鼠共享） |
 | 1 | `flags` | `uint8`，请求置 0；Host 确认响应置位 `kWorkModeFlagAck (0x01)`，无物理显示器拒绝镜像或数位板时附加 `kWorkModeFlagRejected (0x02)`，其余位保留置 0 |
 
-状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 或 `DrawingTablet` 时保持 `Streaming` 会话、8 ms USB 轻保活与心跳/Input 通道活跃，Host 侧暂停视频采集与推流（避免触发 `Pause` 30 秒超时）；其中 `DrawingTablet` 与 `MirrorDisplay` 一样在切入时立即销毁该设备虚拟屏，切回 `ExtendedDisplay` 时自动重建并强制首帧发送 IDR 关键帧。若主机无物理显示器，请求切入 `MirrorDisplay` 或 `DrawingTablet` 时 Host 保持原模式并回复 `kWorkModeFlagAck | kWorkModeFlagRejected`（不中断会话）。
+状态机约束：在 `Streaming` 状态切入 `KeyboardTrackpad` 或 `DrawingTablet` 时保持 `Streaming` 会话、8 ms USB 轻保活与心跳/Input 通道活跃，Host 侧暂停视频采集与推流（避免触发 `Pause` 30 秒超时）；其中 `DrawingTablet` 与 `MirrorDisplay` 一样在切入时立即销毁该设备虚拟屏，切回 `ExtendedDisplay` 时自动重建并强制首帧发送 IDR 关键帧。若主机无物理显示器，请求切入 `MirrorDisplay` 或 `DrawingTablet` 时 Host 保持原模式并回复 `kWorkModeFlagAck | kWorkModeFlagRejected`（不中断会话）。`WorkMode::InputShare (5)` 严格受双向能力位（`supports_input_share_protocol(host_caps, peer_caps)` 即 `kInputCapInputShare = 0x8000` 与 `kClientConfigFlagInputShare = 0x0800` 交集）与真机 H0–H4 验证门控限制；发送前必须经过 `sanitize_outgoing_work_mode(mode, peer_supports_input_share)` 过滤，绝不向旧版客户端或未通过验证的设备组合发送 `mode = 5`。
 
 `SET_STREAM_QUALITY` (`0x0D`) 的 body 固定为 12 字节显式小端，用于客户端在不断流的前提下热更新画质档位与最高码率上限（详见 `docs/pro-display-design.md`）：
 
@@ -365,6 +368,72 @@ Session 层，本实现的握手只接受与本地 `kProtocolRevision` 相同的
 - **移动端发起虚拟麦热待机流程（Vibe Coding 模式，零线缆破坏性变更）**：移动端进入 Vibe 模式且开启手机麦时发送 `MicControlCommand::Start` 并立即跟随 `Mute`（保持热待机）；Host 收到 `Start` 后校验虚拟麦克风驱动（macOS `DeskMate Mic` HAL 共享缓冲 / Windows `VB-Cable`），若已有其他活动麦源则向旧链路发 `Stop` 抢占，然后回复 `StatusReport(kMicControlFlagAck = 0x01)`；若驱动未安装或打开失败，则回复 `StatusReport(kMicControlFlagDriverUnavailable = 0x08)` 供客户端无缝降级为纯听写热键模式。PTT 按下发 `Unmute`、松开发 `Mute`、离开/退后台/断连发 `Stop`。
 
 `TEXT_INPUT` (`0x1D`) 用于 Vibe Coding 模式下的 UTF-8 Prompt 宏与短文本直接注入（受 `kInputCapTextInput = 0x2000` 能力位门控，仅在 `Streaming` 下有效）：body 由 **4 字节**头（`kTextInputHeaderSize = 4`，`kTextInputEncodingVersion = 1`）与紧随其后的 UTF-8 文本组成，单条文本上限 `kMaxTextInputBytes = 4000` 字节，接收队列上限 `kMaxQueuedTextInputMessages = 64`。
+
+### v2.5.0 向后兼容扩展：`SESSION_READINESS (0x1E)`、`INPUT_SHARE_CONTROL (0x1F)` 与 AOA 2.0 HID
+
+以下扩展均保留 V1 32 字节帧头、`proto_rev = 1`、既有四模式编号与 `0x0F` 预留位；仅在双方完成能力交集协商后才允许收发，未协商时严禁试发。
+
+#### `SESSION_READINESS` (`0x1E`)
+
+- **方向与协商**：双向（`Host ↔ Device`），`video_stream_id = 0`。仅当双方均支持就绪反馈（客户端 `CLIENT_HELLO.config_id` 置位 `kClientConfigFlagReadinessFeedback = 0x0400U` 且主机 `HostCapabilities.input_capabilities` 置位 `kInputCapReadinessFeedback = 0x4000`，即 `readiness_feedback_negotiated()` 为 `true`）时在 `Streaming` / `AwaitingFirstIdr` / `Reconfiguring` / `Paused` 阶段收发。接收端队列上限为 `kMaxQueuedReadinessMessages = 64`，满时丢弃最旧消息。
+- **线缆格式（固定 18 字节显式小端，`kSessionReadinessBodySize = 18`）**：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `version` | `uint8`，当前固定 `kSessionReadinessEncodingVersion = 1` |
+| 1 | `work_mode` | `uint8`，`WorkMode`（`1..=5`） |
+| 2 | `stage` | `uint8`，`ReadinessStage`（`0..=7`，见下表） |
+| 3 | `flags` | `uint8`：`kReadinessFlagAck = 0x01`、`kReadinessFlagVideoMode = 0x02`、`kReadinessFlagLegacyPeer = 0x04` |
+| 4 | `video_stream_id` | LE `uint32`，关联的视频流代际（无视频模式为 `0`） |
+| 8 | `surface_generation` | LE `uint32`，移动端渲染表面代际 |
+| 12 | `config_generation` | LE `uint32`，当前会话配置代际 |
+| 16 | `reason_code` | LE `uint16`，诊断/失败原因码（无错误置 `0`） |
+
+- **`ReadinessStage` 枚举（`0..=7`）**：
+
+| 值 | 名称 | 语义 |
+| ---: | --- | --- |
+| `0` | `Waiting` | 等待数据或首帧 |
+| `1` | `PacketsReceived` | 已收到当前流视频包 |
+| `2` | `DecodedOutput` | 解码器已产出帧 |
+| `3` | `RenderCommitted` | 已提交至渲染表面（不等同系统呈现或光学测量） |
+| `4` | `SystemPresented` | 已获得系统级呈现反馈 |
+| `5` | `InputChannelReady` | 无视频模式输入通道已就绪 |
+| `6` | `PeerUnsupported` | 对端未支持就绪反馈或目标能力 |
+| `7` | `Failed` | 就绪确认失败 |
+
+- **校验、幂等与旧端行为**：
+  - 解码器严格拒绝长度不等于 `18`、`version != 1`、未知 `work_mode`（不在 `1..=5`）或未知 `stage`（`> 7`）的消息（返回 `InvalidControlPayload` 并按 `DiscardMessage` 丢弃，不终止健康 Session；本地编码返回 `InvalidLocalArgument` / `RejectLocalArgument`）。
+  - 同一 `(video_stream_id, surface_generation, config_generation, stage)` 的重复回执幂等处理；切换模式、流代际或重建渲染表面后，旧代际回执会被丢弃且不得确认新画面。
+  - **旧端兼容**：新主机配旧客户端（未置位 `0x0400`/`0x4000`）时不发送 `0x1E`，桌面界面明确显示 `"已连接，设备未提供画面确认"`，不伪造就绪、不循环重连；旧主机配新客户端保留原四模式和本机可验证状态，不显示可启用的第五模式。
+
+#### `INPUT_SHARE_CONTROL` (`0x1F`)
+
+- **方向与协商**：双向（`Host ↔ Device`），`video_stream_id = 0`。仅当双方均支持键鼠共享协议（客户端置位 `kClientConfigFlagInputShare = 0x0800U` 且主机置位 `kInputCapInputShare = 0x8000`，即 `input_share_negotiated()` 为 `true`）时在 `Streaming` / `AwaitingFirstIdr` / `Reconfiguring` / `Paused` 阶段收发。接收端队列上限为 `kMaxQueuedInputShareControlMessages = 64`，满时丢弃最旧消息。
+- **线缆格式（13 字节显式小端定长头 + `u8` 长度前缀 ASCII/hex 安全哈希）**：
+
+| 偏移 | 字段 | 编码 |
+| ---: | --- | --- |
+| 0 | `version` | `uint8`，当前固定 `kInputShareControlEncodingVersion = 1` |
+| 1 | `action` | `uint8`，`InputShareAction`（`1..=11`，见下表） |
+| 2 | `flags` | `uint8`：`kInputShareFlagAck = 0x01`、`kInputShareFlagRequireActiveUsbHid = 0x02`、`kInputShareFlagEdgeCrossingAllowed = 0x04` |
+| 3 | `auth_generation` | LE `uint32`，当前授权代际（撤销/断连/超期后立即递增或作废） |
+| 7 | `lease_ttl_ms` | LE `uint32`，控制通道租约有效时长（毫秒） |
+| 11 | `reason_code` | LE `uint16`，拒绝/撤销/停止原因码 |
+| 13 | `host_identity_hash_len` | `uint8`，`0..=64`（`kMaxInputShareHostIdentityHashBytes = 64`） |
+| 14 | `host_identity_hash` | ASCII/hex 安全标识（仅允许 `0-9`、`a-z`、`A-Z`、`:`、`-`、`_`、`.`），**零 PII**，严禁携带真实设备名、IP、用户名或键入内容 |
+
+- **`InputShareAction` 枚举（`1..=11`）**：`1=CapabilityProbe`、`2=RequestConsent`、`3=ConsentGrantOnce`、`4=ConsentGrantAlways`、`5=ConsentDeny`、`6=Revoke`、`7=FocusEnter`、`8=FocusLeave`、`9=EmergencyStop`、`10=Heartbeat`、`11=StatusSync`。
+- **校验、租约与本地优先急停**：
+  - 解码器拒绝长度 `< 14`、`version != 1`、未知 `action`（不在 `1..=11`）、`host_identity_hash_len > 64`、长度不匹配/存在多余尾字节或包含非法非 ASCII 字符的消息（`InvalidControlPayload` / `DiscardMessage`）。
+  - **租约与超时语义**：控制通道租约由 `lease_ttl_ms` 驱动（主机引擎 `InputShareEntryConfig` 默认租约 `3000 ms`，授权确认超时默认 `30000 ms`）。租约到期、收到 `Revoke`/`EmergencyStop`、锁屏/休眠或断连时，主机立即作废 `auth_generation` 并停止转发、释放按键及注销外设；即使底层 USB HID 句柄仍可写，也不会继续转发。
+  - **本地优先急停（Local-first Emergency Stop）**：本机紧急取回或 `EmergencyStop` **先在本地停止新转发并立即恢复本机键鼠控制，不等待对端或网络 ACK**，随后尽力发送零报告释放与停止通知。
+
+#### AOA 2.0 HID USB 控制传输（与 DeskMate Bulk 帧分层）
+
+- AOA 2.0 HID 复用 USB **EP0 控制传输**（`apps/common/include/deskmate/platform/aoa.hpp` 定义：`kAoaRegisterHid = 54`、`kAoaUnregisterHid = 55`、`kAoaSetHidReportDesc = 56`、`kAoaSendHidEvent = 57`，要求 `protocol_version >= kAoaMinHidProtocolVersion (2)`），与 DeskMate 的 `DM` 32 字节 Bulk 线缆帧完全分层，不占用 Bulk opcode 或包头字段。
+- `apps/common/include/deskmate/platform/aoa_hid.hpp` 的 `AoaHidController` 统一封装非破坏性 H0 探测（仅 `AOA_GET_PROTOCOL = 51`）、Boot Keyboard（`id = 1`，8 字节报告）与 Relative Mouse + Wheel（`id = 2`，5 字节报告）注册、分片描述符上传、失败原子回滚与幂等注销。
+- **开放门禁**：`WorkMode::InputShare (5)` 与 AOA 2.0 HID 转发仍严格受逐组合真实硬件 **H0–H4 验证门禁**约束（`InputShareEntryConfig::combination_verified` 默认 `false`）；未通过实测的电脑 × 移动端组合不得开启。
 
 `SET_COLOR_PROFILE` (`0x1A`) 的 body 固定为 **4 字节**显式小端，用于同步色彩空间（sRGB / Display P3）与 10-bit / HDR10 动态范围策略，同时保持与 `v1.20.0` 及未来版本的双向兼容：
 

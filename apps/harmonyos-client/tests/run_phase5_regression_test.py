@@ -97,6 +97,20 @@ def main() -> int:
     check("DeviceEngine::DeviceEngine()\n{\n    const int persistent_wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);" in eng_cpp, "DeviceEngine must create persistent wake_fd_ in constructor")
     check("decoder_stream_id_ = 0;" in eng_cpp, "DeviceEngine::EnsureDecoder must clear decoder_stream_id_ before reopening")
 
+    import subprocess
+
+    arkts_test = ROOT / "apps/harmonyos-client/tests/run_default_connect_mode_arkts_test.py"
+    rc = subprocess.call([sys.executable, str(arkts_test)])
+    check(rc == 0, "run_default_connect_mode_arkts_test.py failed")
+
+    consent_test = ROOT / "apps/harmonyos-client/tests/run_input_share_consent_arkts_test.py"
+    consent_rc = subprocess.call([sys.executable, str(consent_test)])
+    check(consent_rc == 0, "run_input_share_consent_arkts_test.py failed")
+
+    workspace_test = ROOT / "apps/harmonyos-client/tests/run_mobile_workspace_arkts_test.py"
+    workspace_rc = subprocess.call([sys.executable, str(workspace_test)])
+    check(workspace_rc == 0, "run_mobile_workspace_arkts_test.py failed")
+
     print("all HarmonyOS Phase 5 regression checks passed")
     return 0
 

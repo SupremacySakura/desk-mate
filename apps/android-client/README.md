@@ -8,6 +8,14 @@ Android 副屏客户端（零第三方依赖，纯 Android Framework + NDK）：
 参考帧丢失后，客户端请求关键帧，恢复前跳过依赖缺失帧的差分视频。
 无线会话收到重连请求时，客户端按原主机指纹重新验证信任关系并协商当前显示设置。重连不复用配对码或二维码。
 
+## v2.5.0 工作模式与能力边界
+
+客户端统一使用 5 种工作模式名称：**扩展副屏**、**镜像主屏**、**键鼠共享**、**键盘与触控板**、**数位板**（手机端隐藏「数位板」；**Vibe Coding** 是「键盘与触控板」内的布局，非第六模式）。
+
+- **键鼠共享（有线 USB AOA 2.0 HID）**：客户端已实现独立授权状态机（默认仅本次、与普通配对物理隔离），但受逐组合真机验证（H0–H4）门禁保护；`macOS × Android` 与 `Windows × Android` 两个组合当前均为 **待真机**，尚未全局开放。
+- **范围边界**：无线/蓝牙 HID 本版仅完成可行性预研（v2.5.0 不支持）；通用文件互传、图片剪贴板、单应用投屏、工作空间预设与电脑输入法桥接均不在本版已支持范围内。
+- **已落地 v2.5.0 增强**：六组设置（通用 / 连接 / 显示 / 输入 / 音频与协同 / 系统与诊断）与单项搜索直达（兼容旧称与技术词、返回来源页）；按稳定电脑 ID 记忆默认模式并区分全局/单设备偏好；本地脱敏诊断报告（白名单脱敏、预览即导出、无自动上传）；智能空闲补帧 / 性能偏好 / 分阶段性能归因配合桌面端生效；官方下载指引与本地配对二维码明确分离；全屏悬浮栏切换「键盘与触控板」的按钮标签统一为「触控板」，避免与「键鼠共享」混淆。
+
 ## 构建
 
 要求：
@@ -76,7 +84,7 @@ bash apps/common/tests/run_android_logic_test.sh
 ```
 
 - `run_android_io_test.sh` 用宿主编译器验证配件 fd 语义（`POLLIN` 单次许可门控、单线程先 `write()` 后单次 `read()` 顺序契约、大包 staging 切分、非阻塞部分写返回精确前缀、`POLLHUP` 挂断感知、会话重置与停止/取消快速唤醒，同时保留对可选异步读模式的契约覆盖）、`VideoDecoder` 活跃 GOP 溢出保护 / 2 秒冷却 `request_idr` / 输入失败恢复契约、`ClientEngine` 的 `WorkMode::DrawingTablet (4)` 切换、`TabletTargetInfo` 快照与手写笔事件排队/收发全流程及 `0x1D` `send_text_input` FIFO 混排与退出清态、`session_reconnect_policy` 退避封顶与 `DecoderJitterTracker` 双窗统计，以及纯 Java `Step3aParityTest`（`DisplayRecoveryWatchdog`、`DisplayAutoReconnectPolicy`、`BackgroundKeepAlivePolicy` 与连接健康评分防误报）和 `Step3bUiAndKeyboardTest`（`shouldReturnHomeOnDisconnect`、`DisplayKeyboardHelper` 高度钳位与 OS 布局识别、全局主题色同步与悬浮键盘防卡键契约）。
-- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、纯数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
+- `run_android_logic_test.sh` 使用纯 JDK 17 编译并运行 `tests/DrawingTabletLogicTest.java`、`tests/PressureCurveTest.java`、`tests/CanvasGestureRecognizerTest.java`、`tests/ConnectionDiagnosticsTest.java`、`tests/ClipboardSyncHelperTest.java`、`tests/UsbAutoLaunchPolicyTest.java`、`tests/MicSessionGateTest.java`、`tests/HdrDisplayPolicyTest.java` 与 `tests/TouchBarCustomScenesTest.java`（零 Android SDK/Gradle 依赖），验证 Android `AXIS_TILT`/`AXIS_ORIENTATION` 倾角换算、数位板等比/铺满有效区归一化、450 ms 手写笔防误触与持久化掌压屏蔽状态机、ExpressKeys 多方案 JSON 序列化与修复、压感曲线（预设/边界/单调性/容错/路由集成）、笔手并行双指/三指手势、USB 自启动策略、麦克风权限/会话门控、10-bit / HDR10 能力门控、Touch Bar 自定义场景 `350 ms` 防抖自动切换引擎、连接故障归因，以及 UTF-8 字节计数 / FNV-1a 32-bit 哈希 / 64 KB 上限 / 1500 ms 防回环逻辑。
 - `run_android_io_test.sh` 的 `MicCapturerTest` 模拟阻塞式录音读取，验证主动停止可以及时回收采集线程，且快速重启时旧线程的清理和延迟错误不会影响新录音。
 
 ## 结构
@@ -86,9 +94,9 @@ app/src/main/cpp/accessory_io.cpp               fd 借用 + POLLIN 单次许可�
 app/src/main/cpp/client_engine.cpp              单线程顺序 DeviceSession 驱动、工作模式热切换（含 DrawingTablet）、原始 HID/触控板/手写笔直通、Touch Bar 协议与音频空闲回收
 app/src/main/cpp/video_decoder.cpp              AMediaCodec 双线程低延迟解码 → Surface
 app/src/main/java/.../AccessoryLink.java        USB 授权、授权后读取主机序列号、主动断开与 handle 所有权
-app/src/main/java/.../BackgroundAudioKeeper.java 后台保活状态协调器（全 4 模式维持 connectedDevice，音频活跃且开关开启时叠加 mediaPlayback + MediaSession，对齐鸿蒙端）
+app/src/main/java/.../BackgroundAudioKeeper.java 后台保活状态协调器（工作模式运行期间维持 connectedDevice，音频活跃且开关开启时叠加 mediaPlayback + MediaSession，对齐鸿蒙端）
 app/src/main/java/.../BackgroundAudioService.java connectedDevice|mediaPlayback 前台服务、按需 MediaSession 媒体通知与 PARTIAL_WAKE_LOCK（零后台录音）
-app/src/main/java/.../BackgroundKeepAlivePolicy.java 纯 Java 全 4 模式后台保活策略（区分 USB / Wi-Fi 通知文案与精确 FGS 类型掩码）
+app/src/main/java/.../BackgroundKeepAlivePolicy.java 纯 Java 后台保活策略（区分 USB / Wi-Fi 通知文案与精确 FGS 类型掩码）
 app/src/main/java/.../DisplayRecoveryWatchdog.java 纯 Java USB/LAN 显示卡死看门狗（2500ms 单次本地恢复宽限 + 1500ms 近期活动窗）
 app/src/main/java/.../DisplayAutoReconnectPolicy.java 纯 Java 自动软重连额度策略（单周期封顶 1 次，需 ≥30 帧且 ≥5000ms 健康渲染重置）
 app/src/main/java/.../DeviceLayout.java         平板/手机形态判断、竖屏/自动横屏、键鼠与数位板模式沉浸横屏与安全区视口计算
@@ -97,7 +105,7 @@ app/src/main/java/.../MainActivity.java         统一顶栏导航、副屏/键�
 app/src/main/java/.../*Section.java             首页（HomeSection）、分类设置页（SettingsSection）、关于页（AboutSection）、诊断页（DiagnosticsSection）
 app/src/main/java/.../DesktopDownloadCard.java  电脑端下载信息卡（未连接首页与设置/关于常驻展示官网与 Releases 地址，支持免权限 ClipboardManager 复制且不跳转外链）
 app/src/main/java/.../ClipboardSyncHelper.java  纯 Java UTF-8 字节计数、64 KB 上限校验、FNV-1a 32-bit 哈希与 1500 ms 防回环守卫
-app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗（含「性能显示/隐藏性能」快捷开关、「键盘」按钮与无线 Wi-Fi UDP/TCP/丢包/RTT 双行性能遥测胶囊）
+app/src/main/java/.../DisplayHudController.java 全屏可拖拽停靠 HUD 浮窗（含「触控板」热切、「性能显示/隐藏性能」快捷开关、「键盘」按钮与无线 Wi-Fi UDP/TCP/丢包/RTT 双行性能遥测胶囊）
 app/src/main/java/.../DisplayKeyboardHelper.java 纯 Java 副屏悬浮电脑键盘 OS 布局识别与横竖屏高度钳位辅助
 app/src/main/java/.../DisplayKeyboardOverlay.java 副屏底部贴边悬浮电脑键盘浮层（复用 KeyboardPanelView、动态 5/6 行与轻半透明/实色、Esc/Mac/Win/收起顶栏、触控隔离与仅笔兼容）
 app/src/main/java/.../PenRoutingLogic.java      纯 Java 手写笔倾角公式、等比/铺满有效区映射、压感曲线集成与单指/多指防误触状态机
@@ -106,7 +114,7 @@ app/src/main/java/.../CanvasGestureRecognizer.java 纯 Java 笔手并行画布�
 app/src/main/java/.../PressureCurve.java        纯 Java 压感曲线模型（轻柔/线性/偏硬/自定义三次贝塞尔、257 点 LUT 评估与严格 JSON 序列化/容错）
 app/src/main/java/.../PressureCurveModal.java   深色 OLED 压感曲线交互式编辑器与旁路本地试笔预览弹窗（支持 P1/P2 拖拽、等宽数值实时读数）
 app/src/main/java/.../TabletExpressKeys.java    纯 Java ExpressKeys 多方案数据模型、3 套内置预设（Mac/Win）、键位目录与严格 JSON 序列化/修复
-app/src/main/java/.../DrawingTabletView.java    纯数位板极简深色 OLED 画布、零延迟手写笔准星、等比映射框与左右手可折叠 ExpressKeys 快捷键栏
+app/src/main/java/.../DrawingTabletView.java    数位板极简深色 OLED 画布、零延迟手写笔准星、等比映射框与左右手可折叠 ExpressKeys 快捷键栏
 app/src/main/java/.../ExpressKeysEditorModal.java 全功能 ExpressKeys 方案管理与槽位快捷键可视化编辑弹窗
 app/src/main/java/.../KeyboardLayout.java       HID/触控板/Touch Bar 协议常量、Mac/Win 14.5u 键位表与分级触觉反馈
 app/src/main/java/.../KeyboardTrackpadView.java 键盘与触控板工作台（Canvas 零 Diff 键盘、掌压抑制多点触控板、顶栏含 Vibe 入口与调校抽屉）
@@ -160,19 +168,19 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - 输出分辨率：在「系统设置 → 输出分辨率」提供 **自适应**（默认跟随屏幕/安全区净像素）、6 档常用预设（`1280×720`、`1920×1080`、`1920×1200`、`2560×1440`、`2560×1600`、`2160×1440`）与 **自定义** 宽高输入（校验范围 `640–3840 × 480–2160`、宽高比 `≤ 3.5:1`、横屏偶数对齐），通过 `NativeBridge.setPreferredResolution()` 同步给 `ClientEngine` 并在重连后生效。
 - 画面安全区（对齐鸿蒙版）：在「系统设置 → 画面安全区」支持 **自动避让 / 对称居中 / 全屏铺满** 三档切换；自动读取 `DisplayCutout`（含瀑布屏边缘与竖屏挖孔投影）与 `RoundedCorner`（Android 12+，低版本手机默认回退 28dp），横屏 180° 翻转时通过 `DisplayListener` 自动切换左右避让边，并通过 `NativeBridge.setDisplayMetrics()` 将安全区净像素同步给握手与软重连协商；「全屏铺满」仅清零安全区边距，仍按协商分辨率（`activeResolution`）等比居中显示以避免异比例拉伸。
 - 全屏可拖拽 HUD 与诊断遥测：全屏 HUD 支持 1:1 跟手拖拽、橡皮筋越界阻尼、`VelocityTracker` 惯性吸附左右边缘（自动避让右上角遥测胶囊）与 3.5 秒闲置淡出，展开后可一键返回主页、切换横竖屏或热切至键鼠模式；双行遥测胶囊与 15 项诊断页实时展示 **Rx / Rd FPS**、**实时丢帧率（%）**、**码率**、**USB 链路 RTT（ms）**、**硬解耗时（ms）**、**协商分辨率**、**工作模式**、**触控后端**与**本机电量（%）**。
-- 统一首页与最近主机记录：顶部导航统一为 4 页（首页 / 设置 / 诊断 / 关于），系统默认连接就绪后**停留在首页**展示活跃主机主卡与工作模式选择卡（扩展副屏 / 镜像主屏 / 键盘与触控板 / 平板专属「数位板模式」），由用户手动选择进入（对齐鸿蒙版）；用户亦可在「设置 → 性能与调试 → 连接后默认进入模式」按需自选 **停留在首页（默认）/ 扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板 / 恢复上次模式**（由 `DefaultConnectModePolicy` 保证单会话仅触发一次、绝不打断非首页页面且在主机不支持镜像/数位板时降级留守首页并提示，配置与上次模式记录持久化于 `SharedPreferences` 并同步展示于诊断页）；等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
-- 数位屏直画与纯数位板模式（对齐鸿蒙版一期 1:1 能力）：
+- 统一首页与最近主机记录：顶部导航统一为 4 页（首页 / 设置 / 诊断 / 关于），系统默认连接就绪后**停留在首页**展示活跃主机主卡与工作模式选择卡（扩展副屏 / 镜像主屏 / 键盘与触控板 / 平板专属「数位板」，以及受真机门禁保护的「键鼠共享」），由用户手动选择进入（对齐鸿蒙版）；用户亦可在「设置 → 通用 → 连接后默认进入模式」按需自选 **停留在首页（默认）/ 扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板 / 恢复上次模式**（由 `DefaultConnectModePolicy` 保证单会话仅触发一次、绝不打断非首页页面且在主机不支持目标模式时降级留守首页并提示，配置与上次模式记录持久化于 `SharedPreferences` 并同步展示于诊断页）；等待连接时折叠展示 3 步连接指引；本地自动去重持久化最近连接主机（含 `dm:v1:<os>:<hash16>` 稳定身份标识），支持长按删除。
+- 数位屏直画与数位板模式（对齐鸿蒙版一期 1:1 能力）：
   - 在扩展副屏与镜像主屏画面上通过 `PenInputRouter` 拦截 `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER`（`onTouch` + `onHover`），展开 `MotionEvent` 历史批点并换算 `AXIS_TILT` / `AXIS_ORIENTATION` 为 `tiltX`/`tiltY`（±90°）、经 `PressureCurve` 重映射的压感与笔旋转 `twist`，以最高优先级发送 `PenInputEvent` 并启动活跃期及抬笔后 **450 ms（悬停自动续期）** 手指触控防误触屏蔽、跨抬笔持久化掌压屏蔽、HUD「仅笔防误触」锁定开关与 `kInputFlagCanvasTouch` 画布手势透传；旧版主控端（未置位 `kInputCapStylusPen`）自动回退普通触控通道。
-  - 平板端首页支持热切入零视频流 **纯数位板模式（`WorkMode::DrawingTablet = 4`）**（手机形态隐藏该入口）：呈现 `#07090D` OLED 深色画布、0 ms 零延迟手写笔准星、按 `TabletTargetInfo` 等比居中计算的有效感应边框（支持「等比约束 / 铺满全屏」即时切换），以及左/右手可换侧、可折叠的 ExpressKeys 快捷键栏（含通用绘画 / 笔记批注 / 设计通用 3 套内置预设与完整方案管理、槽位可视化编辑器；复用 HID 键盘/Consumer 通道与软橡皮、笔右键切换）。
-  - **自定义压感曲线与旁路实时试笔预览**：数位板模式顶部工具栏「压感」入口与全局「设置 → 键鼠与触控 → 数位笔与手写笔」均支持弹出深色 OLED 压感曲线编辑器，提供 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 预设、双控制点三次贝塞尔曲线 1:1 拖拽、一键「恢复线性」，以及严格仅本地绘制（绝不向主机发包）的变粗细实时试笔区与等宽数字「原始 → 映射」读数。
-  - **笔手并行双指画布手势（含 10 秒笔激活门控）**：纯数位板支持双指缩放/平移（复用 `TrackpadSurface` 通道）、双指轻点撤销（`⌘Z` / `Ctrl+Z`）与三指轻点重做（`⇧⌘Z` / `Ctrl+Y`），并屏蔽单指误触、大面积掌压与落笔期间的多指干扰；触发撤销/重做时在顶部展示克制的 Quiet Squircle 轻提示胶囊（遵循系统减弱动态效果）；数位屏直画默认仅在用笔后 10 秒内激活撤销/重做拦截（可在设置切换为「始终启用」或在纯数位板顶栏快捷开关），确保日常纯手指浏览绝不误触。
+  - 平板端首页支持热切入零视频流 **数位板模式（`WorkMode::DrawingTablet = 4`）**（手机形态隐藏该入口）：呈现 `#07090D` OLED 深色画布、0 ms 零延迟手写笔准星、按 `TabletTargetInfo` 等比居中计算的有效感应边框（支持「等比约束 / 铺满全屏」即时切换），以及左/右手可换侧、可折叠的 ExpressKeys 快捷键栏（含通用绘画 / 笔记批注 / 设计通用 3 套内置预设与完整方案管理、槽位可视化编辑器；复用 HID 键盘/Consumer 通道与软橡皮、笔右键切换）。
+  - **自定义压感曲线与旁路实时试笔预览**：数位板模式顶部工具栏「压感」入口与全局「设置 → 输入 → 数位笔与手写笔」均支持弹出深色 OLED 压感曲线编辑器，提供 `轻柔 / 线性（默认）/ 偏硬 / 自定义` 预设、双控制点三次贝塞尔曲线 1:1 拖拽、一键「恢复线性」，以及严格仅本地绘制（绝不向主机发包）的变粗细实时试笔区与等宽数字「原始 → 映射」读数。
+  - **笔手并行双指画布手势（含 10 秒笔激活门控）**：数位板支持双指缩放/平移（复用 `TrackpadSurface` 通道）、双指轻点撤销（`⌘Z` / `Ctrl+Z`）与三指轻点重做（`⇧⌘Z` / `Ctrl+Y`），并屏蔽单指误触、大面积掌压与落笔期间的多指干扰；触发撤销/重做时在顶部展示克制的 Quiet Squircle 轻提示胶囊（遵循系统减弱动态效果）；数位屏直画默认仅在用笔后 10 秒内激活撤销/重做拦截（可在设置切换为「始终启用」或在数位板顶栏快捷开关），确保日常纯手指浏览绝不误触。
 - 键盘与触控板模式（对齐鸿蒙版）：通过 `NativeBridge.setWorkMode()` 与扩展副屏不断开 USB 热切换，支持平板「键鼠 / 键盘 / 触控 / Vibe」四态与手机「键盘 / 触控 / Vibe」三态布局、顶栏调校抽屉（Mac/Win 键位 + 指针/滚动倍率 + 自定义 Touch Bar 场景入口）、Canvas 自绘键盘（零 View 树 diff、双击锁定修饰键/`fn`）、75 ms 击键掌压抑制与 9 dp 边缘防误触多点触控板，以及独立隔离渲染的深色 OLED 跨平台 Touch Bar（45 ms 状态轮询、后台封面解码与流光配色、30 fps 12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、60 fps 粒子流光滑条与 5%/25% 棘轮触觉反馈）。
-- **Vibe Coding 模式（「键盘与触控板 → Vibe」标签页，对齐鸿蒙版）**：低延迟按住说话无线麦克风 + AI Agent 指令控制台（零端侧 ASR）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（`SCREEN_ORIENTATION_SENSOR_PORTRAIT`；切回 `键盘` / `触控` 恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + `200 ms` 尾音保持，松手提交不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（默认 `350 ms`，可调范围 `150–1000 ms`）；内置 6 套听写热键预设（**豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义**，自定义支持 `Fn`、`右 Option/Alt`、`右 Ctrl`、`右 Cmd/Win` 与 `F13–F20`）和 3 套可编辑 8 槽位方案（`CLI Agent`、`IDE Agent`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、前台应用 `350 ms` 防抖自动切换/手动锁定及可视化弹窗编辑。仅在进入 `Vibe` 且开启手机麦时按需申请 `RECORD_AUDIO` 并发送 `MicControlCommand::Start` + `Mute` 热待机（离开 / 退后台 / 断连发 `Stop`）；主机未就绪虚拟麦驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时自动降级为纯热键遥控模式。
-- Mac 停止串流服务时，扩展屏、镜像、键盘与触控板和数位板模式都会返回首页。
-- 后台保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `connectedDevice|mediaPlayback` 类型 `BackgroundAudioService`（零新增权限、零 `microphone` 后台类型、零后台录音）。已连接且处于全部 4 个工作模式（扩展副屏、镜像主屏、键盘与触控板、数位板）期间自动维持 `connectedDevice` 前台服务保活；仅在 `audioActive && audioOutputEnabled` 时动态叠加 `mediaPlayback` 与 `MediaSession`，停播或关闭音频开关立即回落并释放 `MediaSession`；通知按当前传输通道（USB / Wi-Fi）如实展示；断连、返回首页、`onDestroy` 或 `onTaskRemoved` 立即停服撤通知；Android 12+ 后台启动受限时于返回前台自动补启。
+- **Vibe Coding 布局（「键盘与触控板 → Vibe」标签页，非第六模式，对齐鸿蒙版）**：低延迟按住说话无线麦克风 + AI Agent 指令控制台（零端侧 ASR）。**手机端**进入 `Vibe` 自动切换为**竖屏单手遥控布局**（`SCREEN_ORIENTATION_SENSOR_PORTRAIT`；切回 `键盘` / `触控` 恢复横屏），包含顶部实时 RMS 波形与状态条、8 槽位 AI 动作网格、核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）、纵向滚动条与底部拇指 PTT 按钮；**平板端**保持**横屏双栏工作台**。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + `200 ms` 尾音保持，松手提交不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（默认 `350 ms`，可调范围 `150–1000 ms`）；内置 6 套听写热键预设（**豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义**，自定义支持 `Fn`、`右 Option/Alt`、`右 Ctrl`、`右 Cmd/Win` 与 `F13–F20`）和 3 套可编辑 8 槽位方案（`CLI Agent`、`IDE Agent`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、前台应用 `350 ms` 防抖自动切换/手动锁定及可视化弹窗编辑。仅在进入 `Vibe` 且开启手机麦时按需申请 `RECORD_AUDIO` 并发送 `MicControlCommand::Start` + `Mute` 热待机（离开 / 退后台 / 断连发 `Stop`）；主机未就绪虚拟麦驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时自动降级为纯热键遥控模式。
+- Mac 停止串流服务时，扩展副屏、镜像主屏、键盘与触控板和数位板模式都会返回首页。
+- 后台保活（对齐鸿蒙版）：在 `AndroidManifest.xml` 声明 `FOREGROUND_SERVICE_CONNECTED_DEVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`WAKE_LOCK` 与 `connectedDevice|mediaPlayback` 类型 `BackgroundAudioService`（零新增权限、零 `microphone` 后台类型、零后台录音）。已连接且处于工作模式（扩展副屏、镜像主屏、键盘与触控板、数位板等）期间自动维持 `connectedDevice` 前台服务保活；仅在 `audioActive && audioOutputEnabled` 时动态叠加 `mediaPlayback` 与 `MediaSession`，停播或关闭音频开关立即回落并释放 `MediaSession`；通知按当前传输通道（USB / Wi-Fi）如实展示；断连、返回首页、`onDestroy` 或 `onTaskRemoved` 立即停服撤通知；Android 12+ 后台启动受限时于返回前台自动补启。
 - 人性化故障归因与零权限诊断摘要（`ConnectionDiagnostics`）：首页状态卡与诊断页对齐鸿蒙版，将授权超时（≥ 8 s）、等待桌面端（≥ 6 s）、端口占用、`hello_timeout` 与电脑休眠恢复归因为清晰中文指引，并在诊断页提供零权限 **「复制诊断摘要」**（`ClipboardManager` + Toast）按钮。
 - 纯 USB 零权限跨端文本剪贴板同步（对齐鸿蒙版，不新增 `AndroidManifest.xml` 权限）：
-  - **电脑 → 平板/手机（自动）**：`ClientEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `jni_bridge.cpp` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 键鼠与触控 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。
+  - **电脑 → 平板/手机（自动）**：`ClientEngine` 收到 `ClipboardSync (0x18)` 重组文本后经 `jni_bridge.cpp` 以原始 UTF-8 `byte[]` 回调 `MainActivity`（规避 JNI Modified UTF-8 对 4 字节 Emoji 的截断风险）；在「设置 → 音频与协同 → 跨端剪贴板 → 接收电脑剪贴板（纯 USB）」开启时（默认开启），自动写入 `ClipboardManager` 并在全页面展示 1.5 秒轻提示（全屏模式复用悬浮胶囊提示防止遮挡），同时记录 `1500 ms` 防回环窗口。
   - **平板/手机 → 电脑（显式点击）**：主机协商确认 `kInputCapClipboardSync (0x0080)` 后，首页活跃主机主卡与全屏 HUD 展开条分别提供「发送剪贴板到电脑」与「剪贴板」按钮；前台点击时读取 `ClipboardManager` 纯文本，经 `ClipboardSyncHelper` 校验 **64 KB（65,536 字节 UTF-8）** 上限与防回环窗口后以原始 UTF-8 `byte[]` 经 JNI 发送（旧版电脑端自动隐藏不报错）。
 
 ## 已知边界
@@ -180,4 +188,4 @@ SVG 保持 24 × 24 viewBox 与 1.5 描边；生成器按实际显示尺寸补�
 - **USB 自动唤起开关、10-bit / HDR10、Display P3 与纯 USB 麦克风**：`USB_ACCESSORY_ATTACHED` 拆分至独立 `<activity-alias>`，设置页支持「USB 连接时自动唤起应用」开关避免纯充电/传文件被打断；「设置 → 显示与画质」支持 **色彩模式（自动 / 标准 sRGB / 广色域 P3）** 与 **10-bit / HDR（关闭 8-bit / 10-bit SDR / 真 HDR）**（通过 `MediaCodecList` 探测 `HEVCProfileMain10` 硬解与 `Display.HdrCapabilities`、驱动 `COLOR_MODE_HDR` Surface 渲染，不支持自动无感回退 8-bit）；按需申请 `RECORD_AUDIO` 权限通过 `AudioRecord` 请求通信采集模式（`VOICE_COMMUNICATION` 并尝试挂载 `AcousticEchoCanceler`/`NoiseSuppressor`，实际 AEC/NS 效果取决于设备与系统，仅两者均生效时上报 `bit1`）上行 48 kHz 单声道 PCM，切至真正后台时显式停止采集并清空待发队列，首页与全屏 HUD 展示「麦克风收音中」指示与本地静音。
 - 已在 Android 真机上跑通 USB-C AOA 授权、分辨率协商、MediaCodec 硬解画面输出与多点触控。
 - 离线脚本已用 NDK r27c 实际编译、签名并校验（`aapt2 dump badging`、`apksigner verify`、`zipalign -c -P 16`、`ELF max-page-size=16384`）；Gradle 路径需本机配置 AGP 依赖后执行。
-- 多点触控按触点快照透传（最多 10 个触点）；手写笔与纯数位板一期、二期自定义压感曲线与笔手并行双指画布手势均已与鸿蒙端完全对齐并在纯 Java 单测中验证通过，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。
+- 多点触控按触点快照透传（最多 10 个触点）；手写笔与数位板一期、二期自定义压感曲线与笔手并行双指画布手势均已与鸿蒙端完全对齐并在纯 Java 单测中验证通过，仍需物理 Android 压感笔（如 S Pen / USI / M-Pencil）真机手绘手感验收。

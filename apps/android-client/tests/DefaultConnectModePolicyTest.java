@@ -39,6 +39,12 @@ public final class DefaultConnectModePolicyTest {
         testManualEntryMarksConsumedWhileWaitingForFrame();
         testKeyboardReconnectRecoveryThenReturnHomeDoesNotBounceBack();
         testMirrorDisplayDoesNotWaitForMode1FrameReady();
+        testPerHostMemoryIsolationAndFailedAttemptProtection();
+        testVibeCodingIsLayoutAliasAndNeverAutoResumesAudio();
+        testExplicitUserClickOverridesAutoPrefsConnectedAndPending();
+        testInputShareRequiresConsentVerificationAndExplicitClick();
+        testRestartRecoveryNeverAutoResumesSensitiveInputOrVibe();
+        testTabletVsPhoneFirstTimeRecommendations();
         System.out.println("DefaultConnectModePolicyTest: " + passed + " assertions passed");
     }
 
@@ -360,5 +366,286 @@ public final class DefaultConnectModePolicyTest {
             "restore_last unsupported mirror downgrades immediately");
         check(restoreUnsupportedCtrl.isAutoEnterConsumedForSession(),
             "restore_last unsupported mirror consumes session");
+    }
+
+    private static void testPerHostMemoryIsolationAndFailedAttemptProtection() {
+        final DefaultConnectModePolicy.PerHostModeMemory mem =
+            new DefaultConnectModePolicy.PerHostModeMemory();
+        // Two computers sharing the exact same display name ("MacBook Pro") must be isolated by hostId.
+        final String hostA = "host-uuid-alpha";
+        final String hostB = "host-uuid-beta";
+
+        mem.setHostDefaultPreference(hostA, DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
+        mem.setHostDefaultPreference(hostB, DefaultConnectModePolicy.MODE_MIRROR_DISPLAY);
+        checkEq(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            mem.getHostDefaultPreference(hostA, DefaultConnectModePolicy.MODE_STAY_HOME),
+            "hostA uses own default preference");
+        checkEq(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY,
+            mem.getHostDefaultPreference(hostB, DefaultConnectModePolicy.MODE_STAY_HOME),
+            "hostB uses own default preference");
+        checkEq(DefaultConnectModePolicy.MODE_STAY_HOME,
+            mem.getHostDefaultPreference("unknown-host", DefaultConnectModePolicy.MODE_STAY_HOME),
+            "unknown host falls back to global preference");
+
+        // Blank hostId is ignored (never merges unstable identity).
+        mem.setHostDefaultPreference("   ", DefaultConnectModePolicy.MODE_EXTEND_DISPLAY);
+        check(!mem.recordModeOutcome("", DefaultConnectModePolicy.MODE_EXTEND_DISPLAY, true),
+            "blank hostId cannot record mode outcome");
+        checkEq(2, mem.size(), "blank hostId does not create memory entry");
+
+        // Successful outcomes are stored per hostId.
+        check(mem.recordModeOutcome(hostA, DefaultConnectModePolicy.MODE_EXTEND_DISPLAY, true),
+            "hostA records succeeded extend_display");
+        check(mem.recordModeOutcome(hostB, DefaultConnectModePolicy.MODE_VIBE_CODING, true),
+            "hostB records succeeded vibe_coding");
+        checkEq(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            mem.getLastSuccessfulWorkMode(hostA), "hostA last mode");
+        check(!mem.wasLastModeVibeLayout(hostA), "hostA is not vibe layout");
+        checkEq(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD,
+            mem.getLastSuccessfulWorkMode(hostB), "hostB vibe alias stored as keyboard_trackpad");
+        check(mem.wasLastModeVibeLayout(hostB), "hostB tracks vibe layout flag");
+
+        // Failed mode attempts MUST NOT overwrite lastSuccessfulWorkMode or vibe flag.
+        check(!mem.recordModeOutcome(hostA, DefaultConnectModePolicy.MODE_MIRROR_DISPLAY, false),
+            "failed attempt returns false for hostA");
+        checkEq(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            mem.getLastSuccessfulWorkMode(hostA), "failed attempt does not overwrite hostA mode");
+        check(!mem.recordModeOutcome(hostB, DefaultConnectModePolicy.MODE_DRAWING_TABLET, false),
+            "failed attempt returns false for hostB");
+        checkEq(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD,
+            mem.getLastSuccessfulWorkMode(hostB), "failed attempt does not overwrite hostB mode");
+        check(mem.wasLastModeVibeLayout(hostB), "failed attempt preserves hostB vibe flag");
+
+        // Removing hostA deletes ONLY hostA without affecting same-name hostB.
+        check(mem.removeHost(hostA), "removeHost removes hostA");
+        checkEq("", mem.getLastSuccessfulWorkMode(hostA), "hostA memory cleared");
+        checkEq(DefaultConnectModePolicy.MODE_STAY_HOME,
+            mem.getHostDefaultPreference(hostA, DefaultConnectModePolicy.MODE_STAY_HOME),
+            "hostA preference cleared");
+        checkEq(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD,
+            mem.getLastSuccessfulWorkMode(hostB), "hostB unaffected by hostA removal");
+        checkEq(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY,
+            mem.getHostDefaultPreference(hostB, DefaultConnectModePolicy.MODE_STAY_HOME),
+            "hostB preference unaffected by hostA removal");
+    }
+
+    private static void testVibeCodingIsLayoutAliasAndNeverAutoResumesAudio() {
+        check(DefaultConnectModePolicy.isVibeCodingAlias("vibe_coding"), "vibe_coding recognized as alias");
+        check(!DefaultConnectModePolicy.isWorkMode("vibe_coding"), "vibe_coding is NOT a 6th work mode");
+        check(DefaultConnectModePolicy.isWorkMode("input_share"), "input_share IS a work mode");
+        checkEq("keyboard_trackpad", DefaultConnectModePolicy.normalizeLastWorkMode("vibe_coding"),
+            "vibe_coding normalizes to keyboard_trackpad");
+        checkEq("键鼠共享", DefaultConnectModePolicy.workModeTitle("input_share"), "input_share title");
+        checkEq("键盘与触控板", DefaultConnectModePolicy.workModeTitle("vibe_coding"),
+            "vibe_coding title maps to keyboard_trackpad");
+
+        // restore_last when lastSuccessfulWorkMode was keyboard_trackpad + vibe layout.
+        final DefaultConnectModePolicy.SessionController ctrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision d = ctrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_RESTORE_LAST,
+            DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD,
+            true, true, false,
+            false, false, true, null, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, d.action, "vibe restore enters mode");
+        checkEq(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD, d.targetWorkMode,
+            "vibe restore targets keyboard_trackpad");
+        check(d.openVibeLayout, "vibe restore opens vibe layout");
+        check(!d.resumeRecording, "vibe restore never auto-starts mic recording");
+        check(!d.resumePttLock, "vibe restore never auto-resumes locked PTT");
+        check(!d.resumePendingSend, "vibe restore never auto-sends pending message");
+    }
+
+    private static void testExplicitUserClickOverridesAutoPrefsConnectedAndPending() {
+        // Pending-connect path: user clicks Mirror while handshake not ready and auto-pref is stay_home.
+        final DefaultConnectModePolicy.SessionController pendingCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.PendingTaskIntent mirrorClick =
+            new DefaultConnectModePolicy.PendingTaskIntent(
+                "host-alpha",
+                DefaultConnectModePolicy.MODE_MIRROR_DISPLAY,
+                "usb_rndis",
+                true,
+                false);
+        final DefaultConnectModePolicy.Decision whilePending = pendingCtrl.evaluate(
+            true, false, false, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            true, true, false,
+            false, false, false, mirrorClick, "host-alpha");
+        checkEq(DefaultConnectModePolicy.Action.NONE, whilePending.action,
+            "pending explicit click waits for sessionReady");
+        check(!pendingCtrl.isAutoEnterConsumedForSession(),
+            "pending explicit click is NOT dropped before sessionReady");
+
+        final DefaultConnectModePolicy.Decision onceReady = pendingCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            true, true, false,
+            false, false, false, mirrorClick, "host-alpha");
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, onceReady.action,
+            "pending explicit click enters once ready even with stay_home");
+        checkEq(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY, onceReady.targetWorkMode,
+            "pending explicit click enters exact clicked mode, not extend_display");
+
+        // Already-connected path: session was already consumed by stay_home, then user clicks Vibe Coding.
+        final DefaultConnectModePolicy.SessionController connectedCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision firstStayHome = connectedCtrl.evaluate(
+            true, true, true, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            true, true, false);
+        checkEq(DefaultConnectModePolicy.Action.NONE, firstStayHome.action, "initial stay_home");
+        check(connectedCtrl.isAutoEnterConsumedForSession(), "initial stay_home consumed");
+
+        final DefaultConnectModePolicy.PendingTaskIntent vibeClick =
+            new DefaultConnectModePolicy.PendingTaskIntent(
+                "host-alpha",
+                DefaultConnectModePolicy.MODE_VIBE_CODING,
+                "auto",
+                true,
+                false);
+        final DefaultConnectModePolicy.Decision explicitVibe = connectedCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_RESTORE_LAST,
+            DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            true, true, false,
+            false, false, false, vibeClick, "host-alpha");
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, explicitVibe.action,
+            "explicit click overrides consumed restore_last");
+        checkEq(DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD, explicitVibe.targetWorkMode,
+            "explicit vibe click targets keyboard_trackpad");
+        check(explicitVibe.openVibeLayout, "explicit vibe click opens vibe layout");
+        check(!explicitVibe.resumeRecording, "explicit vibe click does not auto-record");
+
+        // Intent bound to host-alpha MUST NOT leak onto host-beta.
+        final DefaultConnectModePolicy.SessionController otherHostCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision leakedCheck = otherHostCtrl.evaluate(
+            true, true, true, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            "",
+            true, true, false,
+            false, false, false, mirrorClick, "host-beta");
+        checkEq(DefaultConnectModePolicy.Action.NONE, leakedCheck.action,
+            "explicit intent for host-alpha must not leak to host-beta");
+    }
+
+    private static void testInputShareRequiresConsentVerificationAndExplicitClick() {
+        // restore_last hitting input_share without consent/verification -> stay home with notice.
+        final DefaultConnectModePolicy.SessionController unauthCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision unauth = unauthCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_RESTORE_LAST,
+            DefaultConnectModePolicy.MODE_INPUT_SHARE,
+            true, true, false,
+            false, false, false, null, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, unauth.action,
+            "input_share without consent stays home");
+        checkEq(DefaultConnectModePolicy.NOTICE_INPUT_SHARE_REQUIRES_CONSENT, unauth.noticeMessage,
+            "input_share unauth notice");
+
+        // Consent granted but AOA HID NOT verified -> stay home with notice.
+        final DefaultConnectModePolicy.SessionController unverifiedCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.PendingTaskIntent explicitShare =
+            new DefaultConnectModePolicy.PendingTaskIntent(
+                "host-1", DefaultConnectModePolicy.MODE_INPUT_SHARE, "usb_aoa", true, false);
+        final DefaultConnectModePolicy.Decision unverified = unverifiedCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            "",
+            true, true, false,
+            true, false, false, explicitShare, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, unverified.action,
+            "input_share without verified AOA HID stays home");
+
+        // Even with consent + verification, auto-connect (no explicit click) MUST NOT auto-enter.
+        final DefaultConnectModePolicy.SessionController autoCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision autoAttempt = autoCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_RESTORE_LAST,
+            DefaultConnectModePolicy.MODE_INPUT_SHARE,
+            true, true, false,
+            true, true, false, null, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, autoAttempt.action,
+            "input_share never auto-enters on auto-connect even if previously consented");
+
+        // Explicit click + independent consent + verified AOA HID -> allowed.
+        final DefaultConnectModePolicy.SessionController okCtrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision ok = okCtrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            "",
+            true, true, false,
+            true, true, false, explicitShare, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.ENTER_MODE, ok.action,
+            "explicit input_share with consent and verified HID enters");
+        checkEq(DefaultConnectModePolicy.MODE_INPUT_SHARE, ok.targetWorkMode,
+            "target is input_share");
+    }
+
+    private static void testRestartRecoveryNeverAutoResumesSensitiveInputOrVibe() {
+        final DefaultConnectModePolicy.PendingTaskIntent shareBeforeRestart =
+            new DefaultConnectModePolicy.PendingTaskIntent(
+                "host-1", DefaultConnectModePolicy.MODE_INPUT_SHARE, "usb_aoa", true, true);
+        final DefaultConnectModePolicy.RestartRecoveryState shareRecovery =
+            shareBeforeRestart.consumeAfterRestart();
+        check(shareRecovery.reviewRequired, "input_share restart requires review");
+        check(!shareRecovery.autoEnterAllowed, "input_share restart disallows auto-enter");
+        check(!shareRecovery.pendingIntent.explicitUserClick,
+            "input_share restart strips explicitUserClick");
+        checkEq(DefaultConnectModePolicy.NOTICE_INPUT_SHARE_RESTART_REVIEW,
+            shareRecovery.noticeMessage, "input_share restart notice");
+
+        final DefaultConnectModePolicy.SessionController ctrl =
+            new DefaultConnectModePolicy.SessionController();
+        final DefaultConnectModePolicy.Decision dShare = ctrl.evaluate(
+            true, true, false, true,
+            DefaultConnectModePolicy.MODE_STAY_HOME,
+            "",
+            true, true, false,
+            true, true, false, shareBeforeRestart, "host-1");
+        checkEq(DefaultConnectModePolicy.Action.STAY_HOME_WITH_NOTICE, dShare.action,
+            "evaluate blocks pre-restart input_share");
+        check(dShare.requiresReview, "evaluate marks pre-restart input_share for review");
+
+        final DefaultConnectModePolicy.PendingTaskIntent vibeBeforeRestart =
+            new DefaultConnectModePolicy.PendingTaskIntent(
+                "host-1", DefaultConnectModePolicy.MODE_VIBE_CODING, "auto", true, false)
+                .markCreatedBeforeRestart();
+        final DefaultConnectModePolicy.RestartRecoveryState vibeRecovery =
+            vibeBeforeRestart.consumeAfterRestart();
+        check(vibeRecovery.reviewRequired, "vibe restart requires review");
+        check(!vibeRecovery.autoEnterAllowed, "vibe restart disallows auto-enter");
+        check(vibeRecovery.openVibeLayout, "vibe restart preserves vibe layout for review");
+        check(!vibeRecovery.resumeRecording, "vibe restart never resumes recording");
+        check(!vibeRecovery.resumePttLock, "vibe restart never resumes PTT lock");
+        check(!vibeRecovery.resumePendingSend, "vibe restart never resumes pending send");
+    }
+
+    private static void testTabletVsPhoneFirstTimeRecommendations() {
+        checkEq(DefaultConnectModePolicy.MODE_EXTEND_DISPLAY,
+            DefaultConnectModePolicy.recommendedQuickAction(false, ""),
+            "tablet first-time recommends extend_display");
+        checkEq("扩展副屏",
+            DefaultConnectModePolicy.recommendedQuickActionTitle(false, ""),
+            "tablet first-time recommendation title");
+        checkEq(DefaultConnectModePolicy.MODE_MIRROR_DISPLAY,
+            DefaultConnectModePolicy.recommendedQuickAction(false, DefaultConnectModePolicy.MODE_MIRROR_DISPLAY),
+            "tablet with history recommends last successful mode");
+        checkEq("", DefaultConnectModePolicy.recommendedQuickAction(true, ""),
+            "phone first-time stays on explicit mode selection");
+        checkEq("", DefaultConnectModePolicy.recommendedQuickActionTitle(true, ""),
+            "phone first-time recommendation title is empty");
+        checkEq("",
+            DefaultConnectModePolicy.recommendedQuickAction(true, DefaultConnectModePolicy.MODE_KEYBOARD_TRACKPAD),
+            "phone stays on explicit mode selection");
     }
 }

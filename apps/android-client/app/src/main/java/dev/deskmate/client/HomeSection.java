@@ -699,12 +699,12 @@ final class HomeSection {
             0xFF0F766E, 0xFF2DD4BF, state.hostSupportsMirror));
         if (!state.isPhone) {
             modes.add(new ModeSpec(
-                UiModels.WORK_MODE_DRAWING_TABLET, "数位屏画板",
+                UiModels.WORK_MODE_DRAWING_TABLET, "数位板",
                 "压感倾斜绘板 · 侧边快捷键", VectorGlyphDrawable.Glyph.MODE_TABLET,
                 0xFF7C3AED, 0xFFEC4899, state.hostSupportsStylus));
         }
         modes.add(new ModeSpec(
-            UiModels.WORK_MODE_KEYBOARD_TRACKPAD, "无线触控板",
+            UiModels.WORK_MODE_KEYBOARD_TRACKPAD, "键盘与触控板",
             "上键盘下触控 · 多指手势", VectorGlyphDrawable.Glyph.MODE_TRACKPAD,
             0xFFB45309, 0xFFF59E0B, true));
 

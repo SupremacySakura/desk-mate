@@ -88,6 +88,11 @@ pub struct SnapshotActiveSession {
     pub input_enabled: bool,
     pub lan_rtt_ms: f32,
     pub lan_loss_pct: f32,
+    pub peer_protocol_caps: u16,
+    pub peer_is_legacy: bool,
+    pub readiness_stage: u8,
+    pub surface_generation: u32,
+    pub aoa_hid_verified: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

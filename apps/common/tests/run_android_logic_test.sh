@@ -67,8 +67,10 @@ echo "==> javac pure-Java Android logic tests"
   "$JAVA_SRC/HdrDisplayPolicy.java" \
   "$JAVA_SRC/TouchBarCustomScenes.java" \
   "$JAVA_SRC/DefaultConnectModePolicy.java" \
+  "$JAVA_SRC/InputShareConsentState.java" \
   "$JAVA_SRC/LanClientPolicy.java" \
   "$JAVA_SRC/ThemeTokens.java" \
+  "$JAVA_SRC/MobileWorkspaceModel.java" \
   "$JAVA_SRC/UpdatePolicy.java" \
   "$TEST_SRC/DrawingTabletLogicTest.java" \
   "$TEST_SRC/PressureCurveTest.java" \
@@ -80,9 +82,11 @@ echo "==> javac pure-Java Android logic tests"
   "$TEST_SRC/HdrDisplayPolicyTest.java" \
   "$TEST_SRC/TouchBarCustomScenesTest.java" \
   "$TEST_SRC/DefaultConnectModePolicyTest.java" \
+  "$TEST_SRC/InputShareConsentStateTest.java" \
   "$TEST_SRC/MultiFingerTouchPassthroughTest.java" \
   "$TEST_SRC/LanClientPolicyTest.java" \
   "$TEST_SRC/MobileThemeAndSettingsModelTest.java" \
+  "$TEST_SRC/MobileWorkspaceModelTest.java" \
   "$TEST_SRC/AppUpdatePolicyTest.java"
 
 echo "==> java dev.deskmate.client.DrawingTabletLogicTest"
@@ -115,6 +119,9 @@ echo "==> java dev.deskmate.client.TouchBarCustomScenesTest"
 echo "==> java dev.deskmate.client.DefaultConnectModePolicyTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.DefaultConnectModePolicyTest
 
+echo "==> java dev.deskmate.client.InputShareConsentStateTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.InputShareConsentStateTest
+
 echo "==> java dev.deskmate.client.MultiFingerTouchPassthroughTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MultiFingerTouchPassthroughTest
 
@@ -123,6 +130,9 @@ echo "==> java dev.deskmate.client.LanClientPolicyTest"
 
 echo "==> java dev.deskmate.client.MobileThemeAndSettingsModelTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MobileThemeAndSettingsModelTest
+
+echo "==> java dev.deskmate.client.MobileWorkspaceModelTest"
+"$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.MobileWorkspaceModelTest
 
 echo "==> java dev.deskmate.client.AppUpdatePolicyTest"
 "$JAVA_HOME/bin/java" -cp "$TMP_CLASSES" dev.deskmate.client.AppUpdatePolicyTest
