@@ -1055,3 +1055,533 @@ fn null_surface_commit_stream_succeeds_and_lazy_set_surface_opens_decoder() {
     assert!(engine.session().boundary().decoder().is_open());
     assert_eq!(engine.snapshot().surface, "ready");
 }
+
+#[derive(Default)]
+struct StalledProgressDecoder {
+    opened: bool,
+    opens: usize,
+    closes: usize,
+    pushed: usize,
+    rendered: u64,
+}
+
+impl VideoDecoderBackend for StalledProgressDecoder {
+    unsafe fn open(
+        &mut self,
+        _config: &VideoDecoderConfig,
+        _native_window: *mut c_void,
+    ) -> Result<(), String> {
+        self.opened = true;
+        self.opens += 1;
+        Ok(())
+    }
+
+    unsafe fn set_surface(&mut self, native_window: *mut c_void) -> Result<(), String> {
+        if native_window.is_null() {
+            self.close();
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, _access_unit: &[u8], _pts_us: i64, _keyframe: bool) -> bool {
+        if !self.opened {
+            return false;
+        }
+        self.pushed += 1;
+        true
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.opened = false;
+        self.closes += 1;
+    }
+
+    fn consume_keyframe_request(&mut self) -> bool {
+        false
+    }
+
+    fn progress(&self) -> Option<deskmate_mobile_engine::VideoProgress> {
+        Some(deskmate_mobile_engine::VideoProgress {
+            submitted: self.pushed as u64,
+            decoded: 0,
+            rendered: self.rendered,
+            ..Default::default()
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        self.opened
+    }
+}
+
+#[test]
+fn render_stall_uses_real_decoder_progress_and_rebuilds_decoder_with_idr() {
+    let host_to_dev = Rc::new(RefCell::new(Pipe::default()));
+    let dev_to_host = Rc::new(RefCell::new(Pipe::default()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let caps = CapabilitySet {
+        encoders: vec![VideoEncoder::H264],
+        pixel_formats: vec![PixelFormat::Nv12],
+        resolutions: vec![DisplayResolution {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 60,
+        }],
+    };
+    let mut host = HostSession::new(
+        DirectedIo {
+            inbound: Rc::clone(&dev_to_host),
+            outbound: Rc::clone(&host_to_dev),
+        },
+        Arc::clone(&clock),
+        HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 0x3344_5566,
+            accept_device_resolution: true,
+            ..HostSessionConfig::default()
+        },
+        NoopHostBoundary,
+    );
+    let mut engine = MobileEngine::new(
+        DirectedIo {
+            inbound: Rc::clone(&host_to_dev),
+            outbound: Rc::clone(&dev_to_host),
+        },
+        Arc::clone(&clock),
+        DeviceSessionConfig {
+            capabilities: caps,
+            session_nonce: 0x4242,
+            ..DeviceSessionConfig::default()
+        },
+        StalledProgressDecoder::default(),
+        FakeAudioOutput::default(),
+        None,
+    );
+    let mut fake_window = 0x5678usize;
+    unsafe {
+        engine
+            .set_surface((&mut fake_window as *mut usize).cast::<c_void>())
+            .expect("set_surface");
+    }
+
+    host.start();
+    engine.start();
+    for _ in 0..8 {
+        engine.pump();
+        host.pump();
+    }
+    assert_eq!(host.state(), SessionState::Streaming);
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(engine.session().state(), SessionState::Streaming);
+    assert_eq!(engine.snapshot().decoder_opens, 1);
+
+    // Baseline check (already reset at start_with_generation).
+    let base_idr = host.pending_idr_request();
+    assert!(base_idr.is_none(), "unexpected pending IDR before stall");
+    assert_eq!(
+        engine.evaluate_render_stall(1_100),
+        RenderStallDecision::None
+    );
+
+    // Push more frames that decoder.push() accepts, while progress().rendered stays 0!
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x41, 0x99], 2000, false),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(engine.session().boundary().decoder().pushed, 2);
+    assert_eq!(engine.snapshot().frames, 0);
+
+    // Record recent RX activity, then advance past the 1500ms first-attempt threshold.
+    assert_eq!(
+        engine.evaluate_render_stall(1_500),
+        RenderStallDecision::None
+    );
+    assert_eq!(
+        engine.evaluate_render_stall(2_600),
+        RenderStallDecision::RecoverDecoder
+    );
+    assert_eq!(engine.snapshot().decoder_recoveries, 1);
+    assert_eq!(engine.snapshot().decoder_opens, 2);
+    assert_eq!(engine.session().boundary().decoder().closes, 1);
+    assert!(engine.session().boundary().decoder().is_open());
+
+    // Flush outbound recovery IDR request to the host and confirm it arrived.
+    engine.pump();
+    host.pump();
+    assert!(
+        host.pending_idr_request().is_some(),
+        "expected render-stall recovery to send IDR request to host"
+    );
+}
+
+#[derive(Default)]
+struct ControllableP010Decoder {
+    opened: bool,
+    fail_10bit_open: bool,
+    opens: Vec<VideoDecoderConfig>,
+    keyframe_request: bool,
+    rendered: u64,
+    errors: u64,
+}
+
+impl VideoDecoderBackend for ControllableP010Decoder {
+    unsafe fn open(
+        &mut self,
+        config: &VideoDecoderConfig,
+        _native_window: *mut c_void,
+    ) -> Result<(), String> {
+        if config.is_10bit && self.fail_10bit_open {
+            return Err("mock p010 open failure".to_owned());
+        }
+        self.opened = true;
+        self.opens.push(config.clone());
+        Ok(())
+    }
+
+    unsafe fn set_surface(&mut self, native_window: *mut c_void) -> Result<(), String> {
+        if native_window.is_null() {
+            self.close();
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, _access_unit: &[u8], _pts_us: i64, _keyframe: bool) -> bool {
+        self.opened
+    }
+
+    fn close(&mut self) {
+        self.opened = false;
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn consume_keyframe_request(&mut self) -> bool {
+        std::mem::take(&mut self.keyframe_request)
+    }
+
+    fn is_open(&self) -> bool {
+        self.opened
+    }
+
+    fn progress(&self) -> Option<deskmate_mobile_engine::VideoProgress> {
+        Some(deskmate_mobile_engine::VideoProgress {
+            rendered: self.rendered,
+            errors: self.errors,
+            ..Default::default()
+        })
+    }
+}
+
+type P010TestEngine =
+    MobileEngine<DirectedIo, Arc<ManualClock>, ControllableP010Decoder, FakeAudioOutput>;
+
+fn p010_session_pair(
+    host_caps_flags: u16,
+    fail_10bit_open: bool,
+) -> (TestHost, P010TestEngine, Arc<ManualClock>) {
+    let host_to_dev = Rc::new(RefCell::new(Pipe::default()));
+    let dev_to_host = Rc::new(RefCell::new(Pipe::default()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let caps = CapabilitySet {
+        encoders: vec![VideoEncoder::Hevc],
+        pixel_formats: vec![PixelFormat::P010, PixelFormat::Nv12],
+        resolutions: vec![DisplayResolution {
+            width: 1920,
+            height: 1200,
+            refresh_hz: 60,
+        }],
+    };
+    let host = HostSession::new(
+        DirectedIo {
+            inbound: Rc::clone(&dev_to_host),
+            outbound: Rc::clone(&host_to_dev),
+        },
+        Arc::clone(&clock),
+        HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 0x7788_99aa,
+            host_capabilities: HostCapabilities {
+                host_os: HostOs::MacOS,
+                trackpad_backend: TrackpadBackend::NativeVirtualHid,
+                input_capabilities: host_caps_flags,
+            },
+            ..HostSessionConfig::default()
+        },
+        NoopHostBoundary,
+    );
+    let mut engine = MobileEngine::new(
+        DirectedIo {
+            inbound: host_to_dev,
+            outbound: dev_to_host,
+        },
+        Arc::clone(&clock),
+        DeviceSessionConfig {
+            capabilities: caps,
+            session_nonce: 0xbeef_1234,
+            supports_clipboard_sync: true,
+            ..DeviceSessionConfig::default()
+        },
+        ControllableP010Decoder {
+            fail_10bit_open,
+            ..Default::default()
+        },
+        FakeAudioOutput::default(),
+        None,
+    );
+    unsafe {
+        engine.set_surface(0x2222usize as *mut c_void).unwrap();
+    }
+    engine.set_client_hdr_capabilities(true, true, "c2.test.hevc.decoder");
+    (host, engine, clock)
+}
+
+#[test]
+fn p010_open_failure_triggers_runtime_main10_fallback() {
+    let (mut host, mut engine, _clock) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10, true);
+    assert!(engine.can_use_hardware_main10());
+    assert!(engine.set_dynamic_range_mode(DynamicRangeMode::HDR10_PQ));
+
+    host.start();
+    engine.start();
+    for _ in 0..6 {
+        engine.pump();
+        host.pump();
+    }
+
+    let snap = engine.snapshot();
+    assert!(snap.runtime_main10_fallback);
+    assert!(snap.hdr_fallback_8bit);
+    assert!(!engine.can_use_hardware_main10());
+    assert_eq!(
+        engine
+            .preferences()
+            .pending_color_message_for_host(true)
+            .dynamic_range_mode,
+        DynamicRangeMode::SDR_8_BIT
+    );
+}
+
+#[test]
+fn p010_repeated_errors_and_keyframe_requests_trigger_main10_fallback() {
+    // Subcase A: 3 consecutive keyframe requests with rendered == 0 trigger fallback.
+    let (mut host, mut engine, _clock) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10, false);
+    assert!(engine.set_dynamic_range_mode(DynamicRangeMode::HDR10_PQ));
+    host.start();
+    engine.start();
+    for _ in 0..6 {
+        engine.pump();
+        host.pump();
+    }
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(engine.session().state(), SessionState::Streaming);
+    // Flush and clear initial color profile request before triggering errors.
+    engine.pump();
+    host.pump();
+    let _ = host.take_color_profile_messages();
+
+    for attempt in 1..=3 {
+        engine
+            .session_mut()
+            .boundary_mut()
+            .decoder_mut()
+            .keyframe_request = true;
+        engine.pump();
+        if attempt < 3 {
+            assert!(!engine.snapshot().runtime_main10_fallback);
+        }
+    }
+    assert!(engine.snapshot().runtime_main10_fallback);
+    assert!(engine.snapshot().hdr_fallback_8bit);
+    assert!(!engine.can_use_hardware_main10());
+    // Flush the downgraded SDR_8_BIT ColorProfileMessage to Host.
+    engine.pump();
+    host.pump();
+    let cp_msgs = host.take_color_profile_messages();
+    assert_eq!(cp_msgs.len(), 1);
+    assert_eq!(cp_msgs[0].dynamic_range_mode, DynamicRangeMode::SDR_8_BIT);
+
+    // Subcase B: rendered > 0 does NOT trigger fallback even with errors >= 3.
+    let (mut host2, mut engine2, _clock2) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10, false);
+    host2.start();
+    engine2.start();
+    for _ in 0..6 {
+        engine2.pump();
+        host2.pump();
+    }
+    assert_eq!(
+        host2.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host2.pump();
+    engine2.pump();
+    {
+        let dec = engine2.session_mut().boundary_mut().decoder_mut();
+        dec.rendered = 5;
+        dec.errors = 4;
+        dec.keyframe_request = true;
+    }
+    engine2.pump();
+    assert!(!engine2.snapshot().runtime_main10_fallback);
+
+    // Subcase C: rendered == 0 and progress.errors >= 3 triggers fallback directly.
+    {
+        let dec = engine2.session_mut().boundary_mut().decoder_mut();
+        dec.rendered = 0;
+        dec.errors = 3;
+    }
+    engine2.pump();
+    assert!(engine2.snapshot().runtime_main10_fallback);
+}
+
+#[test]
+fn hdr_capability_matrix_and_host_ack_syncs_decoder_color_config() {
+    // Case 1: !host_supports_hdr10 -> SDR_8_BIT
+    let (mut host_no_hdr, mut engine_no_hdr, _clock1) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE, false);
+    host_no_hdr.start();
+    engine_no_hdr.start();
+    for _ in 0..6 {
+        engine_no_hdr.pump();
+        host_no_hdr.pump();
+    }
+    assert_eq!(
+        host_no_hdr.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host_no_hdr.pump();
+    engine_no_hdr.pump();
+    engine_no_hdr.set_client_hdr_capabilities(true, true, "c2.test.hevc.decoder");
+    assert!(engine_no_hdr.set_color_profile(ColorProfileMode::DisplayP3));
+    assert!(engine_no_hdr.set_dynamic_range_mode(DynamicRangeMode::HDR10_PQ));
+    engine_no_hdr.pump();
+    host_no_hdr.pump();
+    let msgs = host_no_hdr.take_color_profile_messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].dynamic_range_mode, DynamicRangeMode::SDR_8_BIT);
+    assert_eq!(
+        engine_no_hdr.session().boundary().dynamic_range_mode(),
+        Some(i32::from(DynamicRangeMode::SDR_8_BIT.as_u8()))
+    );
+
+    // Case 2: host_supports_hdr10 && main10 && !hdr10_display -> SDR_10_BIT
+    let (mut host, mut engine, _clock2) =
+        p010_session_pair(K_INPUT_CAP_COLOR_PROFILE | K_INPUT_CAP_HDR10, false);
+    host.start();
+    engine.start();
+    for _ in 0..6 {
+        engine.pump();
+        host.pump();
+    }
+    assert_eq!(
+        host.send_video_frame(&[0, 0, 0, 1, 0x40, 0x01], 1000, true),
+        VideoSendStatus::Sent
+    );
+    host.pump();
+    engine.pump();
+    engine.set_client_hdr_capabilities(true, false, "c2.test.hevc.decoder");
+    assert!(engine.set_color_profile(ColorProfileMode::DisplayP3));
+    assert!(engine.set_dynamic_range_mode(DynamicRangeMode::HDR10_PQ));
+    engine.pump();
+    host.pump();
+    let msgs = host.take_color_profile_messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].dynamic_range_mode, DynamicRangeMode::SDR_10_BIT);
+
+    // Host ack downgrading to SDR_8_BIT immediately syncs boundary decoder color config.
+    assert_eq!(
+        host.send_color_profile(&ColorProfileMessage {
+            flags: K_COLOR_PROFILE_FLAG_FALLBACK_8BIT,
+            color_mode: ColorProfileMode::StandardSrgb,
+            dynamic_range_mode: DynamicRangeMode::SDR_8_BIT,
+        }),
+        SessionCommandStatus::Ok
+    );
+    host.pump();
+    engine.pump();
+    assert_eq!(
+        engine.session().boundary().color_mode(),
+        i32::from(ColorProfileMode::StandardSrgb as u8)
+    );
+    assert_eq!(
+        engine.session().boundary().dynamic_range_mode(),
+        Some(i32::from(DynamicRangeMode::SDR_8_BIT.as_u8()))
+    );
+
+    // Triggering a surface detach/reattach passes the synced color profile into VideoDecoderBackend::open.
+    unsafe {
+        engine.set_surface(std::ptr::null_mut()).unwrap();
+        engine.set_surface(0x3333usize as *mut c_void).unwrap();
+    }
+    let last_open = engine
+        .session()
+        .boundary()
+        .decoder()
+        .opens
+        .last()
+        .expect("reopened config");
+    assert_eq!(
+        last_open.color_mode,
+        i32::from(ColorProfileMode::StandardSrgb as u8)
+    );
+    assert_eq!(
+        last_open.dynamic_range_mode,
+        i32::from(DynamicRangeMode::SDR_8_BIT.as_u8())
+    );
+}
+
+#[test]
+fn clipboard_repeats_previous_remote_value_after_local_change() {
+    let (mut host, mut engine, clock) = session_pair_with_caps();
+    drive_to_streaming(&mut host, &mut engine);
+
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_cb = Arc::clone(&received);
+    engine.set_clipboard_callback(Some(Arc::new(move |text| {
+        received_cb.lock().unwrap().push(text.to_owned());
+    })));
+
+    // PC -> tablet "A" (delivered)
+    assert_eq!(host.send_clipboard_text("A"), ClipboardSendStatus::Sent);
+    host.pump();
+    engine.pump();
+    assert_eq!(*received.lock().unwrap(), vec!["A".to_owned()]);
+
+    // Tablet -> PC "B" (invalidates inbound dedup)
+    assert_eq!(
+        engine.send_clipboard_text("B"),
+        ClipboardOutgoingDecision::Send
+    );
+    engine.pump();
+    host.pump();
+
+    // Advance past 1500ms echo-guard window; PC -> tablet "A" must be delivered again!
+    clock.advance_ns(2_000_000_000);
+    assert_eq!(host.send_clipboard_text("A"), ClipboardSendStatus::Sent);
+    host.pump();
+    engine.pump();
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec!["A".to_owned(), "A".to_owned()]
+    );
+}

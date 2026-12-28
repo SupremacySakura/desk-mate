@@ -4,10 +4,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Pure-Java LAN client policy (zero android.* / org.json.* dependencies so it
@@ -1022,6 +1024,149 @@ final class LanClientPolicy {
             return false;
         }
         return wiredFirst;
+    }
+
+    /**
+     * Channel-scoped Home card deduplication so USB AOA and LAN entries for the
+     * same host never hide each other while duplicate records within a single
+     * channel (e.g., active LAN endpoint vs discovery list) are still merged.
+     */
+    static final class HomeCardDedup {
+        private final Set<String> usbIds = new HashSet<>();
+        private final Set<String> usbNames = new HashSet<>();
+        private final Set<String> lanIds = new HashSet<>();
+        private final Set<String> lanIps = new HashSet<>();
+        private final Set<String> lanFingerprints = new HashSet<>();
+        private final Set<String> lanNames = new HashSet<>();
+
+        private static String norm(String raw) {
+            return raw != null ? raw.trim().toLowerCase(Locale.US) : "";
+        }
+
+        void record(String channel, String id, String ip, String fingerprint, String hostName) {
+            final String ch = norm(channel);
+            final String nId = norm(id);
+            final String nIp = norm(ip);
+            final String nFp = norm(fingerprint);
+            final String nName = norm(hostName);
+            if ("usb".equals(ch)) {
+                if (!nId.isEmpty()) usbIds.add(nId);
+                if (!nName.isEmpty()) usbNames.add(nName);
+            } else {
+                if (!nId.isEmpty()) lanIds.add(nId);
+                if (!nIp.isEmpty()) lanIps.add(nIp);
+                if (!nFp.isEmpty()) lanFingerprints.add(nFp);
+                if (!nName.isEmpty()) lanNames.add(nName);
+            }
+        }
+
+        boolean shouldSkipLanHost(String ip, String fingerprint) {
+            final String nIp = norm(ip);
+            final String nFp = norm(fingerprint);
+            return (!nIp.isEmpty() && lanIps.contains(nIp))
+                || (!nFp.isEmpty() && lanFingerprints.contains(nFp));
+        }
+
+        boolean shouldSkipUsbStandby(String id, String hostName) {
+            final String nId = norm(id);
+            final String nName = norm(hostName);
+            return (!nId.isEmpty() && usbIds.contains(nId))
+                || (!nName.isEmpty() && usbNames.contains(nName));
+        }
+
+        boolean shouldSkipRecentHost(String channel, String id, String hostName) {
+            final String ch = norm(channel);
+            final String nId = norm(id);
+            final String nName = norm(hostName);
+            if ("usb".equals(ch)) {
+                return (!nId.isEmpty() && usbIds.contains(nId))
+                    || (!nName.isEmpty() && usbNames.contains(nName));
+            }
+            return (!nId.isEmpty() && lanIds.contains(nId))
+                || (!nName.isEmpty() && lanNames.contains(nName));
+        }
+    }
+
+    static boolean shouldPinAlternateChannelVisible(String pinnedChannel,
+                                                    String pinnedName,
+                                                    String candidateChannel,
+                                                    String candidateName) {
+        final String pCh = pinnedChannel != null ? pinnedChannel.trim().toLowerCase(Locale.US) : "";
+        final String cCh = candidateChannel != null ? candidateChannel.trim().toLowerCase(Locale.US) : "";
+        if (pCh.isEmpty() || cCh.isEmpty() || pCh.equals(cCh)) {
+            return false;
+        }
+        final String pName = pinnedName != null ? pinnedName.trim().toLowerCase(Locale.US) : "";
+        final String cName = candidateName != null ? candidateName.trim().toLowerCase(Locale.US) : "";
+        return !pName.isEmpty() && pName.equals(cName);
+    }
+
+    /**
+     * Keeps alternate-channel switch cards visibly rendered right below the
+     * Home hero card (even when hostSwitcherExpanded is false):
+     * - same-host alternate transport (USB AOA <-> LAN)
+     * - any physically attached USB standby card while LAN is pinned
+     * - any online LAN host while a USB hero card is not actively streaming
+     */
+    static boolean shouldPinCompanionHostVisible(String pinnedChannel,
+                                                 String pinnedName,
+                                                 boolean pinnedStreaming,
+                                                 String candidateChannel,
+                                                 String candidateName,
+                                                 boolean candidateOnline,
+                                                 boolean candidateRecentRecord) {
+        if (shouldPinAlternateChannelVisible(
+                pinnedChannel, pinnedName, candidateChannel, candidateName)) {
+            return true;
+        }
+        final String pCh = pinnedChannel != null ? pinnedChannel.trim().toLowerCase(Locale.US) : "";
+        final String cCh = candidateChannel != null ? candidateChannel.trim().toLowerCase(Locale.US) : "";
+        if ("lan".equals(pCh) && "usb".equals(cCh) && candidateOnline && !candidateRecentRecord) {
+            return true;
+        }
+        if ("usb".equals(pCh) && !pinnedStreaming
+                && "lan".equals(cCh) && candidateOnline && !candidateRecentRecord) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Shows an explicit disconnect/stop button on a pinned USB hero card when
+     * it is not actively streaming (preparing / authorizing / error / stalled).
+     */
+    static boolean shouldShowHeroDisconnectAction(String pinnedChannel,
+                                                  boolean pinnedActiveSession,
+                                                  boolean pinnedFrameReady,
+                                                  String linkStateName) {
+        final String pCh = pinnedChannel != null ? pinnedChannel.trim().toLowerCase(Locale.US) : "";
+        if (!"usb".equals(pCh) || pinnedFrameReady) {
+            return false;
+        }
+        if (pinnedActiveSession) {
+            return true;
+        }
+        final String state = linkStateName != null ? linkStateName.trim().toUpperCase(Locale.US) : "";
+        return "CONNECTED".equals(state)
+            || "AUTHORIZING".equals(state)
+            || "ERROR".equals(state);
+    }
+
+    static boolean shouldUseInPlaceUsbReconnect(boolean lanSessionActive,
+                                                boolean usbConnected,
+                                                boolean started,
+                                                String sessionStage) {
+        if (lanSessionActive || !usbConnected || !started) {
+            return false;
+        }
+        final String stage = sessionStage != null ? sessionStage.trim().toLowerCase(Locale.US) : "";
+        if (stage.isEmpty()) {
+            return false;
+        }
+        return !"disconnected".equals(stage)
+            && !"stopped".equals(stage)
+            && !"failed".equals(stage)
+            && !"idle".equals(stage);
     }
 
     static boolean shouldEvictOnLanError(String code, String detail) {

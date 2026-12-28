@@ -368,6 +368,7 @@ desk-mate/
 
 ## Troubleshooting
 
+- **Testing USB AOA direct connection**: Turn off USB tethering on the mobile device and reconnect the cable. If the accessory is attached but the session stalls, use **Reconnect USB** on the mobile home screen to reopen the accessory.
 - **Windows: Stays stuck on "Waiting for USB connection" or negotiation after tapping Allow**:
   If using legacy USB AOA mode, run the one-click WinUSB binder (`drivers/wdi-bind.exe`) from DeskMate Studio — see **[Step 1 (Optional)](#step-1-optional-bind-usb-aoa-winusb-driver--check-port-conflicts)** — or use **Zadig** as a manual fallback to bind **WinUSB** to `18D1:2D00` / `18D1:2D01` (`Interface 0`), or install **UsbDk**, and close any running `hdc`, `adb`, or vendor phone-assistant process. Alternatively, enable **USB Tethering** for driver-free IP-over-USB or connect over private LAN.
 - **Windows: No new extended display is created (or only a manually selected physical monitor is shown)**:

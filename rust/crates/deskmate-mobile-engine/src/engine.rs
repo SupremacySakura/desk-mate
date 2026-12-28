@@ -38,6 +38,7 @@ use crate::reconnect_policy::{
     SessionRebuildDecision,
 };
 
+#[derive(Clone)]
 struct DecoderStream {
     config_id: u32,
     video_stream_id: u32,
@@ -63,6 +64,7 @@ pub struct MobileDeviceBoundary<V: VideoDecoderBackend> {
     previous_stream: Option<DecoderStream>,
     last_error: String,
     decoder_opens: u64,
+    pending_main10_fallback: bool,
 }
 
 impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
@@ -81,6 +83,7 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
             previous_stream: None,
             last_error: String::new(),
             decoder_opens: 0,
+            pending_main10_fallback: false,
         }
     }
 
@@ -95,6 +98,28 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
     pub fn set_color_profile(&mut self, color_mode: i32, dynamic_range_mode: i32) {
         self.color_mode = color_mode;
         self.dynamic_range_mode = Some(dynamic_range_mode);
+        if let Some(stream) = &mut self.active_stream {
+            stream.config.color_mode = color_mode;
+            stream.config.dynamic_range_mode = if stream.config.is_10bit {
+                dynamic_range_mode
+            } else {
+                0
+            };
+        }
+    }
+
+    #[must_use]
+    pub const fn color_mode(&self) -> i32 {
+        self.color_mode
+    }
+
+    #[must_use]
+    pub const fn dynamic_range_mode(&self) -> Option<i32> {
+        self.dynamic_range_mode
+    }
+
+    fn take_pending_main10_fallback(&mut self) -> bool {
+        std::mem::take(&mut self.pending_main10_fallback)
     }
 
     /// # Safety
@@ -110,7 +135,13 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
     ) -> Result<(), String> {
         if let Some(stream) = &self.active_stream {
             if !native_window.is_null() && !self.decoder.is_open() {
-                unsafe { self.decoder.open(&stream.config, native_window)? };
+                if let Err(error) = unsafe { self.decoder.open(&stream.config, native_window) } {
+                    if stream.config.is_10bit {
+                        self.pending_main10_fallback = true;
+                    }
+                    self.last_error = error.clone();
+                    return Err(error);
+                }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
             } else if let Err(error) = unsafe { self.decoder.set_surface(native_window) } {
                 // Some codecs reject output-surface swaps. Recreate using the
@@ -118,7 +149,14 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                 if native_window.is_null() {
                     return Err(error);
                 }
-                unsafe { self.decoder.open(&stream.config, native_window)? };
+                if let Err(open_error) = unsafe { self.decoder.open(&stream.config, native_window) }
+                {
+                    if stream.config.is_10bit {
+                        self.pending_main10_fallback = true;
+                    }
+                    self.last_error = open_error.clone();
+                    return Err(open_error);
+                }
                 self.decoder_opens = self.decoder_opens.saturating_add(1);
             }
         }
@@ -172,6 +210,9 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
                 BoundaryResult::Ok
             }
             Err(error) => {
+                if stream.config.is_10bit {
+                    self.pending_main10_fallback = true;
+                }
                 self.last_error = error;
                 BoundaryResult::Failed
             }
@@ -183,6 +224,31 @@ impl<V: VideoDecoderBackend> MobileDeviceBoundary<V> {
         self.active_stream = None;
         if let Some(stream) = self.previous_stream.take() {
             let _ = self.open_stream(stream);
+        }
+    }
+
+    fn reopen_active_stream(&mut self) -> bool {
+        let Some(stream) = self.active_stream.clone() else {
+            return false;
+        };
+        if self.native_window.is_null() {
+            self.decoder.close();
+            return false;
+        }
+        self.decoder.close();
+        match unsafe { self.decoder.open(&stream.config, self.native_window) } {
+            Ok(()) => {
+                self.last_error.clear();
+                self.decoder_opens = self.decoder_opens.saturating_add(1);
+                true
+            }
+            Err(error) => {
+                if stream.config.is_10bit {
+                    self.pending_main10_fallback = true;
+                }
+                self.last_error = error;
+                false
+            }
         }
     }
 }
@@ -296,6 +362,8 @@ where
     frames_rendered: u64,
     frames_dropped: u64,
     decoder_recoveries: u64,
+    p010_streak_stream_key: Option<(u32, u32)>,
+    p010_recovery_streak: u32,
     input_events_sent: u64,
     rx_bytes: u64,
     tx_bytes: u64,
@@ -347,6 +415,8 @@ where
             frames_rendered: 0,
             frames_dropped: 0,
             decoder_recoveries: 0,
+            p010_streak_stream_key: None,
+            p010_recovery_streak: 0,
             input_events_sent: 0,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -369,8 +439,23 @@ where
     pub(crate) fn start_with_generation(&mut self, generation: u64) {
         self.session_generation = generation;
         self.last_clock_sync_ns = 0;
+        self.p010_streak_stream_key = None;
+        self.p010_recovery_streak = 0;
         self.mic.set_session_gen(generation);
+        self.reset_render_stall_policy(true);
         self.session.start();
+    }
+
+    fn reset_render_stall_policy(&mut self, reset_consecutive: bool) {
+        let rendered = self
+            .decoder_progress()
+            .map_or(self.frames_rendered, |p| p.rendered);
+        self.render_stall_policy.reset(
+            self.now_ms().min(i64::MAX as u64) as i64,
+            self.frames_received,
+            rendered,
+            reset_consecutive,
+        );
     }
 
     /// # Safety
@@ -387,7 +472,12 @@ where
         let boundary = self.session.boundary_mut();
         let changed = boundary.native_window != native_window;
         let reopen = boundary.active_stream.is_some() && (changed || !boundary.decoder.is_open());
-        unsafe { boundary.set_surface_owned(native_window, owner)? };
+        if let Err(error) = unsafe { boundary.set_surface_owned(native_window, owner) } {
+            if self.session.boundary_mut().take_pending_main10_fallback() {
+                self.trigger_runtime_main10_fallback();
+            }
+            return Err(error);
+        }
         if native_window.is_null() {
             self.surface_attached = false;
             self.session.invalidate_surface();
@@ -397,6 +487,7 @@ where
             }
             self.surface_attached = true;
             self.session.attach_surface();
+            self.reset_render_stall_policy(true);
             if reopen {
                 let _ = self.session.request_idr();
             }
@@ -621,8 +712,12 @@ where
     // --- Hot-switch Stream Configuration ---
 
     pub fn set_work_mode(&mut self, mode: WorkMode) -> bool {
+        let changed = self.prefs.work_mode != mode;
         self.prefs.work_mode = mode;
         self.prefs.pending_work_mode = Some(mode);
+        if changed {
+            self.reset_render_stall_policy(true);
+        }
         true
     }
 
@@ -637,10 +732,20 @@ where
         true
     }
 
+    fn host_supports_hdr10(&self) -> bool {
+        (self.session.host_capabilities().input_capabilities & K_INPUT_CAP_HDR10) != 0
+    }
+
     pub fn set_color_profile(&mut self, color_mode: ColorProfileMode) -> bool {
         self.prefs.color_profile_mode = color_mode;
         self.prefs.pending_color_profile = true;
-        let dr = self.prefs.pending_color_message().dynamic_range_mode;
+        let dr = if self.session.state() == SessionState::Streaming {
+            self.prefs
+                .pending_color_message_for_host(self.host_supports_hdr10())
+                .dynamic_range_mode
+        } else {
+            self.prefs.pending_color_message().dynamic_range_mode
+        };
         self.session
             .boundary_mut()
             .set_color_profile(i32::from(color_mode as u8), i32::from(dr.as_u8()));
@@ -654,7 +759,13 @@ where
             self.prefs.hdr_fallback_8bit = true;
             self.prefs.active_dynamic_range = DynamicRangeMode::SDR_8_BIT;
         }
-        let effective = self.prefs.pending_color_message().dynamic_range_mode;
+        let effective = if self.session.state() == SessionState::Streaming {
+            self.prefs
+                .pending_color_message_for_host(self.host_supports_hdr10())
+                .dynamic_range_mode
+        } else {
+            self.prefs.pending_color_message().dynamic_range_mode
+        };
         self.session.boundary_mut().set_color_profile(
             i32::from(self.prefs.color_profile_mode as u8),
             i32::from(effective.as_u8()),
@@ -705,11 +816,39 @@ where
     }
 
     pub fn trigger_runtime_main10_fallback(&mut self) {
+        self.p010_recovery_streak = 0;
         self.prefs.trigger_runtime_main10_fallback();
         self.prefs.pending_color_profile = true;
         self.session
             .boundary_mut()
             .set_color_profile(i32::from(self.prefs.color_profile_mode as u8), 0);
+    }
+
+    fn check_main10_fallback(&mut self) {
+        if self.session.boundary_mut().take_pending_main10_fallback() {
+            self.trigger_runtime_main10_fallback();
+            return;
+        }
+        if self.prefs.runtime_main10_fallback {
+            return;
+        }
+        let is_10bit_active = self
+            .session
+            .boundary()
+            .active_stream
+            .as_ref()
+            .is_some_and(|s| s.config.is_10bit);
+        if !is_10bit_active {
+            self.p010_recovery_streak = 0;
+            return;
+        }
+        if let Some(progress) = self.decoder_progress() {
+            if progress.rendered > 0 {
+                self.p010_recovery_streak = 0;
+            } else if progress.errors >= 3 {
+                self.trigger_runtime_main10_fallback();
+            }
+        }
     }
 
     #[must_use]
@@ -720,15 +859,28 @@ where
     // --- Recovery & Reconnect Policy Wiring ---
 
     pub fn evaluate_render_stall(&mut self, now_ms: i64) -> RenderStallDecision {
-        let decision =
-            self.render_stall_policy
-                .evaluate(now_ms, self.frames_received, self.frames_rendered);
+        let rendered = self
+            .decoder_progress()
+            .map_or(self.frames_rendered, |p| p.rendered);
+        let decision = self
+            .render_stall_policy
+            .evaluate(now_ms, self.frames_received, rendered);
         if decision == RenderStallDecision::RecoverDecoder {
             self.decoder_recoveries = self.decoder_recoveries.saturating_add(1);
+            let reopened = self.session.boundary_mut().reopen_active_stream();
+            self.check_main10_fallback();
+            if reopened {
+                self.readiness.decoder = self.decoder_progress().unwrap_or_default();
+                self.readiness.stage = ReadinessStage::default();
+                self.readiness.packets = false;
+            }
+            let post_rendered = self
+                .decoder_progress()
+                .map_or(self.frames_rendered, |p| p.rendered);
             self.render_stall_policy.note_recovery_triggered(
                 now_ms,
                 self.frames_received,
-                self.frames_rendered,
+                post_rendered,
             );
             let _ = self.session.request_idr();
         }
@@ -774,9 +926,28 @@ where
                 }
             }
             if self.prefs.pending_color_profile {
-                let msg = self.prefs.pending_color_message();
-                if self.session.send_color_profile(&msg) == SessionCommandStatus::Ok {
+                let host_caps = self.session.host_capabilities().input_capabilities;
+                let host_supports_color = (host_caps & K_INPUT_CAP_COLOR_PROFILE) != 0;
+                let host_supports_hdr10 = (host_caps & K_INPUT_CAP_HDR10) != 0;
+                if !host_supports_color {
                     self.prefs.pending_color_profile = false;
+                    self.prefs.active_color_profile = ColorProfileMode::Auto;
+                    self.prefs.active_dynamic_range = DynamicRangeMode::SDR_8_BIT;
+                    self.session.boundary_mut().set_color_profile(0, 0);
+                } else {
+                    let msg = self
+                        .prefs
+                        .pending_color_message_for_host(host_supports_hdr10);
+                    if self.session.send_color_profile(&msg) == SessionCommandStatus::Ok {
+                        self.prefs.pending_color_profile = false;
+                        if !host_supports_hdr10 {
+                            self.prefs.active_dynamic_range = DynamicRangeMode::SDR_8_BIT;
+                            self.session.boundary_mut().set_color_profile(
+                                i32::from(msg.color_mode as u8),
+                                i32::from(DynamicRangeMode::SDR_8_BIT.as_u8()),
+                            );
+                        }
+                    }
                 }
             }
             if self.input.has_pending() {
@@ -858,7 +1029,12 @@ where
         for cp in self.session.take_color_profile_messages() {
             self.prefs.active_color_profile = cp.color_mode;
             self.prefs.active_dynamic_range = cp.dynamic_range_mode;
-            self.prefs.hdr_fallback_8bit = (cp.flags & K_COLOR_PROFILE_FLAG_FALLBACK_8BIT) != 0;
+            self.prefs.hdr_fallback_8bit = (cp.flags & K_COLOR_PROFILE_FLAG_FALLBACK_8BIT) != 0
+                || self.prefs.runtime_main10_fallback;
+            self.session.boundary_mut().set_color_profile(
+                i32::from(cp.color_mode as u8),
+                i32::from(cp.dynamic_range_mode.as_u8()),
+            );
         }
         for mic_msg in self.session.take_mic_control_messages() {
             self.mic.handle_inbound_control(mic_msg);
@@ -989,18 +1165,43 @@ where
     }
 
     pub(crate) fn pump_decoder(&mut self) {
+        let (is_10bit, stream_key) = self
+            .session
+            .boundary()
+            .active_stream
+            .as_ref()
+            .map_or((false, None), |s| {
+                (s.config.is_10bit, Some((s.config_id, s.video_stream_id)))
+            });
+        if self.p010_streak_stream_key != stream_key {
+            self.p010_streak_stream_key = stream_key;
+            self.p010_recovery_streak = 0;
+        }
         let decoder = self.session.boundary_mut().decoder_mut();
         decoder.pump();
         if decoder.consume_keyframe_request() {
             self.decoder_recoveries = self.decoder_recoveries.saturating_add(1);
             let _ = self.session.request_idr();
+            if is_10bit && !self.prefs.runtime_main10_fallback {
+                let rendered = self.decoder_progress().map_or(0, |p| p.rendered);
+                if rendered == 0 {
+                    self.p010_recovery_streak = self.p010_recovery_streak.saturating_add(1);
+                    if self.p010_recovery_streak >= 3 {
+                        self.trigger_runtime_main10_fallback();
+                    }
+                } else {
+                    self.p010_recovery_streak = 0;
+                }
+            }
         }
+        self.check_main10_fallback();
     }
 
     pub fn pump(&mut self) -> MobilePumpStats {
         const CLOCK_SYNC_INTERVAL_NS: u64 = 1_000_000_000;
         self.flush_outbound_queues();
         self.session.pump();
+        self.check_main10_fallback();
         if self.session.state() == SessionState::Streaming {
             let now_ns = self.clock.now_ns();
             if self.last_clock_sync_ns == 0
@@ -1056,6 +1257,8 @@ where
         self.input.clear();
         self.touchbar.clear();
         self.clipboard.clear();
+        self.p010_streak_stream_key = None;
+        self.p010_recovery_streak = 0;
         self.session.stop();
         self.session.boundary_mut().decoder.close();
         self.audio.close();

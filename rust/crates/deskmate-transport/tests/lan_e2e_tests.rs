@@ -10,17 +10,20 @@ use deskmate_protocol::device_session::DeviceSession;
 use deskmate_protocol::host_session::HostSession;
 use deskmate_protocol::io::{MonotonicClock, SteadyClock};
 use deskmate_protocol::lan_transport::LanHandshakeMode;
+use deskmate_protocol::lan_video::{LanVideoFragmenter, K_DEFAULT_LAN_SHARD_PAYLOAD};
 use deskmate_protocol::protocol::{
     AudioCodec, AudioFrame, CapabilitySet, ClientPlatform, DisplayResolution, LanFecMode,
-    PixelFormat, VideoEncoder, K_LAN_VIDEO_CONFIG_FLAG_ACK,
+    PixelFormat, VideoEncoder, K_LAN_VIDEO_CONFIG_FLAG_ACK, K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP,
     K_LAN_VIDEO_CONFIG_FLAG_MULTI_BLOCK_UDP, K_LAN_VIDEO_CONFIG_FLAG_UDP_AUDIO,
 };
 use deskmate_protocol::session::{
-    DeviceSessionConfig, HostSessionConfig, NoopDeviceBoundary, NoopHostBoundary, SessionState,
+    DeviceSessionConfig, HostSessionConfig, NoopDeviceBoundary, NoopHostBoundary,
+    SessionCommandStatus, SessionState,
 };
 use deskmate_transport::lan_client_service::{
     discover_lan_hosts_on_port, parse_lan_pairing_uri, probe_lan_host, LanClientError,
     LanClientService, LanClientSession, LanClientTrustStore, LanConnectRequest,
+    K_LAN_UDP_BIND_RETRY_DELAY_US, K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US,
 };
 use deskmate_transport::lan_host_service::{
     format_lan_udp_diagnostics, AcceptedLanPeer, LanHostConfig, LanHostService, LanIdentityStore,
@@ -859,4 +862,920 @@ fn host_service_start_cleans_up_tcp_listener_when_discovery_fails() {
 
     drop(blocker);
     let _ = fs::remove_file(store_path);
+}
+
+#[allow(clippy::type_complexity)]
+fn setup_streaming_lan_pair(
+    tag: &str,
+    start_rx_thread_before_config: bool,
+) -> (
+    LanClientSession,
+    DeviceSession<
+        deskmate_protocol::lan_transport::EncryptedByteIo<
+            deskmate_transport::lan_socket::TcpByteIo,
+        >,
+        SteadyClock,
+        NoopDeviceBoundary,
+    >,
+    HostSession<
+        deskmate_protocol::lan_transport::EncryptedByteIo<
+            deskmate_transport::lan_socket::TcpByteIo,
+        >,
+        SteadyClock,
+        NoopHostBoundary,
+    >,
+    Arc<deskmate_transport::lan_host_service::LanUdpVideoSender>,
+    SteadyClock,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+    PathBuf,
+    PathBuf,
+) {
+    let host_store = temp_store_path(&format!("{tag}_host"));
+    let client_store = temp_store_path(&format!("{tag}_client"));
+    let clock = SteadyClock::new();
+
+    let host_cfg = LanHostConfig {
+        host_name: format!("Host-{tag}"),
+        tcp_port: 0,
+        udp_port: 0,
+        discovery_port: 0,
+        identity_store_path: host_store.to_string_lossy().into_owned(),
+        allow_loopback: true,
+        bind_ip: "127.0.0.1".to_string(),
+        pbkdf2_iterations: 100,
+        spawn_discovery_thread: false,
+        ..Default::default()
+    };
+    let mut host = LanHostService::new(host_cfg);
+    host.start().unwrap();
+    let qr_uri = host.pairing_qr_uri();
+    let (stop, accepted, host_thread) = spawn_host_loop(host);
+
+    let mut cstore = LanClientTrustStore::new();
+    cstore
+        .load_or_create(&client_store.to_string_lossy())
+        .unwrap();
+    let mut client = LanClientSession::new();
+    let req = LanConnectRequest {
+        qr_uri,
+        device_name: format!("Client-{tag}"),
+        client_platform: ClientPlatform::HarmonyOS,
+        fec_mode: LanFecMode::High,
+        allow_loopback: true,
+        handshake_timeout_ms: 3000,
+        pbkdf2_iterations: 100,
+        ..Default::default()
+    };
+    assert_eq!(
+        client.connect(cstore.inner_mut(), &req, None),
+        LanClientError::None
+    );
+    let peer = wait_for_peer(&accepted, Duration::from_secs(2));
+    let (host_io, udp_sender, _, _, _, _) = peer.into_parts();
+    let client_io = client.take_encrypted_io().unwrap();
+
+    if start_rx_thread_before_config {
+        // Real mobile startup order (matches runtime_lan.rs): start UDP RX thread
+        // immediately after connect, BEFORE 0x1B LanVideoConfig and DMBD bind!
+        client.start_udp_rx_thread(None, None);
+        assert!(client.udp_rx_thread_running());
+    }
+
+    let caps = CapabilitySet {
+        encoders: vec![VideoEncoder::H264],
+        pixel_formats: vec![PixelFormat::Nv12],
+        resolutions: vec![DisplayResolution {
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        }],
+    };
+    let host_sess_cfg = HostSessionConfig {
+        capabilities: caps.clone(),
+        video_stream_id: 1,
+        ..HostSessionConfig::default()
+    };
+    let dev_sess_cfg = DeviceSessionConfig {
+        session_nonce: client.session_nonce(),
+        capabilities: caps,
+        client_platform: ClientPlatform::HarmonyOS,
+        ..DeviceSessionConfig::default()
+    };
+    let mut host_session =
+        HostSession::new(host_io, clock.clone(), host_sess_cfg, NoopHostBoundary);
+    let mut device_session = DeviceSession::new(
+        client_io,
+        clock.clone(),
+        dev_sess_cfg,
+        NoopDeviceBoundary,
+        None,
+    );
+
+    host_session.start();
+    device_session.start();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut sent_idr = false;
+    while Instant::now() < deadline {
+        host_session.pump();
+        device_session.pump();
+        if host_session.state() == SessionState::Streaming && !sent_idr {
+            let _ = host_session.send_video_frame(&[0x00, 0x00, 0x00, 0x01, 0x65], 100, true);
+            sent_idr = true;
+        }
+        if host_session.state() == SessionState::Streaming
+            && device_session.state() == SessionState::Streaming
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(host_session.state(), SessionState::Streaming);
+    assert_eq!(device_session.state(), SessionState::Streaming);
+    // Drain initial TCP IDR so tests start with a clean frame queue.
+    let _ = device_session.take_video_frames();
+
+    (
+        client,
+        device_session,
+        host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    )
+}
+
+#[test]
+fn start_udp_rx_thread_before_bind_keeps_udp_active_no_fallback() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("rx_before_bind", true);
+
+    // Restarting RX thread on the live socket must also not shut it down.
+    client.start_udp_rx_thread(None, None);
+    assert!(client.udp_rx_thread_running());
+
+    let stream_id = device_session.video_stream_id();
+    let now_us = clock.now_ns() / 1000;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, now_us));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            assert_eq!(cfg_req.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP, 0);
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            assert_ne!(ack.flags & K_LAN_VIDEO_CONFIG_FLAG_ACK, 0);
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, clock.now_ns() / 1000, 16_667, 500);
+        let _ = udp_sender.pump_bind_packets(clock.now_ns());
+        if client.stats().udp_active && udp_sender.is_udp_bound() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let st = client.stats();
+    assert_eq!(
+        st.udp_bind_send_errors, 0,
+        "bind send must not fail with EPIPE"
+    );
+    assert!(udp_sender.is_udp_bound(), "host must receive DMBD bind");
+    assert!(st.udp_active, "client must remain on UDP");
+    assert!(!st.fallback_tcp, "client must not fall back to TCP");
+    assert_eq!(st.transport_label, "LAN UDP");
+
+    // Verify real video frame delivery over UDP with the pre-started RX thread.
+    let mut payload = vec![0x00, 0x00, 0x00, 0x01, 0x65];
+    payload.extend((0..8_192u32).map(|i| (i.wrapping_mul(17).wrapping_add(3)) as u8));
+    assert_eq!(
+        udp_sender.send_video_frame(&payload, 10_000, true, true, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut got_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, clock.now_ns() / 1000, 16_667, 500);
+        if out.udp_frames.iter().any(|f| f.payload == payload) {
+            got_frame = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        got_frame,
+        "expected UDP video frame delivered on pre-started RX thread"
+    );
+    assert_eq!(client.stats().udp_bind_send_errors, 0);
+    assert!(client.stats().udp_active);
+    assert!(!client.stats().fallback_tcp);
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
+}
+
+#[test]
+fn delayed_udp_bind_falls_back_then_auto_renegotiates_to_udp() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("auto_reneg", false);
+
+    let stream_id = device_session.video_stream_id();
+    let mut now_us = 1_000_000u64;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, now_us));
+
+    // Step 1: host ACKs UDP, but intentionally does NOT pump DMBD bind yet.
+    let mut ack_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        for ack in device_session.take_lan_video_config_messages() {
+            client.handle_video_config_ack(&ack, now_us);
+            ack_seen = true;
+        }
+        if ack_seen {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ack_seen);
+
+    // Exhaust bind retries -> TCP fallback with recoverable_udp_fallback = true.
+    for _ in 0..4 {
+        now_us += K_LAN_UDP_BIND_RETRY_DELAY_US + 10_000;
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    }
+    assert!(client.stats().fallback_tcp);
+    assert!(!client.stats().udp_active);
+    assert!(client.stats().udp_fallback_recoverable);
+    assert_eq!(client.stats().udp_renegotiate_attempts, 0);
+
+    // Host receives FALLBACK_TCP and echoes ACK back; client must stay recoverable!
+    let mut echo_done = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            assert_ne!(cfg_req.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP, 0);
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        if client.stats().video_config_acked && udp_sender.is_fallback_tcp() {
+            echo_done = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(echo_done, "host fallback echo ACK not received");
+    assert!(
+        client.stats().udp_fallback_recoverable,
+        "self-fallback echo must preserve recoverable_udp_fallback"
+    );
+
+    // Confirm TCP frames are streaming, verify backoff before 600ms.
+    client.note_tcp_fallback_frame();
+    let _ = client.pump_media(
+        &mut device_session,
+        now_us + K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US - 10_000,
+        16_667,
+        500,
+    );
+    assert_eq!(
+        client.stats().udp_renegotiate_attempts,
+        0,
+        "must not renegotiate before 600ms delay"
+    );
+
+    // Step 2: Advance past 600ms -> attempt #1 sends non-fallback UDP config!
+    now_us += K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US + 10_000;
+    let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    assert_eq!(client.stats().udp_renegotiate_attempts, 1);
+
+    // Host receives UDP renegotiation request, ACKs, and now pumps DMBD bind!
+    let mut reneg_acked = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            assert_eq!(
+                cfg_req.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP,
+                0,
+                "renegotiation must request UDP, not FALLBACK_TCP"
+            );
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        let _ = udp_sender.pump_bind_packets(clock.now_ns());
+        if client.stats().udp_active && udp_sender.is_udp_bound() {
+            reneg_acked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(reneg_acked, "renegotiated UDP bind failed");
+
+    // Host sends a UDP video frame -> client completes renegotiation recovery!
+    let payload = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC];
+    assert_eq!(
+        udp_sender.send_video_frame(&payload, 20_000, true, true, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut recovered = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        if out.udp_frames.iter().any(|f| f.payload == payload) {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(recovered, "UDP frame after renegotiation was not received");
+    let st = client.stats();
+    assert!(st.udp_active);
+    assert!(!st.fallback_tcp);
+    assert_eq!(st.transport_label, "LAN UDP");
+    assert_eq!(st.udp_renegotiate_attempts, 1);
+    assert_eq!(st.udp_renegotiate_successes, 1);
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
+}
+
+#[test]
+fn udp_reorder_grace_12ms_reassembles_delayed_fragment_without_idr() {
+    use deskmate_protocol::lan_crypto::ed25519_derive_public_key;
+    use deskmate_protocol::lan_transport::{
+        EncryptedByteIo, LanHandshake, LanHandshakeConfig, LanHandshakeRole, LanHandshakeState,
+    };
+    use deskmate_protocol::protocol::LanVideoConfigMessage;
+    use deskmate_transport::lan_socket::TcpListener;
+
+    let client_store = temp_store_path("reorder_grace_client");
+    let clock = SteadyClock::new();
+    let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap(), true).unwrap();
+    let tcp_port = listener.local_addr().unwrap().port();
+    let host_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let host_udp_port = host_udp.local_addr().unwrap().port();
+
+    let host_thread = thread::spawn(move || {
+        let mut server_tcp = loop {
+            if let Ok(Some(sock)) = listener.accept() {
+                break sock;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        let mut host_seed = [0u8; 32];
+        fill_os_random(&mut host_seed).unwrap();
+        let mut host_pub = [0u8; 32];
+        ed25519_derive_public_key(&host_seed, &mut host_pub);
+        let mut eph_priv = [0u8; 32];
+        let mut rand_nonce = [0u8; 32];
+        fill_os_random(&mut eph_priv).unwrap();
+        fill_os_random(&mut rand_nonce).unwrap();
+        #[allow(clippy::field_reassign_with_default)]
+        let mut hs_cfg = LanHandshakeConfig::default();
+        hs_cfg.role = LanHandshakeRole::Host;
+        hs_cfg.mode = LanHandshakeMode::FirstPairPin;
+        hs_cfg.ed25519_seed = host_seed;
+        hs_cfg.ed25519_public = host_pub;
+        hs_cfg.ephemeral_x25519_private = eph_priv;
+        hs_cfg.random_nonce = rand_nonce;
+        hs_cfg.device_name = "ReorderHost".to_string();
+        hs_cfg.platform = ClientPlatform::Unknown;
+        hs_cfg.pin = "246810".to_string();
+        hs_cfg.pbkdf2_iterations = 100;
+        let mut hs = LanHandshake::new(hs_cfg);
+        hs.start();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while hs.state() != LanHandshakeState::Completed
+            && hs.state() != LanHandshakeState::Failed
+            && Instant::now() < deadline
+        {
+            hs.pump(&mut server_tcp);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(hs.state(), LanHandshakeState::Completed);
+        let keys = hs.session_keys().unwrap().clone();
+        (server_tcp, keys)
+    });
+
+    let mut cstore = LanClientTrustStore::new();
+    cstore
+        .load_or_create(&client_store.to_string_lossy())
+        .unwrap();
+    let mut client = LanClientSession::new();
+    let req = LanConnectRequest {
+        host_ip: "127.0.0.1".to_string(),
+        tcp_port,
+        pin: "246810".to_string(),
+        device_name: "ReorderClient".to_string(),
+        client_platform: ClientPlatform::HarmonyOS,
+        fec_mode: LanFecMode::Off,
+        allow_loopback: true,
+        handshake_timeout_ms: 3000,
+        pbkdf2_iterations: 100,
+        ..Default::default()
+    };
+    assert_eq!(
+        client.connect(cstore.inner_mut(), &req, None),
+        LanClientError::None
+    );
+    let (server_tcp, keys) = host_thread.join().unwrap();
+    // Host TX = k_tcp_h2c, Host RX = k_tcp_c2h.
+    let host_io = EncryptedByteIo::new(
+        server_tcp,
+        keys.k_tcp_h2c,
+        keys.k_tcp_c2h,
+        keys.session_nonce,
+    );
+    let udp_key = keys.k_udp_video;
+    let session_nonce = keys.session_nonce;
+    let client_io = client.take_encrypted_io().unwrap();
+
+    let caps = CapabilitySet {
+        encoders: vec![VideoEncoder::H264],
+        pixel_formats: vec![PixelFormat::Nv12],
+        resolutions: vec![DisplayResolution {
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        }],
+    };
+    let mut host_session = HostSession::new(
+        host_io,
+        clock.clone(),
+        HostSessionConfig {
+            capabilities: caps.clone(),
+            video_stream_id: 1,
+            ..HostSessionConfig::default()
+        },
+        NoopHostBoundary,
+    );
+    let mut device_session = DeviceSession::new(
+        client_io,
+        clock.clone(),
+        DeviceSessionConfig {
+            session_nonce,
+            capabilities: caps,
+            client_platform: ClientPlatform::HarmonyOS,
+            ..DeviceSessionConfig::default()
+        },
+        NoopDeviceBoundary,
+        None,
+    );
+    host_session.start();
+    device_session.start();
+    let mut sent_idr = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        host_session.pump();
+        device_session.pump();
+        if host_session.state() == SessionState::Streaming && !sent_idr {
+            let _ = host_session.send_video_frame(&[0x00, 0x00, 0x00, 0x01, 0x65], 100, true);
+            sent_idr = true;
+        }
+        if host_session.state() == SessionState::Streaming
+            && device_session.state() == SessionState::Streaming
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(device_session.state(), SessionState::Streaming);
+    let _ = device_session.take_video_frames();
+
+    let stream_id = device_session.video_stream_id();
+    let base_us = clock.now_ns() / 1000;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, base_us));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = LanVideoConfigMessage {
+                flags: K_LAN_VIDEO_CONFIG_FLAG_ACK | K_LAN_VIDEO_CONFIG_FLAG_MULTI_BLOCK_UDP,
+                udp_port: host_udp_port,
+                ..cfg_req
+            };
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, base_us, 16_667, 500);
+        if client.stats().udp_active {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(client.stats().udp_active);
+    let client_udp_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", client.stats().local_udp_port)
+            .parse()
+            .unwrap();
+
+    // Craft frame 1 (multi-shard) and frame 2 using the live session's UDP key.
+    let mut frag = LanVideoFragmenter::new(
+        udp_key,
+        session_nonce,
+        stream_id,
+        0,
+        K_DEFAULT_LAN_SHARD_PAYLOAD,
+    );
+    let mut f1 = vec![0x00, 0x00, 0x00, 0x01, 0x65];
+    f1.extend((0..3_600u32).map(|i| (i & 0xFF) as u8));
+    let f2 = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x11, 0x22, 0x33, 0x44];
+
+    let f1_res = frag.fragment_and_encrypt(&f1, 1, 1000, true, false, 0, LanFecMode::Off);
+    assert!(
+        f1_res.datagrams.len() >= 3,
+        "frame 1 must span multiple shards"
+    );
+    let f2_res = frag.fragment_and_encrypt(&f2, 2, 17_667, false, false, 0, LanFecMode::Off);
+    assert_eq!(f2_res.datagrams.len(), 1);
+
+    let (last_f1, initial_f1) = f1_res.datagrams.split_last().unwrap();
+    for s in initial_f1 {
+        host_udp.send_to(s, client_udp_addr).unwrap();
+    }
+    // Frame 2 arrives BEFORE frame 1's final fragment.
+    for s in &f2_res.datagrams {
+        host_udp.send_to(s, client_udp_addr).unwrap();
+    }
+
+    let t0 = base_us + 1_000;
+    let out1 = client.pump_media(&mut device_session, t0, 16_667, 500);
+    assert!(
+        out1.udp_frames.is_empty(),
+        "frame 2 must be held within 12ms reorder grace"
+    );
+    assert!(
+        !out1.should_request_idr,
+        "must not request IDR inside reorder grace"
+    );
+    assert_eq!(client.stats().unrecoverable_frames, 0);
+
+    // Final fragment of frame 1 arrives 2ms later (within 12ms grace).
+    host_udp.send_to(last_f1, client_udp_addr).unwrap();
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && collected.len() < 2 {
+        let out2 = client.pump_media(&mut device_session, t0 + 2_000, 16_667, 500);
+        assert!(
+            !out2.should_request_idr,
+            "must not request IDR when delayed fragment arrives within 12ms grace"
+        );
+        collected.extend(out2.udp_frames);
+        if collected.len() < 2 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(
+        collected.len(),
+        2,
+        "both frame 1 and held frame 2 must be released in order"
+    );
+    assert_eq!(collected[0].payload, f1);
+    assert_eq!(collected[1].payload, f2);
+    assert_eq!(client.stats().unrecoverable_frames, 0);
+
+    // Verify timed release: frame 3 incomplete, frame 4 (P-frame) arrives and is held,
+    // then after >12ms without frame 3 completing, frame 3 expires (requesting IDR),
+    // drain_ready_held_frames releases frame 4, and the recovery gate drops P-frame 4!
+    let mut f3 = vec![0x00, 0x00, 0x00, 0x01, 0x41];
+    f3.extend((0..3_600u32).map(|i| ((i * 3) & 0xFF) as u8));
+    let f4 = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x55, 0x66, 0x77];
+    let f3_res = frag.fragment_and_encrypt(&f3, 3, 34_334, false, false, 0, LanFecMode::Off);
+    let f4_res = frag.fragment_and_encrypt(&f4, 4, 51_000, false, false, 0, LanFecMode::Off);
+    host_udp
+        .send_to(&f3_res.datagrams[0], client_udp_addr)
+        .unwrap();
+    host_udp
+        .send_to(&f4_res.datagrams[0], client_udp_addr)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline
+        && client.stats().udp_datagrams_accepted < f1_res.datagrams.len() as u64 + 3
+    {
+        let out3 = client.pump_media(&mut device_session, t0 + 30_000, 16_667, 500);
+        assert!(
+            out3.udp_frames.is_empty(),
+            "frame 4 should be held initially"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(client.stats().udp_frames_completed, 3);
+    assert_eq!(client.stats().unrecoverable_frames, 0);
+    let out4 = client.pump_media(&mut device_session, t0 + 45_000, 16_667, 500);
+    assert!(
+        out4.should_request_idr,
+        "expired incomplete frame 3 should request IDR"
+    );
+    assert_eq!(client.stats().unrecoverable_frames, 1);
+    assert!(
+        out4.udp_frames.is_empty(),
+        "P-frame 4 released alongside IDR request must be gated while recovery_gated"
+    );
+    assert!(device_session.recovery_gated());
+
+    client.disconnect();
+    let _ = fs::remove_file(client_store);
+}
+
+#[test]
+fn udp_recovery_idr_gate_drops_pframes_and_unlocks_device_session() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("recovery_idr_gate", false);
+
+    let stream_id = device_session.video_stream_id();
+    let base_us = clock.now_ns() / 1000;
+    assert!(client.ensure_video_config(&mut device_session, stream_id, 0, base_us));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, base_us, 16_667, 500);
+        let _ = udp_sender.pump_bind_packets(clock.now_ns());
+        if client.stats().udp_active && udp_sender.is_udp_bound() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(client.stats().udp_active);
+
+    // 1. Begin recovery on DeviceSession.
+    assert_eq!(device_session.request_idr(), SessionCommandStatus::Ok);
+    assert!(device_session.recovery_gated());
+    assert_eq!(
+        device_session.request_idr(),
+        SessionCommandStatus::Duplicate
+    );
+
+    // 2. Non-IDR P-frame MUST be dropped while awaiting recovery IDR.
+    let pframe = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x01, 0x02, 0x03];
+    assert_eq!(
+        udp_sender.send_video_frame(&pframe, 10_000, false, false, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut pumped_p = false;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, base_us + 10_000, 16_667, 500);
+        assert!(
+            out.udp_frames.is_empty(),
+            "P-frame must be dropped while recovery_gated"
+        );
+        if client.stats().udp_frames_completed >= 1 {
+            pumped_p = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pumped_p, "P-frame datagram was never received");
+    assert!(device_session.recovery_gated());
+
+    // 3. Recovery IDR unlocks DeviceSession via acknowledge_external_recovery_idr().
+    let recovery_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xDE, 0xAD, 0xBE, 0xEF];
+    assert_eq!(
+        udp_sender.send_video_frame(&recovery_idr, 20_000, true, true, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut got_idr = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, base_us + 20_000, 16_667, 500);
+        if out.udp_frames.iter().any(|f| f.payload == recovery_idr) {
+            got_idr = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got_idr, "recovery IDR must be emitted");
+    assert!(
+        !device_session.recovery_gated(),
+        "UDP recovery IDR must unlock DeviceSession"
+    );
+
+    // 4. Subsequent IDR request must succeed (Ok, not Duplicate)!
+    assert_eq!(device_session.request_idr(), SessionCommandStatus::Ok);
+    assert!(device_session.recovery_gated());
+
+    // 5. Legacy host compatibility: non-recovery keyframe restarts output for same recovery_id
+    //    without clearing session.recovery_gated().
+    let legacy_idr = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x12, 0x34, 0x56];
+    assert_eq!(
+        udp_sender.send_video_frame(&legacy_idr, 30_000, true, false, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut got_legacy = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, base_us + 30_000, 16_667, 500);
+        if out.udp_frames.iter().any(|f| f.payload == legacy_idr) {
+            got_legacy = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got_legacy, "legacy non-recovery keyframe should be emitted");
+    assert!(
+        device_session.recovery_gated(),
+        "legacy keyframe without RECOVERY_IDR flag must not clear session gate"
+    );
+    let pframe_after_legacy = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x99, 0x88, 0x77];
+    assert_eq!(
+        udp_sender.send_video_frame(&pframe_after_legacy, 40_000, false, false, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let mut got_p_after_legacy = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let out = client.pump_media(&mut device_session, base_us + 40_000, 16_667, 500);
+        if out
+            .udp_frames
+            .iter()
+            .any(|f| f.payload == pframe_after_legacy)
+        {
+            got_p_after_legacy = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        got_p_after_legacy,
+        "P-frame after legacy keyframe should pass"
+    );
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
+}
+
+#[test]
+fn stream_switch_resets_received_any_udp_reassembler_and_stats() {
+    let (
+        mut client,
+        mut device_session,
+        mut host_session,
+        udp_sender,
+        clock,
+        stop,
+        host_thread,
+        host_store,
+        client_store,
+    ) = setup_streaming_lan_pair("stream_switch", false);
+
+    let stream_1 = device_session.video_stream_id();
+    let mut now_us = clock.now_ns() / 1000;
+    assert!(client.ensure_video_config(&mut device_session, stream_1, 0, now_us));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        let _ = udp_sender.pump_bind_packets(clock.now_ns());
+        if client.stats().udp_active && udp_sender.is_udp_bound() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(client.stats().udp_active);
+
+    // Receive one UDP frame on stream 1 so stats and received_any_udp are populated.
+    let frame1 = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x01, 0x02, 0x03];
+    assert_eq!(
+        udp_sender.send_video_frame(&frame1, 10_000, true, true, clock.now_ns()),
+        LanVideoSendOutcome::UdpSent
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+        if client.stats().udp_frames_completed >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(client.stats().udp_frames_completed >= 1);
+    assert!(client.stats().udp_datagrams_accepted >= 1);
+    assert!(client.stats().udp_bytes_received > 0);
+
+    // Switch to stream 2 (key_epoch = 1).
+    let stream_2 = stream_1 + 1;
+    now_us += 50_000;
+    assert!(client.ensure_video_config(&mut device_session, stream_2, 1, now_us));
+
+    let mut ack2_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        device_session.pump();
+        host_session.pump();
+        for cfg_req in host_session.take_lan_video_config_messages() {
+            let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns());
+            let _ = host_session.send_lan_video_config(&ack);
+        }
+        for ack in device_session.take_lan_video_config_messages() {
+            if ack.video_stream_id == stream_2 && ack.key_epoch == 1 {
+                client.handle_video_config_ack(&ack, now_us);
+                ack2_seen = true;
+            }
+        }
+        if ack2_seen {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(ack2_seen, "stream 2 ACK not received");
+
+    let st = client.stats();
+    assert_eq!(st.acked_video_stream_id, stream_2);
+    assert_eq!(
+        st.udp_frames_completed, 0,
+        "stream switch must reset frame count"
+    );
+    assert_eq!(
+        st.udp_datagrams_accepted, 0,
+        "stream switch must reset accepted datagrams"
+    );
+    assert_eq!(
+        st.udp_bytes_received, 0,
+        "stream switch must reset received bytes"
+    );
+    assert!(st.udp_active);
+
+    // Verify received_any_udp was reset: with no stream 2 UDP frames arriving,
+    // advancing past bind retries must fall back to TCP.
+    for _ in 0..4 {
+        now_us += K_LAN_UDP_BIND_RETRY_DELAY_US + 10_000;
+        let _ = client.pump_media(&mut device_session, now_us, 16_667, 500);
+    }
+    assert!(
+        client.stats().fallback_tcp,
+        "stream switch must reset received_any_udp so missing stream 2 UDP triggers fallback"
+    );
+
+    client.disconnect();
+    udp_sender.stop();
+    stop.store(true, Ordering::Release);
+    host_thread.join().unwrap();
+    let _ = fs::remove_file(host_store);
+    let _ = fs::remove_file(client_store);
 }

@@ -59,7 +59,7 @@ pub use reconnect_policy::{
 pub use runtime::{
     ClipboardSendResult, LanConnectOptions, LanLinkStats, LanRuntimeMedia, LanTransportConnector,
     LanTransportSession, MobileSessionRuntime, NoopMicCapturer, ReceivedLanVideoFrame,
-    SystemMonotonicClock,
+    RuntimeStopHandle, SystemMonotonicClock,
 };
 pub use runtime_abi::{
     apply_update_mirror_prefix, parse_and_verify_update_manifest_json, parse_lan_pairing_uri_json,

@@ -26,6 +26,7 @@ public final class LanClientPolicyTest {
         testLabelsAndErrors();
         testFecModes();
         testManualProbeStateMachine();
+        testHomeCardDedupAndUsbLanCoexistence();
         System.out.println("LanClientPolicyTest passed");
     }
 
@@ -345,5 +346,120 @@ public final class LanClientPolicyTest {
         check(!s4.applyProbeResult(tokDestroy, "100.88.1.1", hostA), "destroyed/closed state discards result");
         check(s4.getBoundFingerprintFor("100.88.1.1").isEmpty(), "no fingerprint leaked after close");
         check(s4.getBoundHostNameFor("100.88.1.1").isEmpty(), "no hostName leaked after close");
+    }
+
+    private static void testHomeCardDedupAndUsbLanCoexistence() {
+        // 1. USB active for PC-20261122RWRQ must NOT hide its LAN entry (192.168.101.76:19820).
+        final LanClientPolicy.HomeCardDedup usbActive = new LanClientPolicy.HomeCardDedup();
+        usbActive.record("usb", "usb:windows:abc", "", "", "PC-20261122RWRQ");
+        check(!usbActive.shouldSkipLanHost("192.168.101.76", "fp-win-1"),
+            "LAN card stays visible when same host is active on USB");
+        usbActive.record("lan", "lan:fp-win-1", "192.168.101.76", "fp-win-1", "PC-20261122RWRQ");
+        check(usbActive.shouldSkipLanHost("192.168.101.76", "fp-win-1"),
+            "duplicate LAN discovery card is still deduped by IP/fp");
+        check(usbActive.shouldSkipLanHost("192.168.101.99", "fp-win-1"),
+            "duplicate LAN discovery card is still deduped by fingerprint");
+        check(usbActive.shouldSkipLanHost("192.168.101.76", "other-fp"),
+            "duplicate LAN discovery card is still deduped by IP");
+        check(!usbActive.shouldSkipLanHost("192.168.101.88", "fp-mac-1"),
+            "other host LAN card stays visible");
+
+        // 2. USB disconnected/standby for PC-20261122RWRQ must NOT hide its LAN entry.
+        final LanClientPolicy.HomeCardDedup usbDisconnected = new LanClientPolicy.HomeCardDedup();
+        usbDisconnected.record("usb", "usb-host-primary", "", "", "PC-20261122RWRQ");
+        check(!usbDisconnected.shouldSkipLanHost("192.168.101.76", "fp-win-1"),
+            "LAN card stays visible when same host USB card is disconnected");
+        check(usbDisconnected.shouldSkipUsbStandby("usb-host-primary", "PC-20261122RWRQ"),
+            "duplicate USB standby card skipped when USB disconnected card already shown");
+        check(usbDisconnected.shouldSkipRecentHost("usb", "usb:windows:old", "pc-20261122rwrq"),
+            "recent USB record with same name skipped");
+        check(!usbDisconnected.shouldSkipRecentHost("lan", "lan:fp-win-1", "PC-20261122RWRQ"),
+            "recent LAN record stays visible despite USB card with same name");
+
+        // 3. LAN active for PC-20261122RWRQ must NOT hide its attached USB AOA card.
+        final LanClientPolicy.HomeCardDedup lanActive = new LanClientPolicy.HomeCardDedup();
+        lanActive.record("lan", "lan:192.168.101.76", "192.168.101.76", "fp-win-1", "PC-20261122RWRQ");
+        check(!lanActive.shouldSkipUsbStandby("usb:windows:abc", "PC-20261122RWRQ"),
+            "attached USB AOA card stays visible while same host is active on LAN");
+        check(lanActive.shouldSkipLanHost("192.168.101.76", ""),
+            "active LAN host not duplicated from discovery");
+        check(!lanActive.shouldSkipRecentHost("usb", "usb:windows:abc", "PC-20261122RWRQ"),
+            "recent USB record not hidden by active LAN host");
+        check(lanActive.shouldSkipRecentHost("lan", "lan:fp-win-old", "PC-20261122RWRQ"),
+            "recent LAN record with same name skipped when LAN card already shown");
+
+        // 4. Companion alternate-channel pinning for same host.
+        check(LanClientPolicy.shouldPinAlternateChannelVisible(
+            "usb", "PC-20261122RWRQ", "lan", "pc-20261122rwrq"),
+            "LAN card pinned alongside active USB card for same host");
+        check(LanClientPolicy.shouldPinAlternateChannelVisible(
+            "lan", "PC-20261122RWRQ", "usb", " PC-20261122RWRQ "),
+            "USB card pinned alongside active LAN card for same host");
+        check(!LanClientPolicy.shouldPinAlternateChannelVisible(
+            "usb", "PC-20261122RWRQ", "usb", "PC-20261122RWRQ"),
+            "same channel is not an alternate channel");
+        check(!LanClientPolicy.shouldPinAlternateChannelVisible(
+            "usb", "PC-20261122RWRQ", "lan", "shi-root的Mac Mini"),
+            "different host is not pinned as companion");
+        check(!LanClientPolicy.shouldPinAlternateChannelVisible(
+            "usb", "", "lan", ""),
+            "empty host names never match");
+
+        // 4b. Companion visibility rules for USB attached during LAN (even name mismatch)
+        //     and stuck/non-streaming USB hero keeping online LAN hosts visible.
+        check(LanClientPolicy.shouldPinCompanionHostVisible(
+            "lan", "Mac Studio", true, "usb", "Windows-USB-Host", true, false),
+            "attached USB standby card stays pinned during active LAN even on name mismatch");
+        check(!LanClientPolicy.shouldPinCompanionHostVisible(
+            "lan", "Mac Studio", true, "usb", "Old-USB-Host", false, true),
+            "offline recent USB record is not pinned during active LAN");
+        check(LanClientPolicy.shouldPinCompanionHostVisible(
+            "usb", "PC-USB", false, "lan", "Other-Mac-Mini", true, false),
+            "online LAN host stays visible when USB hero is stuck/non-streaming");
+        check(!LanClientPolicy.shouldPinCompanionHostVisible(
+            "usb", "PC-USB", false, "lan", "Offline-Mac", false, false),
+            "offline LAN host is not pinned when USB hero is non-streaming");
+        check(!LanClientPolicy.shouldPinCompanionHostVisible(
+            "usb", "PC-USB", true, "lan", "Other-Mac-Mini", true, false),
+            "different-host LAN card collapses behind switcher when USB is streaming");
+        check(LanClientPolicy.shouldPinCompanionHostVisible(
+            "usb", "PC-USB", true, "lan", "pc-usb", true, false),
+            "same-host LAN card stays pinned even when USB is streaming");
+
+        // 4c. Hero disconnect action visibility for stuck USB cards.
+        check(LanClientPolicy.shouldShowHeroDisconnectAction("usb", true, false, "CONNECTED"),
+            "stuck preparing USB hero shows disconnect button");
+        check(LanClientPolicy.shouldShowHeroDisconnectAction("usb", false, false, "AUTHORIZING"),
+            "authorizing USB hero shows stop button");
+        check(LanClientPolicy.shouldShowHeroDisconnectAction("usb", false, false, "ERROR"),
+            "error USB hero shows disconnect button");
+        check(!LanClientPolicy.shouldShowHeroDisconnectAction("usb", true, true, "CONNECTED"),
+            "streaming USB hero keeps clean action row without extra disconnect button");
+        check(!LanClientPolicy.shouldShowHeroDisconnectAction("usb", false, false, "DISCONNECTED"),
+            "already-disconnected standby USB card hides disconnect button");
+        check(!LanClientPolicy.shouldShowHeroDisconnectAction("lan", true, false, "CONNECTED"),
+            "LAN hero does not show USB disconnect shortcut");
+
+        // 5. In-place USB reconnect guard.
+        check(LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "streaming"),
+            "active streaming USB uses in-place reconnect");
+        check(LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "awaiting_first_idr"),
+            "active negotiating USB uses in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(true, true, true, "streaming"),
+            "active LAN must not use in-place USB reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "disconnected"),
+            "disconnected USB must reopen accessory instead of in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "stopped"),
+            "stopped USB must reopen accessory instead of in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "failed"),
+            "failed USB must reopen accessory instead of in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, "idle"),
+            "idle USB must reopen accessory instead of in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, true, ""),
+            "empty stage must reopen accessory instead of in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, false, true, "streaming"),
+            "disconnected link must not use in-place reconnect");
+        check(!LanClientPolicy.shouldUseInPlaceUsbReconnect(false, true, false, "streaming"),
+            "unstarted engine must not use in-place reconnect");
     }
 }

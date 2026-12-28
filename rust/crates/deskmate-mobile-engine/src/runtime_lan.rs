@@ -12,7 +12,7 @@ use deskmate_protocol::lan_policy::{
     K_DEFAULT_LAN_DISCOVERY_UDP_PORT,
 };
 use deskmate_protocol::protocol::{decode_refresh_hz, ClientPlatform, LanFecMode};
-use deskmate_protocol::session::SessionState;
+use deskmate_protocol::session::{SessionFailure, SessionState};
 use deskmate_transport::lan_client_service::{
     discover_lan_hosts, discover_lan_hosts_on_port, lan_client_error_name, probe_lan_host,
     DiscoveredLanHost, LanClientError, LanClientSession, LanClientStats, LanClientTrustStore,
@@ -176,6 +176,14 @@ impl LanTransportSession for TransportLanSession {
 
     fn is_streaming(&self) -> bool {
         self.engine.session().state() == SessionState::Streaming
+    }
+
+    fn tcp_port(&self) -> u16 {
+        self.lan_client.stats().tcp_port
+    }
+
+    fn terminal_failure(&self) -> Option<SessionFailure> {
+        self.engine.session().failure()
     }
 
     #[cfg(unix)]

@@ -300,6 +300,9 @@ struct Index {
   @State private lanIsUsbIp: boolean = false;
   private lanUserInitiated: boolean = false;
   @State private activeTransport: string = 'usb';
+  @State private usbAccessoryAttached: boolean = false;
+  @State private usbAccessorySerial: string = '';
+  @State private usbAccessoryDescription: string = '';
   @State private lanDiscoveredHosts: Array<DiscoveredLanHost> = [];
   private lanHostCache: Map<string, LanHostCacheEntry> = new Map<string, LanHostCacheEntry>();
   @State private lanTrustedHosts: Array<TrustedLanHost> = [];
@@ -473,6 +476,22 @@ struct Index {
 
   private accessoryLink: AccessoryLink =
     new AccessoryLink((snapshot: LinkSnapshot) => {
+      const attachedNow: boolean = snapshot.usbAccessoryAttached === true || snapshot.state === 'connected';
+      const attachedSerial: string = snapshot.usbAccessorySerial !== undefined
+        ? snapshot.usbAccessorySerial
+        : (snapshot.hostSerial ?? '');
+      const attachedDesc: string = snapshot.usbAccessoryDescription !== undefined
+        ? snapshot.usbAccessoryDescription
+        : (snapshot.hostDescription ?? '');
+      if (this.usbAccessoryAttached !== attachedNow) {
+        this.usbAccessoryAttached = attachedNow;
+      }
+      if (this.usbAccessorySerial !== attachedSerial) {
+        this.usbAccessorySerial = attachedSerial;
+      }
+      if (this.usbAccessoryDescription !== attachedDesc) {
+        this.usbAccessoryDescription = attachedDesc;
+      }
       // P0 fix: While a LAN session is active, never let USB polling non-connected
       // snapshots (searching / error like 14400004 / disconnected) overwrite this.link
       // or kick an active LAN display page back to home.
@@ -604,21 +623,9 @@ struct Index {
       const becameConnected: boolean =
         snapshot.state === 'connected' &&
         (this.link.state !== 'connected' || this.lanSessionActive);
-      const prevShowHost: boolean =
-        this.link.state === 'connected' || this.link.state === 'disconnected' || this.link.state === 'error';
-      const nextShowHost: boolean =
-        snapshot.state === 'connected' || snapshot.state === 'disconnected' || snapshot.state === 'error';
-      if (prevShowHost !== nextShowHost && this.page === 'home') {
-        try {
-          this.getUIContext().animateTo(uiSpringAnimateParam(this.effectiveReduceMotion(), 0.32, 1.0), () => {
-            this.link = snapshot;
-          });
-        } catch (error) {
-          this.link = snapshot;
-        }
-      } else {
-        this.link = snapshot;
-      }
+      // Always update this.link directly (never wrap in animateTo) so returning
+      // from a system USB permission dialog can never drop or defer state sync.
+      this.link = snapshot;
       if (becameConnected) {
         this.bgKeepAliveSuppressedByCancel = false;
         if (this.lanSessionActive) {
@@ -1489,8 +1496,8 @@ struct Index {
       return;
     }
     this.syncAccessoryPreemptionPolicy();
-    if (this.link.state === 'connected') {
-      this.triggerReconnect(false);
+    if (this.accessoryLink.hasOpenHandle()) {
+      this.accessoryLink.reconnect();
     } else {
       this.accessoryLink.retry();
     }
@@ -1510,6 +1517,13 @@ struct Index {
       }
       const parsed: EngineSnapshot | undefined = this.parseEngine();
       if (this.link.state !== 'connected') {
+        if (!this.lanSessionActive && !this.lanUserInitiated && this.accessoryLink.hasOpenHandle() && native.isRunning()) {
+          const transport: string = parsed !== undefined && parsed.transport !== undefined ? parsed.transport : '';
+          if (!transport.startsWith('lan') && !transport.startsWith('usb_ip')) {
+            this.accessoryLink.syncSnapshotIfConnected();
+            return;
+          }
+        }
         if (this.frameReady) {
           this.frameReady = false;
         }
@@ -1651,6 +1665,7 @@ struct Index {
           parsed.session === 'failed' ||
           parsed.session === 'error') {
         if (this.lanSessionActive) {
+          const userInitiatedLan: boolean = this.lanUserInitiated;
           this.lanSessionActive = false;
           this.lanIsUsbIp = false;
           this.lanUserInitiated = false;
@@ -1665,7 +1680,14 @@ struct Index {
           this.lanLossPct = 0;
           this.lanFecRecovered = 0;
           this.lanTrustedHosts = this.lanManager.getTrustedHosts(this.resolveAbilityContext());
-          this.link = { state: 'searching', message: 'lan_ended', accessoryFd: -1 };
+          this.link = {
+            state: userInitiatedLan ? 'disconnected' : 'searching',
+            message: userInitiatedLan ? 'user_disconnected' : 'lan_ended',
+            accessoryFd: -1
+          };
+          if (userInitiatedLan) {
+            this.accessoryLink.disconnectSession();
+          }
           this.syncAccessoryPreemptionPolicy();
           if (this.page === 'home') {
             this.refreshLanHosts();
@@ -2693,6 +2715,14 @@ struct Index {
     return resolveUsbHostIdentity(this.link.hostSerial, this.link.hostDescription, this.handshakeHostOs);
   }
 
+  private standbyUsbHostIdentity(): ResolvedUsbHostIdentity {
+    return resolveUsbHostIdentity(
+      this.usbAccessorySerial,
+      this.usbAccessoryDescription,
+      'unknown'
+    );
+  }
+
   private recordRecentUsbHost(): void {
     if (this.lanSessionActive || this.activeTransport !== 'usb') {
       return;
@@ -2900,7 +2930,8 @@ struct Index {
     const allowPreemptUsb: boolean = true;
     if (!this.lanSessionActive) {
       this.accessoryLink.setAutoStartSuspended(true);
-      if (this.link.state === 'connected' || this.link.state === 'authorizing') {
+      if (this.accessoryLink.hasOpenHandle() || this.link.state === 'connected' ||
+          this.link.state === 'authorizing' || this.usbAccessoryAttached) {
         this.accessoryLink.disconnectSession();
       }
     }
@@ -2982,7 +3013,8 @@ struct Index {
     const allowPreemptUsbScan: boolean = true;
     if (!this.lanSessionActive) {
       this.accessoryLink.setAutoStartSuspended(true);
-      if (this.link.state === 'connected' || this.link.state === 'authorizing') {
+      if (this.accessoryLink.hasOpenHandle() || this.link.state === 'connected' ||
+          this.link.state === 'authorizing' || this.usbAccessoryAttached) {
         this.accessoryLink.disconnectSession();
       }
     }
@@ -3144,8 +3176,13 @@ struct Index {
       this.showToast('已断开局域网会话');
       return;
     }
+    this.lanUserInitiated = false;
     this.accessoryLink.disconnectSession();
     this.frameReady = false;
+    this.activeTransport = 'usb';
+    this.link = { state: 'disconnected', message: 'user_disconnected', accessoryFd: -1 };
+    this.latestEngineJson = native.snapshotJson();
+    this.engine = this.latestEngineJson;
     this.cleanupAndReturnHomeOnDisconnect();
     this.showToast('已断开 USB 会话，点击重新连接即可恢复');
   }
@@ -3710,6 +3747,12 @@ struct Index {
   }
 
   private handleOpenComputerModes(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.channelTag === 'USB') {
+      const switchingFromLan: boolean = this.lanSessionActive;
+      this.handleReconnectUsbAction();
+      this.showToast(switchingFromLan ? '正在切换至 USB AOA 有线直连…' : '正在建立 USB AOA 有线直连…');
+      return;
+    }
     if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
       if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
         return;
@@ -3720,6 +3763,12 @@ struct Index {
   }
 
   private handleQuickLaunchComputer(card: ComputerCardModel): void {
+    if (!card.isActiveSession && card.channelTag === 'USB') {
+      const switchingFromLan: boolean = this.lanSessionActive;
+      this.handleReconnectUsbAction();
+      this.showToast(switchingFromLan ? '正在切换至 USB AOA 有线直连…' : '正在建立 USB AOA 有线直连…');
+      return;
+    }
     if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
       if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
         return;
@@ -3767,6 +3816,12 @@ struct Index {
   }
 
   private handleLaunchModeFromHome(card: ComputerCardModel, entryId: ModeLaunchEntryId): void {
+    if (!card.isActiveSession && card.channelTag === 'USB') {
+      const switchingFromLan: boolean = this.lanSessionActive;
+      this.handleReconnectUsbAction();
+      this.showToast(switchingFromLan ? '正在切换至 USB AOA 有线直连…' : '正在建立 USB AOA 有线直连…');
+      return;
+    }
     if (!card.isActiveSession && card.lanIp.length > 0 && card.lanPort > 0) {
       if (!this.handleConnectLanHost(card.lanIp, card.lanPort, '', card.lanFingerprint)) {
         return;
@@ -4414,6 +4469,10 @@ struct Index {
           activeHostIdentityId: this.activeStableHostId(),
           activeHostOs: this.activeHostIdentity().os,
           activeTransport: this.activeTransport,
+          usbAccessoryAttached: this.usbAccessoryAttached,
+          usbAccessoryHostName: this.standbyUsbHostIdentity().name,
+          usbAccessoryHostId: this.standbyUsbHostIdentity().id,
+          usbAccessoryHostOs: this.standbyUsbHostIdentity().os,
           lanSessionActive: this.lanSessionActive,
           lanIsUsbIp: this.lanIsUsbIp,
           lanHostIp: this.lanHostIp,

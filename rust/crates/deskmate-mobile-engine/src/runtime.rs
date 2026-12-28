@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskmate_protocol::io::{ByteIo, MonotonicClock};
+use deskmate_protocol::lan_policy::{parse_pairing_uri, LanPairingEndpoint, LanPolicyError};
 use deskmate_protocol::lan_transport::EncryptedByteIo;
 use deskmate_protocol::protocol::{
     decode_refresh_hz, AudioFrame, ClientPlatform, ColorProfileMode, DisplayResolution,
@@ -19,7 +20,9 @@ use deskmate_protocol::protocol::{
     PixelFormat, StreamQualityPreset, VideoEncoder, WorkMode, K_CLIPBOARD_MAX_UTF8_BYTES,
     K_MAX_CAPABILITY_ITEMS, K_MAX_TEXT_INPUT_BYTES, K_MIC_CONTROL_FLAG_PERMISSION_DENIED,
 };
-use deskmate_protocol::session::{DeviceSessionConfig, SessionCommandStatus, SessionState};
+use deskmate_protocol::session::{
+    session_failure_name, DeviceSessionConfig, SessionCommandStatus, SessionFailure, SessionState,
+};
 use deskmate_transport::input_frames::TouchSample;
 use deskmate_transport::lan_socket::TcpByteIo;
 use deskmate_transport::performance_diagnostics::RecoveryRequestSource;
@@ -30,7 +33,7 @@ use crate::media::{AudioOutputBackend, VideoDecoderBackend, VideoProgress};
 use crate::mic_abi::{MicState, NativeMicCapturer};
 use crate::mic_lifecycle::PcmCallback;
 use crate::mic_pcm_ring::MicPcmRing;
-use crate::reconnect_policy::evaluate_session_rebuild;
+use crate::reconnect_policy::{evaluate_session_rebuild, RenderStallDecision};
 use crate::runtime_diag::{
     serialize_unified_snapshot_json, MobilePerformanceDiagnostics, RuntimeSnapshotFields,
 };
@@ -38,15 +41,150 @@ use crate::runtime_lan::TransportLanConnector;
 use crate::runtime_touch::DisplayTouchController;
 
 #[cfg(unix)]
-use crate::fd_byte_io::{poll_fds, FdByteIo, PollFd, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use crate::fd_byte_io::{
+    poll_fds, PollFd, SharedFdByteIo, POLLERR, POLLHUP, POLLIN, POLLNVAL, READER_STOP_TIMEOUT,
+};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 
 const MAX_CLIPBOARD_INBOUND_QUEUE: usize = 16;
 const SURFACE_DETACH_WAIT_MS: u64 = 150;
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 #[cfg(unix)]
 const IDLE_POLL_TIMEOUT_MS: c_int = 15;
 const LAN_IDLE_SLEEP_MS: u64 = 5;
+const LAN_AUTO_RECONNECT_MAX_ATTEMPTS: i32 = 3;
+// Matches pre-migration C++ (12 * 50ms) so the host finishes tearing down the prior socket.
+const LAN_AUTO_RECONNECT_BACKOFF_MS: u64 = 600;
+
+/// Lock-free stop handle that can signal an active runtime even while another
+/// thread is executing `stop()` or `start_lan_with_config()`.
+#[derive(Clone)]
+pub struct RuntimeStopHandle {
+    stop_fn: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl RuntimeStopHandle {
+    pub fn request_stop(&self) {
+        (self.stop_fn)();
+    }
+}
+
+struct ManagedWorker {
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: JoinHandle<()>,
+}
+
+struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cv.notify_all();
+    }
+}
+
+fn stop_managed_worker(
+    worker: Option<ManagedWorker>,
+    active_gen: &AtomicU64,
+    running: &AtomicBool,
+    wake: &WakeSignal,
+    timeout: Duration,
+    reaper_name: &'static str,
+) -> bool {
+    let Some(w) = worker else {
+        running.store(false, Ordering::Release);
+        return true;
+    };
+    w.stop.store(true, Ordering::Release);
+    wake.signal();
+
+    let (lock, cv) = &*w.done;
+    let deadline = Instant::now() + timeout;
+    let finished = {
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = cv
+                .wait_timeout(done, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            done = next;
+        }
+        *done
+    };
+
+    if finished {
+        let _ = w.handle.join();
+        if active_gen.load(Ordering::Acquire) == w.generation {
+            running.store(false, Ordering::Release);
+        }
+        true
+    } else {
+        // Bump generation immediately so when the blocked worker eventually
+        // unblocks and exits it cannot clobber any newly started session.
+        let _ = active_gen.compare_exchange(
+            w.generation,
+            w.generation.wrapping_add(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        running.store(false, Ordering::Release);
+        let handle = w.handle;
+        let _ = thread::Builder::new()
+            .name(reaper_name.to_owned())
+            .spawn(move || {
+                let _ = handle.join();
+            });
+        false
+    }
+}
+
+#[cfg(unix)]
+fn is_usb_current<V, A, M>(shared: &RuntimeShared<V, A, M>, worker_gen: u64) -> bool {
+    shared.active_usb_gen.load(Ordering::Acquire) == worker_gen
+}
+
+fn is_lan_current<V, A, M>(shared: &RuntimeShared<V, A, M>, worker_gen: u64) -> bool {
+    shared.active_lan_gen.load(Ordering::Acquire) == worker_gen
+}
+
+#[cfg(unix)]
+fn should_rebuild_on_terminal_failure(
+    failure: Option<SessionFailure>,
+    hung_up: bool,
+    stop_req: bool,
+) -> bool {
+    if hung_up || stop_req {
+        return false;
+    }
+    matches!(
+        failure,
+        Some(
+            SessionFailure::HelloTimeout
+                | SessionFailure::ReadyTimeout
+                | SessionFailure::CommittedTimeout
+                | SessionFailure::PrepareTimeout
+                | SessionFailure::CommitTimeout
+                | SessionFailure::InitialIdrTimeout
+                | SessionFailure::HeartbeatTimeout
+                | SessionFailure::PeerReconnect
+                | SessionFailure::InvalidWireData
+                | SessionFailure::MalformedControlMessage
+                | SessionFailure::UnexpectedMessage
+                | SessionFailure::IoError
+                | SessionFailure::PrepareFailed
+                | SessionFailure::CommitFailed
+                | SessionFailure::DisplayError
+        )
+    )
+}
 
 /// Clipboard submission status matching both Android and HarmonyOS integer codes.
 #[repr(i32)]
@@ -264,6 +402,14 @@ pub trait LanTransportSession: 'static {
     /// Returns `true` when the session is actively streaming.
     fn is_streaming(&self) -> bool {
         true
+    }
+    /// Returns the resolved remote TCP control port of this session, if known.
+    fn tcp_port(&self) -> u16 {
+        0
+    }
+    /// Returns the terminal protocol failure reason when `pump()` returns `false`, if known.
+    fn terminal_failure(&self) -> Option<SessionFailure> {
+        None
     }
     /// Returns the underlying TCP socket fd on Unix so the worker can poll it directly.
     #[cfg(unix)]
@@ -515,6 +661,32 @@ enum RuntimeCommand {
     RequestIdr,
 }
 
+impl RuntimeCommand {
+    const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::SendInput(_)
+                | Self::SendPenInput(_)
+                | Self::SendTextInput(_)
+                | Self::TouchBarSubscribe { .. }
+                | Self::TouchBarAction { .. }
+                | Self::SendClipboardText(_)
+                | Self::SetMicCaptureGate { .. }
+                | Self::RequestMicHotStandby(_)
+                | Self::SetMicMuted(_)
+                | Self::SendUplinkMicPcm { .. }
+                | Self::SendMicControl { .. }
+                | Self::ReportMicPermissionDenied
+                | Self::RequestIdr
+        )
+    }
+}
+
+struct QueuedCommand {
+    session_epoch: u64,
+    command: RuntimeCommand,
+}
+
 #[derive(Debug, Clone)]
 struct MirroredPreferences {
     work_mode: WorkMode,
@@ -560,7 +732,17 @@ impl Default for MirroredPreferences {
     }
 }
 
-struct SharedVideoDecoder<V>(Arc<Mutex<V>>);
+struct SharedVideoDecoder<V> {
+    inner: Arc<Mutex<V>>,
+    active_gen: Arc<AtomicU64>,
+    worker_gen: u64,
+}
+
+impl<V> SharedVideoDecoder<V> {
+    fn is_active(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.worker_gen
+    }
+}
 
 impl<V: VideoDecoderBackend> VideoDecoderBackend for SharedVideoDecoder<V> {
     unsafe fn open(
@@ -568,89 +750,150 @@ impl<V: VideoDecoderBackend> VideoDecoderBackend for SharedVideoDecoder<V> {
         config: &crate::media::VideoDecoderConfig,
         native_window: *mut c_void,
     ) -> Result<(), String> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return Err("worker generation superseded".to_owned());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { guard.open(config, native_window) }
     }
 
     unsafe fn set_surface(&mut self, native_window: *mut c_void) -> Result<(), String> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { guard.set_surface(native_window) }
     }
 
     fn push(&mut self, access_unit: &[u8], pts_us: i64, keyframe: bool) -> bool {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(access_unit, pts_us, keyframe)
     }
 
     fn pump(&mut self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.pump();
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.flush()
     }
 
     fn close(&mut self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.close();
     }
 
     fn consume_keyframe_request(&mut self) -> bool {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.consume_keyframe_request()
     }
 
     fn progress(&self) -> Option<VideoProgress> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).progress()
+        if !self.is_active() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress()
     }
 
     fn is_open(&self) -> bool {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return false;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.is_open()
     }
 }
 
-struct SharedAudioOutput<A>(Arc<Mutex<A>>);
+struct SharedAudioOutput<A> {
+    inner: Arc<Mutex<A>>,
+    active_gen: Arc<AtomicU64>,
+    worker_gen: u64,
+}
+
+impl<A> SharedAudioOutput<A> {
+    fn is_active(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.worker_gen
+    }
+}
 
 impl<A: AudioOutputBackend> AudioOutputBackend for SharedAudioOutput<A> {
     fn open(&mut self, sample_rate_hz: u32, channels: u8) -> bool {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.open(sample_rate_hz, channels)
     }
 
     fn push(&mut self, pcm_data: &[u8]) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(pcm_data);
     }
 
     fn reset_buffer(&mut self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reset_buffer();
     }
 
     fn close(&mut self) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.close();
     }
 
     fn set_lan_mode(&mut self, lan: bool) {
-        self.0
+        if !self.is_active() {
+            return;
+        }
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_lan_mode(lan);
     }
 
     fn diagnostics(&self) -> Option<crate::audio_abi::AudioSnapshot> {
-        self.0
+        if !self.is_active() {
+            return None;
+        }
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .diagnostics()
     }
 
     fn is_open(&self) -> bool {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_active() {
+            return false;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.is_open()
     }
 }
@@ -719,12 +962,16 @@ struct RuntimeShared<V, A, M> {
     lan_running: AtomicBool,
     stop_requested: AtomicBool,
     lan_stop_requested: AtomicBool,
+    active_usb_gen: Arc<AtomicU64>,
+    active_lan_gen: Arc<AtomicU64>,
+    active_usb_stop: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     reconnect_requested: AtomicBool,
     surface_generation: AtomicU32,
     surface_window: Mutex<RuntimeSurface>,
     surface_ack_mutex: Mutex<u64>,
     surface_ack_cv: Condvar,
-    commands: Mutex<VecDeque<RuntimeCommand>>,
+    session_epoch: AtomicU64,
+    commands: Mutex<VecDeque<QueuedCommand>>,
     prefs: Mutex<MirroredPreferences>,
     touch: Mutex<DisplayTouchController>,
     snapshot: Mutex<RuntimeSnapshotFields>,
@@ -759,6 +1006,32 @@ impl LanInterruptHandle for ActiveLanInterrupt {
     }
 }
 
+impl<V, A, M> RuntimeShared<V, A, M> {
+    fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.lan_stop_requested.store(true, Ordering::Release);
+        if let Some((_, stop)) = self
+            .active_usb_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(interrupt) = self
+            .active_lan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            interrupt.interrupt();
+        }
+        self.wake.signal();
+    }
+}
+
 impl<V, A, M> RuntimeShared<V, A, M>
 where
     M: NativeMicCapturer,
@@ -766,9 +1039,37 @@ where
     fn enqueue_command(&self, cmd: RuntimeCommand) {
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-            q.push_back(cmd);
+            let session_epoch = self.session_epoch.load(Ordering::Acquire);
+            q.push_back(QueuedCommand {
+                session_epoch,
+                command: cmd,
+            });
         }
         self.wake.signal();
+    }
+
+    fn clear_transient_session_state(&self) -> u64 {
+        let next_epoch = {
+            let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            let next_epoch = self
+                .session_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            q.retain(|entry| !entry.command.is_transient());
+            next_epoch
+        };
+        {
+            let mut clip = self
+                .clipboard_inbound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            clip.clear();
+        }
+        {
+            let mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            mic.ring.clear();
+        }
+        next_epoch
     }
 
     fn push_inbound_clipboard(&self, text: &str) {
@@ -801,8 +1102,12 @@ where
         }
         {
             let mut q = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            let session_epoch = self.session_epoch.load(Ordering::Acquire);
             for ev in events {
-                q.push_back(RuntimeCommand::SendInput(ev));
+                q.push_back(QueuedCommand {
+                    session_epoch,
+                    command: RuntimeCommand::SendInput(ev),
+                });
             }
         }
         self.wake.signal();
@@ -818,8 +1123,8 @@ where
     M: NativeMicCapturer + Send + 'static,
 {
     shared: Arc<RuntimeShared<V, A, M>>,
-    worker: Option<JoinHandle<()>>,
-    lan_worker: Option<JoinHandle<()>>,
+    worker: Option<ManagedWorker>,
+    lan_worker: Option<ManagedWorker>,
 }
 
 impl<V, A, M> MobileSessionRuntime<V, A, M>
@@ -839,11 +1144,15 @@ where
                 lan_running: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
                 lan_stop_requested: AtomicBool::new(false),
+                active_usb_gen: Arc::new(AtomicU64::new(0)),
+                active_lan_gen: Arc::new(AtomicU64::new(0)),
+                active_usb_stop: Mutex::new(None),
                 reconnect_requested: AtomicBool::new(false),
                 surface_generation: AtomicU32::new(0),
                 surface_window: Mutex::new(RuntimeSurface::default()),
                 surface_ack_mutex: Mutex::new(0),
                 surface_ack_cv: Condvar::new(),
+                session_epoch: AtomicU64::new(1),
                 commands: Mutex::new(VecDeque::new()),
                 prefs: Mutex::new(MirroredPreferences::default()),
                 touch: Mutex::new(DisplayTouchController::new()),
@@ -864,6 +1173,14 @@ where
             }),
             worker: None,
             lan_worker: None,
+        }
+    }
+
+    #[must_use]
+    pub fn stop_handle(&self) -> RuntimeStopHandle {
+        let shared = Arc::clone(&self.shared);
+        RuntimeStopHandle {
+            stop_fn: Arc::new(move || shared.request_stop()),
         }
     }
 
@@ -904,16 +1221,36 @@ where
         if self.shared.running.load(Ordering::Acquire) {
             return Err("session already running".to_owned());
         }
-        // Join any completed previous worker thread.
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+        // Join or reap any previous worker thread without blocking indefinitely.
+        if self.worker.is_some() {
+            stop_managed_worker(
+                self.worker.take(),
+                &self.shared.active_usb_gen,
+                &self.shared.running,
+                &self.shared.wake,
+                WORKER_STOP_TIMEOUT,
+                "dm-worker-reap",
+            );
         }
         self.stop_lan();
 
+        let initial_epoch = self.shared.clear_transient_session_state();
         self.shared.stop_requested.store(false, Ordering::Release);
         self.shared
             .reconnect_requested
             .store(false, Ordering::Release);
+        let worker_gen = self
+            .shared
+            .active_usb_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        *self
+            .shared
+            .active_usb_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((worker_gen, Arc::clone(&worker_stop)));
         self.shared.running.store(true, Ordering::Release);
         let sessions = self
             .shared
@@ -929,21 +1266,45 @@ where
             snap.state = "starting".to_owned();
             snap.transport = TransportKind::Usb.as_str().to_owned();
             snap.sessions_started = sessions;
+            snap.failure.clear();
             snap.error.clear();
+            snap.rx_bytes = 0;
+            snap.tx_bytes = 0;
         }
 
         let shared = Arc::clone(&self.shared);
+        let stop_for_worker = Arc::clone(&worker_stop);
+        let done_for_worker = Arc::clone(&worker_done);
         let join = thread::Builder::new()
             .name("dm-mobile-usb".to_owned())
             .spawn(move || {
-                usb_worker_main(shared, fd, config);
+                let _done_guard = WorkerDoneGuard(done_for_worker);
+                usb_worker_main(
+                    shared,
+                    worker_gen,
+                    stop_for_worker,
+                    fd,
+                    config,
+                    initial_epoch,
+                    None,
+                );
                 drop(owner);
             })
             .map_err(|e| {
                 self.shared.running.store(false, Ordering::Release);
+                *self
+                    .shared
+                    .active_usb_stop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 format!("failed to spawn USB worker thread: {e}")
             })?;
-        self.worker = Some(join);
+        self.worker = Some(ManagedWorker {
+            generation: worker_gen,
+            stop: worker_stop,
+            done: worker_done,
+            handle: join,
+        });
         Ok(())
     }
 
@@ -984,12 +1345,18 @@ where
         }
         self.stop_lan();
 
+        let initial_epoch = self.shared.clear_transient_session_state();
         self.shared
             .lan_stop_requested
             .store(false, Ordering::Release);
         self.shared
             .reconnect_requested
             .store(false, Ordering::Release);
+        let worker_gen = self
+            .shared
+            .active_lan_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         self.shared.lan_running.store(true, Ordering::Release);
         let sessions = self
             .shared
@@ -1007,10 +1374,13 @@ where
             snap.lan_is_usb_ip = options.target_is_usb_ip_hint;
             snap.lan_ip = options.host_ip.clone();
             snap.lan_error.clear();
+            snap.failure.clear();
+            snap.error.clear();
             snap.sessions_started = sessions;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         *self
             .shared
             .active_lan
@@ -1018,14 +1388,37 @@ where
             .unwrap_or_else(|e| e.into_inner()) =
             Some(Arc::new(ActiveLanInterrupt(Arc::clone(&cancel))));
         let shared = Arc::clone(&self.shared);
+        let cancel_for_worker = Arc::clone(&cancel);
+        let done_for_worker = Arc::clone(&done);
         let join = thread::Builder::new()
             .name("dm-mobile-lan".to_owned())
-            .spawn(move || lan_worker_main(shared, connector, options, config, cancel))
+            .spawn(move || {
+                let _done_guard = WorkerDoneGuard(done_for_worker);
+                lan_worker_main(
+                    shared,
+                    worker_gen,
+                    connector,
+                    options,
+                    config,
+                    cancel_for_worker,
+                    initial_epoch,
+                );
+            })
             .map_err(|e| {
                 self.shared.lan_running.store(false, Ordering::Release);
+                *self
+                    .shared
+                    .active_lan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 format!("failed to spawn LAN worker thread: {e}")
             })?;
-        self.lan_worker = Some(join);
+        self.lan_worker = Some(ManagedWorker {
+            generation: worker_gen,
+            stop: cancel,
+            done,
+            handle: join,
+        });
         Ok(())
     }
 
@@ -1043,16 +1436,20 @@ where
         {
             interrupt.interrupt();
         }
-        self.shared.wake.signal();
-        if let Some(handle) = self.lan_worker.take() {
-            let _ = handle.join();
-        }
-        self.shared.lan_running.store(false, Ordering::Release);
+        stop_managed_worker(
+            self.lan_worker.take(),
+            &self.shared.active_lan_gen,
+            &self.shared.lan_running,
+            &self.shared.wake,
+            WORKER_STOP_TIMEOUT,
+            "dm-worker-reap",
+        );
         *self
             .shared
             .active_lan
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.shared.clear_transient_session_state();
     }
 
     pub fn reconnect_session(&self) -> bool {
@@ -1071,39 +1468,42 @@ where
     }
 
     pub fn request_stop(&self) {
-        self.shared.stop_requested.store(true, Ordering::Release);
-        self.shared
-            .lan_stop_requested
-            .store(true, Ordering::Release);
-        if let Some(interrupt) = self
-            .shared
-            .active_lan
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            interrupt.interrupt();
-        }
-        self.shared.wake.signal();
+        self.shared.request_stop();
     }
 
     pub fn stop(&mut self) {
         self.request_stop();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.lan_worker.take() {
-            let _ = handle.join();
-        }
-        self.shared.running.store(false, Ordering::Release);
-        self.shared.lan_running.store(false, Ordering::Release);
+        let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
+        let usb_remaining = deadline.saturating_duration_since(Instant::now());
+        stop_managed_worker(
+            self.worker.take(),
+            &self.shared.active_usb_gen,
+            &self.shared.running,
+            &self.shared.wake,
+            usb_remaining,
+            "dm-worker-reap",
+        );
+        let lan_remaining = deadline.saturating_duration_since(Instant::now());
+        stop_managed_worker(
+            self.lan_worker.take(),
+            &self.shared.active_lan_gen,
+            &self.shared.lan_running,
+            &self.shared.wake,
+            lan_remaining,
+            "dm-worker-reap",
+        );
+        *self
+            .shared
+            .active_usb_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .shared
             .active_lan
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         self.stop_native_mic();
+        self.shared.clear_transient_session_state();
         let mut snap = self
             .shared
             .snapshot
@@ -1386,6 +1786,15 @@ where
             append_unique_resolution(&mut resolutions, w, h, hz);
         }
         config.capabilities.resolutions = resolutions;
+        let prev_nonce = config.session_nonce;
+        let mut nonce = crate::runtime_abi::next_session_nonce();
+        if nonce == prev_nonce {
+            nonce = crate::runtime_abi::next_session_nonce();
+            if nonce == prev_nonce {
+                nonce = prev_nonce.wrapping_add(1).max(1);
+            }
+        }
+        config.session_nonce = nonce;
         config
     }
 
@@ -2440,6 +2849,15 @@ impl SessionConfigTemplate {
             append_unique_resolution(&mut resolutions, w, h, hz);
         }
         config.capabilities.resolutions = resolutions;
+        let prev_nonce = config.session_nonce;
+        let mut nonce = crate::runtime_abi::next_session_nonce();
+        if nonce == prev_nonce {
+            nonce = crate::runtime_abi::next_session_nonce();
+            if nonce == prev_nonce {
+                nonce = prev_nonce.wrapping_add(1).max(1);
+            }
+        }
+        config.session_nonce = nonce;
         config
     }
 }
@@ -2448,6 +2866,7 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
     engine: &MobileEngine<I, SystemMonotonicClock, D, O>,
     shared: &RuntimeShared<V, A, M>,
     now_ns: u64,
+    wire_bytes: Option<(u64, u64)>,
 ) where
     I: ByteIo,
     D: VideoDecoderBackend,
@@ -2457,6 +2876,7 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
     M: NativeMicCapturer + Send + 'static,
 {
     let es = engine.snapshot();
+    let (rx_bytes, tx_bytes) = wire_bytes.unwrap_or((es.rx_bytes, es.tx_bytes));
     let decoder = engine.decoder_progress();
     let audio = engine.audio().diagnostics();
     {
@@ -2466,7 +2886,7 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
         diag.observe_receive(es.frames_received, now_ns);
         diag.observe_submit(decoder.map_or(es.frames, |d| d.submitted), now_ns);
         diag.observe_render(es.frames, now_ns);
-        diag.observe_measured_rx_bytes(es.rx_bytes, now_ns);
+        diag.observe_measured_rx_bytes(rx_bytes, now_ns);
         if let Some(d) = decoder {
             diag.observe_keyframes(d.keyframes_rendered, now_ns);
             diag.observe_idr_reject(d.idr_cooldown_rejects, now_ns);
@@ -2543,8 +2963,8 @@ fn mirror_engine_snapshot<I, D, O, V, A, M>(
     snap.decoder_recoveries = es.decoder_recoveries;
     snap.input_events = es.input_events;
     snap.input_rejected = es.input_rejected;
-    snap.rx_bytes = es.rx_bytes;
-    snap.tx_bytes = es.tx_bytes;
+    snap.rx_bytes = rx_bytes;
+    snap.tx_bytes = tx_bytes;
     snap.work_mode = es.work_mode;
     snap.work_mode_rejection_count = es.work_mode_rejection_count;
     snap.work_mode_ack_revision = es.work_mode_ack_revision;
@@ -2651,10 +3071,20 @@ fn initialize_engine<I, D, O, V, A, M>(
         engine.set_preferred_codec(&prefs.preferred_codec);
         engine.set_preferred_resolution(prefs.preferred_width, prefs.preferred_height);
         engine.set_preferred_refresh_hz(prefs.preferred_refresh_hz);
-        engine.set_work_mode(prefs.work_mode);
-        engine.set_stream_quality(prefs.stream_quality_preset, prefs.max_bitrate_mbps);
-        engine.set_color_profile(prefs.color_profile_mode);
-        engine.set_dynamic_range_mode(prefs.dynamic_range_mode);
+        if prefs.work_mode != WorkMode::ExtendedDisplay {
+            engine.set_work_mode(prefs.work_mode);
+        }
+        if prefs.stream_quality_preset != StreamQualityPreset::Standard
+            || prefs.max_bitrate_mbps != 0
+        {
+            engine.set_stream_quality(prefs.stream_quality_preset, prefs.max_bitrate_mbps);
+        }
+        if prefs.color_profile_mode != ColorProfileMode::Auto {
+            engine.set_color_profile(prefs.color_profile_mode);
+        }
+        if prefs.dynamic_range_mode != DynamicRangeMode::SDR_8_BIT {
+            engine.set_dynamic_range_mode(prefs.dynamic_range_mode);
+        }
         engine.set_client_hdr_capabilities(
             prefs.client_supports_hevc_main10,
             prefs.client_supports_hdr10_display,
@@ -2710,10 +3140,96 @@ fn drain_native_mic<I, D, O, V, A, M>(
 }
 
 #[cfg(unix)]
+const USB_TICK_INTERVAL_MS: u64 = 5;
+
+/// Periodic eventfd/pipe ticker for USB AOA workers.
+///
+/// On HarmonyOS `/dev/usb_accessory`, `poll()` ignores its timeout parameter
+/// when watching the accessory descriptor, so periodic protocol work (initial
+/// `CLIENT_HELLO` flush, keepalives, clock sync, IDR recovery retries, and
+/// shutdown checks) must be driven by explicit `WakeSignal` ticks.
+#[cfg(unix)]
+struct UsbTickTimer {
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl UsbTickTimer {
+    fn start<V, A, M>(
+        shared: Arc<RuntimeShared<V, A, M>>,
+        worker_stop: Arc<AtomicBool>,
+        worker_gen: u64,
+    ) -> Self
+    where
+        V: VideoDecoderBackend + Send + 'static,
+        A: AudioOutputBackend + Send + 'static,
+        M: NativeMicCapturer + Send + 'static,
+    {
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_clone = Arc::clone(&stop_state);
+        let thread = thread::Builder::new()
+            .name("dm-usb-tick".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*stop_clone;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let interval = Duration::from_millis(USB_TICK_INTERVAL_MS);
+                while !*stopped
+                    && !worker_stop.load(Ordering::Acquire)
+                    && is_usb_current(&shared, worker_gen)
+                {
+                    let (next, _) = cv
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = next;
+                    if *stopped
+                        || worker_stop.load(Ordering::Acquire)
+                        || !is_usb_current(&shared, worker_gen)
+                    {
+                        break;
+                    }
+                    shared.wake.signal();
+                }
+            })
+            .ok();
+        Self { stop_state, thread }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UsbTickTimer {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.stop_state;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SharedFdCleanup(SharedFdByteIo);
+
+#[cfg(unix)]
+impl Drop for SharedFdCleanup {
+    fn drop(&mut self) {
+        self.0.stop_async_reader();
+    }
+}
+
+#[cfg(unix)]
 fn usb_worker_main<V, A, M>(
     shared: Arc<RuntimeShared<V, A, M>>,
+    worker_gen: u64,
+    worker_stop: Arc<AtomicBool>,
     fd: c_int,
     config: DeviceSessionConfig,
+    mut session_epoch: u64,
+    injected_init_error: Option<&str>,
 ) where
     V: VideoDecoderBackend + Send + 'static,
     A: AudioOutputBackend + Send + 'static,
@@ -2721,39 +3237,71 @@ fn usb_worker_main<V, A, M>(
 {
     let config_template = SessionConfigTemplate::from_initial(&config);
     let wake_fd = shared.wake.poll_fd();
+    let _tick_timer =
+        UsbTickTimer::start(Arc::clone(&shared), Arc::clone(&worker_stop), worker_gen);
+    let shared_io = SharedFdByteIo::new_with_cancel(fd, Arc::clone(&worker_stop));
+    #[cfg(test)]
+    if let Some(err) = injected_init_error {
+        shared_io.set_last_error_for_test(err.to_owned());
+    }
+    #[cfg(not(test))]
+    let _ = injected_init_error;
+    let _io_cleanup = SharedFdCleanup(shared_io.clone());
+
     let mut attempt: usize = 0;
+    let mut reconnect_attempts: i32 = 0;
+    let mut last_nonce: u32 = config.session_nonce;
 
     'session: loop {
-        if shared.stop_requested.load(Ordering::Acquire) {
+        if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
             break;
         }
         let session_config = if attempt == 0 {
             config.clone()
         } else {
+            shared_io.reset_for_new_session();
+            session_epoch = shared.clear_transient_session_state();
+            let mut next_cfg = config_template.rebuild(&shared);
+            if next_cfg.session_nonce == last_nonce {
+                next_cfg.session_nonce = last_nonce.wrapping_add(1).max(1);
+            }
+            last_nonce = next_cfg.session_nonce;
             let sessions = shared
                 .sessions_started
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.sessions_started = sessions;
-            snap.state = "starting".to_owned();
-            snap.error.clear();
-            drop(snap);
-            config_template.rebuild(&shared)
+            if is_usb_current(&shared, worker_gen) {
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.sessions_started = sessions;
+                snap.state = "starting".to_owned();
+                snap.failure.clear();
+                snap.error.clear();
+                snap.rx_bytes = 0;
+                snap.tx_bytes = 0;
+            }
+            next_cfg
         };
         attempt = attempt.saturating_add(1);
 
         let (decoder, audio) = {
             let backends = shared.backends.lock().unwrap_or_else(|e| e.into_inner());
             (
-                SharedVideoDecoder(Arc::clone(&backends.decoder)),
-                SharedAudioOutput(Arc::clone(&backends.audio)),
+                SharedVideoDecoder {
+                    inner: Arc::clone(&backends.decoder),
+                    active_gen: Arc::clone(&shared.active_usb_gen),
+                    worker_gen,
+                },
+                SharedAudioOutput {
+                    inner: Arc::clone(&backends.audio),
+                    active_gen: Arc::clone(&shared.active_usb_gen),
+                    worker_gen,
+                },
             )
         };
 
-        let io = FdByteIo::new(fd);
+        let baseline_bytes_written = shared_io.stats().bytes_written;
         let mut engine = MobileEngine::new(
-            io,
+            shared_io.clone(),
             shared.clock.clone(),
             session_config,
             decoder,
@@ -2763,167 +3311,568 @@ fn usb_worker_main<V, A, M>(
         engine.set_transport_kind(TransportKind::Usb);
 
         initialize_engine(&mut engine, &shared);
-
+        // Do NOT abort on O_NONBLOCK fcntl failure: some USB accessory drivers
+        // reject F_SETFL while still supporting poll()-gated I/O. Only surface
+        // init_error as diagnostic context if a real failure occurs later.
+        let init_error = engine.session().io().last_error();
+        let mut fd_failure: Option<(&str, String)> = None;
+        let mut first_pump = true;
+        let mut hello_sent = false;
         let mut rebuild = false;
-        let mut hung_up = false;
+        let mut rebuild_sleep_ms: i32 = 0;
+        let mut enter_disconnected_hold = false;
+        let mut hold_failure = String::new();
 
-        loop {
-            if shared.stop_requested.load(Ordering::Acquire) {
+        while fd_failure.is_none() {
+            if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
                 break;
             }
 
-            // Drain queued commands from callers.
-            let pending: Vec<RuntimeCommand> = {
+            // Drain queued commands from callers, dropping stale transient
+            // commands that belonged to an earlier session epoch.
+            let pending: Vec<QueuedCommand> = {
                 let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain(..).collect()
             };
             let had_commands = !pending.is_empty();
-            for cmd in pending {
-                apply_command_to_engine(cmd, &mut engine, &shared);
+            for entry in pending {
+                if entry.command.is_transient() && entry.session_epoch != session_epoch {
+                    continue;
+                }
+                apply_command_to_engine(entry.command, &mut engine, &shared);
             }
 
             drain_native_mic(&mut engine, &shared);
 
             // Handle explicit reconnect request via reconnect_policy.
             if shared.reconnect_requested.swap(false, Ordering::AcqRel) {
-                let decision = engine.evaluate_reconnect(
+                let stop_req =
+                    worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen);
+                let decision = evaluate_session_rebuild(
                     true,
                     false,
                     false,
                     true,
                     false,
-                    shared.stop_requested.load(Ordering::Acquire),
+                    stop_req,
+                    reconnect_attempts,
                 );
+                reconnect_attempts = decision.next_rebuilds;
                 if decision.rebuild {
                     engine.session_mut().request_reconnect();
                     let _ = engine.pump();
                     rebuild = true;
+                    rebuild_sleep_ms = decision.sleep_ms;
                     break;
                 }
             }
 
-            // Perform an initial poll if sync reader needs a read permit.
-            let mut fds = [
-                PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-                PollFd {
-                    fd: wake_fd,
-                    events: POLLIN,
-                    revents: 0,
-                },
-            ];
-            let timeout_ms = if had_commands {
-                0
-            } else {
-                IDLE_POLL_TIMEOUT_MS
-            };
-            let ready = poll_fds(&mut fds, timeout_ms);
-            if shared.stop_requested.load(Ordering::Acquire) {
-                break;
-            }
-            if ready > 0 {
-                if fds[1].revents != 0 {
-                    shared.wake.drain();
-                }
-                if fds[0].revents != 0 {
-                    engine
-                        .session_mut()
-                        .io_mut()
-                        .note_poll(fds[0].revents as u32);
-                    let hup_mask = POLLHUP | POLLERR | POLLNVAL;
-                    if (fds[0].revents & hup_mask) != 0 {
-                        let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
-                        let gen = engine.snapshot().session_generation;
-                        diag.note_disconnect("fd_hangup", gen, fd as u64, unix_now_ms());
-                        hung_up = true;
+            let has_staged = engine.session().io().has_queued_read();
+            let reader_active = engine.session().io().async_reader_active();
+            if !first_pump && !has_staged {
+                if reader_active {
+                    // Once the async reader is active, poll ONLY `[io.wake_fd(), wake_fd]`
+                    // so usb_worker_main is completely insulated from kernel poll()/read()
+                    // quirks on `/dev/usb_accessory`.
+                    let io_wake_fd = engine.session().io().wake_fd();
+                    let mut fds = [
+                        PollFd {
+                            fd: io_wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let timeout_ms = if had_commands {
+                        0
+                    } else {
+                        IDLE_POLL_TIMEOUT_MS
+                    };
+                    let ready = if io_wake_fd >= 0 {
+                        poll_fds(&mut fds, timeout_ms)
+                    } else {
+                        let mut wf = [fds[1]];
+                        let r = poll_fds(&mut wf, timeout_ms);
+                        fds[1] = wf[0];
+                        r
+                    };
+                    if ready < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::Interrupted {
+                            fd_failure = Some(("io_poll_error", error.to_string()));
+                            break;
+                        }
+                    }
+                    if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
                         break;
+                    }
+                    if ready > 0 {
+                        if io_wake_fd >= 0 && fds[0].revents != 0 {
+                            engine.session().io().drain_wake();
+                        }
+                        if fds[1].revents != 0 {
+                            shared.wake.drain();
+                        }
+                    }
+                } else {
+                    // Before CLIENT_HELLO finishes writing (HarmonyOS ZhuoYiTong
+                    // f_accessory constraint), NEVER subscribe to POLLIN or call read().
+                    let mut fds = [
+                        PollFd {
+                            fd,
+                            events: 0,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let timeout_ms = if had_commands {
+                        0
+                    } else {
+                        IDLE_POLL_TIMEOUT_MS
+                    };
+                    let ready = poll_fds(&mut fds, timeout_ms);
+                    if ready < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::Interrupted {
+                            fd_failure = Some(("io_poll_error", error.to_string()));
+                            break;
+                        }
+                    }
+                    if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
+                        break;
+                    }
+                    if ready > 0 {
+                        if fds[1].revents != 0 {
+                            shared.wake.drain();
+                        }
+                        if fds[0].revents != 0 {
+                            let hup_mask = POLLHUP | POLLERR | POLLNVAL;
+                            if (fds[0].revents & hup_mask) != 0 {
+                                engine.session().io().note_poll(fds[0].revents as u32);
+                                fd_failure = Some((
+                                    "fd_hangup",
+                                    format!("accessory poll revents={:#x}", fds[0].revents),
+                                ));
+                                break;
+                            }
+                        }
                     }
                 }
             }
 
-            let stats = engine.pump();
+            if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
+                break;
+            }
+            let _ = engine.pump();
+            let io_after = engine.session().io().stats();
+            first_pump = false;
+            hello_sent |= io_after.bytes_written > baseline_bytes_written
+                && io_after.pending_write_bytes == 0;
+            // Start the async reader immediately after the first CLIENT_HELLO is
+            // fully written so blocking read() can never stall usb_worker_main.
+            if hello_sent {
+                engine.session_mut().io_mut().start_async_reader();
+            }
+            if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
+                break;
+            }
             let now_ns = shared.clock.now_ns_val();
             if engine.session().state() == SessionState::Streaming {
-                let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
-                diag.note_reconnect_completed(now_ns);
+                reconnect_attempts = 0;
+                {
+                    let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
+                    diag.note_reconnect_completed(now_ns);
+                }
+                let stall_decision = engine.evaluate_render_stall((now_ns / 1_000_000) as i64);
+                if stall_decision == RenderStallDecision::RecoverDecoder {
+                    let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
+                    diag.observe_recovery_request(RecoveryRequestSource::RenderStall, 0, now_ns);
+                }
             }
-            mirror_engine_snapshot(&engine, &shared, now_ns);
+            mirror_engine_snapshot(
+                &engine,
+                &shared,
+                now_ns,
+                Some((io_after.bytes_read, io_after.bytes_written)),
+            );
 
             if engine.session().is_terminal() {
-                let stop_req = shared.stop_requested.load(Ordering::Acquire);
+                let stop_req =
+                    worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen);
+                let failure = engine.session().failure();
                 let failure_reason = engine.snapshot().failure;
                 let reason = if failure_reason.is_empty() {
                     "session_terminal".to_owned()
                 } else {
-                    failure_reason
+                    failure_reason.clone()
                 };
-                {
+                if !stop_req && is_usb_current(&shared, worker_gen) {
                     let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
                     let gen = engine.snapshot().session_generation;
                     diag.note_disconnect(reason, gen, fd as u64, unix_now_ms());
                 }
-                let decision =
-                    engine.evaluate_reconnect(false, false, false, false, hung_up, stop_req);
+                let hung_up = engine.session().io().hung_up();
+                let requested_rebuild =
+                    should_rebuild_on_terminal_failure(failure, hung_up, stop_req);
+                let is_io_failure = matches!(failure, None | Some(SessionFailure::IoError));
+                let enter_hold = matches!(failure, Some(SessionFailure::PeerDisconnected))
+                    && !hung_up
+                    && !stop_req;
+                let decision = evaluate_session_rebuild(
+                    requested_rebuild,
+                    enter_hold,
+                    is_io_failure,
+                    false,
+                    hung_up,
+                    stop_req,
+                    reconnect_attempts,
+                );
+                reconnect_attempts = decision.next_rebuilds;
                 if decision.rebuild && !stop_req && !hung_up {
                     rebuild = true;
+                    rebuild_sleep_ms = decision.sleep_ms;
+                } else if decision.enter_disconnected_hold && !stop_req && !hung_up {
+                    enter_disconnected_hold = true;
+                    hold_failure = if failure_reason.is_empty() {
+                        "peer_disconnected".to_owned()
+                    } else {
+                        failure_reason
+                    };
                 }
                 break;
             }
 
-            if stats.video_frames > 0 || stats.audio_frames > 0 {
-                // Immediately loop to drain any remaining frames queued on the fd.
-                let mut quick = [PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                }];
-                if poll_fds(&mut quick, 0) > 0 && (quick[0].revents & POLLIN) != 0 {
-                    engine
-                        .session_mut()
-                        .io_mut()
-                        .note_poll(quick[0].revents as u32);
-                }
+            if engine.session().io().hung_up() && !engine.session().io().has_queued_read() {
+                fd_failure = Some(("fd_hangup", "accessory async reader hangup".to_owned()));
+                break;
             }
         }
 
+        let terminal = engine.session().is_terminal();
         engine.stop();
-        let final_now = shared.clock.now_ns_val();
-        mirror_engine_snapshot(&engine, &shared, final_now);
+        let current = is_usb_current(&shared, worker_gen);
+        if current {
+            let final_now = shared.clock.now_ns_val();
+            let io = engine.session().io();
+            let io_stats = io.stats();
+            mirror_engine_snapshot(
+                &engine,
+                &shared,
+                final_now,
+                Some((io_stats.bytes_read, io_stats.bytes_written)),
+            );
+            if let Some((reason, mut error)) = fd_failure {
+                if !init_error.is_empty() && !error.contains(&init_error) {
+                    error = format!("{error} ({init_error})");
+                }
+                let generation = engine.snapshot().session_generation;
+                shared
+                    .diag
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_disconnect(reason, generation, fd as u64, unix_now_ms());
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.state = "failed".to_owned();
+                snap.failure = "io_error".to_owned();
+                snap.error = error;
+            } else if terminal {
+                let error = io.last_error();
+                if !error.is_empty() {
+                    shared
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .error = error;
+                }
+            } else {
+                let error = io.last_error();
+                if !error.is_empty() && error != init_error {
+                    shared
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .error = error;
+                }
+            }
+        }
         drop(engine);
 
-        if rebuild && !hung_up && !shared.stop_requested.load(Ordering::Acquire) {
+        if enter_disconnected_hold
+            && !worker_stop.load(Ordering::Acquire)
+            && !shared.stop_requested.load(Ordering::Acquire)
+            && is_usb_current(&shared, worker_gen)
+        {
+            let _ = shared_io.pause_or_stop_reader(READER_STOP_TIMEOUT);
+            if shared_io.hung_up() {
+                break 'session;
+            }
+            let _ = shared.clear_transient_session_state();
+            {
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.state = "disconnected".to_owned();
+                snap.failure = hold_failure;
+                snap.codec.clear();
+                snap.resolution.clear();
+                snap.stream_id = 0;
+                snap.link_rtt_ms = -1.0;
+                snap.error.clear();
+            }
+            {
+                let mut ack = shared
+                    .surface_ack_mutex
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *ack = ack.wrapping_add(1);
+                shared.surface_ack_cv.notify_all();
+            }
+
+            'hold: loop {
+                if worker_stop.load(Ordering::Acquire)
+                    || shared.stop_requested.load(Ordering::Acquire)
+                    || !is_usb_current(&shared, worker_gen)
+                {
+                    break 'session;
+                }
+                let pending: Vec<QueuedCommand> = {
+                    let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
+                    q.drain(..).collect()
+                };
+                for entry in pending {
+                    if matches!(entry.command, RuntimeCommand::SetSurface(s) if s.address == 0) {
+                        let mut ack = shared
+                            .surface_ack_mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *ack = ack.wrapping_add(1);
+                        shared.surface_ack_cv.notify_all();
+                    }
+                }
+
+                if shared.reconnect_requested.swap(false, Ordering::AcqRel) {
+                    reconnect_attempts = 0;
+                    {
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.failure.clear();
+                        snap.error.clear();
+                    }
+                    break 'hold;
+                }
+
+                if shared_io.hung_up() {
+                    break 'session;
+                }
+
+                if shared_io.async_reader_active() {
+                    let io_wake_fd = shared_io.wake_fd();
+                    let mut fds = [
+                        PollFd {
+                            fd: io_wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let ready = if io_wake_fd >= 0 {
+                        poll_fds(&mut fds, IDLE_POLL_TIMEOUT_MS)
+                    } else {
+                        let mut wf = [fds[1]];
+                        let r = poll_fds(&mut wf, IDLE_POLL_TIMEOUT_MS);
+                        fds[1] = wf[0];
+                        r
+                    };
+                    if ready > 0 {
+                        if io_wake_fd >= 0 && fds[0].revents != 0 {
+                            shared_io.drain_wake();
+                        }
+                        if fds[1].revents != 0 {
+                            shared.wake.drain();
+                        }
+                    }
+                } else {
+                    let mut fds = [
+                        PollFd {
+                            fd,
+                            events: 0,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let ready = poll_fds(&mut fds, IDLE_POLL_TIMEOUT_MS);
+                    if ready < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            break 'session;
+                        }
+                    }
+                    if ready > 0 {
+                        if fds[1].revents != 0 {
+                            shared.wake.drain();
+                        }
+                        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                            break 'session;
+                        }
+                    }
+                }
+            }
+            continue 'session;
+        }
+
+        if rebuild && !worker_stop.load(Ordering::Acquire) && is_usb_current(&shared, worker_gen) {
+            let _ = shared.clear_transient_session_state();
+            if is_usb_current(&shared, worker_gen) {
+                let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                snap.state = "reconnecting".to_owned();
+            }
+            if rebuild_sleep_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(rebuild_sleep_ms as u64);
+                while Instant::now() < deadline {
+                    if worker_stop.load(Ordering::Acquire) || !is_usb_current(&shared, worker_gen) {
+                        break 'session;
+                    }
+                    let wait_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, 20) as c_int;
+                    if wake_fd >= 0 {
+                        let mut wake_pfd = [PollFd {
+                            fd: wake_fd,
+                            events: POLLIN,
+                            revents: 0,
+                        }];
+                        if poll_fds(&mut wake_pfd, wait_ms) > 0 && wake_pfd[0].revents != 0 {
+                            shared.wake.drain();
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(wait_ms as u64));
+                    }
+                }
+            }
             continue 'session;
         }
         break 'session;
     }
 
-    // Notify any pending surface detach waiters.
-    {
-        let mut ack = shared
-            .surface_ack_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *ack = ack.wrapping_add(1);
-        shared.surface_ack_cv.notify_all();
-    }
+    let _ = shared.clear_transient_session_state();
+    shared_io.stop_async_reader();
 
-    shared.worker_exits.fetch_add(1, Ordering::AcqRel);
-    {
-        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
+    if is_usb_current(&shared, worker_gen) {
+        // Notify any pending surface detach waiters.
+        {
+            let mut ack = shared
+                .surface_ack_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *ack = ack.wrapping_add(1);
+            shared.surface_ack_cv.notify_all();
+        }
+
+        shared.worker_exits.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
+        }
+        {
+            let mut slot = shared
+                .active_usb_stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(gen, _)| *gen == worker_gen) {
+                *slot = None;
+            }
+        }
+        shared.running.store(false, Ordering::Release);
     }
-    shared.running.store(false, Ordering::Release);
+}
+
+fn is_retryable_lan_drop(failure: Option<SessionFailure>) -> bool {
+    matches!(
+        failure,
+        Some(
+            SessionFailure::IoError
+                | SessionFailure::HeartbeatTimeout
+                | SessionFailure::InitialIdrTimeout
+                | SessionFailure::UnexpectedMessage
+        )
+    )
+}
+
+fn resolve_qr_port(qr_uri: &str) -> u16 {
+    if qr_uri.is_empty() {
+        return 0;
+    }
+    let mut parsed = LanPairingEndpoint::default();
+    if parse_pairing_uri(qr_uri, &mut parsed, true) == LanPolicyError::Ok {
+        parsed.port
+    } else {
+        0
+    }
+}
+
+fn wait_lan_reconnect_backoff<V, A, M>(
+    shared: &RuntimeShared<V, A, M>,
+    worker_gen: u64,
+    cancel: &AtomicBool,
+    total_ms: u64,
+    auto_reconnect_attempts: &mut i32,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(total_ms);
+    loop {
+        if cancel.load(Ordering::Acquire)
+            || shared.lan_stop_requested.load(Ordering::Acquire)
+            || shared.stop_requested.load(Ordering::Acquire)
+            || !is_lan_current(shared, worker_gen)
+        {
+            return false;
+        }
+        if shared.reconnect_requested.swap(false, Ordering::AcqRel) {
+            *auto_reconnect_attempts = 0;
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining_ms = deadline.duration_since(now).as_millis().min(50) as u64;
+        #[cfg(unix)]
+        {
+            let wake_fd = shared.wake.poll_fd();
+            let mut fds = [PollFd {
+                fd: wake_fd,
+                events: POLLIN,
+                revents: 0,
+            }];
+            let _ = poll_fds(&mut fds, remaining_ms.max(1) as c_int);
+            shared.wake.drain();
+        }
+        #[cfg(not(unix))]
+        thread::sleep(Duration::from_millis(remaining_ms.max(1)));
+    }
 }
 
 fn lan_worker_main<V, A, M>(
     shared: Arc<RuntimeShared<V, A, M>>,
+    worker_gen: u64,
     connector: Arc<dyn LanTransportConnector>,
     options: LanConnectOptions,
     config: DeviceSessionConfig,
     cancel: Arc<AtomicBool>,
+    mut session_epoch: u64,
 ) where
     V: VideoDecoderBackend + Send + 'static,
     A: AudioOutputBackend + Send + 'static,
@@ -2933,18 +3882,22 @@ fn lan_worker_main<V, A, M>(
     let mut cur_options = options;
     let mut last_peer_fingerprint = cur_options.expected_fingerprint.clone();
     let mut last_host_ip = cur_options.host_ip.clone();
+    let mut last_tcp_port = cur_options.tcp_port;
     let mut reconnect_attempts: i32 = 0;
+    let mut auto_reconnect_attempts: i32 = 0;
+    let mut auto_reconnect_backoff = false;
     let mut attempt: usize = 0;
     let mut fatal_error: Option<String> = None;
 
     'connect: loop {
-        if shared.lan_stop_requested.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || !is_lan_current(&shared, worker_gen) {
             break;
         }
 
         let session_config = if attempt == 0 {
             config.clone()
         } else {
+            session_epoch = shared.clear_transient_session_state();
             if !last_peer_fingerprint.is_empty() {
                 cur_options.expected_fingerprint = last_peer_fingerprint.clone();
                 cur_options.pin.clear();
@@ -2952,6 +3905,9 @@ fn lan_worker_main<V, A, M>(
             }
             if !last_host_ip.is_empty() {
                 cur_options.host_ip = last_host_ip.clone();
+            }
+            if last_tcp_port > 0 {
+                cur_options.tcp_port = last_tcp_port;
             }
             let sessions = shared
                 .sessions_started
@@ -2978,8 +3934,16 @@ fn lan_worker_main<V, A, M>(
             LanRuntimeMedia {
                 config: session_config,
                 clock: shared.clock.clone(),
-                decoder: Box::new(SharedVideoDecoder(Arc::clone(&backends.decoder))),
-                audio: Box::new(SharedAudioOutput(Arc::clone(&backends.audio))),
+                decoder: Box::new(SharedVideoDecoder {
+                    inner: Arc::clone(&backends.decoder),
+                    active_gen: Arc::clone(&shared.active_lan_gen),
+                    worker_gen,
+                }),
+                audio: Box::new(SharedAudioOutput {
+                    inner: Arc::clone(&backends.audio),
+                    active_gen: Arc::clone(&shared.active_lan_gen),
+                    worker_gen,
+                }),
                 wake_fn: Some(wake_fn),
             }
         };
@@ -2991,8 +3955,24 @@ fn lan_worker_main<V, A, M>(
             }
         };
 
+        if !is_lan_current(&shared, worker_gen) || cancel.load(Ordering::Acquire) {
+            session.interrupt();
+            drop(session);
+            break 'connect;
+        }
+
         if let Some(engine) = session.mobile_engine() {
             initialize_engine(engine, &shared);
+        }
+        let mut was_streaming_on_link = session.is_streaming();
+        if was_streaming_on_link {
+            auto_reconnect_attempts = 0;
+            let now_ns = shared.clock.now_ns_val();
+            shared
+                .diag
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_reconnect_completed(now_ns);
         }
         {
             let initial_stats = session.stats();
@@ -3002,8 +3982,17 @@ fn lan_worker_main<V, A, M>(
             if !initial_stats.ip.is_empty() {
                 last_host_ip = initial_stats.ip.clone();
             }
+            let resolved_port = session.tcp_port();
+            if resolved_port > 0 {
+                last_tcp_port = resolved_port;
+            } else {
+                let qr_port = resolve_qr_port(&cur_options.qr_uri);
+                if qr_port > 0 {
+                    last_tcp_port = qr_port;
+                }
+            }
             let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.state = if session.is_streaming() {
+            snap.state = if was_streaming_on_link {
                 "streaming".to_owned()
             } else {
                 "connecting".to_owned()
@@ -3022,13 +4011,16 @@ fn lan_worker_main<V, A, M>(
         }
 
         let mut rebuild = false;
-        while !shared.lan_stop_requested.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire)
-        {
-            let pending: Vec<RuntimeCommand> = {
+        while !cancel.load(Ordering::Acquire) && is_lan_current(&shared, worker_gen) {
+            let pending: Vec<QueuedCommand> = {
                 let mut q = shared.commands.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain(..).collect()
             };
-            for cmd in pending {
+            for entry in pending {
+                if entry.command.is_transient() && entry.session_epoch != session_epoch {
+                    continue;
+                }
+                let cmd = entry.command;
                 if let Some(engine) = session.mobile_engine() {
                     apply_command_to_engine(cmd, engine, &shared);
                     continue;
@@ -3108,8 +4100,10 @@ fn lan_worker_main<V, A, M>(
                 drain_native_mic(engine, &shared);
             }
             if shared.reconnect_requested.swap(false, Ordering::AcqRel) {
-                let stop_req = shared.lan_stop_requested.load(Ordering::Acquire)
-                    || cancel.load(Ordering::Acquire);
+                let stop_req = cancel.load(Ordering::Acquire)
+                    || shared.lan_stop_requested.load(Ordering::Acquire)
+                    || shared.stop_requested.load(Ordering::Acquire)
+                    || !is_lan_current(&shared, worker_gen);
                 let decision = if let Some(engine) = session.mobile_engine() {
                     engine.evaluate_reconnect(true, false, false, true, false, stop_req)
                 } else {
@@ -3129,6 +4123,7 @@ fn lan_worker_main<V, A, M>(
                         engine.session_mut().request_reconnect();
                         let _ = engine.session_mut().io_mut().flush_tx();
                     }
+                    auto_reconnect_attempts = 0;
                     let st = session.stats();
                     if !st.fingerprint.is_empty() {
                         last_peer_fingerprint = st.fingerprint;
@@ -3136,27 +4131,119 @@ fn lan_worker_main<V, A, M>(
                     if !st.ip.is_empty() {
                         last_host_ip = st.ip;
                     }
+                    let port = session.tcp_port();
+                    if port > 0 {
+                        last_tcp_port = port;
+                    }
+                    {
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.state = "reconnecting".to_owned();
+                    }
                     rebuild = true;
                     break;
                 }
             }
             if !session.pump() {
                 let st = session.stats();
-                if !st.error.is_empty() {
-                    fatal_error = Some(st.error);
+                if !st.fingerprint.is_empty() {
+                    last_peer_fingerprint = st.fingerprint.clone();
+                }
+                if !st.ip.is_empty() {
+                    last_host_ip = st.ip.clone();
+                }
+                let port = session.tcp_port();
+                if port > 0 {
+                    last_tcp_port = port;
+                }
+                let term_failure = session
+                    .terminal_failure()
+                    .or_else(|| session.mobile_engine().and_then(|e| e.session().failure()));
+                let stop_req = cancel.load(Ordering::Acquire)
+                    || shared.lan_stop_requested.load(Ordering::Acquire)
+                    || shared.stop_requested.load(Ordering::Acquire)
+                    || !is_lan_current(&shared, worker_gen);
+                let reached_stream = was_streaming_on_link
+                    || session
+                        .mobile_engine()
+                        .is_some_and(|e| e.session().video_stream_id() > 0);
+                let have_trusted_reconnect = !last_host_ip.is_empty()
+                    && !last_peer_fingerprint.is_empty()
+                    && last_tcp_port > 0;
+                let transient_lan_drop = reached_stream
+                    && have_trusted_reconnect
+                    && !stop_req
+                    && is_retryable_lan_drop(term_failure);
+                if transient_lan_drop && auto_reconnect_attempts < LAN_AUTO_RECONNECT_MAX_ATTEMPTS {
+                    auto_reconnect_attempts += 1;
+                    let now_ns = shared.clock.now_ns_val();
+                    {
+                        let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
+                        diag.note_reconnect_attempt("lan_auto_recover", now_ns);
+                    }
+                    {
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.state = "reconnecting".to_owned();
+                        if let Some(f) = term_failure {
+                            snap.failure = session_failure_name(f).to_owned();
+                        }
+                        if !st.error.is_empty() {
+                            snap.lan_error = st.error;
+                        }
+                    }
+                    rebuild = true;
+                    auto_reconnect_backoff = true;
+                } else {
+                    if !stop_req {
+                        let reason = term_failure
+                            .map(|f| session_failure_name(f).to_owned())
+                            .unwrap_or_else(|| "lan_session_terminal".to_owned());
+                        let gen = shared.sessions_started.load(Ordering::Acquire);
+                        shared
+                            .diag
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .note_disconnect(reason, gen, gen, unix_now_ms());
+                    }
+                    if !st.error.is_empty() {
+                        fatal_error = Some(st.error);
+                    }
+                    if let Some(f) = term_failure {
+                        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        snap.failure = session_failure_name(f).to_owned();
+                    }
                 }
                 break;
+            }
+            if cancel.load(Ordering::Acquire) || !is_lan_current(&shared, worker_gen) {
+                break;
+            }
+            if session.is_streaming() && !was_streaming_on_link {
+                was_streaming_on_link = true;
+                auto_reconnect_attempts = 0;
+                let now_ns = shared.clock.now_ns_val();
+                shared
+                    .diag
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_reconnect_completed(now_ns);
             }
             if let Some(engine) = session.mobile_engine() {
                 let now_ns = shared.clock.now_ns_val();
                 if engine.session().state() == SessionState::Streaming {
-                    shared
-                        .diag
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .note_reconnect_completed(now_ns);
+                    let stall_decision = engine.evaluate_render_stall((now_ns / 1_000_000) as i64);
+                    if stall_decision == RenderStallDecision::RecoverDecoder {
+                        shared
+                            .diag
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe_recovery_request(
+                                RecoveryRequestSource::RenderStall,
+                                0,
+                                now_ns,
+                            );
+                    }
                 }
-                mirror_engine_snapshot(engine, &shared, now_ns);
+                mirror_engine_snapshot(engine, &shared, now_ns, None);
             }
             let lan_video = session.take_video_frames();
             let lan_audio = session.take_audio_frames();
@@ -3245,6 +4332,10 @@ fn lan_worker_main<V, A, M>(
             if !stats.ip.is_empty() {
                 last_host_ip = stats.ip.clone();
             }
+            let port = session.tcp_port();
+            if port > 0 {
+                last_tcp_port = port;
+            }
             let now_ns = shared.clock.now_ns_val();
             {
                 let mut diag = shared.diag.lock().unwrap_or_else(|e| e.into_inner());
@@ -3327,44 +4418,863 @@ fn lan_worker_main<V, A, M>(
         session.interrupt();
         drop(session);
 
-        if rebuild
-            && !shared.lan_stop_requested.load(Ordering::Acquire)
-            && !cancel.load(Ordering::Acquire)
-        {
+        if rebuild && !cancel.load(Ordering::Acquire) && is_lan_current(&shared, worker_gen) {
+            let _ = shared.clear_transient_session_state();
+            if auto_reconnect_backoff {
+                auto_reconnect_backoff = false;
+                let proceed = wait_lan_reconnect_backoff(
+                    &shared,
+                    worker_gen,
+                    &cancel,
+                    LAN_AUTO_RECONNECT_BACKOFF_MS,
+                    &mut auto_reconnect_attempts,
+                );
+                if !proceed {
+                    break 'connect;
+                }
+            }
             continue 'connect;
         }
         break 'connect;
     }
 
-    // Notify any pending surface detach waiters.
-    {
-        let mut ack = shared
-            .surface_ack_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *ack = ack.wrapping_add(1);
-        shared.surface_ack_cv.notify_all();
+    let _ = shared.clear_transient_session_state();
+
+    if is_lan_current(&shared, worker_gen) {
+        // Notify any pending surface detach waiters.
+        {
+            let mut ack = shared
+                .surface_ack_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *ack = ack.wrapping_add(1);
+            shared.surface_ack_cv.notify_all();
+        }
+
+        let stopped_by_user =
+            shared.lan_stop_requested.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
+        shared.worker_exits.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            if stopped_by_user {
+                snap.state = "idle".to_owned();
+                snap.transport = TransportKind::None.as_str().to_owned();
+                snap.lan_is_usb_ip = false;
+            } else {
+                if snap.state != "failed" {
+                    snap.state = "disconnected".to_owned();
+                }
+                if let Some(err) = fatal_error {
+                    snap.lan_error = err.clone();
+                    snap.error = err;
+                }
+            }
+            snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
+        }
+        shared.lan_running.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use deskmate_protocol::host_session::HostSession;
+    use deskmate_protocol::io::IoResult;
+    use deskmate_protocol::protocol::{
+        CapabilitySet, DisplayResolution, PixelFormat, VideoEncoder,
+    };
+    use deskmate_protocol::session::{HostSessionConfig, NoopHostBoundary};
+
+    #[derive(Default)]
+    struct TestDecoder {
+        closes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    let stopped_by_user =
-        shared.lan_stop_requested.load(Ordering::Acquire) || cancel.load(Ordering::Acquire);
-    shared.worker_exits.fetch_add(1, Ordering::AcqRel);
-    {
-        let mut snap = shared.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        if stopped_by_user {
-            snap.state = "idle".to_owned();
-            snap.transport = TransportKind::None.as_str().to_owned();
-            snap.lan_is_usb_ip = false;
-        } else {
-            if snap.state != "failed" {
-                snap.state = "disconnected".to_owned();
+    impl VideoDecoderBackend for TestDecoder {
+        unsafe fn open(
+            &mut self,
+            _config: &crate::media::VideoDecoderConfig,
+            _native_window: *mut c_void,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        unsafe fn set_surface(&mut self, _native_window: *mut c_void) -> Result<(), String> {
+            Ok(())
+        }
+        fn push(&mut self, _access_unit: &[u8], _pts_us: i64, _keyframe: bool) -> bool {
+            true
+        }
+        fn flush(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.closes.fetch_add(1, Ordering::AcqRel);
+        }
+        fn consume_keyframe_request(&mut self) -> bool {
+            false
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct TestAudio;
+
+    impl AudioOutputBackend for TestAudio {
+        fn open(&mut self, _sample_rate_hz: u32, _channels: u8) -> bool {
+            true
+        }
+        fn push(&mut self, _pcm_data: &[u8]) {}
+        fn reset_buffer(&mut self) {}
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    struct RawFdIo(c_int);
+
+    impl ByteIo for RawFdIo {
+        fn read(&mut self, destination: &mut [u8]) -> IoResult {
+            extern "C" {
+                fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
             }
-            if let Some(err) = fatal_error {
-                snap.lan_error = err.clone();
-                snap.error = err;
+            let n = unsafe { read(self.0, destination.as_mut_ptr().cast(), destination.len()) };
+            if n > 0 {
+                IoResult::ok(n as usize)
+            } else if n == 0 {
+                IoResult::closed()
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                #[cfg(target_os = "macos")]
+                const EAGAIN: i32 = 35;
+                #[cfg(not(target_os = "macos"))]
+                const EAGAIN: i32 = 11;
+                if err == EAGAIN {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
             }
         }
-        snap.worker_exits = shared.worker_exits.load(Ordering::Acquire);
+
+        fn write(&mut self, source: &[u8]) -> IoResult {
+            extern "C" {
+                fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+            }
+            let n = unsafe { write(self.0, source.as_ptr().cast(), source.len()) };
+            if n >= 0 {
+                IoResult::ok(n as usize)
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                #[cfg(target_os = "macos")]
+                const EAGAIN: i32 = 35;
+                #[cfg(not(target_os = "macos"))]
+                const EAGAIN: i32 = 11;
+                if err == EAGAIN {
+                    IoResult::would_block()
+                } else {
+                    IoResult::error()
+                }
+            }
+        }
     }
-    shared.lan_running.store(false, Ordering::Release);
+
+    #[test]
+    fn non_fatal_o_nonblock_init_error_does_not_abort_usb_session() {
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: c_int = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: c_int = 0o4000;
+
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { socketpair(1, 1, 0, fds.as_mut_ptr()) }, 0);
+        for fd in fds {
+            let flags = unsafe { fcntl(fd, 3, 0 as c_int) };
+            assert!(flags >= 0);
+            assert!(unsafe { fcntl(fd, 4, flags | O_NONBLOCK) } >= 0);
+        }
+
+        let host_stop = Arc::new(AtomicBool::new(false));
+        let host_stop_bg = Arc::clone(&host_stop);
+        let host_fd = fds[0];
+        let host = thread::spawn(move || {
+            let mut hs = HostSession::new(
+                RawFdIo(host_fd),
+                SystemMonotonicClock::new(),
+                HostSessionConfig {
+                    capabilities: CapabilitySet {
+                        encoders: vec![VideoEncoder::H264],
+                        pixel_formats: vec![PixelFormat::Nv12],
+                        resolutions: vec![DisplayResolution {
+                            width: 1920,
+                            height: 1200,
+                            refresh_hz: 60,
+                        }],
+                    },
+                    video_stream_id: 0x2233_4455,
+                    accept_device_resolution: true,
+                    ..HostSessionConfig::default()
+                },
+                NoopHostBoundary,
+            );
+            hs.start();
+            let mut sent_idr = false;
+            while !host_stop_bg.load(Ordering::Acquire) {
+                hs.pump();
+                if !sent_idr && hs.state() == SessionState::Streaming {
+                    let _ = hs.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88], 1000, true);
+                    sent_idr = true;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            hs.stop();
+            unsafe { close(host_fd) };
+        });
+
+        let mut rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let cfg = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        let worker_gen = rt
+            .shared
+            .active_usb_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        rt.shared.running.store(true, Ordering::Release);
+        let shared = Arc::clone(&rt.shared);
+        let stop_bg = Arc::clone(&worker_stop);
+        let done_bg = Arc::clone(&worker_done);
+        let device_fd = fds[1];
+        let join = thread::spawn(move || {
+            let _g = WorkerDoneGuard(done_bg);
+            usb_worker_main(
+                shared,
+                worker_gen,
+                stop_bg,
+                device_fd,
+                cfg,
+                1,
+                Some("F_GETFL/F_SETFL O_NONBLOCK failed: errno=22"),
+            );
+        });
+        rt.worker = Some(ManagedWorker {
+            generation: worker_gen,
+            stop: worker_stop,
+            done: worker_done,
+            handle: join,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut streaming = false;
+        while Instant::now() < deadline {
+            if rt.snapshot_json().contains("\"state\":\"streaming\"") {
+                streaming = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let snap = rt.snapshot_json();
+        host_stop.store(true, Ordering::Release);
+        rt.stop();
+        let _ = host.join();
+        unsafe { close(device_fd) };
+
+        assert!(
+            streaming,
+            "session aborted on non-fatal O_NONBLOCK init_error: {snap}"
+        );
+        assert!(
+            !snap.contains("\"txBytes\":0,"),
+            "CLIENT_HELLO was not sent: {snap}"
+        );
+        assert!(
+            !snap.contains("O_NONBLOCK"),
+            "clean session should not surface benign O_NONBLOCK warning: {snap}"
+        );
+    }
+
+    #[test]
+    fn rebuild_decision_and_fresh_nonce_across_rebuilds() {
+        for retryable in [
+            SessionFailure::PrepareTimeout,
+            SessionFailure::CommitTimeout,
+            SessionFailure::InitialIdrTimeout,
+            SessionFailure::HeartbeatTimeout,
+            SessionFailure::PeerReconnect,
+            SessionFailure::InvalidWireData,
+            SessionFailure::MalformedControlMessage,
+            SessionFailure::UnexpectedMessage,
+            SessionFailure::IoError,
+        ] {
+            assert!(
+                should_rebuild_on_terminal_failure(Some(retryable), false, false),
+                "expected {retryable:?} to rebuild"
+            );
+            assert!(
+                !should_rebuild_on_terminal_failure(Some(retryable), true, false),
+                "hung_up must suppress rebuild for {retryable:?}"
+            );
+            assert!(
+                !should_rebuild_on_terminal_failure(Some(retryable), false, true),
+                "stop_req must suppress rebuild for {retryable:?}"
+            );
+        }
+        for fatal in [
+            SessionFailure::PeerDisconnected,
+            SessionFailure::InvalidConfiguration,
+            SessionFailure::UnsupportedProtocolRevision,
+            SessionFailure::NoCommonCapabilities,
+            SessionFailure::PauseGraceExpired,
+            SessionFailure::SystemSleep,
+        ] {
+            assert!(
+                !should_rebuild_on_terminal_failure(Some(fatal), false, false),
+                "expected {fatal:?} NOT to rebuild"
+            );
+        }
+        assert!(!should_rebuild_on_terminal_failure(None, false, false));
+
+        let rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let initial = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        let template = SessionConfigTemplate::from_initial(&initial);
+        let r1 = template.rebuild(&rt.shared);
+        let r2 = template.rebuild(&rt.shared);
+        assert_ne!(initial.session_nonce, 0);
+        assert_ne!(r1.session_nonce, 0);
+        assert_ne!(r2.session_nonce, 0);
+        assert_ne!(r1.session_nonce, initial.session_nonce);
+        assert_ne!(r2.session_nonce, initial.session_nonce);
+        assert_ne!(r2.session_nonce, r1.session_nonce);
+    }
+
+    #[test]
+    fn blocked_worker_stop_times_out_and_cannot_clobber_new_session() {
+        let dec_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut rt = MobileSessionRuntime::new(
+            TestDecoder {
+                closes: Arc::clone(&dec_closes),
+            },
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_bg = Arc::clone(&release);
+        let worker_gen = rt
+            .shared
+            .active_usb_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let worker_stop = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        rt.shared.running.store(true, Ordering::Release);
+        let shared_bg = Arc::clone(&rt.shared);
+        let done_bg = Arc::clone(&worker_done);
+        let mut stale_dec = SharedVideoDecoder {
+            inner: Arc::clone(&rt.shared.backends.lock().unwrap().decoder),
+            active_gen: Arc::clone(&rt.shared.active_usb_gen),
+            worker_gen,
+        };
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_bg = Arc::clone(&exited);
+
+        let handle = thread::spawn(move || {
+            let _g = WorkerDoneGuard(done_bg);
+            // Simulate a kernel syscall stuck even after stop/wake are signaled.
+            let (lock, cv) = &*release_bg;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+            // Attempt to close decoder and clobber snapshot after waking up.
+            stale_dec.close();
+            if is_usb_current(&shared_bg, worker_gen) {
+                shared_bg.snapshot.lock().unwrap().state = "failed".to_owned();
+                shared_bg.running.store(false, Ordering::Release);
+            }
+            exited_bg.store(true, Ordering::Release);
+        });
+        rt.worker = Some(ManagedWorker {
+            generation: worker_gen,
+            stop: worker_stop,
+            done: worker_done,
+            handle,
+        });
+
+        let start = Instant::now();
+        rt.stop();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "stop() blocked on stuck worker: {elapsed:?}"
+        );
+        assert!(!rt.is_usb_running());
+        assert_ne!(rt.shared.active_usb_gen.load(Ordering::Acquire), worker_gen);
+
+        // Pretend a new LAN session took over immediately.
+        rt.shared.lan_running.store(true, Ordering::Release);
+        {
+            let mut snap = rt.shared.snapshot.lock().unwrap();
+            snap.state = "streaming".to_owned();
+            snap.transport = "lan_udp_fec".to_owned();
+        }
+
+        // Now release the stuck retiring worker and wait for it to finish.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(exited.load(Ordering::Acquire));
+        assert_eq!(
+            dec_closes.load(Ordering::Acquire),
+            0,
+            "stale worker closed active decoder"
+        );
+        assert!(rt.is_lan_running(), "stale worker clobbered lan_running");
+        let snap = rt.shared.snapshot.lock().unwrap();
+        assert_eq!(snap.state, "streaming", "stale worker clobbered state");
+        assert_eq!(
+            snap.transport, "lan_udp_fec",
+            "stale worker clobbered transport"
+        );
+    }
+
+    #[test]
+    fn fd_byte_io_external_cancel_blocks_further_read_write() {
+        use crate::fd_byte_io::FdByteIo;
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { socketpair(1, 1, 0, fds.as_mut_ptr()) }, 0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut io = FdByteIo::new_with_cancel(fds[0], Arc::clone(&cancel));
+        assert_eq!(io.write(b"ok").status, deskmate_protocol::io::IoStatus::Ok);
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            io.write(b"blocked").status,
+            deskmate_protocol::io::IoStatus::Closed
+        );
+        let mut buf = [0u8; 8];
+        io.note_poll(POLLIN as u32);
+        assert_eq!(
+            io.read(&mut buf).status,
+            deskmate_protocol::io::IoStatus::Closed
+        );
+        drop(io);
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+    }
+
+    fn make_nonblock_socketpair() -> (c_int, c_int) {
+        extern "C" {
+            fn socketpair(
+                domain: c_int,
+                sock_type: c_int,
+                protocol: c_int,
+                sv: *mut c_int,
+            ) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: c_int = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: c_int = 0o4000;
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { socketpair(1, 1, 0, fds.as_mut_ptr()) }, 0);
+        for fd in fds {
+            let flags = unsafe { fcntl(fd, 3, 0 as c_int) };
+            assert!(flags >= 0);
+            assert!(unsafe { fcntl(fd, 4, flags | O_NONBLOCK) } >= 0);
+        }
+        (fds[0], fds[1])
+    }
+
+    fn test_host_config() -> HostSessionConfig {
+        HostSessionConfig {
+            capabilities: CapabilitySet {
+                encoders: vec![VideoEncoder::H264],
+                pixel_formats: vec![PixelFormat::Nv12],
+                resolutions: vec![DisplayResolution {
+                    width: 1920,
+                    height: 1200,
+                    refresh_hz: 60,
+                }],
+            },
+            video_stream_id: 0x2233_4455,
+            accept_device_resolution: true,
+            ..HostSessionConfig::default()
+        }
+    }
+
+    /// Finding 1 regression: async reader decouples silent/blocking read() so
+    /// CLIENT_HELLO is sent, PrepareTimeout fires promptly, and rebuild /
+    /// reconnect_session() advances session_generation and sends a new CLIENT_HELLO.
+    #[test]
+    fn usb_async_reader_prepare_timeout_and_reconnect_send_new_client_hello() {
+        extern "C" {
+            fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            fn close(fd: c_int) -> c_int;
+        }
+        let (host_fd, device_fd) = make_nonblock_socketpair();
+
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        let peer_stop_bg = Arc::clone(&peer_stop);
+        let hello_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hello_frames_bg = Arc::clone(&hello_frames);
+        let peer = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while !peer_stop_bg.load(Ordering::Acquire) {
+                let n = unsafe { read(host_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    // Count each ClientHello message (starts with the wire magic header
+                    // or arrives as a standalone frame read on the silent socketpair).
+                    let data = &buf[..n as usize];
+                    if data.len() >= 12 {
+                        hello_frames_bg.fetch_add(1, Ordering::AcqRel);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            unsafe { close(host_fd) };
+        });
+
+        let mut rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let mut cfg = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        cfg.limits.stage_timeout_ns = 120_000_000;
+        rt.start_usb(device_fd, cfg).expect("start_usb");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut initial_gen = 0u64;
+        while Instant::now() < deadline {
+            if hello_frames.load(Ordering::Acquire) >= 2 {
+                let snap = rt.snapshot_json();
+                if let Some(pos) = snap.find("\"sessionGeneration\":") {
+                    let rest = &snap[pos + 20..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    initial_gen = digits.parse().unwrap_or(0);
+                    if initial_gen >= 2 {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let count_after_timeout = hello_frames.load(Ordering::Acquire);
+        assert!(
+            count_after_timeout >= 2,
+            "expected PrepareTimeout rebuild to send >= 2 CLIENT_HELLO frames, got {count_after_timeout}; snap={}",
+            rt.snapshot_json()
+        );
+
+        assert!(rt.reconnect_session());
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut gen_after_reconnect = 0u64;
+        while Instant::now() < deadline2 {
+            let count = hello_frames.load(Ordering::Acquire);
+            let snap = rt.snapshot_json();
+            if let Some(pos) = snap.find("\"sessionGeneration\":") {
+                let rest = &snap[pos + 20..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                gen_after_reconnect = digits.parse().unwrap_or(0);
+            }
+            if count > count_after_timeout && gen_after_reconnect > initial_gen {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let count_final = hello_frames.load(Ordering::Acquire);
+        let snap_final = rt.snapshot_json();
+        peer_stop.store(true, Ordering::Release);
+        rt.stop();
+        let _ = peer.join();
+        unsafe { close(device_fd) };
+
+        assert!(
+            count_final > count_after_timeout,
+            "reconnect_session() did not send a new CLIENT_HELLO (before={count_after_timeout}, after={count_final}, snap={snap_final})"
+        );
+        assert!(
+            gen_after_reconnect > initial_gen,
+            "reconnect_session() did not advance session_generation (before={initial_gen}, after={gen_after_reconnect})"
+        );
+    }
+
+    /// Finding 2 regression: transient TextInput and Clipboard queued right
+    /// before disconnect must NEVER leak to the next connected host.
+    #[test]
+    fn transient_text_and_clipboard_do_not_leak_across_sessions() {
+        extern "C" {
+            fn close(fd: c_int) -> c_int;
+        }
+        let (host1_fd, dev1_fd) = make_nonblock_socketpair();
+        let host1_stop = Arc::new(AtomicBool::new(false));
+        let host1_stop_bg = Arc::clone(&host1_stop);
+        let host1 = thread::spawn(move || {
+            let mut hs = HostSession::new(
+                RawFdIo(host1_fd),
+                SystemMonotonicClock::new(),
+                test_host_config(),
+                NoopHostBoundary,
+            );
+            hs.start();
+            let mut sent_idr = false;
+            while !host1_stop_bg.load(Ordering::Acquire) {
+                hs.pump();
+                if !sent_idr && hs.state() == SessionState::Streaming {
+                    let _ = hs.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88], 1000, true);
+                    sent_idr = true;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            hs.stop();
+            unsafe { close(host1_fd) };
+        });
+
+        let mut rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let cfg1 = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        rt.start_usb(dev1_fd, cfg1).expect("start_usb host1");
+        let d1 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d1 && !rt.is_usb_streaming() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.is_usb_streaming(), "host1 did not reach streaming");
+
+        assert!(rt.send_text_input("test-for-first"));
+        assert_eq!(
+            rt.send_clipboard_text("test-clipboard-for-first"),
+            ClipboardSendResult::Queued
+        );
+        rt.stop();
+        host1_stop.store(true, Ordering::Release);
+        let _ = host1.join();
+        unsafe { close(dev1_fd) };
+
+        let (host2_fd, dev2_fd) = make_nonblock_socketpair();
+        let host2_stop = Arc::new(AtomicBool::new(false));
+        let host2_stop_bg = Arc::clone(&host2_stop);
+        let host2_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let host2_clips = Arc::new(Mutex::new(Vec::<String>::new()));
+        let texts_bg = Arc::clone(&host2_texts);
+        let clips_bg = Arc::clone(&host2_clips);
+        let host2 = thread::spawn(move || {
+            let mut hs = HostSession::new(
+                RawFdIo(host2_fd),
+                SystemMonotonicClock::new(),
+                test_host_config(),
+                NoopHostBoundary,
+            );
+            hs.start();
+            let mut sent_idr = false;
+            while !host2_stop_bg.load(Ordering::Acquire) {
+                hs.pump();
+                if !sent_idr && hs.state() == SessionState::Streaming {
+                    let _ = hs.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88], 1000, true);
+                    sent_idr = true;
+                }
+                for msg in hs.take_text_input_messages() {
+                    texts_bg.lock().unwrap().push(msg.text);
+                }
+                for clip in hs.take_clipboard_texts() {
+                    clips_bg.lock().unwrap().push(clip.text);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            hs.stop();
+            unsafe { close(host2_fd) };
+        });
+
+        let cfg2 = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        rt.start_usb(dev2_fd, cfg2).expect("start_usb host2");
+        let d2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d2 && !rt.is_usb_streaming() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.is_usb_streaming(), "host2 did not reach streaming");
+
+        assert!(rt.send_text_input("test-for-second"));
+        let d3 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < d3 {
+            if host2_texts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == "test-for-second")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        host2_stop.store(true, Ordering::Release);
+        rt.stop();
+        let _ = host2.join();
+        unsafe { close(dev2_fd) };
+
+        let got_texts = host2_texts.lock().unwrap().clone();
+        let got_clips = host2_clips.lock().unwrap().clone();
+        assert!(
+            got_texts.iter().all(|t| t != "test-for-first"),
+            "Host #1 text leaked to Host #2: {got_texts:?}"
+        );
+        assert!(
+            got_clips.iter().all(|c| c != "test-clipboard-for-first"),
+            "Host #1 clipboard leaked to Host #2: {got_clips:?}"
+        );
+    }
+
+    /// Finding 3 regression: PeerDisconnected keeps the USB worker alive in
+    /// disconnected-hold and reconnect_session() reconnects on the same fd.
+    #[test]
+    fn usb_peer_disconnected_enters_hold_and_reconnects_on_same_fd() {
+        extern "C" {
+            fn close(fd: c_int) -> c_int;
+        }
+        let (host_fd, device_fd) = make_nonblock_socketpair();
+        let host_stop = Arc::new(AtomicBool::new(false));
+        let host_stop_bg = Arc::clone(&host_stop);
+        let do_disconnect = Arc::new(AtomicBool::new(false));
+        let do_disconnect_bg = Arc::clone(&do_disconnect);
+        let host_streaming_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let host_streaming_bg = Arc::clone(&host_streaming_count);
+
+        let host = thread::spawn(move || {
+            let mut hs = HostSession::new(
+                RawFdIo(host_fd),
+                SystemMonotonicClock::new(),
+                test_host_config(),
+                NoopHostBoundary,
+            );
+            hs.start();
+            let mut sent_idr = false;
+            let mut phase = 0u8;
+            while !host_stop_bg.load(Ordering::Acquire) {
+                hs.pump();
+                if !sent_idr && hs.state() == SessionState::Streaming {
+                    let _ = hs.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88], 1000, true);
+                    sent_idr = true;
+                    host_streaming_bg.fetch_add(1, Ordering::AcqRel);
+                }
+                if phase == 0 && do_disconnect_bg.load(Ordering::Acquire) {
+                    hs.request_disconnect();
+                    phase = 1;
+                }
+                if phase == 1 && hs.is_terminal() {
+                    hs.stop();
+                    hs = HostSession::new(
+                        RawFdIo(host_fd),
+                        SystemMonotonicClock::new(),
+                        test_host_config(),
+                        NoopHostBoundary,
+                    );
+                    hs.start();
+                    sent_idr = false;
+                    phase = 2;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            hs.stop();
+            unsafe { close(host_fd) };
+        });
+
+        let mut rt = MobileSessionRuntime::new(
+            TestDecoder::default(),
+            TestAudio,
+            NoopMicCapturer::default(),
+        );
+        let cfg = rt.build_session_config(crate::runtime_abi::RuntimeDeviceConfigC::default());
+        rt.start_usb(device_fd, cfg).expect("start_usb");
+
+        let d1 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d1 && !rt.is_usb_streaming() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.is_usb_streaming(), "initial session failed to stream");
+
+        do_disconnect.store(true, Ordering::Release);
+        let d2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d2 {
+            let snap = rt.snapshot_json();
+            if snap.contains("\"session\":\"disconnected\"")
+                && snap.contains("\"failure\":\"peer_disconnected\"")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let hold_snap = rt.snapshot_json();
+        assert!(
+            hold_snap.contains("\"session\":\"disconnected\""),
+            "expected disconnected-hold state: {hold_snap}"
+        );
+        assert!(
+            hold_snap.contains("\"failure\":\"peer_disconnected\""),
+            "expected peer_disconnected failure: {hold_snap}"
+        );
+        assert!(
+            rt.is_running(),
+            "runtime must remain running in disconnected-hold"
+        );
+
+        assert!(rt.reconnect_session(), "reconnect_session() returned false");
+        let d3 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < d3 {
+            if host_streaming_count.load(Ordering::Acquire) >= 2 && rt.is_usb_streaming() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let final_snap = rt.snapshot_json();
+        let streaming_count = host_streaming_count.load(Ordering::Acquire);
+        host_stop.store(true, Ordering::Release);
+        rt.stop();
+        let _ = host.join();
+        unsafe { close(device_fd) };
+
+        assert!(
+            streaming_count >= 2 && final_snap.contains("\"session\":\"streaming\""),
+            "failed to reconnect to streaming on same fd (count={streaming_count}, snap={final_snap})"
+        );
+    }
 }

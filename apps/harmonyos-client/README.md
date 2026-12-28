@@ -66,6 +66,7 @@ $HDC install entry/build/default/outputs/default/entry-default-signed.hap
 ```
 
 从平板桌面打开「桌伴副屏」，再打开电脑端主机应用并接上 USB 数据线。在系统提示中允许 USB 配件连接。
+如果 USB 直连卡在协商阶段，首页的「重新连接 USB」会通过系统接口关闭并重新打开配件。
 如果切换到 AOA 模式时平板应用退到后台，请从平板桌面重新打开；开发调试时如需自动拉回前台，可使用辅助脚本（需在 HDC 模式下启动）：
 
 ```sh

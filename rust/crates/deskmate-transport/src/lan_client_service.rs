@@ -25,7 +25,7 @@ use deskmate_protocol::lan_transport::{
 };
 use deskmate_protocol::lan_video::{
     is_lan_udp_audio_datagram, LanReassembleStatus, LanReassembledFrame, LanUdpAudioReceiver,
-    LanVideoReassembler, K_DEFAULT_LAN_SHARD_PAYLOAD,
+    LanVideoReassembler, K_DEFAULT_LAN_REORDER_GRACE_US, K_DEFAULT_LAN_SHARD_PAYLOAD,
 };
 use deskmate_protocol::protocol::{
     ClientPlatform, LanFecMode, LanTransportFeedbackMessage, LanVideoConfigMessage,
@@ -59,7 +59,6 @@ pub const K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS: u8 = 2;
 pub const K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US: u64 = 600_000;
 pub const K_LAN_VIDEO_CONFIG_MAX_RETRIES: u8 = 6;
 
-const K_MAX_LAN_FEEDBACK_STALE_FALLBACK_US: u64 = 1_200_000;
 const K_MAX_QUEUED_UDP_AUDIO_FRAMES: usize = 32;
 
 /// Parsed `deskmate://pair?...` URI.
@@ -627,6 +626,7 @@ pub struct LanClientStats {
     pub udp_audio_active: bool,
     pub udp_audio_received: u64,
     pub udp_audio_recovered: u64,
+    pub udp_bind_send_errors: u64,
     pub last_error: LanClientError,
     pub last_error_detail: String,
 }
@@ -671,6 +671,7 @@ impl Default for LanClientStats {
             udp_audio_active: false,
             udp_audio_received: 0,
             udp_audio_recovered: 0,
+            udp_bind_send_errors: 0,
             last_error: LanClientError::None,
             last_error_detail: String::new(),
         }
@@ -696,6 +697,8 @@ struct MediaState {
     udp_audio_callback: Option<AudioCallback>,
     win_rx_bytes: u64,
     received_any_udp: bool,
+    renegotiate_in_flight: bool,
+    udp_renegotiate_successes: u32,
 }
 
 /// Cross-platform pure-Rust LAN client session.
@@ -718,10 +721,12 @@ pub struct LanClientSession {
     fallback_tcp: bool,
     recoverable_udp_fallback: bool,
     pending_fallback_config_notify: bool,
-    renegotiate_in_flight: bool,
+    renegotiate_seen_tcp_frame: bool,
     udp_renegotiate_attempts: u8,
-    udp_renegotiate_successes: u32,
+    pending_self_fallback_acks: u8,
     renegotiate_earliest_us: u64,
+    last_tcp_video_seq: Option<u32>,
+    legacy_udp_keyframe_for_request: Option<u32>,
     bind_retry_count: u8,
     video_stream_id: u32,
     key_epoch: u8,
@@ -751,6 +756,7 @@ pub struct LanClientSession {
     udp_rx_stop: Arc<AtomicBool>,
     udp_audio_active_flag: Arc<AtomicBool>,
     async_idr_needed: Arc<AtomicBool>,
+    session_recovery_gated: Arc<AtomicBool>,
     target_frame_interval_us: Arc<AtomicU64>,
     udp_rx_thread: Option<JoinHandle<()>>,
 }
@@ -789,10 +795,12 @@ impl LanClientSession {
             fallback_tcp: false,
             recoverable_udp_fallback: false,
             pending_fallback_config_notify: false,
-            renegotiate_in_flight: false,
+            renegotiate_seen_tcp_frame: false,
             udp_renegotiate_attempts: 0,
-            udp_renegotiate_successes: 0,
+            pending_self_fallback_acks: 0,
             renegotiate_earliest_us: 0,
+            last_tcp_video_seq: None,
+            legacy_udp_keyframe_for_request: None,
             bind_retry_count: 0,
             video_stream_id: 0,
             key_epoch: 0,
@@ -822,12 +830,15 @@ impl LanClientSession {
                 udp_audio_callback: None,
                 win_rx_bytes: 0,
                 received_any_udp: false,
+                renegotiate_in_flight: false,
+                udp_renegotiate_successes: 0,
             })),
             stats: Arc::new(Mutex::new(LanClientStats::default())),
             udp_rx_running: Arc::new(AtomicBool::new(false)),
             udp_rx_stop: Arc::new(AtomicBool::new(false)),
             udp_audio_active_flag: Arc::new(AtomicBool::new(false)),
             async_idr_needed: Arc::new(AtomicBool::new(false)),
+            session_recovery_gated: Arc::new(AtomicBool::new(false)),
             target_frame_interval_us: Arc::new(AtomicU64::new(16_667)),
             udp_rx_thread: None,
         }
@@ -1154,10 +1165,12 @@ impl LanClientSession {
         self.udp_active = false;
         self.recoverable_udp_fallback = false;
         self.pending_fallback_config_notify = false;
-        self.renegotiate_in_flight = false;
+        self.renegotiate_seen_tcp_frame = false;
         self.udp_renegotiate_attempts = 0;
-        self.udp_renegotiate_successes = 0;
+        self.pending_self_fallback_acks = 0;
         self.renegotiate_earliest_us = 0;
+        self.last_tcp_video_seq = None;
+        self.legacy_udp_keyframe_for_request = None;
         self.bind_retry_count = 0;
         self.video_stream_id = 0;
         self.key_epoch = 0;
@@ -1170,8 +1183,10 @@ impl LanClientSession {
         self.config_retries_sent = 0;
         self.last_config_sent_us = 0;
         self.last_bind_sent_us = 0;
+        self.last_feedback_us = 0;
         self.udp_audio_active_flag.store(false, Ordering::Release);
         self.async_idr_needed.store(false, Ordering::Release);
+        self.session_recovery_gated.store(false, Ordering::Release);
 
         {
             let mut m = self.media.lock().unwrap();
@@ -1181,6 +1196,8 @@ impl LanClientSession {
             m.received_udp_audio.clear();
             m.win_rx_bytes = 0;
             m.received_any_udp = false;
+            m.renegotiate_in_flight = false;
+            m.udp_renegotiate_successes = 0;
         }
         {
             let mut s = self.stats.lock().unwrap();
@@ -1202,6 +1219,9 @@ impl LanClientSession {
     }
 
     pub fn disconnect(&mut self) {
+        if let Some(udp) = self.udp.as_ref() {
+            udp.shutdown_for_interrupt();
+        }
         self.stop_udp_rx_thread();
         *self.active_tcp_shutdown.lock().unwrap() = None;
         *self.active_udp.lock().unwrap() = None;
@@ -1213,7 +1233,25 @@ impl LanClientSession {
         self.udp_active = false;
         self.fallback_tcp = false;
         self.pending_fallback_config_notify = false;
+        self.reset_udp_renegotiation_state();
+        self.last_tcp_video_seq = None;
+        self.legacy_udp_keyframe_for_request = None;
+        self.bind_retry_count = 0;
+        self.video_stream_id = 0;
+        self.key_epoch = 0;
+        self.desired_config_stream_id = 0;
+        self.desired_config_key_epoch = 0;
+        self.acked_config_stream_id = 0;
+        self.acked_config_key_epoch = 0;
+        self.config_in_flight = false;
+        self.config_ack_received = false;
+        self.config_retries_sent = 0;
+        self.last_config_sent_us = 0;
+        self.last_bind_sent_us = 0;
+        self.last_feedback_us = 0;
         self.udp_audio_active_flag.store(false, Ordering::Release);
+        self.async_idr_needed.store(false, Ordering::Release);
+        self.session_recovery_gated.store(false, Ordering::Release);
         if let Some(mut enc) = self.encrypted_io.take() {
             enc.cancel();
         }
@@ -1230,6 +1268,11 @@ impl LanClientSession {
         s.connected = false;
         s.udp_active = false;
         s.udp_audio_active = false;
+        s.udp_fallback_recoverable = false;
+        s.desired_video_stream_id = 0;
+        s.acked_video_stream_id = 0;
+        s.video_config_retries = 0;
+        s.video_config_acked = false;
     }
 
     #[must_use]
@@ -1313,12 +1356,48 @@ impl LanClientSession {
             .map_or(IoStatus::Closed, EncryptedByteIo::flush_tx)
     }
 
-    #[must_use]
-    pub fn build_video_config_request(
+    fn reset_stream_stats_locked(s: &mut LanClientStats) {
+        s.udp_bytes_received = 0;
+        s.udp_data_bytes_received = 0;
+        s.udp_fec_bytes_received = 0;
+        s.udp_datagrams_received = 0;
+        s.udp_datagrams_accepted = 0;
+        s.tcp_video_frames = 0;
+        s.tcp_fallback_frames = 0;
+        s.udp_frames_completed = 0;
+        s.fec_recovered_frames = 0;
+        s.unrecoverable_frames = 0;
+        s.udp_audio_received = 0;
+        s.udp_audio_recovered = 0;
+        s.rx_bitrate_kbps = 0;
+        s.rtt_us = 0;
+        s.jitter_us = 0;
+        s.loss_ppm = 0;
+    }
+
+    fn reset_udp_renegotiation_state(&mut self) {
+        self.recoverable_udp_fallback = false;
+        self.renegotiate_seen_tcp_frame = false;
+        self.udp_renegotiate_attempts = 0;
+        self.pending_self_fallback_acks = 0;
+        self.renegotiate_earliest_us = 0;
+        let mut m = self.media.lock().unwrap();
+        m.renegotiate_in_flight = false;
+        m.udp_renegotiate_successes = 0;
+    }
+
+    fn sync_renegotiation_stats_locked(&self, s: &mut LanClientStats, successes: u32) {
+        s.udp_renegotiate_attempts = u32::from(self.udp_renegotiate_attempts);
+        s.udp_renegotiate_successes = successes;
+        s.udp_fallback_recoverable = self.recoverable_udp_fallback;
+    }
+
+    fn build_video_config_request_inner(
         &mut self,
         video_stream_id: u32,
         key_epoch: u8,
         force_fallback_tcp: bool,
+        ignore_fallback_state: bool,
     ) -> LanVideoConfigMessage {
         let local_udp_port = self
             .udp
@@ -1326,13 +1405,12 @@ impl LanClientSession {
             .and_then(|s| s.local_addr().ok())
             .map_or(0, |a| a.port());
         let mut flags = 0u8;
-        if force_fallback_tcp || self.fallback_tcp || self.udp.is_none() {
+        if force_fallback_tcp || (!ignore_fallback_state && self.fallback_tcp) || self.udp.is_none()
+        {
             flags |= K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP;
         } else {
             flags |= K_LAN_VIDEO_CONFIG_FLAG_MULTI_BLOCK_UDP | K_LAN_VIDEO_CONFIG_FLAG_UDP_AUDIO;
         }
-        self.video_stream_id = video_stream_id;
-        self.key_epoch = key_epoch;
         self.desired_config_stream_id = video_stream_id;
         self.desired_config_key_epoch = key_epoch;
         self.config_in_flight = true;
@@ -1340,12 +1418,56 @@ impl LanClientSession {
         LanVideoConfigMessage {
             version: K_LAN_VIDEO_CONFIG_ENCODING_VERSION,
             flags,
-            udp_port: local_udp_port,
+            udp_port: if (flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP) != 0 {
+                0
+            } else {
+                local_udp_port
+            },
             max_shard_payload: self.max_shard_payload,
             fec_mode: self.fec_mode,
             key_epoch,
             video_stream_id,
         }
+    }
+
+    #[must_use]
+    pub fn build_video_config_request(
+        &mut self,
+        video_stream_id: u32,
+        key_epoch: u8,
+        force_fallback_tcp: bool,
+    ) -> LanVideoConfigMessage {
+        self.build_video_config_request_inner(video_stream_id, key_epoch, force_fallback_tcp, false)
+    }
+
+    fn send_video_config_inner<I, C, B>(
+        &mut self,
+        session: &mut DeviceSession<I, C, B>,
+        video_stream_id: u32,
+        key_epoch: u8,
+        ignore_fallback_state: bool,
+    ) -> bool
+    where
+        I: ByteIo,
+        C: MonotonicClock + Clone,
+        B: DeviceBoundary,
+    {
+        if !self.connected || session.state() != SessionState::Streaming || video_stream_id == 0 {
+            return false;
+        }
+        let msg = self.build_video_config_request_inner(
+            video_stream_id,
+            key_epoch,
+            false,
+            ignore_fallback_state,
+        );
+        let ok = session.send_lan_video_config(&msg) == SessionCommandStatus::Ok;
+        if ok {
+            let mut s = self.stats.lock().unwrap();
+            s.desired_video_stream_id = video_stream_id;
+            s.video_config_acked = false;
+        }
+        ok
     }
 
     pub fn send_video_config<I, C, B>(
@@ -1359,17 +1481,7 @@ impl LanClientSession {
         C: MonotonicClock + Clone,
         B: DeviceBoundary,
     {
-        if !self.connected || session.state() != SessionState::Streaming || video_stream_id == 0 {
-            return false;
-        }
-        let msg = self.build_video_config_request(video_stream_id, key_epoch, false);
-        let ok = session.send_lan_video_config(&msg) == SessionCommandStatus::Ok;
-        if ok {
-            let mut s = self.stats.lock().unwrap();
-            s.desired_video_stream_id = video_stream_id;
-            s.video_config_acked = false;
-        }
-        ok
+        self.send_video_config_inner(session, video_stream_id, key_epoch, false)
     }
 
     pub fn ensure_video_config<I, C, B>(
@@ -1390,12 +1502,23 @@ impl LanClientSession {
         let stream_changed = self.desired_config_stream_id != video_stream_id
             || self.desired_config_key_epoch != key_epoch;
         if stream_changed {
+            self.desired_config_stream_id = video_stream_id;
+            self.desired_config_key_epoch = key_epoch;
+            self.acked_config_stream_id = 0;
+            self.acked_config_key_epoch = 0;
+            self.config_in_flight = false;
             self.config_retries_sent = 0;
             self.config_ack_received = false;
             self.last_config_sent_us = 0;
-        } else if self.config_ack_received
+            let mut s = self.stats.lock().unwrap();
+            s.desired_video_stream_id = video_stream_id;
+            s.acked_video_stream_id = 0;
+            s.video_config_retries = 0;
+            s.video_config_acked = false;
+        } else if (self.config_ack_received
             && self.acked_config_stream_id == video_stream_id
-            && self.acked_config_key_epoch == key_epoch
+            && self.acked_config_key_epoch == key_epoch)
+            || self.media.lock().unwrap().renegotiate_in_flight
         {
             return false;
         } else if self.config_in_flight {
@@ -1422,40 +1545,96 @@ impl LanClientSession {
         if (ack.flags & K_LAN_VIDEO_CONFIG_FLAG_ACK) == 0 {
             return;
         }
-        if self.desired_config_stream_id != 0
-            && (ack.video_stream_id != self.desired_config_stream_id
-                || ack.key_epoch != self.desired_config_key_epoch)
-        {
-            return;
+        if self.desired_config_stream_id != 0 {
+            if ack.video_stream_id != self.desired_config_stream_id
+                || ack.key_epoch != self.desired_config_key_epoch
+            {
+                return;
+            }
+            self.acked_config_stream_id = ack.video_stream_id;
+            self.acked_config_key_epoch = ack.key_epoch;
+            self.config_ack_received = true;
+            self.config_in_flight = false;
         }
-        self.acked_config_stream_id = ack.video_stream_id;
-        self.acked_config_key_epoch = ack.key_epoch;
-        self.config_ack_received = true;
-        self.config_in_flight = false;
-        self.video_stream_id = ack.video_stream_id;
+
+        let stream_started = self.video_stream_id == 0;
+        let stream_changed = !stream_started
+            && (self.video_stream_id != ack.video_stream_id || self.key_epoch != ack.key_epoch);
+        if stream_started || stream_changed {
+            self.reset_udp_renegotiation_state();
+            self.last_tcp_video_seq = None;
+        }
+        if ack.video_stream_id != 0 {
+            self.video_stream_id = ack.video_stream_id;
+        }
         self.key_epoch = ack.key_epoch;
-        self.host_udp_port = ack.udp_port;
 
-        let host_fallback = (ack.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP) != 0;
+        let ack_has_fallback_flag = (ack.flags & K_LAN_VIDEO_CONFIG_FLAG_FALLBACK_TCP) != 0;
+        let host_forced_tcp = ack.udp_port == 0 || self.udp.is_none();
+        let force_tcp = ack_has_fallback_flag || host_forced_tcp;
         let audio_enabled = (ack.flags & K_LAN_VIDEO_CONFIG_FLAG_UDP_AUDIO) != 0;
-        self.fallback_tcp = host_fallback || ack.udp_port == 0 || self.udp.is_none();
-        self.udp_active = !self.fallback_tcp;
-        if host_fallback {
-            self.pending_fallback_config_notify = false;
-        }
-        self.udp_audio_active_flag
-            .store(self.udp_active && audio_enabled, Ordering::Release);
+        let was_fallback_tcp = self.fallback_tcp;
+        let should_reset_stats = stream_changed || force_tcp != was_fallback_tcp;
 
-        {
+        let reneg_successes = if force_tcp {
+            let is_self_fallback_echo = !stream_changed
+                && !host_forced_tcp
+                && ack_has_fallback_flag
+                && self.pending_self_fallback_acks > 0;
+            if is_self_fallback_echo {
+                self.pending_self_fallback_acks -= 1;
+            } else {
+                self.pending_self_fallback_acks = 0;
+                self.recoverable_udp_fallback = false;
+                self.renegotiate_seen_tcp_frame = false;
+                self.renegotiate_earliest_us = 0;
+            }
+            self.fallback_tcp = true;
+            self.udp_active = false;
+            self.host_udp_port = 0;
+            self.pending_fallback_config_notify = false;
+            self.legacy_udp_keyframe_for_request = None;
+            self.udp_audio_active_flag.store(false, Ordering::Release);
+            self.async_idr_needed.store(false, Ordering::Release);
+            let mut m = self.media.lock().unwrap();
+            if !is_self_fallback_echo {
+                m.renegotiate_in_flight = false;
+            }
+            m.reassembler = None;
+            m.audio_receiver = None;
+            m.async_ready_frames.clear();
+            m.received_udp_audio.clear();
+            m.win_rx_bytes = 0;
+            m.received_any_udp = false;
+            m.udp_renegotiate_successes
+        } else {
+            self.host_udp_port = ack.udp_port;
+            self.fallback_tcp = false;
+            self.udp_active = true;
+            self.pending_fallback_config_notify = false;
+            self.legacy_udp_keyframe_for_request = None;
+            self.recoverable_udp_fallback = false;
+            self.renegotiate_seen_tcp_frame = false;
+            self.renegotiate_earliest_us = 0;
+            self.bind_retry_count = 0;
+            self.last_bind_sent_us = now_us;
+            self.last_feedback_us = 0;
+            self.udp_audio_active_flag
+                .store(audio_enabled, Ordering::Release);
+            if stream_changed {
+                self.async_idr_needed.store(false, Ordering::Release);
+            }
             let mut m = self.media.lock().unwrap();
             let stream_id = ack.video_stream_id.max(1);
-            m.reassembler = Some(LanVideoReassembler::new(
+            let mut reasm = LanVideoReassembler::new(
                 self.udp_key,
                 self.session_nonce,
                 stream_id,
                 ack.key_epoch,
-            ));
-            m.audio_receiver = if self.udp_active && audio_enabled {
+            );
+            reasm.set_reorder_grace_us(K_DEFAULT_LAN_REORDER_GRACE_US);
+            m.reassembler = Some(reasm);
+            m.audio_receiver = if audio_enabled {
                 Some(LanUdpAudioReceiver::new(
                     self.udp_key,
                     self.session_nonce,
@@ -1464,21 +1643,32 @@ impl LanClientSession {
             } else {
                 None
             };
-        }
+            m.async_ready_frames.clear();
+            if stream_changed || !audio_enabled {
+                m.received_udp_audio.clear();
+            }
+            m.win_rx_bytes = 0;
+            m.received_any_udp = false;
+            m.udp_renegotiate_successes
+        };
 
         if self.udp_active {
-            self.bind_retry_count = 0;
-            self.last_bind_sent_us = now_us;
             self.send_udp_bind_burst();
         }
 
         let mut s = self.stats.lock().unwrap();
+        if should_reset_stats {
+            Self::reset_stream_stats_locked(&mut s);
+        }
         s.host_udp_port = self.host_udp_port;
         s.udp_active = self.udp_active;
         s.fallback_tcp = self.fallback_tcp;
+        s.desired_video_stream_id = self.desired_config_stream_id;
         s.acked_video_stream_id = self.acked_config_stream_id;
-        s.video_config_acked = true;
+        s.video_config_retries = self.config_retries_sent;
+        s.video_config_acked = self.config_ack_received;
         s.udp_audio_active = self.udp_audio_active_flag.load(Ordering::Acquire);
+        self.sync_renegotiation_stats_locked(&mut s, reneg_successes);
         s.transport_label = if self.udp_active {
             if self.is_usb_ip {
                 "USB LAN UDP".to_string()
@@ -1508,8 +1698,21 @@ impl LanClientSession {
         };
         let addr = SocketAddr::new(ip, self.host_udp_port);
         let pkt = build_udp_bind_packet(&self.udp_key, self.session_nonce);
+        let mut send_errors = 0u64;
+        let mut last_err_detail: Option<String> = None;
         for _ in 0..3 {
-            let _ = udp.send_to(&pkt, addr);
+            if let Err(err) = udp.send_to(&pkt, addr) {
+                send_errors = send_errors.saturating_add(1);
+                last_err_detail = Some(format!("udp_bind_send_failed: {err}"));
+            }
+        }
+        if send_errors > 0 {
+            let mut s = self.stats.lock().unwrap();
+            s.udp_bind_send_errors = s.udp_bind_send_errors.saturating_add(send_errors);
+            if let Some(detail) = last_err_detail {
+                s.last_error = LanClientError::IoError;
+                s.last_error_detail = detail;
+            }
         }
     }
 
@@ -1548,6 +1751,7 @@ impl LanClientSession {
         stats: &Mutex<LanClientStats>,
         audio_active_flag: &AtomicBool,
         async_idr_needed: &AtomicBool,
+        session_recovery_gated: &AtomicBool,
         target_frame_interval_us: u64,
         now_us: u64,
         on_frame: Option<&UdpFrameCallback>,
@@ -1556,13 +1760,17 @@ impl LanClientSession {
         let mut buf = [0u8; 2048];
         let mut completed_count = 0usize;
         let now_ns = now_us.saturating_mul(1000);
+        let mut batch_frames = Vec::new();
         let mut direct_frames = Vec::new();
         let mut audio_events = Vec::new();
+        let mut batch_requests_idr = false;
+        let mut need_wake = false;
         let audio_cb;
 
         {
             let mut m = media.lock().unwrap();
             let mut datagrams_rx = 0u64;
+            let mut renegotiation_succeeded = false;
             for _ in 0..256 {
                 let Ok(Some((len, _peer))) = udp.recv_from(&mut buf) else {
                     break;
@@ -1579,35 +1787,63 @@ impl LanClientSession {
                     continue;
                 }
                 if let Some(ref mut reasm) = m.reassembler {
+                    let prev_accepted = reasm.stats().accepted_datagrams;
                     let res = reasm.feed_datagram(pkt, now_us);
-                    m.win_rx_bytes = m.win_rx_bytes.saturating_add(len as u64);
-                    if res.status == LanReassembleStatus::Completed {
+                    if reasm.stats().accepted_datagrams > prev_accepted {
                         m.received_any_udp = true;
-                        if let Some(frame) = res.frame {
-                            if on_frame.is_some() {
-                                direct_frames.push(frame);
-                            } else {
-                                m.async_ready_frames.push_back(frame);
-                            }
-                            completed_count += 1;
-                        }
-                        for extra in res.extra_frames {
-                            if on_frame.is_some() {
-                                direct_frames.push(extra);
-                            } else {
-                                m.async_ready_frames.push_back(extra);
-                            }
-                            completed_count += 1;
+                        m.win_rx_bytes = m.win_rx_bytes.saturating_add(len as u64);
+                        if m.renegotiate_in_flight {
+                            m.renegotiate_in_flight = false;
+                            m.udp_renegotiate_successes =
+                                m.udp_renegotiate_successes.saturating_add(1);
+                            renegotiation_succeeded = true;
                         }
                     }
                     if res.should_request_idr {
-                        async_idr_needed.store(true, Ordering::Release);
+                        batch_requests_idr = true;
+                    }
+                    if res.status == LanReassembleStatus::Completed {
+                        if let Some(frame) = res.frame {
+                            batch_frames.push(frame);
+                        }
+                        batch_frames.extend(res.extra_frames);
                     }
                 }
             }
+            let mut expired_or_held_update = false;
             if let Some(ref mut reasm) = m.reassembler {
                 if reasm.expire_stale_frames(now_us, target_frame_interval_us) {
-                    async_idr_needed.store(true, Ordering::Release);
+                    batch_requests_idr = true;
+                    expired_or_held_update = true;
+                }
+                let mut held_idr = false;
+                let ready_held = reasm.drain_ready_held_frames(now_us, &mut held_idr);
+                if held_idr {
+                    batch_requests_idr = true;
+                    expired_or_held_update = true;
+                }
+                if !ready_held.is_empty() {
+                    expired_or_held_update = true;
+                    batch_frames.extend(ready_held);
+                }
+            }
+            if batch_requests_idr {
+                async_idr_needed.store(true, Ordering::Release);
+                session_recovery_gated.store(true, Ordering::Release);
+                need_wake = true;
+            }
+            if !batch_frames.is_empty() {
+                completed_count = batch_frames.len();
+                let can_direct = on_frame.is_some()
+                    && !batch_requests_idr
+                    && !session_recovery_gated.load(Ordering::Acquire)
+                    && !async_idr_needed.load(Ordering::Acquire)
+                    && m.async_ready_frames.is_empty();
+                if can_direct {
+                    direct_frames = batch_frames;
+                } else {
+                    m.async_ready_frames.extend(batch_frames);
+                    need_wake = true;
                 }
             }
             if let Some(ref mut arx) = m.audio_receiver {
@@ -1616,7 +1852,7 @@ impl LanClientSession {
                     audio_events.extend(flushed);
                 }
             }
-            if datagrams_rx > 0 {
+            if datagrams_rx > 0 || expired_or_held_update || renegotiation_succeeded {
                 let mut s = stats.lock().unwrap();
                 s.udp_datagrams_received = s.udp_datagrams_received.saturating_add(datagrams_rx);
                 if let Some(ref reasm) = m.reassembler {
@@ -1629,6 +1865,9 @@ impl LanClientSession {
                     s.fec_recovered_frames = ts.fec_recovered_frames;
                     s.unrecoverable_frames = ts.unrecoverable_frames;
                     s.jitter_us = ts.jitter_us;
+                }
+                if renegotiation_succeeded {
+                    s.udp_renegotiate_successes = m.udp_renegotiate_successes;
                 }
             }
             audio_cb =
@@ -1645,12 +1884,42 @@ impl LanClientSession {
                 cb(f);
             }
         }
-        if completed_count > 0 {
+        if need_wake {
             if let Some(wake) = on_wake {
                 wake();
             }
         }
         completed_count
+    }
+
+    fn emit_udp_frame<I, C, B>(
+        session: &mut DeviceSession<I, C, B>,
+        legacy_udp_keyframe_for_request: &mut Option<u32>,
+        frame: LanReassembledFrame,
+        dest: &mut Vec<LanReassembledFrame>,
+    ) where
+        I: ByteIo,
+        C: MonotonicClock + Clone,
+        B: DeviceBoundary,
+    {
+        if session.recovery_gated() {
+            if frame.is_keyframe && frame.is_recovery_idr {
+                let _ = session.acknowledge_external_recovery_idr();
+                *legacy_udp_keyframe_for_request = None;
+            } else if frame.is_keyframe {
+                // Older hosts send IDRs over UDP without K_LAN_VIDEO_SHARD_FLAG_RECOVERY_IDR.
+                // An authenticated keyframe can restart decoding, but only the matching
+                // TCP recovery can acknowledge the session request.
+                *legacy_udp_keyframe_for_request = session.recovery_id();
+            } else if session.recovery_id().is_none()
+                || *legacy_udp_keyframe_for_request != session.recovery_id()
+            {
+                return;
+            }
+        } else {
+            *legacy_udp_keyframe_for_request = None;
+        }
+        dest.push(frame);
     }
 
     /// Pumps UDP video/audio datagrams, handles bind retries, expires stale
@@ -1673,6 +1942,7 @@ impl LanClientSession {
                     &self.stats,
                     &self.udp_audio_active_flag,
                     &self.async_idr_needed,
+                    &self.session_recovery_gated,
                     target_frame_interval_us,
                     now_us,
                     None,
@@ -1695,33 +1965,53 @@ impl LanClientSession {
 
         if self.udp_active
             && !received_any_udp
-            && self.bind_retry_count < K_LAN_UDP_BIND_MAX_RETRIES
             && now_us.saturating_sub(self.last_bind_sent_us) >= K_LAN_UDP_BIND_RETRY_DELAY_US
         {
-            self.bind_retry_count = self.bind_retry_count.saturating_add(1);
-            self.last_bind_sent_us = now_us;
-            self.send_udp_bind_burst();
-        }
-
-        if self.udp_active
-            && !received_any_udp
-            && self.bind_retry_count >= K_LAN_UDP_BIND_MAX_RETRIES
-            && now_us.saturating_sub(self.last_config_sent_us)
-                >= K_MAX_LAN_FEEDBACK_STALE_FALLBACK_US
-        {
-            self.recoverable_udp_fallback = true;
-            self.fallback_tcp = true;
-            self.udp_active = false;
-            self.udp_audio_active_flag.store(false, Ordering::Release);
-            self.config_ack_received = false;
-            self.config_in_flight = false;
-            self.pending_fallback_config_notify = true;
-            let mut s = self.stats.lock().unwrap();
-            s.udp_active = false;
-            s.fallback_tcp = true;
-            s.udp_audio_active = false;
-            s.udp_fallback_recoverable = true;
-            s.transport_label = "LAN TCP".to_string();
+            if self.bind_retry_count < K_LAN_UDP_BIND_MAX_RETRIES {
+                self.bind_retry_count = self.bind_retry_count.saturating_add(1);
+                self.last_bind_sent_us = now_us;
+                self.send_udp_bind_burst();
+            } else {
+                self.fallback_tcp = true;
+                self.udp_active = false;
+                self.host_udp_port = 0;
+                self.udp_audio_active_flag.store(false, Ordering::Release);
+                self.async_idr_needed.store(false, Ordering::Release);
+                self.config_ack_received = false;
+                self.config_in_flight = false;
+                self.pending_fallback_config_notify = true;
+                self.renegotiate_seen_tcp_frame = false;
+                self.recoverable_udp_fallback = self.udp.is_some()
+                    && self.udp_renegotiate_attempts < K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS;
+                if self.recoverable_udp_fallback {
+                    let backoff_us =
+                        K_LAN_UDP_RENEGOTIATE_BASE_DELAY_US << self.udp_renegotiate_attempts.min(3);
+                    self.renegotiate_earliest_us = now_us.saturating_add(backoff_us);
+                } else {
+                    self.renegotiate_earliest_us = 0;
+                }
+                self.pending_self_fallback_acks = self.pending_self_fallback_acks.saturating_add(1);
+                let reneg_successes = {
+                    let mut m = self.media.lock().unwrap();
+                    m.renegotiate_in_flight = false;
+                    m.reassembler = None;
+                    m.audio_receiver = None;
+                    m.async_ready_frames.clear();
+                    m.received_udp_audio.clear();
+                    m.win_rx_bytes = 0;
+                    m.received_any_udp = false;
+                    m.udp_renegotiate_successes
+                };
+                let mut s = self.stats.lock().unwrap();
+                Self::reset_stream_stats_locked(&mut s);
+                s.udp_active = false;
+                s.fallback_tcp = true;
+                s.udp_audio_active = false;
+                s.host_udp_port = 0;
+                s.video_config_acked = false;
+                self.sync_renegotiation_stats_locked(&mut s, reneg_successes);
+                s.transport_label = "LAN TCP".to_string();
+            }
         }
 
         let mut feedback = None;
@@ -1739,24 +2029,27 @@ impl LanClientSession {
             let mut m = self.media.lock().unwrap();
             let rx_bytes = m.win_rx_bytes;
             m.win_rx_bytes = 0;
-            let rx_kbps =
-                ((rx_bytes.saturating_mul(8) * 1000) / elapsed_us).min(u32::MAX as u64) as u32;
+            let elapsed_ms = (elapsed_us / 1000).max(1);
+            let rx_kbps = ((rx_bytes.saturating_mul(8)) / elapsed_ms).min(1_000_000) as u32;
             if let Some(ref mut reasm) = m.reassembler {
-                let fb = reasm.take_window_feedback(rtt_us, rx_kbps);
-                let mut s = self.stats.lock().unwrap();
-                s.rtt_us = fb.rtt_us;
-                s.jitter_us = fb.jitter_us;
-                s.loss_ppm = fb.loss_ppm;
-                s.rx_bitrate_kbps = fb.rx_bitrate_kbps;
-                feedback = Some(fb);
+                if reasm.has_window_samples() {
+                    let fb = reasm.take_window_feedback(rtt_us, rx_kbps);
+                    let mut s = self.stats.lock().unwrap();
+                    s.rtt_us = fb.rtt_us;
+                    s.jitter_us = fb.jitter_us;
+                    s.loss_ppm = fb.loss_ppm;
+                    s.rx_bitrate_kbps = fb.rx_bitrate_kbps;
+                    feedback = Some(fb);
+                }
             }
         }
 
         (out, feedback)
     }
 
-    /// Drives incoming `0x1B` acks, UDP bind retry, UDP/RS-FEC reassembly, stale
-    /// frame expiration, and 250ms `0x1C` feedback directly against `DeviceSession`.
+    /// Drives incoming `0x1B` acks, UDP bind retry, UDP/RS-FEC reassembly,
+    /// recovery IDR gating, stale frame expiration, TCP-fallback -> UDP
+    /// auto-renegotiation, and 250ms `0x1C` feedback directly against `DeviceSession`.
     pub fn pump_media<I, C, B>(
         &mut self,
         session: &mut DeviceSession<I, C, B>,
@@ -1772,7 +2065,60 @@ impl LanClientSession {
         for ack in session.take_lan_video_config_messages() {
             self.handle_video_config_ack(&ack, now_us);
         }
+
+        if let Some(tcp) = session.last_good_frame() {
+            if self.video_stream_id != 0
+                && tcp.header.video_stream_id == self.video_stream_id
+                && Some(tcp.header.seq) != self.last_tcp_video_seq
+            {
+                self.last_tcp_video_seq = Some(tcp.header.seq);
+                self.renegotiate_seen_tcp_frame = true;
+                if let Some(ref mut reasm) = self.media.lock().unwrap().reassembler {
+                    reasm.note_tcp_frame();
+                }
+            }
+        }
+
+        if session.recovery_gated() {
+            self.session_recovery_gated.store(true, Ordering::Release);
+        }
+
+        if !self.udp_active && !self.udp_rx_running.load(Ordering::Acquire) {
+            if let Some(udp) = self.udp.as_ref() {
+                let mut discard = [0u8; 2048];
+                for _ in 0..64 {
+                    if !matches!(udp.recv_from(&mut discard), Ok(Some(_))) {
+                        break;
+                    }
+                }
+            }
+        }
+
         let (mut out, feedback) = self.pump_udp_frames(now_us, target_frame_interval_us, rtt_us);
+
+        if out.should_request_idr {
+            let _ = session.request_idr();
+            if session.recovery_gated() {
+                self.session_recovery_gated.store(true, Ordering::Release);
+            }
+        }
+
+        if !out.udp_frames.is_empty() {
+            let raw_frames = std::mem::take(&mut out.udp_frames);
+            let mut gated = Vec::with_capacity(raw_frames.len());
+            for frame in raw_frames {
+                Self::emit_udp_frame(
+                    session,
+                    &mut self.legacy_udp_keyframe_for_request,
+                    frame,
+                    &mut gated,
+                );
+            }
+            out.udp_frames = gated;
+        }
+        self.session_recovery_gated
+            .store(session.recovery_gated(), Ordering::Release);
+
         if self.pending_fallback_config_notify {
             self.pending_fallback_config_notify = false;
             let stream_id = self.video_stream_id.max(self.desired_config_stream_id);
@@ -1788,13 +2134,35 @@ impl LanClientSession {
                 }
             }
         }
+
+        let try_renegotiate = !self.udp_active
+            && self.fallback_tcp
+            && self.recoverable_udp_fallback
+            && self.udp.is_some()
+            && self.udp_renegotiate_attempts < K_LAN_UDP_RENEGOTIATE_MAX_ATTEMPTS
+            && self.video_stream_id != 0
+            && self.renegotiate_seen_tcp_frame
+            && now_us >= self.renegotiate_earliest_us
+            && !self.media.lock().unwrap().renegotiate_in_flight;
+        if try_renegotiate
+            && self.send_video_config_inner(session, self.video_stream_id, self.key_epoch, true)
+        {
+            self.last_config_sent_us = now_us;
+            self.udp_renegotiate_attempts = self.udp_renegotiate_attempts.saturating_add(1);
+            self.renegotiate_seen_tcp_frame = false;
+            let reneg_successes = {
+                let mut m = self.media.lock().unwrap();
+                m.renegotiate_in_flight = true;
+                m.udp_renegotiate_successes
+            };
+            let mut s = self.stats.lock().unwrap();
+            self.sync_renegotiation_stats_locked(&mut s, reneg_successes);
+        }
+
         if let Some(fb) = feedback {
             if session.send_lan_transport_feedback(&fb) == SessionCommandStatus::Ok {
                 out.feedback_sent = true;
             }
-        }
-        if out.should_request_idr {
-            let _ = session.request_idr();
         }
         out
     }
@@ -1809,6 +2177,12 @@ impl LanClientSession {
         let Some(udp) = self.udp.clone() else {
             return;
         };
+        {
+            let mut m = self.media.lock().unwrap();
+            m.async_ready_frames.clear();
+        }
+        self.async_idr_needed.store(false, Ordering::Release);
+        self.session_recovery_gated.store(false, Ordering::Release);
         self.udp_rx_stop.store(false, Ordering::Release);
         self.udp_rx_running.store(true, Ordering::Release);
         let stop = Arc::clone(&self.udp_rx_stop);
@@ -1817,12 +2191,13 @@ impl LanClientSession {
         let stats = Arc::clone(&self.stats);
         let audio_flag = Arc::clone(&self.udp_audio_active_flag);
         let idr_flag = Arc::clone(&self.async_idr_needed);
+        let recovery_flag = Arc::clone(&self.session_recovery_gated);
         let interval = Arc::clone(&self.target_frame_interval_us);
         let clock = self.clock.clone();
         self.udp_rx_thread = Some(thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 let readable =
-                    wait_readable(udp.raw_handle(), Duration::from_millis(20)).unwrap_or(false);
+                    wait_readable(udp.raw_handle(), Duration::from_millis(5)).unwrap_or(false);
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -1835,6 +2210,7 @@ impl LanClientSession {
                         &stats,
                         &audio_flag,
                         &idr_flag,
+                        &recovery_flag,
                         interval.load(Ordering::Acquire),
                         now_us,
                         on_frame.as_ref(),
@@ -1842,11 +2218,54 @@ impl LanClientSession {
                     );
                 } else {
                     let mut flushed_audio = Vec::new();
+                    let mut direct_held = Vec::new();
+                    let mut need_wake = false;
                     let audio_cb = {
                         let mut m = media.lock().unwrap();
+                        let mut have_frame_stats = false;
+                        let mut batch_requests_idr = false;
                         if let Some(ref mut reasm) = m.reassembler {
                             if reasm.expire_stale_frames(now_us, interval.load(Ordering::Acquire)) {
+                                batch_requests_idr = true;
+                                have_frame_stats = true;
+                            }
+                            let mut held_idr = false;
+                            let ready_held = reasm.drain_ready_held_frames(now_us, &mut held_idr);
+                            if held_idr {
+                                batch_requests_idr = true;
+                                have_frame_stats = true;
+                            }
+                            if !ready_held.is_empty() {
+                                have_frame_stats = true;
+                                if batch_requests_idr {
+                                    idr_flag.store(true, Ordering::Release);
+                                    recovery_flag.store(true, Ordering::Release);
+                                    need_wake = true;
+                                }
+                                let can_direct = on_frame.is_some()
+                                    && !batch_requests_idr
+                                    && !recovery_flag.load(Ordering::Acquire)
+                                    && !idr_flag.load(Ordering::Acquire)
+                                    && m.async_ready_frames.is_empty();
+                                if can_direct {
+                                    direct_held = ready_held;
+                                } else {
+                                    m.async_ready_frames.extend(ready_held);
+                                    need_wake = true;
+                                }
+                            } else if batch_requests_idr {
                                 idr_flag.store(true, Ordering::Release);
+                                recovery_flag.store(true, Ordering::Release);
+                                need_wake = true;
+                            }
+                        }
+                        if have_frame_stats {
+                            if let Some(ref reasm) = m.reassembler {
+                                let ts = reasm.stats();
+                                let mut s = stats.lock().unwrap();
+                                s.udp_frames_completed = ts.completed_frames;
+                                s.fec_recovered_frames = ts.fec_recovered_frames;
+                                s.unrecoverable_frames = ts.unrecoverable_frames;
                             }
                         }
                         if let Some(ref mut arx) = m.audio_receiver {
@@ -1864,6 +2283,16 @@ impl LanClientSession {
                             cb(f);
                         }
                     }
+                    if let Some(cb) = on_frame.as_ref() {
+                        for f in direct_held {
+                            cb(f);
+                        }
+                    }
+                    if need_wake {
+                        if let Some(wake) = on_wake.as_ref() {
+                            wake();
+                        }
+                    }
                 }
             }
             running.store(false, Ordering::Release);
@@ -1872,9 +2301,6 @@ impl LanClientSession {
 
     pub fn stop_udp_rx_thread(&mut self) {
         self.udp_rx_stop.store(true, Ordering::Release);
-        if let Some(udp) = self.udp.as_ref() {
-            udp.shutdown_for_interrupt();
-        }
         if let Some(handle) = self.udp_rx_thread.take() {
             let _ = handle.join();
         }
@@ -1887,6 +2313,9 @@ impl LanClientSession {
     }
 
     pub fn note_tcp_fallback_frame(&mut self) {
+        if self.fallback_tcp && self.recoverable_udp_fallback {
+            self.renegotiate_seen_tcp_frame = true;
+        }
         let mut s = self.stats.lock().unwrap();
         s.tcp_fallback_frames = s.tcp_fallback_frames.saturating_add(1);
         s.tcp_video_frames = s.tcp_video_frames.saturating_add(1);
@@ -1921,7 +2350,7 @@ impl LanClientSession {
             }
         }
         s.udp_renegotiate_attempts = u32::from(self.udp_renegotiate_attempts);
-        s.udp_renegotiate_successes = self.udp_renegotiate_successes;
+        s.udp_renegotiate_successes = self.media.lock().unwrap().udp_renegotiate_successes;
         s.udp_fallback_recoverable = self.recoverable_udp_fallback;
         s
     }

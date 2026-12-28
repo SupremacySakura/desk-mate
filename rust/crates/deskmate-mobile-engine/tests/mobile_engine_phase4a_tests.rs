@@ -1817,3 +1817,144 @@ mod fd_io_tests {
         assert_eq!(io_w.stats().write_errors, 1);
     }
 }
+
+#[test]
+fn input_queue_preserves_critical_touch_and_frames_under_congestion() {
+    use deskmate_mobile_engine::{OrderedInputItem, OrderedInputQueue};
+    use deskmate_protocol::protocol::{
+        InputEvent, InputKind, K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+    };
+
+    let mut q = OrderedInputQueue::new();
+    // Fill queue with 256 TouchMove events.
+    for i in 0..256u32 {
+        assert!(q.push_input(InputEvent {
+            kind: InputKind::TouchMove,
+            x: i as f32,
+            ..InputEvent::default()
+        }));
+    }
+    // Additional TouchMove is rejected while queue is full.
+    assert!(!q.push_input(InputEvent {
+        kind: InputKind::TouchMove,
+        x: 999.0,
+        ..InputEvent::default()
+    }));
+    // Critical TouchUp MUST be preserved by evicting oldest TouchMove.
+    assert!(q.push_input(InputEvent {
+        kind: InputKind::TouchUp,
+        x: 123.0,
+        ..InputEvent::default()
+    }));
+    let items = q.drain_ordered();
+    assert_eq!(items.len(), 256);
+    assert!(matches!(
+        items.last(),
+        Some(OrderedInputItem::Input(ev)) if ev.kind == InputKind::TouchUp && (ev.x - 123.0).abs() < 1e-6
+    ));
+    // Oldest TouchMove (x=0.0) was evicted so the first remaining is x=1.0.
+    assert!(matches!(
+        items.first(),
+        Some(OrderedInputItem::Input(ev)) if ev.kind == InputKind::TouchMove && (ev.x - 1.0).abs() < 1e-6
+    ));
+
+    // Multi-touch framed TouchMove pairs are evicted atomically as a complete frame.
+    let mut framed = OrderedInputQueue::new();
+    for pair in 0..128u32 {
+        let base_x = (pair * 2) as f32;
+        assert!(framed.push_input(InputEvent {
+            kind: InputKind::TouchMove,
+            pointer_id: 0,
+            flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME,
+            x: base_x,
+            ..InputEvent::default()
+        }));
+        assert!(framed.push_input(InputEvent {
+            kind: InputKind::TouchMove,
+            pointer_id: 1,
+            flags: K_INPUT_FLAG_MULTI_TOUCH_FRAME | K_INPUT_FLAG_FRAME_COMMIT,
+            x: base_x + 1.0,
+            ..InputEvent::default()
+        }));
+    }
+    assert!(framed.push_input(InputEvent {
+        kind: InputKind::TouchUp,
+        pointer_id: 0,
+        ..InputEvent::default()
+    }));
+    let drained = framed.drain_ordered();
+    // Both events of pair 0 must have been evicted together (256 - 2 + 1 = 255).
+    assert_eq!(drained.len(), 255);
+    assert!(matches!(
+        drained.first(),
+        Some(OrderedInputItem::Input(ev)) if (ev.x - 2.0).abs() < 1e-6 && ev.pointer_id == 0
+    ));
+    assert!(matches!(
+        drained.last(),
+        Some(OrderedInputItem::Input(ev)) if ev.kind == InputKind::TouchUp
+    ));
+}
+
+#[test]
+fn pen_queue_preserves_critical_pen_events_under_congestion() {
+    use deskmate_mobile_engine::OrderedInputQueue;
+    use deskmate_protocol::protocol::{PenInputEvent, PenPhase};
+
+    let mut q = OrderedInputQueue::new();
+    for i in 0..256u32 {
+        assert!(q.push_pen(PenInputEvent {
+            phase: PenPhase::Move,
+            x: i as f32,
+            ..PenInputEvent::default()
+        }));
+    }
+    // Additional Move is dropped when full.
+    assert!(!q.push_pen(PenInputEvent {
+        phase: PenPhase::Move,
+        x: 999.0,
+        ..PenInputEvent::default()
+    }));
+    // Down, Up, and Cancel MUST all be preserved by evicting oldest Move events.
+    for phase in [PenPhase::Down, PenPhase::Up, PenPhase::Cancel] {
+        assert!(q.push_pen(PenInputEvent {
+            phase,
+            ..PenInputEvent::default()
+        }));
+    }
+    let drained = q.drain_pen();
+    assert_eq!(drained.len(), 256);
+    assert_eq!(drained[0].x, 3.0);
+    assert_eq!(drained[253].phase, PenPhase::Down);
+    assert_eq!(drained[254].phase, PenPhase::Up);
+    assert_eq!(drained[255].phase, PenPhase::Cancel);
+}
+
+#[test]
+fn clipboard_state_invalidates_dedup_on_local_send_and_keeps_echo_guard() {
+    use deskmate_mobile_engine::ClipboardState;
+    use deskmate_transport::clipboard_sync::ClipboardOutgoingDecision;
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut clip = ClipboardState::new();
+    clip.set_callback(Some(Arc::new(move |text| {
+        seen_cb.lock().unwrap().push(text.to_owned());
+    })));
+
+    assert!(clip.handle_inbound("A", 0, 0));
+    assert!(!clip.handle_inbound("A", 0, 100));
+    // Immediate echo of "A" is suppressed and does NOT clear dedup.
+    assert_eq!(
+        clip.enqueue_outbound("A", 200),
+        ClipboardOutgoingDecision::SuppressLoop
+    );
+    assert!(!clip.handle_inbound("A", 0, 300));
+    // Local change to "B" sends and clears inbound dedup.
+    assert_eq!(
+        clip.enqueue_outbound("B", 400),
+        ClipboardOutgoingDecision::Send
+    );
+    // After >1500ms, PC->tablet "A" is delivered again.
+    assert!(clip.handle_inbound("A", 0, 2000));
+    assert_eq!(*seen.lock().unwrap(), vec!["A".to_owned(), "A".to_owned()]);
+}

@@ -120,7 +120,6 @@ fn decode_luma_array(
 }
 
 use std::collections::HashMap;
-use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -128,7 +127,7 @@ use deskmate_mobile_engine::{
     apply_update_mirror_prefix, discover_lan_hosts_with_ifaces_json, forget_lan_host,
     get_lan_trusted_hosts_json, parse_and_verify_update_manifest_json, parse_lan_pairing_uri_json,
     probe_lan_host_json, verify_update_artifact_file_msg, ClipboardSendResult, LanConnectOptions,
-    RuntimeDeviceConfigC,
+    RuntimeDeviceConfigC, RuntimeStopHandle,
 };
 use deskmate_protocol::lan_policy::{
     parse_pairing_uri, validate_lan_address, LanPairingEndpoint, LanPolicyError,
@@ -154,13 +153,19 @@ extern "C" {
     ) -> *mut ANativeWindow;
 }
 
-struct AndroidHandle {
+struct AndroidHandleState {
     runtime: AndroidRuntime,
     supports_main10: bool,
     pinned_lan: bool,
 }
 
-impl AndroidHandle {
+struct AndroidHandle {
+    /// Lock-free stop handle so `requestStop()` never blocks behind `stop()` / `startLan()`.
+    stop_handle: RuntimeStopHandle,
+    state: Mutex<AndroidHandleState>,
+}
+
+impl AndroidHandleState {
     fn session_config(&self, width: jint, height: jint, refresh: jint) -> DeviceSessionConfig {
         let width = if width > 0 { width } else { 1920 };
         let height = if height > 0 { height } else { 1200 };
@@ -189,19 +194,22 @@ impl AndroidHandle {
     }
 }
 
-type Handle = Arc<Mutex<AndroidHandle>>;
+type Handle = Arc<AndroidHandle>;
 static HANDLES: LazyLock<Mutex<HashMap<jlong, Handle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 
-fn with_handle<T: Default>(handle: jlong, f: impl FnOnce(&mut AndroidHandle) -> T) -> T {
-    let handle = HANDLES
+fn get_handle(handle: jlong) -> Option<Handle> {
+    HANDLES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&handle)
-        .cloned();
-    handle.map_or_else(T::default, |value| {
-        f(&mut value.lock().unwrap_or_else(|e| e.into_inner()))
+        .cloned()
+}
+
+fn with_handle<T: Default>(handle: jlong, f: impl FnOnce(&mut AndroidHandleState) -> T) -> T {
+    get_handle(handle).map_or_else(T::default, |value| {
+        f(&mut value.state.lock().unwrap_or_else(|e| e.into_inner()))
     })
 }
 
@@ -252,13 +260,18 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_create(
     _class: JClass<'_>,
 ) -> jlong {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let runtime = create_android_runtime();
+    let stop_handle = runtime.stop_handle();
     HANDLES.lock().unwrap_or_else(|e| e.into_inner()).insert(
         handle,
-        Arc::new(Mutex::new(AndroidHandle {
-            runtime: create_android_runtime(),
-            supports_main10: false,
-            pinned_lan: false,
-        })),
+        Arc::new(AndroidHandle {
+            stop_handle,
+            state: Mutex::new(AndroidHandleState {
+                runtime,
+                supports_main10: false,
+                pinned_lan: false,
+            }),
+        }),
     );
     handle
 }
@@ -284,16 +297,17 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_start(
         if engine.pinned_lan && engine.runtime.is_lan_running() {
             return JNI_FALSE;
         }
-        // Java owns the descriptor during this call. Clone it for the worker so
-        // a Java close cannot leave the worker polling a reused descriptor.
-        let Ok(fd) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
-            return JNI_FALSE;
-        };
+        // Borrow Java's ParcelFileDescriptor fd directly (matching HarmonyOS and
+        // pre-migration Android client_engine.cpp) so AccessoryLink.close() after
+        // requestStop() actually releases the kernel open file description and
+        // wakes poll()/read() with POLLHUP instead of leaking a dup'd fd refcount.
+        // If a kernel driver ignores close() and the worker times out, FdByteIo's
+        // shared external cancel flag prevents any further read()/write() on `fd`.
         let config = engine.session_config(width, height, refresh);
         if let Some(window) = adopt_surface(&env, &surface) {
             set_surface(&engine.runtime, Some(window));
         }
-        let ok = engine.runtime.start_usb_owned(fd, config).is_ok();
+        let ok = engine.runtime.start_usb(fd, config).is_ok();
         if ok {
             engine.pinned_lan = false;
         }
@@ -459,8 +473,10 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_destroy(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&handle);
-    if let Some(engine) = handle {
-        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = handle {
+        // Wake any blocked worker immediately without waiting for `state` mutex.
+        handle.stop_handle.request_stop();
+        let mut engine = handle.state.lock().unwrap_or_else(|e| e.into_inner());
         engine.runtime.set_clipboard_callback(None);
         engine.runtime.stop();
         set_surface(&engine.runtime, None);
@@ -945,9 +961,9 @@ extern "system" fn Java_dev_deskmate_client_NativeBridge_requestStop(
     _class: JClass<'_>,
     handle: jlong,
 ) {
-    with_handle(handle, |engine| {
-        engine.runtime.request_stop();
-    });
+    if let Some(handle) = get_handle(handle) {
+        handle.stop_handle.request_stop();
+    }
 }
 
 #[no_mangle]

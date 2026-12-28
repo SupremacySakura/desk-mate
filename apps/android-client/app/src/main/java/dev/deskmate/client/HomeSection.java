@@ -116,6 +116,8 @@ final class HomeSection {
         boolean hostSupportsMirror = true;
         boolean hostSupportsStylus = true;
         boolean hostConnected;
+        boolean frameReady;
+        String usbLinkState = "";
     }
 
     static final class ModesState {
@@ -207,10 +209,19 @@ final class HomeSection {
             }
 
             if (pinnedHost != null) {
+                final List<PcCardItem> companionHosts = new ArrayList<>();
                 final List<PcCardItem> otherHosts = new ArrayList<>();
+                final boolean pinnedStreaming = pinnedHost.activeSession && state.frameReady;
                 for (int i = 0; i < state.pcs.size(); i++) {
                     final PcCardItem item = state.pcs.get(i);
-                    if (item != pinnedHost) {
+                    if (item == pinnedHost) {
+                        continue;
+                    }
+                    if (LanClientPolicy.shouldPinCompanionHostVisible(
+                            pinnedHost.channel, pinnedHost.name, pinnedStreaming,
+                            item.channel, item.name, item.online, item.isRecentRecord)) {
+                        companionHosts.add(item);
+                    } else {
                         otherHosts.add(item);
                     }
                 }
@@ -219,7 +230,20 @@ final class HomeSection {
                 content.addView(
                     buildMergedCurrentHostCard(
                         activity, palette, wide, pinnedHost, otherHosts.size(), state, cb),
-                    UiModels.bottomMarginLp(activity, 14f));
+                    UiModels.bottomMarginLp(activity, companionHosts.isEmpty() ? 14f : 10f));
+
+                // Keep alternate transport (USB AOA <-> LAN) for the same host visible
+                // so the user can always see and switch between wired and wireless links.
+                if (!companionHosts.isEmpty()) {
+                    final TextView compHdr = new TextView(activity);
+                    compHdr.setText("其他连接方式");
+                    compHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                    compHdr.setTypeface(Typeface.DEFAULT_BOLD);
+                    compHdr.setTextColor(palette.inkSecondary);
+                    compHdr.setPadding(UiModels.dp(activity, 4f), 0, 0, UiModels.dp(activity, 8f));
+                    content.addView(compHdr);
+                    appendPcCardList(activity, palette, wide, content, companionHosts, cb);
+                }
 
                 // T17 & T31: Direct 1-tap mode entries with reorder/reset & Vibe Coding quick entry
                 content.addView(
@@ -1509,8 +1533,12 @@ final class HomeSection {
             0, UiModels.dp(activity, 40f), 1f);
         actionRow.addView(continueBtn, cLp);
 
+        final boolean showDisconnect = LanClientPolicy.shouldShowHeroDisconnectAction(
+            pc.channel, pc.activeSession, state.frameReady, state.usbLinkState);
+
+        final TextView switchBtn;
         if (otherHostCount > 0) {
-            final TextView switchBtn = new TextView(activity);
+            switchBtn = new TextView(activity);
             switchBtn.setText(state.hostSwitcherExpanded
                 ? "收起列表"
                 : String.format(Locale.US, "切换电脑 (%d)", otherHostCount));
@@ -1518,19 +1546,68 @@ final class HomeSection {
             switchBtn.setTypeface(Typeface.DEFAULT_BOLD);
             switchBtn.setTextColor(palette.ink);
             switchBtn.setGravity(Gravity.CENTER);
+            switchBtn.setSingleLine(true);
+            switchBtn.setEllipsize(TextUtils.TruncateAt.END);
             switchBtn.setPadding(
                 UiModels.dp(activity, 13f), 0, UiModels.dp(activity, 13f), 0);
             switchBtn.setBackground(StudioDrawables.pill(
                 activity, palette.subtle, Color.TRANSPARENT, 0f));
             UiModels.attachPressScale(switchBtn);
             switchBtn.setOnClickListener(v -> cb.onToggleHostSwitcher());
-            final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 40f));
-            sLp.leftMargin = UiModels.dp(activity, 10f);
-            actionRow.addView(switchBtn, sLp);
+        } else {
+            switchBtn = null;
         }
 
-        card.addView(actionRow);
+        final TextView disconnectBtn;
+        if (showDisconnect) {
+            disconnectBtn = new TextView(activity);
+            disconnectBtn.setText("AUTHORIZING".equals(state.usbLinkState) ? "停止连接" : "断开");
+            disconnectBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            disconnectBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            disconnectBtn.setTextColor(palette.danger);
+            disconnectBtn.setGravity(Gravity.CENTER);
+            disconnectBtn.setSingleLine(true);
+            disconnectBtn.setPadding(
+                UiModels.dp(activity, 14f), 0, UiModels.dp(activity, 14f), 0);
+            disconnectBtn.setBackground(StudioDrawables.pill(
+                activity, palette.dangerSoft,
+                StudioDrawables.withAlpha(palette.danger, 0x40), 1f));
+            UiModels.attachPressScale(disconnectBtn);
+            disconnectBtn.setOnClickListener(v -> cb.onDisconnectActive());
+        } else {
+            disconnectBtn = null;
+        }
+
+        if (switchBtn != null && disconnectBtn != null && !wide) {
+            card.addView(actionRow);
+            final LinearLayout secondaryRow = new LinearLayout(activity);
+            secondaryRow.setOrientation(LinearLayout.HORIZONTAL);
+            secondaryRow.setGravity(Gravity.CENTER_VERTICAL);
+            final LinearLayout.LayoutParams secLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            secLp.topMargin = UiModels.dp(activity, 8f);
+            secondaryRow.addView(disconnectBtn, new LinearLayout.LayoutParams(
+                0, UiModels.dp(activity, 38f), 1f));
+            final LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                0, UiModels.dp(activity, 38f), 1f);
+            swLp.leftMargin = UiModels.dp(activity, 10f);
+            secondaryRow.addView(switchBtn, swLp);
+            card.addView(secondaryRow, secLp);
+        } else {
+            if (disconnectBtn != null) {
+                final LinearLayout.LayoutParams discLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 40f));
+                discLp.leftMargin = UiModels.dp(activity, 10f);
+                actionRow.addView(disconnectBtn, discLp);
+            }
+            if (switchBtn != null) {
+                final LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, UiModels.dp(activity, 40f));
+                sLp.leftMargin = UiModels.dp(activity, 10f);
+                actionRow.addView(switchBtn, sLp);
+            }
+            card.addView(actionRow);
+        }
         return card;
     }
 

@@ -30,6 +30,19 @@ CPP_TEST_NAMES := \
 CPP_TEST_BINS := $(addprefix $(BUILD_DIR)/cpp-tests/,$(CPP_TEST_NAMES))
 FACADE_SMOKE_BIN := $(BUILD_DIR)/cpp-tests/cpp_facade_smoke
 CABI_HEADERS := $(wildcard rust/crates/deskmate-cabi/include/*.h rust/crates/deskmate-cabi/cpp/include/deskmate/*.hpp rust/crates/deskmate-cabi/cpp/include/deskmate/*.h rust/crates/deskmate-cabi/cpp/include/deskmate/platform/*.hpp)
+CABI_RUST_SOURCES := $(shell find \
+	rust/crates/deskmate-cabi/src \
+	rust/crates/deskmate-protocol/src \
+	rust/crates/deskmate-transport/src \
+	desktop-core/src \
+	desktop-core/include \
+	-type f \( -name '*.rs' -o -name '*.h' \)) \
+	rust/crates/deskmate-cabi/Cargo.toml \
+	rust/crates/deskmate-protocol/Cargo.toml \
+	rust/crates/deskmate-transport/Cargo.toml \
+	desktop-core/Cargo.toml \
+	rust/Cargo.toml \
+	rust/Cargo.lock
 
 .PHONY: all test test-rust test-cabi test-facade test-lint facade-lib clean help
 
@@ -43,7 +56,7 @@ help:
 		'make test-facade Build and run the zero-logic C++20 facade smoke test' \
 		'make test-lint   Run cargo fmt --check and clippy with -D warnings'
 
-$(CABI_ARCHIVE):
+$(CABI_ARCHIVE): $(CABI_RUST_SOURCES)
 	$(CARGO) build --locked --manifest-path rust/Cargo.toml --release -p deskmate-cabi --features standalone-desktop --target-dir $(CABI_TARGET_DIR)
 
 $(BUILD_DIR)/cpp-tests/%: $(CPP_TEST_DIR)/%.cpp $(CABI_HEADERS) $(CABI_ARCHIVE)

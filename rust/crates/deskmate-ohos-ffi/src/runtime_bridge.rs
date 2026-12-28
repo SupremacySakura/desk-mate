@@ -147,9 +147,70 @@ pub unsafe extern "C" fn dm_ohos_rt_start_usb(handle: *mut c_void, fd: c_int) ->
         }
         rt.stop();
         let config = rt.build_session_config(base_device_config());
-        rt.start_usb(fd, config).is_ok()
+        let started = rt.start_usb(fd, config).is_ok();
+        if started {
+            LAST_LAN_USER_INITIATED.store(false, Ordering::Release);
+        }
+        started
     }))
     .unwrap_or(false)
+}
+
+fn parse_ohos_lan_connect_options(
+    json: &str,
+    allow_loopback: bool,
+) -> Option<deskmate_mobile_engine::LanConnectOptions> {
+    let host_ip = json_string_field(json, "hostIp").unwrap_or_default();
+    let explicit_tcp_port = json_field_value_start(json, "tcpPort").is_some();
+    let tcp_port = json_i64_field(json, "tcpPort", i64::from(K_DEFAULT_LAN_CONTROL_PORT))
+        .clamp(1, 65_535) as u16;
+    let pin = json_string_field(json, "pin").unwrap_or_default();
+    let qr_uri = json_string_field(json, "qrUri").unwrap_or_default();
+    let expected_fingerprint = json_string_field(json, "expectedFingerprint").unwrap_or_default();
+    let trust_store_path = json_string_field(json, "trustStorePath").unwrap_or_default();
+    let mut device_name = json_string_field(json, "clientName").unwrap_or_default();
+    if device_name.is_empty() {
+        device_name = "HarmonyOS DeskMate".to_owned();
+    }
+    let fec_raw = json_i64_field(json, "fecMode", 0);
+    let fec_mode = match fec_raw {
+        ARKTS_FEC_HIGH => LanFecMode::High as u8,
+        ARKTS_FEC_OFF => LanFecMode::Off as u8,
+        _ => LanFecMode::Auto as u8,
+    };
+    let prefer_udp_video = json_bool_field(json, "preferUdpVideo", true);
+    let allow_preempt_usb = json_bool_field(json, "allowPreemptUsb", false);
+
+    let mut target_ip = host_ip;
+    let mut target_port = tcp_port;
+    if !qr_uri.is_empty() {
+        let mut parsed = LanPairingEndpoint::default();
+        if parse_pairing_uri(&qr_uri, &mut parsed, allow_loopback) != LanPolicyError::Ok {
+            return None;
+        }
+        target_ip = parsed.ip;
+        if parsed.port > 0 && (!explicit_tcp_port || tcp_port == K_DEFAULT_LAN_CONTROL_PORT) {
+            target_port = parsed.port;
+        }
+    }
+    if validate_lan_address(&target_ip, allow_loopback, None) != LanPolicyError::Ok {
+        return None;
+    }
+
+    let target_is_usb_ip = is_peer_on_usb_network(&target_ip, &enumerate_local_lan_ipv4());
+    Some(deskmate_mobile_engine::LanConnectOptions {
+        host_ip: target_ip,
+        tcp_port: target_port,
+        pin,
+        qr_uri,
+        expected_fingerprint,
+        trust_store_path,
+        device_name,
+        fec_mode,
+        prefer_udp_video,
+        allow_preempt_usb,
+        target_is_usb_ip_hint: target_is_usb_ip,
+    })
 }
 
 /// # Safety
@@ -164,53 +225,10 @@ pub unsafe extern "C" fn dm_ohos_rt_start_lan_json(
             return false;
         };
         let json = cstr_string(config_json);
-        let host_ip = json_string_field(&json, "hostIp").unwrap_or_default();
-        let tcp_port = json_i64_field(&json, "tcpPort", i64::from(K_DEFAULT_LAN_CONTROL_PORT))
-            .clamp(1, 65_535) as u16;
-        let pin = json_string_field(&json, "pin").unwrap_or_default();
-        let qr_uri = json_string_field(&json, "qrUri").unwrap_or_default();
-        let expected_fingerprint =
-            json_string_field(&json, "expectedFingerprint").unwrap_or_default();
-        let trust_store_path = json_string_field(&json, "trustStorePath").unwrap_or_default();
-        let mut device_name = json_string_field(&json, "clientName").unwrap_or_default();
-        if device_name.is_empty() {
-            device_name = "HarmonyOS DeskMate".to_owned();
-        }
-        let fec_raw = json_i64_field(&json, "fecMode", 0);
-        let fec_mode = match fec_raw {
-            ARKTS_FEC_HIGH => LanFecMode::High as u8,
-            ARKTS_FEC_OFF => LanFecMode::Off as u8,
-            _ => LanFecMode::Auto as u8,
-        };
-        let prefer_udp_video = json_bool_field(&json, "preferUdpVideo", true);
-        let allow_preempt_usb = json_bool_field(&json, "allowPreemptUsb", false);
-
-        let mut target_ip = host_ip;
-        if !qr_uri.is_empty() {
-            let mut parsed = LanPairingEndpoint::default();
-            if parse_pairing_uri(&qr_uri, &mut parsed, false) != LanPolicyError::Ok {
-                return false;
-            }
-            target_ip = parsed.ip;
-        }
-        if validate_lan_address(&target_ip, false, None) != LanPolicyError::Ok {
+        let Some(options) = parse_ohos_lan_connect_options(&json, false) else {
             return false;
-        }
-
-        let target_is_usb_ip = is_peer_on_usb_network(&target_ip, &enumerate_local_lan_ipv4());
-        let options = deskmate_mobile_engine::LanConnectOptions {
-            host_ip: target_ip,
-            tcp_port,
-            pin,
-            qr_uri,
-            expected_fingerprint,
-            trust_store_path,
-            device_name,
-            fec_mode,
-            prefer_udp_video,
-            allow_preempt_usb,
-            target_is_usb_ip_hint: target_is_usb_ip,
         };
+        let allow_preempt_usb = options.allow_preempt_usb;
         let config = rt.build_session_config(base_device_config());
         match rt.start_lan_with_config(options, config) {
             Ok(()) => {
@@ -271,6 +289,7 @@ pub unsafe extern "C" fn dm_ohos_rt_stop_session(handle: *mut c_void) -> bool {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(rt) = runtime_mut(handle) {
             rt.stop();
+            LAST_LAN_USER_INITIATED.store(false, Ordering::Release);
             return true;
         }
         false
@@ -285,6 +304,7 @@ pub unsafe extern "C" fn dm_ohos_rt_stop_lan(handle: *mut c_void) -> bool {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         if let Some(rt) = handle.cast::<OhosRuntime>().as_mut() {
             rt.stop_lan();
+            LAST_LAN_USER_INITIATED.store(false, Ordering::Release);
             return true;
         }
         false
@@ -1039,6 +1059,23 @@ mod tests {
     }
 
     #[test]
+    fn stop_lan_and_stop_session_clear_last_lan_user_initiated() {
+        let handle = dm_ohos_runtime_create();
+        assert!(!handle.is_null());
+        unsafe {
+            LAST_LAN_USER_INITIATED.store(true, Ordering::Release);
+            assert!(dm_ohos_rt_stop_lan(handle));
+            assert!(!LAST_LAN_USER_INITIATED.load(Ordering::Acquire));
+
+            LAST_LAN_USER_INITIATED.store(true, Ordering::Release);
+            assert!(dm_ohos_rt_stop_session(handle));
+            assert!(!LAST_LAN_USER_INITIATED.load(Ordering::Acquire));
+
+            dm_ohos_runtime_destroy(handle);
+        }
+    }
+
+    #[test]
     fn start_lan_json_rejects_non_private_and_bad_qr() {
         let handle = dm_ohos_runtime_create();
         assert!(!handle.is_null());
@@ -1050,6 +1087,33 @@ mod tests {
             assert!(!dm_ohos_rt_is_lan_running(handle));
             dm_ohos_runtime_destroy(handle);
         }
+    }
+
+    #[test]
+    fn parse_ohos_lan_connect_options_preserves_qr_non_default_port() {
+        let fp = "0123456789abcdef";
+        let tok = "00112233445566778899aabbccddeeff";
+        let qr =
+            format!("deskmate://pair?v=2&ip=192.168.1.42&port=19999&fp={fp}&tok={tok}&name=Mac");
+
+        let omitted_port = format!(r#"{{"qrUri":"{qr}","trustStorePath":"/tmp/trust.json"}}"#);
+        let opts = parse_ohos_lan_connect_options(&omitted_port, false).expect("omitted port");
+        assert_eq!(opts.host_ip, "192.168.1.42");
+        assert_eq!(opts.tcp_port, 19999);
+
+        let defaulted_port = format!(
+            r#"{{"qrUri":"{qr}","tcpPort":{K_DEFAULT_LAN_CONTROL_PORT},"trustStorePath":"/tmp/trust.json"}}"#
+        );
+        let opts = parse_ohos_lan_connect_options(&defaulted_port, false).expect("defaulted port");
+        assert_eq!(opts.host_ip, "192.168.1.42");
+        assert_eq!(opts.tcp_port, 19999);
+
+        // Non-QR explicit port is preserved verbatim.
+        let direct =
+            r#"{"hostIp":"192.168.1.50","tcpPort":20123,"trustStorePath":"/tmp/trust.json"}"#;
+        let opts = parse_ohos_lan_connect_options(direct, false).expect("direct port");
+        assert_eq!(opts.host_ip, "192.168.1.50");
+        assert_eq!(opts.tcp_port, 20123);
     }
 
     #[test]

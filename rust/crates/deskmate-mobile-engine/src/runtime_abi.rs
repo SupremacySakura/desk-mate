@@ -296,7 +296,7 @@ impl RuntimeDeviceConfigC {
     }
 }
 
-fn next_session_nonce() -> u32 {
+pub(crate) fn next_session_nonce() -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU32 = AtomicU32::new(1);

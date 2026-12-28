@@ -1337,8 +1337,7 @@ fn real_loopback_lan_e2e_discover_probe_pair_stream_trust_and_fast_stop() {
     while Instant::now() < deadline {
         let snap = rt.snapshot_json();
         if snap.contains("\"state\":\"streaming\"")
-            && (snap.contains("\"transport\":\"lan_udp_fec\"")
-                || snap.contains("\"transport\":\"lan_tcp\""))
+            && snap.contains("\"transport\":\"lan_udp_fec\"")
             && !dec_state.lock().unwrap().frames.is_empty()
         {
             reached_streaming = true;
@@ -1349,8 +1348,12 @@ fn real_loopback_lan_e2e_discover_probe_pair_stream_trust_and_fast_stop() {
     let snap = rt.snapshot_json();
     assert!(
         reached_streaming,
-        "LAN runtime did not reach streaming with video frame: frames={}, snap={snap}",
+        "LAN runtime did not reach streaming with lan_udp_fec and video frame: frames={}, snap={snap}",
         dec_state.lock().unwrap().frames.len()
+    );
+    assert!(
+        host_saw_ack.load(Ordering::Acquire),
+        "host did not receive/ACK LAN video config for UDP FEC"
     );
     assert!(snap.contains("\"lanIp\":\"127.0.0.1\""), "{snap}");
     assert!(snap.contains("\"lanHostName\":\"LoopbackHost\""), "{snap}");
@@ -1392,4 +1395,499 @@ fn real_loopback_lan_e2e_discover_probe_pair_stream_trust_and_fast_stop() {
     host_thread.join().expect("host thread join");
     let _ = std::fs::remove_file(host_store);
     let _ = std::fs::remove_file(client_store);
+}
+
+#[cfg(unix)]
+#[test]
+fn start_lan_preempts_usb_without_blocking_or_clobbering() {
+    struct StubLanSession {
+        cancelled: Arc<AtomicBool>,
+        ip: String,
+    }
+
+    impl LanTransportSession for StubLanSession {
+        fn pump(&mut self) -> bool {
+            !self.cancelled.load(Ordering::Acquire)
+        }
+        fn interrupt(&self) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        fn stats(&self) -> LanLinkStats {
+            LanLinkStats {
+                ip: self.ip.clone(),
+                host_name: "PreemptHost".to_owned(),
+                udp_active: true,
+                ..LanLinkStats::default()
+            }
+        }
+        fn is_streaming(&self) -> bool {
+            true
+        }
+    }
+
+    struct StubLanConnector;
+
+    impl LanTransportConnector for StubLanConnector {
+        fn connect(
+            &self,
+            options: &LanConnectOptions,
+            _cancel: &AtomicBool,
+            _media: deskmate_mobile_engine::LanRuntimeMedia,
+        ) -> Result<Box<dyn LanTransportSession>, String> {
+            Ok(Box::new(StubLanSession {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                ip: options.host_ip.clone(),
+            }))
+        }
+    }
+
+    let (host_fd, device_fd) = socket_helpers::make_socketpair();
+    let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
+    let mut rt = MobileSessionRuntime::new(
+        MockVideoDecoder(Arc::clone(&dec_state)),
+        MockAudioOutput::default(),
+        MockMicCapturer::default(),
+    );
+    rt.set_lan_connector(Some(Arc::new(StubLanConnector)));
+    let stop_handle = rt.stop_handle();
+
+    let cfg = rt.build_session_config(RuntimeDeviceConfigC::default());
+    rt.start_usb(device_fd, cfg.clone()).expect("start_usb");
+    assert!(rt.is_usb_running());
+
+    // Preempt USB with LAN while host_fd is still open (no POLLHUP).
+    let start = Instant::now();
+    rt.start_lan_with_config(
+        LanConnectOptions {
+            host_ip: "127.0.0.1".to_owned(),
+            allow_preempt_usb: true,
+            ..LanConnectOptions::default()
+        },
+        cfg,
+    )
+    .expect("preempt USB with LAN");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "start_lan_with_config blocked too long: {elapsed:?}"
+    );
+    assert!(!rt.is_usb_running());
+    assert!(rt.is_lan_running());
+
+    // Wait briefly to ensure the retiring USB worker does not clobber LAN state.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let snap = rt.snapshot_json();
+        if snap.contains("\"state\":\"streaming\"")
+            && snap.contains("\"transport\":\"lan_udp_fec\"")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(80));
+    let snap = rt.snapshot_json();
+    assert!(rt.is_lan_running(), "LAN stopped unexpectedly: {snap}");
+    assert!(snap.contains("\"state\":\"streaming\""), "{snap}");
+    assert!(snap.contains("\"transport\":\"lan_udp_fec\""), "{snap}");
+
+    stop_handle.request_stop();
+    rt.stop();
+    assert!(!rt.is_running());
+    socket_helpers::close_fd(host_fd);
+    socket_helpers::close_fd(device_fd);
+}
+
+struct TestLanHost {
+    tcp_port: u16,
+    host_fp: String,
+    qr_uri: String,
+    accepted_count: Arc<AtomicUsize>,
+    host_stop: Arc<AtomicBool>,
+    host_thread: thread::JoinHandle<()>,
+    host_store: std::path::PathBuf,
+}
+
+fn spawn_test_lan_host(tag: &str, drop_first_after_stream: bool) -> TestLanHost {
+    use deskmate_transport::lan_host_service::{LanHostConfig, LanHostService};
+
+    let host_store = std::env::temp_dir().join(format!("dm_rt_lan_host_{tag}.json"));
+    let cfg = LanHostConfig {
+        host_name: "ReconnectHost".to_owned(),
+        host_os: "macos".to_owned(),
+        tcp_port: 0,
+        udp_port: 0,
+        discovery_port: 0,
+        identity_store_path: host_store.to_string_lossy().into_owned(),
+        allow_loopback: true,
+        bind_ip: "127.0.0.1".to_owned(),
+        pbkdf2_iterations: 100,
+        spawn_discovery_thread: false,
+        ..Default::default()
+    };
+    let mut host = LanHostService::new(cfg);
+    host.start().expect("start LanHostService");
+    let status = host.status();
+    let tcp_port = status.tcp_port;
+    let host_fp = status.host_fingerprint.clone();
+    let qr_uri = status.pairing_qr_uri.clone();
+
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted_count);
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let host_stop_bg = Arc::clone(&host_stop);
+
+    let host_thread = thread::spawn(move || {
+        let mut active_session: Option<(
+            HostSession<_, SystemMonotonicClock, NoopHostBoundary>,
+            _,
+            usize,
+        )> = None;
+        let clock = SystemMonotonicClock::new();
+        let mut sent_frame = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !host_stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+            host.pump();
+            for peer in host.take_accepted_peers() {
+                if let Some((mut prev_hs, prev_udp, _)) = active_session.take() {
+                    prev_hs.stop();
+                    let _ = prev_udp;
+                }
+                let conn_num = accepted_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                let (host_io, udp_sender, _, _, _, _) = peer.into_parts();
+                let caps = CapabilitySet {
+                    encoders: vec![VideoEncoder::H264],
+                    pixel_formats: vec![PixelFormat::Nv12],
+                    resolutions: vec![DisplayResolution {
+                        width: 1920,
+                        height: 1200,
+                        refresh_hz: 60,
+                    }],
+                };
+                let mut hs = HostSession::new(
+                    host_io,
+                    clock.clone(),
+                    HostSessionConfig {
+                        capabilities: caps,
+                        video_stream_id: 100 + conn_num as u32,
+                        ..HostSessionConfig::default()
+                    },
+                    NoopHostBoundary,
+                );
+                hs.start();
+                sent_frame = false;
+                active_session = Some((hs, udp_sender, conn_num));
+            }
+            let mut drop_now = false;
+            if let Some((ref mut hs, ref udp_sender, conn_num)) = active_session {
+                hs.pump();
+                for cfg_req in hs.take_lan_video_config_messages() {
+                    let ack = udp_sender.handle_video_config(&cfg_req, clock.now_ns_val());
+                    let _ = hs.send_lan_video_config(&ack);
+                }
+                let _ = udp_sender.pump_bind_packets(clock.now_ns_val());
+                if hs.state() == deskmate_protocol::session::SessionState::Streaming && !sent_frame
+                {
+                    sent_frame = true;
+                    let _ = hs.send_video_frame(&[0, 0, 0, 1, 0x65, 0x88, 0x84], 12_345, true);
+                    if drop_first_after_stream && conn_num == 1 {
+                        drop_now = true;
+                    }
+                }
+            }
+            if drop_now {
+                // Abruptly close TCP/UDP without sending graceful PeerDisconnected.
+                if let Some((hs, udp_sender, _)) = active_session.take() {
+                    drop(hs);
+                    udp_sender.stop();
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        if let Some((mut hs, udp_sender, _)) = active_session {
+            hs.stop();
+            udp_sender.stop();
+        }
+        host.stop();
+    });
+
+    TestLanHost {
+        tcp_port,
+        host_fp,
+        qr_uri,
+        accepted_count,
+        host_stop,
+        host_thread,
+        host_store,
+    }
+}
+
+#[test]
+fn real_loopback_lan_auto_reconnects_after_unexpected_disconnect() {
+    use deskmate_transport::lan_socket::fill_os_random;
+
+    let mut rnd = [0u8; 6];
+    fill_os_random(&mut rnd).unwrap();
+    let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let client_store = std::env::temp_dir().join(format!("dm_rt_lan_autorec_cli_{tag}.json"));
+    let host = spawn_test_lan_host(&format!("autorec_{tag}"), true);
+    assert_ne!(
+        host.tcp_port,
+        deskmate_protocol::lan_policy::K_DEFAULT_LAN_CONTROL_PORT
+    );
+
+    let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
+    let mut rt = MobileSessionRuntime::new(
+        MockVideoDecoder(Arc::clone(&dec_state)),
+        MockAudioOutput::default(),
+        MockMicCapturer::default(),
+    );
+    rt.set_lan_connector(Some(Arc::new(TransportLanConnector::with_allow_loopback(
+        true,
+    ))));
+    rt.start_lan(LanConnectOptions {
+        qr_uri: host.qr_uri,
+        trust_store_path: client_store.to_string_lossy().into_owned(),
+        device_name: "AutoRecTablet".to_owned(),
+        prefer_udp_video: true,
+        ..LanConnectOptions::default()
+    })
+    .expect("start_lan");
+
+    let mut saw_reconnecting = false;
+    let mut reconnected_streaming = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let snap = rt.snapshot_json();
+        if snap.contains("\"state\":\"reconnecting\"") {
+            saw_reconnecting = true;
+        }
+        if host.accepted_count.load(Ordering::Acquire) >= 2
+            && snap.contains("\"state\":\"streaming\"")
+        {
+            reconnected_streaming = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let snap = rt.snapshot_json();
+    assert!(
+        reconnected_streaming,
+        "expected auto-reconnect to reach streaming on conn #2: accepted={}, saw_reconnecting={saw_reconnecting}, snap={snap}",
+        host.accepted_count.load(Ordering::Acquire)
+    );
+    assert!(
+        saw_reconnecting,
+        "expected snapshot to expose state=reconnecting during backoff: snap={snap}"
+    );
+    assert!(
+        snap.contains(&format!("\"lanFingerprint\":\"{}\"", host.host_fp)),
+        "{snap}"
+    );
+
+    rt.stop_lan();
+    host.host_stop.store(true, Ordering::Release);
+    host.host_thread.join().expect("host join");
+    let _ = std::fs::remove_file(host.host_store);
+    let _ = std::fs::remove_file(client_store);
+}
+
+#[test]
+fn real_loopback_lan_reconnect_preserves_qr_non_default_port() {
+    use deskmate_transport::lan_socket::fill_os_random;
+
+    let mut rnd = [0u8; 6];
+    fill_os_random(&mut rnd).unwrap();
+    let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let client_store = std::env::temp_dir().join(format!("dm_rt_lan_qrport_cli_{tag}.json"));
+    let host = spawn_test_lan_host(&format!("qrport_{tag}"), false);
+    assert_ne!(
+        host.tcp_port,
+        deskmate_protocol::lan_policy::K_DEFAULT_LAN_CONTROL_PORT,
+        "ephemeral host port must differ from default 19820"
+    );
+
+    let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
+    let mut rt = MobileSessionRuntime::new(
+        MockVideoDecoder(Arc::clone(&dec_state)),
+        MockAudioOutput::default(),
+        MockMicCapturer::default(),
+    );
+    rt.set_lan_connector(Some(Arc::new(TransportLanConnector::with_allow_loopback(
+        true,
+    ))));
+    // Deliberately leave host_ip empty and tcp_port at default 19820 so only qr_uri carries the real port.
+    rt.start_lan(LanConnectOptions {
+        host_ip: String::new(),
+        tcp_port: deskmate_protocol::lan_policy::K_DEFAULT_LAN_CONTROL_PORT,
+        qr_uri: host.qr_uri,
+        trust_store_path: client_store.to_string_lossy().into_owned(),
+        device_name: "QrPortTablet".to_owned(),
+        prefer_udp_video: true,
+        ..LanConnectOptions::default()
+    })
+    .expect("start_lan via qr_uri");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if host.accepted_count.load(Ordering::Acquire) >= 1
+            && rt.snapshot_json().contains("\"state\":\"streaming\"")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.accepted_count.load(Ordering::Acquire), 1);
+    assert!(rt.snapshot_json().contains("\"state\":\"streaming\""));
+
+    assert!(rt.reconnect_session());
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut reconnected = false;
+    while Instant::now() < deadline {
+        if host.accepted_count.load(Ordering::Acquire) >= 2
+            && rt.snapshot_json().contains("\"state\":\"streaming\"")
+        {
+            reconnected = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let snap = rt.snapshot_json();
+    assert!(
+        reconnected,
+        "manual reconnect failed to preserve QR non-default port {}: accepted={}, snap={snap}",
+        host.tcp_port,
+        host.accepted_count.load(Ordering::Acquire)
+    );
+
+    rt.stop_lan();
+    host.host_stop.store(true, Ordering::Release);
+    host.host_thread.join().expect("host join");
+    let _ = std::fs::remove_file(host.host_store);
+    let _ = std::fs::remove_file(client_store);
+}
+
+#[test]
+fn lan_auto_reconnect_clears_qr_preserves_port_and_respects_non_retryable() {
+    use deskmate_protocol::session::SessionFailure;
+
+    struct ScriptedSession {
+        pumps_before_fail: usize,
+        failure: Option<SessionFailure>,
+        port: u16,
+        streaming: bool,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl LanTransportSession for ScriptedSession {
+        fn pump(&mut self) -> bool {
+            if self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.pumps_before_fail == 0 {
+                return false;
+            }
+            self.pumps_before_fail -= 1;
+            true
+        }
+        fn interrupt(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+        fn stats(&self) -> LanLinkStats {
+            LanLinkStats {
+                ip: "127.0.0.1".to_owned(),
+                host_name: "ScriptedHost".to_owned(),
+                fingerprint: "deadbeef0123".to_owned(),
+                udp_active: true,
+                ..LanLinkStats::default()
+            }
+        }
+        fn is_streaming(&self) -> bool {
+            self.streaming
+        }
+        fn tcp_port(&self) -> u16 {
+            self.port
+        }
+        fn terminal_failure(&self) -> Option<SessionFailure> {
+            self.failure
+        }
+    }
+
+    struct ScriptedConnector {
+        seen_options: Arc<Mutex<Vec<LanConnectOptions>>>,
+    }
+
+    impl LanTransportConnector for ScriptedConnector {
+        fn connect(
+            &self,
+            options: &LanConnectOptions,
+            _cancel: &AtomicBool,
+            _media: deskmate_mobile_engine::LanRuntimeMedia,
+        ) -> Result<Box<dyn LanTransportSession>, String> {
+            let idx = {
+                let mut v = self.seen_options.lock().unwrap();
+                v.push(options.clone());
+                v.len()
+            };
+            let failure = match idx {
+                1 => Some(SessionFailure::IoError),
+                2 => Some(SessionFailure::HeartbeatTimeout),
+                _ => Some(SessionFailure::PeerDisconnected),
+            };
+            Ok(Box::new(ScriptedSession {
+                pumps_before_fail: 2,
+                failure,
+                port: 19999,
+                streaming: true,
+                stopped: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let dec_state = Arc::new(Mutex::new(SharedDecoderState::default()));
+    let mut rt = MobileSessionRuntime::new(
+        MockVideoDecoder(Arc::clone(&dec_state)),
+        MockAudioOutput::default(),
+        MockMicCapturer::default(),
+    );
+    rt.set_lan_connector(Some(Arc::new(ScriptedConnector {
+        seen_options: Arc::clone(&seen),
+    })));
+    rt.start_lan(LanConnectOptions {
+        host_ip: String::new(),
+        tcp_port: deskmate_protocol::lan_policy::K_DEFAULT_LAN_CONTROL_PORT,
+        pin: "123456".to_owned(),
+        qr_uri: "deskmate://pair?v=2&ip=127.0.0.1&port=19999&fp=deadbeef&tok=00112233445566778899aabbccddeeff&name=Mac".to_owned(),
+        trust_store_path: "/tmp/unused.json".to_owned(),
+        ..LanConnectOptions::default()
+    })
+    .expect("start_lan");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && rt.is_lan_running() {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !rt.is_lan_running(),
+        "worker should exit after PeerDisconnected"
+    );
+
+    let captured = seen.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        3,
+        "expected 2 auto-reconnects then stop on PeerDisconnected"
+    );
+    for opts in &captured[1..] {
+        assert_eq!(opts.host_ip, "127.0.0.1");
+        assert_eq!(opts.tcp_port, 19999);
+        assert_eq!(opts.expected_fingerprint, "deadbeef0123");
+        assert!(opts.qr_uri.is_empty());
+        assert!(opts.pin.is_empty());
+    }
+    let snap = rt.snapshot_json();
+    assert!(snap.contains("\"state\":\"disconnected\""), "{snap}");
+    assert!(snap.contains("\"failure\":\"peer_disconnected\""), "{snap}");
 }

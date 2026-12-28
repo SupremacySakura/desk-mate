@@ -18,6 +18,9 @@ export interface LinkSnapshot {
   accessoryFd: number;
   hostSerial?: string;
   hostDescription?: string;
+  usbAccessoryAttached?: boolean;
+  usbAccessorySerial?: string;
+  usbAccessoryDescription?: string;
 }
 
 interface NativeHealthSnapshot {
@@ -34,6 +37,8 @@ export class AccessoryLink {
   private pollTimer: number = -1;
   private usbEventSubscriber: commonEventManager.CommonEventSubscriber | undefined = undefined;
   private busy: boolean = false;
+  private authGeneration: number = 0;
+  private awaitingPermissionDialog: boolean = false;
   private disposed: boolean = false;
   private manualHold: boolean = false;
   private autoRetryCount: number = 0;
@@ -49,6 +54,9 @@ export class AccessoryLink {
   private message: string = 'waiting for USB accessory';
   private hostSerial: string = '';
   private hostDescription: string = '';
+  private usbAccessoryAttached: boolean = false;
+  private usbAccessorySerial: string = '';
+  private usbAccessoryDescription: string = '';
   private onUpdate: (snapshot: LinkSnapshot) => void;
 
   constructor(onUpdate: (snapshot: LinkSnapshot) => void) {
@@ -104,13 +112,60 @@ export class AccessoryLink {
     }
   }
 
+  hasOpenHandle(): boolean {
+    return this.handle !== undefined;
+  }
+
+  syncSnapshotIfConnected(): void {
+    if (this.disposed || this.handle === undefined) {
+      return;
+    }
+    const fd: number = this.handle.accessoryFd;
+    if (this.state !== 'connected') {
+      this.publish('connected', `accessory fd=${fd}`);
+      return;
+    }
+    this.onUpdate(this.snapshot());
+  }
+
+  private tryRecoverGrantedPermissionWait(): boolean {
+    if (!this.busy || !this.awaitingPermissionDialog || this.handle !== undefined || this.autoStartSuspended) {
+      return false;
+    }
+    try {
+      const accessories: Array<Readonly<usbManager.USBAccessory>> = usbManager.getAccessoryList();
+      if (accessories.length > 0 && usbManager.hasAccessoryRight(accessories[0])) {
+        hilog.warn(DOMAIN, TAG, 'requestAccessoryRight stuck after permission granted; recovering');
+        this.authGeneration += 1;
+        this.awaitingPermissionDialog = false;
+        this.busy = false;
+        return true;
+      }
+    } catch (_err) {
+      // Keep waiting if permission check fails.
+    }
+    return false;
+  }
+
   setAutoStartSuspended(suspended: boolean): void {
     if (this.autoStartSuspended === suspended) {
       return;
     }
     this.autoStartSuspended = suspended;
-    if (!suspended && !this.disposed) {
+    if (suspended) {
+      if (this.handle === undefined && this.state === 'authorizing') {
+        this.authGeneration += 1;
+        this.awaitingPermissionDialog = false;
+        this.busy = false;
+        this.publish('searching', 'waiting for USB accessory');
+      }
+      return;
+    }
+    if (!this.disposed) {
       this.nextRetryAtMs = 0;
+      if (this.handle !== undefined && native.isRunning()) {
+        this.syncSnapshotIfConnected();
+      }
       this.tick();
     }
   }
@@ -147,6 +202,9 @@ export class AccessoryLink {
     }
     this.hostSerial = '';
     this.hostDescription = '';
+    this.usbAccessoryAttached = false;
+    this.usbAccessorySerial = '';
+    this.usbAccessoryDescription = '';
     this.closeAccessory();
   }
 
@@ -156,6 +214,14 @@ export class AccessoryLink {
     this.autoRetryCount = 0;
     this.quickFailCount = 0;
     this.nextRetryAtMs = 0;
+    if (this.handle !== undefined && native.isRunning()) {
+      if (!this.autoStartSuspended) {
+        this.syncSnapshotIfConnected();
+      }
+      this.tick();
+      return;
+    }
+    this.tryRecoverGrantedPermissionWait();
     this.tick();
   }
 
@@ -168,11 +234,13 @@ export class AccessoryLink {
       this.reconnectTimer = -1;
     }
     this.pendingReconnect = false;
-    if (this.busy) {
-      this.pendingDisconnect = true;
-      return;
-    }
     this.pendingDisconnect = false;
+    if (this.busy) {
+      this.authGeneration += 1;
+      this.awaitingPermissionDialog = false;
+      this.busy = false;
+    }
+    this.manualHold = true;
     this.closeAccessory();
     this.disconnect('user_disconnected', true);
   }
@@ -187,8 +255,10 @@ export class AccessoryLink {
     }
     this.pendingDisconnect = false;
     if (this.busy) {
-      this.pendingReconnect = true;
-      return;
+      if (!this.tryRecoverGrantedPermissionWait()) {
+        this.pendingReconnect = true;
+        return;
+      }
     }
     this.pendingReconnect = false;
     this.closeAccessory();
@@ -245,8 +315,26 @@ export class AccessoryLink {
       message: this.message,
       accessoryFd: this.handle === undefined ? -1 : this.handle.accessoryFd,
       hostSerial: this.hostSerial,
-      hostDescription: this.hostDescription
+      hostDescription: this.hostDescription,
+      usbAccessoryAttached: this.usbAccessoryAttached,
+      usbAccessorySerial: this.usbAccessorySerial,
+      usbAccessoryDescription: this.usbAccessoryDescription
     };
+  }
+
+  private updateUsbAttachment(attached: boolean, serial: string, description: string): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.usbAccessoryAttached === attached &&
+        this.usbAccessorySerial === serial &&
+        this.usbAccessoryDescription === description) {
+      return;
+    }
+    this.usbAccessoryAttached = attached;
+    this.usbAccessorySerial = serial;
+    this.usbAccessoryDescription = description;
+    this.onUpdate(this.snapshot());
   }
 
   private publish(state: LinkState, message: string): void {
@@ -298,9 +386,13 @@ export class AccessoryLink {
           this.nextRetryAtMs = 0;
           this.hostSerial = '';
           this.hostDescription = '';
+          this.usbAccessoryAttached = false;
+          this.usbAccessorySerial = '';
+          this.usbAccessoryDescription = '';
           this.publish('searching', 'waiting for USB accessory');
           return;
         }
+        this.usbAccessoryAttached = true;
       } catch (error) {
         const failure = error as BusinessError;
         hilog.warn(DOMAIN, TAG, 'getAccessoryList failed during session: %{public}d', failure.code);
@@ -372,10 +464,18 @@ export class AccessoryLink {
           this.quickFailCount = 0;
         }
       }
+      if (this.state !== 'connected' && !this.autoStartSuspended) {
+        this.publish('connected', `accessory fd=${this.handle.accessoryFd}`);
+      }
       return;
     }
+    const myGen: number = ++this.authGeneration;
     this.busy = true;
-    this.authorizeAndOpen().finally(() => {
+    this.authorizeAndOpen(myGen).finally(() => {
+      if (myGen !== this.authGeneration) {
+        return;
+      }
+      this.awaitingPermissionDialog = false;
       this.busy = false;
       if (this.pendingDisconnect && !this.disposed) {
         this.pendingDisconnect = false;
@@ -389,7 +489,7 @@ export class AccessoryLink {
     });
   }
 
-  private async authorizeAndOpen(): Promise<void> {
+  private async authorizeAndOpen(gen: number): Promise<void> {
     let accessories: Array<Readonly<usbManager.USBAccessory>> = [];
     try {
       accessories = usbManager.getAccessoryList();
@@ -409,9 +509,14 @@ export class AccessoryLink {
       this.nextRetryAtMs = 0;
       this.hostSerial = '';
       this.hostDescription = '';
+      this.updateUsbAttachment(false, '', '');
       this.publish('searching', 'waiting for USB accessory');
       return;
     }
+    const accessory: Readonly<usbManager.USBAccessory> = accessories[0];
+    const detectedSerial: string = accessory.serialNumber ? accessory.serialNumber.trim() : '';
+    const detectedDescription: string = accessory.description ? accessory.description.trim() : '';
+    this.updateUsbAttachment(true, detectedSerial, detectedDescription);
     if (this.manualHold || this.autoStartSuspended) {
       return;
     }
@@ -419,19 +524,48 @@ export class AccessoryLink {
       return;
     }
 
-    const accessory: Readonly<usbManager.USBAccessory> = accessories[0];
-    this.hostSerial = accessory.serialNumber ? accessory.serialNumber.trim() : '';
-    this.hostDescription = accessory.description ? accessory.description.trim() : '';
-    this.publish('authorizing', 'requesting accessory permission');
-    let granted = false;
+    this.hostSerial = detectedSerial;
+    this.hostDescription = detectedDescription;
+    let granted: boolean = false;
+    let alreadyGranted: boolean = false;
     try {
-      granted = await usbManager.requestAccessoryRight(accessory);
+      alreadyGranted = usbManager.hasAccessoryRight(accessory);
     } catch (error) {
       const failure = error as BusinessError;
-      this.fail(`requestAccessoryRight failed: ${failure.code}`, true);
-      return;
+      hilog.warn(DOMAIN, TAG, 'hasAccessoryRight failed: %{public}d', failure.code);
+      alreadyGranted = false;
     }
-    if (this.disposed || this.pendingDisconnect || this.autoStartSuspended) {
+    if (alreadyGranted) {
+      granted = true;
+    } else {
+      this.publish('authorizing', 'requesting accessory permission');
+      this.awaitingPermissionDialog = true;
+      try {
+        granted = await usbManager.requestAccessoryRight(accessory);
+      } catch (error) {
+        if (this.disposed || gen !== this.authGeneration) {
+          return;
+        }
+        this.awaitingPermissionDialog = false;
+        if (this.pendingDisconnect || this.autoStartSuspended) {
+          if (this.autoStartSuspended && !this.pendingDisconnect && this.state === 'authorizing') {
+            this.publish('searching', 'waiting for USB accessory');
+          }
+          return;
+        }
+        const failure = error as BusinessError;
+        this.fail(`requestAccessoryRight failed: ${failure.code}`, true);
+        return;
+      }
+      if (this.disposed || gen !== this.authGeneration) {
+        return;
+      }
+      this.awaitingPermissionDialog = false;
+    }
+    if (this.pendingDisconnect || this.autoStartSuspended) {
+      if (this.autoStartSuspended && !this.pendingDisconnect && this.state === 'authorizing') {
+        this.publish('searching', 'waiting for USB accessory');
+      }
       return;
     }
     if (!granted) {
@@ -458,8 +592,16 @@ export class AccessoryLink {
       this.fail(`invalid accessoryFd=${opened.accessoryFd}`, true);
       return;
     }
-    if (this.disposed || this.pendingDisconnect || this.autoStartSuspended) {
-      usbManager.closeAccessory(opened);
+    if (this.disposed || gen !== this.authGeneration || this.pendingDisconnect || this.autoStartSuspended) {
+      try {
+        usbManager.closeAccessory(opened);
+      } catch (_err) {
+        // Ignore close errors during abort.
+      }
+      if (!this.disposed && gen === this.authGeneration &&
+          this.autoStartSuspended && !this.pendingDisconnect && this.state === 'authorizing') {
+        this.publish('searching', 'waiting for USB accessory');
+      }
       return;
     }
 

@@ -833,12 +833,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         } else if (descriptor != null) {
                             try { descriptor.close(); } catch (Exception ignored) {}
                         }
+                        renderAll();
                         return;
                     }
                     stopLanSession(false);
                 }
+                if (started && nativeHandle != 0L && !NativeBridge.isRunning(nativeHandle)) {
+                    started = false;
+                }
                 pendingDescriptor = descriptor;
                 startSession();
+                renderAll();
+            }
+
+            @Override
+            public void onAttachedChanged() {
+                lastStructureKey = "";
                 renderAll();
             }
 
@@ -2170,6 +2180,18 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         displayAutoReconnectAt = 0L;
     }
 
+    private void switchOrReconnectUsb() {
+        displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
+        if (lanSessionActive) {
+            stopLanSession(false);
+        }
+        if (accessoryLink != null) {
+            accessoryLink.reconnect();
+        } else {
+            stopSession();
+        }
+    }
+
     private void triggerReconnect() {
         codecChangedWhileConnected = false;
         refreshChangedWhileConnected = false;
@@ -2178,7 +2200,30 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         orientationChangedWhileConnected = false;
         reportDisplayMetrics();
         syncPreferredResolutionToNative();
-        if (isTransportConnected() && started && nativeHandle != 0L) {
+        final String sessionStage = engine != null ? engine.session : "";
+        if (lanSessionActive) {
+            if (started && nativeHandle != 0L && NativeBridge.reconnectSession(nativeHandle)) {
+                frameReady = false;
+                fps = 0;
+                rxFps = 0;
+                dropRatePct = 0.0;
+                bitrateMbps = 0.0;
+                decodeAvgMs = -1.0;
+                linkRttMs = -1.0;
+                lastRendered = 0L;
+                lastReceived = 0L;
+                lastDropped = 0L;
+                lastRxBytes = 0L;
+                lastSampleAt = 0L;
+                applyWindowPreferredRefreshRate(0.0f);
+                syncTouchCapture();
+                renderAll();
+            }
+            return;
+        }
+        if (LanClientPolicy.shouldUseInPlaceUsbReconnect(
+                false, link.state == AccessoryLink.State.CONNECTED, started, sessionStage)
+                && nativeHandle != 0L) {
             if (NativeBridge.reconnectSession(nativeHandle)) {
                 frameReady = false;
                 fps = 0;
@@ -2198,12 +2243,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 return;
             }
         }
+        stopSession();
         if (accessoryLink != null) {
-            if (link.state == AccessoryLink.State.CONNECTED) {
-                accessoryLink.reconnect();
-            } else {
-                accessoryLink.retry();
-            }
+            accessoryLink.retry();
         }
     }
 
@@ -2288,6 +2330,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 lanTargetFingerprint = "";
                 started = false;
                 lanStatusNotice = friendlyErr;
+                if (accessoryLink != null && !accessoryLink.isManualHold()
+                        && accessoryLink.hasAttachedAccessory()) {
+                    // Keep USB in manualHold on LAN failure so we do not bounce back into a stuck cable.
+                    accessoryLink.disconnectSession();
+                }
                 syncAccessoryPreemptionPolicy();
                 if (shouldEvict) {
                     evictStaleLanHost(failedIp, failedFp);
@@ -2364,6 +2411,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if ("disconnected".equals(engine.session)
                     || "stopped".equals(engine.session)
                     || "failed".equals(engine.session)) {
+                if (!lanSessionActive && started && !NativeBridge.isRunning(nativeHandle)) {
+                    started = false;
+                }
                 pendingQuickLaunchExtend = false;
                 defaultConnectModeController.resetSession();
                 clearPendingMirrorAutoEnter();
@@ -2591,6 +2641,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
             syncTouchCapture();
         } else {
+            if (!lanSessionActive && !started && pendingDescriptor != null
+                    && surface != null && surface.isValid()) {
+                startSession();
+            }
             syncBackgroundAudioKeepAlive(false);
             final long nowMs = System.currentTimeMillis();
             final boolean reconnectPending =
@@ -3494,7 +3548,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
         final boolean wide = isWideLayout();
         final String structureKey = palette.dark + "|" + palette.accent + "|" + wide + "|" + page.name()
-            + "|" + effectiveLinkState().name() + "|" + activeTransportTag()
+            + "|" + effectiveLinkState().name() + "|" + link.state.name()
+            + "|" + activeTransportTag()
+            + "|" + (accessoryLink != null && accessoryLink.hasAttachedAccessory())
+            + "|" + (accessoryLink != null ? accessoryLink.attachedHostSerial() : "")
+            + "|" + (accessoryLink != null ? accessoryLink.attachedHostDescription() : "")
             + "|" + frameReady + "|" + isDisconnected()
             + "|" + (engine != null && engine.failure != null ? engine.failure : "")
             + "|" + hostSupportsMirrorDisplay + "|" + hostSupportsStylusPen
@@ -3710,7 +3768,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (updateSnapshot.hasActionableUpdate() && !isTransportConnected()) {
             state.updateBannerVersion = updateSnapshot.manifest.version;
         }
-        final Set<String> seenKeys = new HashSet<>();
+        final LanClientPolicy.HomeCardDedup dedup = new LanClientPolicy.HomeCardDedup();
 
         // 1. Active connected host (USB or LAN / USB-IP)
         final String activeTransport = ThemeTokens.resolveActiveTransport(
@@ -3749,44 +3807,70 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 isLan ? lanTargetFingerprint : "",
                 !usbSessionDisconnected, true, !usbSessionDisconnected,
                 addrLine, statusLine, false, activeIsUsbIp));
-            seenKeys.add(host.id.toLowerCase(Locale.US));
-            if (isLan && !lanTargetIp.isEmpty()) {
-                seenKeys.add("ip:" + lanTargetIp.toLowerCase(Locale.US));
-            }
-            if (isLan && !lanTargetFingerprint.isEmpty()) {
-                seenKeys.add("fp:" + lanTargetFingerprint.toLowerCase(Locale.US));
-            }
-            seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
+            dedup.record(
+                isLan ? "lan" : "usb",
+                host.id,
+                isLan ? lanTargetIp : "",
+                isLan ? lanTargetFingerprint : "",
+                host.name);
         } else if (!lanSessionActive
                 && (isDisconnected() || link.state == AccessoryLink.State.ERROR)) {
             final UiModels.ResolvedUsbHostIdentity host = activeHostIdentity();
-            final String statusLine = (link.state == AccessoryLink.State.ERROR)
-                ? "连接异常 · 点击重连"
-                : "已断开 · 点击重连";
-            state.pcs.add(new HomeSection.PcCardItem(
-                host.id, host.name, host.os, "usb",
-                "", 0, "", false, true, false,
-                "上次连接记录", statusLine, false, false));
-            seenKeys.add(host.id.toLowerCase(Locale.US));
-            seenKeys.add("name:" + host.name.toLowerCase(Locale.US));
+            final boolean hasUsbToShow = accessoryLink == null
+                || accessoryLink.hasAttachedAccessory()
+                || !UiModels.PRIMARY_USB_HOST_ID.equals(host.id)
+                || link.state == AccessoryLink.State.ERROR
+                || !"user_disconnected".equals(link.message);
+            if (hasUsbToShow) {
+                final String statusLine = (link.state == AccessoryLink.State.ERROR)
+                    ? "连接异常 · 点击重连"
+                    : "已断开 · 点击重连";
+                state.pcs.add(new HomeSection.PcCardItem(
+                    host.id, host.name, host.os, "usb",
+                    "", 0, "", false, true, false,
+                    "上次连接记录", statusLine, false, false));
+                dedup.record("usb", host.id, "", "", host.name);
+            }
         }
 
-        // 2. Discovered & trusted LAN hosts
+        // 1b. Physically attached USB AOA accessory (kept visible even during active LAN)
+        if (accessoryLink != null && accessoryLink.hasAttachedAccessory()) {
+            final UiModels.ResolvedUsbHostIdentity usbHost = UiModels.resolveUsbHostIdentity(
+                accessoryLink.attachedHostSerial(),
+                accessoryLink.attachedHostDescription(),
+                handshakeHostOs);
+            if (!dedup.shouldSkipUsbStandby(usbHost.id, usbHost.name)) {
+                final boolean usbOnline = lanSessionActive
+                    || (link.state != AccessoryLink.State.AUTHORIZING
+                        && link.state != AccessoryLink.State.ERROR);
+                final String statusLine;
+                if (lanSessionActive) {
+                    statusLine = "USB 已插入 · 点击切换";
+                } else if (link.state == AccessoryLink.State.AUTHORIZING) {
+                    statusLine = "等待 USB 授权…";
+                } else if (link.state == AccessoryLink.State.ERROR) {
+                    statusLine = "连接异常 · 点击重连";
+                } else {
+                    statusLine = "USB 已连接 · 点击重连";
+                }
+                state.pcs.add(new HomeSection.PcCardItem(
+                    usbHost.id, usbHost.name, usbHost.os, "usb",
+                    "", 0, "", usbOnline, true, false,
+                    "USB 直连通道", statusLine, false, false));
+                dedup.record("usb", usbHost.id, "", "", usbHost.name);
+            }
+        }
+
+        // 2. Discovered & trusted LAN hosts (never hidden by USB card with the same host name)
         for (int i = 0; i < mergedLanHosts.size(); i++) {
             final LanClientPolicy.LanHostEntry entry = mergedLanHosts.get(i);
             if (entry == null) continue;
-            final String ipKey = !entry.ip.isEmpty() ? ("ip:" + entry.ip.toLowerCase(Locale.US)) : "";
-            final String fpKey = !entry.fingerprint.isEmpty()
-                ? ("fp:" + entry.fingerprint.toLowerCase(Locale.US)) : "";
-            final String nameKey = "name:" + entry.hostName.toLowerCase(Locale.US);
-            if ((!ipKey.isEmpty() && seenKeys.contains(ipKey))
-                    || (!fpKey.isEmpty() && seenKeys.contains(fpKey))
-                    || seenKeys.contains(nameKey)) {
+            if (dedup.shouldSkipLanHost(entry.ip, entry.fingerprint)) {
                 continue;
             }
-            if (!ipKey.isEmpty()) seenKeys.add(ipKey);
-            if (!fpKey.isEmpty()) seenKeys.add(fpKey);
-            seenKeys.add(nameKey);
+            final String lanId = !entry.fingerprint.isEmpty()
+                ? ("lan:" + entry.fingerprint) : ("lan:" + entry.ip);
+            dedup.record("lan", lanId, entry.ip, entry.fingerprint, entry.hostName);
             final String addrLine;
             if (!entry.ip.isEmpty()) {
                 addrLine = entry.ip + ":" + entry.port;
@@ -3811,7 +3895,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 statusLine = "离线";
             }
             state.pcs.add(new HomeSection.PcCardItem(
-                !entry.fingerprint.isEmpty() ? ("lan:" + entry.fingerprint) : ("lan:" + entry.ip),
+                lanId,
                 entry.hostName,
                 entry.osTag,
                 "lan",
@@ -3827,21 +3911,20 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 isUsbIpHost));
         }
 
-        // 3. Offline recent hosts
+        // 3. Offline recent hosts (channel-scoped deduplication)
         final List<UiModels.HostDeviceItem> recents = visibleRecentHosts();
         for (int i = 0; i < recents.size(); i++) {
             final UiModels.HostDeviceItem r = recents.get(i);
-            final String nameKey = "name:" + r.name.toLowerCase(Locale.US);
-            if (seenKeys.contains(r.id.toLowerCase(Locale.US)) || seenKeys.contains(nameKey)) {
+            final boolean isLan = r.id.startsWith("lan:");
+            final String rChannel = isLan ? "lan" : "usb";
+            if (dedup.shouldSkipRecentHost(rChannel, r.id, r.name)) {
                 continue;
             }
-            seenKeys.add(r.id.toLowerCase(Locale.US));
-            seenKeys.add(nameKey);
-            final boolean isLan = r.id.startsWith("lan:");
+            dedup.record(rChannel, r.id, "", "", r.name);
             final boolean usbDisconnectedHint = !isLan
                 && (isDisconnected() || link.state == AccessoryLink.State.ERROR);
             state.pcs.add(new HomeSection.PcCardItem(
-                r.id, r.name, r.os, isLan ? "lan" : "usb",
+                r.id, r.name, r.os, rChannel,
                 "", 0, "",
                 false, true, false,
                 "上次连接记录", usbDisconnectedHint ? "已断开 · 点击重连" : "离线", true));
@@ -3863,6 +3946,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         state.hostSupportsMirror = hostSupportsMirrorDisplay;
         state.hostSupportsStylus = hostSupportsStylusPen;
         state.hostConnected = isTransportConnected();
+        state.frameReady = frameReady;
+        state.usbLinkState = link.state.name();
         state.activeModeId = currentActiveModeIdForUi();
         final String activeHostId = currentStableHostId();
         final String lastForHost = perHostModeMemory.getLastSuccessfulWorkMode(activeHostId);
@@ -4203,8 +4288,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
             @Override
             public void onReconnectUsb() {
-                displayAutoReconnectPolicy.resetForNewLinkOrManualReconnect();
-                triggerReconnect();
+                switchOrReconnectUsb();
             }
 
             @Override
@@ -4246,6 +4330,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     navigate(UiModels.Page.PC_MODES);
                     return;
                 }
+                if ("usb".equals(pc.channel) && !pc.activeSession && pc.online) {
+                    switchOrReconnectUsb();
+                    return;
+                }
                 showPcOptionsDialog(pc);
             }
 
@@ -4259,6 +4347,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 if ("lan".equals(pc.channel) && !pc.ip.isEmpty() && pc.paired) {
                     pendingQuickLaunchExtend = true;
                     startLanConnection(pc.ip, pc.port, "", "", pc.fingerprint, pc.name, pc.isUsbIp, true);
+                    return;
+                }
+                if ("usb".equals(pc.channel) && !pc.activeSession && pc.online) {
+                    switchOrReconnectUsb();
                     return;
                 }
                 showPcOptionsDialog(pc);
@@ -4367,6 +4459,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                     }
                     return;
                 }
+                if ("usb".equals(pc.channel) && !pc.activeSession) {
+                    switchOrReconnectUsb();
+                    return;
+                }
                 showPcOptionsDialog(pc);
             }
 
@@ -4395,16 +4491,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 () -> homeCallbacks().onOpenPcModes(pc)));
         }
         if ("usb".equals(pc.channel) && !pc.activeSession) {
-            final String retryLabel = (link.state == AccessoryLink.State.ERROR)
-                ? "重试连接"
-                : "重新连接 USB";
-            items.add(new StudioDialogs.OptionItem(retryLabel, false, () -> {
-                if (link.state == AccessoryLink.State.ERROR && accessoryLink != null) {
-                    accessoryLink.retry();
-                } else {
-                    triggerReconnect();
-                }
-            }));
+            final String retryLabel = lanSessionActive
+                ? "切换到 USB 直连"
+                : (link.state == AccessoryLink.State.ERROR ? "重试连接" : "重新连接 USB");
+            items.add(new StudioDialogs.OptionItem(retryLabel, false, this::switchOrReconnectUsb));
         }
         items.add(new StudioDialogs.OptionItem("粘贴配对链接", false, this::showLanQrUriDialog));
 
@@ -4414,8 +4504,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             navigate(UiModels.Page.DIAGNOSTICS);
         }));
 
-        if (pc.activeSession) {
-            items.add(new StudioDialogs.OptionItem("断开当前连接", true, this::handleDisconnectUsb));
+        if (pc.activeSession
+                || ("usb".equals(pc.channel) && !lanSessionActive
+                    && (link.state == AccessoryLink.State.AUTHORIZING
+                        || link.state == AccessoryLink.State.ERROR))) {
+            items.add(new StudioDialogs.OptionItem(
+                link.state == AccessoryLink.State.AUTHORIZING ? "停止连接" : "断开当前连接",
+                true, this::handleDisconnectUsb));
         }
         if ("lan".equals(pc.channel) && !pc.fingerprint.isEmpty()) {
             items.add(new StudioDialogs.OptionItem("忘记设备并移除", true,
@@ -5352,6 +5447,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             surface, metrics.widthPx, metrics.heightPx, metrics.refreshHz);
         NativeBridge.setViewport(nativeHandle, surfaceWidth, surfaceHeight);
         if (!started) {
+            if (accessoryLink != null) {
+                accessoryLink.close();
+            } else if (pendingDescriptor != null) {
+                try { pendingDescriptor.close(); } catch (Exception ignored) {}
+            }
+            pendingDescriptor = null;
             link = new AccessoryLink.Snapshot(
                 AccessoryLink.State.ERROR, "failed to start native client engine", -1);
             renderAll();
@@ -5998,11 +6099,16 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         final boolean allowPreemptUsb = userInitiated || targetIsUsbIp || !usbStreaming;
-        if (!lanSessionActive && accessoryLink != null) {
+        if (userInitiated) {
+            lanUserInitiated = true;
+        }
+        if (accessoryLink != null) {
             if (userInitiated || targetIsUsbIp) {
                 accessoryLink.setAutoStartSuspended(true);
             }
-            if (usbConnected || link.state == AccessoryLink.State.AUTHORIZING) {
+            if (!lanSessionActive) {
+                // Always stop USB cleanly and place AccessoryLink into manualHold
+                // even if link.state drifted or USB was authorizing/preparing/error.
                 stopSession();
                 accessoryLink.disconnectSession();
             }
@@ -6043,6 +6149,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             pendingQuickLaunchExtend = false;
             lanIsUsbIp = false;
             lanUserInitiated = false;
+            // Keep USB in manualHold so synchronous LAN failure never bounces back into stuck USB.
+            if (accessoryLink != null && !accessoryLink.isManualHold()
+                    && accessoryLink.hasAttachedAccessory()) {
+                accessoryLink.disconnectSession();
+            }
             syncAccessoryPreemptionPolicy();
             lanStatusNotice = "无法启动局域网会话，请检查网络与私网地址";
             showToast(lanStatusNotice);

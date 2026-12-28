@@ -11,10 +11,11 @@ use deskmate_protocol::protocol::{
     decode_touch_bar_lyric_state, decode_touch_bar_media_art, decode_touch_bar_media_state,
     decode_touch_bar_spectrum, decode_touch_bar_subscribe, decode_touch_bar_system_state,
     AudioCodec, AudioFrame, ColorProfileMessage, ColorProfileMode, ControlOpcode, DynamicRangeMode,
-    InputEvent, MicControlCommand, MicControlMessage, PenInputEvent, StreamQualityMessage,
-    StreamQualityPreset, TouchBarArtFormat, TouchBarLyricStateMessage, TouchBarMediaArtMessage,
-    TouchBarMediaStateMessage, TouchBarSpectrumMessage, TouchBarSystemStateMessage, WorkMode,
-    K_AUDIO_FLAG_UPLINK_MIC, K_DEFAULT_MIC_CHANNELS, K_DEFAULT_MIC_SAMPLE_RATE_HZ,
+    InputEvent, InputKind, MicControlCommand, MicControlMessage, PenInputEvent, PenPhase,
+    StreamQualityMessage, StreamQualityPreset, TouchBarArtFormat, TouchBarLyricStateMessage,
+    TouchBarMediaArtMessage, TouchBarMediaStateMessage, TouchBarSpectrumMessage,
+    TouchBarSystemStateMessage, WorkMode, K_AUDIO_FLAG_UPLINK_MIC, K_DEFAULT_MIC_CHANNELS,
+    K_DEFAULT_MIC_SAMPLE_RATE_HZ, K_INPUT_FLAG_FRAME_COMMIT, K_INPUT_FLAG_MULTI_TOUCH_FRAME,
     K_MIC_CONTROL_FLAG_ACK, K_MIC_CONTROL_FLAG_DRIVER_UNAVAILABLE, K_TB_SPECTRUM_FLAG_SILENT,
 };
 use deskmate_protocol::session::ReceivedTouchBarMessage;
@@ -64,6 +65,49 @@ impl Default for OrderedInputQueue {
     }
 }
 
+const fn is_terminal_touch_kind(kind: InputKind) -> bool {
+    matches!(kind, InputKind::TouchUp | InputKind::TouchCancel)
+}
+
+const fn is_coalescable_input_kind(kind: InputKind) -> bool {
+    matches!(kind, InputKind::TouchMove | InputKind::Scroll)
+}
+
+const fn is_critical_pen_phase(phase: PenPhase) -> bool {
+    matches!(phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel)
+}
+
+const fn is_terminal_pen_phase(phase: PenPhase) -> bool {
+    matches!(phase, PenPhase::Up | PenPhase::Cancel)
+}
+
+fn find_input_frame_end(queue: &VecDeque<(u64, InputEvent)>, start: usize) -> usize {
+    if start >= queue.len() {
+        return queue.len();
+    }
+    if (queue[start].1.flags & K_INPUT_FLAG_MULTI_TOUCH_FRAME) == 0 {
+        return start + 1;
+    }
+    let mut idx = start;
+    while idx < queue.len() {
+        if (queue[idx].1.flags & K_INPUT_FLAG_FRAME_COMMIT) != 0 {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    queue.len()
+}
+
+fn frame_is_coalescable(queue: &VecDeque<(u64, InputEvent)>, start: usize, end: usize) -> bool {
+    start < end
+        && end <= queue.len()
+        && (start..end).all(|i| is_coalescable_input_kind(queue[i].1.kind))
+}
+
+fn frame_has_terminal_touch(queue: &VecDeque<(u64, InputEvent)>, start: usize, end: usize) -> bool {
+    (start..end.min(queue.len())).any(|i| is_terminal_touch_kind(queue[i].1.kind))
+}
+
 impl OrderedInputQueue {
     #[must_use]
     pub fn new() -> Self {
@@ -103,15 +147,72 @@ impl OrderedInputQueue {
         self.input_rejected = self.input_rejected.saturating_add(1);
     }
 
+    fn evict_input_range(&mut self, start: usize, end: usize) {
+        let count = end.saturating_sub(start);
+        self.input_queue.drain(start..end);
+        self.input_rejected = self.input_rejected.saturating_add(count as u64);
+    }
+
     pub fn push_input(&mut self, event: InputEvent) -> bool {
-        if self.input_queue.len() >= MAX_QUEUED_INPUT {
-            self.input_rejected = self.input_rejected.saturating_add(1);
-            return false;
+        self.push_input_frame(std::slice::from_ref(&event)) == 1
+    }
+
+    fn push_input_frame(&mut self, frame: &[InputEvent]) -> usize {
+        if frame.is_empty() {
+            return 0;
         }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.input_queue.push_back((seq, event));
-        true
+        let incoming_coalescable = frame.iter().all(|e| is_coalescable_input_kind(e.kind));
+        let incoming_terminal = frame.iter().any(|e| is_terminal_touch_kind(e.kind));
+
+        if incoming_coalescable && self.input_queue.len() + frame.len() > MAX_QUEUED_INPUT {
+            self.input_rejected = self.input_rejected.saturating_add(frame.len() as u64);
+            return 0;
+        }
+
+        while self.input_queue.len() + frame.len() > MAX_QUEUED_INPUT {
+            // Pass 1: evict the oldest complete coalescable move/scroll frame without splitting.
+            let mut evicted = false;
+            let mut pos = 0;
+            while pos < self.input_queue.len() {
+                let end = find_input_frame_end(&self.input_queue, pos);
+                if frame_is_coalescable(&self.input_queue, pos, end) {
+                    self.evict_input_range(pos, end);
+                    evicted = true;
+                    break;
+                }
+                pos = end;
+            }
+            if evicted {
+                continue;
+            }
+            // Pass 2: for critical/terminal events, evict oldest complete non-terminal frame.
+            pos = 0;
+            while pos < self.input_queue.len() {
+                let end = find_input_frame_end(&self.input_queue, pos);
+                if !frame_has_terminal_touch(&self.input_queue, pos, end) {
+                    self.evict_input_range(pos, end);
+                    evicted = true;
+                    break;
+                }
+                pos = end;
+            }
+            if evicted {
+                continue;
+            }
+            // Pass 3: all queued frames contain terminal touch events; preserve incoming terminal frames.
+            if incoming_terminal || self.input_queue.is_empty() {
+                break;
+            }
+            let first_end = find_input_frame_end(&self.input_queue, 0);
+            self.evict_input_range(0, first_end);
+        }
+
+        for event in frame {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.input_queue.push_back((seq, *event));
+        }
+        frame.len()
     }
 
     pub fn push_text(&mut self, utf8: String) -> bool {
@@ -127,8 +228,21 @@ impl OrderedInputQueue {
 
     pub fn push_pen(&mut self, event: PenInputEvent) -> bool {
         if self.pen_queue.len() >= MAX_QUEUED_PEN_INPUT {
-            self.input_rejected = self.input_rejected.saturating_add(1);
-            return false;
+            if !is_critical_pen_phase(event.phase) {
+                self.input_rejected = self.input_rejected.saturating_add(1);
+                return false;
+            }
+            if let Some(pos) = self
+                .pen_queue
+                .iter()
+                .position(|e| !is_critical_pen_phase(e.phase))
+            {
+                let _ = self.pen_queue.remove(pos);
+                self.input_rejected = self.input_rejected.saturating_add(1);
+            } else if !is_terminal_pen_phase(event.phase) {
+                self.input_rejected = self.input_rejected.saturating_add(1);
+                return false;
+            }
         }
         self.pen_queue.push_back(event);
         true
@@ -145,17 +259,13 @@ impl OrderedInputQueue {
             return 0;
         }
         let mut events = self.touches.update(samples, cancel);
-        let mut pushed = 0;
         for event in &mut events {
             if canvas_touch {
                 event.flags |= deskmate_protocol::protocol::K_INPUT_FLAG_CANVAS_TOUCH;
             }
             event.timestamp_us = timestamp_us;
-            if self.push_input(*event) {
-                pushed += 1;
-            }
         }
-        pushed
+        self.push_input_frame(&events)
     }
 
     /// Drains input and text items merged in strict submission sequence order.
@@ -549,6 +659,9 @@ impl ClipboardState {
     pub fn enqueue_outbound(&mut self, utf8: &str, now_ms: u64) -> ClipboardOutgoingDecision {
         let check = self.guard.evaluate_local_change(utf8.as_bytes(), now_ms);
         if check.decision == ClipboardOutgoingDecision::Send {
+            // Invalidate inbound dedup once the local device overwrites the clipboard
+            // so the previous remote value can be delivered again later.
+            self.last_inbound_hash = None;
             if self.outbound.len() >= MAX_QUEUED_CLIPBOARD {
                 let _ = self.outbound.pop_front();
             }
@@ -1135,16 +1248,26 @@ impl StreamPreferences {
 
     #[must_use]
     pub fn pending_color_message(&self) -> ColorProfileMessage {
-        let effective_dr = if self.can_use_hardware_main10() {
-            self.dynamic_range_mode
-        } else {
+        self.pending_color_message_for_host(true)
+    }
+
+    #[must_use]
+    pub fn pending_color_message_for_host(&self, host_supports_hdr10: bool) -> ColorProfileMessage {
+        let effective_dr = if !host_supports_hdr10 || !self.can_use_hardware_main10() {
             DynamicRangeMode::SDR_8_BIT
+        } else if self.dynamic_range_mode == DynamicRangeMode::HDR10_PQ
+            && !self.client_supports_hdr10_display
+        {
+            DynamicRangeMode::SDR_10_BIT
+        } else {
+            self.dynamic_range_mode
         };
-        ColorProfileMessage {
+        let msg = ColorProfileMessage {
             flags: 0,
             color_mode: self.color_profile_mode,
             dynamic_range_mode: effective_dr,
-        }
+        };
+        deskmate_protocol::protocol::sanitize_outgoing_color_profile(msg, host_supports_hdr10)
     }
 
     #[must_use]
