@@ -28,7 +28,7 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 | 平台 | 产物 / 方式 | 说明 |
 | --- | --- | --- |
 | macOS Apple Silicon | `DeskMate-v*-macos-arm64.dmg`（另有同名 `.zip`）或 `brew install --cask --no-quarantine SupremacySakura/tap/deskmate` | DMG 内置拖入引导与 `首次打开说明.txt`；Homebrew 安装自动免隔离弹窗 |
-| macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（或 `.zip`） | 按版本提供，缺失 HEVC 硬编的机型会自动回退到 H.264；若当前版本未提供请见 [GitHub Releases](https://github.com/SupremacySakura/desk-mate/releases) 历史版本或从源码构建 |
+| macOS Intel | `DeskMate-v*-macos-x86_64.dmg`（或 `.zip`） | 正式提供 x86_64 安装包，缺失 HEVC 硬编的机型会自动回退到 H.264 |
 | Windows | `DeskMate-v*-windows-x64-setup.exe`（推荐 · 内置虚拟屏驱动）或 `DeskMate-v*-windows-x64.zip`（绿色便携版） | 安装器一键静默安装 Parsec VDD；便携版解压即用 |
 | Android | `DeskMate-v*-android.apk` | 下载即装，无需开启 USB 调试 |
 | HarmonyOS NEXT | **华为应用市场搜索「桌伴副屏」直接安装（推荐）**；另有 `DeskMate-v*-harmonyos-unsigned.hap` | 应用市场一键安装；未签名 `.hap` 仅供需要离线重签 / 源码定制的开发者使用 |
@@ -48,9 +48,9 @@ description: 桌伴副屏（DeskMate）四端系统要求、下载选择与三�
 
 ### HarmonyOS NEXT 安装方式
 
-**华为应用市场搜索「桌伴副屏」直接安装（`v1.16.0` 已上架，推荐）**
+**华为应用市场搜索「桌伴副屏」直接安装（`v2.4.0` 已上架，推荐）**
 
-鸿蒙平板与手机用户直接打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 一键安装即可（应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`），无需手动重签，也无需安装 DevEco Studio。`v1.17.0` 目前正在应用市场审核中，如需提前体验新版数位板功能可使用下方未签名 `.hap` 自行重签安装。
+鸿蒙平板与手机用户直接打开设备上的 **华为应用市场**，搜索 **「桌伴副屏」** 一键安装即可（应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`，已上架版本 `v2.4.0`），无需手动重签，也无需安装 DevEco Studio。如需体验 GitHub Releases 中较新的版本或进行源码定制，可使用下方未签名 `.hap` 自行重签安装。
 
 **未签名 `.hap` 重签安装（开发者 / 离线备选）**
 

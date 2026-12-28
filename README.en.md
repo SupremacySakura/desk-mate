@@ -17,7 +17,7 @@
 [简体中文](./README.md) | English | [Official Website & Docs (Chinese)](https://supremacysakura.github.io/desk-mate/)
 
   <br />
-  <b>📱 The HarmonyOS NEXT client <code>v1.16.0</code> is now live on Huawei AppGallery — HarmonyOS tablet/phone users can search for <code>桌伴副屏</code> in AppGallery and install it directly, no re-signing or DevEco Studio required.</b>
+  <b>📱 The HarmonyOS NEXT client <code>v2.4.0</code> is now live on Huawei AppGallery — HarmonyOS tablet/phone users can search for <code>桌伴副屏</code> in AppGallery and install it directly, no re-signing or DevEco Studio required.</b>
 
 </div>
 
@@ -151,13 +151,13 @@ DeskMate uses a **single Rust core stack with thin native platform bridges**. Th
 > **💡 Prefer ready-to-run binaries?**
 > Download prebuilt packages directly from GitHub Releases below. If you'd like to build or customize from source with an AI coding agent (**Antigravity**, **Claude Code**, **Cursor**, **Codex**), simply point it to `https://github.com/SupremacySakura/desk-mate`.
 >
-> **📱 HarmonyOS users**: the HarmonyOS NEXT client **`v1.16.0` is now available on Huawei AppGallery** — just search **`桌伴副屏`** in AppGallery and install it directly, with no manual re-signing and no DevEco Studio setup.
+> **📱 HarmonyOS users**: the HarmonyOS NEXT client **`v2.4.0` is now available on Huawei AppGallery** — just search **`桌伴副屏`** in AppGallery and install it directly, with no manual re-signing and no DevEco Studio setup.
 
 ### Option A: Download Prebuilt Releases (Fastest)
 
 Download the latest artifacts from the [**Official Download Center**](https://supremacysakura.github.io/desk-mate/#download) (with mirror switching and SHA-256 verification) or [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest):
 
-1. **macOS Host (Primary prebuilt artifact — Apple Silicon: `DeskMate-v*-macos-arm64.dmg`; Intel `x86_64` builds are provided when available in the release workflow; macOS 15.0+ required)**
+1. **macOS Host (Apple Silicon: `DeskMate-v*-macos-arm64.dmg`; Intel: `DeskMate-v*-macos-x86_64.dmg`; macOS 15.0+ required)**
    - **Homebrew Cask (Recommended · Skips Quarantine Prompt)**: Automatically selects the available architecture build and bypasses Gatekeeper quarantine:
      ```bash
      brew install --cask --no-quarantine SupremacySakura/tap/deskmate
@@ -175,7 +175,7 @@ Download the latest artifacts from the [**Official Download Center**](https://su
    - Download `DeskMate-v*-android.apk` directly onto your Android 8.0+ tablet or phone and install it (supports `arm64-v8a` hardware & `x86_64` emulators; no USB debugging or Android Studio required).
    - **Official Release Signature Migration**: Starting with `v2.3.0`, official Android builds use a fixed Release signing key. If you previously installed a `v2.2.0` or earlier debug-signed APK, uninstall it once before installing `v2.3.0+`; subsequent versions upgrade in-place via signed in-app auto-updates.
 4. **HarmonyOS Client (HarmonyOS NEXT)**
-   - **Huawei AppGallery (Recommended)**: the HarmonyOS NEXT client **`v1.16.0` is now available on Huawei AppGallery** under the name **`桌伴副屏`**. HarmonyOS NEXT tablet and phone users can simply open **Huawei AppGallery**, search **`桌伴副屏`**, and install it directly — no manual re-signing and no DevEco Studio required.
+   - **Huawei AppGallery (Recommended)**: the HarmonyOS NEXT client **`v2.4.0` is now available on Huawei AppGallery** under the name **`桌伴副屏`**. HarmonyOS NEXT tablet and phone users can simply open **Huawei AppGallery**, search **`桌伴副屏`**, and install it directly — no manual re-signing and no DevEco Studio required.
    - **Developer / offline alternative (`DeskMate-v*-harmonyos-unsigned.hap`)**: HarmonyOS NEXT does **not** allow installing unsigned `.hap` packages directly. Download `-unsigned.hap` to skip DevEco Studio compilation, **re-sign it with your Huawei debug certificate** bound to your device UDID (`hap-sign-tool` or community re-signing tools), and install via `hdc install`, or build directly in DevEco Studio (Option B).
 
 ---
@@ -219,7 +219,7 @@ In automatic extended mode, each connection keeps its assigned virtual display; 
 - **Windows Host**: Windows 10/11 (x64), Visual Studio 2022 (Desktop C++ and Windows SDK 10.0.22621+), CMake 3.20+, Ninja, Rust stable MSVC, and libusb 1.0.30 source.
 - **Android Client**: Android SDK 35 & NDK 27+ (offline script needs no Gradle/Maven network access), USB-C data cable
 - **HarmonyOS Client**: HarmonyOS NEXT (`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`), **DevEco Studio** (only needed for building & signing the `.hap` from source), USB-C data cable
-  > Regular users do not need DevEco Studio: just search **`桌伴副屏`** in **Huawei AppGallery** to install the live `v1.16.0` client (see Option A above).
+  > Regular users do not need DevEco Studio: just search **`桌伴副屏`** in **Huawei AppGallery** to install the live `v2.4.0` client (see Option A above).
 
 #### 1. Clone & Build Desktop Host
 

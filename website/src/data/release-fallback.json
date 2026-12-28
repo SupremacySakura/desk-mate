@@ -58,11 +58,26 @@
     "macos-x86_64": {
       "label": "macOS Intel",
       "os": "macOS 15.0+ · x86_64",
-      "available": false,
-      "unavailableReason": "本版本暂未提供",
-      "primary": null,
-      "extras": [],
-      "notes": "本版本暂未提供 Intel（x86_64）预编译安装包；可前往 GitHub Releases 查看历史版本，或在 Intel Mac 上从源码构建。"
+      "available": true,
+      "primary": {
+        "file": "DeskMate-v2.5.0-macos-x86_64.dmg",
+        "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-macos-x86_64.dmg",
+        "size": 0,
+        "sha256": null,
+        "format": "DMG",
+        "directMirrors": []
+      },
+      "extras": [
+        {
+          "file": "DeskMate-v2.5.0-macos-x86_64.zip",
+          "url": "https://github.com/SupremacySakura/desk-mate/releases/download/v2.5.0/DeskMate-v2.5.0-macos-x86_64.zip",
+          "size": 0,
+          "sha256": null,
+          "format": "ZIP（应用内自动更新包）",
+          "directMirrors": []
+        }
+      ],
+      "notes": "双击 .dmg 后把「桌伴副屏.app」拖入「应用程序」，或使用 Homebrew Cask 一键安装（免隔离弹窗）。DMG 安装包内置 x86_64 libusb 与双架构虚拟麦克风 HAL 插件；缺少 HEVC 硬件编码器的旧款 Intel Mac 会自动回退到 H.264。"
     },
     "windows-x64": {
       "label": "Windows 主控端",

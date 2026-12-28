@@ -17,7 +17,7 @@
 简体中文 | [English](./README.en.md) | [官方宣传站与在线文档](https://supremacysakura.github.io/desk-mate/)
 
   <br />
-  <b>📱 HarmonyOS NEXT 客户端 <code>v1.16.0</code> 已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
+  <b>📱 HarmonyOS NEXT 客户端 <code>v2.4.0</code> 已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
 
 </div>
 
@@ -150,13 +150,13 @@ DeskMate 采用 **Rust 单栈核心 + 薄原生平台桥**：线缆协议、会�
 > **💡 觉得手动编译太复杂？**
 > 推荐直接下载下方对应平台的预编译安装包；若需从源码定制，也可以把本仓库地址（`https://github.com/SupremacySakura/desk-mate`）交给你的 AI 编程助手（如 **Antigravity**、**Claude Code**、**Cursor**、**Codex**）协助拉取构建。
 >
-> **📱 鸿蒙用户看这里**：HarmonyOS NEXT 客户端 **`v1.16.0` 已上架华为应用市场**，直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可一键安装，无需手动重签，也无需安装 DevEco Studio。
+> **📱 鸿蒙用户看这里**：HarmonyOS NEXT 客户端 **`v2.4.0` 已上架华为应用市场**，直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可一键安装，无需手动重签，也无需安装 DevEco Studio。
 
 ### 方式一：直接下载预编译安装包（推荐）
 
 前往 [**官网下载中心**](https://supremacysakura.github.io/desk-mate/#download)（支持切换国内加速线路与核对 SHA-256）或 [**GitHub Releases**](https://github.com/SupremacySakura/desk-mate/releases/latest) 获取对应平台安装包：
 
-1. **macOS 端（主推 Apple Silicon：`DeskMate-v*-macos-arm64.dmg`；Intel `x86_64` 包以对应版本发布页实际提供为准，均需 macOS 15.0+）**
+1. **macOS 端（Apple Silicon：`DeskMate-v*-macos-arm64.dmg`；Intel：`DeskMate-v*-macos-x86_64.dmg`，均需 macOS 15.0+）**
    - **Homebrew 一键安装（推荐 · 免隔离弹窗）**：官方 Cask 自动匹配当前可用架构并跳过 Gatekeeper 隔离提示：
      ```bash
      brew install --cask --no-quarantine SupremacySakura/tap/deskmate
@@ -174,7 +174,7 @@ DeskMate 采用 **Rust 单栈核心 + 薄原生平台桥**：线缆协议、会�
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
    - **正式签名迁移提示**：自 `v2.3.0` 起 Android 官方安装包启用固定 Release 签名密钥；若此前安装的是 `v2.2.0` 及更早的临时调试签名包，首次升级前请先手动卸载旧版一次，此后即可通过应用内更新平滑覆盖升级。
 4. **鸿蒙端（HarmonyOS NEXT）**
-   - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **`v1.16.0` 已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
+   - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **`v2.4.0` 已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
    - **开发者 / 离线备选（`DeskMate-v*-harmonyos-unsigned.hap`）**：HarmonyOS NEXT 系统**不支持直接安装未签名的 `.hap`**；提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤。
    - 需要重签时，请使用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签后 `hdc install` 安装，或直接按下方「方式二」在 DevEco Studio 中一键运行安装。
 
@@ -219,7 +219,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 - **Windows 端**：Windows 10/11（x64）、Visual Studio 2022（C++ 桌面开发与 Windows SDK 10.0.22621+）、CMake 3.20+、Ninja、Rust stable MSVC 和 libusb 1.0.30 源码。
 - **Android 设备端**：Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线
 - **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（仅从源码构建与签名安装客户端 `.hap` 时需要）、支持数据传输的 USB-C 数据线
-  > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v1.16.0` 客户端（见上方「方式一」）。
+  > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v2.4.0` 客户端（见上方「方式一」）。
 
 #### 第一步：克隆仓库并构建桌面主控端
 
