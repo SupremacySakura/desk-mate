@@ -13,7 +13,7 @@ description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四�
 | **开始使用** | [快速上手](/desk-mate/docs/getting-started/)（四端系统要求、下载选择与三步连接）· [常见问题排查](/desk-mate/docs/guides/troubleshooting/) |
 | **平台指南** | [macOS](/desk-mate/docs/guides/macos/) · [Windows](/desk-mate/docs/guides/windows/) · [HarmonyOS NEXT](/desk-mate/docs/guides/harmonyos/) · [Android](/desk-mate/docs/guides/android/) |
 | **功能说明** | [显示与多屏拓扑](/desk-mate/docs/features/display-and-topology/) · [反向触控、键鼠台与音频](/desk-mate/docs/features/touch-and-audio/) · [数位屏与数位板](/desk-mate/docs/features/drawing-tablet/) |
-| **架构与验证** | [四端架构与线缆协议](/desk-mate/docs/architecture/overview/) · [性能验证与浸泡实测](/desk-mate/docs/architecture/benchmarks/) |
+| **架构与验证** | [四端架构与线缆协议](/desk-mate/docs/architecture/overview/) · [验证与性能测量](/desk-mate/docs/architecture/benchmarks/) |
 | **参考** | [开源协议与贡献](/desk-mate/docs/reference/license-and-contributing/) |
 
 ## 三十秒了解
@@ -35,10 +35,10 @@ description: 桌伴副屏（DeskMate）官方中文文档：快速上手、四�
 源码与权威文档位于 [SupremacySakura/desk-mate](https://github.com/SupremacySakura/desk-mate)：
 
 - `README.md` / `README.en.md` — 项目总览与使用指南
-- `docs/architecture.md` — 工程架构与双端约束
+- `docs/architecture.md` — 工程架构与四端约束
 - `docs/protocol.md` — 线缆协议与 Session API 规范
 - `docs/ui-design.md` — UI 设计与动效参考规范
-- `docs/verification-notes.md` — 测试与真机排障记录
+- `docs/verification.md` — 自动化验证、真机排障与性能测量
 - `docs/adr/` — 架构决策记录
 
 返回 [官网首页](/desk-mate/)。

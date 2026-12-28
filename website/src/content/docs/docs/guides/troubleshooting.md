@@ -109,5 +109,5 @@ Host 侧桥接日志与运行诊断包含：瞬时与 5 s 窗帧率、编码码�
 
 ## 相关文档
 
-- 验证记录与真机排障总结：[docs/verification-notes.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/verification-notes.md)
-- 性能验证与浸泡实测：[性能验证与浸泡实测](/desk-mate/docs/architecture/benchmarks/)
+- [自动化验证与真机排障](https://github.com/SupremacySakura/desk-mate/blob/main/docs/verification.md)
+- [验证与性能测量](/desk-mate/docs/architecture/benchmarks/)

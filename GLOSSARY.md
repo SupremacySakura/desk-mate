@@ -1,57 +1,38 @@
 # DeskMate
 
-DeskMate 是在 macOS 主机与平板之间提供有线扩展显示及反向输入的产品。
+DeskMate 是在 macOS / Windows 主机与 HarmonyOS NEXT / Android 设备之间提供扩展显示及反向输入的产品。
 
 ## Language
 
 **Host**:
-运行 macOS、创建虚拟显示器并发送画面的电脑。
+运行 macOS 或 Windows、创建或选择显示源并发送画面的电脑。
 _避免使用_：服务端、发送端
 
 **Device**:
-运行 HarmonyOS NEXT、显示 Host 画面并采集用户输入的平板。
+运行 HarmonyOS NEXT 或 Android、显示 Host 画面并采集用户输入的平板或手机。
 _避免使用_：客户端、接收端
 
 **Extended Display**:
-macOS 桌面中一块具有独立显示标识和桌面区域的虚拟显示器，不是 Host 主屏的镜像。
+Host 桌面中一块具有独立显示标识和桌面区域的虚拟显示器，不是 Host 主屏的镜像。
 _避免使用_：副屏、镜像屏、投屏
 
 **Display Stream**:
-从 Host 的 Extended Display 采集、编码并传输到 Device 的视频画面。
+从 Host 选定的扩展屏或镜像源采集、编码并传输到 Device 的画面。
 _避免使用_：音视频流、投屏音频
 
 **首帧上屏**:
-一次 Session 中，Device 第一次实际呈现 Extended Display 的有效画面。配件打开、Session 协商完成或 Host 已开始编码均不代表首帧上屏。
+一次 Session 中，Device 第一次实际呈现 当前工作模式的有效画面。配件打开、Session 协商完成或 Host 已开始编码均不代表首帧上屏。
 
 **Reverse Input**:
 由 Device 采集并发送给 Host 的触控、手写笔或键盘输入。
 _避免使用_：反向控制、触控回传
 
-**Basic Input**:
-V1 承诺的单指鼠标等价控制、双指滚动和可选基础键盘快捷键；不包含压感、倾角、悬停或系统级多指手势。
-
-**Reference Environment**:
-V1 唯一承诺支持的一台具体 MatePad 及其系统版本和一台具体 Mac 及其系统版本；其他环境均为未验证。
-_避免使用_：兼容设备、支持机型
-
 **Software Pipeline Latency**:
 从 Host 的采集回调收到一帧，到 Device 请求解码器将该帧输出上屏的单帧耗时；它不包含显示扫描和光子响应，也不是输入到显示的延迟。
 
 **Photon Latency**:
-从 Host 上测试图案发生物理变化，到 Device 屏幕显示对应变化的端到端光学延迟。DeskMate V1 验收使用高速摄影测得 Device 相对 Mac 内置参考屏的延迟。
+从 Host 上测试图案发生物理变化，到 Device 屏幕显示对应变化的端到端光学延迟。用高速摄影同拍参考屏和设备屏，报告两者的相对光学延迟。
 _避免使用_：端到端耗时、软件延迟、编码延迟、绝对光子延迟
-
-**Reference Link**:
-Reference Environment 中 Device 通过记录过实际协商速率的线缆直连 Mac 机身接口的 USB 链路，不经过扩展坞或 Hub。
-
-**Verification Gate**:
-必须在 Reference Environment 通过真机证据解除的一项设计假设；未通过前不得把依赖它的能力列为 V1 承诺或承诺后续排期。
-
-**Display Feasibility Gate**:
-Gate 0，独立验证私有虚拟显示器、采集和独立签名分发的前提；失败即停止 Extended Display 路线，不静默改为镜像。
-
-**Measurement Baseline Gate**:
-Gate 4A，验证跨端时钟校准、软件打点及光学测量可复现；它不设性能通过阈值，也不代替 V1 性能退出门禁。
 
 **Last Good Frame**:
 Device 最近一次完整接收并成功解码输出的画面；流不连续或解码失败时保持显示该画面，直到有效恢复帧可用。
@@ -90,6 +71,8 @@ Device 每次进入恢复流程时递增的本地代际，用于区分恢复前�
 **Wired Transport**:
 仅通过 Host 与 Device 之间的 USB 数据线承载 Display Stream 和 Reverse Input 的连接方式；Wi-Fi 不属于 Wired Transport。
 
-**USB Network Fallback**:
-AOA 不可用时待验证的备选 Wired Transport，通过 USB 网络共享建立本地 Socket 连接；只有 Reference Environment 提供用户可操作的系统入口且 macOS 原生免驱识别为 NCM 或 ECM 时才成立，RNDIS 不合格。
-_避免使用_：无线降级、TCP 兜底、RNDIS 备选
+**IP-over-USB**:
+通过 USB 网络共享建立的本地 IP 链路，属于 Wired Transport。当前支持 RNDIS、CDC NCM / ECM 等系统网卡形态；macOS 使用 `apps/macos-host/UsbNetHelper-rs/` 提供用户态 RNDIS 桥接，Windows 使用系统原生驱动。该链路参与连接仲裁。
+
+**LAN Transport**:
+经双向认证与加密、在私有局域网或 IP-over-USB 上传输 Session 的通道，不经过云端中继。支持 TCP 与 UDP v2 视频/FEC；公网地址与未经配对的对端不属于该受信任链路。

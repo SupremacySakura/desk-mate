@@ -19,8 +19,8 @@ export default defineConfig({
 		starlight({
 			title: '桌伴副屏',
 			description:
-				'桌伴副屏（DeskMate）：一根 USB-C 线，把鸿蒙 / Android 平板与手机变成 macOS / Windows 的 120Hz 独立扩展副屏。',
-			tagline: 'USB-C AOA 有线扩展副屏 · 四端原生 · 零网络权限',
+				'桌伴副屏（DeskMate）：通过 USB 或私有局域网，将鸿蒙 / Android 设备用作 macOS / Windows 的扩展副屏。',
+			tagline: 'USB / 私有局域网扩展副屏 · Rust 共享核心 · 四端原生',
 			// Starlight 0.34 用 `locales.root` 表达默认语言；保留 root locale
 			// 是为了让未来新增语言时无需改动路由（`/docs/**` 保持不变）。
 			locales: {
@@ -70,7 +70,7 @@ export default defineConfig({
 					label: '架构与验证',
 					items: [
 						{ label: '四端架构与线缆协议', link: '/docs/architecture/overview/' },
-						{ label: '性能验证与浸泡实测', link: '/docs/architecture/benchmarks/' },
+						{ label: '验证与性能测量', link: '/docs/architecture/benchmarks/' },
 					],
 				},
 				{

@@ -5,16 +5,16 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 ## Key Documentation
 
 - 项目总览与使用指南：[README.md](./README.md)（简体中文）· [README.en.md](./README.en.md)（English）
-- 工程架构与双端约束：[docs/architecture.md](./docs/architecture.md)
+- 工程架构与四端约束：[docs/architecture.md](./docs/architecture.md)
 - UI 设计与动效参考规范：[docs/ui-design.md](./docs/ui-design.md)（UI 改动前先按 [skills/ask-emil/SKILL.md](./skills/ask-emil/SKILL.md) 选择技能）
 - 线缆协议与 Session API 规范：[docs/protocol.md](./docs/protocol.md)
-- 测试与真机排障记录：[docs/verification-notes.md](./docs/verification-notes.md)
+- 自动化验证、真机排障与性能测量：[docs/verification.md](./docs/verification.md)
 - 领域术语表：[GLOSSARY.md](./GLOSSARY.md)
 - 架构决策记录：[docs/adr/](./docs/adr/)
 
 ## Rust 单栈与原生平台边界
 
-完整决策记录见 [docs/adr/0010-desktop-rust-cpp-boundary.md](./docs/adr/0010-desktop-rust-cpp-boundary.md) 与 [docs/adr/0012-unified-rust-core-and-mobile-migration.md](./docs/adr/0012-unified-rust-core-and-mobile-migration.md)：
+完整决策记录见 [ADR-0011](./docs/adr/0011-desktop-gpui-rust-architecture.md) 与 [docs/adr/0012-unified-rust-core-and-mobile-migration.md](./docs/adr/0012-unified-rust-core-and-mobile-migration.md)：
 
 - **四端共享协议、会话、传输与移动运行时** → 全部收敛到 **Rust workspace**（`rust/crates/`，零外部 crate 依赖核心逻辑）：
   - `deskmate-protocol`：线缆协议、Host/Device 会话状态机、调度器、恢复门禁、LAN 加密/FEC。
@@ -47,7 +47,7 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - `core-and-contracts`（`ubuntu-latest` + `macos-15`）：`make test`（Rust workspace 测试 + C++ C ABI/facade 测试）、`desktop-core` 测试与 clippy、纯 Java Android 测试（`run_java_tests.sh`）、更新清单/cask 自测与两个图标生成器 `--check`。
 - `rust-core-and-mobile`（`ubuntu-latest`）：Rust workspace fmt / clippy / test，C ABI/facade smoke，HarmonyOS `aarch64-unknown-linux-ohos` 与 Android `aarch64` / `x86_64` / `armv7` 交叉 `cargo check`。
 - `macos-host`（`macos-15`）：Rust 跨 `aarch64-apple-darwin` / `x86_64-apple-darwin` check、`make -C apps/macos-host test` 与 `app-test`、Windows libusb 分支语法检查（走 `deskmate-cabi` facade 头）。
-- `android-apk`（`ubuntu-latest`）：`apps/android-client/tests/run_java_tests.sh` 与 `SIGN_MODE=debug package_apk.sh` 离线打包 + `zipalign -P 16` / `apksigner` / `aapt2` 校验（产物 `dist/android/DeskMate-v2.4.0-android-debug.apk`）。
+- `android-apk`（`ubuntu-latest`）：`apps/android-client/tests/run_java_tests.sh` 与 `SIGN_MODE=debug package_apk.sh` 离线打包 + `zipalign -P 16` / `apksigner` / `aapt2` 校验（产物 `dist/android/DeskMate-v<ver>-android-debug.apk`）。
 - `windows-host`（`windows-latest`）：用原生 MSVC `cl.exe` + Ninja + Rust `x86_64-pc-windows-msvc` 配置根 `CMakeLists.txt`，编译 `deskmate-windows-contract-tests` 并运行 `ctest --no-tests=error`，同时构建正式 GPUI 可执行文件和安装器。
 
 ## Remote Windows Build（Windows 端必须远程编译）

@@ -11,13 +11,13 @@
 [![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](./apps/android-client)
 [![USB AOA](https://img.shields.io/badge/传输协议-USB--C%20AOA-9D193D?style=flat-square)](#系统架构)
 [![Codec](https://img.shields.io/badge/视频编码-HEVC%20%2F%20H.264%20最高%20120Hz-2D7D5B?style=flat-square)](#核心特性)
-[![Stack](https://img.shields.io/badge/技术栈-C%2B%2B20%20%C2%B7%20Swift%20%C2%B7%20Win32%2FD2D%20%C2%B7%20ArkTS%20%C2%B7%20Android-5A545E?style=flat-square)](#仓库结构)
+[![Stack](https://img.shields.io/badge/技术栈-Rust%20%C2%B7%20GPUI%20%C2%B7%20Swift%20%C2%B7%20C%2B%2B20%20%C2%B7%20ArkTS%20%C2%B7%20Java-5A545E?style=flat-square)](#仓库结构)
 [![License](https://img.shields.io/badge/开源协议-PolyForm%20Noncommercial%201.0.0-B9975B?style=flat-square)](./LICENSE)
 
 简体中文 | [English](./README.en.md) | [官方宣传站与在线文档](https://supremacysakura.github.io/desk-mate/)
 
   <br />
-  <b>📱 HarmonyOS NEXT 客户端 <code>v2.4.0</code> 已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
+  <b>📱 HarmonyOS NEXT 客户端已上架华为应用市场 —— 鸿蒙平板 / 手机用户可直接在华为应用市场搜索「桌伴副屏」安装，无需重签或安装 DevEco Studio。</b>
 
 </div>
 
@@ -60,7 +60,7 @@
 
 DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **USB 有线直连与私有局域网**，可将鸿蒙 / Android 手机与平板变成 **macOS 与 Windows** 的低延迟扩展副屏、压感数位板、键盘触控板控制台与双向音频设备 —— **画面、触控、音频及剪贴板数据在已连接设备之间直接传输，无需云端中转**。
 
-在传输层上，DeskMate 同时提供 **USB Accessory (AOA)** 双向 Bulk 通道与经双向认证加密的 **私有局域网（含 IP-over-USB）** 通道，结合 **macOS（ScreenCaptureKit + VideoToolbox + CGVirtualDisplay）**、**Windows（DXGI Desktop Duplication + WGC + Media Foundation + Parsec VDD 虚拟屏）** 与移动端 **C++ / AVCodec / MediaCodec** 硬件解码，实现高帧率画面传输与跟手的反向触控体验。
+在传输层上，DeskMate 同时提供 **USB Accessory (AOA)** 双向 Bulk 通道与经双向认证加密的 **私有局域网（含 IP-over-USB）** 通道，结合 **macOS（ScreenCaptureKit + VideoToolbox + CGVirtualDisplay）**、**Windows（DXGI Desktop Duplication + WGC + Media Foundation + Parsec VDD 虚拟屏）** 与移动端 **Rust / AVCodec / MediaCodec** 硬件解码，实现高帧率画面传输与跟手的反向触控体验。
 
 ---
 
@@ -74,7 +74,7 @@ DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **US
 | --- | --- | --- |
 | **扩展副屏** | 电脑 → 平板/手机画面（可反向触控与直画） | 四端可用（独立虚拟扩展屏 + 视频流） |
 | **镜像主屏** | 电脑 → 平板/手机同步物理屏 | 四端可用（多物理屏支持指定镜像源） |
-| **键鼠共享** | 电脑键鼠 → 平板/手机原生应用（有线 USB AOA 2.0 HID，无视频） | **受逐组合真机验证（H0–H4）与独立授权门禁保护**：目前全部 4 个组合（`macOS × Android`、`Windows × Android`、`macOS × HarmonyOS NEXT`、`Windows × HarmonyOS NEXT`）均处于 **待真机** 状态，**尚未全局开放** |
+| **键鼠共享** | 电脑键鼠 → 平板/手机原生应用（有线 USB AOA 2.0 HID，无视频） | **受逐组合真机验证与独立授权门禁保护**：目前全部 4 个组合（`macOS × Android`、`Windows × Android`、`macOS × HarmonyOS NEXT`、`Windows × HarmonyOS NEXT`）均处于 **待真机** 状态，**尚未全局开放** |
 | **键盘与触控板** | 手机/平板 → 电脑键鼠操控（通常无视频；含 **Vibe Coding** 布局） | 四端可用（有线/无线均可用） |
 | **数位板** | 平板手写笔 → 电脑映射屏（无视频） | 平板端可用（手机端保持隐藏） |
 
@@ -97,7 +97,7 @@ DeskMate 是一款开源跨平台扩展显示与反向控制工具，支持 **US
 | **最高 120 Hz 硬编硬解 · 真 10-bit / HDR10 & 文字清晰** | 基于 `VideoToolbox` / `Media Foundation` 硬编与 `AVCodec` / `MediaCodec` 硬解 **HEVC / H.264**，支持设备端选择**输出分辨率**（自适应、常用预设 `720p–1600p` 与自定义宽高）、刷新率（`60 / 90 / 120 Hz`），以及不断流热更新的**画质模式（标准 / 文字清晰）**、**最高码率上限**（macOS 自动 `100 Mbps` / 手动最高 `150 Mbps`，静止 3 帧自动钳制至 `1 Mbps`）与 **10-bit / HDR（HEVC Main10 / P010）** 三档动态范围（`关闭 8-bit` / `10-bit SDR` / `真 HDR10 PQ`，任一端不支持自动无感回退 `8-bit`）；macOS 端固定 `PrioritizeEncodingSpeedOverQuality = true`、移除会引发多帧前瞻缓冲的 `DataRateLimits` 并采用 `AverageBitRate` + 150 ms 闭环 `Quality` 反馈（附单帧 P 帧 `> 4.5×` 突发即时降档保护）严格控码（编码延迟稳定在 ~9–11 ms），同时解耦独立 `.userInteractive` 编码队列（诊断日志与性能监控面板实时展示 `encMs`/`subMs`/`maxMs` 编码延迟），双移动端支持 LTPO 120 Hz 刷新率锁定；客户端全屏性能浮窗与诊断页实时展示 **Rx/Rd FPS、丢帧率、码率、位深/HDR 状态、USB 链路 RTT、硬解耗时与本机电量**。 |
 | **数位屏直画 & 数位板模式（压感 / 倾角 / 悬停）** | 纯用户态免驱手写笔支持（macOS `CGEvent` 原生数位笔字段 / Windows 10 1809+ Win32 `CreateSyntheticPointerDevice` Windows Ink 通路；HarmonyOS NEXT 与 Android 平板全端支持 M-Pencil / Stylus）：在「扩展副屏 / 镜像主屏」画面上可直接以最高优先级落笔直画，支持 **450 ms 抬笔防误触保护窗（悬停自动续期）**、跨抬笔持久化掌压屏蔽与 HUD 一键 **「仅笔防误触」** 锁；平板端还可热切入零视频流 **数位板** 模式（自动销毁虚拟屏、深色 OLED 画布等比居中映射指定物理显示器，支持铺满切换与左右手可折叠 Multi-Profile ExpressKeys 快捷栏与编辑器）；双端客户端均支持 **自定义压感曲线**（`轻柔 / 线性 / 偏硬 / 自定义` 三次贝塞尔曲线与旁路本地实时试笔预览）与 **笔手并行双指画布手势**（双指缩放/平移/旋转在 Windows 优先直通原生 `PT_TOUCH`、macOS 映射平滑缩放，双指轻点撤销、三指轻点重做，扩展/镜像屏内置默认 **用笔后 10 秒内自动激活** 防误触门控，在数位板顶栏「压感 / 手势」入口与「设置 → 输入 → 数位笔与手写笔」可调；Windows 绘画软件请开启 Windows Ink / Tablet PC 模式，若目标软件以管理员运行主控端亦需提权）。 |
 | **多模式反向触控 & 触屏游戏模式** | 直接在平板 / 手机屏幕上操作电脑：支持 **兼容手势映射**、**仅单点触控**、**虚拟妙控板 / 触控板**、**原生屏幕触控**（Windows 升级 `PT_TOUCH` 适配多屏负坐标与帧级触点对账防幽灵触点），Windows 端新增 **触屏游戏模式（卡牌/策略直控）**（单指跨屏绝对定位点击/拖拽、28/32 ms 按压保底、双指取消与防误切桌面），并适配桌面端四向拓扑映射。 |
-| **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控 / Vibe」布局切换（有线/无线均可用）与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 **< 300 ms** 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎（双端均支持 `F13–F20` 无冲突听写键）。 |
+| **键盘与触控板模式 & 自定义 Touch Bar（热切换）** | 鸿蒙与 Android 双端均支持切换为独立「上键盘 + 下多点触控板」无感操控台与跨平台深色 OLED **Touch Bar**（支持实时歌词同步、12 频段频谱、最多 12 套自定义场景与 4–8 槽位可视化编辑器、按电脑前台应用 `350 ms` 防抖自动切换/手动钉选、组合快捷键/锁屏等系统动作/≤256B 短文本/修饰键锁定、粒子流光亮度/音量滑条与 `fn` 瞬切 `F1–F12`），顶栏支持「键鼠 / 键盘 / 触控 / Vibe」布局切换（有线/无线均可用）与统一「调校」抽屉（键位布局、指针/滚动倍率）：握手自动识别 macOS（`Cmd / Option`）与 Windows（`Ctrl / Win / Alt`）键帽及顶部功能快捷键，手机端自动横屏并内置 75 ms 击键掌压抑制、边缘防误触与可选按键轻振反馈；与「扩展副屏」模式之间不断开 USB 链路 热切换，macOS 优先直通原生 `Virtual HID` 并兼容降级至 `Quartz` 120 Hz 惯性滚动，Windows 内置纯用户态 `TrackpadEngine` 与 ScanCode/Consumer 注入引擎（双端均支持 `F13–F20` 无冲突听写键）。 |
 | **Vibe Coding 布局（语音对讲麦克风 + AI 控制台）** | 位于「键盘与触控板 → **`Vibe`**」标签页（属于「键盘与触控板」内的布局，并非第六个工作模式），将手机或平板变成低延迟按住说话无线麦克风与 AI Agent 指令控制台（纯手机收音 + 电脑听写热键桥接，零端侧 ASR；内置 **豆包输入法 / Typeless / VoiceInk / macOS 听写 / Windows `Win+H` / Claude `/voice` / 自定义热键** 6 套预设）。**手机端**进入 `Vibe` 自动切换为**竖屏常驻分屏遥控布局**（切回 `键盘` / `触控` 自动恢复横屏）：顶部实时 RMS 波形与状态条 + 单行横向 8 键动作胶囊（一键展开 4×2 网格并在点击动作后自动收起），中部常驻触控板（支持单指移光标、轻点左键、轻点拖动、双指滚动/右键与底部物理左键按压/拖拽及右键，与键盘与触控板、扩展/镜像屏触控板模式一样默认跟随全局三/四指手势设置——支持三/四指轻扫、三指拖移及**三指轻点中键**，直触与数位板模式保留各自手势语义）+ 右侧窄单指快速滚轮条，底部核心控制条（`Esc`、`⌃C`、`↑`、`↓`、`↵`）与 PTT 语音垫常驻；**平板端**保持**横屏双栏工作台**，右栏中部同样内置常驻触控板（含底部物理左右键）与右侧窄单指快速滚轮条，方便在阅读 AI 回复与切换输入框焦点间无缝操作。防误触联动仅在按住 PTT 说话（`holding`）期间暂锁触控板、多指手势与滚轮，上滑锁定免提口述（`locked`）期间保持可用。支持 **长按说话**（`0 ms` 解除静音 + `40 ms` 前置触发 + 默认 `200 ms` 尾音保持，松手提交文本不回车）、**左滑取消**（可选附带 `Esc`）、**上滑锁定免提**（`取消 / 完成上屏 / 完成并发送 ↵`）、**右滑自动发送 `↵`**（延迟默认 `350 ms` 可调）；内置 3 套可编辑 8 槽位场景预设（`CLI Agent · Claude/Codex`、`IDE Agent · Cursor/VS Code`、`通用终端`），支持 HID 组合键与 `0x1D TextInput` UTF-8 Prompt 宏、按前台应用 `350 ms` 防抖自动切换/手动锁定与可视化弹窗编辑器。电脑端未安装虚拟麦克风驱动（`kMicControlFlagDriverUnavailable`）或关闭手机麦时，无缝降级为纯热键遥控模式（使用电脑自带麦/耳机）。鸿蒙端修改主键或修饰键后会即时刷新选中状态，动作面板随即使用新的配置。 |
 | **双链路合并** | 桌面端在 USB 或局域网收到客户端握手后重新核对设备身份，匹配明确时合并到同一设备。设备能力相同的独立设备仍可分别使用。macOS 仅在完成会话协商的链路之间选择主链路。 |
 | **电脑音频多设备路由 & 虚拟麦克风** | 通过 USB 有线或私有局域网双向传输超低延迟音频：下行将 macOS（Core Audio Process Tap 低延迟周期）或 Windows（WASAPI `EVENTCALLBACK` / `IAudioClient3`）系统音频按 **5 ms** 切片送到平板/手机播放，局域网优先经带 **1 帧前向冗余** 的独立 `'DA'` UDP 音频通道传输，移动端经 `AudioPcmRingBuffer` 自适应抖动缓冲（USB 12 ms / LAN 18 ms、PI 微重采样与无爆音欠载淡出）由 `OHAudio` / `AAudio` 低延迟输出并在诊断页展示只读音频延迟遥测；上行支持将平板/手机麦克风（请求通信采集模式与系统 AEC/NS，48 kHz 单声道 PCM）经 USB 或私有局域网变成电脑麦克风（macOS 内置双架构开源 HAL 插件「桌伴副屏麦克风 (DeskMate Mic)」一键引导安装，Windows 通过 WASAPI 桥接至 VB-Cable `CABLE Input`），仅在开启时按需申请普通麦克风权限（不做后台录音）且全模式独立可用；双桌面端支持**手机收音时自动切换系统默认麦克风并在停止/断连/休眠/退出时自动还原**（默认开启）。Windows 分别保存并还原默认录音设备和默认通信录音设备，双桌面端均保留用户会话中途的手动切换。 |
@@ -150,7 +150,7 @@ DeskMate 采用 **Rust 单栈核心 + 薄原生平台桥**：线缆协议、会�
 > **💡 觉得手动编译太复杂？**
 > 推荐直接下载下方对应平台的预编译安装包；若需从源码定制，也可以把本仓库地址（`https://github.com/SupremacySakura/desk-mate`）交给你的 AI 编程助手（如 **Antigravity**、**Claude Code**、**Cursor**、**Codex**）协助拉取构建。
 >
-> **📱 鸿蒙用户看这里**：HarmonyOS NEXT 客户端 **`v2.4.0` 已上架华为应用市场**，直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可一键安装，无需手动重签，也无需安装 DevEco Studio。
+> **📱 鸿蒙用户看这里**：HarmonyOS NEXT 客户端 **已上架华为应用市场**，直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可一键安装，无需手动重签，也无需安装 DevEco Studio。
 
 ### 方式一：直接下载预编译安装包（推荐）
 
@@ -174,7 +174,7 @@ DeskMate 采用 **Rust 单栈核心 + 薄原生平台桥**：线缆协议、会�
    - 直接下载 `.apk` 到 Android 8.0+ 平板或手机安装即可使用（内置 `arm64-v8a` 真机与 `x86_64` 架构，无需配置 Android Studio 或开启 USB 调试）。
    - **正式签名迁移提示**：自 `v2.3.0` 起 Android 官方安装包启用固定 Release 签名密钥；若此前安装的是 `v2.2.0` 及更早的临时调试签名包，首次升级前请先手动卸载旧版一次，此后即可通过应用内更新平滑覆盖升级。
 4. **鸿蒙端（HarmonyOS NEXT）**
-   - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **`v2.4.0` 已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
+   - **华为应用市场直接安装（推荐）**：HarmonyOS NEXT 客户端 **已上架华为应用市场**。鸿蒙平板 / 手机用户可直接前往 **华为应用市场** 搜索 **「桌伴副屏」** 一键安装，无需手动重签，也无需安装或配置 DevEco Studio。
    - **开发者 / 离线备选（`DeskMate-v*-harmonyos-unsigned.hap`）**：HarmonyOS NEXT 系统**不支持直接安装未签名的 `.hap`**；提供未签名包是为了省去安装 DevEco Studio 与编译 C++ 原生代码的步骤。
    - 需要重签时，请使用你自己的华为调试证书（绑定设备 UDID），通过 `hap-sign-tool` 或常用鸿蒙重签工具重签后 `hdc install` 安装，或直接按下方「方式二」在 DevEco Studio 中一键运行安装。
 
@@ -219,7 +219,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 - **Windows 端**：Windows 10/11（x64）、Visual Studio 2022（C++ 桌面开发与 Windows SDK 10.0.22621+）、CMake 3.20+、Ninja、Rust stable MSVC 和 libusb 1.0.30 源码。
 - **Android 设备端**：Android SDK 35 与 NDK 27+（离线脚本不依赖 Gradle / Maven 网络），支持数据传输的 USB-C 数据线
 - **鸿蒙设备端**：HarmonyOS NEXT（`compatibleSdkVersion 6.1.1(24)` / `targetSdkVersion 26.0.0`）、**DevEco Studio**（仅从源码构建与签名安装客户端 `.hap` 时需要）、支持数据传输的 USB-C 数据线
-  > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装已上架的 `v2.4.0` 客户端（见上方「方式一」）。
+  > 普通用户无需安装 DevEco Studio：直接在 **华为应用市场** 搜索 **「桌伴副屏」** 即可安装客户端（见上方「方式一」）。
 
 #### 第一步：克隆仓库并构建桌面主控端
 
@@ -243,7 +243,7 @@ Windows 没有像 macOS `CGVirtualDisplay` 那样的系统级用户态虚拟显�
 
 #### 第二步：构建并安装移动客户端
 
-Android 客户端生产构建已切换为纯 Rust `libdeskmate_android_ffi.so`（JNI 由 `deskmate-android-ffi/src/jni_bridge.rs` 原生导出，运行时统一走 `MobileSessionRuntime`）；鸿蒙端详情与进度见 [ADR-0012](docs/adr/0012-unified-rust-core-and-mobile-migration.md#当前实施状态)、[Android 构建](apps/android-client/README.md#纯-rust-运行时) 与 [鸿蒙构建](apps/harmonyos-client/README.md#rust-实验包)。
+Android 客户端生产构建已切换为纯 Rust `libdeskmate_android_ffi.so`（JNI 由 `deskmate-android-ffi/src/jni_bridge.rs` 原生导出，运行时统一走 `MobileSessionRuntime`）；鸿蒙端详情与进度见 [ADR-0012](docs/adr/0012-unified-rust-core-and-mobile-migration.md#当前实施状态)、[Android 构建](apps/android-client/README.md#纯-rust-运行时) 与 [鸿蒙构建](apps/harmonyos-client/README.md#构建)。
 
 - **Android 客户端（`apps/android-client`）**：
   ```bash
@@ -354,10 +354,10 @@ desk-mate/
 ├── website/                   # 官方中文宣传站与在线文档门户（Astro + Starlight）
 ├── docs/
 │   ├── assets/                # README 展示图片等资源
-│   ├── architecture.md        # 工程架构设计与双端平台边界说明
+│   ├── architecture.md        # 四端工程架构与平台边界
 │   ├── protocol.md            # 详细线缆格式、Session API 与 Golden Vectors 协议规范
 │   ├── ui-design.md           # UI 设计与动效 skills 使用规范
-│   ├── verification-notes.md  # 自动化测试、真机排障修复与门禁记录
+│   ├── verification.md        # 当前验证入口与证据边界
 │   └── adr/                   # 架构决策记录（ADR）
 ├── testdata/golden/           # 独立生成的二进制协议 Golden 测试向量
 ├── GLOSSARY.md                # 项目领域术语表
@@ -388,12 +388,12 @@ desk-mate/
 ## 参与贡献与技术文档
 
 - 官方中文宣传站与在线文档：[supremacysakura.github.io/desk-mate](https://supremacysakura.github.io/desk-mate/)
-- 工程架构与双端平台说明：[docs/architecture.md](./docs/architecture.md)
-- 协议与线缆格式规范：[docs/protocol.md](./docs/protocol.md)
+- 工程架构与四端平台说明：[docs/architecture.md](./docs/architecture.md)
+- 协议与线缆格式规范：[基础协议](./docs/protocol.md) · [私有局域网协议](./docs/lan-protocol-v2.md)
 - Pro 显示体验设计文档（镜像主屏 / 文字清晰度 / HiDPI 快捷缩放）：[docs/pro-display-design.md](./docs/pro-display-design.md)
 - 数位板与压感笔设计文档（数位屏直画 / 数位板模式）：[docs/drawing-tablet-design.md](./docs/drawing-tablet-design.md)
 - UI 设计与动效 skills 使用规范：[docs/ui-design.md](./docs/ui-design.md)
-- 自动化测试与真机排障总结：[docs/verification-notes.md](./docs/verification-notes.md)
+- 自动化验证、真机排障与性能测量：[docs/verification.md](./docs/verification.md)
 - macOS Host 开发与调试说明：[apps/macos-host/README.md](./apps/macos-host/README.md)
 - Windows Host 驱动、构建与设计说明：[apps/windows-host/README.md](./apps/windows-host/README.md)
 - HarmonyOS 客户端说明：[apps/harmonyos-client/README.md](./apps/harmonyos-client/README.md)

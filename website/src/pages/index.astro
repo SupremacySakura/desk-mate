@@ -50,55 +50,22 @@ const mirrors = Array.isArray(release.mirrors)
 	: [];
 
 const telemetry = {
-	source: 'probes/gate4a/records/local-software-baseline.json · make test',
+	source: '验证指南',
 	metrics: [
-		{ value: '0.008 ms', label: '40 KiB P 帧软件分片 / 重组 P50（12 KiB 策略，4 分片）' },
-		{ value: '0.101 ms', label: '600 KiB VBV 封顶 IDR 软件耗时 P50（49 分片）' },
-		{ value: '35–43 Gbps', label: 'C++20 核心纯软件内存流水线吞吐（非线上）' },
-		{
-			value: '132 PASS',
-			label: '共享 C++20 核心 make test 契约断言：协议 25 / 会话 91 / 调度 16',
-		},
+		{ value: 'Rust', label: '四端共享协议、会话、传输与移动运行时' },
+		{ value: 'CI', label: '共享契约与各平台构建检查' },
+		{ value: '诊断', label: '从采集到渲染的分阶段指标' },
+		{ value: '真机', label: '验证 USB、硬件媒体与实际呈现' },
 	],
 	baseline: [
-		{
-			key: '记录',
-			value: 'probes/gate4a/records/local-software-baseline.json（make -C probes/gate4a bench）',
-		},
-		{
-			key: '环境',
-			value: 'Apple M4 / macOS 27.3 / arm64（evidence_class: real-local-software-measurement）',
-		},
-		{
-			key: '会话交付',
-			value: 'HostSession → DeviceSession 360/360 帧载荷逐字节校验通过',
-		},
-		{
-			key: '0x05 对称',
-			value: '四时间戳校时 2 ms / 2 ms：RTT 4.000 ms，偏移误差 P95 0.000 ms',
-		},
-		{
-			key: '0x05 不对称',
-			value: '四时间戳校时 2 ms / 6 ms：RTT 8.000 ms，误差上界 4.000 ms 覆盖',
-		},
+		{ key: '共享契约', value: 'make test' },
+		{ key: '静态检查', value: 'make test-lint' },
+		{ key: '平台验证', value: 'Rust、C ABI 与各平台专用测试' },
 	],
 	gates: [
-		{
-			key: '光学延迟',
-			value: '240fps+ 光学相对光子延迟：PENDING_HARDWARE_CAPTURE',
-		},
-		{
-			key: '浸泡稳定性',
-			value: '1h 120Hz 真机浸泡稳定性：NOT_EVALUATED（仓库内尚未入库真机浸泡日志与设备快照）',
-		},
-		{
-			key: 'Gate 4A',
-			value: 'gate_4a_conclusion：not_evaluated',
-		},
-		{
-			key: '工具链',
-			value: 'probes/gate4a 分析与防伪造校验套件（analyze_optical.py / analyze_soak.py / validate_records.py）已就绪',
-		},
+		{ key: '光学延迟', value: '用高速相机测量两块屏幕的同一画面跳变' },
+		{ key: '浸泡稳定性', value: '记录完整时长的双端日志、帧率和断链情况' },
+		{ key: '功耗', value: '记录同等负载下双端的功率与供电状态' },
 	],
 };
 
@@ -130,7 +97,7 @@ const comparison = [
 	},
 	{
 		dim: '反向触控与数位笔',
-		deskmate: '四模式触控 + 免驱压感 / 倾角数位笔 + 键鼠台与 Touch Bar（< 300 ms 热切换）',
+		deskmate: '四模式触控 + 免驱压感 / 倾角数位笔 + 键鼠台与 Touch Bar（会话内热切换）',
 		wireless: '普遍只读，少数方案支持有限反控',
 	},
 ];
@@ -138,7 +105,7 @@ const comparison = [
 const pipeline = [
 	{ step: '01', title: '采集', detail: 'ScreenCaptureKit / DXGI Desktop Duplication' },
 	{ step: '02', title: '硬件编码', detail: 'VideoToolbox / Media Foundation · HEVC · H.264' },
-	{ step: '03', title: '共享核心与链路', detail: 'C++20 core/ · 12 KiB 分片 · USB AOA Bulk IN/OUT' },
+	{ step: '03', title: '共享核心与链路', detail: 'Rust 共享核心 · USB AOA / 私有局域网' },
 	{ step: '04', title: '设备硬解直出', detail: 'AVCodec / MediaCodec → Surface 零拷贝' },
 ];
 
@@ -168,7 +135,7 @@ const features = [
 	},
 	{
 		icon: 'reconnect' as const,
-		title: '< 300 ms 四模式热切换 & 自定义 Touch Bar',
+		title: '工作模式热切换与自定义 Touch Bar',
 		body: '「扩展副屏 / 镜像主屏 / 键盘与触控板 / 数位板」不断开 USB 热切换；Touch Bar 支持歌词/频谱与最多 12 套自定义场景（4–8 槽位可视化编辑、350 ms 前台应用自动切换、组合键/锁屏动作/短文本/修饰键锁定）。',
 		meta: 'SetWorkMode 0x0C · 12 套场景 · 350 ms 防抖切换',
 		span: 'third',
@@ -671,10 +638,9 @@ const steps = [
 			<div class="dm-container">
 				<div class="dm-section__head">
 					<span class="dm-eyebrow"><Glyph name="diagnostics" size={14} />实测与架构</span>
-					<h2 class="dm-section__title">真实界面、真实链路、诚实口径的实测数据</h2>
+					<h2 class="dm-section__title">主控端界面与验证方法</h2>
 					<p class="dm-section__lede">
-						下面展示的界面截图来自 macOS 原生 Quiet Squircle 工作台；指标全部取自仓库已入库的共享 C++20 核心契约测试与
-						Gate 4A 本机软件基线记录（<code>probes/gate4a/records/local-software-baseline.json</code>），硬件门禁仍待执行的部分已如实标注。
+						macOS 工作台展示显示器拓扑、音频路由和每台设备的连接状态。
 					</p>
 				</div>
 
@@ -712,9 +678,9 @@ const steps = [
 					<div class="dm-telemetry__head">
 						<span class="dm-telemetry__title">
 							<Glyph name="performance" size={18} />
-							<span>共享 C++20 核心软件基线与契约测试（已入库证据）</span>
+							<span>当前验证状态与性能测量边界</span>
 						</span>
-						<span class="dm-telemetry__run">{telemetry.source}</span>
+						<a class="dm-telemetry__run" href={docs('architecture/benchmarks/')}>{telemetry.source}</a>
 					</div>
 
 					<div class="dm-metrics">
@@ -730,7 +696,7 @@ const steps = [
 
 					<div class="dm-telemetry__body">
 						<div class="dm-telemetry__col">
-							<h4>已入库实测基线</h4>
+							<h4>当前验证入口</h4>
 							<ul>
 								{
 									telemetry.baseline.map((item) => (
@@ -743,7 +709,7 @@ const steps = [
 							</ul>
 						</div>
 						<div class="dm-telemetry__col">
-							<h4>硬件门禁现状</h4>
+							<h4>真机测量</h4>
 							<ul>
 								{
 									telemetry.gates.map((item) => (
@@ -758,9 +724,7 @@ const steps = [
 					</div>
 
 					<p class="dm-telemetry__foot">
-						<b>证据边界：</b>以上数字仅覆盖共享 C++20 核心的软件基线与契约测试，
-						<strong>不含</strong> USB AOA 真实 Bulk 吞吐与线上时序、硬件视频编码 / 解码、设备渲染与光子延迟。仓库内尚未入库 1h 真机浸泡日志与
-						240fps 光学采集记录，因此本页不宣称任何光学延迟或 1h 浸泡达标结论。
+						自动化检查覆盖软件契约。兼容性、光学延迟与稳定性结论随对应设备组合的实测记录发布。
 					</p>
 				</div>
 

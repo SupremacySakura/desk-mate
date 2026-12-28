@@ -3,7 +3,7 @@ title: Android 客户端指南
 description: Android 客户端 APK 安装、USB 配件授权、离线打包脚本与界面说明。
 ---
 
-Android 客户端是零第三方依赖的纯 Android Framework + NDK 实现：通过 `UsbManager.openAccessory()` 接入 AOA，NDK 侧复用 `core/` 的 `DeviceSession`，`AMediaCodec` 直接解码到 `SurfaceView`，`AAudio` 播放主机系统音频。
+Android 客户端用 Java 管理 UI 与配件授权，通过 `UsbManager.openAccessory()` 接入 AOA。Rust JNI 驱动共享 `MobileSessionRuntime`，`AMediaCodec` 直接解码到 `SurfaceView`，`AAudio` 播放主机系统音频。
 
 - **最低系统**：Android 8.0+（`minSdk 26`，`compileSdk 35` / `targetSdk 35`）
 - **ABI**：默认只打 `arm64-v8a`（真机）与 `x86_64`（模拟器）
@@ -62,17 +62,17 @@ ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
 # -> apps/android-client/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-脚本依次执行 `aapt2 compile/link` → `javac` → `d8` → NDK clang++ → `zip` → `zipalign -P 16` → `apksigner`。可用 `ABIS="arm64-v8a"` 只打单一 ABI。
+脚本依次执行 Rust 交叉编译（NDK clang 作为 linker）→ `aapt2 compile/link` → `javac` → `d8` → `zipalign -P 16` → `apksigner`。可用 `ABIS="arm64-v8a"` 只打单一 ABI。
 
 脚本同时支持 macOS 与 Linux 宿主（PR 门禁 `.github/workflows/ci.yml` 的 `android-apk` 任务在 `ubuntu-latest` 上运行）：NDK 预编译工具链目录按 `uname -s` 自动选择 `darwin-x86_64` / `linux-x86_64`，其他宿主会直接报错退出；SDK 位置优先取 `ANDROID_SDK_ROOT`，其次 `ANDROID_HOME`；JDK 优先取 `JAVA_HOME`，其次 macOS 上 Android Studio 自带的 JBR，最后回退到 PATH 上可用的 `javac`。
 
-## 宿主侧契约测试
+## 宿主侧逻辑测试
 
 ```sh
-bash apps/common/tests/run_android_io_test.sh
+bash apps/android-client/tests/run_java_tests.sh
 ```
 
-用宿主编译器验证配件 fd 语义：`POLLIN` 门控、非阻塞部分写返回精确前缀、取消唤醒。NDK 编译仍需在装有 NDK 的机器上执行。
+该脚本使用 JDK 17 运行全部纯 Java `*Test.java`。配件 fd、会话、媒体与恢复契约由 Rust workspace 测试承接，可通过根目录 `make test` 验证。
 
 ## 首页与设置
 

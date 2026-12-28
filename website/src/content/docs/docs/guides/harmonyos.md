@@ -14,7 +14,7 @@ HarmonyOS NEXT 客户端以 USB Accessory（AOA）接收 macOS / Windows 主机�
 
 ### 方式一：华为应用市场直接安装（推荐）
 
-`v2.4.0` 已上架 **华为应用市场**：在鸿蒙平板或手机上打开 **华为应用市场**，搜索 **「桌伴副屏」** 直接安装即可；如需体验 GitHub Releases 中较新的版本或进行源码定制，可通过下方方式二重签未签名 HAP 或方式三从源码运行。
+在鸿蒙平板或手机上打开 **华为应用市场**，搜索 **「桌伴副屏」** 直接安装。需要手动安装或进行源码定制时，可按下文重签未签名 HAP 或从源码构建。
 
 - 支持 **平板与手机**（`tablet` + `phone`），应用名称 `桌伴副屏`，包名 `com.supremacy.deskmate`
 - **无需重签、无需安装 DevEco Studio**，也无需开启 USB 调试
@@ -22,7 +22,7 @@ HarmonyOS NEXT 客户端以 USB Accessory（AOA）接收 macOS / Windows 主机�
 
 ### 方式二：重签 Release 提供的未签名 HAP
 
-HarmonyOS NEXT **不支持直接安装未签名 `.hap`**。Release 提供的 `DeskMate-v*-harmonyos-unsigned.hap` 目的是省去安装 DevEco Studio 与编译 C++ 原生代码的步骤：
+HarmonyOS NEXT **不支持直接安装未签名 `.hap`**。Release 提供的 `DeskMate-v*-harmonyos-unsigned.hap` 目的是省去从源码编译客户端的步骤：
 
 ```sh
 HDC=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc
@@ -129,9 +129,9 @@ entry/src/main/ets/deskmate/KeyboardLayout.ets  USB HID Usage ID 定义与 macOS
 entry/src/main/ets/pages/Index.ets              主页面状态容器、轻量顶栏、方向切换与常驻 XComponent Surface
 entry/src/main/ets/components/                  首页、键鼠界面、分类设置页、诊断页、关于页与全屏浮窗组件
 entry/src/main/ets/components/StudioGlyph.ets   共享 Quiet Glyph 图标组件
-entry/src/main/cpp/device_engine.cpp            会话、调度、输入采集、首选输出分辨率协商
-entry/src/main/cpp/video_decoder.cpp            OH_VideoDecoder → Surface
-entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/O
+entry/src/main/cpp/napi_init.cpp                N-API / XComponent 薄桥，仅转发 dm_ohos_rt_* C ABI
+rust/crates/deskmate-ohos-ffi/src/              OH_VideoDecoder、音频与麦克风后端
+rust/crates/deskmate-mobile-engine/src/          MobileSessionRuntime、USB/LAN、输入与恢复策略
 ```
 
 界面图标使用 `shared/icons/svg` 中的 Quiet Glyph 单色描边源；`StudioGlyphData.ets` 由 `python3 scripts/generate-harmonyos-glyphs.py` 生成并提交。
@@ -144,4 +144,4 @@ entry/src/main/cpp/fd_byte_io.hpp               以 POLLIN 为许可的字节 I/
 
 ## 发布到华为应用市场
 
-发布流程、AGC 填写项、素材规格、隐私政策与自测说明模板见仓库 [docs/harmonyos-appgallery-release.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/harmonyos-appgallery-release.md)。
+应用市场构建、签名与提审流程见仓库 [docs/harmonyos-appgallery-release.md](https://github.com/SupremacySakura/desk-mate/blob/main/docs/harmonyos-appgallery-release.md)。

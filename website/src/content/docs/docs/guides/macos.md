@@ -3,7 +3,7 @@ title: macOS 主控端指南
 description: macOS 屏幕录制与辅助功能授权、重置旧授权、自签名证书与命令行参数。
 ---
 
-macOS 主控端是原生 SwiftUI 工作台：采集走 `ScreenCaptureKit`，硬编走 `VideoToolbox`，虚拟扩展屏走 `CGVirtualDisplay`（运行时动态类查寻，不链接私有符号）。
+macOS 主控端采用 GPUI 工作台及原生系统后端。采集走 `ScreenCaptureKit`，硬编走 `VideoToolbox`，虚拟扩展屏走 `CGVirtualDisplay`（运行时动态类查寻，不链接私有符号）。
 
 ## 安装
 

@@ -13,7 +13,7 @@ Android 副屏客户端（零第三方依赖，Java UI + 纯 Rust JNI 运行时�
 
 客户端统一使用 5 种工作模式名称：**扩展副屏**、**镜像主屏**、**键鼠共享**、**键盘与触控板**、**数位板**（手机端隐藏「数位板」；**Vibe Coding** 是「键盘与触控板」内的布局，非第六模式）。
 
-- **键鼠共享（有线 USB AOA 2.0 HID）**：客户端已实现独立授权状态机（默认仅本次、与普通配对物理隔离），但受逐组合真机验证（H0–H4）门禁保护；`macOS × Android` 与 `Windows × Android` 两个组合当前均为 **待真机**，尚未全局开放。
+- **键鼠共享（有线 USB AOA 2.0 HID）**：客户端已实现独立授权状态机（默认仅本次、与普通配对物理隔离），但受逐组合真机验证门禁保护；`macOS × Android` 与 `Windows × Android` 两个组合当前均为 **待真机**，尚未全局开放。
 - **范围边界**：无线/蓝牙 HID 本版仅完成可行性预研（v2.5.0 不支持）；通用文件互传、图片剪贴板、单应用投屏、工作空间预设与电脑输入法桥接均不在本版已支持范围内。
 - **已落地 v2.5.0 增强**：六组设置（通用 / 连接 / 显示 / 输入 / 音频与协同 / 系统与诊断）与单项搜索直达（兼容旧称与技术词、返回来源页）；按稳定电脑 ID 记忆默认模式并区分全局/单设备偏好；本地脱敏诊断报告（白名单脱敏、预览即导出、无自动上传）；智能空闲补帧 / 性能偏好 / 分阶段性能归因配合桌面端生效；官方下载指引与本地配对二维码明确分离；全屏悬浮栏切换「键盘与触控板」的按钮标签统一为「触控板」，避免与「键鼠共享」混淆。
 
@@ -48,13 +48,13 @@ cd apps/android-client
 ANDROID_HOME=~/Library/Android/sdk NDK=~/Library/Android/sdk/ndk/27.2.12479018 \
   bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/debug/app-debug.apk
-# -> dist/android/DeskMate-v2.4.0-android-debug.apk
+# -> dist/android/DeskMate-v2.5.0-android-debug.apk
 
 # 正式 Release 签名（默认从 ~/deskmate-signing/android/deskmate-android-release.jks
 # 与 macOS 钥匙串 dev.deskmate.android.release-keystore 静默读取密码）：
 SIGN_MODE=release bash apps/android-client/package_apk.sh
 # -> apps/android-client/app/build/outputs/apk/release/app-release.apk
-# -> dist/android/DeskMate-v2.4.0-android.apk (+ .sha256)
+# -> dist/android/DeskMate-v2.5.0-android.apk (+ .sha256)
 ```
 
 脚本依次执行 Rust release 交叉编译（`scripts/build-mobile-rust.sh`，NDK clang 作为 linker，

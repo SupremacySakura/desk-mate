@@ -109,10 +109,6 @@ bash scripts/build-windows-remote.sh --verify
 - **屏幕排列记忆、插线自动连接与 Display P3**：按设备持久化锚点显示器与精确相对偏移 `(dx, dy)`（支持双向回写与唤醒恢复）；支持「插入设备时自动连接」全局开关与单设备手动连接；响应 `SetColorProfile (0x1A)` 在 Display P3 模式下将 WCG / HDR 源映射至 Display P3。
 - **应用内自动更新**：`WinHTTP` + Ed25519，从 GitHub Releases 拉取带签名的 `update-manifest.json`，校验 SHA-256 与数字签名后原地重命名替换 `桌伴副屏.exe`（`%ProgramFiles%` 安装目录触发一次性 UAC 提权更新并同步卸载版本号）并重启（不影响已安装的 WinUSB 与 Parsec VDD 驱动），支持自定义 GitHub 加速前缀。
 
-## 契约测试（任意宿主机）
+## 契约与产物验证
 
-```sh
-bash apps/common/tests/run_platform_tests.sh
-```
-
-其中 `aoa-session-tests` 验证多设备隔离、每链路视频路由、12 KiB 分片与 AOA UTF-8 编码及主机确定性 `serialNumber` / `description` 格式化；`windows-contract-tests` 验证 `SendInput` 状态机、`TrackpadEngine` 物理触控 / 手势 / 120 Hz 惯性滚动、USB HID Set-1 ScanCode / Consumer VK 键盘映射与 `ReleaseAll`，以及虚拟屏匹配与物理屏模式修改保护；`windows-host-smoke` 确保非 Windows 宿主下共享链路与状态代码也可编译。
+Windows 契约套件在 MSVC 环境中通过 CMake 和 CTest 运行，参见仓库 [验证指南](https://github.com/SupremacySakura/desk-mate/blob/main/docs/verification.md#自动化检查)。`bash scripts/build-windows-remote.sh --verify` 执行正式远程构建、PE 元数据校验和 GPUI 冒烟测试。
