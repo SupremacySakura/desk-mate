@@ -12,6 +12,12 @@ DeskMate 是 macOS / Windows Host 与 HarmonyOS NEXT / Android Client 之间的�
 - 领域术语表：[GLOSSARY.md](./GLOSSARY.md)
 - 架构决策记录：[docs/adr/](./docs/adr/)
 
+## 稳定性维护期（v2.5.1 起）
+
+- 继续维护前先读 [维护进度](./docs/maintenance/progress.md)，按需查 [路线图](./docs/maintenance/roadmap.md) 和 [访谈决策](./docs/maintenance/interview.md)。新指示优先，待确认建议不构成授权。
+- 维护期使用单 Agent，不派生子 Agent。暂停新功能，按风险分批推进，优先保留可复现证据。未测项不得记为通过。批次结束时回填进度和下一步。
+- 计划与实际执行分开。恢复时遵守进度页记录的暂停范围，用户明确恢复后再开始相应工作。
+
 ## Rust 单栈与原生平台边界
 
 完整决策记录见 [ADR-0011](./docs/adr/0011-desktop-gpui-rust-architecture.md) 与 [docs/adr/0012-unified-rust-core-and-mobile-migration.md](./docs/adr/0012-unified-rust-core-and-mobile-migration.md)：
